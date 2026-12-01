@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any
+
 from pydantic import JsonValue, ValidationError
 import pytest
 
@@ -7,11 +9,12 @@ from vibe.app_server._effect_output_cap import (
     EFFECT_OUTPUT_TEXT_MAX_CHARS,
     TRUNCATION_MARKER,
 )
-from vibe.app_server._patch import apply_json_patch
+from vibe.app_server._patch import apply_json_patch, make_json_patch
 from vibe.app_server._projector import EventProjector
 from vibe.app_server.events import (
     ChildSessionUpdated,
     ClientProjection,
+    EntryDumps,
     EventSequenceError,
     HistoryEntryAdded,
     HistoryEntryUpdated,
@@ -274,6 +277,142 @@ def test_snapshot_reconciliation_replays_missing_stream_updates() -> None:
     assert apply_json_patch(
         entry.model_dump(mode="json", by_alias=True), update.patch
     ) == completed.model_dump(mode="json", by_alias=True)
+
+
+def _streaming_entry(
+    text: str,
+    updated_at: int = 1,
+    status: PublicEntryGenerationStatus = PublicEntryGenerationStatus.IN_PROGRESS,
+) -> PublicMessageEntry:
+    return PublicMessageEntry(
+        id="assistant-1",
+        session_id="session-1",
+        turn_id="turn-1",
+        role="assistant",
+        content=[TextContentBlock(text=text)],
+        generation_status=status,
+        created_at=1,
+        updated_at=updated_at,
+    )
+
+
+def _entry_patch(
+    previous: PublicMessageEntry, current: PublicMessageEntry, entry_dumps: EntryDumps
+) -> list[JsonPatchOperation]:
+    base = _projection().state
+    return next(
+        event.patch
+        for event in reconcile_snapshot(
+            base.model_copy(update={"history": [previous]}),
+            base.model_copy(update={"history": [current]}),
+            entry_dumps=entry_dumps,
+        )
+        if isinstance(event, HistoryEntryUpdated)
+    )
+
+
+def _fresh_patch(
+    previous: PublicMessageEntry, current: PublicMessageEntry
+) -> list[JsonPatchOperation]:
+    return make_json_patch(
+        previous.model_dump(mode="json", by_alias=True),
+        current.model_dump(mode="json", by_alias=True),
+        append_paths={"/content/0/text"},
+    )
+
+
+def test_reconciling_a_streaming_entry_dumps_each_version_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tokens = ["Stream", "ing", ",", " tok", "ens", "!"]
+    versions = [
+        _streaming_entry("".join(tokens[: index + 1]), updated_at=index + 1)
+        for index in range(len(tokens))
+    ]
+    expected = [
+        _fresh_patch(previous, current)
+        for previous, current in zip(versions, versions[1:], strict=False)
+    ]
+    dumped: list[int] = []
+    model_dump = PublicMessageEntry.model_dump
+
+    def counting_dump(self: PublicMessageEntry, **kwargs: Any) -> dict[str, Any]:
+        dumped.append(self.updated_at)
+        return model_dump(self, **kwargs)
+
+    monkeypatch.setattr(PublicMessageEntry, "model_dump", counting_dump)
+    entry_dumps: EntryDumps = {}
+
+    patches = [
+        _entry_patch(previous, current, entry_dumps)
+        for previous, current in zip(versions, versions[1:], strict=False)
+    ]
+
+    assert dumped == [entry.updated_at for entry in versions]
+    assert patches == expected
+    assert sorted(patches[0], key=lambda operation: operation.path) == [
+        JsonPatchOperation(op="append", path="/content/0/text", value="ing"),
+        JsonPatchOperation(op="replace", path="/updatedAt", value=2),
+    ]
+
+
+def test_entry_dumps_keep_only_the_latest_in_progress_version() -> None:
+    first = _streaming_entry("stream")
+    second = _streaming_entry("streaming", updated_at=2)
+    completed = _streaming_entry(
+        "streaming!", updated_at=3, status=PublicEntryGenerationStatus.COMPLETED
+    )
+    entry_dumps: EntryDumps = {}
+
+    _entry_patch(first, second, entry_dumps)
+    assert [entry for entry, _ in entry_dumps.values()] == [second]
+
+    _entry_patch(second, completed, entry_dumps)
+    assert entry_dumps == {}
+
+
+def test_entry_dumps_forget_an_entry_a_resync_dropped() -> None:
+    first = _streaming_entry("stream")
+    second = _streaming_entry("streaming", updated_at=2)
+    entry_dumps: EntryDumps = {}
+    _entry_patch(first, second, entry_dumps)
+    base = _projection().state
+
+    reconcile_snapshot(
+        base.model_copy(update={"history": [second]}),
+        base.model_copy(update={"history": []}),
+        entry_dumps=entry_dumps,
+    )
+
+    assert entry_dumps == {}
+
+
+def test_entry_dumps_keep_an_unchanged_entry_still_in_history() -> None:
+    first = _streaming_entry("stream")
+    second = _streaming_entry("streaming", updated_at=2)
+    added = _streaming_entry("other").model_copy(update={"id": "assistant-2"})
+    entry_dumps: EntryDumps = {}
+    _entry_patch(first, second, entry_dumps)
+    base = _projection().state
+
+    reconcile_snapshot(
+        base.model_copy(update={"history": [second]}),
+        base.model_copy(update={"history": [second, added]}),
+        entry_dumps=entry_dumps,
+    )
+
+    assert [entry for entry, _ in entry_dumps.values()] == [second]
+
+
+def test_entry_dumps_ignore_a_version_replaced_outside_reconciliation() -> None:
+    first = _streaming_entry("stream")
+    second = _streaming_entry("streaming", updated_at=2)
+    replaced = _streaming_entry("streaming, replaced", updated_at=3)
+    after = _streaming_entry("streaming, replaced!", updated_at=4)
+    entry_dumps: EntryDumps = {}
+    _entry_patch(first, second, entry_dumps)
+
+    assert _entry_patch(replaced, after, entry_dumps) == _fresh_patch(replaced, after)
 
 
 def test_reconciling_states_that_share_a_prefix_emits_only_what_follows() -> None:

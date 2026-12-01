@@ -1,0 +1,495 @@
+"""The Session API transport to a target runtime Session.
+
+Requests and replies cross as JSON between the local and target copies of the
+Session API models. The transport also tracks the active Turn and the latest
+queued Turn's details (``vibe.turn_details``), and gives the Session's
+background processes as ``vibe.background_processes_updated``, where the
+app server reads them. A new Session starts only on its first command; until
+then reads are answered locally and the stream waits. Its bookmark is ``""``
+until an event follows the start, as the stream follows from the start: a
+command that adds no event, such as context between Turns, would otherwise
+leave a read's bookmark one the stream never brings.
+
+A ``session/read`` without a history or Turn page gets none (empty ones before
+the Session starts), as from the local runtime, whose answer the app server is
+written against. The target runtime
+answers a missing page with every entry, so the transport asks for its smallest
+page and drops it: a read for the bookmark or the active Turn then costs the
+same however long the Session is.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from contextlib import aclosing
+from typing import Any, cast
+from uuid import uuid4
+
+from mistralai.vibe.harness.app_server.session import procedures as target_procedures
+from mistralai.vibe.harness.app_server.session.local import LocalManagerAttachment
+from mistralai.vibe.harness.app_server.session.models import events as target_events
+from mistralai.vibe.harness.app_server.session.transport import (
+    SessionBackgroundProcessError,
+)
+from pydantic import TypeAdapter
+
+from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+    BackgroundProcess,
+    BackgroundProcessesUpdatedEvent,
+    Event,
+    EventBatch,
+    Page,
+    PageRequest,
+    Session,
+    SessionModel,
+    SessionState,
+    TurnStartedEvent,
+    TurnTerminatedEvent,
+    UnknownValue,
+)
+from mistralai_vibe_local_harness.session_api.app_server.session.models.events import (
+    TransportStreamItem,
+)
+from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
+    BackgroundProcessOutputChunk,
+    BackgroundProcessStopParams,
+    BackgroundProcessStopResponse,
+    CallbacksTreeResponse,
+    EventsReadParams,
+    SessionHistoryListResponse,
+    SessionReadParams,
+    SessionReadResponse,
+    SessionTurnsListResponse,
+    SubagentsListResponse,
+    TurnStartParams,
+    TurnStartResponse,
+    TurnSteerParams,
+)
+from mistralai_vibe_local_harness.session_protocol import (
+    JsonValue,
+    PublicBackgroundProcess,
+)
+from mistralai_vibe_local_harness.vibe._session_api_extensions import (
+    BACKGROUND_PROCESSES_UPDATED,
+    TURN_DETAILS,
+    StreamBatch,
+    VibeExtensionEvent,
+    VibeSessionReadResponse,
+)
+from vibe.app_server._time import iso_from_time_ms, now_ms
+
+_STREAM_ITEM: TypeAdapter[TransportStreamItem] = TypeAdapter(TransportStreamItem)
+_SMALLEST_PAGE = PageRequest(limit=1)
+
+type StartSession = Callable[[], Awaitable[str]]
+"""Start the Session in the target runtime; returns the start's event ID."""
+
+
+class TargetSessionApiTransport:
+    """The Session API of one target Session."""
+
+    def __init__(
+        self,
+        attachment: LocalManagerAttachment,
+        session_id: str,
+        *,
+        start: StartSession | None,
+    ) -> None:
+        """``start`` is set for a new Session; a reopened one is already started."""
+        self._attachment = attachment
+        self._session_id = session_id
+        self._start = start
+        self._start_lock = asyncio.Lock()
+        self._started = asyncio.Event()
+        self._start_event_id = ""
+        self._created_at = now_ms()
+        if start is None:
+            self._started.set()
+        self.active_turn_id: str | None = None
+        # Whether a Turn ever started while this transport was open.
+        self.turned = False
+        # A replayed batch must not revive a Turn that already ended.
+        self._ended_turns: set[str] = set()
+        # Entry IDs (also queue item IDs) of queued prompts not yet started.
+        self._queued_entries: set[str] = set()
+        self._turn_details: dict[str, JsonValue] | None = None
+        # The entry ID of the user message last sent as a Turn's input, which
+        # its model calls answer. Recorded when the start or steer is sent, so
+        # the Turn's first model call has it before its start event arrives.
+        self.message_id: str | None = None
+
+    @property
+    def session_id(self) -> str:
+        return self._session_id
+
+    async def open(self) -> None:
+        """Nothing to open: the manager serves the Session on its first request."""
+
+    async def close(self) -> None:
+        await self._attachment.close()
+
+    async def start_queued_turn(
+        self, params: TurnStartParams, *, entry_id: str
+    ) -> None:
+        """Start the Turn of the queued prompt ``entry_id``.
+
+        The start event may arrive before or after the reply, so the entry is
+        recorded before sending and the Turn after.
+        """
+        self._queued_entries.add(entry_id)
+        try:
+            started = await self.request(
+                "app_server/session/turn/start", params, TurnStartResponse
+            )
+        finally:
+            self._queued_entries.discard(entry_id)
+        self._record_queued_turn(started.turn.id, entry_id)
+
+    async def request[ResultT: SessionModel](
+        self, method: str, params: SessionModel, result_type: type[ResultT]
+    ) -> ResultT:
+        if not self._started.is_set():
+            unstarted = self._unstarted_read(method)
+            if unstarted is not None:
+                if not isinstance(unstarted, result_type):
+                    raise TypeError(f"{method} answers {type(unstarted).__name__}")
+                return unstarted
+            await self._ensure_started()
+        previous_message_id = self.message_id
+        named: str | None = None
+        if (
+            isinstance(params, TurnStartParams | TurnSteerParams)
+            and params.message is not None
+        ):
+            if params.message_entry_id is None:
+                # Named here, as the local runtime names it, so that every
+                # model call of the Turn names the message from the first.
+                params = params.model_copy(update={"message_entry_id": str(uuid4())})
+            named = self.message_id = params.message_entry_id
+        wire = _paged(params).model_dump(mode="json", by_alias=True)
+        try:
+            reply = await self._send(method, wire, type(params), result_type)
+        except Exception:
+            # A refused input started nothing: the running Turn keeps its
+            # message, unless a newer input has named another since.
+            if named is not None and self.message_id == named:
+                self.message_id = previous_message_id
+            raise
+        result = result_type.model_validate(reply)
+        if isinstance(result, SessionReadResponse):
+            self._set_active_turn(result.state.active_turn_id)
+            if isinstance(params, SessionReadParams):
+                result = _without_unasked_pages(result, params)
+            if self._start_event_id and result.last_event_id == self._start_event_id:
+                result = result.model_copy(update={"last_event_id": ""})
+        elif isinstance(result, TurnStartResponse):
+            self._set_active_turn(result.turn.id)
+        return result
+
+    async def _send(
+        self,
+        method: str,
+        wire: dict[str, Any],
+        params_type: type[SessionModel],
+        result_type: type[SessionModel],
+    ) -> dict[str, Any]:
+        """Send ``wire`` as the target's ``params_type``; return the reply as JSON."""
+        target_params = _target_model(params_type)
+        target_result = _target_model(result_type)
+        reply = await self._attachment.request(
+            method, target_params.model_validate(wire), target_result
+        )
+        return reply.model_dump(mode="json", by_alias=True)
+
+    async def read_with_extensions(
+        self, params: SessionReadParams
+    ) -> tuple[SessionReadResponse, VibeSessionReadResponse]:
+        read = await self.request(
+            "app_server/session/read", params, SessionReadResponse
+        )
+        return read, VibeSessionReadResponse(
+            session_id=params.session_id,
+            last_event_id=read.last_event_id or "",
+            extensions={
+                TURN_DETAILS: _by_turn(self._turn_details),
+                BACKGROUND_PROCESSES_UPDATED: _processes(
+                    read.state.background_processes
+                ),
+            },
+        )
+
+    async def stop_background_process(
+        self, process_id: str
+    ) -> BackgroundProcessStopResponse:
+        """Stop one background process; an unstarted Session has none."""
+        if not self._started.is_set():
+            raise _no_process(process_id)
+        return await self.request(
+            "app_server/session/backgroundProcess/stop",
+            BackgroundProcessStopParams(
+                session_id=self._session_id, process_id=process_id
+            ),
+            BackgroundProcessStopResponse,
+        )
+
+    async def read_background_process_output(
+        self, process_id: str, *, after_cursor: str | None
+    ) -> AsyncGenerator[BackgroundProcessOutputChunk]:
+        """Follow one background process's output, as Vibe's models."""
+        if not self._started.is_set():
+            raise _no_process(process_id)
+        chunks = cast(
+            AsyncGenerator[target_procedures.BackgroundProcessOutputChunk],
+            self._attachment.read_background_process_output(
+                target_procedures.BackgroundProcessOutputParams(
+                    session_id=self._session_id,
+                    process_id=process_id,
+                    after_cursor=after_cursor,
+                )
+            ),
+        )
+        async with aclosing(chunks):
+            async for chunk in chunks:
+                yield BackgroundProcessOutputChunk.model_validate(
+                    chunk.model_dump(mode="json", by_alias=True)
+                )
+
+    async def wait_for_active_turn(self) -> None:
+        """Wait for the active Turn, if any, to end (e.g. one resumed on reopen)."""
+        if not self._started.is_set():
+            return
+        read = await self.request(
+            "app_server/session/read",
+            SessionReadParams(session_id=self._session_id),
+            SessionReadResponse,
+        )
+        turn_id = read.state.active_turn_id
+        if turn_id is None:
+            return
+        batches = self.read_stream(
+            EventsReadParams(
+                session_id=self._session_id, after_event_id=read.last_event_id
+            )
+        )
+        async with aclosing(batches):
+            async for _ in batches:
+                if turn_id in self._ended_turns:
+                    return
+
+    async def read_stream(
+        self, params: EventsReadParams
+    ) -> AsyncGenerator[StreamBatch]:
+        """The Session's events after the bookmark, one batch per target batch."""
+        items = cast(AsyncGenerator[TransportStreamItem], self.read_events(params))
+        async with aclosing(items):
+            async for item in items:
+                if isinstance(item, EventBatch):
+                    yield self._batch(item.events)
+                elif isinstance(item, Event):
+                    yield self._batch([item])
+                # Other items are stream markers (start, heartbeat, end).
+
+    async def read_events(
+        self, params: EventsReadParams
+    ) -> AsyncGenerator[TransportStreamItem]:
+        """The Session's stream items after the bookmark, as Vibe's models.
+
+        Before the Session starts, the stream waits and then follows from the start.
+        """
+        if not self._started.is_set():
+            await self._started.wait()
+        if (
+            not params.after_event_id
+            and self._start_event_id
+            and params.session_id == self._session_id
+        ):
+            params = params.model_copy(update={"after_event_id": self._start_event_id})
+        items = cast(
+            AsyncGenerator[target_events.TransportStreamItem],
+            self._attachment.read_events(
+                target_procedures.EventsReadParams.model_validate(
+                    params.model_dump(mode="json", by_alias=True)
+                )
+            ),
+        )
+        async with aclosing(items):
+            async for item in items:
+                yield _STREAM_ITEM.validate_python(
+                    item.model_dump(mode="json", by_alias=True)
+                )
+
+    async def _ensure_started(self) -> None:
+        async with self._start_lock:
+            if self._start is None:
+                return
+            self._start_event_id = await self._start()
+            self._start = None
+            self._started.set()
+
+    def _unstarted_read(self, method: str) -> SessionModel | None:
+        """An empty, waiting answer to a read for an unstarted Session."""
+        match method:
+            case "app_server/session/read":
+                session = Session(
+                    id=self._session_id,
+                    root_session_id=self._session_id,
+                    status="waiting",
+                    created_at=self._created_at,
+                    updated_at=self._created_at,
+                )
+                state = SessionState(session=session, history=Page(), turns=Page())
+                return SessionReadResponse(state=state, last_event_id="")
+            case "app_server/session/history/list":
+                return SessionHistoryListResponse(page=Page())
+            case "app_server/session/turns/list":
+                return SessionTurnsListResponse(page=Page())
+            case "app_server/subagents/list":
+                return SubagentsListResponse()
+            case "app_server/session/callbacks/tree":
+                return CallbacksTreeResponse(session_id=self._session_id, callbacks=[])
+        return None
+
+    def _batch(self, events: Sequence[Event]) -> StreamBatch:
+        """Batch ``events``, with each queued Turn's details just before its start.
+
+        The batch's last event is the next read's bookmark, so it must be a
+        target event.
+        """
+        items: list[Event | VibeExtensionEvent] = []
+        for event in events:
+            payload = event.payload
+            if isinstance(payload, TurnStartedEvent):
+                self._set_active_turn(payload.turn.id)
+                details = self._queued_turn_details(payload)
+                if details is not None:
+                    items.append(
+                        VibeExtensionEvent(
+                            event_id=f"{event.event_id}:{TURN_DETAILS}",
+                            emitted_at=event.emitted_at,
+                            session_id=event.session_id,
+                            type=TURN_DETAILS,
+                            data=details,
+                        )
+                    )
+            elif isinstance(payload, TurnTerminatedEvent):
+                self._ended_turns.add(payload.turn.id)
+                if payload.turn.id == self.active_turn_id:
+                    self.active_turn_id = None
+            elif isinstance(payload, BackgroundProcessesUpdatedEvent):
+                items.append(
+                    VibeExtensionEvent(
+                        event_id=f"{event.event_id}:{BACKGROUND_PROCESSES_UPDATED}",
+                        emitted_at=event.emitted_at,
+                        session_id=event.session_id,
+                        type=BACKGROUND_PROCESSES_UPDATED,
+                        data=_processes(payload.processes),
+                    )
+                )
+            items.append(event)
+        return StreamBatch(events=tuple(items))
+
+    def _set_active_turn(self, turn_id: str | None) -> None:
+        if turn_id in self._ended_turns:
+            return
+        self.active_turn_id = turn_id
+        self.turned = self.turned or turn_id is not None
+
+    def _queued_turn_details(
+        self, event: TurnStartedEvent
+    ) -> dict[str, JsonValue] | None:
+        turn = event.turn
+        latest = self._turn_details
+        if latest is not None and latest["turnId"] == turn.id:
+            return latest
+        entry_id = next(
+            (id_ for id_ in turn.history_entry_ids if id_ in self._queued_entries), None
+        )
+        if entry_id is None:
+            return None
+        return self._record_queued_turn(turn.id, entry_id)
+
+    def _record_queued_turn(self, turn_id: str, entry_id: str) -> dict[str, JsonValue]:
+        latest = self._turn_details
+        if latest is not None and latest["turnId"] == turn_id:
+            return latest
+        self._turn_details = {
+            "turnId": turn_id,
+            "inputEntryId": entry_id,
+            "queueItemId": entry_id,
+            "stopReason": None,
+        }
+        return self._turn_details
+
+
+def _paged(params: SessionModel) -> SessionModel:
+    """``params``, with a read's missing history and Turn pages as the smallest ones."""
+    if not isinstance(params, SessionReadParams):
+        return params
+    return params.model_copy(
+        update={
+            "history": params.history or _SMALLEST_PAGE,
+            "turns": params.turns or _SMALLEST_PAGE,
+        }
+    )
+
+
+def _without_unasked_pages[ReadT: SessionReadResponse](
+    read: ReadT, params: SessionReadParams
+) -> ReadT:
+    """``read`` without the pages ``params`` did not ask for (see ``_paged``)."""
+    update: dict[str, Any] = {}
+    if params.history is None:
+        update["history"] = None
+    if params.turns is None:
+        update["turns"] = None
+    if not update:
+        return read
+    return read.model_copy(update={"state": read.state.model_copy(update=update)})
+
+
+def _target_model(model: type[SessionModel]) -> type[Any]:
+    """The target runtime's model of the same name as ``model``."""
+    try:
+        return getattr(target_procedures, model.__name__)
+    except AttributeError:
+        raise TypeError(f"The target runtime has no {model.__name__}") from None
+
+
+def _processes(processes: Sequence[BackgroundProcess]) -> dict[str, JsonValue]:
+    """The ``vibe.background_processes_updated`` data of ``processes``.
+
+    A process whose status a newer runtime added is left out: clients know only
+    the statuses this build lists, and one such process must not fail the whole
+    read or event batch.
+    """
+    return {
+        "processes": [
+            PublicBackgroundProcess.model_validate({
+                "processId": process.process_id,
+                "command": process.command,
+                "status": process.status,
+                "exitCode": process.exit_code,
+                "createdAt": iso_from_time_ms(process.started_at),
+            }).model_dump(mode="json", by_alias=True)
+            for process in processes
+            if not isinstance(process.status, UnknownValue)
+        ]
+    }
+
+
+def _no_process(process_id: str) -> SessionBackgroundProcessError:
+    return SessionBackgroundProcessError(
+        "process_not_found",
+        f"The Session has no background process {process_id!r}",
+        process_id=process_id,
+    )
+
+
+def _by_turn(details: dict[str, JsonValue] | None) -> dict[str, JsonValue]:
+    if details is None:
+        return {}
+    return {cast(str, details["turnId"]): details}
+
+
+__all__ = ["TargetSessionApiTransport"]

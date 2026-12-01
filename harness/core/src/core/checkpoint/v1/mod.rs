@@ -6,6 +6,7 @@ use crate::core::config::{ContextSettings, HarnessConfig};
 use crate::core::error::RestoreError;
 use crate::core::features::compaction::{CompactionBudgets, EstimateCorrection};
 use crate::core::features::instructions;
+use crate::core::features::usage::CommittedTokenUsage;
 use crate::core::hooks::HookPoint;
 use crate::core::hooks::hook_action_id;
 use crate::core::model_context::ModelContext;
@@ -48,6 +49,14 @@ pub(super) struct CheckpointV1 {
     estimate_correction: f64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     rebuilt_since_reply: bool,
+    /// Absent in checkpoints captured before Core counted committed usage,
+    /// and until a committed call reports usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    committed_token_usage: Option<CommittedTokenUsage>,
+    /// Absent in checkpoints captured before Core counted a Turn's usage, and
+    /// until the current or latest Turn reports usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_token_usage: Option<CommittedTokenUsage>,
     turn: CheckpointTurnState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_finished_turn_id: Option<String>,
@@ -63,11 +72,17 @@ impl CheckpointV1 {
         let (pending_input, notifications) = CheckpointPendingInput::capture(&state.pending_input)?;
         Ok(Self {
             _checkpoint_version: CHECKPOINT_VERSION,
-            context: CheckpointContext::capture(&state.context)?,
+            context: CheckpointContext::capture(
+                &state.context,
+                recorded_turn_input(state),
+                recorded_waiting_context(state),
+            )?,
             compaction_count: state.compaction_count,
             last_reported_context_tokens: state.last_reported_context_tokens,
             estimate_correction: state.estimate_correction.factor(),
             rebuilt_since_reply: state.rebuilt_since_reply,
+            committed_token_usage: state.committed_token_usage,
+            turn_token_usage: state.turn_token_usage,
             turn: CheckpointTurnState::capture(&state.turn)?,
             last_finished_turn_id: state.last_finished_turn_id.clone(),
             pending_input,
@@ -85,14 +100,19 @@ impl CheckpointV1 {
         moved_from: Option<&ContextSettings>,
     ) -> Result<HarnessState, RestoreError> {
         let mut state = crate::core::initial_state(config)?;
-        state.context = self.context.restore(
+        let restored_context = self.context.restore(
             state.config(),
             state.resolved_tools().tool_group_inventory_prompt_section(),
         )?;
+        state.context = restored_context.context;
+        let turn_input = restored_context.turn_input;
+        let waiting_context = restored_context.waiting_context;
         state.compaction_count = self.compaction_count;
         state.last_reported_context_tokens = self.last_reported_context_tokens;
         state.estimate_correction = EstimateCorrection::restore(self.estimate_correction)?;
         state.rebuilt_since_reply = self.rebuilt_since_reply;
+        state.committed_token_usage = self.committed_token_usage;
+        state.turn_token_usage = self.turn_token_usage;
         if let Some(previous) = moved_from {
             crate::core::move_from_settings(&mut state, previous)?;
         }
@@ -112,6 +132,10 @@ impl CheckpointV1 {
                 prompts: &state.config().settings.prompts.compaction,
             },
         )?;
+        let turn_input = turn_input.unwrap_or_else(|| legacy_turn_input(&state));
+        state.context.restore_turn_input(turn_input)?;
+        let waiting_context = waiting_context.unwrap_or_else(|| legacy_waiting_context(&state));
+        state.context.restore_waiting_context(waiting_context)?;
         state.last_finished_turn_id = self.last_finished_turn_id;
         state.pending_input = self
             .pending_input
@@ -131,6 +155,51 @@ impl CheckpointV1 {
         }
         validate_restored_state(&state)?;
         Ok(state)
+    }
+}
+
+/// The running Turn's input as a checkpoint records it: only when a restore would not find it
+/// from the Turn's `delivered_steering`, so that a user's Turn writes what Cores without the
+/// record read. Nothing is recorded when no Turn has committed its input, nor after a
+/// compaction reduced it: no rejected request replaces the input then.
+fn recorded_turn_input(state: &HarnessState) -> Option<Option<usize>> {
+    let delivered_steering = committed_input_steering(state)?;
+    let turn_input = state.context.turn_input();
+    (turn_input != state.context.legacy_turn_input(delivered_steering)).then_some(turn_input)
+}
+
+/// The running Turn's input found from its `delivered_steering`, for a checkpoint without the
+/// record.
+fn legacy_turn_input(state: &HarnessState) -> Option<usize> {
+    state
+        .context
+        .legacy_turn_input(committed_input_steering(state)?)
+}
+
+/// The steering the running Turn delivered after its input, when the Turn has committed its
+/// input and no compaction reduced it.
+fn committed_input_steering(state: &HarnessState) -> Option<u32> {
+    let active = state.active()?;
+    (!active.is_awaiting_pre_agent_hook() && !active.input_reduced)
+        .then_some(active.delivered_steering)
+}
+
+/// Waiting context count to record: only when a restore without the field would infer a different
+/// count from the messages and Turn state.
+fn recorded_waiting_context(state: &HarnessState) -> Option<usize> {
+    let count = state.context.waiting_context_count();
+    (count != legacy_waiting_context(state)).then_some(count)
+}
+
+/// Waiting context count inferred for a checkpoint written without `context.waiting_context`.
+/// A finished or committed-active Turn owns its latest group rather than leaving it waiting.
+fn legacy_waiting_context(state: &HarnessState) -> usize {
+    match &state.turn {
+        TurnState::Idle | TurnState::Compacting { .. } => state.context.legacy_waiting_context(),
+        TurnState::Active(active) if active.is_awaiting_pre_agent_hook() => {
+            state.context.legacy_waiting_context()
+        }
+        TurnState::Active(_) | TurnState::Terminal { .. } => 0,
     }
 }
 
@@ -160,6 +229,15 @@ fn validate_restored_state(state: &HarnessState) -> Result<(), String> {
         )
     {
         return Err("active checkpoint must contain model context".to_string());
+    }
+    if state
+        .active()
+        .is_some_and(|active| !active.is_awaiting_pre_agent_hook())
+        && state.context.waiting_context_count() > 0
+    {
+        return Err(
+            "active checkpoint after pre-agent hook cannot have waiting context".to_string(),
+        );
     }
     if state.pending_input.has_steering()
         && state

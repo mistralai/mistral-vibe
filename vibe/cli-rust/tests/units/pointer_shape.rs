@@ -29,18 +29,18 @@ fn hovering(at: (u16, u16)) -> Shape {
 }
 
 #[test]
-fn hovering_an_expandable_entry_asks_for_the_hand() {
-    assert_eq!(hovering((COLUMN, ENTRY_TOP + 1)), Shape::Pointer);
-}
-
-#[test]
-fn hovering_plain_transcript_keeps_the_arrow() {
-    assert_eq!(hovering((COLUMN, ENTRY_BOTTOM + 2)), Shape::Default);
-}
-
-#[test]
-fn hovering_the_composer_asks_for_the_beam() {
-    assert_eq!(hovering((COLUMN, 11)), Shape::Text);
+fn hovering_picks_the_hand_the_arrow_or_the_beam() {
+    for (case, at, want) in [
+        ("expandable entry", (COLUMN, ENTRY_TOP + 1), Shape::Pointer),
+        (
+            "plain transcript",
+            (COLUMN, ENTRY_BOTTOM + 2),
+            Shape::Default,
+        ),
+        ("composer", (COLUMN, 11), Shape::Text),
+    ] {
+        assert_eq!(hovering(at), want, "{case}");
+    }
 }
 
 #[test]

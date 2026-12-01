@@ -7,6 +7,7 @@ from vibe.core.paths._local_config_files import (
     find_local_config_dirs,
 )
 from vibe.core.paths._vibe_home import (
+    AUTH_MECHANISM_FILE,
     CACHE_FILE,
     CONNECTOR_BOOTSTRAP_CACHE_FILE,
     DEFAULT_TOOL_DIR,
@@ -19,6 +20,8 @@ from vibe.core.paths._vibe_home import (
     LOG_FILE,
     MANAGED_CONFIG_CACHE_FILE,
     MODEL_CATALOG_CACHE_FILE,
+    PLUGIN_DATA_DIR,
+    PLUGIN_STAGING_DIR,
     PROJECTS_FILE,
     SCRATCH_DIR,
     SESSION_LOG_DIR,
@@ -36,6 +39,7 @@ from vibe.core.paths.conventions import AGENTS_MD_FILENAME
 __all__ = [
     "AGENTS_HOME",
     "AGENTS_MD_FILENAME",
+    "AUTH_MECHANISM_FILE",
     "CACHE_FILE",
     "CONNECTOR_BOOTSTRAP_CACHE_FILE",
     "DEFAULT_TOOL_DIR",
@@ -48,6 +52,8 @@ __all__ = [
     "LOG_FILE",
     "MANAGED_CONFIG_CACHE_FILE",
     "MODEL_CATALOG_CACHE_FILE",
+    "PLUGIN_DATA_DIR",
+    "PLUGIN_STAGING_DIR",
     "PROJECTS_FILE",
     "SCRATCH_DIR",
     "SESSION_LOG_DIR",

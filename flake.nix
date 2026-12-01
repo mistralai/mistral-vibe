@@ -211,6 +211,10 @@
                       pkgs.cargo
                       pkgs.rustc
                     ];
+                    # This package's fixup shrinks the copied vibe-rs RUNPATH again.
+                    postFixup = (old.postFixup or "") + lib.optionalString pkgs.stdenv.isLinux ''
+                      find $out -path '*/vibe/_bin/vibe-rs' -exec patchelf --add-rpath ${audioLibPath} {} \;
+                    '';
                   }
                 )
               else
@@ -220,6 +224,13 @@
           pkgs = nixpkgs.legacyPackages.${system};
 
           python = pkgs.python314;
+
+          # miniaudio in vibe-rs dlopens ALSA and PulseAudio, which NixOS only finds
+          # through the binary's RUNPATH.
+          audioLibPath = lib.makeLibraryPath [
+            pkgs.alsa-lib
+            pkgs.libpulseaudio
+          ];
 
           # Crane builds the Rust CLI (vibe-rs) as its own derivation, so editing
           # its sources does not rebuild the Python wheel, and vice versa.
@@ -247,18 +258,10 @@
             cargoVendorDir = craneLib.vendorCargoDeps {
               cargoLock = ./vibe/cli-rust/Cargo.lock;
             };
-            # The default `voice` feature pulls in cpal: its Linux backend links
-            # ALSA via pkg-config, and its macOS backend (coreaudio-sys) runs
-            # bindgen, which needs libclang. The darwin stdenv SDK resolves the
-            # CoreAudio framework on its own.
-            buildInputs = lib.optionals pkgs.stdenv.isLinux [ pkgs.alsa-lib ];
-            nativeBuildInputs = [
-              pkgs.pkg-config
-              pkgs.libclang
-            ];
-            env = {
-              LIBCLANG_PATH = "${lib.getLib pkgs.libclang}/lib";
-            };
+            # The default `voice` feature compiles the vendored miniaudio, which
+            # loads ALSA at runtime on Linux. The darwin stdenv SDK resolves the
+            # CoreAudio frameworks on its own.
+            nativeBuildInputs = [ pkgs.pkg-config ];
             cargoExtraArgs = "--locked";
             # The wheel only bundles the binary; tests run in CI, not here.
             doCheck = false;
@@ -381,16 +384,16 @@
                   pkgs.clippy
                   pkgs.rustfmt
                   pkgs.cargo-nextest
-                  # Same native inputs as rustCli.
                   pkgs.pkg-config
+                  # The harness's bindgen needs libclang.
                   pkgs.libclang
-                ]
-                ++ lib.optionals pkgs.stdenv.isLinux [
-                  pkgs.alsa-lib
                 ];
 
-                env = {
-                  inherit (rustCli) LIBCLANG_PATH;
+                env = lib.optionalAttrs pkgs.stdenv.isLinux {
+                  # Binaries built in this shell carry the audio libraries in their RUNPATH.
+                  RUSTFLAGS = "-C link-arg=-Wl,-rpath,${audioLibPath}";
+                } // {
+                  LIBCLANG_PATH = "${lib.getLib pkgs.libclang}/lib";
                   # Don't create venv using uv
                   UV_NO_SYNC = "1";
 

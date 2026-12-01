@@ -22,6 +22,7 @@ from pydantic import (
 
 from vibe.app_server._connection_protocol import (
     CallbackKind as CallbackKind,
+    CliAuthMechanism as CliAuthMechanism,
     ClientAccount as ClientAccount,
     ClientCapabilities as ClientCapabilities,
     ClientInfo as ClientInfo,
@@ -53,6 +54,7 @@ from vibe.app_server.models import (
     AgentStatsSnapshot,
     AgentSummary,
     ApprovalPolicySummary,
+    CallbackOutput,
     ConfigIssue,
     ConnectorCounts,
     ContentBlock,
@@ -80,6 +82,7 @@ from vibe.app_server.models import (
     PublicHistoryEntry,
     PublicRetryCategory,
     PublicSession,
+    PublicSessionProject,
     PublicSessionState,
     PublicTurn,
     PublicTurnQueue,
@@ -158,6 +161,9 @@ SERVER_METHODS: tuple[str, ...] = (
     "goal/clear",
     "goal/get",
     "goal/set",
+    "hooks/delete",
+    "hooks/list",
+    "hooks/save",
     "loops/clear",
     "loops/create",
     "loops/delete",
@@ -181,15 +187,14 @@ SERVER_METHODS: tuple[str, ...] = (
     "plugin/info",
     "plugin/reload",
     "platformCredentials/headers",
+    "plugins/local/details",
     "plugins/local/list",
     "plugins/local/setEnabled",
     "plugins/read",
     "plugin_catalog/read",
     "providerAuth/read",
     "projectLinks/inspectRoot",
-    "projectLinks/list",
     "projectLinks/resolveRoot",
-    "projectLinks/save",
     "projectLinks/unlink",
     "projects/create",
     "projects/link",
@@ -228,6 +233,8 @@ SERVER_METHODS: tuple[str, ...] = (
     "session/mcpApp/callTool",
     "session/mcpApp/readResource",
     "session/move",
+    "session/pendingCallback/answer",
+    "session/pendingCallbacks/read",
     "session/pin",
     "session/archive",
     "session/read",
@@ -241,12 +248,18 @@ SERVER_METHODS: tuple[str, ...] = (
     "session/settings/update",
     "session/shellCommand",
     "session/start",
+    "session/states/subscribe",
     "session/stop",
+    "session/stored/subscribe",
     "session/subagents/interrupt",
     "session/subagents/read",
     "session/subagents/wait",
+    "session/suggestPrompt",
     "session/title/update",
     "session/turns/list",
+    "session/turnsInFlight/interrupt",
+    "session/turnsInFlight/read",
+    "session/view",
     "setup/oidc-start",
     "setup/oidc-poll",
     "setup/oidc-cancel",
@@ -615,6 +628,34 @@ class SessionResumeParams(SessionOpenParams):
     """End the turn a stopped process left running in the session, and in its
     subagents, as interrupted, instead of carrying it on: nothing is sent, run
     or asked again."""
+    interrupt_unrecoverable_left_turn: bool = False
+    """As ``interrupt_left_turn``, only when a turn left in the session's tree
+    was already recovered too often, decided as the session opens; otherwise
+    the left turn is carried on. A session already open in the process is
+    judged by the left turn it holds for its owner; one it already carries on
+    is left running. ``interrupt_left_turn`` wins when both are set."""
+    viewing: bool = False
+    """The client opens the session to show it. Unless the client asks more of
+    it than reads, the server releases it once no client has viewed it for a
+    while (see ``session/view`` and ``session/released``)."""
+
+
+class SessionViewParams(ProtocolModel):
+    session_id: str
+    viewing: bool
+    """Whether the client still shows the session."""
+
+
+class SessionReleasedParams(ProtocolModel):
+    """The server found the session unused: the client closes the channel,
+    which saves it and frees its lease, and opens it again when it needs it.
+    """
+
+    session_id: str
+    reason: Literal["not_viewed", "idle"]
+    last_request_id: int | str | None
+    """The last request the server had received on the channel: a client that
+    sent one since keeps the session."""
 
 
 class SessionResumeResponse(EventWatermarkResponse):
@@ -798,6 +839,149 @@ class LeftTurnsInterruptResponse(ProtocolModel):
     turns: list[StoppedLeftTurnEntry] = Field(default_factory=list)
 
 
+class TurnsInFlightReadParams(ProtocolModel):
+    """Every root session of this connection's owner whose turn an app-server
+    process sharing the store runs or will run: held by a client, or carried
+    on by the server.
+    """
+
+
+# ``running``: its turn runs; ``waiting_for_user``: its turn waits on a
+# question or an approval; ``subagent_running``: its own turn ended but a
+# subagent still runs. A turn the server carries on takes its left-turn state.
+TurnInFlightState = Literal[
+    "running",
+    "waiting_for_user",
+    "subagent_running",
+    "waiting_for_lender",
+    "queued",
+    "resuming",
+]
+
+
+class TurnInFlightEntry(ProtocolModel):
+    session_id: str
+    # The session's title, else its preview; None when it has neither.
+    title: str | None
+    # ``client``: a client holds the session open; ``server``: the server
+    # carries it on with no client (``session/leftTurns/read``).
+    holder: Literal["client", "server"]
+    state: TurnInFlightState
+
+
+class UnansweredProcess(ProtocolModel):
+    """Another process of the owner that did not answer: its turns may run."""
+
+    process_id: int
+    reason: Literal["timed_out", "unreachable", "failed"]
+
+
+class TurnsInFlightReadResponse(ProtocolModel):
+    # As ``session/leftTurns/read`` answers it, from the process that resumes
+    # the owner's left turns.
+    status: LeftTurnsStatus
+    sessions: list[TurnInFlightEntry] = Field(default_factory=list)
+    unanswered: list[UnansweredProcess] = Field(default_factory=list)
+
+
+class TurnsInFlightInterruptParams(ProtocolModel):
+    """End every turn ``session/turnsInFlight/read`` lists: a held session's
+    turn and its subagents', and the left turns the server carries on.
+    """
+
+
+class StoppedTurnInFlightEntry(ProtocolModel):
+    session_id: str
+    holder: Literal["client", "server"]
+    # As ``session/leftTurns/interrupt`` answers it; a held session's turn is
+    # ``interrupted``, ``already_ended``, ``still_running`` or ``failed``.
+    outcome: Literal[
+        "interrupted",
+        "ended_before_running",
+        "still_running",
+        "taken_by_client",
+        "already_ended",
+        "failed",
+    ]
+
+
+class TurnsInFlightInterruptResponse(ProtocolModel):
+    status: LeftTurnsStatus
+    sessions: list[StoppedTurnInFlightEntry] = Field(default_factory=list)
+    unanswered: list[UnansweredProcess] = Field(default_factory=list)
+
+
+class PendingCallbacksReadParams(ProtocolModel):
+    """Every open approval and question of the owner's root sessions, in this
+    process and the other multiplexed processes of its Vibe home; not those
+    of a session a host runs (``SessionHosts``), a subagent's, or an archived
+    session's. A root session a local session started is listed, even when
+    that one was a host's: its own starter is local, so no host shows it.
+    """
+
+
+class PendingCallbackEntry(ProtocolModel):
+    session_id: str
+    # The session's title, else its preview; None when it has neither.
+    title: str | None
+    cwd: str | None
+    project: PublicSessionProject | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # As ``callback/call`` delivers it: its choices or questions included.
+    callback: PublicCallbackEntry
+    opened_at: int
+
+
+class PendingCallbacksReadResponse(ProtocolModel):
+    # Oldest first.
+    entries: list[PendingCallbackEntry] = Field(default_factory=list)
+    unanswered: list[UnansweredProcess] = Field(default_factory=list)
+
+
+SESSION_STATES_CHANGED_METHOD: Final = "session/states/changed"
+
+
+class SessionStatesChangedParams(ProtocolModel):
+    """Sent to a client that declared ``sessionStates``: the status or the
+    open callbacks of one of its owner's root sessions changed, in this
+    process or another multiplexed one. It carries nothing; the client reads
+    again what it shows of them.
+    """
+
+
+class SessionStatesSubscribeParams(ProtocolModel):
+    """Toggle ``session/states/changed`` notifications on an initialized channel."""
+
+    enabled: bool = True
+
+
+class PendingCallbackAnswerParams(ProtocolModel):
+    """Answer a callback ``session/pendingCallbacks/read`` lists, as
+    ``callback/result`` answers it.
+    """
+
+    session_id: str
+    callback_id: str
+    kind: Literal["approval", "user_input"]
+    output: CallbackOutput
+
+
+# ``not_open``: answered elsewhere, or its turn ended. ``not_listed``: the
+# list leaves it out. ``session_not_here``: no session of the owner this
+# process holds; ask the process that runs it.
+type PendingCallbackRefusal = Literal[
+    "not_open", "not_listed", "kind_mismatch", "invalid_output", "session_not_here"
+]
+
+
+class PendingCallbackAnswerResponse(ProtocolModel):
+    answered: bool
+    reason: PendingCallbackRefusal | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
 class SessionSubagentsReadParams(ProtocolModel):
     """Experimental: what each subagent of the session did, in spawn order.
 
@@ -885,9 +1069,57 @@ class SessionListParams(ProtocolModel):
     # Only the root sessions an app server that stopped or died left with a
     # turn running: a client resumes them so the turn carries on.
     interrupted: bool = Field(default=False, exclude_if=lambda value: not value)
+    # Only the sessions whose project, as listed (a stamp, else the local
+    # project whose folder holds them), is one of these.
+    projects: list[PublicSessionProject] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # Only the sessions no local project claims: in none, unstamped outside
+    # every project's folders, or stamped with a project gone from this
+    # machine or a cloud backing another account made.
+    projectless: bool = Field(default=False, exclude_if=lambda value: not value)
+    # The signed-in account, for ``projectless``: a cloud backing another
+    # account made claims no session. None lets every backing claim.
+    account: LocalProjectCloudOwner | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # Only the sessions that run in a folder.
+    has_cwd: bool = Field(default=False, exclude_if=lambda value: not value)
+    # ``True`` keeps only the sessions the user has not seen.
+    unseen: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    # Leaves these sessions out, for a client that lists them from its own
+    # live copies instead.
+    exclude_session_ids: list[str] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # Only the sessions one of these sessions started.
+    started_by: list[str] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # Only the sessions whose folder is one of these or inside one, both
+    # compared with links resolved.
+    using_folders: list[str] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    order: SessionListOrder = Field(
+        default="updated", exclude_if=lambda value: value == "updated"
+    )
+    # Only the root sessions with scheduled loops that no process holds open,
+    # stamped with the listing connection's owner: the server reopens them
+    # after a restart so their loops go on.
+    scheduled_loops: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
-type SessionListInclude = Literal["pullRequests"]
+# Newest first by: ``updated`` the last change; ``bumped`` the last user turn,
+# then creation; ``pinned`` the pin, unpinned sessions last.
+type SessionListOrder = Literal["updated", "bumped", "pinned"]
+# ``data.reason`` of the ``invalid_params`` error a ``session/list`` cursor gets
+# when it walks another order, or cannot be read.
+type SessionListCursorRefusal = Literal["cursor_mismatch", "cursor_invalid"]
+SESSION_LIST_CURSOR_MISMATCH: Final[SessionListCursorRefusal] = "cursor_mismatch"
+SESSION_LIST_CURSOR_INVALID: Final[SessionListCursorRefusal] = "cursor_invalid"
+# ``total``: how many sessions match the request, over every page.
+type SessionListInclude = Literal["pullRequests", "total"]
 
 
 class SessionListResponse(ProtocolModel):
@@ -897,6 +1129,15 @@ class SessionListResponse(ProtocolModel):
     # By session id, for the page's sessions, only when asked for with
     # `include`; left out of every other answer.
     pull_requests: dict[str, list[PublicSessionArtifact]] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # Only when asked for with `include`.
+    total: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    # For each session `exclude_session_ids` left out that the listing holds,
+    # its listed project, so a client places its own copy as the listing would.
+    # Also a supported lookup of many sessions' projects in one request: the
+    # client leaves them all out and reads this, whatever the page holds.
+    excluded_session_projects: dict[str, PublicSessionProject | None] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 
@@ -933,19 +1174,29 @@ PEER_REFUSAL_PAUSED: Final = "paused"
 
 # `details.reason` of a `start_session` or `send_to_session` tool error a
 # session limit refused.
-type SessionLimitRefusal = Literal["session_depth", "started_sessions", "session_hops"]
+# `reply_pending`: the sending turn owes the target its final message, which
+# reaches it on its own once the turn ends.
+type SessionLimitRefusal = Literal[
+    "session_depth", "started_sessions", "session_hops", "reply_pending"
+]
 SESSION_LIMIT_DEPTH: Final = "session_depth"
 SESSION_LIMIT_STARTED_SESSIONS: Final = "started_sessions"
 SESSION_LIMIT_HOPS: Final = "session_hops"
+SESSION_LIMIT_REPLY_PENDING: Final = "reply_pending"
 
-# `details.reason` of a `send_to_session` tool error: something the send needed
-# could not be reached in time, so nothing was sent. Also `data.reason` of the
-# client's `session/peer/send` refusal once `deliverWithinMs` runs out.
-type PeerSendRefusal = Literal["not_delivered_in_time"]
+# `details.reason` of a session tool error. `not_delivered_in_time`: something
+# a send needed could not be reached in time, so nothing was sent.
+# `session_busy`: another app-server process holds the session and could not
+# be asked; `details.process_id` names it when known.
+type PeerToolRefusal = Literal["not_delivered_in_time", "session_busy"]
 PEER_SEND_NOT_DELIVERED_IN_TIME: Final = "not_delivered_in_time"
+PEER_SESSION_BUSY: Final = "session_busy"
 
 # Whether a message another session sends may start a turn on an idle session.
 type PeerDelivery = Literal["queue", "start_turn"]
+# Spelled out here rather than imported from vibe.core.types: the protocol is
+# the wire contract and must not pull core into the app-server clients.
+type ReplyOutcome = Literal["completed", "failed", "interrupted"]
 
 
 # Why archiving a session left one it started unarchived, with the sessions
@@ -1228,7 +1479,7 @@ class StorageOtherUsage(ProtocolModel):
     bytes: int = 0
 
 
-class StorageArchiveSuggestion(ProtocolModel):
+class StorageSessionSuggestion(ProtocolModel):
     inactive_days: int = 30
     session_ids: list[str] = Field(default_factory=list)
     # Unmeasured worktrees count for nothing in it.
@@ -1243,6 +1494,10 @@ class StorageLeftoverFolder(ProtocolModel):
     id: str
     path: str
     bytes: int = 0
+    # A cleanup answered ``too_large_to_check`` for it and its top folder has
+    # not changed since: still listed, left out of ``reclaimable_bytes``;
+    # cleaning it again keeps it the same way. False from a server before it.
+    unverified: bool = False
 
 
 class StorageLeftoverCleanup(ProtocolModel):
@@ -1270,13 +1525,13 @@ class StorageUsageSnapshot(ProtocolModel):
     sessions: list[StorageSessionUsage] = Field(default_factory=list)
     worktrees: list[StorageWorktreeUsage] = Field(default_factory=list)
     other: list[StorageOtherUsage] = Field(default_factory=list)
-    archive_suggestion: StorageArchiveSuggestion = Field(
-        default_factory=StorageArchiveSuggestion
+    archive_suggestion: StorageSessionSuggestion = Field(
+        default_factory=StorageSessionSuggestion
     )
     # Archived sessions idle as long, and what deleting them frees: their
     # histories and each worktree no other session would still use.
-    delete_suggestion: StorageArchiveSuggestion = Field(
-        default_factory=StorageArchiveSuggestion
+    delete_suggestion: StorageSessionSuggestion = Field(
+        default_factory=StorageSessionSuggestion
     )
     leftover_cleanup: StorageLeftoverCleanup = Field(
         default_factory=StorageLeftoverCleanup
@@ -1394,15 +1649,12 @@ class McpAppReadResourceParams(ProtocolModel):
     """Read a resource of an MCP server for its MCP App.
 
     ``server`` is the name a ``PluginMcpAppReference`` or a
-    ``McpServerAppReference`` carries. ``expected_fingerprint`` is the
-    fingerprint of the user's config server the user consented to; a plugin's
-    server ignores it.
+    ``McpServerAppReference`` carries.
     """
 
     session_id: str
     server: str
     uri: str
-    expected_fingerprint: str | None = None
 
 
 class McpAppPluginSource(ProtocolModel):
@@ -1417,17 +1669,13 @@ class McpAppServerSource(ProtocolModel):
     """An MCP server of the user's or the project's Vibe config.
 
     ``fingerprint`` changes when what runs or where it connects changes, and
-    only then, so a host can ask again for a server that now runs other code.
-    ``command`` (a stdio server's command line as configured, without its
-    environment) or ``url`` (an HTTP server's) is what the host shows the user
-    when it asks.
+    only then: a host gives the app an origin of its own per fingerprint, so
+    a server that now runs other code gets none of its former app's storage.
     """
 
     kind: Literal["mcp_server"] = "mcp_server"
     server: str
     fingerprint: str
-    command: str | None = Field(default=None, exclude_if=lambda value: value is None)
-    url: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 type McpAppSource = McpAppPluginSource | McpAppServerSource
@@ -1450,16 +1698,12 @@ class McpAppReadResourceResponse(ProtocolModel):
 
 
 class McpAppCallToolParams(ProtocolModel):
-    """Call a tool of an MCP server for its MCP App.
-
-    ``expected_fingerprint`` is as for ``McpAppReadResourceParams``.
-    """
+    """Call a tool of an MCP server for its MCP App."""
 
     session_id: str
     server: str
     tool_name: str
     arguments: dict[str, JsonValue] = Field(default_factory=dict)
-    expected_fingerprint: str | None = None
 
 
 class McpAppToolResult(ProtocolModel):
@@ -1580,6 +1824,9 @@ class SessionRewindParams(ProtocolModel):
     entry_id: str
     restore_files: bool = False
     inplace: bool = False
+    # Without it, a session whose background processes run refuses the rewind
+    # with a CONFLICT whose data reason is "background_processes_running".
+    stop_background_processes: bool = False
 
 
 class SessionRewindResponse(ProtocolModel):
@@ -2158,6 +2405,22 @@ class ConfigSubscribeParams(ProtocolModel):
     pass
 
 
+class StoredSessionSubscribeParams(ProtocolModel):
+    pass
+
+
+class StoredSessionUpdatedParams(ProtocolModel):
+    """Sent to a connection that called ``session/stored/subscribe`` when its
+    process changed a session in the store, such as another session's tool
+    renaming or archiving it: the client re-reads that session.
+    ``earlier_session_ids`` are the ids it had before a ``/clear``, which a
+    client may still name it by.
+    """
+
+    session_id: str
+    earlier_session_ids: list[str] = Field(default_factory=list)
+
+
 class ConfigChangedParams(ProtocolModel):
     """The config a session opened now would run may have changed: re-read it.
 
@@ -2291,6 +2554,7 @@ type LocalSkillRefusalReason = Literal[
     "not_a_project_folder",
     "unreadable",
     "namespace_collision",
+    "registry_unreachable",
 ]
 
 
@@ -2305,6 +2569,10 @@ class PluginsLocalListParams(ProtocolModel):
     project_root: str | None = None
     # Apply the project's own config layers, as a session trusting it would.
     trust_workspace: bool = False
+    # Without ``project_root``: the linked checkouts to compare with, each
+    # resolved as a session trusting it would. Where one differs from the
+    # default, the plugin's row lists it in ``exceptions``.
+    linked_project_roots: list[str] = Field(default_factory=list)
 
 
 class LocalPluginComponent(ProtocolModel):
@@ -2348,6 +2616,18 @@ class LocalPluginConnector(ProtocolModel):
     tools: list[str] = Field(default_factory=list)
 
 
+type LocalPluginEffective = Literal["on", "off", "clash", "unavailable"]
+
+
+class LocalPluginException(ProtocolModel):
+    """A linked checkout where sessions get the plugin another way."""
+
+    project_root: str
+    effective: LocalPluginEffective
+    # For ``clash``: the plugins on there under the same namespace.
+    collides_with: list[str] = Field(default_factory=list)
+
+
 class LocalPluginStarterPrompt(ProtocolModel):
     # By locale, always with ``en``; None when the plugin is sent with no text
     # of its own (``submit`` is then true).
@@ -2357,6 +2637,13 @@ class LocalPluginStarterPrompt(ProtocolModel):
 
 
 class LocalPluginSummary(ProtocolModel):
+    """A plugin's row. A ``remote`` (library) plugin's row comes from
+    le-chat's list whether downloaded or not, so a download does not change
+    it: its ``version`` is ``plugin.json``'s as le-chat read it (None when not
+    read), ``components`` is empty, and its page reads them with
+    ``plugins/local/details`` (DSK-2542).
+    """
+
     name: str
     display_name: str | None
     description: str
@@ -2365,6 +2652,9 @@ class LocalPluginSummary(ProtocolModel):
     scope: Literal["builtin", "global", "project", "remote"]
     source_format: str
     root: str
+    # Kept for older clients: Vibe Desktop's list no longer reads it (rows
+    # look the same for every plugin), and a plugin's page reads
+    # ``plugins/local/details`` instead. Empty for a ``remote`` plugin.
     components: list[LocalPluginComponent]
     enabled: bool
     # Another config layer decides ``enabled``.
@@ -2376,6 +2666,13 @@ class LocalPluginSummary(ProtocolModel):
     collides_with: list[str] = Field(default_factory=list)
     # The connectors its ``connectors.json`` needs, in its order.
     connectors: list[LocalPluginConnector] = Field(default_factory=list)
+    # What a new session gets where no linked project applies. ``unavailable``:
+    # on, but nothing loads (a library plugin whose package is missing).
+    effective: LocalPluginEffective | None = None
+    # The linked checkouts (``linked_project_roots``) where that differs.
+    exceptions: list[LocalPluginException] = Field(default_factory=list)
+    # A ``project`` plugin listed for one of ``linked_project_roots``: which.
+    project_root: str | None = None
     # Set for a ``remote`` plugin: the AI Registry plugin it was synced from.
     remote: RemoteRegistryPluginRef | None = None
     # ``ai.mistral.vibe/icon.json`` as the plugin ships it; the page validates
@@ -2400,11 +2697,22 @@ class RemoteRegistryPluginRef(ProtocolModel):
     # A sync is downloading its package (it is on, not loaded yet, and has no
     # error) or deleting it (it is off, its package still on this machine).
     pending: Literal["downloading", "removing"] | None = None
+    # How far its download has come, 0 to 1, while ``pending`` is
+    # ``downloading``; None when le-chat did not say the package's size.
+    progress: float | None = None
 
 
 class LocalPluginIssue(ProtocolModel):
     file: str
     message: str
+    # Set for a file inside one of ``linked_project_roots``.
+    project_root: str | None = None
+
+
+class LocalPluginWarning(ProtocolModel):
+    """A linked checkout whose config could not be read: it adds no exception."""
+
+    project_root: str
 
 
 class PluginsLocalListResponse(ProtocolModel):
@@ -2413,6 +2721,7 @@ class PluginsLocalListResponse(ProtocolModel):
     # A library sync of this app server is running: what it will download or
     # remove may not show in ``remote.pending`` until it has read the list.
     remote_syncing: bool = False
+    warnings: list[LocalPluginWarning] = Field(default_factory=list)
 
 
 class PluginsLocalSetEnabledParams(ProtocolModel):
@@ -2430,6 +2739,38 @@ class PluginsLocalSetEnabledResponse(ProtocolModel):
     plugin: LocalPluginSummary
     # The plugins ``turn_off_collisions`` turned off.
     turned_off: list[str] = Field(default_factory=list)
+
+
+class PluginsLocalDetailsParams(ProtocolModel):
+    """A plugin's page: what its package brings (``plugins/local/details``)."""
+
+    name: str
+    # As for ``plugins/local/list``: the project a ``project`` plugin is in.
+    project_root: str | None = None
+    trust_workspace: bool = False
+
+
+class LocalPluginContents(ProtocolModel):
+    """What a plugin's package brings, as Vibe reads it.
+
+    Read from the plugin's folder, or for a library plugin not on this machine
+    from a preview copy of its package by the same reader: the same before and
+    after a download (DSK-2542).
+    """
+
+    # Its ``plugin.json`` ``version`` and ``author``.
+    version: str | None
+    author: str | None = None
+    components: list[LocalPluginComponent]
+    connectors: list[LocalPluginConnector] = Field(default_factory=list)
+    unsupported_parts: list[PluginUnsupportedPart] = Field(default_factory=list)
+
+
+class PluginsLocalDetailsResponse(ProtocolModel):
+    # None when the package could not be read: a library plugin whose preview
+    # could not be downloaded (offline and never opened, or an error). What it
+    # brings is then not known, not nothing.
+    contents: LocalPluginContents | None
 
 
 SkillScopeArg = str
@@ -2874,6 +3215,14 @@ class SessionContextReadResponse(ProtocolModel):
     breakdown: ContextBreakdown
 
 
+class SessionSuggestPromptParams(ProtocolModel):
+    session_id: str
+
+
+class SessionSuggestPromptResponse(ProtocolModel):
+    text: str | None = None
+
+
 class WorkspacePromptPrepareParams(ProtocolModel):
     session_id: str
     message: str
@@ -3131,6 +3480,79 @@ class WorkspaceTrustFoldersResponse(ProtocolModel):
     settings_path: str = ""
 
 
+type HookEventType = Literal[
+    "pre_agent",
+    "pre_llm",
+    "post_llm",
+    "post_agent",
+    "pre_tool",
+    "post_tool",
+    "notification",
+    "session_start",
+    "session_end",
+]
+# Where a hooks file sits: a project's `.vibe/hooks.toml`, the user's, or a plugin's.
+type HookFileScope = Literal["project", "user", "project_plugin", "user_plugin"]
+
+
+class HookEntry(ProtocolModel):
+    """One `[[hooks]]` entry, as `hooks.toml` writes it."""
+
+    name: str
+    type: HookEventType
+    command: str
+    match: str | None = None
+    timeout: float | None = None
+    strict: bool = False
+    description: str | None = None
+
+
+class HookFileView(ProtocolModel):
+    """A hooks file a session in `cwd` reads, and the hooks it declares."""
+
+    scope: HookFileScope
+    path: str
+    exists: bool
+    # Echoed back by `hooks/save` and `hooks/delete`: the file as this answer read it.
+    version: str
+    # False for plugin files, and for a file `/hooks` cannot edit safely.
+    editable: bool
+    # Why the file cannot be edited, or why some of its hooks do not load.
+    problem: str | None = None
+    # The plugin that ships the file, for the plugin scopes.
+    plugin: str | None = None
+    hooks: list[HookEntry] = Field(default_factory=list)
+
+
+class HooksListParams(ProtocolModel):
+    cwd: str | None = None
+
+
+class HooksSaveParams(ProtocolModel):
+    cwd: str | None = None
+    # One of the editable files `hooks/list` returned.
+    path: str = Field(min_length=1)
+    expected_version: str = Field(min_length=1)
+    # The entry to replace; absent adds a new one.
+    original_name: str | None = None
+    hook: HookEntry
+
+
+class HooksDeleteParams(ProtocolModel):
+    cwd: str | None = None
+    path: str = Field(min_length=1)
+    expected_version: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+
+
+class HooksListResponse(ProtocolModel):
+    """Every hooks file a session in `cwd` reads, in the order its hooks run."""
+
+    files: list[HookFileView] = Field(default_factory=list)
+    # The cwd's own hooks file, when the folder is not trusted and Vibe ignores it.
+    untrusted_project_file: str | None = None
+
+
 class SetupProviderView(ProtocolModel):
     """The onboarding surface of a resolved provider.
 
@@ -3165,6 +3587,14 @@ class SetupStatusResponse(ProtocolModel):
     theme: str
     supports_browser_sign_in: bool
     oidc_enabled: bool = Field(default=False, exclude_if=lambda value: not value)
+    # Whether storing a Mistral API key via `setup/store-credential` is allowed
+    # under the current auth mechanism and rollout flag. Populated when
+    # `oidc_enabled` is true (`True` for persisted API-key mode, `False` for
+    # OIDC mode); omitted (`None`) when the rollout flag is off so legacy wire
+    # shapes remain unchanged.
+    allow_mistral_api_key_setup: bool | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     # The server's view of the key: process env (including the loaded dotenv)
     # first, then the keyring — the ``resolve_api_key`` order.
     has_api_key: bool
@@ -3205,6 +3635,11 @@ class SetupStoreCredentialResponse(ProtocolModel):
 
     outcome: Literal["completed", "env_var_error", "save_error"]
     detail: str | None = None
+    # The connection's bound CLI auth mechanism when this call rebound it
+    # (e.g. storing a Mistral API key selects `api_key`); omitted otherwise.
+    cli_auth_mechanism: CliAuthMechanism | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class SetupSubmitChoicesParams(ProtocolModel):
@@ -3221,24 +3656,6 @@ class SetupSubmitChoicesParams(ProtocolModel):
 class SetupSubmitChoicesResponse(ProtocolModel):
     outcome: Literal["completed", "provider_config_error"]
     failures: list[str] = Field(default_factory=list)
-
-
-class ProjectLinksListParams(ProtocolModel):
-    pass
-
-
-class ProjectLinksLocalLink(ProtocolModel):
-    directory_path: str
-    has_commits: bool
-
-
-class ProjectLinksLinkedProject(ProtocolModel):
-    project_id: str
-    local_links: list[ProjectLinksLocalLink]
-
-
-class ProjectLinksListResponse(ProtocolModel):
-    projects: list[ProjectLinksLinkedProject]
 
 
 type ProjectLinksResolveRootRejectReason = Literal[
@@ -3279,6 +3696,7 @@ class ProjectLinksInspectRootParams(ProtocolModel):
 
 
 class ProjectLinksSavedLink(ProtocolModel):
+    # The local project holding the folder, which a cloud project backs.
     project_id: str
     project_name: str
 
@@ -3288,25 +3706,6 @@ class ProjectLinksInspectRootResponse(ProtocolModel):
     reject_reason: ProjectLinksResolveRootRejectReason | None = None
     root: ProjectLinksInspectedDirectory | None = None
     saved_link: ProjectLinksSavedLink | None = None
-    stale_link_cleared: bool
-    stale_link_clear_failed: bool = False
-
-
-class ProjectLinksSaveParams(ProtocolModel):
-    root_path: str = Field(min_length=1)
-    project_id: str = Field(min_length=1)
-    project_name: str = Field(min_length=1)
-    expected_github_repo_url: str | None
-
-
-class ProjectLink(ProtocolModel):
-    project_id: str
-    project_name: str
-    directory_path: str
-
-
-class ProjectLinkMutationResponse(ProtocolModel):
-    link: ProjectLink
 
 
 class ProjectLinksUnlinkParams(ProtocolModel):
@@ -3345,6 +3744,8 @@ class LocalProjectView(ProtocolModel):
     created_at: int
     updated_at: int
     cloud: LocalProjectCloudView | None = None
+    # The projects merged into this one: their sessions follow it.
+    merged_ids: list[str] = Field(default_factory=list)
 
 
 class ProjectsListParams(ProtocolModel):
@@ -3659,6 +4060,9 @@ class TurnEnqueueParams(_TurnQueueInputParams):
     # A session's reply to a turn this one started; the turn it starts sends
     # none back.
     reply: bool = Field(default=False, exclude_if=lambda value: not value)
+    # See `SessionPeerSendParams`.
+    awaiting_answer: bool = Field(default=False, exclude_if=lambda value: not value)
+    report: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @property
     def from_session(self) -> bool:
@@ -3899,26 +4303,20 @@ class SessionSpawnParams(ProtocolModel):
 class SessionSpawnResponse(ProtocolModel):
     session_id: str
     title: str | None = None
-    # The client's own id and address for the session, opaque to the server.
-    client_session_id: str | None = None
+    # The client's address for the session, opaque to the server.
     url: str | None = None
 
 
-SESSION_PEER_LIST_METHOD = "session/peer/list"
-SESSION_PEER_READ_METHOD = "session/peer/read"
-SESSION_PEER_SEND_METHOD = "session/peer/send"
-SESSION_PEER_ARCHIVE_METHOD = "session/peer/archive"
-SESSION_PEER_RESTORE_METHOD = "session/peer/restore"
-SESSION_PEER_RENAME_METHOD = "session/peer/rename"
-SESSION_PEER_MARK_SEEN_METHOD = "session/peer/markSeen"
-"""Server requests asking a client that advertised ``sessionPeers`` about the
-other sessions it hosts in the calling session's project. Each arrives on the
-calling session's own connection, which names the caller; every session id in
-them is the client's."""
-
+# The requests the session tools make about other sessions, which the app
+# server answers itself; every session id in them is the server's.
 type PeerSessionStatus = Literal[
     "working", "idle", "waiting_for_user", "failed", "archived"
 ]
+
+
+# How a listed session relates to the session listing it: one it started
+# (attached or detached), or the one that started it.
+type PeerSessionRelation = Literal["started_by_you", "started_you"]
 
 
 class SessionPeerListParams(ProtocolModel):
@@ -3958,19 +4356,31 @@ class PeerSessionSummary(ProtocolModel):
     updated_at: str | None = Field(default=None, exclude_if=_is_empty)
     cwd: str | None = Field(default=None, exclude_if=_is_empty)
     started_by_session_id: str | None = Field(default=None, exclude_if=_is_empty)
+    # Set by the app server, not the client.
+    relation: PeerSessionRelation | None = Field(default=None, exclude_if=_is_empty)
     queued_messages: int = Field(default=0, exclude_if=_is_empty)
     # The user has not seen its latest activity.
     is_unseen: bool = Field(default=False, exclude_if=_is_empty)
+    pinned_at: str | None = Field(default=None, exclude_if=_is_empty)
     pull_requests: list[PeerPullRequest] = Field(
         default_factory=list, exclude_if=_is_empty
     )
 
 
 class SessionPeerListResponse(ProtocolModel):
+    # Each by the id of the session reached: a /clear may have continued an
+    # asked id under another.
     sessions: list[PeerSessionSummary]
     next_cursor: str | None = None
-    # Asked for by id, but not a session of this project.
+    # Asked for by id, but not a peer in this project: every such id, since
+    # the caller takes any other asked id as resolved.
     not_found: list[str] = Field(default_factory=list)
+    # Asked for by id, and reaching the caller itself, as its id from before a
+    # /clear does.
+    caller_ids: list[str] = Field(default_factory=list, exclude_if=_is_empty)
+    # Asked for by id with `started_by_me`, but not started by the caller. Set
+    # by the app server, not the client.
+    not_started_by_you: list[str] = Field(default_factory=list, exclude_if=_is_empty)
 
 
 class SessionPeerReadParams(ProtocolModel):
@@ -4002,33 +4412,64 @@ class SessionPeerReadResponse(ProtocolModel):
     next_cursor: str | None = None
 
 
+class SessionBotApprovalParams(ProtocolModel):
+    """Server-side only: an approval of a session a Vibebot thread started
+    opened (``pending``) or closed (``settled``); its bot hears it, to show it
+    in the user's inbox and send the answer back.
+    """
+
+    # The session's starter, ``vibebot:<bot workflow id>:<thread id>``.
+    starter_session_id: str = Field(min_length=1)
+    session_id: str = Field(min_length=1)
+    callback_id: str = Field(min_length=1)
+    state: Literal["pending", "settled"]
+    turn_id: str | None = None
+    # ``pending`` only: the tool, its input, and why it asks (smart approve).
+    tool: str | None = None
+    arguments: dict[str, JsonValue] | None = None
+    reason: str | None = None
+
+
+class SessionWaitingForUser(ProtocolModel):
+    kind: Literal["question", "approval"]
+    summary: str
+    tool: str | None = None
+
+
+class SessionPeerWaitingParams(ProtocolModel):
+    """Server-side only: a turn another session is owed a reply for waits on
+    the user. A client gets it as a message that owes nothing back.
+    """
+
+    target_session_id: str = Field(min_length=1)
+    sender: SessionMessageSender
+    turn_id: str = Field(min_length=1)
+    waiting: SessionWaitingForUser
+    hops: int = Field(ge=1)
+    idempotency_key: str = Field(min_length=1)
+
+
 class SessionPeerSendParams(ProtocolModel):
     target_session_id: str = Field(min_length=1)
     text: str = Field(min_length=1)
     # Stable across replays of one tool call.
     idempotency_key: str = Field(min_length=1)
-    # The calling session, by this server's id; the client queues the message
-    # with it as `sender`, in its own ids.
+    # The calling session, queued with the message as its `sender`.
     sender: SessionMessageSender
     # `queue` never starts a turn on an idle target: the message waits for its
-    # next one. The client forwards both on `session/turn/enqueue`.
+    # next one. Both go on as `session/turn/enqueue` has them.
     delivery: PeerDelivery = "start_turn"
     # Session messages and starts in a row since a user wrote, this one
     # included; the server refuses a send or start past its limit.
     hops: int = Field(default=1, ge=1, exclude_if=lambda value: value == 1)
-    # The client hands the message to the target within this many ms of
-    # receiving the request, or sends nothing and refuses with
-    # `PEER_SEND_NOT_DELIVERED_IN_TIME`. Shorter than the server's own wait.
-    deliver_within_ms: int | None = Field(default=None, ge=1)
-    # Sent by the server when a turn this session started there ends; the
-    # client forwards it on `session/turn/enqueue`.
+    # Sent by the server when a turn this session started there ends.
     reply: bool = Field(default=False, exclude_if=lambda value: not value)
-    # The ended turn a reply is for. Server-side only: a Vibebot session's
-    # turn end carries it to the bot's workflow; it never goes to the client.
-    reply_turn_id: str | None = Field(default=None, exclude=True)
-    # The bot thread a Vibebot session names, by handle or id. Server-side
-    # only: its bot resolves it; it never goes to the client.
-    bot_to: str | None = Field(default=None, exclude=True)
+    # A reply that asks a question the target must answer before this session
+    # can go on.
+    awaiting_answer: bool = Field(default=False, exclude_if=lambda value: not value)
+    # A message to the session that started this one, outside a turn it is
+    # owed: the turn it starts there owes no reply back.
+    report: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class SessionPeerSendResponse(ProtocolModel):
@@ -4043,6 +4484,10 @@ class SessionPeerSendResponse(ProtocolModel):
 
 class SessionPeerArchiveParams(ProtocolModel):
     session_ids: list[str] = Field(min_length=1)
+    # The sessions these started go with them, as with the user's own archive.
+    include_started_sessions: bool = Field(
+        default=False, exclude_if=lambda value: not value
+    )
 
 
 class PeerSessionArchived(ProtocolModel):
@@ -4143,6 +4588,27 @@ class PeerSessionNotMarkedSeen(ProtocolModel):
 class SessionPeerMarkSeenResponse(ProtocolModel):
     marked: list[PeerSessionMarkedSeen]
     failed: list[PeerSessionNotMarkedSeen] = Field(default_factory=list)
+
+
+class SessionPeerPinParams(ProtocolModel):
+    session_ids: list[str] = Field(min_length=1)
+    pinned: bool
+
+
+class PeerSessionPinned(ProtocolModel):
+    session_id: str
+    title: str | None = Field(default=None, exclude_if=_is_empty)
+    pinned_at: str | None = None
+
+
+class PeerSessionNotPinned(ProtocolModel):
+    session_id: str
+    error: str
+
+
+class SessionPeerPinResponse(ProtocolModel):
+    sessions: list[PeerSessionPinned]
+    failed: list[PeerSessionNotPinned] = Field(default_factory=list)
 
 
 class CallbackResultError(ProtocolModel):

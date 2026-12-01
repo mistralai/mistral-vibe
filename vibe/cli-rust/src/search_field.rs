@@ -170,7 +170,7 @@ pub fn hints(focused: bool, filtered: bool, list: &[Hint]) -> Vec<Hint> {
         .collect()
 }
 
-/// Keys the focused field consumes as text: letters, `/`, Space and Backspace.
+/// Keys the focused field consumes: letters, `/`, Space, Backspace and Ctrl+F, which moves its caret.
 fn types_into_field(name: &str) -> bool {
-    name.chars().count() == 1 || name == key::BACKSPACE || name == key::SPACE
+    name.chars().count() == 1 || [key::BACKSPACE, key::SPACE, key::CTRL_F].contains(&name)
 }

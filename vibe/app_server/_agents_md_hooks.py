@@ -56,6 +56,7 @@ from mistralai_vibe_local_harness.vibe import (
     HookContext,
     HookHandlers,
     PostToolCallHookHandler,
+    SessionWorkspace,
     sandbox_path,
 )
 from vibe.app_server._worktree_session import session_harness_files
@@ -95,11 +96,16 @@ def _passthrough(tool_result: RustToolResult) -> RustPostToolCallHookResult:
     )
 
 
+def access_roots_for(workspace: SessionWorkspace) -> tuple[Path, ...]:
+    """The access roots registered for exactly ``workspace``."""
+    return _ACCESS_ROOTS.get((workspace.cwd, tuple(workspace.roots)), ())
+
+
 def _session_files(
     harness_files: HarnessFilesManager, context: HookContext
 ) -> HarnessFilesManager:
     workspace = context.config.workspace
-    access = _ACCESS_ROOTS.get((workspace.cwd, tuple(workspace.roots)), ())
+    access = access_roots_for(workspace)
     return session_harness_files(
         harness_files,
         workspace.cwd,

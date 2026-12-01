@@ -5,9 +5,8 @@ import threading
 import tomllib
 from typing import Any, Protocol
 
-import tomli_w
-
 from vibe.observability.logging import logger
+from vibe.utils.toml_writer import dump_toml
 from vibe.utils.vibe_home import get_vibe_home
 
 __all__ = ["CacheStore", "FileSystemCacheStore", "InMemoryCacheStore"]
@@ -61,7 +60,7 @@ class FileSystemCacheStore:
             try:
                 self._cache_path.parent.mkdir(parents=True, exist_ok=True)
                 with self._cache_path.open("wb") as f:
-                    tomli_w.dump(existing, f)
+                    dump_toml(existing, f)
             except OSError:
                 logger.debug(
                     "Failed to write cache file %s", self._cache_path, exc_info=True

@@ -25,7 +25,7 @@ pub(super) fn draw(app: &mut App, f: &mut Frame, body: Rect) {
     let Some(form) = app.loops.form.as_mut() else {
         return;
     };
-    let muted = theme::muted_style().bg(theme::background());
+    let muted = theme::on_bg::muted();
     let focused_field = form.focused_field();
     form.areas.clear();
     let mut y = body.y;
@@ -98,8 +98,8 @@ fn draw_instructions(f: &mut Frame, form: &mut Form, area: Rect, caret: bool) ->
     let top = layout.viewport_top(form.instructions.scroll, INSTRUCTIONS_ROWS);
     let total = usize::from(layout.height());
     let shown = total.min(INSTRUCTIONS_ROWS);
-    let text = theme::text(theme::foreground()).bg(theme::background());
-    let muted = theme::muted_style().bg(theme::background());
+    let text = theme::on_bg::text();
+    let muted = theme::on_bg::muted();
     let caret_style = theme::fixed::input_caret(text);
     for (index, row) in layout.rows().skip(top).take(shown).enumerate() {
         let y = area.y + index as u16;

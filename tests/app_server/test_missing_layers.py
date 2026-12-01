@@ -36,6 +36,7 @@ from vibe.app_server._org_config_service import ORG_CONFIG_POLICY
 from vibe.app_server._process_services import ProcessServices
 import vibe.app_server._runtime as runtime_module
 from vibe.app_server._session_backend_port import SessionBackendHost
+from vibe.app_server._session_hosts import NO_SESSION_HOSTS
 from vibe.app_server.protocol import (
     AgentsListParams,
     AgentsListResponse,
@@ -143,7 +144,7 @@ def _smart_approve_eval() -> EvalResponse:
 
 class _Remote:
     """The three endpoints: answering at once or after a delay, or hanging
-    until released.
+    until released, all of them or only those gated.
     """
 
     def __init__(
@@ -153,12 +154,14 @@ class _Remote:
         *,
         hang: bool = False,
         delays: dict[str, float] | None = None,
+        gated: frozenset[str] = frozenset(),
         org_toml: str = _ORG_TOML,
         eval_response: EvalResponse | None = None,
     ):
         self.hang = hang
         self.eval_response = eval_response or _smart_approve_eval()
         self.delays = delays or {}
+        self.gated = gated
         self.org_toml = org_toml
         # Fails each org config fetch at once, when set.
         self.org_error: str | None = None
@@ -195,7 +198,7 @@ class _Remote:
 
     async def _block(self, source: str) -> bool:
         self.calls[source] += 1
-        if self.hang:
+        if self.hang or source in self.gated:
             await self.release.wait()
         await asyncio.sleep(self.delays.get(source, 0))
         return not self.hang
@@ -676,20 +679,20 @@ async def test_a_slow_org_config_is_not_counted_against_the_other_fetches(
     process_services: ProcessServices,
     org_server: FakeOrgConfigServer,
 ) -> None:
-    # The org config takes most of the read's limit, so the read answers
-    # before GrowthBook and the catalog land. Each lands within its own limit,
-    # so the next read finds them.
-    # Read limit 2 s; GrowthBook and the catalog land at 2.6 s, 0.8 s before
-    # their own limits, which start once the org config is in at 1.4 s. Each
-    # step keeps 0.6 s of slack for a loaded worker.
+    # The org config takes most of the read's limit, and GrowthBook and the
+    # catalog answer only once the read has: the read answers without them.
+    # They go on past its limit, so the next read finds them.
     _set_limits(monkeypatch, 2.0)
     remote = _Remote(
-        monkeypatch, org_server, delays={"org": 1.4, "eval": 1.2, "catalog": 1.2}
+        monkeypatch,
+        org_server,
+        delays={"org": 1.4},
+        gated=frozenset({"eval", "catalog"}),
     )
     handler = _handler(process_services=process_services)
 
     first = (await _read_config(handler)).config
-    await asyncio.sleep(1.2)
+    remote.release.set()
     second = (await _read_config(handler)).config
 
     assert "catalog-model" not in {model.alias for model in first.models}
@@ -846,7 +849,10 @@ class _RecordingHost(HostRequestHandler):
         session_id: str | None = None,
         worktree_trust_store: TrustedFoldersManager | None = None,
         client_info: ClientInfo | None = None,
+        supported_plugin_parts: Any = frozenset(),
+        on_auth_mechanism_selected: Any = None,
     ) -> DispatchResult:
+        del supported_plugin_parts, on_auth_mechanism_selected
         self.dispatched.append((method, session_id, client_info))
         return DispatchResult(EmptyResponse())
 
@@ -865,6 +871,7 @@ async def test_the_server_tells_picker_reads_whether_a_session_is_attached(
         platform_credential_lenders=process_services.platform_credential_lenders,
         session_backend_host_factory=lambda _: cast(SessionBackendHost, object()),
         host_handler=host,
+        session_hosts=NO_SESSION_HOSTS,
     )
     server._client_info = _CLIENT
     if attached is not None:

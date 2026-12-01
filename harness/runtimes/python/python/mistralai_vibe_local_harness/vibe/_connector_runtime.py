@@ -30,6 +30,10 @@ from mistralai_vibe_local_harness.vibe._tool_schemas import (
 
 logger = logging.getLogger(__name__)
 
+# Connectors Mistral hosts behind the gateway: only they receive the session id. The
+# gateway relays request `_meta` to every connector's server, third-party ones included.
+_SESSION_ID_CONNECTOR_ALIASES = frozenset({"mistral_mcp"})
+
 
 class ConnectorRuntime:
     def __init__(
@@ -38,8 +42,10 @@ class ConnectorRuntime:
         *,
         event_sink: ConnectorRuntimeEventSink | None = None,
         claimed_groups: Iterable[str] = (),
+        session_id: str | None = None,
     ) -> None:
         self._gateway = gateway
+        self._session_id = session_id
         self._event_sink = event_sink
         self._claimed_groups = frozenset(claimed_groups)
         self._catalog = ResolvedConnectorCatalog(revision="", connectors=())
@@ -68,6 +74,20 @@ class ConnectorRuntime:
     @property
     def snapshot(self) -> ConnectorRouteSnapshot:
         return self._snapshot
+
+    def _session_id_for(self, raw_connector_id: str) -> str | None:
+        """The session id for a Mistral-hosted connector; None for any other."""
+        if self._session_id is None:
+            return None
+        alias = next(
+            (
+                connector.alias
+                for connector in self._catalog.connectors
+                if connector.raw_id == raw_connector_id
+            ),
+            None,
+        )
+        return self._session_id if alias in _SESSION_ID_CONNECTOR_ALIASES else None
 
     @contextlib.asynccontextmanager
     async def hold_calls(self, *, timeout_s: float) -> AsyncIterator[None]:
@@ -270,6 +290,7 @@ class ConnectorRuntime:
                 raw_connector_id=route.raw_connector_id,
                 remote_tool_name=route.remote_tool_name,
                 arguments=arguments,
+                session_id=self._session_id_for(route.raw_connector_id),
             )
         except asyncio.CancelledError:
             raise

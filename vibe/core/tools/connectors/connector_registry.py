@@ -2,8 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import lru_cache
+import json
 import re
 from typing import Any, ClassVar
+
+from pydantic import ValidationError
 
 from vibe.core.tools.base import BaseTool, BaseToolConfig, BaseToolState
 from vibe.core.tools.remote import MCPTool, MCPToolResult, RemoteTool, _OpenArgs
@@ -104,6 +108,21 @@ def create_connector_proxy_tool_class(
     return ConnectorProxyTool
 
 
+# Sessions share the process's catalog, so each tool class is built once.
+@lru_cache(maxsize=4096)
+def _proxy_tool_class(
+    alias: str, name: str, description: str | None, schema_json: str
+) -> type[BaseTool[_OpenArgs, MCPToolResult, BaseToolConfig, BaseToolState]] | None:
+    remote = _connector_tool_to_remote({
+        "name": name,
+        "description": description,
+        "inputSchema": json.loads(schema_json),
+    })
+    if remote is None:
+        return None
+    return create_connector_proxy_tool_class(connector_alias=alias, remote=remote)
+
+
 class ConnectorRegistry:
     """Connector proxy tools for the catalog the app server resolved.
 
@@ -177,14 +196,16 @@ class ConnectorRegistry:
     ) -> dict[str, type[BaseTool]]:
         tools_map: dict[str, type[BaseTool]] = {}
         for tool in raw_tools:
-            remote = _connector_tool_to_remote(tool)
-            if remote is None:
-                continue
             try:
-                proxy_cls = create_connector_proxy_tool_class(
-                    connector_alias=alias, remote=remote
+                proxy_cls = _proxy_tool_class(
+                    alias,
+                    tool.get("name") or "",
+                    tool.get("description"),
+                    json.dumps(tool.get("inputSchema")),
                 )
-                tools_map[proxy_cls.get_name()] = proxy_cls
+            except ValidationError:
+                # As on main, where validation ran outside this guard: a malformed catalog fails the build.
+                raise
             except Exception:
                 logger.warning(
                     "Failed to register connector tool %s for %s",
@@ -192,6 +213,9 @@ class ConnectorRegistry:
                     name,
                     exc_info=True,
                 )
+                continue
+            if proxy_cls is not None:
+                tools_map[proxy_cls.get_name()] = proxy_cls
         return tools_map
 
     @property

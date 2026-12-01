@@ -17,15 +17,13 @@ jobs:
         id: set-matrix
         run: |
           # One wheel per OS/arch (the bundled vibe-rs makes it platform-specific); Linux uses digest-pinned manylinux_2_28 containers.
-          # cargo_flags: Linux builds without voice (cpal needs ALSA/libasound,
-          # absent from manylinux); macOS/Windows use CoreAudio/WASAPI, so voice ships.
           matrix='{
             "include": [
-              {"runner": "ubuntu-22.04", "os": "linux", "arch": "x86_64", "container": "quay.io/pypa/manylinux_2_28_x86_64@sha256:65140ef21cef92d0c13d001708afd7d304d7a154f7120d039df99dac708f3ffb", "cargo_flags": "--no-default-features"},
-              {"runner": "ubuntu-22.04-arm", "os": "linux", "arch": "aarch64", "container": "quay.io/pypa/manylinux_2_28_aarch64@sha256:360bf4ec4349372e9bcfb123bf11bcc4f085072bfa4f3b946d98f5a28f9c03b0", "cargo_flags": "--no-default-features"},
-              {"runner": "macos-15-intel", "os": "darwin", "arch": "x86_64", "cargo_flags": ""},
-              {"runner": "macos-15", "os": "darwin", "arch": "aarch64", "cargo_flags": ""},
-              {"runner": "windows-2022", "os": "windows", "arch": "x86_64", "cargo_flags": ""}
+              {"runner": "ubuntu-22.04", "os": "linux", "arch": "x86_64", "container": "quay.io/pypa/manylinux_2_28_x86_64@sha256:65140ef21cef92d0c13d001708afd7d304d7a154f7120d039df99dac708f3ffb"},
+              {"runner": "ubuntu-22.04-arm", "os": "linux", "arch": "aarch64", "container": "quay.io/pypa/manylinux_2_28_aarch64@sha256:360bf4ec4349372e9bcfb123bf11bcc4f085072bfa4f3b946d98f5a28f9c03b0"},
+              {"runner": "macos-15-intel", "os": "darwin", "arch": "x86_64"},
+              {"runner": "macos-15", "os": "darwin", "arch": "aarch64"},
+              {"runner": "windows-2022", "os": "windows", "arch": "x86_64"}
             ]
           }'
           echo "matrix=$(echo $matrix | jq -c .)" >> $GITHUB_OUTPUT
@@ -41,9 +39,6 @@ jobs:
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container || '' }}
     env:
-      # Per-matrix: empty for macOS/Windows (voice on), --no-default-features
-      # for Linux (voice off). See the matrix comment in the configure job.
-      CARGO_BUILD_FLAGS: ${{ matrix.cargo_flags }}
       # macOS only: tag wheels macosx_11_0 (ignored on Linux/Windows) so they
       # install on macOS 11+ instead of only the runner's OS version.
       MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -150,12 +145,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runner: macos-15, cargo_flags: "" }
-          # Voice needs ALSA headers on Linux, like the published Linux wheels.
-          - { runner: ubuntu-22.04, cargo_flags: "--no-default-features" }
+          - { runner: macos-15 }
+          - { runner: ubuntu-22.04 }
     runs-on: ${{ matrix.runner }}
-    env:
-      CARGO_BUILD_FLAGS: ${{ matrix.cargo_flags }}
 
     steps:
       - name: Checkout repository

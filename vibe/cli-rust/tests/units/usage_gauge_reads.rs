@@ -73,41 +73,34 @@ fn an_answer_for_a_superseded_ask_is_dropped() {
 }
 
 #[test]
-fn a_re_read_without_a_budget_keeps_the_last_known_usage() {
-    let mut app = on("mistral-medium-3.5[medium]");
-    app.whoami.store(
-        "mistral-medium-3.5".into(),
-        reads(json!({ "usagePercentage": 40.0 })),
-    );
+fn a_re_read_replaces_the_usage_only_when_it_carries_a_budget() {
+    for (case, stored, reread) in [
+        ("without a budget keeps it", 40.0, Some(reads(Value::Null))),
+        (
+            "with a budget replaces it",
+            10.0,
+            Some(reads(json!({ "usagePercentage": 40.0 }))),
+        ),
+        ("a failed re-read keeps it and its ask", 40.0, None),
+    ] {
+        let mut app = on("mistral-medium-3.5[medium]");
+        app.whoami.store(
+            "mistral-medium-3.5".into(),
+            reads(json!({ "usagePercentage": stored })),
+        );
 
-    usage_gauge::apply(
-        &mut app,
-        AccountRead {
-            model: "mistral-medium-3.5".into(),
-            reads: Some(reads(Value::Null)),
-        },
-    );
+        let model = "mistral-medium-3.5".into();
+        usage_gauge::apply(
+            &mut app,
+            AccountRead {
+                model,
+                reads: reread,
+            },
+        );
 
-    assert_eq!(usage_gauge::footer_usage(&app), forty());
-}
-
-#[test]
-fn a_re_read_with_a_budget_replaces_it() {
-    let mut app = on("mistral-medium-3.5[medium]");
-    app.whoami.store(
-        "mistral-medium-3.5".into(),
-        reads(json!({ "usagePercentage": 10.0 })),
-    );
-
-    usage_gauge::apply(
-        &mut app,
-        AccountRead {
-            model: "mistral-medium-3.5".into(),
-            reads: Some(reads(json!({ "usagePercentage": 40.0 }))),
-        },
-    );
-
-    assert_eq!(usage_gauge::footer_usage(&app), forty());
+        assert!(app.whoami.asked_for("mistral-medium-3.5"), "{case}");
+        assert_eq!(usage_gauge::footer_usage(&app), forty(), "{case}");
+    }
 }
 
 #[test]
@@ -138,24 +131,4 @@ fn a_failed_read_for_a_new_model_is_asked_again_after_a_short_delay() {
         app.whoami.hit("mistral-medium-3.5").is_some(),
         "the last reads stay"
     );
-}
-
-#[test]
-fn a_failed_re_read_of_a_read_model_keeps_its_ask() {
-    let mut app = on("mistral-medium-3.5[medium]");
-    app.whoami.store(
-        "mistral-medium-3.5".into(),
-        reads(json!({ "usagePercentage": 40.0 })),
-    );
-
-    usage_gauge::apply(
-        &mut app,
-        AccountRead {
-            model: "mistral-medium-3.5".into(),
-            reads: None,
-        },
-    );
-
-    assert!(app.whoami.asked_for("mistral-medium-3.5"));
-    assert_eq!(usage_gauge::footer_usage(&app), forty());
 }

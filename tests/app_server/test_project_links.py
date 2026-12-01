@@ -8,18 +8,23 @@ import pytest
 
 from vibe.app_server._dispatch import RequestFailure
 from vibe.app_server._host import HostRequestHandler
+from vibe.app_server._local_projects import CloudBacking, LocalProjectStore
+from vibe.app_server._model import ProtocolModel
 from vibe.app_server._process_services import ProcessServices
 import vibe.app_server._project_links as project_links
 from vibe.app_server._project_links import (
+    PROJECT_LINK_METHODS,
     ProjectLinksController,
-    ProjectLinksError,
-    ProjectLinksInvalidRequest,
     _read_inspected_directory,
 )
-from vibe.app_server.protocol import SERVER_METHODS, ProtocolErrorCode
+from vibe.app_server.protocol import (
+    SERVER_METHODS,
+    ProjectLinksDirectoryGit,
+    ProjectLinksInspectedDirectory,
+    ProtocolErrorCode,
+)
 from vibe.core.config.harness_files import HarnessFilesManager
 from vibe.core.git.errors import GitError, GitRepositoryError
-from vibe.core.vibe_code_project.selection import LocalProjectLink, RemoteProjectLink
 
 REPO_URL = "https://github.com/acme/widgets.git"
 REPO_ROOT = Path("/tmp/widgets")
@@ -34,21 +39,21 @@ def controller() -> ProjectLinksController:
     return ProjectLinksController()
 
 
-def _inspected_directory(
-    *, git: SimpleNamespace | None = None, path: Path = REPO_ROOT
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        path=path,
-        name=path.name,
-        git=git
-        if git is not None
-        else SimpleNamespace(
+def _inspected_directory(path: Path = REPO_ROOT) -> ProjectLinksInspectedDirectory:
+    return ProjectLinksInspectedDirectory(
+        directory_path=str(path),
+        directory_name=path.name,
+        git=ProjectLinksDirectoryGit(
             github_repo_url=REPO_URL,
             current_branch="main",
             default_branch="main",
             has_commits=True,
         ),
     )
+
+
+def _wire(response: ProtocolModel) -> dict[str, Any]:
+    return response.model_dump(mode="json")
 
 
 def test_git_inspection_failure_is_not_a_plain_directory(
@@ -62,76 +67,16 @@ def test_git_inspection_failure_is_not_a_plain_directory(
         _read_inspected_directory(tmp_path)
 
 
-class TestList:
-    @pytest.mark.asyncio
-    async def test_lists_metadata_without_api_key(
-        self, controller: ProjectLinksController, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        link = RemoteProjectLink(
-            repo_root=REPO_ROOT,
-            repo_url=REPO_URL,
-            project_id="proj-1",
-            project_name="Widgets",
-        )
-        monkeypatch.setattr(
-            project_links,
-            "VibeProjectsStore",
-            lambda: SimpleNamespace(list_project_links=lambda: [link]),
-        )
-        assert await controller.list_links() == {
-            "projects": [
-                {
-                    "projectId": "proj-1",
-                    "localLinks": [
-                        {"directoryPath": str(REPO_ROOT), "hasCommits": False}
-                    ],
-                }
-            ]
-        }
-
-    @pytest.mark.asyncio
-    async def test_groups_multiple_local_checkouts_by_project(
-        self, controller: ProjectLinksController, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # Multiple links on one project surface all their local checkout paths;
-        # the loopback folds each onto the project's repositories.
-        link_a = RemoteProjectLink(
-            repo_root=Path("/a/widgets"),
-            repo_url=REPO_URL,
-            project_id="p1",
-            project_name="Widgets",
-        )
-        link_b = RemoteProjectLink(
-            repo_root=Path("/b/widgets"),
-            repo_url=REPO_URL,
-            project_id="p1",
-            project_name="Widgets",
-        )
-        monkeypatch.setattr(
-            project_links,
-            "VibeProjectsStore",
-            lambda: SimpleNamespace(list_project_links=lambda: [link_a, link_b]),
-        )
-        result = await controller.list_links()
-        assert result["projects"][0] == {
-            "projectId": "p1",
-            "localLinks": [
-                {"directoryPath": "/a/widgets", "hasCommits": False},
-                {"directoryPath": "/b/widgets", "hasCommits": False},
-            ],
-        }
-
-
 class TestResolveRoot:
     @pytest.mark.asyncio
     async def test_eligible_root(
         self, controller: ProjectLinksController, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        async def _inspect(root_path: Path) -> SimpleNamespace:
+        async def _inspect(root_path: Path) -> ProjectLinksInspectedDirectory:
             return _inspected_directory()
 
         monkeypatch.setattr(controller, "_inspect_directory", _inspect)
-        result = await controller.resolve_root(str(REPO_ROOT))
+        result = _wire(await controller.resolve_root(str(REPO_ROOT)))
         assert result["eligible"] is True
         assert result["root"] == {
             "directoryPath": str(REPO_ROOT),
@@ -148,11 +93,13 @@ class TestResolveRoot:
     async def test_plain_directory_is_eligible(
         self, controller: ProjectLinksController, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        async def _inspect(root_path: Path) -> SimpleNamespace:
-            return SimpleNamespace(path=REPO_ROOT, name="widgets", git=None)
+        async def _inspect(root_path: Path) -> ProjectLinksInspectedDirectory:
+            return ProjectLinksInspectedDirectory(
+                directory_path=str(REPO_ROOT), directory_name="widgets", git=None
+            )
 
         monkeypatch.setattr(controller, "_inspect_directory", _inspect)
-        result = await controller.resolve_root(str(REPO_ROOT))
+        result = _wire(await controller.resolve_root(str(REPO_ROOT)))
         assert result == {
             "eligible": True,
             "rejectReason": None,
@@ -167,18 +114,18 @@ class TestResolveRoot:
     async def test_nested_unresolvable(
         self, controller: ProjectLinksController, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        async def _raise(root_path: Path) -> SimpleNamespace:
+        async def _raise(root_path: Path) -> ProjectLinksInspectedDirectory:
             raise GitRepositoryError("some other failure")
 
         monkeypatch.setattr(controller, "_inspect_directory", _raise)
-        result = await controller.resolve_root(str(REPO_ROOT))
+        result = _wire(await controller.resolve_root(str(REPO_ROOT)))
         assert result["rejectReason"] == "nested_unresolvable"
 
     @pytest.mark.asyncio
     async def test_disk_root_is_not_eligible(
         self, controller: ProjectLinksController, tmp_path: Path
     ) -> None:
-        result = await controller.resolve_root(tmp_path.anchor)
+        result = _wire(await controller.resolve_root(tmp_path.anchor))
 
         assert result == {"eligible": False, "rejectReason": "disk_root", "root": None}
 
@@ -195,7 +142,7 @@ class TestInspectRootWithoutGit:
         directory = tmp_path / "notes"
         directory.mkdir()
 
-        result = await controller.inspect_root(str(directory))
+        result = _wire(await controller.inspect_root(str(directory)))
 
         assert result["eligible"] is True
         assert result["rejectReason"] is None
@@ -210,7 +157,7 @@ class TestInspectRootWithoutGit:
         self, controller: ProjectLinksController, tmp_path: Path
     ) -> None:
         # Windows users pick `C:\`; projects/create refuses a disk root.
-        result = await controller.inspect_root(tmp_path.anchor)
+        result = _wire(await controller.inspect_root(tmp_path.anchor))
 
         assert result["eligible"] is False
         assert result["rejectReason"] == "disk_root"
@@ -229,405 +176,216 @@ class TestInspectRootWithoutGit:
         else:
             (checkout / ".git").mkdir()
 
-        result = await controller.inspect_root(str(chosen))
+        result = _wire(await controller.inspect_root(str(chosen)))
 
         assert result["eligible"] is False
         assert result["rejectReason"] == "git_unavailable"
         assert result["root"] is None
 
-    @pytest.mark.asyncio
-    async def test_saving_a_checkout_is_an_invalid_request(
-        self, controller: ProjectLinksController, tmp_path: Path
-    ) -> None:
-        (tmp_path / ".git").mkdir()
-
-        with pytest.raises(ProjectLinksInvalidRequest):
-            await controller.save(
-                str(tmp_path),
-                project_id="p1",
-                project_name="widgets",
-                expected_github_repo_url=None,
-            )
-
 
 class TestInspectRoot:
-    @pytest.mark.asyncio
-    async def test_keeps_local_link_when_directory_gains_github_remote(
-        self, controller: ProjectLinksController, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        async def _inspect(root_path: Path) -> SimpleNamespace:
-            return _inspected_directory()
-
-        saved_link = LocalProjectLink(
-            directory_path=REPO_ROOT,
-            project_id="proj-local",
-            project_name="Local Widgets",
-        )
-        monkeypatch.setattr(controller, "_inspect_directory", _inspect)
-        monkeypatch.setattr(
-            project_links,
-            "VibeProjectsStore",
-            lambda: SimpleNamespace(
-                get_project_link=lambda **kw: saved_link,
-                delete_project_link=lambda **kw: pytest.fail(
-                    "local links are not upgraded or deleted during inspection"
-                ),
-            ),
-        )
-
-        result = await controller.inspect_root(str(REPO_ROOT))
-
-        assert result["savedLink"] == {
-            "projectId": "proj-local",
-            "projectName": "Local Widgets",
-        }
-        assert result["staleLinkCleared"] is False
-
-    @pytest.mark.asyncio
-    async def test_clears_stale_saved_link_when_remote_differs(
-        self, controller: ProjectLinksController, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        async def _inspect(root_path: Path) -> SimpleNamespace:
-            return _inspected_directory()
-
-        stale_link = RemoteProjectLink(
-            repo_root=REPO_ROOT,
-            repo_url="https://github.com/acme/old-widgets.git",
-            project_id="proj-old",
-            project_name="Old Widgets",
-        )
-        deleted: list[Path] = []
-        monkeypatch.setattr(controller, "_inspect_directory", _inspect)
-        monkeypatch.setattr(
-            project_links,
-            "VibeProjectsStore",
-            lambda: SimpleNamespace(
-                get_project_link=lambda **kw: stale_link,
-                delete_project_link=lambda **kw: deleted.append(kw["repo_root"]),
-            ),
-        )
-
-        result = await controller.inspect_root(str(REPO_ROOT))
-
-        assert result["eligible"] is True
-        assert result["savedLink"] is None
-        assert result["staleLinkCleared"] is True
-        assert deleted == [REPO_ROOT]
-
-    @pytest.mark.asyncio
-    async def test_stale_link_delete_failure_keeps_inspection_usable(
-        self, controller: ProjectLinksController, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        async def _inspect(root_path: Path) -> SimpleNamespace:
-            return _inspected_directory()
-
-        stale_link = RemoteProjectLink(
-            repo_root=REPO_ROOT,
-            repo_url="https://github.com/acme/old-widgets.git",
-            project_id="proj-old",
-            project_name="Old Widgets",
-        )
-        captured: list[str] = []
-        monkeypatch.setattr(controller, "_inspect_directory", _inspect)
-        monkeypatch.setattr(
-            project_links,
-            "capture_sentry_exception",
-            lambda exc, **kw: captured.append(str(exc)),
-        )
-        monkeypatch.setattr(
-            project_links,
-            "VibeProjectsStore",
-            lambda: SimpleNamespace(
-                get_project_link=lambda **kw: stale_link,
-                delete_project_link=lambda **kw: (_ for _ in ()).throw(
-                    OSError("store is read-only")
-                ),
-            ),
-        )
-
-        result = await controller.inspect_root(str(REPO_ROOT))
-
-        assert result["eligible"] is True
-        assert result["savedLink"] is None
-        assert result["staleLinkCleared"] is False
-        assert result["staleLinkClearFailed"] is True
-        assert captured == ["store is read-only"]
-
     @pytest.mark.asyncio
     async def test_git_repository_error_subclass_is_nested_unresolvable(
         self, controller: ProjectLinksController, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        async def _raise(root_path: Path) -> SimpleNamespace:
+        async def _raise(root_path: Path) -> ProjectLinksInspectedDirectory:
             raise FutureGitRepositoryError("future git metadata failure")
 
         monkeypatch.setattr(controller, "_inspect_directory", _raise)
-        result = await controller.inspect_root(str(REPO_ROOT))
+        result = _wire(await controller.inspect_root(str(REPO_ROOT)))
         assert result == {
             "eligible": False,
             "rejectReason": "nested_unresolvable",
             "root": None,
             "savedLink": None,
-            "staleLinkCleared": False,
         }
 
 
-class TestMutations:
-    @pytest.mark.asyncio
-    async def test_save_rejects_remote_change_before_persisting(
-        self, controller: ProjectLinksController, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        async def _inspect(root_path: Path) -> SimpleNamespace:
-            return _inspected_directory()
+class TestFolderLinks:
+    @pytest.fixture
+    def store(self, tmp_path: Path) -> LocalProjectStore:
+        return LocalProjectStore(tmp_path / "local_projects.toml")
 
-        monkeypatch.setattr(controller, "_inspect_directory", _inspect)
-        with pytest.raises(ProjectLinksInvalidRequest, match="remote changed"):
-            await controller.save(
-                str(REPO_ROOT),
-                "proj-1",
-                "Widgets",
-                "https://github.com/acme/old-widgets.git",
-            )
+    @pytest.fixture
+    def folder(self, tmp_path: Path) -> Path:
+        folder = tmp_path / "notes"
+        folder.mkdir()
+        return folder.resolve()
 
     @pytest.mark.asyncio
-    async def test_save_rejects_remote_change_after_inspection(
-        self, controller: ProjectLinksController, monkeypatch: pytest.MonkeyPatch
+    async def test_a_backed_project_is_its_folders_saved_link(
+        self, store: LocalProjectStore, folder: Path
     ) -> None:
-        inspections = iter([
-            _inspected_directory(
-                git=SimpleNamespace(
-                    github_repo_url="https://github.com/acme/old-widgets.git",
-                    current_branch="main",
-                    default_branch="main",
-                    has_commits=True,
-                )
-            ),
-            _inspected_directory(),
-        ])
-
-        async def _inspect(root_path: Path) -> SimpleNamespace:
-            return next(inspections)
-
-        monkeypatch.setattr(controller, "_inspect_directory", _inspect)
-        inspected = await controller.inspect_root(str(REPO_ROOT))
-        assert (
-            inspected["root"]["git"]["githubRepoUrl"]
-            == "https://github.com/acme/old-widgets.git"
+        project = store.link_cloud(
+            root_path=folder, cloud_project_id="cloud-1", name="Notes", owner=None
         )
 
-        with pytest.raises(ProjectLinksInvalidRequest, match="remote changed"):
-            await controller.save(
-                str(REPO_ROOT),
-                "proj-1",
-                "Widgets",
-                inspected["root"]["git"]["githubRepoUrl"],
-            )
+        result = _wire(await ProjectLinksController(store).inspect_root(str(folder)))
+
+        # Named by its store id, as the runner names every local project.
+        assert result["savedLink"] == {"projectId": project.id, "projectName": "Notes"}
 
     @pytest.mark.asyncio
-    async def test_unlink_deletes_local_store_without_api_key(
-        self, controller: ProjectLinksController, monkeypatch: pytest.MonkeyPatch
+    async def test_a_local_only_project_has_no_saved_link(
+        self, store: LocalProjectStore, folder: Path
     ) -> None:
-        deleted: list[Path] = []
-        monkeypatch.setattr(
-            project_links,
-            "VibeProjectsStore",
-            lambda: SimpleNamespace(
-                delete_project_link=lambda **kw: deleted.append(kw["repo_root"])
-            ),
-        )
+        store.create(name="Notes", root_path=folder)
 
-        async def _resolve(root_path: str) -> SimpleNamespace:
-            return _inspected_directory()
+        result = _wire(await ProjectLinksController(store).inspect_root(str(folder)))
 
-        monkeypatch.setattr(controller, "_resolve_inspection_root", _resolve)
-        result = await controller.unlink(str(REPO_ROOT))
-        assert result == {"unlinked": True}
-        assert deleted == [REPO_ROOT]
+        assert result["savedLink"] is None
 
     @pytest.mark.asyncio
-    async def test_unlink_delete_failure_is_non_fatal(
-        self, controller: ProjectLinksController, monkeypatch: pytest.MonkeyPatch
+    async def test_a_retired_backing_is_no_saved_link(
+        self, store: LocalProjectStore, folder: Path
     ) -> None:
-        captured: list[str] = []
-        monkeypatch.setattr(
-            project_links,
-            "capture_sentry_exception",
-            lambda exc, **kw: captured.append(str(exc)),
+        store.link_cloud(
+            root_path=folder, cloud_project_id="cloud-1", name="Notes", owner=None
         )
-        monkeypatch.setattr(
-            project_links,
-            "VibeProjectsStore",
-            lambda: SimpleNamespace(
-                delete_project_link=lambda **kw: (_ for _ in ()).throw(
-                    OSError("store is read-only")
-                )
-            ),
+        store.retire_cloud("cloud-1")
+
+        result = _wire(await ProjectLinksController(store).inspect_root(str(folder)))
+
+        assert result["savedLink"] is None
+
+    @pytest.mark.asyncio
+    async def test_unlink_keeps_the_project_local(
+        self, store: LocalProjectStore, folder: Path
+    ) -> None:
+        linked = store.link_cloud(
+            root_path=folder, cloud_project_id="cloud-1", name="Notes", owner=None
         )
 
-        async def _resolve(root_path: str) -> SimpleNamespace:
-            return _inspected_directory()
-
-        monkeypatch.setattr(controller, "_resolve_inspection_root", _resolve)
-
-        result = await controller.unlink(str(REPO_ROOT))
+        result = _wire(await ProjectLinksController(store).unlink(str(folder)))
 
         assert result == {"unlinked": True}
-        assert captured == ["store is read-only"]
+        [project] = store.list_projects()
+        assert (project.id, project.cloud) == (linked.id, None)
 
     @pytest.mark.asyncio
-    async def test_unlink_stale_root_clears_by_ancestor(
-        self,
-        controller: ProjectLinksController,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Path,
+    async def test_unlink_finds_a_folder_that_is_gone(
+        self, store: LocalProjectStore, folder: Path
     ) -> None:
-        # A checkout that moved/was deleted no longer resolves as a git repo.
-        # Links are keyed on the git-resolved root, which may be an ancestor of
-        # the chosen path — unlink must still find and clear the stored link
-        # (and must not report success while leaving it behind).
-        root = (tmp_path / "widgets").resolve()
-        chosen_subdir = root / "packages" / "app"
-        deleted: list[Path] = []
-        stored = RemoteProjectLink(
-            repo_root=root, repo_url=REPO_URL, project_id="p1", project_name="P1"
+        store.link_cloud(
+            root_path=folder, cloud_project_id="cloud-1", name="Notes", owner=None
         )
-        monkeypatch.setattr(
-            project_links,
-            "VibeProjectsStore",
-            lambda: SimpleNamespace(
-                list_project_links=lambda: [stored],
-                delete_project_link=lambda **kw: deleted.append(kw["repo_root"]),
-            ),
-        )
+        folder.rmdir()
 
-        async def _raise(root_path: str) -> tuple[Path, SimpleNamespace]:
-            raise ProjectLinksInvalidRequest("Not an eligible project root")
+        await ProjectLinksController(store).unlink(str(folder))
 
-        monkeypatch.setattr(controller, "_resolve_inspection_root", _raise)
-        result = await controller.unlink(str(chosen_subdir))
-        assert result == {"unlinked": True}
-        assert deleted == [root]
+        [project] = store.list_projects()
+        assert project.cloud is None
 
     @pytest.mark.asyncio
-    async def test_unlink_stale_root_no_match_is_noop(
-        self,
-        controller: ProjectLinksController,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Path,
+    async def test_unlink_keeps_the_backing_of_the_checkout_project(
+        self, store: LocalProjectStore, folder: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        deleted: list[Path] = []
-        monkeypatch.setattr(
-            project_links,
-            "VibeProjectsStore",
-            lambda: SimpleNamespace(
-                list_project_links=lambda: [],
-                delete_project_link=lambda **kw: deleted.append(kw["repo_root"]),
-            ),
+        sub = folder / "sub"
+        sub.mkdir()
+        store.link_cloud(
+            root_path=folder, cloud_project_id="cloud-1", name="Notes", owner=None
+        )
+        store.link_cloud(
+            root_path=sub, cloud_project_id="cloud-2", name="Sub", owner=None
+        )
+        controller = ProjectLinksController(store)
+
+        async def checkout(_: Path) -> ProjectLinksInspectedDirectory:
+            return _inspected_directory(path=folder)
+
+        monkeypatch.setattr(controller, "_inspect_directory", checkout)
+
+        await controller.unlink(str(sub))
+
+        assert {
+            project.root_paths[0]: project.cloud for project in store.list_projects()
+        } == {folder: CloudBacking(project_id="cloud-1", state="backed"), sub: None}
+
+    @pytest.mark.asyncio
+    async def test_unlink_of_an_unbacked_folder_keeps_the_checkout_backing(
+        self, store: LocalProjectStore, folder: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sub = folder / "sub"
+        sub.mkdir()
+        store.link_cloud(
+            root_path=folder, cloud_project_id="cloud-1", name="Notes", owner=None
+        )
+        store.create(name="Sub", root_path=sub)
+        controller = ProjectLinksController(store)
+
+        async def checkout(_: Path) -> ProjectLinksInspectedDirectory:
+            return _inspected_directory(path=folder)
+
+        monkeypatch.setattr(controller, "_inspect_directory", checkout)
+
+        await controller.unlink(str(sub))
+
+        assert {
+            project.root_paths[0]: project.cloud for project in store.list_projects()
+        } == {folder: CloudBacking(project_id="cloud-1", state="backed"), sub: None}
+
+    @pytest.mark.asyncio
+    async def test_unlink_falls_back_to_the_checkout_of_an_unheld_folder(
+        self, store: LocalProjectStore, folder: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store.link_cloud(
+            root_path=folder, cloud_project_id="cloud-1", name="Notes", owner=None
+        )
+        controller = ProjectLinksController(store)
+
+        async def checkout(_: Path) -> ProjectLinksInspectedDirectory:
+            return _inspected_directory(path=folder)
+
+        monkeypatch.setattr(controller, "_inspect_directory", checkout)
+
+        await controller.unlink(str(folder / "nested"))
+
+        [project] = store.list_projects()
+        assert project.cloud is None
+
+    @pytest.mark.asyncio
+    async def test_unlink_leaves_other_projects(
+        self, store: LocalProjectStore, folder: Path, tmp_path: Path
+    ) -> None:
+        other = tmp_path / "other"
+        other.mkdir()
+        store.link_cloud(
+            root_path=other.resolve(),
+            cloud_project_id="cloud-2",
+            name="Other",
+            owner=None,
         )
 
-        async def _raise(root_path: str) -> tuple[Path, SimpleNamespace]:
-            raise ProjectLinksInvalidRequest("Not an eligible project root")
+        await ProjectLinksController(store).unlink(str(folder))
 
-        monkeypatch.setattr(controller, "_resolve_inspection_root", _raise)
-        result = await controller.unlink(str((tmp_path / "gone").resolve()))
-        assert result == {"unlinked": True}
-        assert deleted == []
+        [project] = store.list_projects()
+        assert project.cloud == CloudBacking(project_id="cloud-2", state="backed")
 
 
-class _FakeProjectLinksController:
-    def __init__(self, error: Exception | None = None) -> None:
-        self.error = error
-        self.calls: list[tuple[str, tuple[Any, ...]]] = []
-
-    async def list_links(self) -> dict[str, Any]:
-        self.calls.append(("list_links", ()))
-        return {
-            "projects": [
-                {
-                    "projectId": "p1",
-                    "localLinks": [{"directoryPath": "/repo", "hasCommits": True}],
-                }
-            ]
-        }
-
-    async def resolve_root(self, root_path: str) -> dict[str, Any]:
-        self.calls.append(("resolve_root", (root_path,)))
-        if self.error is not None:
-            raise self.error
-        return {
-            "eligible": True,
-            "rejectReason": None,
-            "root": {
-                "directoryPath": "/repo",
-                "directoryName": "widgets",
-                "git": {
-                    "currentBranch": "main",
-                    "defaultBranch": "main",
-                    "githubRepoUrl": "https://github.com/acme/widgets.git",
-                    "hasCommits": True,
-                },
-            },
-        }
-
-    async def inspect_root(self, root_path: str) -> dict[str, Any]:
-        self.calls.append(("inspect_root", (root_path,)))
-        return {
-            "eligible": True,
-            "rejectReason": None,
-            "root": {
-                "directoryPath": "/repo",
-                "directoryName": "widgets",
-                "git": {
-                    "currentBranch": "main",
-                    "defaultBranch": "main",
-                    "githubRepoUrl": "https://github.com/acme/widgets.git",
-                    "hasCommits": True,
-                },
-            },
-            "savedLink": {"projectId": "p1", "projectName": "Widgets"},
-            "staleLinkCleared": False,
-        }
-
-    async def save(
-        self,
-        root_path: str,
-        project_id: str,
-        project_name: str,
-        expected_github_repo_url: str | None,
-    ) -> dict[str, Any]:
-        self.calls.append((
-            "save",
-            (root_path, project_id, project_name, expected_github_repo_url),
-        ))
-        return {
-            "link": {
-                "projectId": project_id,
-                "projectName": project_name,
-                "directoryPath": root_path,
-            }
-        }
-
-    async def unlink(self, root_path: str) -> dict[str, Any]:
-        self.calls.append(("unlink", (root_path,)))
-        return {"unlinked": True}
+@pytest.fixture
+def host(process_services: ProcessServices) -> HostRequestHandler:
+    return HostRequestHandler(
+        HarnessFilesManager(sources=("user",)),
+        org_config=process_services.org_config,
+        worktrees=process_services.worktrees,
+        experiments=process_services.experiments,
+        model_catalog=process_services.model_catalog,
+    )
 
 
 class TestProjectLinksJsonRpc:
     def test_methods_are_advertised(self) -> None:
-        assert {
-            "projectLinks/inspectRoot",
-            "projectLinks/list",
-            "projectLinks/resolveRoot",
-            "projectLinks/save",
-            "projectLinks/unlink",
-        }.issubset(SERVER_METHODS)
+        assert PROJECT_LINK_METHODS.issubset(SERVER_METHODS)
 
     @pytest.mark.parametrize(
         "method",
         [
             "projectLinks/create",
             "projectLinks/link",
+            "projectLinks/list",
             "projectLinks/picker/load",
             "projectLinks/picker/loadMore",
+            "projectLinks/save",
         ],
     )
     def test_cloud_project_methods_are_gone(self, method: str) -> None:
@@ -635,33 +393,29 @@ class TestProjectLinksJsonRpc:
 
     @pytest.mark.asyncio
     async def test_dispatches_without_attached_session(
-        self, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+        self, monkeypatch: pytest.MonkeyPatch, host: HostRequestHandler
     ) -> None:
-        controller = _FakeProjectLinksController()
-        handler = HostRequestHandler(
-            HarnessFilesManager(sources=("user",)),
-            org_config=process_services.org_config,
-            worktrees=process_services.worktrees,
-            experiments=process_services.experiments,
-            model_catalog=process_services.model_catalog,
-        )
-        monkeypatch.setattr(handler, "_project_links", controller)
+        inspected: list[Path] = []
 
-        result = await handler.dispatch(
-            "projectLinks/resolveRoot", {"rootPath": "/repo"}
-        )
+        async def _inspect(path: Path) -> ProjectLinksInspectedDirectory:
+            inspected.append(path)
+            return _inspected_directory()
 
-        assert controller.calls == [("resolve_root", ("/repo",))]
+        monkeypatch.setattr(host._project_links, "_inspect_directory", _inspect)
+
+        result = await host.dispatch("projectLinks/resolveRoot", {"rootPath": "/repo"})
+
+        assert inspected == [Path("/repo")]
         assert result.response.model_dump(mode="json", by_alias=True) == {
             "eligible": True,
             "rejectReason": None,
             "root": {
-                "directoryPath": "/repo",
+                "directoryPath": str(REPO_ROOT),
                 "directoryName": "widgets",
                 "git": {
                     "currentBranch": "main",
                     "defaultBranch": "main",
-                    "githubRepoUrl": "https://github.com/acme/widgets.git",
+                    "githubRepoUrl": REPO_URL,
                     "hasCommits": True,
                 },
             },
@@ -669,92 +423,55 @@ class TestProjectLinksJsonRpc:
 
     @pytest.mark.asyncio
     async def test_dispatches_inspect_root_without_attached_session(
-        self, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+        self, monkeypatch: pytest.MonkeyPatch, host: HostRequestHandler, tmp_path: Path
     ) -> None:
-        controller = _FakeProjectLinksController()
-        handler = HostRequestHandler(
-            HarnessFilesManager(sources=("user",)),
-            org_config=process_services.org_config,
-            worktrees=process_services.worktrees,
-            experiments=process_services.experiments,
-            model_catalog=process_services.model_catalog,
+        folder = (tmp_path / "widgets").resolve()
+        folder.mkdir()
+        store = LocalProjectStore(tmp_path / "local_projects.toml")
+        project = store.link_cloud(
+            root_path=folder, cloud_project_id="p1", name="Widgets", owner=None
         )
-        monkeypatch.setattr(handler, "_project_links", controller)
+        controller = ProjectLinksController(store)
 
-        result = await handler.dispatch(
-            "projectLinks/inspectRoot", {"rootPath": "/repo"}
-        )
+        async def _inspect(path: Path) -> ProjectLinksInspectedDirectory:
+            return _inspected_directory(folder)
 
-        assert controller.calls == [("inspect_root", ("/repo",))]
-        assert (
-            result.response.model_dump(mode="json", by_alias=True)["root"]["git"][
-                "githubRepoUrl"
-            ]
-            == "https://github.com/acme/widgets.git"
+        monkeypatch.setattr(controller, "_inspect_directory", _inspect)
+        monkeypatch.setattr(host, "_project_links", controller)
+
+        result = await host.dispatch(
+            "projectLinks/inspectRoot", {"rootPath": str(folder)}
         )
 
-    @pytest.mark.asyncio
-    async def test_dispatches_save_without_attached_session(
-        self, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
-    ) -> None:
-        controller = _FakeProjectLinksController()
-        handler = HostRequestHandler(
-            HarnessFilesManager(sources=("user",)),
-            org_config=process_services.org_config,
-            worktrees=process_services.worktrees,
-            experiments=process_services.experiments,
-            model_catalog=process_services.model_catalog,
-        )
-        monkeypatch.setattr(handler, "_project_links", controller)
-
-        result = await handler.dispatch(
-            "projectLinks/save",
-            {
-                "rootPath": "/repo",
-                "projectId": "p1",
-                "projectName": "Widgets",
-                "expectedGithubRepoUrl": "https://github.com/acme/widgets.git",
-            },
-        )
-
-        assert controller.calls == [
-            ("save", ("/repo", "p1", "Widgets", "https://github.com/acme/widgets.git"))
-        ]
         assert result.response.model_dump(mode="json", by_alias=True) == {
-            "link": {
-                "projectId": "p1",
-                "projectName": "Widgets",
-                "directoryPath": "/repo",
-            }
+            "eligible": True,
+            "rejectReason": None,
+            "root": {
+                "directoryPath": str(folder),
+                "directoryName": "widgets",
+                "git": {
+                    "currentBranch": "main",
+                    "defaultBranch": "main",
+                    "githubRepoUrl": REPO_URL,
+                    "hasCommits": True,
+                },
+            },
+            "savedLink": {"projectId": project.id, "projectName": "Widgets"},
         }
 
-    @pytest.mark.parametrize(
-        ("error", "code"),
-        [
-            (ProjectLinksInvalidRequest("bad root"), ProtocolErrorCode.INVALID_PARAMS),
-            (ProjectLinksError("boom"), ProtocolErrorCode.INTERNAL_ERROR),
-        ],
-    )
     @pytest.mark.asyncio
-    async def test_maps_controller_errors(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        error: Exception,
-        code: ProtocolErrorCode,
-        process_services: ProcessServices,
+    async def test_unlink_with_an_unreadable_store_is_an_internal_error(
+        self, monkeypatch: pytest.MonkeyPatch, host: HostRequestHandler, tmp_path: Path
     ) -> None:
-        handler = HostRequestHandler(
-            HarnessFilesManager(sources=("user",)),
-            org_config=process_services.org_config,
-            worktrees=process_services.worktrees,
-            experiments=process_services.experiments,
-            model_catalog=process_services.model_catalog,
-        )
+        store_file = tmp_path / "local_projects.toml"
+        store_file.write_text("not = [toml")
         monkeypatch.setattr(
-            handler, "_project_links", _FakeProjectLinksController(error)
+            host,
+            "_project_links",
+            ProjectLinksController(LocalProjectStore(store_file)),
         )
 
         with pytest.raises(RequestFailure) as excinfo:
-            await handler.dispatch("projectLinks/resolveRoot", {"rootPath": "/repo"})
+            await host.dispatch("projectLinks/unlink", {"rootPath": str(tmp_path)})
 
-        assert excinfo.value.code is code
+        assert excinfo.value.code is ProtocolErrorCode.INTERNAL_ERROR

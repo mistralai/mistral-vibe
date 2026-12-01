@@ -1,39 +1,20 @@
 //! Turn events that arrive before the `turn/start` reply, as on the Session
 //! API path: the run keeps them and still answers with its own turn.
 
-use std::io::{BufRead, Write};
+use std::io::BufRead;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::common::entries::assistant;
+use crate::common::self_exec::{headless_options, notify, reply, self_launch};
 use serde_json::{json, Value};
-use vibe_rs::cli::{HeadlessOptions, HeadlessSession, OutputFormat};
 use vibe_rs::headless::drive;
 use vibe_rs::headless_run::StopRequests;
 use vibe_rs::run_export::{RunLimits, RunOutcome};
-use vibe_rs::server::{Connect, Launch};
-
-fn assistant(id: &str, turn_id: &str, text: &str) -> Value {
-    json!({
-        "id": id,
-        "turnId": turn_id,
-        "role": "assistant",
-        "type": "message",
-        "generationStatus": "completed",
-        "content": [{"type": "text", "text": text}],
-    })
-}
+use vibe_rs::server::Connect;
 
 fn turn(id: &str, status: &str) -> Value {
     json!({"id": id, "sessionId": "session-1", "status": status})
-}
-
-fn send(frame: Value) {
-    println!("{}", serde_json::to_string(&frame).unwrap());
-    std::io::stdout().flush().unwrap();
-}
-
-fn notify(method: &str, params: Value) {
-    send(json!({"jsonrpc": "2.0", "method": method, "params": params}));
 }
 
 #[test]
@@ -50,8 +31,8 @@ fn fake_server_streams_turn_before_reply() {
             // A turn queued after the run's own already answered: the run must not take it.
             "session/history/list" => json!({
                 "items": [
-                    assistant("entry-1", "turn-1", "early answer"),
-                    assistant("entry-2", "turn-2", "later answer"),
+                    assistant("entry-1", "early answer").turn("turn-1").completed().json(),
+                    assistant("entry-2", "later answer").turn("turn-2").completed().json(),
                 ],
                 "nextCursor": null,
             }),
@@ -63,7 +44,10 @@ fn fake_server_streams_turn_before_reply() {
                 );
                 notify(
                     "history/entryAdded",
-                    json!({"entry": assistant("entry-1", "turn-1", "early answer")}),
+                    assistant("entry-1", "early answer")
+                        .turn("turn-1")
+                        .completed()
+                        .wrapped(),
                 );
                 notify(
                     "turn/completed",
@@ -75,60 +59,26 @@ fn fake_server_streams_turn_before_reply() {
                 );
                 notify(
                     "history/entryAdded",
-                    json!({"entry": assistant("entry-2", "turn-2", "later answer")}),
+                    assistant("entry-2", "later answer")
+                        .turn("turn-2")
+                        .completed()
+                        .wrapped(),
                 );
                 json!({"turn": turn("turn-1", "in_progress")})
             }
             _ => json!({}),
         };
-        send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
-    }
-}
-
-fn options() -> HeadlessOptions {
-    HeadlessOptions {
-        prompt: "say hi".to_owned(),
-        session: HeadlessSession::New,
-        output: OutputFormat::Silent,
-        max_turns: None,
-        max_price: None,
-        max_tokens: None,
-        time_limit: None,
-        output_dir: None,
-        system_prompt: None,
-        model: None,
-        thinking: None,
-        agent: None,
-        approval_policy: None,
-        auto_approve: false,
-        enabled_tools: Vec::new(),
-        disabled_tools: Vec::new(),
-        trust: false,
-        add_dir: Vec::new(),
-        worktree: None,
-        agent_socket: None,
+        reply(id, result);
     }
 }
 
 #[tokio::test]
 async fn a_turn_that_ends_before_its_reply_finishes_the_run_with_its_answer() {
-    let launch = Launch {
-        program: std::env::current_exe()
-            .expect("test executable")
-            .to_string_lossy()
-            .into_owned(),
-        args: vec![
-            "--ignored".into(),
-            "--exact".into(),
-            test_name!("fake_server_streams_turn_before_reply"),
-            "--nocapture".into(),
-        ],
-        cwd: None,
-    };
+    let launch = self_launch(&test_name!("fake_server_streams_turn_before_reply"));
     let stop = Arc::new(StopRequests::new(RunLimits::default()));
     let report = tokio::time::timeout(
         Duration::from_secs(20),
-        drive(&options(), None, Connect::Spawn(launch), &stop),
+        drive(&headless_options(), None, Connect::Spawn(launch), &stop),
     )
     .await
     .expect("the run waited for a turn/completed it already received");

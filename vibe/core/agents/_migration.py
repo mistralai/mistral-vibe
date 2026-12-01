@@ -7,9 +7,8 @@ import tempfile
 import tomllib
 from typing import Any
 
-import tomli_w
-
 from vibe.observability.logging import logger
+from vibe.utils.toml_writer import dump_toml
 
 LEGACY_BASE_DISABLED_KEY = "base_disabled"
 
@@ -74,7 +73,7 @@ def _write_agent_profile(path: Path, data: dict[str, Any]) -> None:
             delete=False,
         ) as tmp_file:
             tmp_path = Path(tmp_file.name)
-            tomli_w.dump(data, tmp_file)
+            dump_toml(data, tmp_file)
             tmp_file.flush()
             os.fsync(tmp_file.fileno())
 

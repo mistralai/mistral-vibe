@@ -31,18 +31,24 @@ from mistralai_vibe_local_harness.session_api.app_server.session.procedures impo
     EventsReadParams,
     SessionReadParams,
 )
-from mistralai_vibe_local_harness.vibe._session_api_events import (
-    SessionApiEventGapError,
+from mistralai_vibe_local_harness.vibe._session_api_extensions import (
+    StreamBatch,
+    VibeExtensionEvent,
 )
-from mistralai_vibe_local_harness.vibe._session_api_extensions import StreamBatch
-from vibe.app_server._session_api_commands import SessionApiCommands
+from vibe.app_server._approval_prompts import APPROVAL_SHOWN, ApprovalPrompts
+from vibe.app_server._session_api_commands import (
+    SessionApiCommands,
+    SessionEventGapError,
+)
+from vibe.app_server._session_api_projection import ReadProjections
 from vibe.app_server._session_api_session import ApiSessionState
 from vibe.app_server._session_follower import (
     EndedTurn,
     EntryLedger,
     SessionFollower,
-    ended_public_turn,
+    ended_turn,
 )
+from vibe.app_server._time import now_ms
 from vibe.app_server.models import (
     PublicEntryGenerationStatus,
     PublicHistoryEntry,
@@ -74,10 +80,14 @@ class SessionApiFeed:
         *,
         display_roots: Callable[[], Sequence[Path]],
         public_turn: Callable[[object], PublicTurn],
+        approvals: ApprovalPrompts | None = None,
+        read_projections: ReadProjections | None = None,
     ) -> None:
         self._commands = commands
         self._display_roots = display_roots
         self._public_turn = public_turn
+        self._approvals = approvals
+        self._stop_approvals: Callable[[], None] | None = None
         self._session_id = commands.transport.session_id
         self._follower: SessionFollower | None = None
         self._state: ApiSessionState | None = None
@@ -93,6 +103,7 @@ class SessionApiFeed:
         # The last event the pump applied, or the bookmark it follows from.
         self._cursor: str | None = None
         self._closed = False
+        self._read_projections = read_projections or ReadProjections()
 
     async def start(self, follower: SessionFollower) -> None:
         async with self._following:
@@ -104,9 +115,21 @@ class SessionApiFeed:
             bookmark = self._install(read)
             state = self._state
             turn = state.latest_turn_state if state is not None else None
+            if (
+                state is not None
+                and turn is not None
+                and follower.reports_baseline_turn(turn.id)
+            ):
+                follower.report_entries(
+                    entry for entry in state.history if entry.turn_id == turn.id
+                )
             if state is not None and turn is not None and turn.status == "terminated":
                 follower.baseline_turn_ended(self._ended(state, turn))
             self._follower = follower
+            if self._approvals is not None and self._stop_approvals is None:
+                self._stop_approvals = self._approvals.on_shown(self._approval_shown)
+            if state is not None:
+                follower.report_state(state.followed_state())
             self._follow(bookmark)
 
     async def history_rewound(self) -> None:
@@ -189,6 +212,7 @@ class SessionApiFeed:
         turn = state.latest_turn_state
         if turn is not None and turn.status == "terminated":
             follower.report_turn_end(self._ended(state, turn))
+        follower.report_state(state.followed_state())
 
     def _read_again_soon(self) -> None:
         """Pick a stream that cannot resume up again from a new read."""
@@ -233,6 +257,9 @@ class SessionApiFeed:
         # once it resumes, and starts nothing.
         self._closed = True
         self._follower = None
+        stop_approvals, self._stop_approvals = self._stop_approvals, None
+        if stop_approvals is not None:
+            stop_approvals()
         await self._stop_rereading()
         await self._stop_pump()
 
@@ -262,8 +289,13 @@ class SessionApiFeed:
                 session_id=self._session_id, history=_HISTORY_WINDOW, turns=_LATEST_TURN
             )
         )
-        state = ApiSessionState(self._session_id, self._display_roots())
-        state.reset(read, extensions)
+        state = ApiSessionState(
+            self._session_id,
+            self._display_roots(),
+            approvals=self._approvals,
+            read_projections=self._read_projections,
+        )
+        await asyncio.to_thread(state.reset, read, extensions)
         return _Read(state=state, bookmark=read.last_event_id)
 
     def _install(self, read: _Read) -> str:
@@ -306,7 +338,7 @@ class SessionApiFeed:
         while not self._closed:
             stream = cast(
                 AsyncGenerator[StreamBatch],
-                self._commands.transport.read_stream(
+                self._commands.read_stream(
                     EventsReadParams(session_id=self._session_id, after_event_id=cursor)
                 ),
             )
@@ -323,7 +355,7 @@ class SessionApiFeed:
                 return
             except asyncio.CancelledError:
                 raise
-            except SessionApiEventGapError:
+            except SessionEventGapError:
                 logger.warning(
                     "The Session follower fell behind the Session API stream; "
                     "reading the Session again",
@@ -343,6 +375,23 @@ class SessionApiFeed:
             await asyncio.sleep(delay)
             delay = min(delay * 2, _RETRY_MAX_SECONDS)
 
+    def _approval_shown(self, session_id: str, callback_id: str) -> None:
+        if self._closed or session_id != self._session_id:
+            return
+        self._apply(
+            StreamBatch(
+                events=(
+                    VibeExtensionEvent(
+                        event_id=f"{callback_id}:{APPROVAL_SHOWN}",
+                        emitted_at=now_ms(),
+                        session_id=session_id,
+                        type=APPROVAL_SHOWN,
+                        data={"callbackId": callback_id},
+                    ),
+                )
+            )
+        )
+
     def _apply(self, batch: StreamBatch) -> None:
         follower = self._follower
         state = self._state
@@ -361,8 +410,14 @@ class SessionApiFeed:
             for change in applied.history_changes
             if self._ledger.changed(change.entry.id, completed=_completed(change.entry))
         )
+        roots = self._display_roots()
+        for callback in applied.opened_callbacks:
+            follower.report_callback_opened(callback, roots)
+        for callback in applied.resolved_callbacks:
+            follower.report_callback_resolved(callback)
         for turn in applied.terminated_turns:
             follower.report_turn_end(self._ended(state, turn))
+        follower.report_state(state.followed_state())
 
     def _ended(self, state: ApiSessionState, turn: TurnState) -> EndedTurn:
         try:
@@ -372,9 +427,7 @@ class SessionApiFeed:
                 "The Session follower could not read an ended Turn", exc_info=True
             )
             return EndedTurn(turn_id=turn.id, turn=None)
-        return EndedTurn(
-            turn_id=turn.id, turn=ended_public_turn(raw, self._public_turn)
-        )
+        return ended_turn(turn.id, raw, self._public_turn)
 
 
 def _completed(entry: PublicHistoryEntry) -> bool:

@@ -93,21 +93,14 @@ fn escaped_values_leave_nothing_to_structure() {
 }
 
 #[test]
-fn failed_read_keeps_statistics_only() {
-    let text = attach(
-        "## Agent Statistics".to_owned(),
-        Err(anyhow::anyhow!("connection closed")),
-    );
-    assert_eq!(text, "## Agent Statistics");
-}
-
-#[test]
-fn response_without_auth_keeps_statistics_only() {
-    let text = attach(
-        "## Agent Statistics".to_owned(),
-        Ok(json!({"unexpected": true})),
-    );
-    assert_eq!(text, "## Agent Statistics");
+fn a_failed_or_authless_read_keeps_statistics_only() {
+    for (case, read) in [
+        ("failed read", Err(anyhow::anyhow!("connection closed"))),
+        ("response without auth", Ok(json!({"unexpected": true}))),
+    ] {
+        let text = attach("## Agent Statistics".to_owned(), read);
+        assert_eq!(text, "## Agent Statistics", "{case}");
+    }
 }
 
 #[test]
@@ -151,90 +144,55 @@ fn source(kind: &str, state: &str) -> serde_json::Value {
 }
 
 #[test]
-fn single_in_use_source_renders_one_credential_line() {
-    let text = render_provider_auth_section(&auth_view(
-        "api_key",
-        json!([source("os_keyring", "in_use")]),
-    ));
-    assert!(
-        text.contains("- **Credential (ANTHROPIC\\_API\\_KEY)**: OS keyring"),
-        "{text}"
-    );
-}
-
-#[test]
-fn cli_oidc_source_renders_the_session_label() {
-    let text =
-        render_provider_auth_section(&auth_view("api_key", json!([source("cli_oidc", "in_use")])));
-    assert!(
-        text.contains("- **Credential (ANTHROPIC\\_API\\_KEY)**: CLI OIDC session"),
-        "{text}"
-    );
-}
-
-#[test]
-fn multiple_sources_render_a_precedence_list() {
-    let text = render_provider_auth_section(&auth_view(
-        "api_key",
-        json!([
-            source("process_env", "in_use"),
-            source("vibe_home_env_file", "available"),
-            source("os_keyring", "available"),
-        ]),
-    ));
-    assert!(
-        text.contains(
-            "- **Credential (ANTHROPIC\\_API\\_KEY)**:\n  1. Process environment · currently in use\n  2. ~/\\.vibe/\\.env\n  3. OS keyring"
+fn api_key_sources_render_as_a_credential_line_or_precedence_list() {
+    for (case, sources, want) in [
+        (
+            "single in-use source",
+            json!([source("os_keyring", "in_use")]),
+            "- **Credential (ANTHROPIC\\_API\\_KEY)**: OS keyring",
         ),
-        "{text}"
-    );
-}
-
-#[test]
-fn unavailable_source_keeps_its_marker() {
-    let text = render_provider_auth_section(&auth_view(
-        "api_key",
-        json!([
-            source("process_env", "in_use"),
-            source("vibe_home_env_file", "unavailable"),
-        ]),
-    ));
-    assert!(
-        text.contains("  2. ~/\\.vibe/\\.env · unavailable"),
-        "{text}"
-    );
-}
-
-#[test]
-fn single_unavailable_source_renders_as_a_one_entry_list() {
-    let text = render_provider_auth_section(&auth_view(
-        "api_key",
-        json!([source("os_keyring", "unavailable")]),
-    ));
-    assert!(text.contains("  1. OS keyring · unavailable"), "{text}");
-}
-
-#[test]
-fn unknown_source_kind_renders_literally() {
-    // The server may grow a source kind this client does not know; the raw
-    // value is shown rather than dropped or mislabeled.
-    let text = render_provider_auth_section(&auth_view(
-        "api_key",
-        json!([source("mystery_source", "available")]),
-    ));
-    assert!(
-        text.contains("- **Credential (ANTHROPIC\\_API\\_KEY)**:\n  1. mystery\\_source"),
-        "{text}"
-    );
-}
-
-#[test]
-fn no_source_available() {
-    let text = render_provider_auth_section(&auth_view("api_key", json!([])));
-    assert!(
-        text.contains("- **Credential (ANTHROPIC\\_API\\_KEY)**: no source available"),
-        "{text}"
-    );
+        (
+            "cli oidc session label",
+            json!([source("cli_oidc", "in_use")]),
+            "- **Credential (ANTHROPIC\\_API\\_KEY)**: CLI OIDC session",
+        ),
+        (
+            "multiple sources",
+            json!([
+                source("process_env", "in_use"),
+                source("vibe_home_env_file", "available"),
+                source("os_keyring", "available"),
+            ]),
+            "- **Credential (ANTHROPIC\\_API\\_KEY)**:\n  1. Process environment · currently in use\n  2. ~/\\.vibe/\\.env\n  3. OS keyring",
+        ),
+        (
+            "unavailable source keeps its marker",
+            json!([
+                source("process_env", "in_use"),
+                source("vibe_home_env_file", "unavailable"),
+            ]),
+            "  2. ~/\\.vibe/\\.env · unavailable",
+        ),
+        (
+            "single unavailable source is a one-entry list",
+            json!([source("os_keyring", "unavailable")]),
+            "  1. OS keyring · unavailable",
+        ),
+        // The server may grow a source kind this client does not know; the raw value is shown rather than dropped or mislabeled.
+        (
+            "unknown source kind renders literally",
+            json!([source("mystery_source", "available")]),
+            "- **Credential (ANTHROPIC\\_API\\_KEY)**:\n  1. mystery\\_source",
+        ),
+        (
+            "no source available",
+            json!([]),
+            "- **Credential (ANTHROPIC\\_API\\_KEY)**: no source available",
+        ),
+    ] {
+        let text = render_provider_auth_section(&auth_view("api_key", sources));
+        assert!(text.contains(want), "{case}: {text}");
+    }
 }
 
 #[test]
@@ -254,16 +212,32 @@ fn missing_auth_kind_omits_the_credential_line() {
 }
 
 #[test]
-fn google_adc_resolved_on_request() {
-    let mut view = view("Claude Vertex", "vertex", None);
-    view["authKind"] = json!("google_adc");
-    let text = render_provider_auth_section(&view);
-    assert!(
-        text.contains(
-            "- **Credential**: Google Application Default Credentials · resolved on request"
+fn provider_resolved_credentials_render_when_they_are_read() {
+    for (kind, model, provider, want) in [
+        (
+            "credential_command",
+            "Claude Bedrock",
+            "bedrock",
+            "- **Credential**: the provider's `credential_command` · run on request",
         ),
-        "{text}"
-    );
+        (
+            "aws_environment",
+            "Claude Bedrock",
+            "bedrock",
+            "- **Credential**: AWS credentials from `AWS_ACCESS_KEY_ID` · read on request",
+        ),
+        (
+            "google_adc",
+            "Claude Vertex",
+            "vertex",
+            "- **Credential**: Google Application Default Credentials · resolved on request",
+        ),
+    ] {
+        let mut view = view(model, provider, None);
+        view["authKind"] = json!(kind);
+        let text = render_provider_auth_section(&view);
+        assert!(text.contains(want), "{kind}: {text}");
+    }
 }
 
 #[test]

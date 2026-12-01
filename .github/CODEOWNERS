@@ -6,4 +6,4 @@
 # Owners for specific directories
 # The CLI team keeps ownership of this file so it can be edited (and a default
 # owner restored) later.
-/.github/CODEOWNERS @mistralai/eng-vibe-code-cli
+/.github/CODEOWNERS @mistralai/engineering-vibe-code-local

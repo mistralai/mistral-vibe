@@ -60,7 +60,9 @@ pub fn shape(app: &App) -> Shape {
         return Shape::Default;
     };
     if target == crate::mouse::MouseTarget::Composer {
-        return if crate::ui::composer_title::model_at(app, at) {
+        let title = crate::ui::composer_title::model_at(app, at)
+            || crate::ui::composer_title::mode_at(app, at);
+        return if title {
             Shape::Pointer
         } else if selection::in_input(app, at) {
             Shape::Text
@@ -99,6 +101,19 @@ pub fn shape(app: &App) -> Shape {
     if target == crate::mouse::MouseTarget::Trust {
         let at = crate::trust_folders::selection_position(app, at);
         return if app.view.selection_region.contains(at) {
+            Shape::Text
+        } else {
+            Shape::Default
+        };
+    }
+    if matches!(
+        target,
+        crate::mouse::MouseTarget::Onboarding
+            | crate::mouse::MouseTarget::OnboardingThemeList
+            | crate::mouse::MouseTarget::OnboardingPreview
+            | crate::mouse::MouseTarget::OnboardingInputs
+    ) {
+        return if selection::region::selectable(app, at, selection::RegionId::BottomApp) {
             Shape::Text
         } else {
             Shape::Default

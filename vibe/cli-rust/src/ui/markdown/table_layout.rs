@@ -10,12 +10,7 @@ const BUDGET: usize = 40_000_000;
 /// Budget charged per cached cell height, bounding the cache to about `BUDGET / 4` bytes.
 const HEIGHT_COST: usize = 16;
 
-pub(super) fn column_widths(
-    headers: &[Vec<Sc>],
-    rows: &[Vec<Vec<Sc>>],
-    width: u16,
-    pad: usize,
-) -> Vec<usize> {
+pub(super) fn column_widths(headers: &[Vec<Sc>], rows: &[Vec<Vec<Sc>>], body: usize) -> Vec<usize> {
     let columns = headers.len();
     let natural: Vec<usize> = (0..columns)
         .map(|column| {
@@ -28,7 +23,7 @@ pub(super) fn column_widths(
         })
         .collect();
     let used = natural.iter().sum::<usize>();
-    let interior = (width as usize).saturating_sub(2 * pad + 2);
+    let interior = body.saturating_sub(2);
     let total_space = interior.saturating_sub(columns.saturating_sub(1));
     if total_space < used {
         return shrink(natural, headers, rows, total_space);

@@ -5,6 +5,7 @@ use vibe_rs::app::{App, Status};
 use vibe_rs::program_status::{self, encode_report, BlockedKind, ProgramState};
 use vibe_rs::server::notification;
 
+use crate::common::entries::effect;
 use crate::support::notify;
 
 fn app() -> App {
@@ -145,9 +146,7 @@ fn shell_completion_waits_for_its_final_effect_in_either_event_order() {
             notify(
                 &mut app,
                 notification::HISTORY_ENTRY_ADDED,
-                json!({"entry":{
-                    "id":"shell-1", "type":"effect", "state":{"status":"running"}, "detail":{"kind":"shell"}
-                }}),
+                effect("shell-1", "shell", "running").wrapped(),
             );
             assert!(vibe_rs::terminal_notifier::take_program_report(&mut app).is_none());
             assert!(app.session.shell_operation_id.is_some() && app.view.command_loading);
@@ -197,10 +196,7 @@ fn shell_rpc_failure_after_execution_reports_error() {
     notify(
         &mut app,
         notification::HISTORY_ENTRY_ADDED,
-        json!({"entry":{
-            "id":"shell-1", "type":"effect", "state":{"status":"completed"},
-            "detail":{"kind":"shell"}
-        }}),
+        effect("shell-1", "shell", "completed").wrapped(),
     );
     report(&mut app, ProgramState::Working, "");
     program_status::shell_completed(&mut app, "shell-1", true);

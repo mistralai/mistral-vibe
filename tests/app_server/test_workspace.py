@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 from pathlib import Path
 
 import pytest
@@ -163,7 +164,8 @@ def test_mentioned_file_content_blocks_reject_too_many_files(tmp_path: Path) -> 
 
 
 def test_image_limits_match_public_cli_contract() -> None:
-    assert MAX_IMAGE_BYTES == 10 * 1024 * 1024
+    assert MAX_IMAGE_BYTES == 7_864_320
+    assert len(base64.b64encode(b"x" * MAX_IMAGE_BYTES)) <= 10 * 1024 * 1024
     assert MAX_IMAGES_PER_MESSAGE == 8
 
 

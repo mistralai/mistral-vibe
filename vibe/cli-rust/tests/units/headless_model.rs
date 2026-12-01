@@ -27,14 +27,17 @@ fn without_the_flag_no_model_is_sent() {
 }
 
 #[test]
-fn a_saved_session_is_a_usage_error() {
-    for resume in [&["-c"][..], &["--resume", "abc"][..]] {
-        let mut args = vec!["vibe-rs", "-p", "hi", "--model", "devstral-small"];
-        args.extend_from_slice(resume);
+fn a_model_or_thinking_level_on_a_saved_session_is_a_usage_error() {
+    for (flag, value) in [("--model", "devstral-small"), ("--thinking", "high")] {
+        for resume in [&["-c"][..], &["--resume", "abc"][..]] {
+            let mut args = vec!["vibe-rs", "-p", "hi", flag, value];
+            args.extend_from_slice(resume);
 
-        let err = Cli::parse_from(args).headless_options(None).unwrap_err();
+            let err = Cli::parse_from(args).headless_options(None).unwrap_err();
 
-        assert_eq!(err, "--model only applies to a new session");
+            let want = format!("{flag} only applies to a new session");
+            assert_eq!(err, want, "{flag} {resume:?}");
+        }
     }
 }
 
@@ -69,16 +72,4 @@ fn without_the_thinking_flag_no_level_is_sent() {
     let payload = start_payload(&["vibe-rs", "-p", "hi", "--model", "devstral-small"]);
 
     assert!(payload.get("reasoningEffort").is_none());
-}
-
-#[test]
-fn thinking_on_a_saved_session_is_a_usage_error() {
-    for resume in [&["-c"][..], &["--resume", "abc"][..]] {
-        let mut args = vec!["vibe-rs", "-p", "hi", "--thinking", "high"];
-        args.extend_from_slice(resume);
-
-        let err = Cli::parse_from(args).headless_options(None).unwrap_err();
-
-        assert_eq!(err, "--thinking only applies to a new session");
-    }
 }

@@ -37,9 +37,15 @@ async def platform_credential_headers(
     client: ClientInfo | None,
     desktop_credentials: bool,
     credentials: PlatformCredentialFactory,
+    uses_cli_oidc_connection: bool | None = None,
 ) -> PlatformCredentialHeadersResponse:
     params = validate_wire(PlatformCredentialHeadersParams, raw_params)
-    if desktop_credentials or not uses_cli_oidc(client, MISTRAL_API_KEY_ENV):
+    cli_oidc_active = (
+        uses_cli_oidc_connection
+        if uses_cli_oidc_connection is not None
+        else uses_cli_oidc(client, MISTRAL_API_KEY_ENV)
+    )
+    if desktop_credentials or not cli_oidc_active:
         raise RequestFailure(
             ProtocolErrorCode.FORBIDDEN,
             "Platform credential headers are only served to CLI OIDC clients",

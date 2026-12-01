@@ -9,7 +9,7 @@ Thank you for your interest in Mistral Vibe! We appreciate your enthusiasm and s
 Instead, tell us what you need, and our team will take it from there:
 
 - **Found a bug?** [Open an issue](https://github.com/mistralai/mistral-vibe/issues/new/choose).
-- **Want a feature or a documentation improvement?** [Start a discussion](https://github.com/mistralai/mistral-vibe/discussions/new?category=ideas) in the Ideas category.
+- **Want a feature or a documentation improvement?** [Open a feature request](https://github.com/mistralai/mistral-vibe/issues/new?template=feature-request.yml).
 
 **We especially encourage**:
 
@@ -17,7 +17,7 @@ Instead, tell us what you need, and our team will take it from there:
 - **Feedback & ideas** – Tell us what works, what doesn't, and what could be even better
 - **Documentation improvements** – Suggest clarity improvements or highlight missing pieces
 
-Mistral Vibe is in active development and our team iterates quickly, so we may take some time to answer issues and discussions.
+Mistral Vibe is in active development and our team iterates quickly, so we may take some time to answer issues.
 
 ## How to Provide Feedback
 
@@ -38,9 +38,9 @@ If you encounter a bug, please open an issue with the following information:
 
 ### Feature Requests and Feedback
 
-We'd love to hear your ideas! When submitting feedback or feature request discussions:
+We'd love to hear your ideas! When submitting feedback or a feature request:
 
-1. **Avoid duplicates**: Check opened discussions before creating a new one
+1. **Avoid duplicates**: Check open issues before creating a new one
 2. **Clear Description**: Explain what you'd like to see or improve
 3. **Use Case**: Describe your use case and why this would be valuable
 4. **Alternatives**: If applicable, mention any alternatives you've considered
@@ -88,8 +88,7 @@ This section is for developers who want to set up the repository for local devel
 
    In a source checkout, the first run builds the `vibe-rs` terminal UI from
    `vibe/cli-rust` with cargo. After changing the Rust sources, rebuild it with
-   `make build`. On Linux without the ALSA development files, set
-   `CARGO_BUILD_FLAGS=--no-default-features` to build it without voice mode.
+   `make build`.
 
 ### Building distributions
 
@@ -98,13 +97,10 @@ package (`vibe-acp` and `vibe-app-server`), the Rust terminal UI, and the
 Unified Harness runtime. The build requires a working Rust toolchain and fails
 if either native component cannot be built.
 On Linux, a wheel built from a checkout is a portable `manylinux_2_28` wheel:
-the terminal UI is linked with zig for glibc 2.28 and built without voice mode,
-like the published Linux wheels, with a warning. Voice mode needs a wheel for
-this machine only (`MATURIN_PEP517_ARGS="--compatibility linux"`) and pkg-config
-with the ALSA development files (`libasound2-dev` or `alsa-lib-devel`). Without
-them, that build also prints a warning and leaves voice mode out.
-Setting `CARGO_BUILD_FLAGS` to select features (`--features`/`-F`,
-`--no-default-features`, `--all-features`) or a `--target` skips this detection.
+the terminal UI is linked with zig for glibc 2.28, like the published Linux
+wheels. Voice mode needs no audio development package: miniaudio loads ALSA or
+PulseAudio at runtime. `CARGO_BUILD_FLAGS=--no-default-features` builds the
+terminal UI without voice mode.
 
 `VIBE_SKIP_RUST_TUI=1` may be used by development-only checks that do not need
 the terminal binary, and by test-only vibe-acp bundles that skip the setup

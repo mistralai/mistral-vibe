@@ -21,12 +21,24 @@ from vibe.app_server._config_introspect import redact_config
 from vibe.app_server.models import TurnStop
 from vibe.core.session.session_index import METADATA_FILENAME
 from vibe.observability.logging import logger
+from vibe.utils.io import ATOMIC_WRITE_TEMP
 
 EXPORT_FILENAME = "export.json"
 JOURNAL_DIRNAME = "session"
-# The session writer's half-written files: a write killed before its rename
-# leaves one behind, holding the unredacted config for metadata.
+# The session writer's half-written files and set-aside unreadable metadata:
+# either can hold the unredacted config snapshot, so neither enters the export.
 _PARTIAL_WRITE_PATTERNS = ("*.json.tmp", "*.jsonl.tmp")
+_UNREADABLE_METADATA_PREFIX = f"{METADATA_FILENAME}.unreadable-"
+
+
+def _ignore_journal_entry(_directory: str, names: list[str]) -> set[str]:
+    ignored = set(shutil.ignore_patterns(*_PARTIAL_WRITE_PATTERNS)(_directory, names))
+    for name in names:
+        if ATOMIC_WRITE_TEMP.fullmatch(name) or name.startswith(
+            _UNREADABLE_METADATA_PREFIX
+        ):
+            ignored.add(name)
+    return ignored
 
 
 class RunOutcome(StrEnum):
@@ -266,10 +278,7 @@ def copy_journal(session_dir: Path, output_dir: Path) -> str:
         shutil.rmtree(staged)
     try:
         shutil.copytree(
-            session_dir,
-            staged,
-            symlinks=True,
-            ignore=shutil.ignore_patterns(*_PARTIAL_WRITE_PATTERNS),
+            session_dir, staged, symlinks=True, ignore=_ignore_journal_entry
         )
         _redact_metadata_config(staged / METADATA_FILENAME)
         _swap_in(staged, target, previous)

@@ -3,17 +3,16 @@
 use vibe_rs::utils::transcript_cache::{QueueSpacer, TranscriptCache, TranscriptLayout};
 
 #[test]
-fn rows_above_the_queue_stay_put() {
+fn only_the_queue_and_rows_below_it_move_down() {
     let spacer = QueueSpacer { at: 10, height: 5 };
-    assert_eq!(spacer.offset(0), 0);
-    assert_eq!(spacer.offset(9), 9);
-}
-
-#[test]
-fn the_queue_and_rows_below_it_move_down() {
-    let spacer = QueueSpacer { at: 10, height: 5 };
-    assert_eq!(spacer.offset(10), 15);
-    assert_eq!(spacer.offset(12), 17);
+    for (case, row, want) in [
+        ("first row stays", 0, 0),
+        ("row above stays", 9, 9),
+        ("queue start moves", 10, 15),
+        ("row below moves", 12, 17),
+    ] {
+        assert_eq!(spacer.offset(row), want, "{case}");
+    }
 }
 
 #[test]

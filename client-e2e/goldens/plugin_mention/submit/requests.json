@@ -1,0 +1,40 @@
+[
+ {
+  "method": "session/turn/enqueue",
+  "params": {
+   "entries": [
+    {
+     "annotations": {
+      "vibe.userDisplayContent": {
+       "content": [
+        {
+         "name": "devtools",
+         "type": "vibe.plugin_mention"
+        }
+       ],
+       "host": "vibe",
+       "version": "1"
+      }
+     },
+     "content": [
+      {
+       "text": "ask @devtools to lint",
+       "type": "text"
+      }
+     ],
+     "entryId": "<client-message-id>",
+     "role": "user"
+    }
+   ],
+   "idempotencyKey": "<client-message-id>",
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "feedback/shouldShow",
+  "params": {
+   "pendingUserMessages": 1,
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ }
+]

@@ -1,4 +1,4 @@
-"""A long pinned prompt shows at most three rows, the last one cut with an ellipsis."""
+"""A long pinned prompt shows one row, cut with an ellipsis."""
 
 from __future__ import annotations
 

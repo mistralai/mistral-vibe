@@ -49,9 +49,10 @@ pub enum Event {
 /// One cached child transcript.
 pub struct ChildTranscript {
     pub transcript: Transcript,
-    /// The child's own render cache; swapped in with the transcript so the
-    /// two revision streams never collide on cached heights.
-    pub cache: crate::utils::transcript_cache::TranscriptCache,
+    /// The child's height and layout cache, keyed by its own revisions; swapped in by `swap_with`.
+    pub transcript_cache: crate::utils::transcript_cache::TranscriptCache,
+    /// Prepared rows, dropped when the view leaves the child.
+    pub markdown_cache: crate::ui::markdown::MarkdownCache,
     /// Document height of the last overflowing child frame (`View::last_total`).
     pub last_total: u16,
     pub history: Option<Vec<Value>>,
@@ -64,7 +65,8 @@ impl Default for ChildTranscript {
     fn default() -> Self {
         Self {
             transcript: Transcript::default(),
-            cache: crate::utils::transcript_cache::TranscriptCache::default(),
+            transcript_cache: crate::utils::transcript_cache::TranscriptCache::default(),
+            markdown_cache: crate::ui::markdown::MarkdownCache::default(),
             last_total: 0,
             history: None,
             history_complete: false,
@@ -75,6 +77,14 @@ impl Default for ChildTranscript {
 }
 
 impl ChildTranscript {
+    /// Exchange the transcript and everything keyed by its revisions with the view's, around a child frame.
+    pub fn swap_with(&mut self, view: &mut crate::app::View) {
+        std::mem::swap(&mut view.transcript, &mut self.transcript);
+        std::mem::swap(&mut view.transcript_cache, &mut self.transcript_cache);
+        std::mem::swap(&mut view.markdown_cache, &mut self.markdown_cache);
+        std::mem::swap(&mut view.last_total, &mut self.last_total);
+    }
+
     /// The placeholder row the empty child view shows, if any.
     pub fn placeholder(&self) -> Option<&'static str> {
         self.placeholder_with(self.transcript.is_empty())

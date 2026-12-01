@@ -14,13 +14,12 @@ from typing import Any
 
 from vibe.app_server._background_worker_process import Job, JobSet
 from vibe.app_server._storage_usage.files import touch_stale_marker
+from vibe.app_server._worktree_finished import session_finished
 from vibe.core.git.worktree import (
     BrokenCheckoutError,
-    BrokenCheckouts,
     ManagedWorktree,
     WorktreeReleaseOutcome,
 )
-from vibe.core.session.session_loader import SessionLoader
 from vibe.core.trusted_folders import TrustedFoldersManager, trusted_folders_manager
 from vibe.observability.logging import logger
 
@@ -30,16 +29,6 @@ type _Work = Path | None
 _RETRY_DELAYS = (5.0, 30.0, 120.0)
 
 
-def session_finished(session_dir: Path) -> bool:
-    # Deleted or archived. An unreadable session keeps its worktree.
-    if not session_dir.exists():
-        return True
-    try:
-        return SessionLoader.load_metadata(session_dir).archived_at is not None
-    except ValueError:
-        return False
-
-
 class WorktreeCleanup:
     def __init__(
         self,
@@ -47,12 +36,10 @@ class WorktreeCleanup:
         retry_delays: tuple[float, ...] = _RETRY_DELAYS,
         *,
         trust_store: TrustedFoldersManager | None = None,
-        broken: BrokenCheckouts | None = None,
     ) -> None:
         self._trust_store = trust_store or trusted_folders_manager
         self._session_finished = session_finished
         self._retry_delays = retry_delays
-        self.broken = broken or BrokenCheckouts()
         self._condition = threading.Condition()
         self._pending: dict[_Work, TrustedFoldersManager] = {}
         self._busy = False
@@ -81,7 +68,6 @@ class WorktreeCleanup:
             limit,
             self._session_finished,
             trust_store=(trust_store or self._trust_store).for_session(),
-            broken=self.broken,
         )
         if removed:
             # A scan that still counted the folders now reads stale.
@@ -146,7 +132,7 @@ class WorktreeCleanup:
     def _complete(
         self, managed: ManagedWorktree, *, trust_store: TrustedFoldersManager
     ) -> bool:
-        if self.broken.known(managed):
+        if managed.marked_unremovable(trust_store):
             return True
         # Broad: an escaping error would end the worker with work queued.
         try:
@@ -154,7 +140,7 @@ class WorktreeCleanup:
                 self._session_finished, trust_store=trust_store
             )
         except BrokenCheckoutError as exc:
-            self.broken.record(managed, exc)
+            managed.mark_broken(exc)
             return True
         except Exception as exc:
             logger.warning(
@@ -169,6 +155,9 @@ class WorktreeCleanup:
         if release.outcome is WorktreeReleaseOutcome.REMOVED:
             # A scan that still counted the folder now reads stale.
             touch_stale_marker()
+        if release.untrusted_repo_root is not None:
+            managed.mark_untrusted(release.untrusted_repo_root)
+            return True
         # Only a failed snapshot can succeed on retry.
         return release.outcome is not WorktreeReleaseOutcome.KEPT_DIRTY
 
@@ -224,4 +213,4 @@ def worktree_jobs(cleanup: WorktreeCleanup | None = None) -> JobSet:
     }
 
 
-__all__ = ["WorktreeCleanup", "session_finished", "worktree_jobs"]
+__all__ = ["WorktreeCleanup", "worktree_jobs"]

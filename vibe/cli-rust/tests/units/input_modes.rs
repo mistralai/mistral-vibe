@@ -285,39 +285,21 @@ fn paste_into_existing_text_keeps_prefixes_literal() {
 }
 
 #[test]
-fn wrapped_prompt_navigation_keeps_a_leading_slash_in_the_body() {
-    let mut app = wrapped_input(InputMode::Prompt, "/abcdefgh");
+fn wrapped_navigation_keeps_a_leading_slash_in_the_body() {
+    use vibe_rs::ui::chat_input::{page_cursor, vertical_cursor};
+    for (case, mode, input) in [
+        ("prompt slash", InputMode::Prompt, "/abcdefgh"),
+        ("bash absolute path", InputMode::Bash, "/usr/bin/tool"),
+    ] {
+        let mut app = wrapped_input(mode, input);
 
-    assert_eq!(vibe_rs::ui::chat_input::page_cursor(&app, true), 5);
-    assert_eq!(
-        vibe_rs::ui::chat_input::vertical_cursor(&app, true),
-        (5, true)
-    );
+        assert_eq!(page_cursor(&app, true), 5, "{case}");
+        assert_eq!(vertical_cursor(&app, true), (5, true), "{case}");
 
-    app.chat_input.cursor = 5;
-    assert_eq!(vibe_rs::ui::chat_input::page_cursor(&app, false), 0);
-    assert_eq!(
-        vibe_rs::ui::chat_input::vertical_cursor(&app, false),
-        (0, true)
-    );
-}
-
-#[test]
-fn wrapped_bash_navigation_keeps_an_absolute_path_in_the_body() {
-    let mut app = wrapped_input(InputMode::Bash, "/usr/bin/tool");
-
-    assert_eq!(vibe_rs::ui::chat_input::page_cursor(&app, true), 5);
-    assert_eq!(
-        vibe_rs::ui::chat_input::vertical_cursor(&app, true),
-        (5, true)
-    );
-
-    app.chat_input.cursor = 5;
-    assert_eq!(vibe_rs::ui::chat_input::page_cursor(&app, false), 0);
-    assert_eq!(
-        vibe_rs::ui::chat_input::vertical_cursor(&app, false),
-        (0, true)
-    );
+        app.chat_input.cursor = 5;
+        assert_eq!(page_cursor(&app, false), 0, "{case}");
+        assert_eq!(vertical_cursor(&app, false), (0, true), "{case}");
+    }
 }
 
 fn wrapped_input(mode: InputMode, input: &str) -> App {

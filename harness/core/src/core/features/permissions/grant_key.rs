@@ -61,6 +61,7 @@ mod tests {
 
     use super::GrantKey;
     use crate::core::features::permissions::PermissionPolicy;
+    use crate::core::features::permissions::public_arguments::PublicArguments;
     use crate::core::tools::external::{
         ExternalTool, ExternalToolCall, RuntimeBuiltinToolName, ToolOrigin,
     };
@@ -196,6 +197,48 @@ mod tests {
         );
 
         assert_ne!(status_key.as_str(), diff_key.as_str());
+    }
+
+    /// *Prepare*: One bash command, called with no description and with two different ones.
+    /// *Do*: Derive the three grant keys and evaluate a denylist that matches the description text.
+    /// *Assert*: The keys are equal and the denylist ignores the description, so the
+    /// model's description changes neither what a grant covers nor what a rule matches.
+    #[test]
+    fn bash_description_changes_neither_grant_key_nor_rule_match() {
+        // Prepare
+        let policy = permission_policy("deny");
+        let bash_call = |arguments: Value| ExternalToolCall {
+            action_id: "test-action".to_string(),
+            call_id: "test-call".to_string(),
+            origin: ToolOrigin::TopLevel,
+            call: ExternalTool::RuntimeBuiltin {
+                name: RuntimeBuiltinToolName::FileSystemBash,
+                invocation_name: "bash".to_string(),
+                arguments,
+            },
+        };
+        let calls = [
+            json!({"command": "git status"}),
+            json!({"command": "git status", "description": "Check the tree"}),
+            json!({"command": "git status", "description": "rm -rf everything"}),
+        ]
+        .map(bash_call);
+
+        // Do
+        let keys = calls
+            .each_ref()
+            .map(|call| GrantKey::derive(&policy, call).as_str().to_string());
+        let decision = policy.evaluate(&calls[2]);
+        let approval_input = PublicArguments::from_call(&calls[2]).to_value();
+
+        // Assert
+        assert_eq!(keys[0], keys[1]);
+        assert_eq!(keys[0], keys[2]);
+        assert_eq!(
+            decision,
+            crate::core::features::permissions::PermissionDecision::Ask
+        );
+        assert_eq!(approval_input, json!({"command": "git status"}));
     }
 
     /// *Prepare*: The same file change as a retired `file_system.search_replace` call and as a `file_system.edit` call.

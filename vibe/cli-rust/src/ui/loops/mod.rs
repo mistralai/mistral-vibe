@@ -5,7 +5,6 @@ mod form;
 mod list;
 
 use ratatui::layout::Rect;
-use ratatui::style::Style;
 use ratatui::Frame;
 
 use super::browser_box::{self, SIDE_BY_SIDE};
@@ -20,7 +19,12 @@ const CHROME: u16 = 6;
 const EMPTY: &str = "No scheduled loops.";
 
 pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
-    let layout = Layout::fit(app, area.width, area.height / 2);
+    // Expanded, the box takes every row the transcript's last rows, the loading row and the footer leave.
+    let budget = match crate::rail::expanded(app) {
+        true => super::bottom_app::room(app, area).saturating_sub(CHROME + 1),
+        false => area.height / 2,
+    };
+    let layout = Layout::fit(app, area.width, budget);
     let kind = super::bottom_app::Kind::Loops;
     super::bottom_app::draw(
         app,
@@ -118,9 +122,7 @@ fn draw_box(app: &mut App, f: &mut Frame, area: Rect, layout: Layout) {
     }
     if let Some(error) = &app.loops.error {
         let row = inner(body, layout.height() - 1, 1);
-        let style = Style::default()
-            .fg(theme::text_error())
-            .bg(theme::background());
+        let style = theme::on_bg::plain().fg(theme::text_error());
         let text = ellipsize(error, row.width.into());
         f.buffer_mut().set_string(row.x, row.y, text, style);
     }
@@ -129,7 +131,7 @@ fn draw_box(app: &mut App, f: &mut Frame, area: Rect, layout: Layout) {
 
 fn draw_list_and_details(app: &mut App, f: &mut Frame, area: Rect, body: Rect, layout: Layout) {
     if rows(app).is_empty() {
-        let muted = theme::muted_style().bg(theme::background());
+        let muted = theme::on_bg::muted();
         let row = inner(body, 0, 1);
         f.buffer_mut().set_string(row.x, row.y, EMPTY, muted);
         return;
@@ -166,7 +168,7 @@ fn draw_list_and_details(app: &mut App, f: &mut Frame, area: Rect, body: Rect, l
 
 /// The rule between the rows and the instructions: down a one-column `area`, else across it.
 fn draw_rule(f: &mut Frame, area: Rect) {
-    let style = theme::border_style().bg(theme::background());
+    let style = theme::on_bg::border();
     let buf = f.buffer_mut();
     match area.width {
         1 => (area.y..area.bottom()).for_each(|y| buf.set_string(area.x, y, "│", style)),
@@ -202,7 +204,7 @@ fn list_hints(app: &App) -> Vec<Hint> {
         ]);
     }
     hints.extend([("n", action::NEW), hints::CLOSE]);
-    hints
+    hints::with_expand(hints, app.rail.expanded)
 }
 
 fn form_hints(app: &App) -> Vec<Hint> {

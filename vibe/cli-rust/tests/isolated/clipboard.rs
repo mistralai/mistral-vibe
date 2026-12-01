@@ -1,6 +1,6 @@
 //! Clipboard transport stays available over SSH on every platform.
 
-use std::process::Command;
+use crate::common::self_exec::self_command;
 
 #[test]
 #[ignore]
@@ -11,14 +11,8 @@ fn helper_copy() {
 }
 
 fn copied_output(text: &str, ssh_variable: &str, tmux: bool) -> String {
-    let mut command = Command::new(std::env::current_exe().unwrap());
+    let mut command = self_command(&test_name!("helper_copy"));
     command
-        .args([
-            "--ignored",
-            "--exact",
-            &test_name!("helper_copy"),
-            "--nocapture",
-        ])
         .env("VIBE_TEST_CLIPBOARD_TEXT", text)
         .env_remove("SSH_CONNECTION")
         .env_remove("SSH_TTY")

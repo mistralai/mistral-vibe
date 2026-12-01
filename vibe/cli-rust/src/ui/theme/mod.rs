@@ -7,6 +7,7 @@ mod context;
 pub mod fixed;
 mod markdown;
 pub mod oklab;
+pub mod on_bg;
 pub mod palette;
 mod registry;
 pub(crate) mod syntax;
@@ -19,7 +20,6 @@ pub use markdown::{
     md_widget_quote_bar,
 };
 pub use palette::channels;
-
 pub use registry::{
     active, active_index, ansi_background, chip_background, resolve, selection_fg, selection_fg_of,
     set_active_index, ALL, AUTO_NAME,

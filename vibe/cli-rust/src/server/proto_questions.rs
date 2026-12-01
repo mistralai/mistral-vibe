@@ -34,17 +34,19 @@ pub struct UserQuestionRequest {
 }
 
 /// One answered question (`UserAnswer`).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserAnswer {
     pub question: String,
     pub answer: String,
+    #[serde(default)]
     pub is_other: bool,
 }
 
 /// The `callback/result` output payload (`UserQuestionResult`).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserQuestionResult {
     pub answers: Vec<UserAnswer>,
+    #[serde(default)]
     pub cancelled: bool,
 }

@@ -1,23 +1,15 @@
 //! Voice and narrator settings follow the accepted runtime; cache writes use an isolated Vibe home.
 
-use std::sync::{Mutex, MutexGuard};
-
 use crossterm::event::{KeyCode, KeyEvent};
 use serde_json::{json, Value};
 use vibe_rs::app::App;
 use vibe_rs::server::{HistoryEntry, MessageContent};
 
-/// Guards VIBE_HOME, which is process-global across this binary's tests.
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-/// Holds the env lock and points VIBE_HOME at a fresh temp dir.
-fn isolated_home() -> (MutexGuard<'static, ()>, tempfile::TempDir) {
-    let guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+/// Points VIBE_HOME at a fresh temp dir.
+fn isolated_home() -> tempfile::TempDir {
     let home = tempfile::tempdir().unwrap();
     std::env::set_var("VIBE_HOME", home.path());
-    (guard, home)
+    home
 }
 
 fn runtime(voice: bool, narrator: bool) -> Value {
@@ -31,7 +23,7 @@ fn runtime(voice: bool, narrator: bool) -> Value {
 
 #[test]
 fn reopened_settings_show_the_saved_server_values() {
-    let (_guard, home) = isolated_home();
+    let home = isolated_home();
     let mut app = App::default();
 
     vibe_rs::voice_app::apply_saved(&mut app, &runtime(true, true), false, false);
@@ -43,7 +35,7 @@ fn reopened_settings_show_the_saved_server_values() {
 
 #[test]
 fn unavailable_audio_warns_without_undoing_the_accepted_setting() {
-    let (_guard, _home) = isolated_home();
+    let _home = isolated_home();
     let mut app = App::default();
 
     vibe_rs::voice_app::apply_saved(&mut app, &runtime(true, false), false, true);
@@ -72,7 +64,7 @@ fn unavailable_audio_warns_without_undoing_the_accepted_setting() {
 
 #[tokio::test]
 async fn the_narrator_turns_on_only_once_the_server_accepts_it() {
-    let (_guard, _home) = isolated_home();
+    let _home = isolated_home();
     let mut app = App::default();
     let client = std::sync::Arc::new(vibe_rs::server::Client::stub());
 
@@ -93,7 +85,7 @@ async fn the_narrator_turns_on_only_once_the_server_accepts_it() {
 
 #[test]
 fn a_runtime_refresh_turns_the_narrator_on_without_a_restart() {
-    let (_guard, _home) = isolated_home();
+    let _home = isolated_home();
     let mut app = App::default();
     assert!(!app.session.startup_config.narrator_enabled);
 

@@ -28,7 +28,7 @@ pub(super) fn push(
     max_rows: usize,
 ) -> Collapsed {
     let content_width = width.saturating_sub(2) as usize;
-    let collapsed = crate::collapsed_pastes::collapse_marked(
+    let collapsed = crate::display_content::render(
         &super::message_text(message),
         message.user_display_content.as_ref(),
     );
@@ -97,20 +97,17 @@ pub(super) fn push(
     collapsed
 }
 
-/// The pinned prompt cut to `max_rows` (a loop pins as `⏵ title`), then the separator.
-/// Under a `steer`, the prompt and the steer each take one row.
+/// The pinned prompt cut to one row (a loop pins as `⏵ title`), the `steer` on one row, then the separator.
 pub(in crate::ui::transcript) fn sticky(
     message: &MessageEntry,
     fired_loop: Option<&FiredLoop>,
     steer: Option<&MessageEntry>,
     width: u16,
-    max_rows: usize,
 ) -> LinkedLines {
     let mut lines = LinkedLines::default();
     let styles = super::user::prompt_styles(fired_loop.is_some(), false, false);
-    let rows = if steer.is_some() { 1 } else { max_rows };
     match fired_loop {
-        Some(fired) => push_loop_title(&mut lines, message, fired, width, styles, rows),
+        Some(fired) => push_loop_title(&mut lines, message, fired, width, styles, 1),
         None => {
             push(
                 &mut lines,
@@ -118,7 +115,7 @@ pub(in crate::ui::transcript) fn sticky(
                 width,
                 (PROMPT_MARKER, styles),
                 false,
-                rows,
+                1,
             );
         }
     }
@@ -158,7 +155,8 @@ fn push_loop_title(
         kept.push_str(grapheme);
     }
     let mut header = LinkedLines::default();
-    super::loop_prompt::push_loop_prompt(&mut header, &kept, fired, false, styles, content_width);
+    let title = (kept.as_str(), LinkedLines::default());
+    super::loop_prompt::push_loop_prompt(&mut header, title, fired, false, styles, content_width);
     let cut = cut || header.len() > max_rows;
     header.retain(|index, _| index < max_rows);
     if cut {

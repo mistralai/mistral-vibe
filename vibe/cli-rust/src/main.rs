@@ -17,20 +17,33 @@ use vibe_rs::update_flow;
 use vibe_rs::worktree_gate;
 use vibe_rs::{agents, event_loop, observability, session_exit, setup, terminal, ui, utils};
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> std::process::ExitCode {
-    match run().await {
-        Ok(code) => code,
-        Err(error) => {
-            session_exit::print_error(&error.to_string());
-            // Flush on every exit path, after the error itself is reported.
-            observability::sentry::flush();
-            std::process::ExitCode::from(1)
+fn main() -> std::process::ExitCode {
+    // Capture and scrub OSC7577_TOKEN before any thread or child process spawns.
+    let resume_token = vibe_rs::program_resume::capture_and_scrub_token();
+    let invocation_cwd = std::env::current_dir().ok();
+    let invocation = vibe_rs::invocation::Invocation::detect(invocation_cwd.as_deref());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+    runtime.block_on(async {
+        match run(invocation_cwd, invocation, resume_token).await {
+            Ok(code) => code,
+            Err(error) => {
+                session_exit::print_error(&error.to_string());
+                // Flush on every exit path, after the error itself is reported.
+                observability::sentry::flush();
+                std::process::ExitCode::from(1)
+            }
         }
-    }
+    })
 }
 
-async fn run() -> Result<std::process::ExitCode> {
+async fn run(
+    invocation_cwd: Option<PathBuf>,
+    invocation: vibe_rs::invocation::Invocation,
+    resume_token: Option<vibe_rs::program_resume::ResumeToken>,
+) -> Result<std::process::ExitCode> {
     vibe_rs::clipboard::set_sink(Arc::new(vibe_rs::clipboard::SystemClipboard));
     let mut timings = StartupRecorder::new();
     timings.record("process_entry");
@@ -47,7 +60,6 @@ async fn run() -> Result<std::process::ExitCode> {
         Err(error) => error.exit(),
     };
     let acp_setup = vibe_rs::startup::init_entrypoint(cli.setup);
-    let invocation_cwd = std::env::current_dir().ok();
     // Resolve the headless paths right after parse, before --workdir changes
     // directory, so relative paths name what the caller meant.
     if let Some(cwd) = invocation_cwd.as_deref() {
@@ -320,11 +332,14 @@ async fn run() -> Result<std::process::ExitCode> {
     };
     app.terminal_notifier
         .enable_program_reports(vibe_rs::program_status::supported());
+    app.program_resume
+        .configure(resume_token, vibe_rs::program_resume::supported());
     // Hold the positional prompt until startup converges. An empty positional
     // (`vibe ""`) yields to the piped prompt.
     app.session.initial_prompt = cli.interactive_initial_prompt(stdin_prompt);
     // One agent config for the process, resent on every resume.
     app.session.agent_config = interactive_agent_config.clone();
+    app.session.invocation = invocation;
     app.session.start_model = start_model.clone();
     app.chat_input.history = utils::history_manager::HistoryManager::load();
     let history_flush = app.chat_input.history.flush_handle();
@@ -345,7 +360,8 @@ async fn run() -> Result<std::process::ExitCode> {
     // answer opens the wizard on the SAME child (one child per round,
     // server-owned key persistence). A worktree run's verdict sits in the
     // replay buffer; the wizard round it opens spawns its own child.
-    let (mut input, input_reader) = vibe_rs::terminal_events::spawn();
+    app.session.startup_input = cli.startup_input();
+    let (mut input, input_reader) = vibe_rs::terminal_events::spawn(app.session.startup_input);
     app.terminal_notifier.program_status_detection = input_reader.program_status.clone();
     // `--setup` never renders the chat frame: the wizard owns the first
     // paint and holds every choice behind the overlapped boot's welcome

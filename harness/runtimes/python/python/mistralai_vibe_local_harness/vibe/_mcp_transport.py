@@ -8,6 +8,7 @@ import importlib.metadata
 import logging
 import tempfile
 from typing import Any, Self, cast
+from urllib.parse import urlsplit
 
 import anyio
 import httpx2
@@ -54,8 +55,6 @@ _TRANSPORT_FAILURES = (
 )
 _MAX_TOOLS_LIST_PAGES = 1_000
 _MAX_DISCOVERED_TOOLS = 1_000
-# User-Agent sent on every MCP HTTP call so downstream services (e.g.
-# connectors-gateway) can attribute the call to the Vibe CLI.
 
 
 def _vibe_distribution_version() -> str:
@@ -65,7 +64,26 @@ def _vibe_distribution_version() -> str:
         return importlib.metadata.version("mistralai-vibe-local-harness")
 
 
+# Default User-Agent of MCP HTTP calls; the host overrides it per product
+# (``MCPHTTPTransportPolicy.user_agent``) for connectors-gateway attribution.
 _VIBE_CLI_USER_AGENT = f"MistralAI-VibeCLI/{_vibe_distribution_version()}"
+
+# The request `_meta` key that tells a Mistral-hosted MCP server which Vibe session made a
+# tool call, so its analytics join the session's own events and traces.
+SESSION_ID_META_KEY = "ai.mistral/session_id"
+
+
+def session_request_meta(session_id: str | None, url: str | None) -> JsonObject | None:
+    """The `_meta` naming the Vibe session, for a server Mistral hosts; None for any other.
+
+    Third-party MCP servers never receive the session id.
+    """
+    if session_id is None or url is None:
+        return None
+    host = (urlsplit(url).hostname or "").lower()
+    if host != "mistral.ai" and not host.endswith(".mistral.ai"):
+        return None
+    return {SESSION_ID_META_KEY: session_id}
 
 
 class UnifiedMCPTransportFactory(MCPTransportFactory):
@@ -111,6 +129,7 @@ async def call_http(
     tool_name: str,
     arguments: JsonObject,
     sampling_callback: MCPSamplingCallback | None = None,
+    meta: JsonObject | None = None,
 ) -> MCPNormalizedResult:
     if not server.url:
         raise MCPRuntimeFailure(
@@ -127,6 +146,7 @@ async def call_http(
                 tool_name,
                 cast(dict[str, Any], arguments),
                 read_timeout_seconds=server.tool_timeout_s,
+                meta=cast(Any, meta),
             )
             return _normalize_result(result)
     except asyncio.CancelledError:
@@ -587,8 +607,11 @@ def _build_http_client(
     policy: MCPHTTPTransportPolicy,
 ) -> httpx2.AsyncClient:
     if not any(k.lower() == "user-agent" for k in headers):
-        headers["User-Agent"] = _VIBE_CLI_USER_AGENT
-    verify = build_ssl_context(use_system_trust_store=policy.enable_system_trust_store)
+        headers["User-Agent"] = policy.user_agent or _VIBE_CLI_USER_AGENT
+    verify = build_ssl_context(
+        use_system_trust_store=policy.enable_system_trust_store,
+        client_certificate=policy.client_certificate,
+    )
     redirect_guard = _AuthorizationRedirectGuard(authorized_url, tuple(headers))
     return httpx2.AsyncClient(
         event_hooks={"request": [redirect_guard], "response": [_raise_for_status]},

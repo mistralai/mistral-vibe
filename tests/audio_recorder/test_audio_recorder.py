@@ -232,13 +232,13 @@ class TestStreamMode:
         task = asyncio.create_task(consume())
         await asyncio.sleep(0.05)
 
-        start = time.monotonic()
-        result = recorder.stop()
-        elapsed = time.monotonic() - start
+        assert recorder._audio_queue_drained is not None
+        with patch.object(recorder._audio_queue_drained, "wait") as drain_wait:
+            result = recorder.stop()
 
         await task
 
-        assert elapsed < 1.0
+        drain_wait.assert_not_called()
         assert result.data == b""
         assert result.duration > 0.0
         assert len(collected) == 1
@@ -275,11 +275,11 @@ class TestStreamMode:
         gen = _get_generator(mock_device_cls)
         gen.send(_make_pcm_frames(1000))
 
-        start = time.monotonic()
-        result = recorder.stop(wait_for_queue_drained=False)
-        elapsed = time.monotonic() - start
+        assert recorder._audio_queue_drained is not None
+        with patch.object(recorder._audio_queue_drained, "wait") as drain_wait:
+            result = recorder.stop(wait_for_queue_drained=False)
 
-        assert elapsed < 1.0
+        drain_wait.assert_not_called()
         assert result.data == b""
         assert result.duration > 0.0
         assert recorder.is_recording is False

@@ -36,7 +36,7 @@ pub(super) fn select(
                 preview,
                 has_file_changes: result["hasFileChanges"] == true,
             },
-            Err(error) => Event::Failed(error.message),
+            Err(error) => Event::ReadFailed(error.message),
         }
     });
 }
@@ -47,31 +47,43 @@ pub(super) fn confirm(app: &mut App, client: &Arc<Client>, inplace: bool) {
         return;
     };
     let restore_files = app.rewind.restore_files;
-    rewind(app, client, entry_id, restore_files, inplace);
+    app.rewind.sending = rewind(app, client, entry_id, restore_files, inplace, false);
 }
 
-/// Send a rewind to the user message `entry_id`.
+/// Send a rewind to the user message `entry_id`, stopping background processes first when asked.
 pub(super) fn rewind(
     app: &mut App,
     client: &Arc<Client>,
     entry_id: String,
     restore_files: bool,
     inplace: bool,
+    stop_processes: bool,
 ) -> bool {
     let Some(session_id) = app.session.session_id.clone() else {
         return false;
     };
     let client = client.clone();
     crate::ui_event::spawn(app, async move {
-        let params = serde_json::json!({
+        let mut params = serde_json::json!({
             "sessionId": session_id.clone(),
             "entryId": entry_id.clone(),
             "restoreFiles": restore_files,
             "inplace": inplace,
         });
+        if stop_processes {
+            params["stopBackgroundProcesses"] = true.into();
+        }
         match client.request_err(method::SESSION_REWIND, params).await {
             Ok(result) => done(result, entry_id, session_id, inplace),
-            Err(error) => Event::Failed(error.message),
+            Err(error) => match super::stop::running_commands(&error) {
+                Some(commands) => Event::ProcessesRunning {
+                    entry_id,
+                    inplace,
+                    commands,
+                    message: error.message,
+                },
+                None => Event::Failed(error.message),
+            },
         }
     });
     true

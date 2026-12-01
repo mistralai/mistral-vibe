@@ -85,7 +85,7 @@ pub(crate) fn is_image_content(block: &ContentBlock) -> bool {
 
 /// The uri, base64 data and media type of an embedded resource that holds an
 /// image.
-fn embedded_image(resource: &ResourceContents) -> Option<(&str, &str, &str)> {
+pub(crate) fn embedded_image(resource: &ResourceContents) -> Option<(&str, &str, &str)> {
     match resource {
         ResourceContents::BlobResourceContents {
             uri,

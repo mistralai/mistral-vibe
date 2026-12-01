@@ -25,6 +25,7 @@ from vibe.core.platform_auth import (
     CachedPrincipal,
     PlatformCredentialFactory,
     PlatformCredentialProvider,
+    is_mistral_platform_host,
 )
 from vibe.core.types import Backend
 from vibe.utils.api_keys import resolve_api_key, session_credentials
@@ -128,23 +129,27 @@ def still_signed_in_as(
 def _api_key(
     provider: ProviderConfig, credentials: UtilityCredentials | None
 ) -> str | None:
+    allow_oidc = not (credentials is not None and provider.backend == Backend.MISTRAL)
     if credentials is not None and credentials.run_keys:
         with session_credentials(credentials.run_keys):
-            return resolve_api_key(provider.api_key_env_var)
-    return resolve_api_key(provider.api_key_env_var)
+            return resolve_api_key(provider.api_key_env_var, allow_oidc=False)
+    return resolve_api_key(provider.api_key_env_var, allow_oidc=allow_oidc)
 
 
 def _user_token(
     provider: ProviderConfig, credentials: UtilityCredentials | None
 ) -> _UserToken | None:
     """The connection's sign-in when ``provider``'s calls send it instead of
-    an API key: a first-party provider, on a connection with a sign-in, in a
-    run that brings no key of its own.
+    an API key: a first-party provider, on a connection with a sign-in.
+
+    When a connection uses a user token (OIDC), a per-run Mistral key is a
+    conflicting configuration (rejected at session start and model resolution),
+    never a silent switch to API-key mode.
     """
     if credentials is None or provider.backend != Backend.MISTRAL:
         return None
     env_var = provider.api_key_env_var
-    if not env_var or (credentials.run_keys and credentials.run_keys.get(env_var)):
+    if not env_var and not is_mistral_platform_host(provider.api_base):
         return None
     selected = credentials.platform(env_var)
     # An API key provider has the same shape as a sign-in: it is a key, and

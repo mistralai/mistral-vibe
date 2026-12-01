@@ -53,6 +53,7 @@ from vibe.core.config import (
 from vibe.core.config.layers.growthbook import GrowthbookLayer
 from vibe.core.experiments.active import ExperimentName
 from vibe.core.identity import IdentityResult
+from vibe.core.identity_cache import IdentityCache
 from vibe.core.platform_auth import (
     ApiKeyPlatformCredentialProvider,
     PlatformCredentialProvider,
@@ -72,7 +73,10 @@ def _service(
 ) -> ConnectorCatalogService:
     """A channel's service over a process catalog of its own."""
     shared = SharedConnectorCatalog(
-        cache_path=cache_path, fetch_bootstrap=fetch_bootstrap, clock=clock or time.time
+        identity=IdentityCache(),
+        cache_path=cache_path,
+        fetch_bootstrap=fetch_bootstrap,
+        clock=clock or time.time,
     )
     return ConnectorCatalogService(
         shared, implicit_source_enabled=implicit_source_enabled
@@ -107,9 +111,10 @@ async def test_manage_connectors_url_builds_console_share_link(monkeypatch) -> N
         lambda _config, _credentials=None: provider,
     )
     resolve = AsyncMock(return_value=identity)
-    monkeypatch.setattr(connector_catalog._IDENTITY_CACHE, "resolve", resolve)
+    identity_cache = IdentityCache()
+    monkeypatch.setattr(identity_cache, "resolve", resolve)
 
-    url = await connector_catalog._manage_connectors_url(config)
+    url = await connector_catalog._manage_connectors_url(config, identity_cache)
 
     # Identity must be fetched from the versioned API base (.../v1/users/me),
     # not the bare connectors bootstrap server root.
@@ -138,7 +143,9 @@ async def test_manage_connectors_url_none_without_mistral_provider(monkeypatch) 
         connector_catalog, "_resolve_provider", lambda _config, _credentials=None: None
     )
 
-    assert await connector_catalog._manage_connectors_url(config) is None
+    assert (
+        await connector_catalog._manage_connectors_url(config, IdentityCache()) is None
+    )
 
 
 @pytest.mark.asyncio
@@ -156,11 +163,12 @@ async def test_manage_connectors_url_none_when_identity_incomplete(monkeypatch) 
         "_resolve_provider",
         lambda _config, _credentials=None: provider,
     )
-    monkeypatch.setattr(
-        connector_catalog._IDENTITY_CACHE, "resolve", AsyncMock(return_value=identity)
-    )
+    identity_cache = IdentityCache()
+    monkeypatch.setattr(identity_cache, "resolve", AsyncMock(return_value=identity))
 
-    assert await connector_catalog._manage_connectors_url(config) is None
+    assert (
+        await connector_catalog._manage_connectors_url(config, identity_cache) is None
+    )
 
 
 @pytest.mark.asyncio
@@ -866,6 +874,7 @@ async def test_a_failed_bootstrap_answers_another_service_in_the_process(
 
     orchestrator = _orchestrator()
     shared = SharedConnectorCatalog(
+        identity=IdentityCache(),
         cache_path=tmp_path / "connectors.json",
         fetch_bootstrap=fetch,
         clock=lambda: 1_000,
@@ -911,7 +920,9 @@ async def test_concurrent_first_fetches_share_one_bootstrap_request(
     orchestrator = _orchestrator()
 
     shared = SharedConnectorCatalog(
-        cache_path=tmp_path / "connectors.json", fetch_bootstrap=fetch
+        identity=IdentityCache(),
+        cache_path=tmp_path / "connectors.json",
+        fetch_bootstrap=fetch,
     )
 
     def service(_name: str) -> ConnectorCatalogService:
@@ -2390,7 +2401,9 @@ async def test_a_refresh_from_one_channel_reaches_every_session_following_it(
         return {"connectors": [_connector(ready=connected[0])]}
 
     shared = SharedConnectorCatalog(
-        cache_path=tmp_path / "connectors.json", fetch_bootstrap=fetch
+        identity=IdentityCache(),
+        cache_path=tmp_path / "connectors.json",
+        fetch_bootstrap=fetch,
     )
     orchestrator = _orchestrator()
 
@@ -2513,7 +2526,9 @@ async def test_a_sessionless_refresh_fetches_every_account_a_session_follows(
 
     service = ConnectorCatalogService(
         SharedConnectorCatalog(
-            cache_path=tmp_path / "connectors.json", fetch_bootstrap=fetch
+            identity=IdentityCache(),
+            cache_path=tmp_path / "connectors.json",
+            fetch_bootstrap=fetch,
         ),
         implicit_source_enabled=False,
         sessionless_catalog_factory=sessionless,
@@ -2558,7 +2573,9 @@ async def test_a_released_account_is_not_refetched(
 
     service = ConnectorCatalogService(
         SharedConnectorCatalog(
-            cache_path=tmp_path / "connectors.json", fetch_bootstrap=fetch
+            identity=IdentityCache(),
+            cache_path=tmp_path / "connectors.json",
+            fetch_bootstrap=fetch,
         ),
         implicit_source_enabled=False,
         sessionless_catalog_factory=sessionless,
@@ -2718,7 +2735,9 @@ async def test_a_sessionless_refresh_without_an_api_key_still_fetches_followed_a
 
     service = ConnectorCatalogService(
         SharedConnectorCatalog(
-            cache_path=tmp_path / "connectors.json", fetch_bootstrap=fetch
+            identity=IdentityCache(),
+            cache_path=tmp_path / "connectors.json",
+            fetch_bootstrap=fetch,
         ),
         implicit_source_enabled=False,
         sessionless_catalog_factory=sessionless,

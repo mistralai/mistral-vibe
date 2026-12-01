@@ -5,6 +5,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from itertools import compress, count
 from operator import is_not
+from typing import Any
 
 from vibe.app_server._model import validate_wire
 from vibe.app_server._patch import apply_json_patch, make_json_patch
@@ -226,8 +227,51 @@ def unchanged_prefix(before: Sequence[object], after: Sequence[object]) -> int:
     )
 
 
+# The last dump of each in-progress entry, held next to the state it was taken
+# from. A dump is reused only for that very object, so an entry replaced by
+# another is dumped afresh; one mutated in place would not be.
+type EntryDumps = dict[str, tuple[PublicHistoryEntry, dict[str, Any]]]
+
+
+def _previous_dump(
+    entry: PublicHistoryEntry, entry_dumps: EntryDumps | None
+) -> dict[str, Any]:
+    cached = entry_dumps.get(entry.id) if entry_dumps is not None else None
+    if cached is not None and cached[0] is entry:
+        return cached[1]
+    return entry.model_dump(mode="json", by_alias=True)
+
+
+def _current_dump(
+    entry: PublicHistoryEntry, entry_dumps: EntryDumps | None
+) -> dict[str, Any]:
+    dumped = entry.model_dump(mode="json", by_alias=True)
+    if entry_dumps is None:
+        return dumped
+    if entry.generation_status is PublicEntryGenerationStatus.IN_PROGRESS:
+        entry_dumps[entry.id] = (entry, dumped)
+    else:
+        entry_dumps.pop(entry.id, None)
+    return dumped
+
+
+def _forget_dropped_dumps(
+    entry_dumps: EntryDumps | None, history: list[PublicHistoryEntry], start: int
+) -> None:
+    if not entry_dumps:
+        return
+    missing = entry_dumps.keys() - {entry.id for entry in history[start:]}
+    if missing:
+        missing -= {entry.id for entry in history[:start]}
+    for entry_id in missing:
+        del entry_dumps[entry_id]
+
+
 def reconcile_snapshot(
-    previous: PublicSessionState, current: PublicSessionState
+    previous: PublicSessionState,
+    current: PublicSessionState,
+    *,
+    entry_dumps: EntryDumps | None = None,
 ) -> list[AppServerEvent]:
     events: list[AppServerEvent] = [SessionSnapshot(current)]
     if previous.session != current.session:
@@ -260,12 +304,14 @@ def reconcile_snapshot(
                 previous=prior,
                 entry=entry,
                 patch=make_json_patch(
-                    prior.model_dump(mode="json", by_alias=True),
-                    entry.model_dump(mode="json", by_alias=True),
+                    _previous_dump(prior, entry_dumps),
+                    _current_dump(entry, entry_dumps),
                     append_paths=_STREAMING_TEXT_PATHS,
                 ),
             )
         )
+
+    _forget_dropped_dumps(entry_dumps, current_history, start)
 
     previous_turns = {turn.id: turn for turn in previous.turns or []}
     for current_turn in current.turns or []:

@@ -27,6 +27,7 @@ from pydantic import JsonValue
 import pytest
 
 from mistralai_vibe_local_harness.protocol import (
+    RustCompletionFinishReason,
     RustCompletionResult,
     RustCompletionResultToolCallPart,
     RustCompletionSucceededEvent,
@@ -50,6 +51,7 @@ from mistralai_vibe_local_harness.vibe._session_api_transport import (
     LocalSessionApiTransport,
 )
 from vibe.app_server._admin_config import OrgConfigSource
+from vibe.app_server._listed_rows import ListedRows
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._runtime import HarnessProcess
 from vibe.app_server._session_api_streams import SessionBatch
@@ -57,6 +59,8 @@ from vibe.app_server._session_backend_port import (
     SessionBackendEvent,
     SessionEventSubscription,
 )
+from vibe.app_server._session_hosts import NO_SESSION_HOSTS
+from vibe.app_server._session_lease_poll import SharedSessionLeases
 from vibe.app_server._unified_harness_backend_adapter import (
     UnifiedHarnessBackendAdapter,
     UnifiedHarnessBackendHostAdapter,
@@ -117,7 +121,13 @@ async def api_host(
         del options, require_api_key, entrypoint, org_config
         return context
 
-    return adapt_harness_host(create_harness_host(), build_context)
+    return adapt_harness_host(
+        create_harness_host(),
+        build_context,
+        session_hosts=NO_SESSION_HOSTS,
+        session_leases=SharedSessionLeases(),
+        listed_rows=ListedRows(),
+    )
 
 
 @asynccontextmanager
@@ -179,8 +189,8 @@ class StreamBatches:
 
         ``items`` keep their order: put a detail item, such as
         ``vibe.turn_details`` or ``vibe.callback_details``, right after the API
-        event it adds to. ``extensions`` are the state items (usage, queue,
-        retrying, ...), which come last.
+        event it adds to. ``extensions`` are the state items (title source,
+        queue, ...), which come last.
         """
         events: list[Event | VibeExtensionEvent] = []
         for item in [*items, *extensions]:
@@ -255,10 +265,24 @@ async def publish(
 
 
 def api_transport(adapter: UnifiedHarnessBackendAdapter) -> LocalSessionApiTransport:
-    """The Session API transport an adapter on the Session API path sends through."""
+    """The local runtime's Session API transport an adapter sends through."""
     api_path = adapter._api_path
     assert api_path is not None
-    return api_path.commands.transport
+    transport = api_path.commands.transport
+    assert isinstance(transport, LocalSessionApiTransport)
+    return transport
+
+
+def model_answer(
+    action: Any, parts: list[Any], *, finish_reason: RustCompletionFinishReason = "stop"
+) -> RustCompletionSucceededEvent:
+    """The model's completion of ``action`` with ``parts``."""
+    return RustCompletionSucceededEvent(
+        action_id=action.action_id,
+        result=RustCompletionResult(
+            parts=parts, finish_reason=finish_reason, usage=USAGE
+        ),
+    )
 
 
 def use_answering_model(

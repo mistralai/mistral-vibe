@@ -3,17 +3,18 @@ use serde_json::{Value, json};
 use super::{CONFIG_SECRET, FixtureCase};
 use crate::core::features::compaction::{
     CompactionBudgets, CompactionProjection, CompactionProjectionFit, CompactionTrigger,
-    PendingCompaction,
+    PartialSummary, PendingCompaction,
 };
 use crate::core::features::programmatic_tool_calling::{
     PendingProgramOperation, ProgramExecution, ProgramFunctionRecord, ProgramOperationRecord,
 };
 use crate::core::features::skills;
-use crate::core::hooks::hook_action_id;
+use crate::core::features::usage::CommittedTokenUsage;
+use crate::core::hooks::{HookContextMessage, hook_action_id};
 use crate::core::pending_input::{PendingEntry, PendingInput};
 use crate::core::tools::execution::external_call::{ExternalCallStage, PendingExternalCall};
 use crate::core::tools::external::RuntimeBuiltinToolName;
-use crate::core::wire::user_message::OutputType;
+use crate::core::wire::user_message::{OutputType, TurnInputKind};
 use crate::core::{
     ActivePhase, ActiveTurn, AssistantPart, AssistantRole, AssistantSemanticPart, CandidateMessage,
     CompletionCandidate, CompletionFinishReason, CompletionPurpose, ContentBlock, ExternalTool,
@@ -25,7 +26,7 @@ use crate::core::{
 };
 
 pub(super) fn fixture_cases() -> Vec<FixtureCase> {
-    vec![
+    let cases = vec![
         FixtureCase {
             file_name: "idle-empty.json",
             state: empty_state(),
@@ -60,7 +61,40 @@ pub(super) fn fixture_cases() -> Vec<FixtureCase> {
         },
         FixtureCase {
             file_name: "active-hook-pre-agent.json",
-            state: pre_agent_hook_state(),
+            state: pre_agent_hook_state(
+                vec![text_block("start work")],
+                TurnInputKind::User,
+                Vec::new(),
+                Vec::new(),
+            ),
+        },
+        FixtureCase {
+            file_name: "active-hook-pre-agent-empty-context.json",
+            state: pre_agent_hook_state(
+                Vec::new(),
+                TurnInputKind::Context,
+                Vec::new(),
+                vec![HookContextMessage {
+                    content: vec![text_block("Agent result from /root/worker: done")],
+                }],
+            ),
+        },
+        FixtureCase {
+            file_name: "active-hook-pre-agent-context.json",
+            state: pre_agent_hook_state(
+                Vec::new(),
+                TurnInputKind::Context,
+                vec![text_block("CI log: 3 failures")],
+                Vec::new(),
+            ),
+        },
+        FixtureCase {
+            file_name: "active-user-turn-delivered-steering.json",
+            state: user_turn_delivered_steering_state(),
+        },
+        FixtureCase {
+            file_name: "active-context-turn-input.json",
+            state: context_turn_input_state(),
         },
         FixtureCase {
             file_name: "active-hook-pre-llm.json",
@@ -110,7 +144,44 @@ pub(super) fn fixture_cases() -> Vec<FixtureCase> {
             "terminal-interrupted-without-reason.json",
             TurnOutcome::Interrupted { reason: None },
         ),
-    ]
+    ];
+    cases
+        .into_iter()
+        .map(|mut case| {
+            align_synthetic_turn_context(&mut case.state);
+            case
+        })
+        .collect()
+}
+
+/// Aligns synthetic fixture context bookkeeping with live Core state: a committed active or
+/// terminal Turn has already consumed waiting context, and a running user Turn records its input.
+fn align_synthetic_turn_context(state: &mut HarnessState) {
+    let committed_or_terminal = match &state.turn {
+        TurnState::Active(active) => !active.is_awaiting_pre_agent_hook(),
+        TurnState::Terminal { .. } => true,
+        TurnState::Idle | TurnState::Compacting { .. } => false,
+    };
+    if committed_or_terminal {
+        state
+            .context
+            .restore_waiting_context(0)
+            .expect("clearing waiting context always succeeds");
+    }
+    if state.context.turn_input().is_some() {
+        return;
+    }
+    let Some(active) = state.active() else {
+        return;
+    };
+    if active.is_awaiting_pre_agent_hook() || active.input_reduced {
+        return;
+    }
+    let input = state.context.legacy_turn_input(active.delivered_steering);
+    state
+        .context
+        .restore_turn_input(input)
+        .expect("a user's Turn input is a user message");
 }
 
 fn fixture_config() -> HarnessConfig {
@@ -229,7 +300,17 @@ fn awaiting_state(compaction: Option<CompactionFixturePhase>) -> HarnessState {
             // The in-context summary was cut off after its first words.
             CompactionFixturePhase::CutOffRetry => in_context
                 .after_cut_off(
-                    Some("The user asked to rename the config".to_string()),
+                    PartialSummary::new(
+                        Some("The user asked to rename the config".to_string()),
+                        Some(TokenUsage {
+                            input_tokens: 1_200,
+                            output_tokens: 300,
+                            total_tokens: 1_500,
+                            cached_input_tokens: 0,
+                            cache_write_tokens: 0,
+                            reasoning_tokens: 0,
+                        }),
+                    ),
                     tools,
                     budget,
                     prompts,
@@ -267,6 +348,16 @@ fn awaiting_state(compaction: Option<CompactionFixturePhase>) -> HarnessState {
         crate::core::features::compaction::EstimateCorrection::restore(1.25)
             .expect("fixture estimate correction is valid");
     state.last_reported_context_tokens = Some(41_000);
+    state.committed_token_usage = Some(CommittedTokenUsage {
+        input_tokens: 96_000,
+        output_tokens: 4_500,
+        cached_input_tokens: 64_000,
+    });
+    state.turn_token_usage = Some(CommittedTokenUsage {
+        input_tokens: 41_000,
+        output_tokens: 1_500,
+        cached_input_tokens: 32_000,
+    });
     state
 }
 
@@ -283,7 +374,14 @@ fn between_turn_manual_compaction_state() -> HarnessState {
     state
 }
 
-fn pre_agent_hook_state() -> HarnessState {
+/// A Turn waiting on its pre-agent hook. A `context` Turn has no user content; its own context
+/// may be empty, when what waits for it, which the hook reads, is its only input.
+fn pre_agent_hook_state(
+    user_content: Vec<ContentBlock>,
+    input_kind: TurnInputKind,
+    context_input: Vec<ContentBlock>,
+    context_messages: Vec<HookContextMessage>,
+) -> HarnessState {
     let mut state = empty_state();
     let turn_id = "turn-pre-agent".to_string();
     state.turn = TurnState::Active(ActiveTurn {
@@ -294,7 +392,10 @@ fn pre_agent_hook_state() -> HarnessState {
                 action_id: hook_action_id(&turn_id, HookPoint::PreAgentTurn),
                 hook_binding_ids: vec!["hook-pre-agent".to_string()],
                 turn_id,
-                user_content: vec![text_block("start work")],
+                user_content,
+                input_kind,
+                context_input,
+                context_messages,
             },
         },
         pending_context: Vec::new(),
@@ -305,6 +406,63 @@ fn pre_agent_hook_state() -> HarnessState {
         input_reduced: false,
     });
     state
+}
+
+/// A user's Turn waiting on its model reply, with one steering message delivered after its own
+/// message. Its checkpoint writes `delivered_steering` and no `context.turn_input`, since the
+/// steering count finds the input.
+fn user_turn_delivered_steering_state() -> HarnessState {
+    let mut state = historical_state();
+    state
+        .context
+        .extend_new_turn(
+            "turn-user-steered",
+            Vec::new(),
+            Some(StoredMessage::visible(Message::user_text("fix the build"))),
+        )
+        .expect("the fixture Turn starts");
+    state
+        .context
+        .push_in_current_turn(StoredMessage::visible(Message::user_text(
+            "also run the tests",
+        )));
+    state.turn = TurnState::Active(committed_turn("turn-user-steered", 1));
+    state
+}
+
+/// A Turn a context input started, waiting on its model reply. The steering count cannot find
+/// an injected input, so the checkpoint records `context.turn_input`.
+fn context_turn_input_state() -> HarnessState {
+    let mut state = historical_state();
+    state
+        .context
+        .extend_new_turn(
+            "turn-context-input",
+            Vec::new(),
+            Some(StoredMessage::injected(Message::context(vec![text_block(
+                "the deploy finished",
+            )]))),
+        )
+        .expect("the fixture Turn starts");
+    state.turn = TurnState::Active(committed_turn("turn-context-input", 0));
+    state
+}
+
+/// A running Turn that committed its input and waits on its model reply.
+fn committed_turn(turn_id: &str, delivered_steering: u32) -> ActiveTurn {
+    ActiveTurn {
+        turn_id: turn_id.to_string(),
+        iterations: 1,
+        phase: ActivePhase::AwaitingCompletion {
+            action_id: crate::core::action_id::completion("checkpoint-fixture-task", 2, 5),
+        },
+        pending_context: Vec::new(),
+        model_input_ready: false,
+        output_limit_retries: 0,
+        output_type: None,
+        delivered_steering,
+        input_reduced: false,
+    }
 }
 
 fn completion_hook_state(point: HookPoint) -> HarnessState {

@@ -24,6 +24,7 @@ use crate::core::config::{HarnessConfigUpdate, HarnessSettings};
 use crate::core::features::compaction::CompactionTrigger;
 use crate::core::features::notifications::Notification;
 use crate::core::features::permissions::{ApprovalFailureReason, ApprovalOutcome};
+use crate::core::features::usage::CommittedTokenUsage;
 use crate::core::hooks::{HookPoint, HookResult};
 use crate::core::wire::completion::CompletionResult;
 use crate::core::wire::content::ContentBlock;
@@ -141,6 +142,26 @@ pub(crate) struct Inspection {
     pub(super) context_revision: u64,
     pub(super) tool_catalog_revision: u64,
     pub(super) last_input_id: u64,
+    /// Tokens of the committed replies and successful compactions; absent
+    /// until one reports usage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) token_usage: Option<CommittedTokenUsage>,
+    /// Input plus output tokens of the latest committed reply: the size the
+    /// compaction check compares with its threshold. Absent when there is no
+    /// measurement: before the first reply, after a reply without usage or
+    /// reporting no input, after a compaction, or after a change of model
+    /// facts, of the compaction model's window or of image delivery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) context_tokens: Option<u64>,
+    /// Tokens of the current or latest Turn's committed replies and of the
+    /// automatic compactions inside it; absent until that Turn reports usage.
+    /// A compaction between Turns counts only in `token_usage`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) turn_token_usage: Option<CommittedTokenUsage>,
+    /// The keys of the live instructions a Runtime set, sorted; absent when
+    /// none is live.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) instruction_keys: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -159,6 +180,8 @@ pub(crate) enum HarnessCommand {
     ApprovalCompleted {
         action_id: String,
         outcome: ApprovalOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     ApprovalFailed {
         action_id: String,
@@ -177,6 +200,12 @@ pub(crate) enum HarnessCommand {
         output_type: Option<OutputType>,
     },
     ContextMessage {
+        content: Vec<ContentBlock>,
+    },
+    ContextInput {
+        turn_id: String,
+        mode: UserMessageMode,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         content: Vec<ContentBlock>,
     },
     InstructionsUpsert {
@@ -252,6 +281,7 @@ impl HarnessCommand {
             Self::UserMessage { .. } => "user_message",
             Self::AgentMessage { .. } => "agent_message",
             Self::ContextMessage { .. } => "context_message",
+            Self::ContextInput { .. } => "context_input",
             Self::InstructionsUpsert { .. } => "instructions_upsert",
             Self::InstructionsDelete { .. } => "instructions_delete",
             Self::Notification { .. } => "notification",
@@ -290,6 +320,7 @@ impl HarnessCommand {
             Self::UserMessage { .. }
             | Self::AgentMessage { .. }
             | Self::ContextMessage { .. }
+            | Self::ContextInput { .. }
             | Self::InstructionsUpsert { .. }
             | Self::InstructionsDelete { .. }
             | Self::Notification { .. }

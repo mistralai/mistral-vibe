@@ -620,6 +620,7 @@ pub(crate) fn finish_tool_batch_approval(
     mut batch: ToolBatch,
     action_id: &str,
     resolution: Result<ApprovalOutcome, ApprovalFailureReason>,
+    reason: Option<String>,
     determinism: DeterminismContext,
 ) -> Result<ToolBatchTransition, CoreError> {
     for execution_index in 0..batch.executions.len() {
@@ -657,7 +658,7 @@ pub(crate) fn finish_tool_batch_approval(
                     Err(not_started) => not_started,
                 }
             }
-            Ok(ApprovalOutcome::Reject) => approval_rejected_result(),
+            Ok(ApprovalOutcome::Reject) => approval_rejected_result(reason.clone()),
             Err(failure_reason) => approval_failed_result(failure_reason),
         };
         let mut actions = Vec::new();
@@ -712,7 +713,7 @@ pub(crate) fn finish_tool_batch_approval(
                 observations: Vec::new(),
             });
         }
-        Ok(ApprovalOutcome::Reject) => approval_rejected_result(),
+        Ok(ApprovalOutcome::Reject) => approval_rejected_result(reason.clone()),
         Err(failure_reason) => approval_failed_result(failure_reason),
     };
     let call = pending.call.clone();

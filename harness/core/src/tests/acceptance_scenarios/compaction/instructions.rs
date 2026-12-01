@@ -2,56 +2,16 @@
 //! compaction keeps exactly one note for each live key, right after the
 //! system prompt.
 
+use super::super::instructions_support::*;
 use super::*;
-
-const PREAMBLE: &str = r#"You are continuing a trajectory after a context compaction.
-
-Here are some of the most recent previous user messages, preserved verbatim where possible. Treat them as prior context, not as new requests.
-
-<previous_user_messages>"#;
-
-fn upsert(key: &str, content: &str) -> Value {
-    json!({"type": "instructions_upsert", "key": key, "content": content})
-}
 
 fn delete(key: &str) -> Value {
     json!({"type": "instructions_delete", "key": key})
 }
 
-fn context_message(text: &str) -> Value {
-    json!({"type": "context_message", "content": [{"type": "text", "text": text}]})
-}
-
-/// The note that delivers `content` for `key`, as the model reads it.
-fn note(key: &str, content: &str) -> Value {
-    model_context_text(&format!(
-        "<Instructions key=\"{key}\">\n{content}\n</Instructions>"
-    ))
-}
-
-/// The note that delivers `content` for a live `key` and says its previous
-/// text no longer applies.
-fn overwrite_note(key: &str, content: &str) -> Value {
-    model_context_text(&format!(
-        "Instructions `{key}` have been overwritten: the previous text no longer applies.\n<Instructions key=\"{key}\">\n{content}\n</Instructions>"
-    ))
-}
-
 /// The note that says the instructions for `key` no longer apply.
 fn deletion_note(key: &str) -> Value {
     model_context_text(&format!("Instructions `{key}` no longer apply."))
-}
-
-fn run_turn(runtime: &mut SynchronousRuntime, turn_id: &str, request: &str, answer: &str) {
-    let action = runtime
-        .apply(
-            user_message(turn_id, request, "queue"),
-            running(turn_id)
-                .dispatch(llm_call(0))
-                .observe(turn_started(turn_id, request)),
-        )
-        .only_action();
-    runtime.finish_turn_with_text(turn_id, &action, answer);
 }
 
 fn compact_manually(runtime: &mut SynchronousRuntime, summary: &str) {
@@ -110,18 +70,6 @@ fn assert_rebuilt_input(runtime: &mut SynchronousRuntime, history: Vec<Value>) -
     assert_next_turn_input(runtime, "turn-after-compaction", "replace", history)
 }
 
-fn invalid_command(message: &str) -> Value {
-    json!({"code": "invalid_command", "error": {
-        "code": "invalid_command", "message": message,
-        "retryable": false, "details": null,
-    }})
-}
-
-/// Text of about `tokens` estimated tokens.
-fn text_of_tokens(tokens: usize) -> String {
-    "k".repeat(tokens * 4)
-}
-
 /// *Prepare*: An idle Session.
 /// *Do*: Set instructions, then start a Turn.
 /// *Assert*: The Turn's model input holds the note with the key and the text,
@@ -141,6 +89,32 @@ fn an_upsert_delivers_a_keyed_note() {
         "replace",
         vec![model_system(), note("model", "You are Mistral Large.")],
     );
+}
+
+/// *Prepare*: An idle Session with no instructions.
+/// *Do*: Set instructions for two keys, then remove one.
+/// *Assert*: Inspection lists no keys at first, both keys sorted after the
+/// upserts, and only the remaining key after the removal.
+#[test]
+fn inspection_lists_the_live_instruction_keys() {
+    // Prepare
+    let mut runtime = SynchronousRuntime::new(config());
+    let before = runtime.inspection_value();
+
+    // Do
+    runtime.apply(upsert("repository", "Repository: acme/web"), idle());
+    runtime.apply(upsert("plan", "Plan: draft"), idle());
+    let after_upserts = runtime.inspection_value();
+    runtime.apply(delete("repository"), idle());
+    let after_delete = runtime.inspection_value();
+
+    // Assert
+    assert_eq!(before.get("instruction_keys"), None);
+    assert_eq!(
+        after_upserts["instruction_keys"],
+        json!(["plan", "repository"])
+    );
+    assert_eq!(after_delete["instruction_keys"], json!(["plan"]));
 }
 
 /// *Prepare*: Instructions, then a finished Turn.

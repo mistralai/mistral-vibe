@@ -32,7 +32,7 @@ pub fn found(app: &App) -> Vec<Mention> {
         .map(|(start, end)| Mention {
             start,
             end,
-            paste: None,
+            ..Mention::default()
         })
         .collect()
 }

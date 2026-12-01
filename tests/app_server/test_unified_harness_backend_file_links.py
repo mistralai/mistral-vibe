@@ -39,11 +39,13 @@ def test_local_desktop_file_guidance_preserves_the_selected_prompt(
         base=base,
         extra=extra,
         local_desktop=True,
+        loadable_skills={"desktop:desktop"},
     )
     expected_base = base or with_surface_instructions(
         build_vibe_code_system_instructions(variant=variant),
         variant=variant,
         surface="desktop",
+        loadable_skills={"desktop:desktop"},
     )
 
     assert instructions == "\n\n".join([
@@ -51,11 +53,12 @@ def test_local_desktop_file_guidance_preserves_the_selected_prompt(
         runtime_module._DESKTOP_FILE_LINK_INSTRUCTIONS.strip(),
         extra,
     ])
-    assert "[src/main.ts:42](file:///absolute/worktree/src/main.ts)" in instructions
+    assert "[src/main.ts:42](file:///absolute/worktree/src/main.ts#L42)" in instructions
+    assert "#L42-L50" in instructions
     assert "file:///C:/absolute/path" in instructions
     assert "Percent-encode spaces" in instructions
     assert "active worktree" in instructions
-    assert "Keep line numbers in the link label" in instructions
+    assert "Keep line numbers in the link label" not in instructions
     assert "files outside the current session workspace" in instructions
 
 

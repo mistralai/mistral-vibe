@@ -1,4 +1,16 @@
-//! Wall-clock formatting for epoch-millisecond timestamps.
+//! Wall-clock formatting for epoch-millisecond timestamps and elapsed durations.
+
+/// `<1s`, `12s`, `1m 12s`, `1h 2m 3s`.
+pub fn elapsed(ms: u64) -> String {
+    let seconds = ms / 1_000;
+    let (hours, minutes, seconds) = (seconds / 3_600, seconds % 3_600 / 60, seconds % 60);
+    match (hours, minutes, seconds) {
+        (0, 0, 0) => "<1s".to_owned(),
+        (0, 0, _) => format!("{seconds}s"),
+        (0, _, _) => format!("{minutes}m {seconds}s"),
+        _ => format!("{hours}h {minutes}m {seconds}s"),
+    }
+}
 
 /// Local `%Y-%m-%d %H:%M:%S %Z`, as the app-server formats scheduled runs.
 pub fn format_local(ms: u64) -> String {

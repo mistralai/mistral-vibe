@@ -6,7 +6,7 @@ mod pty;
 mod session;
 mod supervisor;
 
-use session::{Session, CTRL_Z, SUSPEND_HINT};
+use session::{Session, CTRL_G, CTRL_Z, SUSPEND_HINT};
 
 // Scenario A: terminal close (SIGHUP) while suspended must kill the CLI; the
 // app-server then dies from stdin EOF (no Drop runs on a signal death).
@@ -140,6 +140,40 @@ fn terminal_close_while_backgrounded_kills_the_cli() {
         "expected death by SIGHUP, got {exit:?}"
     );
     s.wait_backend_gone();
+}
+
+// Scenario H: quit reads in-flight mouse reports up to a DA1 reply before leaving raw mode (VIBE-6234).
+#[test]
+fn quit_reads_mouse_reports_still_in_flight() {
+    let mut s = Session::start();
+    s.wait_session_started();
+    let start = s.hold_da1();
+    s.signal(libc::SIGTERM);
+    s.wait_output_since(start, b"\x1b[c");
+    s.send(&b"\x1b[<35;1728;1301M".repeat(50));
+    s.answer_da1();
+    let exit = s.wait_exit("SIGTERM");
+    assert_eq!(exit.code(), Some(0), "expected clean exit, got {exit:?}");
+    let released = s.position_since(start, b"\x1b[?1003l");
+    let barrier = s.position_since(start, b"\x1b[c");
+    let cooked = s.position_since(start, b"\x1b[?1049l");
+    assert!(
+        released < barrier && barrier < cooked,
+        "DA1 must follow the mouse release and precede raw mode's end"
+    );
+}
+
+// Scenario I: SIGTERM while the external editor is open still quits cleanly.
+#[test]
+fn sigterm_while_editing_quits_cleanly() {
+    let mut s = Session::start();
+    s.wait_session_started();
+    let start = s.mark();
+    s.send(CTRL_G);
+    s.wait_output_since(start, b"\x1b[?1049l");
+    s.signal(libc::SIGTERM);
+    let exit = s.wait_exit("SIGTERM while editing");
+    assert_eq!(exit.code(), Some(0), "expected clean exit, got {exit:?}");
 }
 
 /// The ignored supervisor entry, spawned as a process by `Session::start`.

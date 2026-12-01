@@ -9,8 +9,6 @@ import secrets
 import time
 from typing import Literal
 
-from croniter import CroniterError, croniter
-from dateutil.tz import gettz
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -40,6 +38,9 @@ _CRON_FIELD_COUNT = 5
 def _next_cron_fire(cron: str, now: float) -> float:
     if len(cron.split()) != _CRON_FIELD_COUNT:
         raise ValueError("Cron must be a standard 5-field expression.")
+    from croniter import CroniterError, croniter
+    from dateutil.tz import gettz
+
     try:
         timezone = gettz()
         if timezone is None:
@@ -116,6 +117,27 @@ class _StoredLoopsV1(BaseModel):
     loops: list[ScheduledPrompt] = Field(max_length=MAX_LOOPS_PER_SESSION)
 
 
+SCHEDULED_LOOPS_FILE = "scheduled-loops.json"
+
+
+def unified_session_dir(storage_root: str | Path, session_id: str) -> Path:
+    return Path(storage_root) / "unified" / session_id
+
+
+def stored_loops_path(storage_root: str | Path, session_id: str) -> Path:
+    return unified_session_dir(storage_root, session_id) / SCHEDULED_LOOPS_FILE
+
+
+def load_stored_loops(path: Path) -> list[ScheduledPrompt] | None:
+    """A persisted loop store, None when it does not exist. Raises when it
+    cannot be read or parsed.
+    """
+    if not path.exists():
+        return None
+    stored = _StoredLoopsV1.model_validate_json(path.read_text())
+    return [loop.model_copy(deep=True) for loop in stored.loops]
+
+
 def read_stored_loops(path: Path) -> list[ScheduledPrompt]:
     """Best-effort read of a persisted loop store.
 
@@ -124,12 +146,9 @@ def read_stored_loops(path: Path) -> list[ScheduledPrompt]:
     whole read.
     """
     try:
-        if not path.exists():
-            return []
-        stored = _StoredLoopsV1.model_validate_json(path.read_text())
+        return load_stored_loops(path) or []
     except Exception:
         return []
-    return [loop.model_copy(deep=True) for loop in stored.loops]
 
 
 class UnifiedScheduledLoops:

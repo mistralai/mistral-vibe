@@ -25,6 +25,7 @@ import base64
 import codecs
 from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
+import errno
 import hashlib
 import hmac
 import json
@@ -43,7 +44,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import IO, Any, Literal, NamedTuple
+from typing import IO, Any, Literal, NamedTuple, Protocol
 import zlib
 
 SNIFF_BYTES = 4_096
@@ -60,8 +61,10 @@ MAX_COUNTED_FILE_BYTES = 32 * 1_024 * 1_024
 """The largest file ``read_file`` reads to the end to count its lines."""
 MAX_DIRECTORY_ENTRIES = 500
 """The most entries one ``read_file`` of a directory lists."""
-MAX_IMAGE_BYTES = 10 * 1_024 * 1_024
-"""The largest image ``read_file`` returns."""
+MAX_ENCODED_IMAGE_BYTES = 10 * 1_024 * 1_024
+"""The largest base64-encoded image a provider accepts."""
+MAX_IMAGE_BYTES = MAX_ENCODED_IMAGE_BYTES * 3 // 4
+"""The largest image ``read_file`` returns: base64 grows it by 4/3."""
 MAX_WRITE_BYTES = 64_000
 MAX_WRITE_PREVIOUS_CONTENT_BYTES = 64_000
 MAX_EDIT_FILE_SIZE_BYTES = 512 * 1_024 * 1_024
@@ -243,6 +246,14 @@ def _image_mime_type(raw: bytes) -> str | None:
     return None
 
 
+def image_too_large_message(size: int) -> str:
+    return (
+        f"image too large ({size} bytes; max {MAX_IMAGE_BYTES / 1_048_576:.1f} MiB, "
+        f"so it fits the provider's {MAX_ENCODED_IMAGE_BYTES // 1_048_576} MiB "
+        "limit once base64-encoded). Resize or crop it, then use the smaller copy"
+    )
+
+
 def _read_image(
     path: Path, handle: IO[bytes], raw_prefix: bytes, *, mime_type: str
 ) -> tuple[dict[str, Any], dict[str, str]]:
@@ -253,9 +264,8 @@ def _read_image(
     """
     data = raw_prefix + handle.read(MAX_IMAGE_BYTES + 1 - len(raw_prefix))
     if len(data) > MAX_IMAGE_BYTES:
-        raise ValueError(
-            f"Image is too large to read: {path} is over {MAX_IMAGE_BYTES} bytes"
-        )
+        size = max(len(data), os.fstat(handle.fileno()).st_size)
+        raise ValueError(f"{path}: {image_too_large_message(size)}")
     return {
         "path": str(path),
         "content": f"Image file ({mime_type}, {len(data)} bytes).",
@@ -1962,7 +1972,8 @@ LOGIN_PROFILE_FILES = (
 )
 """The files a bash or zsh login profile starts from, by root: ``/``,
 ``$HOME``, or ``$ZDOTDIR`` (``$HOME`` when unset). A change to any of them
-captures the profile again before the next command."""
+captures the profile again before the next command. Other readers of the login
+profile must follow this list (ADR 0026)."""
 # Variables a shell sets for itself, which describe the capture, not a command.
 _LOGIN_SHELL_VARIABLES = frozenset({"PWD", "OLDPWD", "SHLVL", "_"})
 _LOGIN_ENV_FORMAT = 2
@@ -2157,14 +2168,32 @@ def with_raised_oom_score(argv: Sequence[str]) -> list[str]:
     return ["/bin/sh", "-c", _OOM_SCORE_PRELUDE, *argv]
 
 
+class ShellProcess(Protocol):
+    """What the shell tool uses of a started command: an
+    ``asyncio.subprocess.Process`` or a ``SpawnedProcess``.
+    """
+
+    @property
+    def pid(self) -> int: ...
+    @property
+    def returncode(self) -> int | None: ...
+    @property
+    def stdout(self) -> asyncio.StreamReader | None: ...
+    @property
+    def stderr(self) -> asyncio.StreamReader | None: ...
+    async def wait(self) -> int: ...
+    def terminate(self) -> None: ...
+
+
 async def spawn_shell(
     argv: Sequence[str], *, cwd: str | Path, env: Mapping[str, str]
-) -> asyncio.subprocess.Process:
+) -> ShellProcess:
     """Start a shell command with piped output, in its own process group.
 
     On POSIX, standard input is a pipe closed at once rather than
     ``/dev/null``, which a command may have deleted. On Linux the command
-    is the OOM killer's first pick (see ``with_raised_oom_score``).
+    is the OOM killer's first pick (see ``with_raised_oom_score``). On
+    POSIX the command starts with ``posix_spawn`` (see ``SpawnedProcess``).
     """
     if sys.platform == "win32":
         return await asyncio.create_subprocess_exec(
@@ -2177,6 +2206,18 @@ async def spawn_shell(
         )
     stdin = closed_input()
     try:
+        # With fd 0-2 closed, a pipe could land on them, and duplicating a
+        # descriptor onto itself would keep it close-on-exec: subprocess
+        # handles that. The newest pipe above 2 means they are open.
+        if stdin > _STDERR_DESCRIPTOR and _posix_spawn_usable():
+            try:
+                return await SpawnedProcess.start(
+                    with_raised_oom_score(argv), cwd=cwd, env=env, stdin=stdin
+                )
+            except NotImplementedError:
+                # A libc without POSIX_SPAWN_SETSID.
+                global _posix_spawn_refused
+                _posix_spawn_refused = True
         return await asyncio.create_subprocess_exec(
             *with_raised_oom_score(argv),
             stdout=asyncio.subprocess.PIPE,
@@ -2188,6 +2229,189 @@ async def spawn_shell(
         )
     finally:
         os.close(stdin)
+
+
+_STDERR_DESCRIPTOR = 2
+_posix_spawn_refused = False
+
+
+def _posix_spawn_usable() -> bool:
+    return (
+        not _posix_spawn_refused
+        and hasattr(os, "posix_spawn")
+        and os.access("/bin/sh", os.X_OK)
+    )
+
+
+# sh -c PRELUDE CWD ARGV... runs ARGV in CWD: posix_spawn has no portable way
+# to set the folder.
+_CHDIR_PRELUDE = 'cd -- "$0" && exec "$@"'
+
+
+class SpawnedProcess:
+    """A command started with ``posix_spawn``. ``subprocess`` forks for a
+    command with a folder, a new session, or descriptors to close, and a fork
+    copies this process's whole memory map while it holds the GIL: about
+    25 ms for a large app server, with every other thread waiting. As
+    ``close_fds`` does, the descriptors this process could pass on are closed
+    in the command. A thread waits for the exit, as asyncio's own child
+    watcher does.
+    """
+
+    def __init__(
+        self,
+        pid: int,
+        stdout: asyncio.StreamReader,
+        stderr: asyncio.StreamReader,
+        exited: asyncio.Future[int],
+    ) -> None:
+        self.pid = pid
+        self.stdout = stdout
+        self.stderr = stderr
+        self._exited = exited
+
+    @classmethod
+    async def start(
+        cls, argv: Sequence[str], *, cwd: str | Path, env: Mapping[str, str], stdin: int
+    ) -> SpawnedProcess:
+        folder = os.path.abspath(cwd)
+        executable = _executable(argv[0], folder, env)
+        loop = asyncio.get_running_loop()
+        stdout_read, stdout_write = os.pipe()
+        stderr_read, stderr_write = os.pipe()
+        try:
+            pid = _spawn_shell_prelude(
+                [folder, executable, *argv[1:]],
+                env,
+                [(stdin, 0), (stdout_write, 1), (stderr_write, 2)],
+            )
+        except BaseException:
+            os.close(stdout_read)
+            os.close(stderr_read)
+            raise
+        finally:
+            os.close(stdout_write)
+            os.close(stderr_write)
+        exited: asyncio.Future[int] = loop.create_future()
+        threading.Thread(
+            target=_reap, args=(pid, loop, exited), name=f"reap-{pid}", daemon=True
+        ).start()
+        readers: list[asyncio.StreamReader] = []
+        try:
+            for descriptor in (stdout_read, stderr_read):
+                readers.append(await _pipe_reader(loop, descriptor))
+        except BaseException:
+            # Cancelled while connecting: nobody could stop the command then.
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(pid, signal.SIGKILL)
+            if not readers:
+                os.close(stderr_read)
+            raise
+        return cls(pid, readers[0], readers[1], exited)
+
+    @property
+    def returncode(self) -> int | None:
+        return self._exited.result() if self._exited.done() else None
+
+    async def wait(self) -> int:
+        return await asyncio.shield(self._exited)
+
+    def terminate(self) -> None:
+        if self.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(self.pid, signal.SIGTERM)
+
+
+def _spawn_shell_prelude(
+    arguments: list[str], env: Mapping[str, str], streams: list[tuple[int, int]]
+) -> int:
+    for attempt in range(2):
+        kept = {source for source, _ in streams}
+        try:
+            return os.posix_spawn(
+                "/bin/sh",
+                ["/bin/sh", "-c", _CHDIR_PRELUDE, *arguments],
+                dict(env),
+                file_actions=[
+                    *(
+                        (os.POSIX_SPAWN_DUP2, source, target)
+                        for source, target in streams
+                    ),
+                    *(
+                        (os.POSIX_SPAWN_CLOSE, descriptor)
+                        for descriptor in _inheritable_descriptors()
+                        if descriptor not in kept
+                    ),
+                ],
+                setsid=True,
+                setsigdef=(signal.SIGPIPE, signal.SIGXFSZ),
+            )
+        except OSError as error:
+            # macOS fails the spawn when a descriptor to close was closed
+            # since it was listed: list them again.
+            if error.errno != errno.EBADF or attempt:
+                raise
+    raise AssertionError("unreachable")
+
+
+def _executable(name: str, folder: str, env: Mapping[str, str]) -> str:
+    """``name`` as the command's shell finds it from ``folder``; it fails
+    before anything runs, as ``subprocess`` reports it.
+    """
+    if not os.path.isdir(folder):
+        raise FileNotFoundError(2, "No such file or directory", folder)
+    if not os.access(folder, os.X_OK):
+        raise PermissionError(13, "Permission denied", folder)
+    if os.sep in name:
+        path = os.path.join(folder, name)
+        if os.access(path, os.X_OK) and not os.path.isdir(path):
+            return path
+    else:
+        found = shutil.which(name, path=os.pathsep.join(os.get_exec_path(env)))
+        if found is not None:
+            return found
+    raise FileNotFoundError(2, "No such file or directory", name)
+
+
+def _inheritable_descriptors() -> list[int]:
+    """This process's descriptors above 2 that a command would inherit."""
+    listing = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
+    descriptors: list[int] = []
+    for entry in os.listdir(listing):
+        descriptor = int(entry)
+        if descriptor <= _STDERR_DESCRIPTOR:
+            continue
+        with contextlib.suppress(OSError):  # the listing's own, now closed
+            if os.get_inheritable(descriptor):
+                descriptors.append(descriptor)
+    return descriptors
+
+
+def _reap(
+    pid: int, loop: asyncio.AbstractEventLoop, exited: asyncio.Future[int]
+) -> None:
+    try:
+        _, status = os.waitpid(pid, 0)
+        code = os.waitstatus_to_exitcode(status)
+    except ChildProcessError:
+        code = 255  # reaped elsewhere, as asyncio reports it
+    with contextlib.suppress(RuntimeError):  # the loop closed meanwhile
+        loop.call_soon_threadsafe(lambda: exited.done() or exited.set_result(code))
+
+
+async def _pipe_reader(
+    loop: asyncio.AbstractEventLoop, descriptor: int
+) -> asyncio.StreamReader:
+    reader = asyncio.StreamReader(loop=loop)
+    try:
+        pipe = os.fdopen(descriptor, "rb", buffering=0)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    await loop.connect_read_pipe(
+        lambda: asyncio.StreamReaderProtocol(reader, loop=loop), pipe
+    )
+    return reader
 
 
 def closed_input() -> int:
@@ -2202,7 +2426,7 @@ def closed_input() -> int:
 
 
 async def collect_bash(
-    process: asyncio.subprocess.Process,
+    process: ShellProcess,
     *,
     command: str,
     timeout_seconds: int,
@@ -2229,12 +2453,21 @@ async def collect_bash(
             _capture(process.stdout, stdout), _capture(process.stderr, stderr)
         )
     )
+    exited = asyncio.ensure_future(process.wait())
     timed_out = False
+    left_running = False
     try:
-        try:
-            await asyncio.wait_for(process.wait(), timeout=timeout_seconds)
-        except TimeoutError:
+        # A command ends once it exited and its output reached its end: a
+        # child left with ``&`` that keeps the output open keeps it running.
+        # ``wait`` alone returns at the exit on Python 3.14 (gh-119710).
+        await asyncio.wait({exited, readers}, timeout=timeout_seconds)
+        if exited.done():
+            exited.result()
+        if not (exited.done() and readers.done()):
             timed_out = True
+            # Windows stops a process tree from its root: once the shell
+            # exited, what it left with ``&`` runs on.
+            left_running = sys.platform == "win32" and process.returncode is not None
             await kill(process)
         # Output written just before the exit may still be in the pipes, and a
         # process that left the group may hold them open: wait only briefly.
@@ -2242,9 +2475,15 @@ async def collect_bash(
         stderr_text = stderr.render(output_encoding)
         if timed_out:
             advice = f" {timeout_advice}" if timeout_advice else ""
+            outcome = (
+                "; it exited, but a process it started still holds its output"
+                " and was not stopped"
+                if left_running
+                else " and was stopped"
+            )
             stderr_text += (
-                f"\n[The command timed out after {timeout_seconds}s and was"
-                f" stopped. The output above is what it printed until then.{advice}]"
+                f"\n[The command timed out after {timeout_seconds}s{outcome}."
+                f" The output above is what it printed until then.{advice}]"
             )
         return {
             "command": command,
@@ -2256,10 +2495,11 @@ async def collect_bash(
         }
     finally:
         await kill(process)
-        if not readers.done():
-            readers.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await readers
+        for task in (exited, readers):
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
 
 
 async def run_bash(
@@ -2361,7 +2601,7 @@ def decode_output(raw: bytes, encoding: str) -> str:
     return raw.decode(encoding, errors="replace")
 
 
-async def kill(process: asyncio.subprocess.Process) -> None:
+async def kill(process: ShellProcess) -> None:
     """Kill the process and its group, tolerating one that already exited.
 
     The process must lead its own group (``start_new_session``). On POSIX the
@@ -2398,8 +2638,12 @@ async def kill(process: asyncio.subprocess.Process) -> None:
         except (ProcessLookupError, PermissionError, OSError):
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 process.terminate()
-    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-        await process.wait()
+    # Briefly: up to Python 3.13 an asyncio process's ``wait`` also waits for
+    # its output pipes, which a child that left the group can keep open.
+    with contextlib.suppress(
+        ProcessLookupError, PermissionError, OSError, TimeoutError
+    ):
+        await asyncio.wait_for(process.wait(), timeout=_OUTPUT_DRAIN_SECONDS)
 
 
 class _OutputCapture:

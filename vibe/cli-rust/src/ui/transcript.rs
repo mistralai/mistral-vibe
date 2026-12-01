@@ -1,6 +1,7 @@
 //! Transcript scrollback: renders flattened entries into wrapped lines, top-anchored until it overflows.
 
 mod anchor;
+mod banner;
 pub(crate) mod diff;
 mod difflib;
 mod document;
@@ -8,20 +9,21 @@ mod entry;
 mod layout;
 mod paint;
 mod preview;
+mod session_cursor;
 pub mod sticky;
 mod table_cells;
 mod viewport;
 
 pub use diff::{gutter_width, language, occurrences, render_edit_diff, DiffOccurrence, DiffRow};
-pub use difflib::{unified_diff, Hunk, Opcode, Tag};
+pub use difflib::{unified_diff, Hunk};
 
 pub(crate) use document::selection_slice;
 pub use preview::{draw_tail, Shown, Tail};
 
 use ratatui::layout::Rect;
-use ratatui::text::{Line, Span};
 use ratatui::Frame;
 
+use self::banner::banner;
 use self::viewport::{document_height, measure, Hitmaps, Viewport};
 use super::{markdown, scrollbar, theme};
 use crate::app::App;
@@ -29,10 +31,16 @@ use crate::selection::{RegionId, ScrollTarget};
 use crate::utils::scroll::{absorb_growth, scroll_view};
 use crate::utils::transcript_cache::QueueSpacer;
 
+/// Columns right of the content: a blank one, then the scrollbar's, so text never moves when it shows.
+const GUTTER: u16 = 2;
+
 pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     crate::mouse::register_region(app, area, crate::mouse::MouseTarget::Transcript);
-    let full_w = area.width;
-    let content_w = full_w.saturating_sub(1);
+    let content_w = area.width.saturating_sub(GUTTER);
+    let content_area = Rect {
+        width: content_w,
+        ..area
+    };
     let selected = app.queue.selected.clone();
     let paused = app.queue.header_shortcuts();
     let queue_hints = crate::ui::loading::queue_hints(app);
@@ -44,24 +52,24 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         .as_ref()
         .and_then(|selection| selection.table_cell.as_ref())
         .map(|selection| (selection.key.clone(), selection.head_offset()));
-    // The promo is width-wrapped, so each layout width gets its own banner rows.
-    let empty = app.view.transcript.is_empty();
-    let banner_full = banner(app, full_w, empty);
-    let banner_content = banner(app, content_w, empty);
+    let banner = banner(app, content_w, app.view.transcript.is_empty());
     let details = layout::DetailsContext::of(app);
+    let cursor = session_cursor::Cursor::of(app);
     let selecting = app
         .selection
         .region
         .as_ref()
         .is_some_and(|region| region.owner == RegionId::Main);
     let view = &mut app.view;
-    view.selection_region.area = area;
+    // The gutter, scrollbar included, is outside the selectable content.
+    view.selection_region.area = content_area;
+    view.selection_region.scrollbar = false;
     view.selection_region.scroll_target = ScrollTarget::Transcript;
     view.selection_region.scroll_area = area;
     // Only the transcript can re-render rows scrolled out of the viewport.
     view.selection_region.document = true;
     view.transcript_cache
-        .ensure_context(full_w, content_w, theme::active_index(), paused, raw);
+        .ensure_context(content_w, content_w, theme::active_index(), paused, raw);
     view.transcript_cache
         .ensure_details(details.map(|context| context.running));
     view.selection_chrome.clear();
@@ -76,26 +84,25 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let mouse_position = view.mouse_position;
     let pulse_frame = view.pulse_frame;
 
-    // Full width decides overflow; measuring stops once entries pass the rows under the banner.
-    let banner_rows = measure(banner_full.lines(), full_w).saturating_add(1);
+    // Measuring stops once entries pass the rows under the banner.
+    let banner_rows = measure(banner.lines(), content_w).saturating_add(1);
     let fitting = layout::build(
         &mut view.transcript_cache,
         &mut view.markdown_cache,
         &view.expanded,
         &view.transcript,
-        full_w,
+        content_w,
         (paused, raw, details),
         area.height.saturating_sub(banner_rows),
     )
-    .map(|layout| document_height(banner_full.lines(), layout, full_w))
+    .map(|layout| document_height(banner.lines(), layout, content_w))
     .filter(|&total| !scroll_view(total, area.height, view.scroll).overflow);
-    if let Some(total_full) = fitting {
+    if let Some(total) = fitting {
         // Short content flows from the top (banner top-left), no scrollbar; the queue stays at the bottom.
         view.scroll_to_entry = None;
         view.sticky_prompt = None;
         view.sticky_steer = None;
         view.scroll_anchor = None;
-        view.selection_region.scrollbar = false;
         view.selection_scrollbar.clear();
         view.scroll = 0;
         view.scroll_target = 0;
@@ -104,9 +111,9 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         view.selection_region.top = top;
         let layout = view
             .transcript_cache
-            .layout(view.transcript.revision(), full_w)
-            .expect("full-width layout was cached");
-        let spacer = layout.queue_spacer(area.height.saturating_sub(total_full));
+            .layout(view.transcript.revision(), content_w)
+            .expect("the fitting layout was cached");
+        let spacer = layout.queue_spacer(area.height.saturating_sub(total));
         view.queue_spacer = spacer;
         viewport::render(
             &view.expanded,
@@ -126,10 +133,10 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
             f,
             Viewport {
                 layout,
-                area,
-                width: full_w,
+                area: content_area,
+                width: content_w,
                 top,
-                banner: &banner_full,
+                banner: &banner,
                 spacer,
                 pulse_frame,
                 selected: selected.as_deref(),
@@ -140,11 +147,16 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
                 rewind: rewind.as_deref(),
             },
         );
+        cursor.settle(
+            view,
+            &mut app.session_nav,
+            f,
+            (content_area, top + i32::from(banner_rows)),
+        );
         return;
     }
 
-    // Overflow: reserve a 1-column scrollbar gutter and cull at `width - 1`.
-    view.selection_region.scrollbar = true;
+    // Overflow: the scrollbar takes the gutter's last column.
     view.queue_spacer = QueueSpacer::default();
     let preparing = view.transcript_cache.preparing_history();
     let content_layout = layout::build(
@@ -157,8 +169,8 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         u16::MAX,
     )
     .expect("an unbounded layout is cached");
-    let total = document_height(banner_content.lines(), content_layout, content_w);
-    let document_top = measure(banner_content.lines(), content_w).saturating_add(1);
+    let total = document_height(banner.lines(), content_layout, content_w);
+    let document_top = measure(banner.lines(), content_w).saturating_add(1);
     let pin = sticky::Geometry {
         layout: content_layout,
         transcript: &view.transcript,
@@ -201,16 +213,20 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         view.scroll = scroll;
         view.scroll_target = scroll;
     }
+    let shown = (&view.transcript, &view.expanded);
+    let scroll = (&mut view.scroll, &mut view.scroll_target);
+    let items = cursor.reveal(
+        shown,
+        scroll,
+        content_layout,
+        (document_top, total, area.height, pin),
+    );
     let scroll = scroll_view(total, area.height, view.scroll);
     view.scroll = scroll.scroll;
     view.at_top = scroll.position == 0;
     view.scroll_target = view.scroll_target.min(total.saturating_sub(area.height));
-    let content_area = Rect {
-        width: content_w,
-        ..area
-    };
     let scrollbar_area = Rect {
-        x: area.x + content_w,
+        x: area.right().saturating_sub(1),
         width: 1,
         ..area
     };
@@ -243,7 +259,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
             area: content_area,
             width: content_w,
             top,
-            banner: &banner_content,
+            banner: &banner,
             spacer: QueueSpacer::default(),
             pulse_frame,
             selected: selected.as_deref(),
@@ -253,6 +269,12 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
             raw,
             rewind: rewind.as_deref(),
         },
+    );
+    cursor.paint(
+        &mut app.session_nav,
+        items,
+        f,
+        (content_area, top + i32::from(document_top)),
     );
     sticky::draw(app, f, content_area, pinned);
     scrollbar::draw(
@@ -265,35 +287,4 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         scroll.position,
     );
     super::jump_to_bottom::draw(app, f, content_area);
-}
-
-/// The rows above the entries: the welcome banner, naming a viewed child's own model, the promo and plan offer with their links, then an empty child view's placeholder.
-fn banner(app: &App, width: u16, transcript_empty: bool) -> markdown::LinkedLines {
-    let model = app.subagents.viewed_model();
-    let mut banner = app
-        .view
-        .banner
-        .view(&app.session.startup_config, model.as_deref(), width);
-    if let Some(promo) = &app.view.promo {
-        banner.append(markdown::guttered(promo, width, theme::ORANGE));
-    }
-    if let Some(offer) = crate::startup::banners::switch_key_offer(app) {
-        entry::startup::push_plan_offer(&mut banner, &offer, width);
-    }
-    // The subagent transcript placeholder (one blank row above) flows under the banner.
-    if let (Some(child_id), true) = (
-        app.subagents.viewed_subagent_id.as_deref(),
-        transcript_empty,
-    ) {
-        if let Some(placeholder) = app
-            .subagents
-            .transcripts
-            .child(child_id)
-            .and_then(|child| child.placeholder_with(true))
-        {
-            banner.push_gap();
-            banner.push(Line::from(Span::styled(placeholder, theme::muted_style())));
-        }
-    }
-    banner
 }

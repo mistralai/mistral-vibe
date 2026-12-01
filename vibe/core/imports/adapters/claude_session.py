@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
 import json
+import logging
 from pathlib import Path
 from uuid import UUID
 
@@ -13,6 +15,8 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 from vibe.core.imports._session import VibeSessionPayload
 from vibe.core.types import FunctionCall, LLMMessage, Role, ToolCall
 
+logger = logging.getLogger(__name__)
+
 
 class ClaudeTranscriptError(ValueError):
     """A Claude transcript cannot be read safely."""
@@ -20,10 +24,11 @@ class ClaudeTranscriptError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class ClaudeSessionSummary:
-    """The lightweight identity and path of one Claude session."""
+    """The identity, path and working directory of one Claude session."""
 
     id: UUID
     path: Path
+    cwd: Path
 
 
 class ClaudeMessage(BaseModel):
@@ -45,6 +50,10 @@ class ClaudeTranscriptRecord(BaseModel):
     timestamp: datetime | None = None
     message: ClaudeMessage | None = None
     ai_title: str | None = Field(default=None, alias="aiTitle")
+
+    @property
+    def is_conversation(self) -> bool:
+        return self.message is not None and self.type in {"user", "assistant"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,9 +79,13 @@ class ClaudeSessionSource:
                 continue
             for transcript_path in sorted(project_path.glob("*.jsonl")):
                 session_id = _parse_session_id(transcript_path)
-                if session_id is not None:
+                if session_id is None:
+                    continue
+                if (cwd := _conversation_cwd(transcript_path)) is not None:
                     sessions.append(
-                        ClaudeSessionSummary(id=session_id, path=transcript_path)
+                        ClaudeSessionSummary(
+                            id=session_id, path=transcript_path, cwd=cwd
+                        )
                     )
         return sessions
 
@@ -88,26 +101,20 @@ class ClaudeSessionSource:
                 f"Claude transcript has no UUID filename: {transcript_path}"
             ) from exc
 
-        records: list[ClaudeTranscriptRecord] = []
         try:
-            transcript = transcript_path.open(encoding="utf-8")
-        except FileNotFoundError as exc:
+            records = list(_records(transcript_path))
+        except OSError as exc:
             raise ClaudeTranscriptError(
                 f"Could not read Claude transcript: {transcript_path}"
             ) from exc
-        try:
-            with transcript:
-                for line in transcript:
-                    records.append(ClaudeTranscriptRecord.model_validate_json(line))
-        except (UnicodeError, ValidationError) as exc:
-            raise ClaudeTranscriptError(
-                f"Invalid Claude row in {transcript_path}"
-            ) from exc
 
-        cwd = next((record.cwd for record in records if record.cwd), None)
+        cwd = next(
+            (record.cwd for record in records if record.is_conversation and record.cwd),
+            None,
+        )
         if cwd is None:
             raise ClaudeTranscriptError(
-                f"Claude transcript has no working directory: {transcript_path}"
+                f"Claude transcript has no conversation: {transcript_path}"
             )
         return ClaudeTranscript(
             id=session_id, path=transcript_path, cwd=Path(cwd), records=records
@@ -236,6 +243,36 @@ class _ClaudeSessionTranslator:
         if text:
             messages.append(LLMMessage(role=Role.user, content="\n".join(text)))
         return messages
+
+
+def _records(transcript_path: Path) -> Iterator[ClaudeTranscriptRecord]:
+    # Skips rows Claude left partial or that a newer Claude version writes differently.
+    with transcript_path.open("rb") as transcript:
+        for line_number, line in enumerate(transcript, start=1):
+            if not line.strip():
+                continue
+            try:
+                yield ClaudeTranscriptRecord.model_validate_json(line)
+            except ValidationError as exc:
+                logger.debug(
+                    "claude_transcript_row_skipped path=%s line=%d error=%s",
+                    transcript_path,
+                    line_number,
+                    exc.errors()[0]["type"],
+                )
+
+
+def _conversation_cwd(transcript_path: Path) -> Path | None:
+    try:
+        for record in _records(transcript_path):
+            if record.is_conversation and record.cwd:
+                return Path(record.cwd)
+    except OSError as exc:
+        logger.warning(
+            "claude_transcript_unreadable path=%s error=%s", transcript_path, exc
+        )
+        return None
+    return None
 
 
 def _parse_session_id(transcript_path: Path) -> UUID | None:

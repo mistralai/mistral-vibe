@@ -141,6 +141,9 @@ class StreamGuard:
         self._clock = clock or LoopClock()
         self._phase: _Phase = "first_output"
         self._first_output_deadline: float | None = None
+        self._first_output_wait_started_at: float | None = None
+        # From the start of the try that produced it to the first output of this guard.
+        self.time_to_first_output: float | None = None
         self._last_data_at: float | None = None
         # The silence that the idle deadline now allows: the idle limit, or less of
         # the first-output wait when heartbeats alone have filled the rest.
@@ -162,6 +165,7 @@ class StreamGuard:
         """Start the wait for the first output of a new attempt or model call."""
         self._phase = "first_output"
         now = self._clock.now()
+        self._first_output_wait_started_at = now
         self._first_output_deadline = now + self.first_output_seconds
         self._last_data_at = now
         self._reschedule()
@@ -182,8 +186,14 @@ class StreamGuard:
 
     def mark_output(self) -> None:
         """Record output: from now on, silence is measured against the idle limit."""
+        now = self._clock.now()
+        if (
+            self.time_to_first_output is None
+            and self._first_output_wait_started_at is not None
+        ):
+            self.time_to_first_output = now - self._first_output_wait_started_at
         self._phase = "idle"
-        self._last_data_at = self._clock.now()
+        self._last_data_at = now
         self._reschedule()
 
     def stalled(self) -> StreamStalledError:

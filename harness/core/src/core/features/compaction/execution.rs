@@ -2,9 +2,9 @@ use crate::core::action_id;
 use crate::core::error::CoreError;
 
 use super::{
-    CompactionInputs, CompactionProjection, CompactionProjectionFit, CompactionTrigger, Rebuilt,
-    Reduction, SummaryAcceptance, SummaryCut, SummaryCutCause, SummaryRejection,
-    accept_cut_off_summary, accept_summary, minimum_replacement_fits,
+    CompactionInputs, CompactionProjection, CompactionProjectionFit, CompactionTrigger,
+    PartialSummary, Rebuilt, Reduction, SummaryAcceptance, SummaryCut, SummaryCutCause,
+    SummaryRejection, accept_cut_off_summary, accept_summary, minimum_replacement_fits,
 };
 
 use crate::core::model_context::ModelContext;
@@ -170,8 +170,12 @@ pub(crate) enum CompactionResolution {
 
 pub(crate) enum CompactionAttemptResolution {
     Retry(PendingCompaction),
-    /// The summary replaced the history.
-    Compacted(Box<CompactionResolution>),
+    /// The summary replaced the history. `usage` is that of the call that
+    /// wrote the summary kept, which can be an earlier attempt's.
+    Compacted {
+        resolution: Box<CompactionResolution>,
+        usage: Option<TokenUsage>,
+    },
     Resolve(Box<CompactionResolution>),
 }
 
@@ -202,7 +206,8 @@ pub(crate) fn finish_compaction(
             fail_compaction_or_fall_back(context, pending, inputs, invalid_summary_error(rejection))
         }
         SummaryAcceptance::CutOff { partial } => {
-            retry_cut_off_compaction(context, pending, partial, candidate.usage, inputs)
+            let partial = PartialSummary::new(partial, candidate.usage);
+            retry_cut_off_compaction(context, pending, partial, inputs)
         }
         SummaryAcceptance::ReplacementTooLarge => Ok(CompactionAttemptResolution::Resolve(
             Box::new(fail_compaction(pending, replacement_too_large_error())),
@@ -234,7 +239,7 @@ fn compacted(
         attempt: pending.attempt(),
         trigger: pending.trigger(),
         summary: rebuilt.summary,
-        usage,
+        usage: usage.clone(),
     });
     if let Some(cut) = rebuilt.summary_cut {
         outcome.observe(summary_cut_off_warning(pending.observed_turn_id(), &cut));
@@ -245,11 +250,14 @@ fn compacted(
             &reduction,
         ));
     }
-    CompactionAttemptResolution::Compacted(Box::new(
-        pending
-            .into_continuation()
-            .into_resolution(outcome, input_reduced),
-    ))
+    CompactionAttemptResolution::Compacted {
+        resolution: Box::new(
+            pending
+                .into_continuation()
+                .into_resolution(outcome, input_reduced),
+        ),
+        usage,
+    }
 }
 
 /// Moves a failed attempt on to the next phase, or ends the compaction when
@@ -268,7 +276,7 @@ pub(crate) fn fail_compaction_or_fall_back(
         pending
             .projection
             .after_failure(inputs.tools, inputs.budgets.request, inputs.prompts)?;
-    continue_or_end(context, pending, next, None, None, inputs, error)
+    continue_or_end(context, pending, next, None, inputs, error)
 }
 
 /// Refits a summary request the provider refused as too long within the same
@@ -294,7 +302,6 @@ pub(crate) fn refit_refused_compaction(
         pending,
         next,
         None,
-        None,
         inputs,
         minimal_request_refused_error(error),
     )
@@ -305,8 +312,7 @@ pub(crate) fn refit_refused_compaction(
 fn retry_cut_off_compaction(
     context: &mut ModelContext,
     pending: PendingCompaction,
-    partial: Option<String>,
-    usage: Option<TokenUsage>,
+    partial: Option<PartialSummary>,
     inputs: CompactionInputs<'_>,
 ) -> Result<CompactionAttemptResolution, CoreError> {
     let next = pending.projection.after_cut_off(
@@ -320,7 +326,6 @@ fn retry_cut_off_compaction(
         pending,
         next,
         partial,
-        usage,
         inputs,
         cut_off_summary_error(),
     )
@@ -334,8 +339,7 @@ fn continue_or_end(
     context: &mut ModelContext,
     pending: PendingCompaction,
     next: Option<CompactionProjection>,
-    partial: Option<String>,
-    usage: Option<TokenUsage>,
+    partial: Option<PartialSummary>,
     inputs: CompactionInputs<'_>,
     error: ProtocolError,
 ) -> Result<CompactionAttemptResolution, CoreError> {
@@ -353,7 +357,7 @@ fn continue_or_end(
     let acceptance = accept_cut_off_summary(
         context.messages(),
         pending.projection().messages(),
-        &partial,
+        &partial.text,
         inputs.tools,
         inputs.budgets.replacement,
         inputs.prompts,
@@ -366,7 +370,7 @@ fn continue_or_end(
             fail_compaction(pending, error),
         )));
     };
-    Ok(compacted(context, pending, *rebuilt, usage))
+    Ok(compacted(context, pending, *rebuilt, partial.into_usage()))
 }
 
 /// The summary was cut to fit, with the note after it: cut off at the
@@ -409,29 +413,24 @@ fn inputs_reduced_warning(turn_id: Option<String>, reduction: &Reduction) -> Obs
     }
 }
 
+/// `details.reason` names the rejection, so a Runtime does not read the message.
 fn invalid_summary_error(rejection: SummaryRejection) -> ProtocolError {
-    let message = match rejection {
-        SummaryRejection::EmptyResponse => "compaction response was empty",
-        SummaryRejection::MalformedDelimiters => {
-            "compaction response contained malformed <summary> delimiters"
-        }
-        SummaryRejection::ToolCalls => "compaction response emitted tool calls",
-    };
+    rejected_summary_error(rejection.message(), rejection.reason())
+}
+
+fn cut_off_summary_error() -> ProtocolError {
+    rejected_summary_error(
+        "compaction response reached the output token limit before a complete summary",
+        "cut_off",
+    )
+}
+
+fn rejected_summary_error(message: &str, reason: &str) -> ProtocolError {
     ProtocolError {
         code: "invalid_compaction_summary".to_string(),
         message: message.to_string(),
         retryable: false,
-        details: serde_json::Value::Null,
-    }
-}
-
-fn cut_off_summary_error() -> ProtocolError {
-    ProtocolError {
-        code: "invalid_compaction_summary".to_string(),
-        message: "compaction response reached the output token limit before a complete summary"
-            .to_string(),
-        retryable: false,
-        details: serde_json::Value::Null,
+        details: serde_json::json!({ "reason": reason }),
     }
 }
 

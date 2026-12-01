@@ -386,3 +386,111 @@ async def test_apply_creates_file_when_none_discovered(
 
     assert layer.is_file_discovered
     assert layer.config_file_path == created_path
+
+
+@pytest.mark.asyncio
+async def test_a_trusted_project_names_its_root_and_its_mcp_servers(
+    tmp_working_directory: Path,
+) -> None:
+    # Prepare
+    trusted_folders_manager.add_trusted(tmp_working_directory)
+    config_path = tmp_working_directory / ".vibe" / "config.toml"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(
+        '[[mcp_servers]]\nname = "charts"\ntransport = "stdio"\ncommand = "srv"\n'
+    )
+    layer = ProjectConfigLayer(path=tmp_working_directory / "sub")
+
+    # Do
+    await layer.load()
+
+    # Assert
+    assert layer.project_root == tmp_working_directory.resolve()
+    assert layer.declares_mcp_server("charts")
+    assert not layer.declares_mcp_server("other")
+
+
+@pytest.mark.asyncio
+async def test_a_symlinked_project_config_names_the_project_holding_it(
+    tmp_working_directory: Path, tmp_path: Path
+) -> None:
+    # Prepare
+    shared = tmp_path / "dotfiles" / "config.toml"
+    shared.parent.mkdir(parents=True)
+    shared.write_text(
+        '[[mcp_servers]]\nname = "charts"\ntransport = "stdio"\ncommand = "srv"\n'
+    )
+    trusted_folders_manager.add_trusted(tmp_working_directory)
+    config_path = tmp_working_directory / ".vibe" / "config.toml"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.symlink_to(shared)
+    layer = ProjectConfigLayer(path=tmp_working_directory)
+
+    # Do
+    await layer.load()
+
+    # Assert
+    assert layer.project_root == tmp_working_directory.resolve()
+
+
+@pytest.mark.asyncio
+async def test_a_project_declares_a_server_under_its_normalized_name(
+    tmp_working_directory: Path,
+) -> None:
+    # Prepare
+    trusted_folders_manager.add_trusted(tmp_working_directory)
+    config_path = tmp_working_directory / ".vibe" / "config.toml"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(
+        '[[mcp_servers]]\nname = "my charts"\ntransport = "stdio"\ncommand = "srv"\n'
+    )
+    layer = ProjectConfigLayer(path=tmp_working_directory)
+
+    # Do
+    await layer.load()
+
+    # Assert
+    assert layer.declares_mcp_server("my_charts")
+
+
+@pytest.mark.asyncio
+async def test_a_project_server_whose_name_is_no_string_declares_nothing(
+    tmp_working_directory: Path,
+) -> None:
+    # Prepare
+    trusted_folders_manager.add_trusted(tmp_working_directory)
+    config_path = tmp_working_directory / ".vibe" / "config.toml"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(
+        '[[mcp_servers]]\nname = 5\ntransport = "stdio"\ncommand = "srv"\n'
+        '[[mcp_servers]]\nname = "charts"\ntransport = "stdio"\ncommand = "srv"\n'
+    )
+    layer = ProjectConfigLayer(path=tmp_working_directory)
+
+    # Do
+    await layer.load()
+
+    # Assert
+    assert layer.declares_mcp_server("charts")
+    assert not layer.declares_mcp_server("5")
+
+
+@pytest.mark.asyncio
+async def test_an_untrusted_project_declares_no_mcp_server(
+    tmp_working_directory: Path,
+) -> None:
+    # Prepare
+    trusted_folders_manager.add_untrusted(tmp_working_directory)
+    config_path = tmp_working_directory / ".vibe" / "config.toml"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(
+        '[[mcp_servers]]\nname = "charts"\ntransport = "stdio"\ncommand = "srv"\n'
+    )
+    layer = ProjectConfigLayer(path=tmp_working_directory)
+
+    # Do
+    with pytest.raises(UntrustedLayerError):
+        await layer.load()
+
+    # Assert
+    assert not layer.declares_mcp_server("charts")

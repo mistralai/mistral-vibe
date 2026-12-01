@@ -4,13 +4,10 @@ from abc import abstractmethod
 import asyncio
 from collections.abc import AsyncIterator, Mapping
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
-import hashlib
 import os
 from pathlib import Path
 import tempfile
 import tomllib
-
-import tomli_w
 
 from vibe.core.config.fingerprint import (
     create_file_fingerprint,
@@ -23,8 +20,8 @@ from vibe.core.config.models import (
     serialize_model_configs,
 )
 from vibe.core.config.types import EMPTY_CONFIG_SNAPSHOT, LayerConfigSnapshot
-from vibe.core.paths._vibe_home import VIBE_HOME
-from vibe.core.utils.file_lock import async_file_lock
+from vibe.core.utils.file_lock import async_file_lock, lock_path_for
+from vibe.utils.toml_writer import dump_toml
 
 _LOCK_TIMEOUT_SECONDS = 10.0
 
@@ -64,7 +61,7 @@ class BaseTomlConfigLayer(ConfigLayer[RawConfig]):
 
 @asynccontextmanager
 async def _file_lock(layer_name: str, path: Path) -> AsyncIterator[None]:
-    lock_path = _lock_path(path)
+    lock_path = lock_path_for(path, "config")
     stack = AsyncExitStack()
     try:
         await stack.enter_async_context(
@@ -74,13 +71,6 @@ async def _file_lock(layer_name: str, path: Path) -> AsyncIterator[None]:
         raise ConfigStorageError(layer_name, lock_path, "lock") from e
     async with stack:
         yield
-
-
-def _lock_path(path: Path) -> Path:
-    # Not beside the file: a project's .vibe/ sits in its git repository.
-    key = os.path.normcase(str(path.resolve()))
-    digest = hashlib.sha256(key.encode()).hexdigest()[:32]
-    return VIBE_HOME.path / "locks" / "config" / f"{digest}.lock"
 
 
 def _read_toml_snapshot(path: Path) -> LayerConfigSnapshot:
@@ -115,7 +105,7 @@ def _write_toml_snapshot(path: Path, next_config: RawConfig) -> str:
             delete=False,
         ) as tmp_file:
             tmp_path = Path(tmp_file.name)
-            tomli_w.dump(_canonical_toml_document(next_config), tmp_file)
+            dump_toml(_canonical_toml_document(next_config), tmp_file)
             tmp_file.flush()
             os.fsync(tmp_file.fileno())
             fingerprint = create_file_fingerprint(tmp_file)
@@ -135,6 +125,12 @@ def _canonical_toml_document(config: RawConfig) -> dict[str, object]:
     models = data.get("models")
     if _is_model_config_mapping(models):
         data["models"] = serialize_model_configs(models)
+    elif isinstance(models, Mapping) and not models:
+        # An empty map would be written as a `[models]` table, which a
+        # hand-added `[[models]]` block cannot sit beside. An empty map adds
+        # nothing when layers deep-merge, so leaving it out keeps the merged
+        # config the same.
+        del data["models"]
     return data
 
 

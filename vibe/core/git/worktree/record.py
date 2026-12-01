@@ -14,7 +14,7 @@ from typing import BinaryIO
 from pydantic import BaseModel, ConfigDict, Field
 
 from vibe.core.paths import WORKTREES_DIR
-from vibe.core.session.session_lease import _lease_directory_lock
+from vibe.core.session.session_lease import lease_directory_lock
 from vibe.core.utils.file_lock import acquire_file_lock, release_file_lock
 from vibe.core.utils.time import utc_now
 from vibe.observability.logging import logger
@@ -28,10 +28,11 @@ from vibe.observability.logging import logger
 CLAIMS_DIR_NAME = ".claims"
 # Removed worktrees are renamed here, which is atomic, then deleted at leisure.
 TRASH_DIR_NAME = ".trash"
-# Copy-on-write templates (see copy_on_write.py): checkouts, but nobody's.
+# Copy-on-write templates (see copy_on_write/): checkouts, but nobody's.
 TEMPLATES_DIR_NAME = ".templates"
 RECORD_FILENAME = "record.json"
 RECOVERY_FILENAME = "recovery.json"
+UNREMOVABLE_FILENAME = "unremovable.json"
 HOLDERS_DIR_NAME = "holders"
 _BUCKET_AND_NAME_PARTS = 2
 _STARTING_HOLDER = ".starting"
@@ -89,6 +90,11 @@ class WorktreeRecoveryRecord(BaseModel):
     base_commit: str
     snapshot_ref: str
     removed_at: datetime
+    # The sessions the claim named when the worktree was removed: once every
+    # one of their folders is gone, no session can restore it. Empty in a
+    # record written before this field, which nothing can then tell apart
+    # from a claim no session joined: such a record is kept.
+    session_dirs: set[Path] = Field(default_factory=set)
 
     @classmethod
     def new(
@@ -103,7 +109,29 @@ class WorktreeRecoveryRecord(BaseModel):
             base_commit=record.base_commit,
             snapshot_ref=snapshot_ref,
             removed_at=utc_now(),
+            session_dirs=set(record.session_dirs),
         )
+
+    def orphaned(self) -> bool:
+        """Whether no session it names is left to restore the worktree: it
+        names some, and none of their folders exists.
+        """
+        return bool(self.session_dirs) and not any(
+            folder.exists() for folder in self.session_dirs
+        )
+
+
+class UnremovableMark(BaseModel):
+    """A worktree cleanup could not remove and must not retry: every process
+    reads it, so none of them retries or logs it again.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    # The checkout as it was when marked: any change clears the mark.
+    signature: tuple[tuple[int, int, int] | None, ...]
+    # Set when the work cannot be saved until this repository is trusted.
+    untrusted_repo_root: Path | None = None
 
 
 def managed_bucket_name(repo_root: Path, common_git_dir: Path) -> str:
@@ -192,7 +220,7 @@ class WorktreeClaim:
     def locked(self) -> Iterator[None]:
         root = _claims_root()
         root.mkdir(parents=True, exist_ok=True)
-        with _lease_directory_lock(root):
+        with lease_directory_lock(root):
             yield
 
     def write(self, record: WorktreeRecord) -> None:
@@ -231,6 +259,21 @@ class WorktreeClaim:
             logger.warning("Ignoring unreadable worktree recovery at %s", target)
             return None
 
+    def read_unremovable(self) -> UnremovableMark | None:
+        try:
+            raw = (self.directory / UNREMOVABLE_FILENAME).read_text(encoding="utf-8")
+            return UnremovableMark.model_validate_json(raw)
+        except (OSError, ValueError):
+            return None
+
+    def write_unremovable(self, mark: UnremovableMark) -> None:
+        self._write_json(UNREMOVABLE_FILENAME, mark)
+        # delete() unlinks the record before the mark, so a delete that ran
+        # meanwhile shows here, and the mark must not keep its directory.
+        if not (self.directory / RECORD_FILENAME).exists():
+            (self.directory / UNREMOVABLE_FILENAME).unlink(missing_ok=True)
+            self._discard_empty_directories()
+
     def delete_recovery(self) -> None:
         (self.directory / RECOVERY_FILENAME).unlink(missing_ok=True)
         self._discard_empty_directories()
@@ -238,6 +281,7 @@ class WorktreeClaim:
     def delete(self) -> None:
         self.finish_starting()
         (self.directory / RECORD_FILENAME).unlink(missing_ok=True)
+        (self.directory / UNREMOVABLE_FILENAME).unlink(missing_ok=True)
         self._discard_empty_directories()
 
     def _discard_empty_directories(self) -> None:
@@ -435,7 +479,7 @@ class WorktreeClaim:
 def _holder_registry_lock() -> Iterator[None]:
     root = _claims_root()
     root.mkdir(parents=True, exist_ok=True)
-    with _lease_directory_lock(root):
+    with lease_directory_lock(root):
         yield
 
 

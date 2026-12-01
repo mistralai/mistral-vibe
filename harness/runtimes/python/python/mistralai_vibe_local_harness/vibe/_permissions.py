@@ -51,6 +51,27 @@ class PermissionOutcome:
     the program itself (``cp``, ``tee``) or to a relative target is not in it.
     """
 
+    shell_read_allowlisted: bool = False
+    """Whether the Host matched the whole shell line to its read-only
+    allowlist (``vibe.core.tools.builtins._shell_read_allowlist``); false
+    for any other line. The protected-path guard leaves an allowlisted read to
+    the classifier and judges every other line with main's whole-line scan.
+    """
+
+    secret_dump: str | None = None
+    """What a shell command prints, or a file read returns, whole that often
+    holds secrets, as a phrase that completes "This command prints ..." or
+    "This reads ..."; ``None`` when it returns none.
+
+    Under ``classify`` such a call always goes to the user, whatever the
+    classifier or the Host's own rules say.
+    """
+
+    powershell: bool = False
+    """The shell line is PowerShell, which no reader here parses: it is never
+    on the read allowlist, and a line the Host's rules allow runs as on main.
+    """
+
     unplaced_shell_writes: tuple[str, ...] = ()
     """Redirect targets from a root, as written, that the Host cannot place.
 

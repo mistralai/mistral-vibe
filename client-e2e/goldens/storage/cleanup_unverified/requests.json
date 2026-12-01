@@ -1,0 +1,43 @@
+[
+ {
+  "method": "session/list",
+  "params": {
+   "includeArchived": true,
+   "limit": 500
+  }
+ },
+ {
+  "method": "storage/usage/refresh",
+  "params": {
+   "maxAgeMs": 600000
+  }
+ },
+ {
+  "method": "storage/usage/read",
+  "params": {}
+ },
+ {
+  "method": "storage/usage/read",
+  "params": {}
+ },
+ {
+  "method": "storage/usage/refresh",
+  "params": {
+   "maxAgeMs": 600000
+  }
+ },
+ {
+  "method": "storage/leftovers/clean",
+  "params": {
+   "folderIds": [
+    "dashboard-aaaaaaaaaaaa/target",
+    "santa-bbbbbbbbbbbb/scratch",
+    "vortex-cccccccccccc/node-cache"
+   ],
+   "worktreeIds": [
+    "dashboard-aaaaaaaaaaaa/old-spike",
+    "vortex-cccccccccccc/retry"
+   ]
+  }
+ }
+]

@@ -124,7 +124,7 @@ fn cut_off_twice_with_no_text_fails_the_compaction() {
             "code": "invalid_compaction_summary",
             "message": "compaction response reached the output token limit before a complete summary",
             "retryable": false,
-            "details": null,
+            "details": {"reason": "cut_off"},
         });
 
         runtime.apply(
@@ -167,7 +167,7 @@ fn reasoning_then_whitespace_cut_off_fails_without_an_empty_summary() {
         "code": "invalid_compaction_summary",
         "message": "compaction response reached the output token limit before a complete summary",
         "retryable": false,
-        "details": null,
+        "details": {"reason": "cut_off"},
     });
 
     runtime.apply(
@@ -241,8 +241,8 @@ fn a_cut_off_summary_is_asked_for_again_briefly() {
 
 /// *Prepare*: A cut-off retry is out and survives a checkpoint restore.
 /// *Do*: Ask for the request again after the restore.
-/// *Assert*: The checkpoint names the phase and the cut-off text so far, and
-/// the restored request is the same.
+/// *Assert*: The checkpoint names the phase, the cut-off text so far and the
+/// usage of the call that wrote it, and the restored request is the same.
 #[test]
 fn a_cut_off_retry_survives_checkpoint_restore() {
     let turn_id = "turn-cut-off-retry-restore";
@@ -266,7 +266,18 @@ fn a_cut_off_retry_survives_checkpoint_restore() {
     assert_eq!(projection["phase"], "cut_off_retry");
     assert_eq!(
         projection["cut_off_retry"],
-        json!({"attempt": 1, "partial": "a summary that stops mid"})
+        json!({
+            "attempt": 1,
+            "partial": "a summary that stops mid",
+            "partial_usage": {
+                "input_tokens": 0,
+                "output_tokens": 20,
+                "total_tokens": 20,
+                "cached_input_tokens": 0,
+                "cache_write_tokens": 0,
+                "reasoning_tokens": 0,
+            },
+        })
     );
 
     runtime.restart_from_checkpoint();
@@ -287,8 +298,8 @@ fn a_cut_off_retry_survives_checkpoint_restore() {
 /// the cut-off retry is out with that text saved.
 /// *Do*: The retry answers with a tool call, which a summary may not have.
 /// *Assert*: Nothing follows a failed cut-off retry, so Core keeps the saved
-/// text with the note instead of failing, warns with
-/// `compaction_summary_cut_off` and resumes the turn.
+/// text with the note instead of failing, with the usage of the call that
+/// wrote it, warns with `compaction_summary_cut_off` and resumes the turn.
 #[test]
 fn a_failed_cut_off_retry_keeps_the_saved_text() {
     let turn_id = "turn-cut-off-retry-failed";
@@ -302,8 +313,7 @@ fn a_failed_cut_off_retry_keeps_the_saved_text() {
         )
         .only_action();
 
-    let mut compacted = context_compacted(turn_id, &retry, partial);
-    compacted["usage"] = Value::Null;
+    let compacted = context_compacted(turn_id, &retry, partial);
     let resumed = runtime
         .apply(
             summary_with_tool_call_completion(&retry, "a summary with a tool call"),

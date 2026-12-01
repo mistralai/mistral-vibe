@@ -327,7 +327,9 @@ class TestConnectionCloseRace:
 class _UserToken:
     """A signed-in user's ID token, as Desktop or the CLI session resolves it."""
 
-    async def resolve(self, target: PlatformCredentialTarget) -> object:
+    async def resolve(
+        self, target: PlatformCredentialTarget
+    ) -> PlatformCredentialSnapshot:
         del target
         return PlatformCredentialSnapshot(
             kind="oidc_id_token",
@@ -336,7 +338,10 @@ class _UserToken:
             revision="revision",
         )
 
-    async def reject(self, target: object, **_: object) -> object:
+    async def reject(
+        self, target: PlatformCredentialTarget, **_: object
+    ) -> PlatformCredentialSnapshot:
+        del target
         raise AssertionError("no request was refused")
 
 
@@ -372,4 +377,31 @@ async def test_only_an_api_key_follows_a_redirect(
     # Assert
     assert client._http_client is not None
     assert client._http_client.follow_redirects is follows
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_transcribe_unauthorized_does_not_replay_audio_stream() -> None:
+    """A transcription rejection/unauthorized error must not replay the audio
+    stream automatically.
+    """
+    calls = 0
+
+    async def _failing_stream(**_kwargs: object) -> AsyncIterator[object]:
+        nonlocal calls
+        calls += 1
+        yield _make_sdk_error("HTTP 401 Unauthorized")
+
+    client = MistralTranscribeClient(
+        _make_provider(), _make_model(), credentials=_UserToken()
+    )
+    mock_client = MagicMock()
+    mock_client.audio.realtime.transcribe_stream = _failing_stream
+    client._client = mock_client
+
+    events = await _collect(client)
+
+    assert calls == 1
+    assert len(events) == 1
+    assert isinstance(events[0], TranscribeError)
     await client.close()

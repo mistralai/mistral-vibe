@@ -372,3 +372,44 @@ def test_the_registry_serves_the_catalog_the_app_server_hands_it() -> None:
     assert registry.get_connector_names() == ["wiki", "mail"]
     assert not registry.is_connected("mail")
     assert registry.get_auth_action("mail") is ConnectorAuthAction.OAUTH
+
+
+def _wiki(schema: dict[str, object]) -> tuple[ConnectorCatalogEntry, ...]:
+    return (
+        ConnectorCatalogEntry(
+            connector_id="raw-wiki",
+            alias="wiki",
+            display_name="Wiki",
+            ready=True,
+            auth_action=ConnectorAuthAction.NONE,
+            tools=(ConnectorToolDefinition("search", "Search", schema),),
+        ),
+    )
+
+
+def test_registries_of_one_catalog_share_its_tool_classes() -> None:
+    schema = {"type": "object", "properties": {"q": {"type": "string"}}}
+    first = ConnectorRegistry(_wiki(schema)).get_tools()["connector_wiki_search"]
+    second = ConnectorRegistry(_wiki(dict(schema))).get_tools()["connector_wiki_search"]
+    changed = ConnectorRegistry(_wiki({"type": "object"})).get_tools()[
+        "connector_wiki_search"
+    ]
+
+    assert first is second
+    assert changed is not first
+    assert changed.get_parameters() == {"type": "object"}
+
+
+def test_connector_tool_keeps_its_authored_property_order() -> None:
+    schema = {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string"},
+            "limit": {"type": "integer"},
+            "cursor": {"type": "string"},
+        },
+    }
+
+    tool = ConnectorRegistry(_wiki(schema)).get_tools()["connector_wiki_search"]
+
+    assert list(tool.get_parameters()["properties"]) == ["query", "limit", "cursor"]

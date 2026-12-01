@@ -13,13 +13,16 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import stat
-from threading import Lock, Thread
+from threading import Lock, Timer
 
 from vibe.core.config import SessionLoggingConfig
 from vibe.core.utils import is_windows
 from vibe.observability.logging import logger
 
 _GROUP_OTHER = 0o077
+# The walk covers the whole log root: started at once, it competes with a
+# starting app server's first session listings for the CPU and the GIL.
+STARTUP_GRACE_S = 30.0
 _START_LOCK = Lock()
 _STARTED = False
 
@@ -27,7 +30,8 @@ _STARTED = False
 def start_restrict_session_log_permissions(
     session_config: SessionLoggingConfig,
 ) -> None:
-    """Start the sweep in a daemon thread, once per process.
+    """Start the sweep in a daemon thread once ``STARTUP_GRACE_S`` has passed,
+    once per process. A process that exits sooner leaves it to the next one.
 
     The session-config build calls this for every session, and the sweep is
     idempotent, so the first caller wins and the rest return immediately.
@@ -37,12 +41,14 @@ def start_restrict_session_log_permissions(
         if _STARTED:
             return
         _STARTED = True
-    Thread(
-        target=restrict_session_log_permissions_entrypoint,
+    sweep = Timer(
+        STARTUP_GRACE_S,
+        restrict_session_log_permissions_entrypoint,
         args=(session_config,),
-        daemon=True,
-        name="restrict_session_log_permissions",
-    ).start()
+    )
+    sweep.daemon = True
+    sweep.name = "restrict_session_log_permissions"
+    sweep.start()
 
 
 def restrict_session_log_permissions_entrypoint(

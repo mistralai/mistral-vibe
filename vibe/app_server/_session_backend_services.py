@@ -12,12 +12,15 @@ from vibe.app_server.models import PublicCallbackEntry
 from vibe.app_server.protocol import (
     ClientCapabilities,
     ClientInfo,
+    SessionBotApprovalParams,
     SessionPeerArchiveParams,
     SessionPeerArchiveResponse,
     SessionPeerListParams,
     SessionPeerListResponse,
     SessionPeerMarkSeenParams,
     SessionPeerMarkSeenResponse,
+    SessionPeerPinParams,
+    SessionPeerPinResponse,
     SessionPeerReadParams,
     SessionPeerReadResponse,
     SessionPeerRenameParams,
@@ -26,6 +29,7 @@ from vibe.app_server.protocol import (
     SessionPeerRestoreResponse,
     SessionPeerSendParams,
     SessionPeerSendResponse,
+    SessionPeerWaitingParams,
     SessionSpawnParams,
     SessionSpawnResponse,
 )
@@ -65,6 +69,11 @@ class SessionBackendServices(Protocol):
         self, params: SessionPeerSendParams
     ) -> SessionPeerSendResponse: ...
 
+    async def report_bot_approval(self, params: SessionBotApprovalParams) -> None: ...
+    async def tell_peer_session_waiting(
+        self, params: SessionPeerWaitingParams
+    ) -> None: ...
+
     async def archive_peer_sessions(
         self, params: SessionPeerArchiveParams
     ) -> SessionPeerArchiveResponse: ...
@@ -80,6 +89,10 @@ class SessionBackendServices(Protocol):
     async def mark_peer_sessions_seen(
         self, params: SessionPeerMarkSeenParams
     ) -> SessionPeerMarkSeenResponse: ...
+
+    async def pin_peer_sessions(
+        self, params: SessionPeerPinParams
+    ) -> SessionPeerPinResponse: ...
 
 
 @runtime_checkable

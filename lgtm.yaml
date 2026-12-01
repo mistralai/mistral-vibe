@@ -6,4 +6,4 @@ defaults:
   owners: '@mistralai/engineering-vibe-code'
   blocking: false
 rules:
-  - '.github/CODEOWNERS': {owners: '@mistralai/eng-vibe-code-cli', blocking: true}
+  - '.github/CODEOWNERS': {owners: '@mistralai/engineering-vibe-code-local', blocking: true}

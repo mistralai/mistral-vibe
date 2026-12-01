@@ -7,14 +7,21 @@ import copy
 import json
 from pathlib import Path
 import threading
+from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx2
 import pytest
 
 from vibe.app_server._connection_protocol import ClientCapabilities
+from vibe.app_server._host import HostRequestHandler
+from vibe.app_server._open_sessions import OpenSessions
+from vibe.app_server._process_services import ProcessServices
+from vibe.app_server._session_backend_port import SessionBackendHost
+from vibe.app_server._session_hosts import NO_SESSION_HOSTS, HostedSendParams
 from vibe.app_server._session_peers import SessionPeerError
 from vibe.app_server._session_reply import ReplyRoute, send_reply
+from vibe.app_server._unified_history_projection import project_history_entry
 from vibe.app_server._vibe_bot import (
     VibeBotCallRefused,
     VibeBotClient,
@@ -22,18 +29,36 @@ from vibe.app_server._vibe_bot import (
     VibeBotLocalSessionGone,
     VibeBotLocalSessions,
     _bot_thread_of_sender,
+    answer_option,
     bot_sender_id,
+    vibe_bot_session_hosts,
 )
+from vibe.app_server._vibe_bot_session_policy import MAX_BOT_WAITING_SUMMARY_CHARS
 from vibe.app_server._vibe_bot_tools import LocalTools
+from vibe.app_server.models import PublicCallbackEntry
 from vibe.app_server.protocol import (
+    ArtifactsListParams,
+    ArtifactsListResponse,
     ProtocolErrorCode,
+    PublicGitHubPullRequestDetails,
+    PublicGitLabMergeRequestDetails,
+    PublicSessionArtifact,
+    SessionBotApprovalParams,
     SessionMessageSender,
     SessionPeerSendParams,
     SessionPeerSendResponse,
+    SessionPeerWaitingParams,
+    SessionWaitingForUser,
 )
-from vibe.app_server.server import _ClientRequestFailed, _VibeBotClientRequests
+from vibe.app_server.server import (
+    AppServer,
+    _ClientRequestFailed,
+    _VibeBotClientRequests,
+)
+from vibe.app_server.transport import memory_transport_pair
+from vibe.core.config.harness_files import HarnessFilesManager
 from vibe.core.platform_auth import ApiKeyPlatformCredentialProvider
-from vibe.core.types import OwedReply
+from vibe.core.types import OwedReply, ReplyOutcome
 
 ORCH = "01a1e9c9-97cb-734e-944f-fdbc80cb80d2"
 BOT = "vibe-bot--u1--default"
@@ -131,6 +156,9 @@ class _FakeClient(VibeBotClient):
         self.failing_starts = 0
         self.failing_sends = 0
         self.failing_reports: list[Exception] = []
+        self.answered: list[dict[str, Any]] = []
+        self.failing_answers: list[Exception] = []
+        self.answer_gate: asyncio.Event | None = None
 
     def session_tools(self) -> bool:
         return self.session_peers
@@ -193,6 +221,20 @@ class _FakeClient(VibeBotClient):
     async def archive_local(self, *, bot: str, local_session_id: str) -> None:
         self.archived.append(local_session_id)
 
+    async def answer_local(
+        self, *, bot: str, local_session_id: str, callback_id: str, option_id: str
+    ) -> None:
+        if self.answer_gate is not None:
+            await self.answer_gate.wait()
+        if self.failing_answers:
+            raise self.failing_answers.pop(0)
+        self.answered.append({
+            "bot": bot,
+            "session": local_session_id,
+            "callback": callback_id,
+            "option": option_id,
+        })
+
     async def report(self, bot: str, event: dict[str, Any]) -> bool:
         if self.failing_reports:
             raise self.failing_reports.pop(0)
@@ -216,6 +258,9 @@ def _controller(
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     local_tools: LocalTools | None = None,
     instance: str | None = None,
+    session_artifacts: dict[str, list[PublicSessionArtifact]] | None = None,
+    session_states: dict[str, tuple[str | None, list[PublicCallbackEntry]]]
+    | None = None,
 ) -> VibeBotController:
     credentials = ApiKeyPlatformCredentialProvider.from_api_key("test-key")
 
@@ -224,6 +269,14 @@ def _controller(
 
     async def roots() -> list[Path]:
         return [Path(root) for root in project_roots or []]
+
+    async def artifacts(session_id: str) -> list[PublicSessionArtifact]:
+        return (session_artifacts or {}).get(session_id, [])
+
+    async def session_state(
+        session_id: str,
+    ) -> tuple[str | None, list[PublicCallbackEntry]] | None:
+        return (session_states or {}).get(session_id)
 
     controller = VibeBotController(
         credentials=lambda: credentials,
@@ -238,6 +291,8 @@ def _controller(
         not_yet_retry_seconds=0.01,
         local_tools=local_tools,
         client_instance=lambda: instance,
+        session_artifacts=artifacts,
+        session_state=session_state,
     )
     controller.sleep = sleep
     return controller
@@ -348,7 +403,7 @@ async def test_a_reply_reaches_a_thread_whose_id_has_colons(
         )
 
         await sessions.deliver_reply(
-            SessionPeerSendParams(
+            HostedSendParams(
                 target_session_id=bot_sender_id(BOT, thread_id),
                 text="All green.",
                 idempotency_key="k",
@@ -392,7 +447,7 @@ async def test_a_reply_the_bot_refuses_is_final_and_a_lost_one_is_not(
 
         with pytest.raises(Exception) as raised:
             await sessions.deliver_reply(
-                SessionPeerSendParams(
+                HostedSendParams(
                     target_session_id=bot_sender_id(BOT, "local_cb-1"),
                     text="All green.",
                     idempotency_key="k",
@@ -403,6 +458,32 @@ async def test_a_reply_the_bot_refuses_is_final_and_a_lost_one_is_not(
             )
 
         assert isinstance(raised.value, SessionPeerError) is final
+        assert not final or cast(SessionPeerError, raised.value).final
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_a_reply_to_a_malformed_bot_id_is_refused_for_good(
+    sessions: VibeBotLocalSessions,
+) -> None:
+    """No later attempt can land, so `send_reply` drops it instead of retrying."""
+    client = _FakeClient()
+    controller = _controller(_FakeSessionApi([]), client, sessions)
+    try:
+        await _follow(controller)
+
+        with pytest.raises(SessionPeerError):
+            await sessions.deliver_reply(
+                HostedSendParams(
+                    target_session_id="vibebot:x",
+                    text="All green.",
+                    idempotency_key="k",
+                    sender=SessionMessageSender(session_id="ls-1"),
+                    reply=True,
+                )
+            )
+        assert client.reports == []
     finally:
         await asyncio.gather(*controller.close(), return_exceptions=True)
 
@@ -426,7 +507,7 @@ async def test_the_owed_reply_of_a_local_turn_becomes_the_bots_turn_end_with_its
         )
 
         response = await sessions.deliver_reply(
-            SessionPeerSendParams(
+            HostedSendParams(
                 target_session_id=bot_sender_id(BOT, "local_cb-1"),
                 text="All green.",
                 idempotency_key="k",
@@ -448,6 +529,750 @@ async def test_the_owed_reply_of_a_local_turn_becomes_the_bots_turn_end_with_its
                 "result": {"outcome": "completed", "finalText": "All green."},
             }
         ]
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "result"),
+    [
+        ("failed", {"outcome": "failed", "error": "Its turn failed: Rate limited"}),
+        ("interrupted", {"outcome": "cancelled"}),
+        (None, {"outcome": "completed", "finalText": "Its turn failed: Rate limited"}),
+    ],
+)
+async def test_a_local_turn_that_failed_or_was_stopped_reaches_the_bot_as_such(
+    sessions: VibeBotLocalSessions, outcome: ReplyOutcome | None, result: dict[str, str]
+) -> None:
+    client = _FakeClient()
+    controller = _controller(_FakeSessionApi([]), client, sessions)
+    try:
+        await _follow(
+            controller,
+            [
+                {
+                    "threadId": "local_cb-1",
+                    "handle": "run-tests",
+                    "localSessionId": "ls-1",
+                }
+            ],
+        )
+
+        await sessions.deliver_reply(
+            HostedSendParams(
+                target_session_id=bot_sender_id(BOT, "local_cb-1"),
+                text="Its turn failed: Rate limited",
+                idempotency_key="k",
+                sender=SessionMessageSender(session_id="ls-1"),
+                reply=True,
+                reply_turn_id="turn-7",
+                reply_outcome=outcome,
+            )
+        )
+
+        [report] = client.reports
+        assert report["result"] == result
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+def _github_pr(
+    number: int,
+    *,
+    title: str | None = None,
+    state: str | None = None,
+    checks: str | None = None,
+    url: str | None = None,
+) -> PublicSessionArtifact:
+    return PublicSessionArtifact(
+        id=f"a-{number}",
+        session_id="ls-1",
+        provider="github",
+        external_key=f"github.com/mistralai/dashboard/pull/{number}",
+        external_url=url or f"https://github.com/mistralai/dashboard/pull/{number}",
+        display_title=title,
+        discovered_at="2026-11-25T10:00:00Z",
+        details=PublicGitHubPullRequestDetails.model_validate({
+            "repoHost": "github.com",
+            "repoOwner": "mistralai",
+            "repoName": "dashboard",
+            "pullRequestNumber": number,
+            **({"state": state} if state else {}),
+            **({"checksStatus": checks} if checks else {}),
+        }),
+    )
+
+
+async def _reply(sessions: VibeBotLocalSessions) -> None:
+    await sessions.deliver_reply(
+        HostedSendParams(
+            target_session_id=bot_sender_id(BOT, "local_cb-1"),
+            text="Opened the PR.",
+            idempotency_key="k",
+            sender=SessionMessageSender(session_id="ls-1"),
+            reply=True,
+            reply_turn_id="turn-7",
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_local_turn_end_reports_the_sessions_pull_requests_first(
+    sessions: VibeBotLocalSessions,
+) -> None:
+    client = _FakeClient()
+    gitlab = PublicSessionArtifact(
+        id="a-mr",
+        session_id="ls-1",
+        provider="gitlab",
+        external_key="gitlab.com/42/merge_requests/7",
+        external_url="https://gitlab.com/acme/app/-/merge_requests/7",
+        discovered_at="2026-11-25T10:00:00Z",
+        details=PublicGitLabMergeRequestDetails.model_validate({
+            "repoHost": "gitlab.com",
+            "projectPath": "acme/app",
+            "mergeRequestIid": 7,
+        }),
+    )
+    controller = _controller(
+        _FakeSessionApi([]),
+        client,
+        sessions,
+        session_artifacts={
+            "ls-1": [
+                _github_pr(1, title="Fix login", state="merged", checks="passing"),
+                _github_pr(2, state="draft"),
+                gitlab,
+            ]
+        },
+    )
+    try:
+        client_id = await _follow(
+            controller,
+            [
+                {
+                    "threadId": "local_cb-1",
+                    "handle": "run-tests",
+                    "localSessionId": "ls-1",
+                }
+            ],
+        )
+
+        await _reply(sessions)
+
+        assert [r["kind"] for r in client.reports] == ["pull_requests", "turn_ended"]
+        assert client.reports[0] == {
+            "kind": "pull_requests",
+            "clientId": client_id,
+            "threadId": "local_cb-1",
+            "localSessionId": "ls-1",
+            "pullRequests": [
+                {
+                    "url": "https://github.com/mistralai/dashboard/pull/1",
+                    "title": "Fix login",
+                    "state": "merged",
+                    "checks": "passing",
+                },
+                {
+                    "url": "https://github.com/mistralai/dashboard/pull/2",
+                    "title": "mistralai/dashboard#2",
+                    "state": "draft",
+                    "checks": "none",
+                },
+            ],
+        }
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_the_report_is_the_latest_pull_requests_the_bot_keeps_as_found(
+    sessions: VibeBotLocalSessions,
+) -> None:
+    client = _FakeClient()
+    controller = _controller(
+        _FakeSessionApi([]),
+        client,
+        sessions,
+        session_artifacts={
+            "ls-1": [
+                *(_github_pr(n) for n in range(1, 12)),
+                _github_pr(12, title="x" * 200),
+            ]
+        },
+    )
+    try:
+        await _follow(
+            controller,
+            [
+                {
+                    "threadId": "local_cb-1",
+                    "handle": "run-tests",
+                    "localSessionId": "ls-1",
+                }
+            ],
+        )
+
+        await _reply(sessions)
+
+        prs = client.reports[0]["pullRequests"]
+        assert [pr["url"].rsplit("/", 1)[-1] for pr in prs] == [
+            str(n) for n in range(3, 13)
+        ]
+        assert prs[-1]["title"] == "x" * 200
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+def _gitlab_mr(iid: int) -> PublicSessionArtifact:
+    return PublicSessionArtifact(
+        id=f"mr-{iid}",
+        session_id="ls-1",
+        provider="gitlab",
+        external_key=f"gitlab.com/42/merge_requests/{iid}",
+        external_url=f"https://gitlab.com/acme/app/-/merge_requests/{iid}",
+        discovered_at="2026-11-25T10:00:00Z",
+        details=PublicGitLabMergeRequestDetails.model_validate({
+            "repoHost": "gitlab.com",
+            "projectPath": "acme/app",
+            "mergeRequestIid": iid,
+        }),
+    )
+
+
+@pytest.mark.asyncio
+async def test_newer_merge_requests_of_another_forge_never_push_out_a_github_pull_request(
+    sessions: VibeBotLocalSessions,
+) -> None:
+    client = _FakeClient()
+    controller = _controller(
+        _FakeSessionApi([]),
+        client,
+        sessions,
+        session_artifacts={
+            "ls-1": [_github_pr(1), *(_gitlab_mr(n) for n in range(10))]
+        },
+    )
+    try:
+        await _follow(
+            controller,
+            [
+                {
+                    "threadId": "local_cb-1",
+                    "handle": "run-tests",
+                    "localSessionId": "ls-1",
+                }
+            ],
+        )
+
+        await _reply(sessions)
+
+        assert [pr["url"] for pr in client.reports[0]["pullRequests"]] == [
+            "https://github.com/mistralai/dashboard/pull/1"
+        ]
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_pull_requests_that_are_gone_are_cleared_once(
+    sessions: VibeBotLocalSessions,
+) -> None:
+    client = _FakeClient()
+    artifacts = {"ls-1": [_github_pr(1)]}
+    controller = _controller(
+        _FakeSessionApi([]), client, sessions, session_artifacts=artifacts
+    )
+    try:
+        await _follow(
+            controller,
+            [
+                {
+                    "threadId": "local_cb-1",
+                    "handle": "run-tests",
+                    "localSessionId": "ls-1",
+                }
+            ],
+        )
+
+        await _reply(sessions)
+        artifacts["ls-1"] = []
+        await _reply(sessions)
+        await _reply(sessions)
+
+        assert [
+            (r["kind"], len(r.get("pullRequests", ()))) for r in client.reports
+        ] == [
+            ("pull_requests", 1),
+            ("turn_ended", 0),
+            ("pull_requests", 0),
+            ("turn_ended", 0),
+            ("turn_ended", 0),
+        ]
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_pull_requests_already_reported_are_not_reported_again(
+    sessions: VibeBotLocalSessions,
+) -> None:
+    client = _FakeClient()
+    artifacts = {"ls-1": [_github_pr(1)]}
+    controller = _controller(
+        _FakeSessionApi([]), client, sessions, session_artifacts=artifacts
+    )
+    try:
+        await _follow(
+            controller,
+            [
+                {
+                    "threadId": "local_cb-1",
+                    "handle": "run-tests",
+                    "localSessionId": "ls-1",
+                }
+            ],
+        )
+
+        await _reply(sessions)
+        await _reply(sessions)
+        artifacts["ls-1"] = [_github_pr(1, state="merged")]
+        await _reply(sessions)
+
+        assert [r["kind"] for r in client.reports] == [
+            "pull_requests",
+            "turn_ended",
+            "turn_ended",
+            "pull_requests",
+            "turn_ended",
+        ]
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_a_thread_followed_again_after_it_left_reports_its_pull_requests_again(
+    sessions: VibeBotLocalSessions,
+) -> None:
+    client = _FakeClient()
+    controller = _controller(
+        _FakeSessionApi([]),
+        client,
+        sessions,
+        session_artifacts={"ls-1": [_github_pr(1)]},
+    )
+    thread = {"threadId": "local_cb-1", "handle": "run-tests", "localSessionId": "ls-1"}
+    try:
+        await _follow(controller, [thread])
+        await _reply(sessions)
+        await _follow(controller, [])
+        await _follow(controller, [thread])
+
+        await _reply(sessions)
+
+        assert [r["kind"] for r in client.reports] == [
+            "pull_requests",
+            "turn_ended",
+            "pull_requests",
+            "turn_ended",
+        ]
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_a_session_without_pull_requests_reports_only_its_turn_end(
+    sessions: VibeBotLocalSessions,
+) -> None:
+    client = _FakeClient()
+    controller = _controller(_FakeSessionApi([]), client, sessions)
+    try:
+        await _follow(
+            controller,
+            [
+                {
+                    "threadId": "local_cb-1",
+                    "handle": "run-tests",
+                    "localSessionId": "ls-1",
+                }
+            ],
+        )
+
+        await _reply(sessions)
+
+        assert [r["kind"] for r in client.reports] == ["turn_ended"]
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [VibeBotCallRefused("unknown kind"), RuntimeError("the BFF is down")],
+    ids=["refused", "failed"],
+)
+async def test_a_pull_request_report_that_fails_never_holds_the_turn_end(
+    sessions: VibeBotLocalSessions, failure: Exception
+) -> None:
+    client = _FakeClient()
+    client.failing_reports = [failure]
+    controller = _controller(
+        _FakeSessionApi([]),
+        client,
+        sessions,
+        session_artifacts={"ls-1": [_github_pr(1)]},
+    )
+    try:
+        await _follow(
+            controller,
+            [
+                {
+                    "threadId": "local_cb-1",
+                    "handle": "run-tests",
+                    "localSessionId": "ls-1",
+                }
+            ],
+        )
+
+        await _reply(sessions)
+
+        assert [r["kind"] for r in client.reports] == ["turn_ended"]
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_unreadable_artifacts_never_hold_the_turn_end(
+    sessions: VibeBotLocalSessions,
+) -> None:
+    client = _FakeClient()
+    controller = _controller(_FakeSessionApi([]), client, sessions)
+
+    async def broken(session_id: str) -> list[PublicSessionArtifact]:
+        raise OSError("meta.json is unreadable")
+
+    controller.sessions.session_artifacts = broken
+    try:
+        await _follow(
+            controller,
+            [
+                {
+                    "threadId": "local_cb-1",
+                    "handle": "run-tests",
+                    "localSessionId": "ls-1",
+                }
+            ],
+        )
+        controller.sessions.session_artifacts = broken
+
+        await _reply(sessions)
+
+        assert [r["kind"] for r in client.reports] == ["turn_ended"]
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure", [None, VibeBotCallRefused("unknown kind"), RuntimeError("old BFF")]
+)
+async def test_a_local_turn_waiting_on_the_user_tells_the_bot_which_may_refuse_it(
+    sessions: VibeBotLocalSessions, failure: Exception | None
+) -> None:
+    """VIB2-436: the bot hears a local turn waits on the user, with what it
+    asks; its refusal is a peer error, as for any other send.
+    """
+    client = _FakeClient()
+    controller = _controller(_FakeSessionApi([]), client, sessions)
+    try:
+        client_id = await _follow(
+            controller,
+            [
+                {
+                    "threadId": "local_cb-1",
+                    "handle": "run-tests",
+                    "localSessionId": "ls-1",
+                }
+            ],
+        )
+        if failure is not None:
+            client.failing_reports.append(failure)
+        params = SessionPeerWaitingParams(
+            target_session_id=bot_sender_id(BOT, "local_cb-1"),
+            sender=SessionMessageSender(session_id="ls-1"),
+            turn_id="turn-7",
+            waiting=SessionWaitingForUser(
+                kind="approval", summary="bash: rm -rf build"
+            ),
+            hops=2,
+            idempotency_key="k",
+        )
+
+        if failure is None:
+            await sessions.deliver_waiting(params)
+        else:
+            with pytest.raises(Exception) as raised:
+                await sessions.deliver_waiting(params)
+            assert isinstance(raised.value, SessionPeerError) is isinstance(
+                failure, VibeBotCallRefused
+            )
+
+        if failure is None:
+            assert client.reports == [
+                {
+                    "kind": "waiting_for_user",
+                    "clientId": client_id,
+                    "threadId": "local_cb-1",
+                    "localSessionId": "ls-1",
+                    "turnId": "turn-7",
+                    "waitingFor": "approval",
+                    "summary": "bash: rm -rf build",
+                }
+            ]
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_an_approval_wait_tells_the_bot_its_tool(
+    sessions: VibeBotLocalSessions,
+) -> None:
+    """Paul on #86046: the bot skips an approval its session's rule answers."""
+    client = _FakeClient()
+    controller = _controller(_FakeSessionApi([]), client, sessions)
+    try:
+        await _follow(
+            controller,
+            [
+                {
+                    "threadId": "local_cb-1",
+                    "handle": "run-tests",
+                    "localSessionId": "ls-1",
+                }
+            ],
+        )
+
+        await sessions.deliver_waiting(
+            SessionPeerWaitingParams(
+                target_session_id=bot_sender_id(BOT, "local_cb-1"),
+                sender=SessionMessageSender(session_id="ls-1"),
+                turn_id="turn-7",
+                waiting=SessionWaitingForUser(
+                    kind="approval", summary="bash: rm -rf build", tool="bash"
+                ),
+                hops=2,
+                idempotency_key="k",
+            )
+        )
+
+        [report] = client.reports
+        assert report["tool"] == "bash"
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("summary", "told"),
+    [
+        ("x" * 5000, "x" * (MAX_BOT_WAITING_SUMMARY_CHARS - 1) + "…"),
+        ("🙂" * 1000, "🙂" * ((MAX_BOT_WAITING_SUMMARY_CHARS - 1) // 2) + "…"),
+    ],
+    ids=["ascii", "astral"],
+)
+async def test_a_wait_reaches_the_bot_cut_to_what_its_validators_count(
+    sessions: VibeBotLocalSessions, summary: str, told: str
+) -> None:
+    """The bot takes a summary of at most its limit in UTF-16 code units, as
+    its JavaScript and Python validators count.
+    """
+    client = _FakeClient()
+    controller = _controller(_FakeSessionApi([]), client, sessions)
+    try:
+        await _follow(
+            controller,
+            [
+                {
+                    "threadId": "local_cb-1",
+                    "handle": "run-tests",
+                    "localSessionId": "ls-1",
+                }
+            ],
+        )
+
+        await sessions.deliver_waiting(
+            SessionPeerWaitingParams(
+                target_session_id=bot_sender_id(BOT, "local_cb-1"),
+                sender=SessionMessageSender(session_id="ls-1"),
+                turn_id="turn-7",
+                waiting=SessionWaitingForUser(kind="question", summary=summary),
+                hops=2,
+                idempotency_key="k",
+            )
+        )
+
+        [report] = client.reports
+        assert report["summary"] == told
+        assert (
+            len(report["summary"].encode("utf-16-le")) // 2
+            <= MAX_BOT_WAITING_SUMMARY_CHARS
+        )
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+def _waiting(thread: str, session: str, turn: str) -> SessionPeerWaitingParams:
+    return SessionPeerWaitingParams(
+        target_session_id=bot_sender_id(BOT, thread),
+        sender=SessionMessageSender(session_id=session),
+        turn_id=turn,
+        waiting=SessionWaitingForUser(kind="approval", summary=f"wait {turn}"),
+        hops=2,
+        idempotency_key=f"k-{turn}",
+    )
+
+
+async def _held(
+    sessions: VibeBotLocalSessions, params: SessionPeerWaitingParams
+) -> None:
+    # Held, yet failed: the session keeps it untold and tells it on its next open.
+    with pytest.raises(SessionPeerError, match="not started yet"):
+        await sessions.deliver_waiting(params)
+
+
+async def _settle() -> None:
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+def _waits(client: _FakeClient) -> list[str]:
+    return [r["turnId"] for r in client.reports if r["kind"] == "waiting_for_user"]
+
+
+@pytest.mark.asyncio
+async def test_a_wait_before_its_start_is_accepted_reaches_the_bot_right_after_the_accept(
+    sessions: VibeBotLocalSessions,
+) -> None:
+    """VIB2-436: a local turn can wait on the user before its start's accept
+    reaches the bot, which does not know the thread yet; the latest such wait
+    goes right after the accept instead.
+    """
+    client = _FakeClient()
+    controller = _controller(_FakeSessionApi([]), client, sessions)
+    try:
+        await _follow(controller)
+
+        await _held(sessions, _waiting("local_call-1", "ls-1", "turn-older"))
+        await _held(sessions, _waiting("local_call-1", "ls-1", "turn-latest"))
+        assert client.reports == []
+
+        await _deliver(controller, [START])
+
+        assert [(r["kind"], r.get("turnId")) for r in client.reports] == [
+            ("accepted", "turn-first"),
+            ("waiting_for_user", "turn-latest"),
+        ]
+        await _deliver(controller, [START])
+        assert _waits(client) == ["turn-latest"]
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["refused", "duplicate"])
+async def test_a_wait_held_for_a_start_the_bot_does_not_take_never_reaches_it(
+    sessions: VibeBotLocalSessions, outcome: str
+) -> None:
+    client = _FakeClient(duplicate=outcome == "duplicate")
+    if outcome == "refused":
+        client.failing_starts = 1
+    controller = _controller(_FakeSessionApi([]), client, sessions)
+    try:
+        await _follow(controller)
+        await _held(sessions, _waiting("local_call-1", "ls-1", "turn-first"))
+
+        await _deliver(controller, [START])
+        client.duplicate = False
+        await _follow(
+            controller, [_local("local_call-1", "ls-1", sessions.client_id(BOT))]
+        )
+        await _settle()
+
+        assert _waits(client) == []
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_a_wait_held_until_a_follow_lists_its_thread_then_reaches_the_bot(
+    sessions: VibeBotLocalSessions,
+) -> None:
+    """After a restart, a session can tell its wait before the first follow
+    lists its thread again.
+    """
+    client = _FakeClient()
+    controller = _controller(_FakeSessionApi([]), client, sessions)
+    try:
+        client_id = await _follow(controller)
+        await _held(sessions, _waiting("local_cb-1", "ls-1", "turn-7"))
+        assert client.reports == []
+
+        await _follow(controller, [_local("local_cb-1", "ls-1", client_id)])
+        await _settle()
+
+        assert _waits(client) == ["turn-7"]
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure", [VibeBotCallRefused("unknown_thread"), RuntimeError("BFF down")]
+)
+async def test_a_held_wait_the_bot_fails_to_take_is_left_to_the_session(
+    sessions: VibeBotLocalSessions, failure: Exception
+) -> None:
+    """Dropped either way: the session kept it untold, and tells it on its
+    next open; a later follow tells nothing old.
+    """
+    client = _FakeClient()
+    controller = _controller(_FakeSessionApi([]), client, sessions)
+    try:
+        client_id = await _follow(controller)
+        await _held(sessions, _waiting("local_cb-1", "ls-1", "turn-older"))
+        client.failing_reports.append(failure)
+        await _follow(controller, [_local("local_cb-1", "ls-1", client_id)])
+        await _settle()
+        await _follow(controller, [_local("local_cb-1", "ls-1", client_id)])
+        await _settle()
+        assert _waits(client) == []
+
+        await sessions.deliver_waiting(_waiting("local_cb-1", "ls-1", "turn-latest"))
+        await _follow(controller, [_local("local_cb-1", "ls-1", client_id)])
+        await _settle()
+
+        assert _waits(client) == ["turn-latest"]
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_a_wait_told_while_an_older_one_is_released_drops_the_older_one(
+    sessions: VibeBotLocalSessions,
+) -> None:
+    client = _FakeClient()
+    controller = _controller(_FakeSessionApi([]), client, sessions)
+    try:
+        client_id = await _follow(controller)
+        await _held(sessions, _waiting("local_cb-1", "ls-1", "turn-older"))
+        # The follow's release runs later: the newer wait comes before it.
+        await _follow(controller, [_local("local_cb-1", "ls-1", client_id)])
+
+        await sessions.deliver_waiting(_waiting("local_cb-1", "ls-1", "turn-latest"))
+        await _settle()
+
+        assert _waits(client) == ["turn-latest"]
     finally:
         await asyncio.gather(*controller.close(), return_exceptions=True)
 
@@ -709,11 +1534,12 @@ async def test_an_archived_bot_whose_session_is_gone_counts_it_stopped(
 
 
 @pytest.mark.asyncio
-async def test_a_bot_that_stopped_otherwise_is_unfollowed_and_keeps_its_local_threads(
+async def test_a_bot_that_stopped_otherwise_is_no_longer_followed_and_keeps_its_local_threads(
     sessions: VibeBotLocalSessions,
 ) -> None:
     """Its run ended (not archived): nothing to follow until the user starts
-    it again, and nothing is stopped or sent again meanwhile.
+    it again, so the client stops asking until it follows the bot again.
+    Nothing is stopped or sent again meanwhile.
     """
     client = _FakeClient()
     controller = _controller(_FakeSessionApi([]), client, sessions)
@@ -732,10 +1558,40 @@ async def test_a_bot_that_stopped_otherwise_is_unfollowed_and_keeps_its_local_th
             },
         )
 
-        assert response.model_dump(by_alias=True)["following"] is True
+        assert response.model_dump(by_alias=True)["following"] is False
         assert not any(key[0] == BOT for key in controller._followers)
         assert set(sessions.of(BOT).threads) == {"local_a"}
         assert client.stopped == []
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("session_peers", "asks"),
+    [
+        (
+            True,
+            "ask the thread that gave you this task with `start_turn`, then end your turn",
+        ),
+        (False, "end your turn with a final reply that starts with `Question:`"),
+    ],
+)
+async def test_a_started_session_asks_the_thread_that_gave_it_the_task(
+    sessions: VibeBotLocalSessions, session_peers: bool, asks: str
+) -> None:
+    """VIB2-433: only the orchestrator asks the user, so the session asks
+    its thread instead.
+    """
+    client = _FakeClient(session_peers=session_peers)
+    controller = _controller(_FakeSessionApi([]), client, sessions)
+    try:
+        await _follow(controller)
+
+        await _deliver(controller, [START])
+
+        [started] = client.started
+        assert asks in started["prompt"]
     finally:
         await asyncio.gather(*controller.close(), return_exceptions=True)
 
@@ -1236,7 +2092,7 @@ async def test_a_local_sessions_message_to_its_bot_carries_its_desktops_id(
         client_id = await _follow(controller, session_ids=[])
 
         await sessions.deliver_reply(
-            SessionPeerSendParams(
+            HostedSendParams(
                 target_session_id=bot_sender_id(BOT, "local_cb-1"),
                 text="Done?",
                 idempotency_key="k-1",
@@ -1277,7 +2133,7 @@ async def test_a_reply_goes_under_the_id_of_the_desktop_that_runs_its_session(
         )
 
         await sessions.deliver_reply(
-            SessionPeerSendParams(
+            HostedSendParams(
                 target_session_id=bot_sender_id(BOT, "local_cb-1"),
                 text="Done.",
                 idempotency_key="k-1",
@@ -1346,17 +2202,26 @@ async def test_an_owed_reply_carries_its_turn_id_which_never_reaches_the_client(
 
     route = ReplyRoute(
         peers=peers,  # type: ignore[arg-type]
+        hosts=vibe_bot_session_hosts(
+            VibeBotLocalSessions(client_id_file=Path("vibe_bot_client_id"))
+        ),
         session_id="ls-1",
         sender=sender,
         busy=lambda: False,
         final_message=final,
     )
 
-    assert await send_reply(
-        route, OwedReply(to_session_id="bot", turn_id="turn-7", hops=1), "done"
+    assert (
+        await send_reply(
+            route,
+            OwedReply(to_session_id=bot_sender_id(BOT, "local_cb-1"), turn_id="turn-7"),
+            "done",
+        )
+        == "delivered"
     )
 
     [params] = peers.sent
+    assert isinstance(params, HostedSendParams)
     assert params.reply_turn_id == "turn-7"
     assert "replyTurnId" not in params.model_dump(by_alias=True)
 
@@ -1371,7 +2236,7 @@ async def test_a_mid_turn_question_to_the_bot_goes_to_its_thread_as_a_message(
         client_id = await _follow(controller)
 
         response = await sessions.deliver_reply(
-            SessionPeerSendParams(
+            HostedSendParams(
                 target_session_id=bot_sender_id(BOT, "local_cb-1"),
                 text="Which policies go in the notes?",
                 idempotency_key="k-1",
@@ -1404,13 +2269,13 @@ async def test_a_message_to_another_thread_goes_to_the_bot_by_handle(
         await _follow(controller)
 
         response = await sessions.deliver_reply(
-            SessionPeerSendParams(
+            HostedSendParams(
                 target_session_id=bot_sender_id(BOT, "local_cb-1"),
                 text="FYI: tests are slow here",
                 idempotency_key="k-2",
                 sender=SessionMessageSender(session_id="ls-1"),
                 delivery="queue",
-                bot_to="fix-login",
+                to="fix-login",
             )
         )
 
@@ -1437,12 +2302,12 @@ async def test_a_message_the_bot_refuses_fails_the_send_with_its_reason(
             SessionPeerError, match="may not have reached the bot.*nobody"
         ):
             await sessions.deliver_reply(
-                SessionPeerSendParams(
+                HostedSendParams(
                     target_session_id=bot_sender_id(BOT, "local_cb-1"),
                     text="hi",
                     idempotency_key="k-3",
                     sender=SessionMessageSender(session_id="ls-1"),
-                    bot_to="nobody",
+                    to="nobody",
                 )
             )
     finally:
@@ -1666,7 +2531,7 @@ async def test_a_question_the_bot_refuses_fails_the_local_sessions_send(
 
         with pytest.raises(SessionPeerError, match="hops_exceeded"):
             await sessions.deliver_reply(
-                SessionPeerSendParams(
+                HostedSendParams(
                     target_session_id=bot_sender_id(BOT, "local_cb-1"),
                     text="and back to you",
                     idempotency_key="k-loop",
@@ -1714,3 +2579,571 @@ async def test_a_session_the_client_no_longer_has_is_gone_and_any_other_failure_
 
     with pytest.raises(raised):
         await client.stop_local(bot=BOT, local_session_id="ls-9", idempotency_key="k")
+
+
+class _HostWithArtifacts:
+    def __init__(self, artifacts: list[PublicSessionArtifact]) -> None:
+        self._artifacts = artifacts
+        self.asked: list[str] = []
+
+    async def list_artifacts(
+        self, params: ArtifactsListParams
+    ) -> ArtifactsListResponse:
+        self.asked.append(params.session_id)
+        return ArtifactsListResponse(artifacts=self._artifacts, worktrees=[])
+
+    async def mark_artifacts_viewed(self, params: Any) -> Any:
+        raise NotImplementedError
+
+    async def sync_artifacts(self, params: Any) -> Any:
+        raise NotImplementedError
+
+    def subscribe_artifacts(self, notify: Any) -> Callable[[], None]:
+        raise NotImplementedError
+
+
+def _app_server(host: object, process_services: ProcessServices) -> AppServer:
+    _, server_transport = memory_transport_pair()
+    return AppServer(
+        server_transport,
+        session_backend_host_factory=lambda _: cast(SessionBackendHost, host),
+        host_handler=HostRequestHandler(
+            HarnessFilesManager(sources=("user", "project")),
+            org_config=process_services.org_config,
+            worktrees=process_services.worktrees,
+            experiments=process_services.experiments,
+            model_catalog=process_services.model_catalog,
+        ),
+        oidc_tenants=process_services.oidc_tenants,
+        platform_credential_lenders=process_services.platform_credential_lenders,
+        session_hosts=NO_SESSION_HOSTS,
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_app_server_hands_the_bot_its_sessions_artifacts(
+    process_services: ProcessServices,
+) -> None:
+    host = _HostWithArtifacts([_github_pr(1)])
+    server = _app_server(host, process_services)
+
+    read = server._vibe_bot._session_artifacts
+    assert read is not None
+    artifacts = await read("ls-1")
+
+    assert ([a.external_url for a in artifacts], host.asked) == (
+        ["https://github.com/mistralai/dashboard/pull/1"],
+        ["ls-1"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_app_server_whose_sessions_keep_no_artifacts_hands_the_bot_none(
+    process_services: ProcessServices,
+) -> None:
+    server = _app_server(object(), process_services)
+
+    read = server._vibe_bot._session_artifacts
+    assert read is not None
+    assert await read("ls-1") == []
+
+
+# ---------------------------------------------------------------------------
+# A bot-started local session's approvals: reported to the bot, answered from
+# its inbox
+# ---------------------------------------------------------------------------
+
+_THREAD = {"threadId": "local_cb-1", "handle": "run-tests", "localSessionId": "ls-1"}
+
+
+def _approval(state: str = "pending", **fields: Any) -> SessionBotApprovalParams:
+    return SessionBotApprovalParams.model_validate({
+        "starter_session_id": bot_sender_id(BOT, "local_cb-1"),
+        "session_id": "ls-1",
+        "callback_id": "cb-a",
+        "state": state,
+        **(
+            {
+                "turn_id": "turn-7",
+                "tool": "file_system.bash",
+                "arguments": {"command": "rm -rf build"},
+                "reason": "It deletes files.",
+            }
+            if state == "pending"
+            else {}
+        ),
+        **fields,
+    })
+
+
+async def _no_wait(_seconds: float) -> None:
+    return None
+
+
+@pytest.mark.asyncio
+async def test_an_approval_of_a_bot_started_session_reaches_its_bot_then_its_close(
+    sessions: VibeBotLocalSessions,
+) -> None:
+    client = _FakeClient()
+    controller = _controller(_FakeSessionApi([]), client, sessions)
+    try:
+        client_id = await _follow(controller, [_THREAD])
+
+        await sessions.report_approval(_approval())
+        await sessions.report_approval(_approval("settled"))
+
+        assert client.report_bots == [BOT, BOT]
+        assert client.reports == [
+            {
+                "kind": "approval_pending",
+                "clientId": client_id,
+                "threadId": "local_cb-1",
+                "localSessionId": "ls-1",
+                "callbackId": "cb-a",
+                "turnId": "turn-7",
+                "tool": "file_system.bash",
+                "arguments": {"command": "rm -rf build"},
+                "reason": "It deletes files.",
+            },
+            {
+                "kind": "approval_settled",
+                "clientId": client_id,
+                "threadId": "local_cb-1",
+                "localSessionId": "ls-1",
+                "callbackId": "cb-a",
+            },
+        ]
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_a_call_too_long_for_the_bots_inbox_goes_without_its_input(
+    sessions: VibeBotLocalSessions,
+) -> None:
+    client = _FakeClient()
+    controller = _controller(_FakeSessionApi([]), client, sessions)
+    try:
+        await _follow(controller, [_THREAD])
+
+        await sessions.report_approval(_approval(arguments={"content": "x" * 20_000}))
+
+        [report] = client.reports
+        assert report["kind"] == "approval_pending" and report["arguments"] is None
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_an_approval_report_is_tried_again_after_an_error_but_not_a_refusal(
+    sessions: VibeBotLocalSessions,
+) -> None:
+    client = _FakeClient()
+    controller = _controller(_FakeSessionApi([]), client, sessions)
+    try:
+        await _follow(controller, [_THREAD])
+        client.failing_reports = [RuntimeError("the BFF is down")]
+        await sessions.report_approval(_approval(), sleep=_no_wait)
+        assert [r["kind"] for r in client.reports] == ["approval_pending"]
+
+        client.reports.clear()
+        client.failing_reports = [VibeBotCallRefused("unknown kind")] * 3
+        await sessions.report_approval(_approval(), sleep=_no_wait)
+        assert client.reports == [] and len(client.failing_reports) == 2
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+_ANSWER = {
+    "kind": "session_approval",
+    "requestId": "answer-ls-1-cb-a",
+    "threadId": "local_cb-1",
+    "localSessionId": "ls-1",
+    "callbackId": "cb-a",
+    "decision": "allow",
+}
+
+
+def _callback(
+    callback_id: str = "cb-a",
+    *,
+    session_id: str = "ls-1",
+    kind: str = "approval",
+    status: str = "open",
+    choices: list[str] | None = None,
+) -> PublicCallbackEntry:
+    """A session's callback as the projection reads it from the Runtime."""
+    detail: dict[str, Any] = (
+        {
+            "kind": "approval",
+            "effect": {
+                "kind": "tool",
+                "toolName": "bash",
+                "input": {"command": "rm -rf build"},
+                "display": {"summary": "bash", "statusText": "bash"},
+            },
+            **({"choices": choices} if choices is not None else {}),
+        }
+        if kind == "approval"
+        else {
+            "kind": "user_input",
+            "request": {
+                "questions": [
+                    {
+                        "question": "Which base?",
+                        "options": [{"label": "main"}, {"label": "dev"}],
+                    }
+                ]
+            },
+        }
+    )
+    raw = {
+        "id": callback_id,
+        "sessionId": session_id,
+        "turnId": "turn-7",
+        "type": "callback",
+        "callbackId": callback_id,
+        "title": "Approve bash",
+        "createdAt": 1,
+        "updatedAt": 1,
+        "generationStatus": "in_progress" if status == "open" else "completed",
+        "detail": detail,
+        "state": {"status": status}
+        if status == "open"
+        else {"status": status, "reason": "its turn ended"},
+    }
+    callback = project_history_entry(raw, ())
+    assert isinstance(callback, PublicCallbackEntry), callback
+    return callback
+
+
+_STARTER = bot_sender_id(BOT, "local_cb-1")
+
+
+@pytest.mark.parametrize(
+    ("starter", "callbacks", "decision", "option"),
+    [
+        pytest.param(
+            _STARTER, [_callback()], "allow", "approve", id="its-own-approval"
+        ),
+        pytest.param(_STARTER, [_callback()], "deny", "deny", id="a-deny"),
+        pytest.param(
+            bot_sender_id("vibe-bot--u1--work", "local_cb-1"),
+            [_callback()],
+            "allow",
+            None,
+            id="another-bots-session",
+        ),
+        pytest.param(
+            bot_sender_id(BOT, "local_other"),
+            [_callback()],
+            "allow",
+            None,
+            id="another-thread-of-the-bot",
+        ),
+        pytest.param("ls-parent", [_callback()], "allow", None, id="a-local-start"),
+        pytest.param(None, [_callback()], "allow", None, id="the-users-own-session"),
+        pytest.param(
+            _STARTER, [_callback(kind="question")], "allow", None, id="a-question"
+        ),
+        pytest.param(_STARTER, [_callback("cb-b")], "allow", None, id="not-open-here"),
+        pytest.param(
+            _STARTER,
+            [_callback(status="cancelled")],
+            "allow",
+            None,
+            id="closed-already",
+        ),
+        pytest.param(
+            _STARTER,
+            [_callback(session_id="ls-child")],
+            "allow",
+            None,
+            id="a-subagents-callback",
+        ),
+        pytest.param(
+            _STARTER,
+            [_callback(choices=["deny", "cancel_turn"])],
+            "allow",
+            None,
+            id="allow-not-offered",
+        ),
+    ],
+)
+def test_only_an_open_approval_of_a_session_the_bots_thread_started_is_answered(
+    starter: str | None,
+    callbacks: list[PublicCallbackEntry],
+    decision: Any,
+    option: str | None,
+) -> None:
+    """polco on #87376: the delivery alone is no proof. The session's own state
+    says who started it and what is open in it.
+    """
+    assert (
+        answer_option(
+            bot=BOT,
+            thread_id="local_cb-1",
+            starter=starter,
+            callbacks=callbacks,
+            session_id="ls-1",
+            callback_id="cb-a",
+            decision=decision,
+        )
+        == option
+    )
+
+
+def _answering(
+    client: _FakeClient,
+    sessions: VibeBotLocalSessions,
+    state: tuple[str | None, list[PublicCallbackEntry]] | None = (
+        _STARTER,
+        [_callback()],
+    ),
+) -> VibeBotController:
+    return _controller(
+        _FakeSessionApi([]),
+        client,
+        sessions,
+        session_states={} if state is None else {"ls-1": state},
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_users_answer_from_the_inbox_answers_the_session_then_settles(
+    sessions: VibeBotLocalSessions,
+) -> None:
+    client = _FakeClient()
+    controller = _answering(client, sessions)
+    try:
+        await _follow(controller, [_THREAD])
+
+        await _deliver(controller, [_ANSWER])
+        await _until(lambda: bool(client.reports))
+
+        assert client.answered == [
+            {"bot": BOT, "session": "ls-1", "callback": "cb-a", "option": "approve"}
+        ]
+        assert [(r["kind"], r["callbackId"]) for r in client.reports] == [
+            ("approval_settled", "cb-a")
+        ]
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "state",
+    [
+        pytest.param(
+            (bot_sender_id("vibe-bot--u1--work", "local_cb-1"), [_callback()]),
+            id="another-bots-session",
+        ),
+        pytest.param(("ls-parent", [_callback()]), id="not-a-bots-session"),
+        pytest.param((_STARTER, [_callback(kind="question")]), id="a-question"),
+    ],
+)
+async def test_an_answer_this_session_does_not_wait_for_is_refused_and_settled(
+    sessions: VibeBotLocalSessions,
+    state: tuple[str | None, list[PublicCallbackEntry]] | None,
+) -> None:
+    """polco on #87376: another bot's, a stale or a replayed delivery answers
+    nothing; the bot hears it settled, so it stops handing it out.
+    """
+    client = _FakeClient()
+    controller = _answering(client, sessions, state)
+    try:
+        await _follow(controller, [_THREAD])
+
+        await _deliver(controller, [_ANSWER])
+        await _until(lambda: bool(client.reports))
+
+        assert client.answered == []
+        assert [r["kind"] for r in client.reports] == ["approval_settled"]
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_an_answer_whose_session_is_gone_settles_and_one_that_failed_waits(
+    sessions: VibeBotLocalSessions,
+) -> None:
+    client = _FakeClient()
+    controller = _answering(client, sessions)
+    try:
+        await _follow(controller, [_THREAD])
+
+        client.failing_answers = [RuntimeError("the session is busy")]
+        await _deliver(controller, [_ANSWER])
+        await _until(lambda: not client.failing_answers)
+        await _until(lambda: not controller._answer_tasks)
+        assert client.reports == []
+
+        client.failing_answers = [VibeBotLocalSessionGone("no session ls-1")]
+        await _deliver(controller, [_ANSWER])
+        await _until(lambda: bool(client.reports))
+        assert [r["kind"] for r in client.reports] == ["approval_settled"]
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_an_answer_handed_out_again_while_it_is_answered_runs_once(
+    sessions: VibeBotLocalSessions,
+) -> None:
+    client = _FakeClient()
+    controller = _answering(client, sessions)
+    try:
+        await _follow(controller, [_THREAD])
+        client.answer_gate = asyncio.Event()
+
+        await _deliver(controller, [_ANSWER])
+        await _deliver(controller, [_ANSWER])
+        client.answer_gate.set()
+        await _until(lambda: not controller._answer_tasks)
+
+        assert len(client.answered) == 1
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+class _LiveRoot:
+    """A session a channel holds open: the part of its state the bot reads."""
+
+    def __init__(self, session_id: str, starter: str | None) -> None:
+        self.session_id = session_id
+        self._starter = starter
+
+    async def read(self, params: Any) -> Any:
+        assert params.session_id == self.session_id
+        session = SimpleNamespace(started_by_session_id=self._starter)
+        return SimpleNamespace(
+            state=SimpleNamespace(session=session, active_callbacks=[_callback()])
+        )
+
+
+class _Channel:
+    def __init__(self, root: _LiveRoot | None) -> None:
+        self._root = root
+
+    def holding_owner(self) -> None:
+        return None
+
+    def held_root(self) -> _LiveRoot | None:
+        return self._root
+
+
+class _Parked:
+    def __init__(self, root: _LiveRoot) -> None:
+        self._root = root
+
+    def has_turn_work(self) -> bool:
+        return True
+
+    async def stop(self) -> None:
+        return None
+
+    def owner(self) -> None:
+        return None
+
+    def root(self) -> _LiveRoot:
+        return self._root
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["another-channel", "parked"])
+async def test_the_bot_reads_a_live_session_from_whichever_channel_holds_it(
+    process_services: ProcessServices, where: str
+) -> None:
+    """polco on #87376: what an answer may answer is read from the session's
+    own state, which the channel that holds it (or the parked session) has.
+    """
+    server = _app_server(object(), process_services)
+    sessions = OpenSessions()
+    server._open_sessions = sessions
+    root = _LiveRoot("ls-1", _STARTER)
+    sessions.add_channel(cast(Any, _Channel(None)))
+    if where == "parked":
+        sessions.park("ls-1", cast(Any, _Parked(root)))
+    else:
+        sessions.add_channel(cast(Any, _Channel(root)))
+
+    read = server._vibe_bot._session_callbacks
+    assert read is not None
+    live = await read("ls-1")
+
+    assert live is not None
+    starter, callbacks = live
+    assert starter == _STARTER and [c.callback_id for c in callbacks] == ["cb-a"]
+    assert await read("ls-other") is None
+
+
+class _ClearedRoot(_LiveRoot):
+    """A session `/clear` gave a new id: it still owns the ones it had."""
+
+    def __init__(self, session_id: str, starter: str | None, earlier: str) -> None:
+        super().__init__(session_id, starter)
+        self.own_session_ids = frozenset({session_id, earlier})
+
+
+@pytest.mark.asyncio
+async def test_an_answer_naming_a_session_by_its_id_before_a_clear_settles(
+    process_services: ProcessServices,
+) -> None:
+    """Cursor on #87376: after `/clear` the session goes by a new id. Nothing
+    waits under the old one, so an answer naming it finds nothing open, and
+    settles, rather than waiting for a session that never loads again.
+    """
+    server = _app_server(object(), process_services)
+    sessions = OpenSessions()
+    server._open_sessions = sessions
+    sessions.add_channel(cast(Any, _Channel(_ClearedRoot("ls-2", _STARTER, "ls-1"))))
+
+    read = server._vibe_bot._session_callbacks
+    assert read is not None
+
+    assert await read("ls-1") == (None, [])
+    assert await read("ls-other") is None
+
+
+@pytest.mark.asyncio
+async def test_an_answer_that_takes_long_holds_no_other_delivery(
+    sessions: VibeBotLocalSessions,
+) -> None:
+    """Cursor on #87376: answering may first attach the session; a message in
+    the same heartbeat goes on meanwhile, as a local tool's approved run does.
+    """
+    client = _FakeClient()
+    controller = _answering(client, sessions)
+    try:
+        await _follow(controller, [_THREAD])
+        client.answer_gate = asyncio.Event()
+
+        await asyncio.wait_for(_deliver(controller, [_ANSWER, WAKE]), 1.0)
+
+        assert [s["key"] for s in client.sent] == ["wake-1"] and client.answered == []
+        client.answer_gate.set()
+        await _until(lambda: len(client.answered) == 1)
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_an_answer_for_a_session_not_loaded_here_waits_for_the_next_heartbeat(
+    sessions: VibeBotLocalSessions,
+) -> None:
+    """Cursor on #87376: after a restart the session may not be loaded yet, its
+    call still waiting. Its answer is not settled: the bot hands it out again,
+    and it lands once the session is live (or stops at its turn's end).
+    """
+    client = _FakeClient()
+    controller = _answering(client, sessions, None)
+    try:
+        await _follow(controller, [_THREAD])
+
+        await _deliver(controller, [_ANSWER])
+        await _until(lambda: not controller._answer_tasks)
+
+        assert client.answered == [] and client.reports == []
+    finally:
+        await asyncio.gather(*controller.close(), return_exceptions=True)

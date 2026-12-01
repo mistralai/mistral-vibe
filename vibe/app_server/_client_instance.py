@@ -12,7 +12,7 @@ import re
 from typing import Final
 
 # Mirrors `resolveDevInstanceProfile` in
-# ts/apps/le-chat-desktop/src/main/core/dev-instance-profile.ts.
+# ts/apps/le-chat-desktop/src/platform/app-host/main/dev-instance-profile.ts.
 _DEV_DESKTOP_COPY: Final = re.compile(r".+-port-\d+")
 
 

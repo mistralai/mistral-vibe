@@ -123,12 +123,6 @@ class TestTrustedFoldersManager:
         manager.add_trusted(Path("~/test"))
         assert manager.is_trusted(tmp_path / "test") is True
 
-    def test_is_trusted_returns_true_for_trusted_path(self, tmp_path: Path) -> None:
-        manager = TrustedFoldersManager()
-        manager.add_trusted(tmp_path)
-
-        assert manager.is_trusted(tmp_path) is True
-
     def test_is_trusted_returns_false_for_untrusted_path(self, tmp_path: Path) -> None:
         manager = TrustedFoldersManager()
         manager.add_untrusted(tmp_path)
@@ -578,6 +572,25 @@ class TestSessionTrustScopes:
         assert manager.trust_status(scratch) is WorkspaceTrustStatus.UNTRUSTED
         assert manager.find_trust_root(scratch) is None
         assert manager.is_trusted(tmp_path) is True
+
+    def test_a_repointed_symlink_takes_its_new_targets_decision(
+        self, tmp_path: Path
+    ) -> None:
+        trusted, untrusted = tmp_path / "trusted", tmp_path / "untrusted"
+        trusted.mkdir()
+        untrusted.mkdir()
+        link = tmp_path / "link"
+        link.symlink_to(trusted)
+        manager = TrustedFoldersManager()
+        manager.add_trusted(trusted)
+        manager.add_untrusted(untrusted)
+        before = manager.is_trusted(link)
+
+        link.unlink()
+        link.symlink_to(untrusted)
+
+        assert before is True
+        assert manager.is_trusted(link) is False
 
     def test_persistent_changes_reach_existing_scopes_and_survive_reload(
         self, tmp_path: Path

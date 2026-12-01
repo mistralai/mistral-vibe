@@ -5,7 +5,9 @@ use vibe_rs::app::{App, Status};
 use vibe_rs::sessions_page::row::Session;
 use vibe_rs::sessions_page::{self, Trigger};
 
-use crate::support::{column, down, drag, render, rows, send_mouse, stub, up};
+use crate::support::{
+    column, down, drag, message, render, rows, send_mouse, session_state, stub, up,
+};
 
 const WIDTH: u16 = 120;
 const HEIGHT: u16 = 30;
@@ -37,18 +39,7 @@ fn page() -> App {
         session(2, "Docs refresh", "/projects/app"),
     ];
     sessions_page::relayout(&mut app);
-    let state = serde_json::from_value(serde_json::json!({
-        "eventId": 1,
-        "session": { "id": "session-1" },
-        "history": [{
-            "id": "reply",
-            "type": "message",
-            "role": "assistant",
-            "generationStatus": "completed",
-            "content": [{ "type": "text", "text": REPLY }],
-        }],
-    }))
-    .expect("state");
+    let state = session_state("session-1", vec![message("reply", "assistant", REPLY)]);
     sessions_page::preview::store(&mut app, "session-1".into(), 99, Some(&state));
     app
 }

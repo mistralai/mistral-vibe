@@ -15,7 +15,7 @@ from mistralai_vibe_local_harness.vibe import (
     HarnessSessionNotFoundError,
 )
 from vibe.app_server._error_message_cap import bounded_error_message
-from vibe.app_server._session_backend_port import SessionBackendError
+from vibe.app_server._session_backend_port import SESSION_NOT_FOUND, SessionBackendError
 from vibe.app_server.protocol import ProtocolErrorCode
 
 
@@ -23,7 +23,9 @@ async def harness_call[ResultT](operation: Awaitable[ResultT]) -> ResultT:
     try:
         return await operation
     except HarnessSessionNotFoundError as exc:
-        raise SessionBackendError(ProtocolErrorCode.NOT_FOUND, str(exc)) from exc
+        raise SessionBackendError(
+            ProtocolErrorCode.NOT_FOUND, str(exc), {"harnessCode": SESSION_NOT_FOUND}
+        ) from exc
     except HarnessNotImplementedError as exc:
         raise SessionBackendError(ProtocolErrorCode.INTERNAL_ERROR, str(exc)) from exc
     except HarnessSessionError as exc:
@@ -99,6 +101,7 @@ def raise_session_backend_error(exc: HarnessSessionError) -> Never:
             ProtocolErrorCode.INVALID_PARAMS, str(exc), exc.details
         ) from exc
     code = {
+        "background_processes_running": ProtocolErrorCode.CONFLICT,
         "child_session_requires_parent": ProtocolErrorCode.CONFLICT,
         "client_command_conflict": ProtocolErrorCode.CONFLICT,
         "fork_active_turn": ProtocolErrorCode.CONFLICT,

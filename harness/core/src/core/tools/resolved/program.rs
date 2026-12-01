@@ -162,6 +162,7 @@ impl AcceptedProgramGroups {
                 tools: filesystem_program_tools(
                     command_environment,
                     super::assembly::bash_timeout(config),
+                    config.settings.tools.bash.descriptions,
                     config.settings.tools.background_processes.is_enabled(),
                     config.settings.tools.file_system.read_file(),
                 ),
@@ -330,26 +331,34 @@ impl ProgramTool {
 fn filesystem_program_tools(
     environment: CommandEnvironment,
     timeout: file_system::BashTimeout,
+    descriptions: file_system::BashDescriptions,
     background: bool,
     read_file: file_system::ReadFileSupport,
 ) -> Vec<ProgramTool> {
     let exposure = file_system::Exposure::Programmatic;
-    file_system::exposed_tools(environment, timeout, background, read_file, exposure)
-        .into_iter()
-        .map(|spec| {
-            let function_name = spec.direct_name.to_string();
-            ProgramTool {
-                runtime_name: function_name.clone(),
-                function_name,
-                description: spec.description,
-                input_schema: spec.input_schema,
-                output_schema: Some(spec.output_schema),
-                target: ToolTarget::RuntimeBuiltin {
-                    name: spec.name.runtime_tool(),
-                },
-            }
-        })
-        .collect()
+    file_system::exposed_tools(
+        environment,
+        timeout,
+        descriptions,
+        background,
+        read_file,
+        exposure,
+    )
+    .into_iter()
+    .map(|spec| {
+        let function_name = spec.direct_name.to_string();
+        ProgramTool {
+            runtime_name: function_name.clone(),
+            function_name,
+            description: spec.description,
+            input_schema: spec.input_schema,
+            output_schema: Some(spec.output_schema),
+            target: ToolTarget::RuntimeBuiltin {
+                name: spec.name.runtime_tool(),
+            },
+        }
+    })
+    .collect()
 }
 
 fn background_process_program_tools() -> Vec<ProgramTool> {

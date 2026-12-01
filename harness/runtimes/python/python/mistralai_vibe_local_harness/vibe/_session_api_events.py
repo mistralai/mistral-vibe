@@ -12,6 +12,7 @@ the events after a bookmark and wait for new ones.
 """
 
 import asyncio
+import bisect
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import chain, compress, count, islice, repeat
@@ -25,6 +26,7 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     CallbackOpenedEvent,
     CallbackResolvedEvent,
     CancelledCallbackOutcome,
+    CheckpointHistoryEntry,
     Event,
     EventBatch,
     HistoryEntry,
@@ -34,31 +36,45 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     JsonPatchAppendOperation,
     JsonPatchOperation,
     JsonPatchReplaceOperation,
+    MessageHistoryEntry,
+    ReasoningHistoryEntry,
+    RetryState,
     Session,
     SessionCallback,
     SessionEvent,
+    SessionRetryUpdatedEvent,
+    SessionTokenUsage,
     SessionUpdatedEvent,
+    SessionUsageUpdatedEvent,
+    ToolCallHistoryEntry,
     TurnStartedEvent,
     TurnState,
     TurnTerminatedEvent,
     TurnUpdatedEvent,
 )
 from mistralai_vibe_local_harness.session_protocol import JsonObject, PublicSessionState
+from mistralai_vibe_local_harness.vibe._history import HistoryEntries
 from mistralai_vibe_local_harness.vibe._session_api_extensions import (
+    StreamBatch,
     StreamEvent,
     StreamItem,
     VibeExtension,
     VibeExtensionEvent,
 )
 from mistralai_vibe_local_harness.vibe._session_api_state import (
+    HistoryRow,
     SessionApiView,
+    StoredApiEntry,
     TurnIndex,
     active_callbacks,
     active_turn_id,
     blocked_turn_id,
+    context_from_public,
+    retrying_from_public,
     session_callback,
     session_from_public,
-    unchanged_prefix,
+    unchanged_history_prefix,
+    usage_from_public,
 )
 
 DEFAULT_RETAINED_EVENTS = 2_000
@@ -86,6 +102,9 @@ class SessionApiEventProducer:
     session_id: str
     view: SessionApiView
     _entries: dict[str, HistoryEntry] = field(default_factory=dict)
+    # The published entries of a stored prefix, left on disk: read only when
+    # one of them changes.
+    _stored: dict[str, StoredApiEntry] = field(default_factory=dict)
     _session: Session | None = None
     _callbacks: dict[str, SessionCallback] = field(default_factory=dict)
     _blocked_turn_id: str | None = None
@@ -97,12 +116,24 @@ class SessionApiEventProducer:
     _published: Sequence[JsonObject] | None = None
     _published_tool_calls: int = 0
     _turn_index: TurnIndex = field(default_factory=TurnIndex)
+    _usage: SessionTokenUsage | None = None
+    _context_tokens: int | None = None
+    _retrying: RetryState | None = None
 
     def seed(self, state: PublicSessionState) -> None:
         """Remember ``state`` as already published, without emitting events."""
-        entries, numbered = self.view.numbered_history(state)
-        self._entries = {entry.id: entry for entry in entries}
+        entries, numbered = self.view.history_rows(state)
+        self._entries = {}
+        self._stored = {}
+        for row in entries:
+            if isinstance(row, StoredApiEntry):
+                self._stored[row.id] = row
+            else:
+                self._entries[row.id] = row
         self._session = session_from_public(state)
+        self._usage = usage_from_public(state)
+        self._context_tokens = context_from_public(state)
+        self._retrying = retrying_from_public(state)
         self._callbacks = {
             callback.id: callback
             for callback in active_callbacks(state, self.view.tool_calls)
@@ -119,12 +150,13 @@ class SessionApiEventProducer:
         """The events that turn the last published state into ``state``."""
         changed = self._changed_entries(state)
         if changed is None:
-            entries, numbered = self.view.numbered_history(state)
-            index = TurnIndex.of(entries)
+            rows, numbered = self.view.history_rows(state)
+            index = TurnIndex.of(rows)
             turn_states = {
                 turn.id: turn for turn in self.view.turn_states_of(state, index)
             }
-            self._remember(state, entries if numbered else None)
+            self._remember(state, rows if numbered else None)
+            entries = self._unpublished(rows)
         else:
             entries = changed
             turn_states = self._affected_turn_states(state, changed)
@@ -137,14 +169,76 @@ class SessionApiEventProducer:
             known.add(state.latest_turn.id)
         events = self._started_turn_events(turn_states, current_turn, known)
         events.extend(self._history_events(entries))
+        self._insert_usage_event(state, events)
+        terminated = self._terminated_turn_events(turn_states, known)
+        retries = self._retry_events(
+            state,
+            {
+                event.turn.id
+                for event in terminated
+                if isinstance(event, TurnTerminatedEvent)
+            },
+        )
         events.extend(self._callback_events(state))
         events.extend(self._blocked_turn_events(state, turn_states))
-        events.extend(self._terminated_turn_events(turn_states, known))
+        events.extend(terminated)
+        # After the Turn ends: a client clears the retry when a Turn ends, so a
+        # newer Turn's retry must come after an older Turn's end.
+        events.extend(retries)
         session = session_from_public(state)
         if session != self._session:
             self._session = session
             events.append(SessionUpdatedEvent(session=session))
         return events
+
+    def _retry_events(
+        self, state: PublicSessionState, ending: set[str]
+    ) -> list[SessionEvent]:
+        """``session_retry_updated`` when the pending model call retry changed.
+
+        A clear names the call whose retry ended. An update that announces the
+        end of the retry's Turn (``ending``) sends no clear: the Turn's end ends
+        its retry. The caller sends them after the update's Turn ends.
+        """
+        retrying = retrying_from_public(state)
+        previous = self._retrying
+        if retrying == previous:
+            return []
+        self._retrying = retrying
+        if retrying is not None:
+            return [SessionRetryUpdatedEvent(retrying=retrying)]
+        if previous is None or previous.turn_id in ending:
+            return []
+        return [SessionRetryUpdatedEvent(call_id=previous.call_id)]
+
+    def _insert_usage_event(
+        self, state: PublicSessionState, events: list[SessionEvent]
+    ) -> None:
+        """Add ``session_usage_updated`` when the usage or context size changed.
+
+        It goes right after the entry of the reply or compaction that changed
+        them, or last when no entry in ``events`` did, as after a rewind.
+        """
+        usage = usage_from_public(state)
+        if usage is None:
+            return
+        context_tokens = context_from_public(state)
+        if usage == self._usage and context_tokens == self._context_tokens:
+            return
+        self._usage = usage
+        self._context_tokens = context_tokens
+        position = next(
+            (
+                index + 1
+                for index in range(len(events) - 1, -1, -1)
+                if _ends_usage_entry(events[index])
+            ),
+            len(events),
+        )
+        events.insert(
+            position,
+            SessionUsageUpdatedEvent(usage=usage, context_tokens=context_tokens),
+        )
 
     def published_turn_state(
         self, state: PublicSessionState, turn_id: str
@@ -166,7 +260,7 @@ class SessionApiEventProducer:
     def _remember(
         self,
         state: PublicSessionState,
-        entries: Sequence[HistoryEntry] | None,
+        entries: Sequence[HistoryRow] | None,
         *,
         incremental: bool = False,
     ) -> None:
@@ -210,10 +304,14 @@ class SessionApiEventProducer:
         # The leading entries that are still the objects last published are
         # skipped in C; among them, only those whose tool call was just
         # recorded convert anew.
-        start = unchanged_prefix(previous, current)
+        start = unchanged_history_prefix(previous, current)
         positions: Iterable[int] = range(start, len(current))
         if recorded:
-            ids = map(dict.get, islice(current, start), repeat("id"))
+            ids: Iterable[object] = (
+                (skeleton[0] for skeleton in islice(current.skeletons(), start))
+                if isinstance(current, HistoryEntries)
+                else map(dict.get, islice(current, start), repeat("id"))
+            )
             positions = chain(
                 compress(count(), map(recorded.__contains__, ids)), positions
             )
@@ -292,10 +390,49 @@ class SessionApiEventProducer:
             )
         ]
 
+    def _unpublished(self, rows: Sequence[HistoryRow]) -> list[HistoryEntry]:
+        """The entries of ``rows``, but the stored ones already published.
+
+        Stored rows are resolved in one batch each, so a chunk is read once.
+        """
+        kept: list[HistoryRow] = []
+        published: list[StoredApiEntry] = []
+        for row in rows:
+            if not isinstance(row, StoredApiEntry):
+                kept.append(row)
+                continue
+            old = self._stored.get(row.id)
+            if old is None and row.id not in self._entries:
+                # Never published: left out of ``_stored`` so it reads as added.
+                kept.append(row)
+                continue
+            self._stored[row.id] = row
+            if old is not None and _same_stored_entry(old, row):
+                continue
+            if old is not None and row.id not in self._entries:
+                published.append(old)
+            kept.append(row)
+        # What was published, for ``_history_events`` to compare with. Its
+        # chunk is still on disk: an edit moves the entry into memory first,
+        # so the update after it records it in ``_entries`` before any sweep.
+        for entry in self.view.resolved(published):
+            self._entries[entry.id] = entry
+        return self.view.resolved(kept)
+
+    def _published_entry(self, entry_id: str) -> HistoryEntry | None:
+        """The last published form of ``entry_id``, read from disk if stored."""
+        published = self._entries.get(entry_id)
+        if published is not None:
+            return published
+        stored = self._stored.get(entry_id)
+        if stored is None:
+            return None
+        return self.view.resolved((stored,))[0]
+
     def _history_events(self, entries: Sequence[HistoryEntry]) -> list[SessionEvent]:
         events: list[SessionEvent] = []
         for entry in entries:
-            previous = self._entries.get(entry.id)
+            previous = self._published_entry(entry.id)
             self._entries[entry.id] = entry
             if previous is None:
                 events.append(HistoryEntryAddedEvent(entry=entry))
@@ -411,6 +548,10 @@ class _LoggedEvent:
     append: int
     """The append that added the item: the items of one Runtime update share it."""
     event: StreamEvent
+    live: bool = False
+    """Live output, like a streaming delta: kept only while its Turn runs."""
+    turn_id: str | None = None
+    """The Turn of live output, when known."""
 
 
 class SessionApiEventLog:
@@ -420,6 +561,15 @@ class SessionApiEventLog:
     both kinds, so one ID orders them all. A bookmark from another log, for
     example one taken before the process restarted, is reported as a gap
     instead of being misread as a position in this log.
+
+    ``session_retry_updated`` is live output: the Session API says a runtime
+    does not retain it. The log keeps a Turn's latest retry or clear while
+    the Turn runs, so a follower that is behind still gets the current
+    value: a newer one replaces the older ones, which leaves holes in the
+    middle of the Turn. It drops them with the append that ends the Turn, so
+    a reader after the Turn never replays an expired retry. One append can
+    end a Turn and report the next Turn's retry, so only the ended Turn's
+    retries go.
     """
 
     def __init__(
@@ -437,8 +587,14 @@ class SessionApiEventLog:
         self._retained = retained
         self._clock = clock
         self._events: list[_LoggedEvent] = []
+        # The oldest sequence the retention limit kept. Dropped live output
+        # leaves holes after it, which are not gaps.
+        self._first_retained = 1
         self._next_sequence = 1
         self._next_append = 1
+        # The Turn of each call whose retry is logged, so its clear goes with
+        # that Turn.
+        self._retry_turns: dict[str, str] = {}
         self._changed = asyncio.Condition()
         self._closed = False
 
@@ -476,10 +632,21 @@ class SessionApiEventLog:
                 )
             )
         first = self._next_sequence - len(appended)
-        self._events.extend(
-            _LoggedEvent(first + offset, append, event)
-            for offset, event in enumerate(appended)
-        )
+        logged = [
+            self._logged(first + offset, append, item, event)
+            for offset, (item, event) in enumerate(zip(items, appended, strict=True))
+        ]
+        # A Turn's newer retry or clear replaces its earlier ones, so they do
+        # not use up the retention while the Turn runs.
+        self._drop_live_output({
+            entry.turn_id for entry in logged if entry.live and entry.turn_id
+        })
+        self._events.extend(logged)
+        ended = {
+            item.turn.id for item in items if isinstance(item, TurnTerminatedEvent)
+        }
+        if ended:
+            self._drop_live_output(ended, ending=True)
         self._drop_beyond_retained()
         async with self._changed:
             self._changed.notify_all()
@@ -515,8 +682,12 @@ class SessionApiEventLog:
 
     async def follow_appends(
         self, after_event_id: str | None
-    ) -> AsyncIterator[tuple[StreamEvent, ...]]:
-        """Yield each append after the bookmark, waiting for new ones until closed."""
+    ) -> AsyncIterator[StreamBatch]:
+        """Yield each append after the bookmark, waiting for new ones until closed.
+
+        Each batch names the dropped live output between the previous batch and
+        itself, so a follower can acknowledge a bookmark that will never arrive.
+        """
         cursor = after_event_id
         while True:
             async with self._changed:
@@ -524,8 +695,14 @@ class SessionApiEventLog:
                     await self._changed.wait()
             items = self.read_append_after(cursor)
             if items:
+                dropped = tuple(
+                    self._event_id(sequence)
+                    for sequence in range(
+                        self._sequence(cursor) + 1, self._sequence(items[0].event_id)
+                    )
+                )
                 cursor = items[-1].event_id
-                yield items
+                yield StreamBatch(events=items, dropped_event_ids=dropped)
                 continue
             if self._closed:
                 return
@@ -560,20 +737,64 @@ class SessionApiEventLog:
         self._next_sequence += 1
         return self._event_id(sequence)
 
+    def _logged(
+        self, sequence: int, append: int, item: StreamItem, event: StreamEvent
+    ) -> _LoggedEvent:
+        """``event`` in the log; a retry or its clear is live output of its Turn.
+
+        A clear takes the Turn of the logged retry of the call it names.
+        """
+        if not isinstance(item, SessionRetryUpdatedEvent):
+            return _LoggedEvent(sequence, append, event)
+        if item.retrying is not None:
+            turn_id = item.retrying.turn_id
+            self._retry_turns[item.retrying.call_id] = turn_id
+        else:
+            turn_id = (
+                self._retry_turns.pop(item.call_id, None)
+                if item.call_id is not None
+                else None
+            )
+        return _LoggedEvent(sequence, append, event, live=True, turn_id=turn_id)
+
+    def _drop_live_output(self, turns: set[str], *, ending: bool = False) -> None:
+        """Drop the logged live output of ``turns``, and of no known Turn.
+
+        Live output of no known Turn is a clear with no retry before it: any
+        newer retry replaces it, and any Turn's end ends it. When ``turns``
+        end, the calls of their retries are forgotten too.
+        """
+        if not turns:
+            return
+        self._events = [
+            logged
+            for logged in self._events
+            if not logged.live
+            or (logged.turn_id is not None and logged.turn_id not in turns)
+        ]
+        if ending:
+            self._retry_turns = {
+                call_id: turn_id
+                for call_id, turn_id in self._retry_turns.items()
+                if turn_id not in turns
+            }
+
     def _drop_beyond_retained(self) -> None:
-        if len(self._events) > self._retained:
-            del self._events[: len(self._events) - self._retained]
+        dropped = len(self._events) - self._retained
+        if dropped > 0:
+            self._first_retained = self._events[dropped - 1].sequence + 1
+            del self._events[:dropped]
 
     def _start(self, after_event_id: str | None) -> int:
         """The index of the first retained item after ``after_event_id``."""
         after = self._sequence(after_event_id)
-        oldest_kept = self._events[0].sequence if self._events else self._next_sequence
-        if after < oldest_kept - 1:
+        if after < self._first_retained - 1:
             raise SessionApiEventGapError(
                 f"Event {after_event_id!r} is older than the retained events"
             )
-        # Sequences are contiguous, so the first newer item's place is known.
-        return after - oldest_kept + 1
+        return bisect.bisect_right(
+            self._events, after, key=lambda logged: logged.sequence
+        )
 
     def _sequence(self, event_id: str | None) -> int:
         if event_id is None:
@@ -590,6 +811,36 @@ class SessionApiEventLog:
         if sequence >= self._next_sequence:
             raise SessionApiEventGapError(f"Event {event_id!r} was never emitted")
         return sequence
+
+
+def _ends_usage_entry(event: SessionEvent) -> bool:
+    """Whether ``event`` completes an entry of a reply or compaction, which reports usage."""
+    if not isinstance(event, HistoryEntryAddedEvent | HistoryEntryCompletedEvent):
+        return False
+    entry = event.entry
+    if entry.generation_status != "complete":
+        return False
+    match entry:
+        case MessageHistoryEntry(role="assistant"):
+            return True
+        case ReasoningHistoryEntry() | ToolCallHistoryEntry():
+            return True
+        case CheckpointHistoryEntry(checkpoint_kind="compaction"):
+            return True
+        case _:
+            return False
+
+
+def _same_stored_entry(old: StoredApiEntry, new: StoredApiEntry) -> bool:
+    """Whether two stored rows name the same entry in the same sealed chunk;
+    chunks compare by digest, as a reload builds new chunk objects.
+    """
+    return (old.chunk.sha256, old.offset, old.index, old.updated_at) == (
+        new.chunk.sha256,
+        new.offset,
+        new.index,
+        new.updated_at,
+    )
 
 
 def _entry_patches(

@@ -624,7 +624,11 @@ class TestEnsureUtilityModelsProbed:
 
         await ensure_utility_models_probed(
             _custom_front_config(
-                utility_models={"title": "active", "smart_approve": "active"}
+                utility_models={
+                    "title": "active",
+                    "smart_approve": "active",
+                    "prompt_suggestion": "active",
+                }
             )
         )
 
@@ -697,6 +701,7 @@ class TestFeatureLabelsTheCall:
         [
             (UtilityFeature.TITLE, "title_generation"),
             (UtilityFeature.SMART_APPROVE, "smart_approve"),
+            (UtilityFeature.PROMPT_SUGGESTION, "follow_up"),
         ],
     )
     @pytest.mark.asyncio
@@ -919,6 +924,28 @@ class TestCallerSettings:
         assert request.route.top_p is None
         assert request.route.thinking == "off"
         assert request.route.request_thinking is None
+
+    @pytest.mark.asyncio
+    async def test_a_given_temperature_samples_at_it(self, monkeypatch) -> None:
+        # Prepare
+        config, _ = _title_model_config()
+        completion = FakeUtilityCompletion("ok").install(monkeypatch)
+
+        # Do
+        await run_utility_completion(
+            config=config,
+            system_prompt="system",
+            user_content="user",
+            max_tokens=24,
+            request_timeout_seconds=1.0,
+            retry_budget_seconds=0.0,
+            feature=UtilityFeature.PROMPT_SUGGESTION,
+            temperature=0.7,
+        )
+
+        # Assert
+        [request] = completion.requests
+        assert request.route.temperature == 0.7
 
     @pytest.mark.asyncio
     async def test_a_fixed_model_runs_with_its_own_sampling_and_thinking_off(

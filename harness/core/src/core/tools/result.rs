@@ -45,23 +45,29 @@ fn invalid_tool_call_result_with_code(code: &str, reason: String) -> ToolResult 
 pub(crate) fn permission_denied_result() -> ToolResult {
     const MESSAGE: &str = "Tool call denied by permission policy.";
 
-    permission_failure_result(MESSAGE)
+    permission_failure_result(MESSAGE.to_string())
 }
 
-pub(crate) fn approval_rejected_result() -> ToolResult {
+/// The result of a call rejected during approval. A non-blank `reason` from
+/// the approver replaces Core's text, so the model reads why; the code stays
+/// `permission_denied`.
+pub(crate) fn approval_rejected_result(reason: Option<String>) -> ToolResult {
     const MESSAGE: &str = "Tool call was rejected during approval.";
 
-    permission_failure_result(MESSAGE)
+    let message = reason
+        .filter(|reason| !reason.trim().is_empty())
+        .unwrap_or_else(|| MESSAGE.to_string());
+    permission_failure_result(message)
 }
 
-fn permission_failure_result(message: &'static str) -> ToolResult {
+fn permission_failure_result(message: String) -> ToolResult {
     ToolResult::Failure {
-        content: text_content(message),
+        content: text_content(message.clone()),
         structured_content: StructuredContent::Absent,
         meta: None,
         error: ProtocolError {
             code: "permission_denied".to_string(),
-            message: message.to_string(),
+            message,
             retryable: false,
             details: Value::Null,
         },

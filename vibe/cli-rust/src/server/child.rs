@@ -55,10 +55,11 @@ impl ChildHandle {
         }
         // The app-server child loads ~/.vibe/.env itself (python-dotenv); the
         // keys this client's non-interpolating parser set would shadow the
-        // child's own values, so strip exactly those.
+        // child's own values, so strip those here alongside private host keys.
         for key in crate::credentials::dotenv::dotenv_set_keys() {
             cmd.env_remove(&key);
         }
+        crate::child_env::strip_tokio_command(&mut cmd);
 
         let mut child = Self::spawn(&mut cmd)
             .with_context(|| format!("failed to spawn `{}`", launch.program))?;

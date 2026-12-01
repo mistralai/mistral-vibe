@@ -26,9 +26,10 @@ at once and its packages go with the next account's list.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
+import hashlib
 import io
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -37,15 +38,22 @@ import shutil
 import stat
 import threading
 import time
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, get_args
 import uuid
 import weakref
 import zipfile
 
 import httpx2
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    ValidationError,
+    field_validator,
+)
 
-from vibe.core.paths import VIBE_HOME, GlobalPath
+from vibe.core.paths import PLUGIN_DATA_DIR, VIBE_HOME, GlobalPath
 from vibe.core.platform_auth import (
     CachedPrincipal,
     PlatformCredentialFactory,
@@ -60,7 +68,12 @@ from vibe.core.platform_auth._mistral import (
     resolve_snapshot,
 )
 from vibe.core.plugins._content import digest_plugin_tree
-from vibe.core.utils.file_lock import async_file_lock
+from vibe.core.plugins.unsupported import UnsupportedPart
+from vibe.core.utils.file_lock import (
+    acquire_file_lock,
+    async_file_lock,
+    release_file_lock,
+)
 from vibe.observability.logging import logger
 from vibe.utils.http import VibeAsyncHTTPClient, build_ssl_context
 
@@ -73,24 +86,32 @@ __all__ = [
     "SYNC_WAIT_S",
     "UNAVAILABLE_ERROR",
     "RemotePlugin",
+    "RemotePluginConnector",
     "RemotePluginsError",
     "RemotePluginsState",
     "current_remote_plugins_state",
+    "is_library_account_folder",
+    "library_account_folder",
+    "library_plugin_data_root",
     "load_remote_plugins_state",
     "refresh_remote_plugins",
     "remote_plugin_dirs",
     "remote_plugin_for_root",
     "remote_plugin_names",
+    "remote_plugin_preview",
     "set_remote_plugin_enabled",
     "sync_remote_plugins",
 ]
 
 REMOTE_PLUGINS_DIR = GlobalPath(lambda: VIBE_HOME.path / "remote-plugins")
-# What library plugins write while they run (``_native``'s data root for the
-# ``remote`` scope). Keyed by plugin name, so it belongs to one account.
-REMOTE_PLUGIN_DATA_DIR = GlobalPath(lambda: VIBE_HOME.path / "plugin-data" / "remote")
-# The account the data under ``REMOTE_PLUGIN_DATA_DIR`` was written for.
-_DATA_OWNER_FILE = ".owner"
+# What library plugins write while they run, one folder per account under it
+# (``library_plugin_data_root``). The dot keeps it apart from the folder of a
+# local plugin, whose name cannot start with one. Nothing deletes it: an
+# account never reads another's, and a sign-out keeps it for the next sign-in
+# (the patron, 2026-11-24, DSK-2399: no deletion in v1). The older
+# ``plugin-data/remote`` is left as it is too.
+REMOTE_PLUGIN_DATA_DIR = GlobalPath(lambda: PLUGIN_DATA_DIR.path / ".library")
+_ACCOUNT_FOLDER_PATTERN = re.compile(r"[0-9a-f]{16}")
 # Served by le-chat, appended to ``vibe_base_url``.
 REMOTE_PLUGINS_PATH = "/api/v1/code/plugins"
 REMOTE_PLUGINS_TTL_S = 15 * 60
@@ -110,6 +131,14 @@ _DIGEST_FILE = ".content-sha256"
 _UNTRACKED_NAMES = frozenset({"__pycache__", ".DS_Store"})
 # Held across processes while a sync writes the store and the state.
 _LOCK_FILE = ".sync.lock"
+# Preview copies of library plugins, read for their page only: never loaded.
+_PREVIEW_DIR = "preview"
+# One lock file per preview (``<id>.<version>.lock``), held across processes
+# while it is downloaded, unpacked or read: readers of other plugins never
+# wait on it, and a prune skips it rather than wait.
+_PREVIEW_LOCKS_DIR = ".locks"
+# A reader of the same preview waits out another's download and read.
+_PREVIEW_LOCK_TIMEOUT_S = 2 * _DOWNLOAD_TIMEOUT_S
 # A sync waiting longer than this for another process's reads the list it left.
 _LOCK_TIMEOUT_S = 2 * _DOWNLOAD_TIMEOUT_S
 # How long the account a credential acts for may take to resolve.
@@ -132,6 +161,18 @@ class RemotePluginsError(Exception):
         self.code = code
 
 
+class RemotePluginConnector(BaseModel):
+    """A connector a library plugin's ``connectors.json`` needs, as le-chat
+    read it from the package.
+    """
+
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    id: str = Field(min_length=1)
+    tools: list[str]
+    server: str | None = None
+
+
 class RemotePlugin(BaseModel):
     """A plugin as le-chat lists it."""
 
@@ -149,6 +190,48 @@ class RemotePlugin(BaseModel):
     # le-chat's copy of ``ai.mistral.vibe/icon.json``, for a plugin not
     # downloaded; the page validates it before drawing it.
     icon: JsonValue = None
+    # What Vibe does not run of it, as le-chat read its package, so the page
+    # says it before the plugin is downloaded. None when le-chat did not say:
+    # an older le-chat, or a package it did not read within its time budget.
+    unsupported_parts: list[UnsupportedPart] | None = Field(
+        default=None, alias="unsupportedParts"
+    )
+
+    # The package's ``plugin.json`` ``version`` and ``connectors.json``
+    # entries, as le-chat read them with the package (DSK-2542): the row of a
+    # library plugin shows them, downloaded or not, so a download does not
+    # change it. ``connectors`` is None when le-chat did not read the package
+    # (as for ``unsupported_parts``); ``manifest_version`` is then None too,
+    # and also when the manifest declares none.
+    manifest_version: str | None = Field(default=None, alias="manifestVersion")
+    connectors: list[RemotePluginConnector] | None = None
+
+    @field_validator("manifest_version", mode="before")
+    @classmethod
+    def _version_or_none(cls, value: object) -> object:
+        return value if isinstance(value, str) else None
+
+    @field_validator("connectors", mode="before")
+    @classmethod
+    def _connectors_or_unknown(cls, value: object) -> object:
+        # All or nothing, as Vibe reads ``connectors.json``: a list it cannot
+        # read whole is not known, and must not fail the list.
+        if not isinstance(value, list):
+            return None
+        try:
+            return [RemotePluginConnector.model_validate(item) for item in value]
+        except ValidationError:
+            return None
+
+    @field_validator("unsupported_parts", mode="before")
+    @classmethod
+    def _known_parts_only(cls, value: object) -> object:
+        # A newer le-chat may name parts this Vibe does not know; the list
+        # must still load.
+        if not isinstance(value, list):
+            return None
+        known = get_args(UnsupportedPart.__value__)
+        return [part for part in value if part in known]
 
 
 class _ListResponse(BaseModel):
@@ -550,11 +633,36 @@ def remote_plugin_pending(plugin_id: str) -> PendingWork | None:
     return None if entry is None else entry[0]
 
 
+# How far each package download of this process has come, by plugin id: the
+# share of the bytes le-chat said it would send (0 to 1), or None when it did
+# not say how many. Set while the download runs; ``_ensure_downloaded`` drops
+# it however that ends (unpacked, failed, or its sync cancelled). The sync
+# locks allow one download of a plugin at a time.
+_download_progress: dict[str, float | None] = {}
+
+
+def remote_plugin_progress(plugin_id: str) -> float | None:
+    """How far the package download has come, 0 to 1, when its size is known.
+
+    Only while the plugin is said to be downloading: the page draws it on
+    that ring, and a finished or failed download must not leave it behind.
+    A download not started yet (its sync still reading the list, or another
+    plugin's download ahead of it) has come 0: nothing is received yet. None
+    only once le-chat answered without saying the package's size.
+    """
+    if remote_plugin_pending(plugin_id) != "downloading":
+        return None
+    if plugin_id not in _download_progress:
+        return 0.0
+    return _download_progress[plugin_id]
+
+
 def _clear_pending_work(token: SyncToken) -> None:
-    """Drop what ``token``'s sync owns."""
+    """Drop what ``token``'s sync owns, with what a failed download left."""
     for key, (_, owner) in list(_pending_work.items()):
         if owner is token:
             del _pending_work[key]
+            _download_progress.pop(key, None)
 
 
 def _claim_pending_work(work: dict[str, PendingWork], token: SyncToken) -> None:
@@ -849,7 +957,7 @@ async def _sync(  # noqa: PLR0911 - one return per sync outcome
         }
     )
     listed = listed.model_copy(
-        update={"plugins": _with_known_icons(listed.plugins, state.plugins)}
+        update={"plugins": _with_known_reads(listed.plugins, state.plugins)}
     )
     unique, shadowed, errors = _candidates(listed, state)
     previous = {plugin.id: plugin for plugin in state.plugins}
@@ -893,7 +1001,6 @@ async def _sync(  # noqa: PLR0911 - one return per sync outcome
     # off removes its copy from this machine (DSK-1191); on again downloads it.
     keep = {(plugin.id, plugin.version) for plugin in plugins if plugin.enabled}
     await asyncio.to_thread(_prune, keep)
-    await asyncio.to_thread(_claim_plugin_data, account)
     state = RemotePluginsState(
         synced_at=now,
         base_url=endpoint.base_url,
@@ -906,6 +1013,10 @@ async def _sync(  # noqa: PLR0911 - one return per sync outcome
     # not undo it. Its package comes with the sync that switch started.
     state = _with_choices(state, read_at=read_at)
     await asyncio.to_thread(_store_state, state)
+    # After the list is stored, as ``_drop`` does: a page waiting on a pruned
+    # preview's lock then finds its plugin no longer listed. A page opened
+    # offline reads the preview of what is listed, on or off.
+    await _prune_previews({(plugin.id, plugin.version) for plugin in state.plugins})
     return state, _Outcome(
         "success",
         skip_reason="unavailable" if listed.unavailable else None,
@@ -1015,25 +1126,38 @@ def _error_type(exc: RemotePluginsError) -> str:
     return "request_failed"
 
 
-def _with_known_icons(
+def _with_known_reads(
     plugins: list[RemotePlugin], previous: list[RemotePlugin]
 ) -> list[RemotePlugin]:
-    """Each plugin's icon, kept from the last list when this one has none.
+    """Each plugin's icon, unsupported parts, manifest version and connectors,
+    kept from the last list when this one has none.
 
-    le-chat reads icons from the packages within a time budget, so a list can
-    miss some it gave before; a version's icon does not change.
+    le-chat reads them from the packages within a time budget, so a list can
+    miss some it gave before; a version's package does not change.
     """
-    known = {
-        (plugin.id, plugin.version): plugin.icon
-        for plugin in previous
-        if plugin.icon is not None
-    }
-    return [
-        plugin.model_copy(update={"icon": known[plugin.id, plugin.version]})
-        if plugin.icon is None and (plugin.id, plugin.version) in known
-        else plugin
-        for plugin in plugins
-    ]
+    before = {(plugin.id, plugin.version): plugin for plugin in previous}
+    kept: list[RemotePlugin] = []
+    for plugin in plugins:
+        last = before.get((plugin.id, plugin.version))
+        update: dict[str, object] = {}
+        if last is not None and plugin.icon is None and last.icon is not None:
+            update["icon"] = last.icon
+        if (
+            last is not None
+            and plugin.unsupported_parts is None
+            and last.unsupported_parts is not None
+        ):
+            update["unsupported_parts"] = last.unsupported_parts
+        if (
+            last is not None
+            and plugin.connectors is None
+            and last.connectors is not None
+        ):
+            # Read together: the version is known when the connectors are.
+            update["connectors"] = last.connectors
+            update["manifest_version"] = last.manifest_version
+        kept.append(plugin.model_copy(update=update) if update else plugin)
+    return kept
 
 
 def _candidates(
@@ -1157,33 +1281,51 @@ async def _drop(
         await asyncio.to_thread(_store_state, dropped)
     if prune:
         await asyncio.to_thread(_prune, set())
-        await asyncio.to_thread(_clear_plugin_data)
+        await _prune_previews(set())
     return dropped
 
 
-def _clear_plugin_data() -> None:
-    """Delete what library plugins wrote: nobody's account owns it any more."""
-    shutil.rmtree(REMOTE_PLUGIN_DATA_DIR.path, ignore_errors=True)
+def _account_folder(account: str) -> str:
+    """A file name for ``account``: principals hold ``:``, which Windows refuses."""
+    return hashlib.sha256(account.encode("utf-8")).hexdigest()[:16]
 
 
-def _claim_plugin_data(account: str) -> None:
-    """Keep the plugins' data for ``account``; another account's is deleted.
+def library_plugin_data_root(
+    config: VibeConfigSchema | None,
+    credentials: PlatformCredentialFactory | None = None,
+) -> Path | None:
+    """Where the current account's library plugins keep their ``${PLUGIN_DATA}``.
 
-    A plugin's data is keyed by its name, which another account's plugin can
-    share: it must not read what the previous account's wrote.
+    One folder per account, so a session still running for an account that
+    signed out never writes where the next account's plugins read, even when
+    a plugin of the same name is in both libraries. None while the account is
+    not known: library plugins do not load then (``current_remote_plugins_state``).
     """
-    root = REMOTE_PLUGIN_DATA_DIR.path
-    owner_file = root / _DATA_OWNER_FILE
-    try:
-        owner = owner_file.read_text(encoding="utf-8")
-    except OSError:
-        owner = None
-    if owner == account:
-        return
-    if root.exists():
-        _clear_plugin_data()
-    root.mkdir(parents=True, exist_ok=True)
-    owner_file.write_text(account, encoding="utf-8")
+    folder = library_account_folder(config, credentials)
+    if folder is None:
+        return None
+    return REMOTE_PLUGIN_DATA_DIR.path / folder
+
+
+def library_account_folder(
+    config: VibeConfigSchema | None,
+    credentials: PlatformCredentialFactory | None = None,
+) -> str | None:
+    """The name of the current account's folder under ``REMOTE_PLUGIN_DATA_DIR``."""
+    if config is None:
+        return None
+    endpoint = _endpoint(config, credentials)
+    if not isinstance(endpoint, _Endpoint):
+        return None
+    account = _current_principal(endpoint)
+    if account is None:
+        return None
+    return _account_folder(account)
+
+
+def is_library_account_folder(name: str) -> bool:
+    """Whether ``name`` is what ``library_account_folder`` returns for an account."""
+    return _ACCOUNT_FOLDER_PATTERN.fullmatch(name) is not None
 
 
 async def _failed(
@@ -1356,15 +1498,35 @@ async def _ensure_downloaded(endpoint: _Endpoint, plugin: RemotePlugin) -> bool:
     target = _package_dir(plugin.id, plugin.version)
     if await asyncio.to_thread(_intact_package, target) is not None:
         return False
-    archive = await _get_package(
-        endpoint, f"/{plugin.id}/versions/{plugin.version}/content"
-    )
-    await asyncio.to_thread(_unpack, archive, target)
+
+    def report(progress: float | None) -> None:
+        _download_progress[plugin.id] = progress
+
+    try:
+        archive = await _get_package(
+            endpoint, f"/{plugin.id}/versions/{plugin.version}/content", report
+        )
+        await asyncio.to_thread(_unpack, archive, target)
+    except Exception:
+        # Failed: the plugin stays pending until its sync stores the error,
+        # maybe after other plugins' downloads; how far it came is no longer
+        # known, and it must not read as a download not started (0).
+        # ``_clear_pending_work`` drops it with the pending work.
+        _download_progress[plugin.id] = None
+        raise
+    except BaseException:
+        _download_progress.pop(plugin.id, None)
+        raise
+    # Kept through the unpack, so the ring stays full until the plugin loads.
+    _download_progress.pop(plugin.id, None)
     return True
 
 
-async def _get_package(endpoint: _Endpoint, path: str) -> bytes:
-    """A package's bytes, streamed and refused past ``_MAX_DOWNLOAD_BYTES``.
+async def _get_package(
+    endpoint: _Endpoint, path: str, report: Callable[[float | None], None]
+) -> bytes:
+    """A package's bytes, streamed and refused past ``_MAX_DOWNLOAD_BYTES``,
+    telling ``report`` how far it has come (see ``_read_capped``).
 
     As ``credential_request`` sends it (the credential for its URL, no
     redirect for a user token, a 401 reported), but never buffered whole
@@ -1402,22 +1564,32 @@ async def _get_package(endpoint: _Endpoint, path: str) -> bytes:
                     status=response.status_code,
                     code=_error_code(response),
                 )
-            return await _read_capped(response)
+            return await _read_capped(response, report)
     except httpx2.RequestError as exc:
         raise RemotePluginsError(f"request failed: {exc}") from exc
 
 
-async def _read_capped(response: httpx2.Response) -> bytes:
+async def _read_capped(
+    response: httpx2.Response, report: Callable[[float | None], None]
+) -> bytes:
+    """The body, telling ``report`` after each chunk the share of the declared
+    ``Content-Length`` received so far, or None when none was declared.
+    """
     too_large = RemotePluginsError(
         f"package larger than {_MAX_DOWNLOAD_BYTES} bytes", code="package_too_large"
     )
-    declared = response.headers.get("content-length")
-    if (
-        declared is not None
-        and declared.isdigit()
-        and int(declared) > _MAX_DOWNLOAD_BYTES
-    ):
+    header = response.headers.get("content-length")
+    declared = int(header) if header is not None and header.isdigit() else None
+    if declared is not None and declared > _MAX_DOWNLOAD_BYTES:
         raise too_large
+
+    def progress() -> float | None:
+        if not declared:
+            return None
+        # Bytes as sent, which the declared length counts, not as decoded.
+        return min(response.num_bytes_downloaded / declared, 1.0)
+
+    report(progress())
     chunks: list[bytes] = []
     total = 0
     async for chunk in response.aiter_bytes():
@@ -1425,6 +1597,7 @@ async def _read_capped(response: httpx2.Response) -> bytes:
         if total > _MAX_DOWNLOAD_BYTES:
             raise too_large
         chunks.append(chunk)
+        report(progress())
     return b"".join(chunks)
 
 
@@ -1498,9 +1671,195 @@ def _prune(keep: set[tuple[str, int]]) -> None:
     Only called with the store lock held, so no unpack is in progress: a
     ``.<version>.<uuid>`` folder is one a process killed mid-unpack left.
     """
-    store = REMOTE_PLUGINS_DIR.path / "store"
+    _prune_versions(REMOTE_PLUGINS_DIR.path / "store", keep)
+
+
+def _preview_dir(plugin_id: str, version: int) -> Path:
+    if not _SAFE_ID.fullmatch(plugin_id):
+        raise ValueError(f"unsafe remote plugin id: {plugin_id!r}")
+    return REMOTE_PLUGINS_DIR.path / _PREVIEW_DIR / plugin_id / str(version)
+
+
+@asynccontextmanager
+async def remote_plugin_preview(
+    config: VibeConfigSchema,
+    plugin: RemotePlugin,
+    credentials: PlatformCredentialFactory | None = None,
+) -> AsyncIterator[Path | None]:
+    """The package folder of a preview copy of ``plugin``'s listed version,
+    downloaded the first time; None when it cannot be had.
+
+    For the plugin's page before it is downloaded (DSK-2542): read with the
+    same resolver as an installed copy, so the page shows the same before and
+    after the download. Kept per version, and read offline after that. Apart
+    from the store: sessions never load it (``remote_plugin_dirs`` reads the
+    store only), a download never reuses it, and it shows no download
+    progress. Read it inside the block: its lock is held, so no prune
+    deletes it under the reader, and other plugins' previews are read
+    meanwhile. Never raises, but what the block does.
+    """
+    async with AsyncExitStack() as stack:
+        yield await _hold_preview(stack, config, plugin, credentials)
+
+
+async def _hold_preview(
+    stack: AsyncExitStack,
+    config: VibeConfigSchema,
+    plugin: RemotePlugin,
+    credentials: PlatformCredentialFactory | None,
+) -> Path | None:
+    """The preview's package, with its own lock held on ``stack``."""
     try:
-        plugin_dirs = list(store.iterdir())
+        target = _preview_dir(plugin.id, plugin.version)
+    except ValueError:
+        return None
+    try:
+        # This preview's lock only: other plugins' pages read theirs at the
+        # same time. Another reader of this one is waited out, download
+        # included, rather than read as unknown.
+        await stack.enter_async_context(
+            async_file_lock(
+                _preview_lock(plugin.id, plugin.version),
+                timeout=_PREVIEW_LOCK_TIMEOUT_S,
+            )
+        )
+        package = await asyncio.to_thread(_intact_package, target)
+        if package is not None:
+            return package
+        endpoint = _endpoint(config, credentials)
+        if not isinstance(endpoint, _Endpoint):
+            return None
+        # ``purpose`` tells le-chat's download event a page preview from an
+        # install. Bounded as a whole (httpx's timeout is per operation), so
+        # a reader waiting on this lock (``_PREVIEW_LOCK_TIMEOUT_S``) outlasts
+        # the download.
+        async with asyncio.timeout(_DOWNLOAD_TIMEOUT_S):
+            archive = await _get_package(
+                endpoint,
+                f"/{plugin.id}/versions/{plugin.version}/content?purpose=preview",
+                lambda _progress: None,
+            )
+        # Signed out or switched account during the download: the plugin is
+        # no longer this account's, and nothing of it is written.
+        if not await asyncio.to_thread(_still_listed, config, plugin, credentials):
+            return None
+        await asyncio.to_thread(_unpack, archive, target)
+        return await asyncio.to_thread(_intact_package, target)
+    except Exception as exc:
+        logger.info("Could not preview remote plugin %r: %s", plugin.name, exc)
+        return None
+
+
+def _still_listed(
+    config: VibeConfigSchema,
+    plugin: RemotePlugin,
+    credentials: PlatformCredentialFactory | None,
+) -> bool:
+    state = current_remote_plugins_state(config, credentials)
+    return any(
+        (listed.id, listed.version) == (plugin.id, plugin.version)
+        for listed in state.plugins
+    )
+
+
+def _preview_root() -> Path:
+    return REMOTE_PLUGINS_DIR.path / _PREVIEW_DIR
+
+
+def _preview_lock(plugin_id: str, version: int) -> Path:
+    return _preview_root() / _PREVIEW_LOCKS_DIR / f"{plugin_id}.{version}.lock"
+
+
+async def _prune_previews(keep: set[tuple[str, int]]) -> None:
+    """Delete every preview not in ``keep``. One being read or unpacked is
+    skipped, never waited on: the next sync deletes it. Never raises.
+    """
+    root = _preview_root()
+    if not root.is_dir():
+        return
+    try:
+        await asyncio.to_thread(_prune_preview_entries, root, keep)
+    except Exception:
+        logger.info("Could not prune remote plugin previews", exc_info=True)
+
+
+def _prune_preview_entries(root: Path, keep: set[tuple[str, int]]) -> None:
+    """Each preview not in ``keep`` (``<id>/<version>``), each staging folder
+    (``<id>/.<version>.<uuid>``), then each lock of a version not in ``keep``
+    (``.locks/<id>.<version>.lock``, written for a preview that may never have
+    been), deleted when its lock is free. One that cannot be deleted does not
+    stop the others.
+    """
+    for plugin_dir in [c for c in root.iterdir() if c.is_dir()]:
+        if plugin_dir.name.startswith("."):
+            continue
+        try:
+            entries = list(plugin_dir.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            staging = entry.name.startswith(".")
+            try:
+                version = int(entry.name.lstrip(".").split(".")[0])
+            except ValueError:
+                continue
+            if not staging and (plugin_dir.name, version) in keep:
+                continue
+            with _held_at_once(_preview_lock(plugin_dir.name, version)) as held:
+                if held:
+                    shutil.rmtree(entry, ignore_errors=True)
+        with suppress(OSError):
+            if not any(plugin_dir.iterdir()):
+                plugin_dir.rmdir()
+    try:
+        locks = list((root / _PREVIEW_LOCKS_DIR).iterdir())
+    except OSError:
+        return
+    for lock in locks:
+        plugin_id, _, version = lock.name.removesuffix(".lock").rpartition(".")
+        if not version.isdigit() or (plugin_id, int(version)) in keep:
+            continue
+        with _held_at_once(lock) as held:
+            # Only for a version no longer listed, which no page opens again:
+            # a reader already waiting on this file finds its plugin
+            # unlisted and writes nothing. Windows refuses to delete an open
+            # file: it then stays until a later prune.
+            if held:
+                with suppress(OSError):
+                    lock.unlink()
+    # Empty once no lock is left: none names a plugin of a previous account.
+    with suppress(OSError):
+        (root / _PREVIEW_LOCKS_DIR).rmdir()
+
+
+@contextmanager
+def _held_at_once(lock: Path) -> Iterator[bool]:
+    """Whether ``lock`` could be taken without waiting; held while true."""
+    try:
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        file = lock.open("a+b")
+    except OSError:
+        yield False
+        return
+    with file:
+        try:
+            acquire_file_lock(file)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            release_file_lock(file)
+
+
+def _prune_versions(root: Path, keep: set[tuple[str, int]]) -> None:
+    """Delete under ``root`` (``<id>/<version>``) every version not in
+    ``keep``, and staging folders left behind. Only called with the folder's
+    lock held, so no unpack is in progress.
+    """
+    try:
+        plugin_dirs = [child for child in root.iterdir() if child.is_dir()]
     except OSError:
         return
     for plugin_dir in plugin_dirs:

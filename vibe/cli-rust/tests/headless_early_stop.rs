@@ -5,11 +5,14 @@ use std::io::BufRead;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use vibe_rs::cli::{HeadlessOptions, HeadlessSession, OutputFormat};
+use common::self_exec::{headless_options, self_launch};
 use vibe_rs::headless::drive;
 use vibe_rs::headless_run::StopRequests;
 use vibe_rs::run_export::{RunLimits, RunOutcome};
-use vibe_rs::server::{Connect, Launch};
+use vibe_rs::server::Connect;
+
+#[path = "common/mod.rs"]
+mod common;
 
 #[test]
 #[ignore]
@@ -21,48 +24,8 @@ fn fake_server_never_answers() {
     }
 }
 
-fn options() -> HeadlessOptions {
-    HeadlessOptions {
-        prompt: "say hi".to_owned(),
-        session: HeadlessSession::New,
-        output: OutputFormat::Silent,
-        max_turns: None,
-        max_price: None,
-        max_tokens: None,
-        time_limit: None,
-        output_dir: None,
-        system_prompt: None,
-        model: None,
-        thinking: None,
-        agent: None,
-        approval_policy: None,
-        auto_approve: false,
-        enabled_tools: Vec::new(),
-        disabled_tools: Vec::new(),
-        trust: false,
-        add_dir: Vec::new(),
-        worktree: None,
-        agent_socket: None,
-    }
-}
-
 #[tokio::test]
 async fn a_stop_before_initialize_is_answered_ends_the_run_within_a_second() {
-    let launch = Launch {
-        program: std::env::current_exe()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned(),
-        args: [
-            "--ignored",
-            "--exact",
-            "fake_server_never_answers",
-            "--nocapture",
-        ]
-        .map(str::to_owned)
-        .to_vec(),
-        cwd: None,
-    };
     let stop = Arc::new(StopRequests::new(RunLimits::default()));
     let stopping = stop.clone();
     tokio::spawn(async move {
@@ -70,7 +33,13 @@ async fn a_stop_before_initialize_is_answered_ends_the_run_within_a_second() {
         stopping.request(RunOutcome::Terminated);
     });
     let started = Instant::now();
-    let report = drive(&options(), None, Connect::Spawn(launch), &stop).await;
+    let report = drive(
+        &headless_options(),
+        None,
+        Connect::Spawn(self_launch("fake_server_never_answers")),
+        &stop,
+    )
+    .await;
 
     assert!(
         started.elapsed() < Duration::from_secs(1),

@@ -1,12 +1,12 @@
 //! `/goal` bottom app: the detail panel and the replace/clear confirmation.
 
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear};
 use ratatui::Frame;
 
-use super::{footer_gauge, goal_row, hint_line, list_cursor, theme};
+use super::theme::{self, on_bg};
+use super::{footer_gauge, goal_row, hint_line, list_cursor, popup_box};
 use crate::app::App;
 use crate::goal::{format, Confirm, Panel};
 use crate::hints::{self, action, Hint};
@@ -40,14 +40,7 @@ pub(super) fn frame(f: &mut Frame, area: Rect, title: Vec<Span<'static>>) -> Opt
     if area.height < 4 || area.width < 8 {
         return None;
     }
-    f.render_widget(Clear, area);
-    let base = Style::default().bg(theme::background());
-    f.buffer_mut().set_style(area, base);
-    let border = base.fg(theme::popup_border());
-    f.render_widget(
-        Block::default().borders(Borders::ALL).border_style(border),
-        area,
-    );
+    popup_box::frame(f, area, on_bg::popup_border());
     let content = super::bottom_app::content(area);
     f.buffer_mut()
         .set_line(content.x, content.y, &Line::from(title), content.width);

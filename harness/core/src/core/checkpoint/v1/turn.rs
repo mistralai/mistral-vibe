@@ -3,19 +3,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::features::compaction::{
     CompactionBudget, CompactionPhase, CompactionProjection, CompactionProjectionFit,
-    CompactionTrigger, PendingCompaction, Prompts as CompactionPrompts,
+    CompactionTrigger, PartialSummary, PendingCompaction, Prompts as CompactionPrompts,
 };
-use crate::core::hooks::{HookPoint, hook_action_id};
-use crate::core::model_context::ModelContext;
+use crate::core::hooks::{HookContextMessage, HookPoint, hook_action_id};
+use crate::core::model_context::{ModelContext, normalize_images};
 use crate::core::state::{ActivePhase, ActiveTurn, TurnState};
 use crate::core::step_protocol::ToolDefinition;
 use crate::core::turn::{PendingLifecycleHook, TurnOutcome};
+use crate::core::wire::completion::validate_token_usage;
 use crate::core::wire::content::{ContentBlock, validate_non_empty_content};
 use crate::core::wire::message::StoredMessage;
-use crate::core::wire::user_message::OutputType;
+use crate::core::wire::user_message::{OutputType, TurnInputKind};
 
 use super::context::CheckpointStoredMessage;
-use super::schema::{CheckpointCompletionCandidate, CheckpointProtocolError};
+use super::schema::{CheckpointCompletionCandidate, CheckpointProtocolError, CheckpointTokenUsage};
 use super::tool::CheckpointToolBatch;
 use super::validate_derived_hook_action_id;
 
@@ -62,6 +63,7 @@ enum CheckpointTurnStateRepr {
         /// Absent when the Turn has none, as in checkpoints written before it existed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_type: Option<OutputType>,
+        /// Finds the Turn's input when the model context does not record it.
         #[serde(default, skip_serializing_if = "is_zero")]
         delivered_steering: u32,
         #[serde(default, skip_serializing_if = "is_false")]
@@ -234,6 +236,11 @@ struct CheckpointCutOffRetry {
     attempt: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     partial: Option<String>,
+    /// The usage of the call that wrote `partial`. Absent without a partial,
+    /// when that call reported none, and in checkpoints captured before Core
+    /// counted it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    partial_usage: Option<CheckpointTokenUsage>,
 }
 
 impl CheckpointCompactionPhase {
@@ -252,7 +259,11 @@ fn capture_phase(
             CheckpointCompactionPhase::CutOffRetry,
             Some(CheckpointCutOffRetry {
                 attempt: *attempt,
-                partial: partial.clone(),
+                partial: partial.as_ref().map(|partial| partial.text.clone()),
+                partial_usage: partial
+                    .as_ref()
+                    .and_then(PartialSummary::usage)
+                    .map(CheckpointTokenUsage::capture),
             }),
         ),
     }
@@ -273,9 +284,14 @@ fn restore_phase(
             {
                 return Err("cut-off retry partial summary must not be empty".to_string());
             }
+            if retry.partial.is_none() && retry.partial_usage.is_some() {
+                return Err("cut-off retry usage needs its partial summary".to_string());
+            }
+            let usage = retry.partial_usage.map(CheckpointTokenUsage::restore);
+            validate_token_usage(usage.as_ref()).map_err(str::to_string)?;
             Ok(CompactionPhase::CutOffRetry {
                 attempt: retry.attempt,
-                partial: retry.partial,
+                partial: PartialSummary::new(retry.partial, usage),
             })
         }
         (CheckpointCompactionPhase::CutOffRetry, None) => {
@@ -312,6 +328,11 @@ impl CheckpointCompactionProjection {
                 .map(CheckpointStoredMessage::restore)
                 .collect::<Result<Vec<_>, _>>()?,
         );
+        // A compaction saved before images were normalized on entry still
+        // holds its images at their original size.
+        for message in &mut messages {
+            normalize_images(message);
+        }
         match CompactionProjection::restore(
             messages,
             self.attempt,
@@ -515,6 +536,17 @@ enum CheckpointPendingLifecycleHook {
     PreAgentTurn {
         hook_binding_ids: Vec<String>,
         user_content: Vec<ContentBlock>,
+        /// Absent for a user's message, and in checkpoints captured before context could
+        /// start a Turn.
+        #[serde(default, skip_serializing_if = "TurnInputKind::is_user")]
+        input_kind: TurnInputKind,
+        /// A context Turn's own context; absent when empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        context_input: Vec<ContentBlock>,
+        /// The context waiting for the Turn when it started, which the hook reads; absent
+        /// when empty, and in checkpoints captured before the hook read it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        context_messages: Vec<HookContextMessage>,
         /// Deprecated: still written by `mistralai-vibe-harness` 0.1.9. Accepted
         /// so those checkpoints restore; the value is ignored and never written.
         #[serde(default, skip_serializing)]
@@ -544,9 +576,11 @@ impl CheckpointPendingLifecycleHook {
                 hook_binding_ids,
                 turn_id,
                 user_content,
+                input_kind,
+                context_input,
+                context_messages,
             } => {
-                validate_non_empty_content(user_content, "pre-agent user content")
-                    .map_err(|error| error.detail().to_string())?;
+                validate_pre_agent_content(user_content, *input_kind, context_input)?;
                 if turn_id != active_turn_id {
                     return Err(format!(
                         "pre-agent hook turn ID {turn_id:?} does not match active turn ID {active_turn_id:?}"
@@ -560,6 +594,9 @@ impl CheckpointPendingLifecycleHook {
                 Ok(Self::PreAgentTurn {
                     hook_binding_ids: hook_binding_ids.clone(),
                     user_content: user_content.clone(),
+                    input_kind: *input_kind,
+                    context_input: context_input.clone(),
+                    context_messages: context_messages.clone(),
                     previous_turn: IgnoredAny,
                 })
             }
@@ -620,15 +657,20 @@ impl CheckpointPendingLifecycleHook {
             Self::PreAgentTurn {
                 hook_binding_ids,
                 user_content,
+                input_kind,
+                context_input,
+                context_messages,
                 previous_turn: _,
             } => {
-                validate_non_empty_content(&user_content, "pre-agent user content")
-                    .map_err(|error| error.detail().to_string())?;
+                validate_pre_agent_content(&user_content, input_kind, &context_input)?;
                 Ok(PendingLifecycleHook::PreAgentTurn {
                     action_id: hook_action_id(active_turn_id, HookPoint::PreAgentTurn),
                     hook_binding_ids,
                     turn_id: active_turn_id.to_string(),
                     user_content,
+                    input_kind,
+                    context_input,
+                    context_messages,
                 })
             }
             Self::PreLlmCall {
@@ -676,4 +718,22 @@ fn is_false(value: &bool) -> bool {
 
 fn is_zero(value: &u32) -> bool {
     *value == 0
+}
+
+/// A user's Turn has a message that is never empty, and no context input. A context Turn has
+/// no user message; its context may be empty, when notifications are the Turn's input.
+fn validate_pre_agent_content(
+    user_content: &[ContentBlock],
+    input_kind: TurnInputKind,
+    context_input: &[ContentBlock],
+) -> Result<(), String> {
+    match input_kind {
+        TurnInputKind::Context if user_content.is_empty() => Ok(()),
+        TurnInputKind::Context => Err("a context turn's pre-agent hook has no user content".into()),
+        TurnInputKind::User if !context_input.is_empty() => {
+            Err("a user turn's pre-agent hook has no context input".into())
+        }
+        TurnInputKind::User => validate_non_empty_content(user_content, "pre-agent user content")
+            .map_err(|error| error.detail().to_string()),
+    }
 }

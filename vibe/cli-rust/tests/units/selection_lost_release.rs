@@ -5,9 +5,18 @@ use crossterm::event::{MouseButton, MouseEventKind};
 use vibe_rs::app::{App, Severity};
 use vibe_rs::mouse;
 
-use crate::support::{message, redraw, row, send_mouse, up};
+use crate::support::{column, message, redraw, rows, send_mouse, up};
 
 const WORDS: &str = "Slash commands cannot be queued";
+
+fn find(app: &mut App, text: &str) -> (u16, u16) {
+    let rows = rows(&redraw(app));
+    let y = rows
+        .iter()
+        .position(|line| line.contains(text))
+        .expect("painted");
+    (column(&rows[y], text), y as u16)
+}
 
 struct Harness {
     app: App,
@@ -19,14 +28,7 @@ impl Harness {
     fn new() -> Self {
         let mut app = App::default();
         vibe_rs::ui::notice::show_sticky(&mut app, Severity::Warning, WORDS);
-        let buffer = redraw(&mut app);
-        let anchor = (0..buffer.area.height)
-            .find_map(|y| {
-                let line = row(&buffer, y);
-                line.find(WORDS)
-                    .map(|at| (line[..at].chars().count() as u16, y))
-            })
-            .expect("painted notice");
+        let anchor = find(&mut app, WORDS);
         Self { app, anchor }
     }
 
@@ -122,14 +124,7 @@ fn a_press_on_no_target_after_a_lost_release_caches_a_transcript_selection_for_t
         .view
         .transcript
         .add(&serde_json::json!({"entry": message("u1", "user", WORDS)}));
-    let buffer = harness.redraw();
-    let (column, row) = (0..24)
-        .find_map(|y| {
-            let line = row(&buffer, y);
-            line.find(WORDS)
-                .map(|at| (line[..at].chars().count() as u16, y))
-        })
-        .expect("painted words");
+    let (column, row) = find(&mut harness.app, WORDS);
     harness.mouse(MouseEventKind::Down(MouseButton::Left), (column, row));
     harness.mouse(MouseEventKind::Drag(MouseButton::Left), (column + 15, row));
     harness.redraw();

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-from typing import Literal
+import json
+from typing import Any, Literal
 
-from jsonpatch import JsonPatchConflict
+from jsonpatch import DiffBuilder, JsonPatch, JsonPatchConflict, make_patch
 from jsonpointer import JsonPointerException
 from pydantic import JsonValue
 import pytest
 
+from vibe.app_server import _patch
 from vibe.app_server._patch import apply_json_patch, make_json_patch
 from vibe.app_server.models import JsonPatchOperation
 
@@ -142,3 +144,121 @@ def test_make_json_patch_adds_or_removes_a_whole_key() -> None:
 
     assert added == [JsonPatchOperation(op="add", path="/loops", value=[])]
     assert removed == [JsonPatchOperation(op="remove", path="/loops")]
+
+
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        ({"v": 1}, {"v": 1.0}),
+        ({"v": True}, {"v": 1}),
+        ({"v": 0.0}, {"v": -0.0}),
+        ({"v": None}, {"v": 0}),
+        ({"v": 1}, {"v": "1"}),
+        ({"v": "same"}, {"v": "same"}),
+        ({"v": {"a": 1}}, {"v": [1]}),
+        ({"v": [1, True, None]}, {"v": [1.0, 1, None]}),
+        ({"v": {"text": "x" * 100, "n": 1}}, {"v": {"text": "x" * 100, "n": 2}}),
+    ],
+)
+def test_make_json_patch_matches_jsonpatch_on_json_type_changes(
+    source: dict[str, JsonValue], target: dict[str, JsonValue]
+) -> None:
+    expected = [
+        JsonPatchOperation.model_validate(raw)
+        for raw in make_patch(source, target).patch
+    ]
+
+    assert make_json_patch(source, target) == expected
+
+
+def test_make_json_patch_does_not_serialize_streamed_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    serialized: list[object] = []
+    dumps = json.dumps
+
+    def recording_dumps(value: object, **kwargs: Any) -> str:
+        serialized.append(value)
+        return dumps(value, **kwargs)
+
+    monkeypatch.setattr(json, "dumps", recording_dumps)
+    monkeypatch.setattr(JsonPatch, "json_dumper", staticmethod(recording_dumps))
+    streamed = "x" * 10_000
+    source: dict[str, JsonValue] = {"state": {"output": streamed}, "status": "running"}
+    target: dict[str, JsonValue] = {
+        "state": {"output": streamed + " more"},
+        "status": "done",
+    }
+
+    operations = make_json_patch(source, target, append_paths={"/state/output"})
+
+    assert sorted(operations, key=lambda operation: operation.path) == [
+        JsonPatchOperation(op="append", path="/state/output", value=" more"),
+        JsonPatchOperation(op="replace", path="/status", value="done"),
+    ]
+    assert not any(streamed in dumps(value) for value in serialized)
+
+
+def test_make_json_patch_gives_jsonpatch_serialized_strings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    init = DiffBuilder.__init__
+
+    def checking_init(self: DiffBuilder, *args: Any, **kwargs: Any) -> None:
+        init(self, *args, **kwargs)
+        dumps = self.dumps
+
+        def checked(value: object) -> str:
+            serialized = dumps(value)
+            assert isinstance(serialized, str)
+            return serialized
+
+        self.dumps = checked
+
+    monkeypatch.setattr(DiffBuilder, "__init__", checking_init)
+    source: dict[str, JsonValue] = {"content": [{"text": "a"}], "n": 1}
+    target: dict[str, JsonValue] = {"content": [{"text": "ab"}], "n": 2}
+
+    operations = make_json_patch(source, target, append_paths={"/content/0/text"})
+
+    assert apply_json_patch(source, operations) == target
+
+
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        ({"content": [{"text": "a"}]}, {"content": [{"text": "x"}, {"text": "ab"}]}),
+        ({"content": [{"text": "a"}, {"text": "b"}]}, {"content": [{"text": "ab"}]}),
+        ({"content": [{"text": "a"}]}, {"content": [{"text": {"nested": "a"}}]}),
+        ({"content": [{"text": "a"}]}, {"content": []}),
+        ({"content": [{"text": "a"}]}, {"content": {"0": {"text": "ab"}}}),
+        ({"content": [{"text": "ab"}]}, {"content": [{"text": "a"}]}),
+        ({"content": [{"text": "a"}], "other": "b"}, {"content": [{"text": "ab"}]}),
+        ({}, {"content": [{"text": "a"}]}),
+    ],
+)
+def test_make_json_patch_turns_source_into_target_around_an_append_path(
+    source: dict[str, JsonValue], target: dict[str, JsonValue]
+) -> None:
+    operations = make_json_patch(source, target, append_paths={"/content/0/text"})
+
+    assert apply_json_patch(source, operations) == target
+
+
+def test_make_json_patch_falls_back_when_an_operation_reads_a_stripped_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def copying_make_patch(source: dict[str, Any], target: dict[str, Any]) -> JsonPatch:
+        if source["content"][0]["text"] == "" and target.get("note") == "":
+            return JsonPatch([
+                {"op": "copy", "from": "/content/0/text", "path": "/note"}
+            ])
+        return make_patch(source, target)
+
+    monkeypatch.setattr(_patch, "make_patch", copying_make_patch)
+    source: dict[str, JsonValue] = {"content": [{"text": "abc"}]}
+    target: dict[str, JsonValue] = {"content": [{"text": "abcd"}], "note": ""}
+
+    operations = make_json_patch(source, target, append_paths={"/content/0/text"})
+
+    assert apply_json_patch(source, operations) == target

@@ -11,6 +11,7 @@ import pytest
 import tomli_w
 
 from tests.stubs.app_server import FakeSessionBackendServices
+from tests.stubs.worktree_snapshots import snapshot_refs
 from vibe.app_server import _runtime as runtime
 import vibe.app_server._host as host_module
 from vibe.app_server._host import HostRequestHandler
@@ -36,7 +37,6 @@ from vibe.app_server.protocol import (
 from vibe.core.config.harness_files import HarnessFilesManager
 from vibe.core.git.errors import GitError, GitUnavailableError
 from vibe.core.git.worktree import (
-    SNAPSHOT_REF_PREFIX,
     LinkedWorktree,
     ManagedWorktree,
     PreparedWorktree,
@@ -406,10 +406,7 @@ def test_worktree_remove_force_discards_while_the_calling_session_holds(
     assert response.outcome == WorktreeReleaseOutcome.REMOVED
     assert not worktree.root.exists()
     # The caller confirmed discarding, so nothing was saved.
-    assert not any(
-        head.name == f"{SNAPSHOT_REF_PREFIX}/{worktree.name}"
-        for head in repo.references
-    )
+    assert snapshot_refs(repo, worktree.name) == []
 
 
 def test_worktree_remove_inspect_reports_a_git_failure_as_kept(

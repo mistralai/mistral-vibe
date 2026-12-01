@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from http import HTTPStatus
@@ -34,6 +34,8 @@ from mistralai_vibe_local_harness.vibe._credentials import (
     ProviderCredentialSnapshot,
     ProviderRejectionReason,
 )
+from mistralai_vibe_local_harness.vibe._request_images import without_oversized_images
+from mistralai_vibe_local_harness.vibe._request_size import request_json_bytes
 from mistralai_vibe_local_harness.vibe._route_profile import adapter_capabilities
 from mistralai_vibe_local_harness.vibe._runtime_config import (
     CompletionDelta,
@@ -44,8 +46,12 @@ from mistralai_vibe_local_harness.vibe._runtime_config import (
     MalformedToolCallsTelemetry,
     ModelRequest,
     ProviderRetry,
+    ProviderRetrySink,
     ProviderStreamDelta,
     RequestSentTelemetry,
+)
+from mistralai_vibe_local_harness.vibe.adapters._aws_errors import (
+    refuses_aws_credential,
 )
 from mistralai_vibe_local_harness.vibe.adapters._correlation import (
     CORRELATION_ID_HEADER,
@@ -228,13 +234,11 @@ class _ProvisionalDeltaEmitter:
 async def execute_completion(
     action: RustLLMCallAction,
     messages: list[RustMessage],
-    tools: list[RustToolDefinition],
+    tools: Sequence[RustToolDefinition],
     config: LocalRuntimeAdapterConfig,
-    retry_sink: Callable[[str, ProviderRetry | None], Awaitable[None]] | None = None,
+    retry_sink: ProviderRetrySink | None = None,
     delta_sink: CompletionDeltaSink | None = None,
 ) -> RustCompletionSucceededEvent | RustCompletionFailedEvent:
-    turn_id = action.turn_id
-
     route = request_route(action, config)
     request_config = _request_config(action, config, route)
     # A standalone compaction request carries the history as a transcript and
@@ -243,7 +247,7 @@ async def execute_completion(
     if action.purpose == "compaction" and action.request == "standalone":
         tools = []
     try:
-        credential = await _wait_for_credential(config, turn_id, retry_sink)
+        credential = await _wait_for_credential(config, action, retry_sink)
     except Exception as exc:
         # A resolver is not allowed to fail the turn with an untyped error.
         return _logged_failure(
@@ -255,6 +259,8 @@ async def execute_completion(
     if isinstance(credential, ProviderAuthRequired):
         return _auth_required_event(action, credential)
 
+    messages = without_oversized_images(messages)
+
     # Emit before the provider call and outside the try so a sink error is not
     # misclassified as a provider stream failure.
     _emit_request_sent(action, messages, config, route)
@@ -265,30 +271,38 @@ async def execute_completion(
     # ``CompletionDelta.turn_id`` says why a turn is required, and the protocol
     # already guarantees agent calls carry one; this narrows rather than checks.
     emitter = (
-        _ProvisionalDeltaEmitter(action.action_id, turn_id, delta_sink)
-        if delta_sink is not None and action.purpose == "agent" and turn_id is not None
+        _ProvisionalDeltaEmitter(action.action_id, action.turn_id, delta_sink)
+        if delta_sink is not None
+        and action.purpose == "agent"
+        and action.turn_id is not None
         else None
     )
 
     reasoning_watch = _reasoning_watch(action, config)
+    # Whether this call's retry notice is up, so its end can take it down.
+    retry_shown = False
 
     async def on_retry(retry: ProviderRetry | None) -> None:
+        nonlocal retry_shown
         # Only a real retry restarts the projection; a ``None`` payload is the
         # "recovered" signal the adapters send once an attempt succeeds.
         if retry is not None and emitter is not None:
             await emitter.restart()
         if retry is not None and reasoning_watch is not None:
             reasoning_watch.restart()
-        if retry_sink is None or turn_id is None:
+        if retry_sink is None or action.turn_id is None:
             return
+        retry_shown = retry is not None
         try:
-            await retry_sink(turn_id, retry)
+            await retry_sink(
+                turn_id=action.turn_id, call_id=action.action_id, retry=retry
+            )
         except Exception:
             logger.warning("Could not report provider retry", exc_info=True)
 
     retry_observer = (
         on_retry
-        if (retry_sink is not None and turn_id is not None)
+        if (retry_sink is not None and action.turn_id is not None)
         or emitter is not None
         or reasoning_watch is not None
         else None
@@ -354,6 +368,10 @@ async def execute_completion(
     finally:
         if emitter is not None:
             await emitter.aclose()
+        # A call that fails for good after announcing a retry is not recovered,
+        # so nothing else takes its notice down before the Turn goes on.
+        if retry_shown:
+            await on_retry(None)
         _report_malformed_tool_calls(
             action, config, route, malformed, succeeded=succeeded
         )
@@ -388,7 +406,10 @@ async def _call_with_replay(
     try:
         return await call(sent.credential)
     except Exception as exc:
-        if credential_rejection(read_provider_failure(exc)) != "http_unauthorized":
+        if (
+            credential_rejection(read_provider_failure(exc), sent.credential)
+            != "http_unauthorized"
+        ):
             raise
         replacement = await replacement_after_refusal(exc)
     if isinstance(replacement, RustCompletionFailedEvent):
@@ -417,7 +438,7 @@ async def _before_replay(
 async def _call_provider(
     action: RustLLMCallAction,
     messages: list[RustMessage],
-    tools: list[RustToolDefinition],
+    tools: Sequence[RustToolDefinition],
     request_config: LocalRuntimeAdapterConfig,
     credential: ProviderCredentialSnapshot,
     route: LocalModelRoute,
@@ -467,7 +488,7 @@ async def _replacement_after_refusal(
     config: LocalRuntimeAdapterConfig,
     sent: ProviderCredentialSnapshot,
     route: LocalModelRoute,
-    retry_sink: Callable[[str, ProviderRetry | None], Awaitable[None]] | None,
+    retry_sink: ProviderRetrySink | None,
     *,
     elapsed_s: float,
 ) -> ProviderCredentialSnapshot | RustCompletionFailedEvent:
@@ -486,7 +507,7 @@ async def _replacement_after_refusal(
         observed_revision=sent.revision, reason="http_unauthorized"
     )
     try:
-        replacement = await _wait_for_credential(config, action.turn_id, retry_sink)
+        replacement = await _wait_for_credential(config, action, retry_sink)
     except Exception:
         logger.warning("Could not resolve a replacement credential", exc_info=True)
         replacement = None
@@ -520,18 +541,19 @@ async def _replacement_after_refusal(
 
 async def _wait_for_credential(
     config: LocalRuntimeAdapterConfig,
-    turn_id: str | None,
-    retry_sink: Callable[[str, ProviderRetry | None], Awaitable[None]] | None,
+    action: RustLLMCallAction,
+    retry_sink: ProviderRetrySink | None,
 ) -> ProviderCredentialResult:
     """Resolve the call's credential, showing a wait for an unchecked one as a
-    retry of the turn.
+    retry of the call.
     """
+    turn_id = action.turn_id
 
     async def notice(retry: ProviderRetry | None) -> None:
         if retry_sink is None or turn_id is None:
             return
         try:
-            await retry_sink(turn_id, retry)
+            await retry_sink(turn_id=turn_id, call_id=action.action_id, retry=retry)
         except Exception:
             logger.warning("Could not report the credential wait", exc_info=True)
 
@@ -551,7 +573,7 @@ async def _call_failure(
 ) -> RustCompletionFailedEvent:
     """Type a provider call's failure, and report a refused credential."""
     failure = read_provider_failure(exc)
-    rejection = credential_rejection(failure)
+    rejection = credential_rejection(failure, credential)
     if rejection is None:
         failure_event = (
             _refusal_event(action, exc, provider=config.provider, route=route)
@@ -621,7 +643,7 @@ class CompactionReasoningLimitExceeded(CompletionBudgetAccountingDeferred):
 def _reasoning_cut_off_result(
     stopped: CompactionReasoningLimitExceeded,
     messages: list[RustMessage],
-    tools: list[RustToolDefinition],
+    tools: Sequence[RustToolDefinition],
 ) -> RustCompletionResult:
     """The reply a stopped compaction request is reported as.
 
@@ -629,9 +651,7 @@ def _reasoning_cut_off_result(
     its finish reason. The provider sent no usage, so the usage is estimated
     from the request and the reasoning.
     """
-    request_bytes = sum(len(message.model_dump_json().encode()) for message in messages)
-    request_bytes += sum(len(tool.model_dump_json().encode()) for tool in tools)
-    input_tokens = _approximate_tokens(request_bytes)
+    input_tokens = _approximate_tokens(request_json_bytes(messages, tools))
     return RustCompletionResult(
         parts=[
             RustReasoningPart(
@@ -821,7 +841,7 @@ def _emit_request_sent(
 def _emit_model_request(
     action: RustLLMCallAction,
     messages: list[RustMessage],
-    tools: list[RustToolDefinition],
+    tools: Sequence[RustToolDefinition],
     config: LocalRuntimeAdapterConfig,
 ) -> None:
     """Report an agent call's model input to the Host's model request sink.
@@ -874,10 +894,20 @@ def _report_malformed_tool_calls(
         logger.warning("Could not report malformed tool calls", exc_info=True)
 
 
-def credential_rejection(failure: ProviderFailure) -> ProviderRejectionReason | None:
-    """Why the provider refused the credential, when the failure says it did."""
+def credential_rejection(
+    failure: ProviderFailure, sent: ProviderCredentialSnapshot
+) -> ProviderRejectionReason | None:
+    """Why the provider refused the credential ``sent``, when the failure says
+    it did.
+
+    AWS answers expired or unknown keys with HTTP 403 rather than 401. For a
+    request signed with AWS credentials, such a 403 counts as a 401, so the
+    credential's owner can replace the keys; any other 403 stays one.
+    """
     if failure.response is None:
         return None
+    if sent.aws is not None and refuses_aws_credential(failure):
+        return "http_unauthorized"
     return _REJECTION_REASONS.get(failure.response.status)
 
 
@@ -976,23 +1006,32 @@ def _stream_failed_event(
     provider: str,
     route: LocalModelRoute,
 ) -> RustCompletionFailedEvent:
-    code, message = _stream_failure(read_provider_failure(exc))
+    failure = read_provider_failure(exc)
+    code, message = _stream_failure(failure, route.model)
+    details = _failure_details(action, provider, route, exc)
+    if code == "model_billing_denied":
+        details |= _payment_refusal_details(failure)
     return RustCompletionFailedEvent(
         action_id=action.action_id,
         error=RustProtocolError(
-            code=code,
-            message=message,
-            retryable=False,
-            details=_failure_details(action, provider, route, exc),
+            code=code, message=message, retryable=False, details=details
         ),
     )
 
 
-def _stream_failure(failure: ProviderFailure) -> tuple[str, str]:
+def _stream_failure(failure: ProviderFailure, model: str) -> tuple[str, str]:
     """The failure code, and the sentence the user reads."""
     # A prompt over the model's window fails the same way on every retry.
     if failure.context_overflow:
         return "context_overflow", failure.message
+    # The model is configured to take images but its provider refuses them.
+    # The image stays in history, so every later request fails the same way
+    # until the user changes the model or its configuration.
+    if _refuses_image_input(failure):
+        return "images_not_supported", (
+            f"Model `{model}` does not accept images. Switch with /model, or set "
+            "supports_images = false for this model in your config."
+        )
     # A refused payment holds until the account can pay again, so another
     # attempt fails the same way. The provider's own sentence says why and when
     # that changes; the status line and raw body around it would bury it.
@@ -1002,6 +1041,42 @@ def _stream_failure(failure: ProviderFailure) -> tuple[str, str]:
     ):
         return "model_billing_denied", failure.explanation or failure.message
     return "model_stream_failed", failure.message
+
+
+def _refuses_image_input(failure: ProviderFailure) -> bool:
+    """Whether the provider refused the request because it carried an image.
+
+    The provider's sentence decides, not its error code: Mistral answers code
+    3051 for this refusal and for unrelated ones, such as a prompt over the
+    context window or too many images.
+    """
+    return (
+        failure.response is not None
+        and failure.response.status == HTTPStatus.BAD_REQUEST
+        and failure.explanation is not None
+        and _IMAGE_INPUT_REFUSAL in failure.explanation.lower()
+    )
+
+
+# Mistral's sentence: "Image input is not enabled for this model".
+_IMAGE_INPUT_REFUSAL = "image input is not enabled"
+
+
+def _payment_refusal_details(failure: ProviderFailure) -> JsonObject:
+    """What refused the payment, as ``reason``, and the provider's sentence.
+
+    The reason tells a spent budget from a spending limit, which a client words
+    differently: a spending limit's sentence says when it resets, which no
+    generic wording can.
+    Twin: mistralai.vibe.harness.runtime.completion.providers.mistral keeps the
+    same keys for the same refusal.
+    """
+    details: JsonObject = {}
+    if failure.error_type is not None:
+        details["reason"] = failure.error_type
+    if failure.explanation is not None:
+        details["message"] = failure.explanation
+    return details
 
 
 def _refusal_event(

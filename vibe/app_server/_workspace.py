@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Container, Sequence
 from pathlib import Path
 from typing import cast
 
@@ -167,11 +167,18 @@ def prepare_prompt_from_context(
 
 
 def mentioned_file_content_blocks(
-    message: str, *, base_dir: Path, workspace_roots: Sequence[Path] = ()
+    message: str,
+    *,
+    base_dir: Path,
+    workspace_roots: Sequence[Path] = (),
+    skip_aliases: Container[str] = frozenset(),
 ) -> list[ContentBlock]:
     blocks: list[ContentBlock] = []
     for resource in _mentioned_file_resources(
-        message, base_dir=base_dir, workspace_roots=workspace_roots
+        message,
+        base_dir=base_dir,
+        workspace_roots=workspace_roots,
+        skip_aliases=skip_aliases,
     ):
         try:
             result = read_lines_safe(
@@ -188,7 +195,11 @@ def mentioned_file_content_blocks(
 
 
 async def mentioned_file_content_blocks_async(
-    message: str, *, base_dir: Path, workspace_roots: Sequence[Path] = ()
+    message: str,
+    *,
+    base_dir: Path,
+    workspace_roots: Sequence[Path] = (),
+    skip_aliases: Container[str] = frozenset(),
 ) -> list[ContentBlock]:
     if "@" not in message:
         return []
@@ -197,6 +208,7 @@ async def mentioned_file_content_blocks_async(
         message,
         base_dir=base_dir,
         workspace_roots=workspace_roots,
+        skip_aliases=skip_aliases,
     )
     blocks: list[ContentBlock] = []
     for resource in resources:
@@ -215,13 +227,18 @@ async def mentioned_file_content_blocks_async(
 
 
 def _mentioned_file_resources(
-    message: str, *, base_dir: Path, workspace_roots: Sequence[Path] = ()
+    message: str,
+    *,
+    base_dir: Path,
+    workspace_roots: Sequence[Path] = (),
+    skip_aliases: Container[str] = frozenset(),
 ) -> list[PathResource]:
     """The mentioned files inside the workspace roots, in mention order.
 
     Inlining skips the read tool's prompt, so it keeps to those roots. A
     mention outside them stays plain text for the read tool to ask about,
-    rather than failing the whole message.
+    rather than failing the whole message. A word in ``skip_aliases``
+    (casefolded) names something else, such as a mentioned plugin.
     """
     root = base_dir.expanduser().resolve()
     roots = _attachable_roots(root, workspace_roots)
@@ -229,7 +246,9 @@ def _mentioned_file_resources(
     resources = [
         resource
         for resource in payload.resources
-        if resource.kind == "file" and _is_within_roots(resource.path, roots)
+        if resource.kind == "file"
+        and resource.alias.casefold() not in skip_aliases
+        and _is_within_roots(resource.path, roots)
     ]
     if len(resources) > _MENTIONED_FILE_MAX_FILES:
         raise PromptPreparationError(

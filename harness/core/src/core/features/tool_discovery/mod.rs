@@ -1,11 +1,12 @@
 #[cfg(feature = "benchmark")]
 mod benchmark;
 mod declaration;
+mod declaration_cache;
 mod format;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use crate::core::helpers::schema_error_detail;
 use crate::core::step_protocol::{ToolDefinition, ToolDiscoveryKind, ToolDiscoverySummary};
@@ -19,7 +20,8 @@ use crate::core::tools::schema::ToolSchema;
 use crate::core::wire::content::text_content;
 use crate::core::wire::tool::{StructuredContent, ToolCall, ToolResult};
 pub(crate) use declaration::is_identifier;
-use declaration::{declaration, to_safe_identifier};
+use declaration::to_safe_identifier;
+use declaration_cache::cached_declaration;
 use format::*;
 use jsonschema::error::ValidationErrorKind;
 use schemars::JsonSchema;
@@ -133,7 +135,7 @@ impl ToolDiscovery {
         let group_name = to_safe_identifier(tool.namespace);
         let function_name = to_safe_identifier(tool.name);
         let function_lookup_name = format!("{group_name}.{function_name}");
-        let declaration = declaration(
+        let declaration = cached_declaration(
             &group_name,
             &function_name,
             tool.description,
@@ -410,7 +412,7 @@ pub(crate) enum SearchDocument {
         function_lookup_name: String,
         tool_reference: String,
         tool_description: String,
-        declaration: String,
+        declaration: Arc<str>,
     },
     IntegrationNotice {
         integration_name: String,
@@ -749,7 +751,7 @@ pub(crate) fn search_fields(document: &SearchDocument) -> Vec<SearchField> {
                 weight: 1.0,
             },
             SearchField {
-                text: declaration.clone(),
+                text: declaration.to_string(),
                 weight: 1.0,
             },
         ],

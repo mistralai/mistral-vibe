@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::config::HarnessConfig;
 use crate::core::model_context::ModelContext;
-use crate::core::prompt::build_system_prompt;
+use crate::core::prompt::generated_system_prompt;
 use crate::core::wire::message::{
     InstructionsNote, Message, StoredMessage, StoredMessageSource, validate_instructions_key,
 };
@@ -13,10 +13,54 @@ use super::schema::CheckpointMessage;
 #[serde(deny_unknown_fields)]
 pub(super) struct CheckpointContext {
     messages: Vec<CheckpointStoredMessage>,
+    /// The index, counting the generated system prompt, of the running Turn's input message;
+    /// `null` when it has none. Written only when the Turn's `delivered_steering` does not
+    /// find it, as for a context input, so a checkpoint of a user's Turn reads as it did
+    /// before this field existed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "recorded_turn_input"
+    )]
+    turn_input: Option<Option<usize>>,
+    /// Count of trailing messages waiting for the next Turn, written only when a restore would
+    /// infer a different count from the messages and Turn state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    waiting_context: Option<usize>,
+}
+
+/// `turn_input` as written: absent (`None`), `null` (`Some(None)`) or an index.
+mod recorded_turn_input {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &Option<Option<usize>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.flatten().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Option<usize>>, D::Error> {
+        Option::<usize>::deserialize(deserializer).map(Some)
+    }
+}
+
+pub(super) struct RestoredContext {
+    pub(super) context: ModelContext,
+    pub(super) turn_input: Option<Option<usize>>,
+    pub(super) waiting_context: Option<usize>,
 }
 
 impl CheckpointContext {
-    pub(super) fn capture(context: &ModelContext) -> Result<Self, String> {
+    /// `turn_input`: the running Turn's input to record, when a restore would not find it.
+    /// `waiting_context`: the waiting context count to record, when a restore would infer another.
+    pub(super) fn capture(
+        context: &ModelContext,
+        turn_input: Option<Option<usize>>,
+        waiting_context: Option<usize>,
+    ) -> Result<Self, String> {
         let mut generated_system_count = 0;
         let mut messages = Vec::with_capacity(context.message_count());
         for (index, message) in context.messages().iter().enumerate() {
@@ -45,14 +89,19 @@ impl CheckpointContext {
                 "non-empty model context cannot contain only the generated prompt".to_string(),
             );
         }
-        Ok(Self { messages })
+        Ok(Self {
+            messages,
+            turn_input,
+            waiting_context,
+        })
     }
 
+    /// The model context, plus the running Turn's input and waiting context count when recorded.
     pub(super) fn restore(
         self,
         config: &HarnessConfig,
         tool_group_inventory_prompt_section: &str,
-    ) -> Result<ModelContext, String> {
+    ) -> Result<RestoredContext, String> {
         let mut messages = self
             .messages
             .into_iter()
@@ -61,13 +110,17 @@ impl CheckpointContext {
         if !messages.is_empty() {
             messages.insert(
                 0,
-                StoredMessage::generated_system(Message::system_text(build_system_prompt(
+                StoredMessage::generated_system(Message::system_text(generated_system_prompt(
                     config,
                     tool_group_inventory_prompt_section,
                 ))),
             );
         }
-        Ok(ModelContext::restored(messages))
+        Ok(RestoredContext {
+            context: ModelContext::restored(messages),
+            turn_input: self.turn_input,
+            waiting_context: self.waiting_context,
+        })
     }
 }
 
@@ -85,6 +138,8 @@ pub(super) struct CheckpointStoredMessage {
     source: CheckpointMessageSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     turn_index: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     instructions: Option<InstructionsNote>,
 }
@@ -106,6 +161,7 @@ impl CheckpointStoredMessage {
             message: CheckpointMessage::capture(&message.message),
             source,
             turn_index: message.turn_index,
+            turn_id: message.turn_id.clone(),
             instructions: message.instructions.clone(),
         })
     }
@@ -115,6 +171,13 @@ impl CheckpointStoredMessage {
         message
             .validate()
             .map_err(|error| error.detail().to_string())?;
+        if self
+            .turn_id
+            .as_deref()
+            .is_some_and(|id| id.trim().is_empty())
+        {
+            return Err("a message's Turn ID must not be empty".to_string());
+        }
         if let Some(note) = &self.instructions {
             validate_instructions_key(note.key())?;
             if let InstructionsNote::Overwrite { carried, .. } = note
@@ -131,6 +194,7 @@ impl CheckpointStoredMessage {
         Ok(StoredMessage {
             message,
             turn_index: self.turn_index,
+            turn_id: self.turn_id,
             instructions: self.instructions,
             source: match self.source {
                 CheckpointMessageSource::History => StoredMessageSource::History,

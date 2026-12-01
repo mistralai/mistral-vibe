@@ -10,19 +10,22 @@ use vibe_rs::{completion_manager, config};
 
 use crate::support::{stub, with_status};
 
-/// A `/whoami` submitted while the session is still starting is stored in
-/// `pending_commands` instead of firing RPCs against an unready session.
+/// Every slash command submitted while starting, side-channel ones too, is held in `pending_commands` before classification instead of firing RPCs against an unready session.
 #[tokio::test]
-async fn slash_command_during_starting_is_deferred() {
-    let mut app = with_status(Status::Starting);
-    app.chat_input.load_full_text("/whoami".to_owned());
-    let (config_tx, _config_rx) = mpsc::channel::<config::Loaded>(1);
+async fn slash_commands_during_starting_are_deferred() {
+    for command in ["/whoami", "/help"] {
+        let mut app = with_status(Status::Starting);
+        app.chat_input.load_full_text(command.to_owned());
+        let (config_tx, _config_rx) = mpsc::channel::<config::Loaded>(1);
 
-    submission::submit(&mut app, &stub(), &config_tx);
+        submission::submit(&mut app, &stub(), &config_tx);
 
-    assert_eq!(app.pending_commands.len(), 1);
-    assert_eq!(app.pending_commands[0], "/whoami");
-    assert!(app.chat_input.input.is_empty(), "input should be cleared");
+        assert_eq!(app.pending_commands, [command], "{command}");
+        assert!(
+            app.chat_input.input.is_empty(),
+            "{command}: input should be cleared"
+        );
+    }
 }
 
 /// Multiple commands during `Starting` are deferred in order.
@@ -90,22 +93,6 @@ async fn flush_pending_executes_deferred_help() {
         app.view.transcript.revision() > before,
         "the deferred /help should have added entries to the transcript"
     );
-}
-
-/// Side-channel commands (e.g. `/help`) are deferred during `Starting` too —
-/// the gate covers every slash command, not just the non-side-channel ones,
-/// and holds them before classification.
-#[tokio::test]
-async fn side_channel_command_during_starting_is_deferred() {
-    let mut app = with_status(Status::Starting);
-    app.chat_input.load_full_text("/help".to_owned());
-    let (config_tx, _config_rx) = mpsc::channel::<config::Loaded>(1);
-
-    submission::submit(&mut app, &stub(), &config_tx);
-
-    assert_eq!(app.pending_commands.len(), 1);
-    assert_eq!(app.pending_commands[0], "/help");
-    assert!(app.chat_input.input.is_empty(), "input should be cleared");
 }
 
 /// A deferred RPC command replayed against a stub client fails gracefully: the
@@ -182,7 +169,7 @@ async fn flush_pending_rejects_non_side_channel_while_generating() {
 
     assert!(!exit);
     assert_eq!(app.chat_input.full_text(), "/clear");
-    assert_eq!(app.chat_input.cursor, 0);
+    assert_eq!(app.chat_input.cursor, app.chat_input.input.len());
     assert!(completion_manager::is_open(&app));
     assert!(app.view.transcript.revision() > before);
 }

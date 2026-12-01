@@ -7,37 +7,25 @@ use vibe_rs::server::{PublicChildSession, SessionStatus};
 use vibe_rs::subagents::transcripts::merge_history_tail;
 use vibe_rs::subagents::{SubagentTranscripts, READY_MESSAGE};
 
-use crate::support::{mouse, stub};
+use crate::common::entries::{assistant, user, Entry};
+use crate::support::{down, send_mouse};
+
+fn stamped(entry: Entry) -> Entry {
+    entry
+        .completed()
+        .set("createdAt", 1_787_593_260_000u64)
+        .set("updatedAt", 1_787_593_260_000u64)
+        .turn("t1")
+        .set("relatedEntryId", Value::Null)
+}
 
 fn entry(id: &str, text: &str) -> Value {
-    json!({
-        "id": id,
-        "type": "message",
-        "role": "assistant",
-        "content": [{"type": "text", "text": text}],
-        "generationStatus": "completed",
-        "sessionId": "child",
-        "createdAt": 1_787_593_260_000u64,
-        "updatedAt": 1_787_593_260_000u64,
-        "turnId": "t1",
-        "relatedEntryId": null,
-    })
+    stamped(assistant(id, text).set("sessionId", "child")).json()
 }
 
 fn user_entry(id: &str, text: &str, source: &str) -> Value {
-    json!({
-        "id": id,
-        "type": "message",
-        "role": "user",
-        "source": source,
-        "content": [{"type": "text", "text": text}],
-        "generationStatus": "completed",
-        "sessionId": "child",
-        "createdAt": 1_787_593_260_000u64,
-        "updatedAt": 1_787_593_260_000u64,
-        "turnId": "t1",
-        "relatedEntryId": null,
-    })
+    let entry = user(id, text).set("source", source);
+    stamped(entry.set("sessionId", "child")).json()
 }
 
 /// Two calls, the fewest that still fold into a tool group.
@@ -412,8 +400,10 @@ fn toggling_tools_collapses_the_viewed_children_group_cache() {
     vibe_rs::subagents::show_subagent_chat(&mut app, "a");
     {
         let child = app.subagents.transcripts.child_mut("a").unwrap();
-        child.cache.ensure_context(40, 40, 0, false, false);
-        child.cache.store_layout(
+        child
+            .transcript_cache
+            .ensure_context(40, 40, 0, false, false);
+        child.transcript_cache.store_layout(
             child.transcript.revision(),
             40,
             3,
@@ -432,7 +422,7 @@ fn toggling_tools_collapses_the_viewed_children_group_cache() {
     let child = app.subagents.transcripts.child("a").unwrap();
     assert!(
         child
-            .cache
+            .transcript_cache
             .layout(child.transcript.revision(), 40)
             .is_none(),
         "a collapse must not keep the cached expanded layout"
@@ -442,18 +432,9 @@ fn toggling_tools_collapses_the_viewed_children_group_cache() {
 #[test]
 fn clicking_the_composer_takes_focus_from_the_subagent_list() {
     let mut app = vibe_rs::app::App::default();
-    let (config_tx, _rx) = tokio::sync::mpsc::channel(1);
     vibe_rs::mouse::register_region(&mut app, Rect::new(0, 10, 40, 3), MouseTarget::Composer);
     app.subagents.list.focused = true;
-    let click = |kind| mouse(kind, 5, 11);
-    vibe_rs::mouse::handle(
-        &mut app,
-        &stub(),
-        &config_tx,
-        click(crossterm::event::MouseEventKind::Down(
-            crossterm::event::MouseButton::Left,
-        )),
-    );
+    send_mouse(&mut app, down(5, 11));
     assert!(!app.subagents.list.focused, "the composer takes focus");
     assert!(app.view.app_focus);
 }
@@ -488,17 +469,19 @@ fn hovering_a_child_group_header_asks_for_the_hand() {
 #[test]
 fn copying_a_child_view_selection_extracts_the_child_transcript() {
     let mut app = vibe_rs::app::App::default();
-    app.view.transcript.add(&json!({
-        "entry": {"id": "m1", "type": "message", "role": "assistant", "content": [{"type": "text", "text": "main row"}], "generationStatus": "completed", "createdAt": 1_787_593_260_000u64, "updatedAt": 1_787_593_260_000u64, "turnId": "t1", "relatedEntryId": null}
-    }));
+    app.view
+        .transcript
+        .add(&stamped(assistant("m1", "main row")).wrapped());
     app.subagents
         .transcripts
         .replace_history("a", vec![entry("c1", "child row")], true, false);
     vibe_rs::subagents::show_subagent_chat(&mut app, "a");
     {
         let child = app.subagents.transcripts.child_mut("a").unwrap();
-        child.cache.ensure_context(40, 40, 0, false, false);
-        child.cache.store_layout(
+        child
+            .transcript_cache
+            .ensure_context(40, 40, 0, false, false);
+        child.transcript_cache.store_layout(
             child.transcript.revision(),
             40,
             5,

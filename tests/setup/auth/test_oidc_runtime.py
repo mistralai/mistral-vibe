@@ -55,6 +55,12 @@ def test_oidc_ignores_every_api_key_source(monkeypatch, tokens):
 def test_oidc_never_falls_back_when_missing_or_configuration_changed(
     monkeypatch, tokens, missing
 ):
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        write_persisted_auth_mechanism,
+    )
+
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
     monkeypatch.setenv("MISTRAL_API_KEY", "env-key")
     if missing:
         monkeypatch.setattr(OidcCredentialStore, "_load", lambda self: None)
@@ -64,7 +70,13 @@ def test_oidc_never_falls_back_when_missing_or_configuration_changed(
 
 
 def test_unreadable_oidc_storage_reads_as_signed_out(monkeypatch, tokens):
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        write_persisted_auth_mechanism,
+    )
     from vibe.setup.auth._oidc_credentials import OidcStorageError
+
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
 
     def unreadable(self):
         raise OidcStorageError("Could not read OIDC credentials from keyring")
@@ -74,6 +86,12 @@ def test_unreadable_oidc_storage_reads_as_signed_out(monkeypatch, tokens):
 
 
 def test_invalid_oidc_configuration_reads_as_signed_out(monkeypatch, tokens):
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        write_persisted_auth_mechanism,
+    )
+
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "http://issuer.example")
     assert resolve_api_key("MISTRAL_API_KEY") is None
 
@@ -316,8 +334,13 @@ async def test_unified_provider_resolves_rotating_id_tokens(monkeypatch, tokens)
     from mistralai_vibe_local_harness.vibe import ProviderCredentialSnapshot
     from tests.stubs.fake_config_orchestrator import FakeConfigOrchestrator
     from vibe.app_server._provider_credentials import ProviderCredentialService
+    from vibe.core.config import EnvValueOrigin, record_env_value_origin
 
+    # Leftover key from ~/.vibe/.env (not an explicit per-run shell export).
     monkeypatch.setenv("MISTRAL_API_KEY", "ignored-api-key")
+    record_env_value_origin(
+        "MISTRAL_API_KEY", "ignored-api-key", EnvValueOrigin.VIBE_HOME_ENV_FILE
+    )
     monkeypatch.setenv("VIBE_CLI_OIDC_ORGANIZATION_ID", "org")
     current = [tokens.id_token.get_secret_value()]
     monkeypatch.setattr(_oidc_runtime, "_resolve_id_token", lambda: current[0])
@@ -350,6 +373,7 @@ async def test_unified_oidc_rejection_compares_the_sent_token(
     from tests.stubs.fake_config_orchestrator import FakeConfigOrchestrator
     from vibe.app_server._provider_credentials import ProviderCredentialService
 
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     current = [tokens.id_token.get_secret_value()]
     monkeypatch.setattr(_oidc_runtime, "_resolve_id_token", lambda: current[0])
     service = ProviderCredentialService(
@@ -386,6 +410,7 @@ async def test_oidc_rejection_keeps_original_failure_when_refresh_fails(
     from tests.stubs.fake_config_orchestrator import FakeConfigOrchestrator
     from vibe.app_server._provider_credentials import ProviderCredentialService
 
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     token = tokens.id_token.get_secret_value()
     monkeypatch.setattr(_oidc_runtime, "_resolve_id_token", lambda: token)
     service = ProviderCredentialService(
@@ -525,3 +550,147 @@ def test_oidc_uses_effective_tls_policy(monkeypatch, tokens):
     transport = cast(httpx2.AsyncHTTPTransport, session._transport)
     assert transport._pool._ssl_context is build_ssl_context()
     asyncio.run(session.aclose())
+
+
+@pytest.mark.parametrize("path", ["resolve", "refresh"])
+def test_generation_bump_after_refresh_commit_before_take_rejects_stale_token(
+    monkeypatch, tokens, path
+):
+    """If ``clear()`` bumps ``_slot_generation`` right after ``save_if_current``
+    commits (before ``take()`` clears ``_cached``), ``_resolve_id_token`` and
+    ``_refresh_id_token`` must reject the token instead of returning it via a
+    cached-token match.
+    """
+    from vibe.setup.auth._oidc_credentials import (
+        bump_oidc_slot_generation,
+        oidc_session_generation,
+    )
+
+    refreshed = tokens.model_copy(
+        update={
+            "id_token": SecretStr("fresh-id-token"),
+            "id_token_expires_at": time.time() + 3600,
+        }
+    )
+
+    async def fake_access_tokens_with_generation(
+        self: OidcService, *, force_refresh: bool = False
+    ) -> tuple[object, int]:
+        del self, force_refresh
+        committed = oidc_session_generation()
+        # Simulate ``OidcService.clear()`` bumping generation right after
+        # commit, while ``store._load()`` still returns the committed tokens.
+        bump_oidc_slot_generation()
+        return refreshed, committed
+
+    monkeypatch.setattr(OidcCredentialStore, "_load", lambda self: refreshed)
+    monkeypatch.setattr(
+        OidcService,
+        "_access_tokens_with_generation",
+        fake_access_tokens_with_generation,
+    )
+
+    with pytest.raises(OidcError, match="changed during refresh"):
+        if path == "resolve":
+            _oidc_runtime._resolve_id_token()
+        else:
+            _oidc_runtime._refresh_id_token("rejected-old-revision")
+
+
+@pytest.mark.asyncio
+async def test_logout_during_workspace_discovery_raises_instead_of_returning_headers(
+    monkeypatch, tokens
+):
+    """If logout advances the slot generation while ``_discover_workspace`` is
+    in flight (even before storage is cleared), ``oidc_headers`` /
+    ``_tenant_headers`` must raise ``OidcError`` rather than returning stale
+    tenant headers or saving the tenant.
+    """
+    from vibe.setup.auth._oidc_credentials import bump_oidc_slot_generation
+
+    monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID")
+    saved_tenants: list[object] = []
+    monkeypatch.setattr(
+        OidcCredentialStore,
+        "save_tenant",
+        lambda self, *args, **kwargs: saved_tenants.append((args, kwargs)),
+    )
+
+    async def discover_with_intervening_logout(config, token, workspace):
+        del config, token, workspace
+        bump_oidc_slot_generation()
+        return _oidc_runtime._Workspace(id="ws-stale", organization_id="org-stale")
+
+    monkeypatch.setattr(
+        _oidc_runtime, "_discover_workspace", discover_with_intervening_logout
+    )
+
+    with pytest.raises(OidcError, match="changed during workspace discovery"):
+        await oidc_headers("https://api.mistral.ai")
+    assert saved_tenants == []
+
+
+@pytest.mark.asyncio
+async def test_benign_same_session_refresh_during_workspace_discovery_succeeds_in_oidc_headers(
+    monkeypatch, tokens
+):
+    """A concurrent same-session token refresh (``save_if_current``) while
+    ``oidc_headers`` is running ``_discover_workspace`` must not cause a false
+    failure, whereas an interactive re-login (``save()``) during discovery must
+    raise ``OidcError``.
+    """
+    import keyring
+
+    monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID")
+    monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
+    stored: dict[tuple[str, str], str] = {}
+    monkeypatch.setattr(keyring, "get_password", lambda s, u: stored.get((s, u)))
+    monkeypatch.setattr(
+        keyring, "set_password", lambda s, u, v: stored.__setitem__((s, u), v)
+    )
+    # Restore real OidcCredentialStore._load (conftest fixture patches it).
+    from vibe.setup.auth import _oidc_credentials
+
+    monkeypatch.undo()
+    # Re-apply minimal OIDC env and keyring mock cleanly.
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
+    monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID", raising=False)
+    monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
+    monkeypatch.setattr(keyring, "get_password", lambda s, u: stored.get((s, u)))
+    monkeypatch.setattr(
+        keyring, "set_password", lambda s, u, v: stored.__setitem__((s, u), v)
+    )
+    _oidc_credentials.clear_oidc_token_cache()
+
+    store = OidcCredentialStore()
+    initial = tokens.model_copy(update={"session_id": "s1"})
+    await store.save(initial)
+
+    # Case 1: benign same-session refresh via save_if_current during discovery.
+    async def discover_during_refresh(config, token, workspace):
+        del config, token, workspace
+        rotated = initial.model_copy(
+            update={"access_token": SecretStr("rotated-access")}
+        )
+        assert await store.save_if_current(rotated, expected=initial)
+        return _oidc_runtime._Workspace(id="ws-1", organization_id="org-1")
+
+    monkeypatch.setattr(_oidc_runtime, "_discover_workspace", discover_during_refresh)
+    headers = await oidc_headers("https://api.mistral.ai")
+    assert headers["x-external-organization-id"] == "org-1"
+    assert headers["x-external-workspace-id"] == "ws-1"
+
+    # Case 2: interactive re-login via store.save() during discovery raises OidcError.
+    fresh_login = tokens.model_copy(update={"session_id": "s2", "tenant": None})
+    await store.save(fresh_login)
+
+    async def discover_during_relogin(config, token, workspace):
+        del config, token, workspace
+        newer_login = fresh_login.model_copy(update={"session_id": "s3"})
+        await store.save(newer_login)
+        return _oidc_runtime._Workspace(id="ws-stale", organization_id="org-stale")
+
+    monkeypatch.setattr(_oidc_runtime, "_discover_workspace", discover_during_relogin)
+    with pytest.raises(OidcError, match="changed during workspace discovery"):
+        await oidc_headers("https://api.mistral.ai")

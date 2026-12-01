@@ -49,12 +49,13 @@ def test_bundled_binary_execs_with_app_server_bin(
     assert len(calls) == 1
     (call,) = calls
     assert call["file"] == str(bundled)
-    assert call["argv"] == [str(bundled), "--version"]
+    assert call["argv"] == [str(console_script), "--version"]
     env = call["env"]
     assert isinstance(env, dict)
     assert env["VIBE_APP_SERVER_BIN"] == str(
         console_script.resolve().parent / launcher._APP_SERVER_SCRIPT
     )
+    assert env["VIBE_INVOCATION_BIN"] == str(console_script)
     assert "VIBE_APP_SERVER_CWD" not in env
     assert "VIBE_APP_SERVER_CMD" not in env
 
@@ -68,6 +69,7 @@ def test_app_server_cmd_runs_the_bundled_binary_against_it(
     app_server_cmd = [str(tmp_path / "dir with space" / "vibe-acp"), "--serve"]
 
     monkeypatch.setattr(launcher, "_BUNDLED_BIN", bundled)
+    monkeypatch.setattr("sys.argv", [])
     monkeypatch.setattr("sys.platform", "linux")
     monkeypatch.setenv("VIBE_APP_SERVER_BIN", "/stale/vibe-app-server")
     monkeypatch.setenv("VIBE_APP_SERVER_CWD", "/stale")
@@ -117,6 +119,7 @@ def test_source_checkout_execs_release_binary(
     monkeypatch.setattr(launcher, "_MANIFEST", manifest)
     monkeypatch.setattr(launcher, "_RELEASE_BIN", release_bin)
     monkeypatch.setattr(launcher, "_PROJECT_ROOT", project_root)
+    monkeypatch.setattr("sys.argv", [])
     monkeypatch.setattr("sys.platform", "linux")
     # Present in the parent env; the source path must drop it.
     monkeypatch.setenv("VIBE_APP_SERVER_BIN", "/stale/vibe-app-server")
@@ -275,3 +278,48 @@ def test_main_passes_argv_to_rust_untouched(
     launcher.main()
 
     assert called_with == [args]
+
+
+def test_launcher_forwards_bare_invocation_name_and_respects_existing_override(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    bundled = tmp_path / "_bin" / "vibe-rs"
+    bundled.parent.mkdir(parents=True)
+    bundled.touch()
+    monkeypatch.setattr(launcher, "_BUNDLED_BIN", bundled)
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setattr("sys.argv", ["vibe"])
+    monkeypatch.delenv("VIBE_INVOCATION_BIN", raising=False)
+    calls = _capture_execvpe(monkeypatch)
+
+    launcher.exec_rust_cli([])
+    assert calls[-1]["env"]["VIBE_INVOCATION_BIN"] == "vibe"  # type: ignore[index]
+
+    launcher.exec_rust_cli([], extra_env={"VIBE_INVOCATION_BIN": "/custom/vibe"})
+    assert calls[-1]["env"]["VIBE_INVOCATION_BIN"] == "/custom/vibe"  # type: ignore[index]
+
+
+def test_launcher_uses_bare_name_and_argv0_when_console_script_is_on_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    bundled = tmp_path / "_bin" / "vibe-rs"
+    bundled.parent.mkdir(parents=True)
+    bundled.touch()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    console_script = bin_dir / "vibe"
+    console_script.write_text("#!/bin/sh\n")
+    console_script.chmod(0o755)
+
+    monkeypatch.setattr(launcher, "_BUNDLED_BIN", bundled)
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setattr("sys.argv", [str(console_script)])
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.delenv("VIBE_INVOCATION_BIN", raising=False)
+    calls = _capture_execvpe(monkeypatch)
+
+    launcher.exec_rust_cli(["--trust"])
+    (call,) = calls
+    assert call["file"] == str(bundled)
+    assert call["argv"] == ["vibe", "--trust"]
+    assert call["env"]["VIBE_INVOCATION_BIN"] == "vibe"  # type: ignore[index]

@@ -15,6 +15,7 @@ from vibe.core.config.layer import (
 )
 from vibe.core.config.layers._base import BaseTomlConfigLayer
 from vibe.core.config.layers.user import SuppliedUserConfigLayer, UserConfigLayer
+from vibe.core.config.models import merge_model_payloads
 from vibe.core.config.patch import ConfigPatch, ReplaceOperationPatch
 from vibe.core.config.types import ConcurrencyConflictError
 from vibe.core.utils import name_matches
@@ -23,9 +24,69 @@ from vibe.core.utils import name_matches
 # read-only commands once, so users keep the ability to remove any of them.
 BASH_READ_ONLY_MIGRATION = "bash_read_only_defaults_v1"
 
+# Every default shell allowlist Vibe has shipped (POSIX, then Windows). Until
+# allowlist_extra, "Always allow" wrote the whole default into the user config,
+# which froze it there: a configured allowlist replaces the defaults. Append the
+# new default here whenever a shell's default allowlist changes.
+HISTORICAL_SHELL_DEFAULT_ALLOWLISTS: tuple[frozenset[str], ...] = tuple(
+    frozenset(commands)
+    for commands in (
+        [
+            "cat", "echo", "file", "find", "git diff", "git log", "git status",
+            "head", "ls", "pwd", "stat", "tail", "tree", "uname", "wc", "which",
+            "whoami",
+        ],
+        [
+            "cat", "echo", "file", "git diff", "git log", "git status", "head",
+            "ls", "pwd", "stat", "tail", "tree", "uname", "wc", "which", "whoami",
+        ],
+        [
+            "cat", "cd", "echo", "file", "git diff", "git log", "git status",
+            "head", "ls", "pwd", "stat", "tail", "tree", "uname", "wc", "which",
+            "whoami",
+        ],
+        [
+            "cat", "cd", "echo", "file", "find", "git diff", "git log",
+            "git status", "head", "ls", "pwd", "stat", "tail", "tree", "uname",
+            "wc", "which", "whoami",
+        ],
+        [
+            "basename", "cat", "cd", "comm", "cut", "date", "diff", "dirname",
+            "du", "echo", "file", "find", "fmt", "fold", "git diff", "git log",
+            "git status", "grep", "head", "join", "less", "ls", "md5sum", "more",
+            "nl", "od", "paste", "pwd", "readlink", "sha1sum", "sha256sum",
+            "shasum", "sort", "stat", "sum", "tac", "tail", "tr", "tree", "uname",
+            "uniq", "wc", "which", "whoami",
+        ],
+        [
+            "basename", "cat", "cd", "comm", "cut", "date", "diff", "dirname",
+            "du", "echo", "file", "find", "fmt", "fold", "git diff", "git log",
+            "git status", "grep", "head", "join", "jq", "less", "ls", "md5sum",
+            "more", "nl", "od", "paste", "pwd", "readlink", "sha1sum",
+            "sha256sum", "shasum", "sort", "stat", "sum", "tac", "tail", "tr",
+            "tree", "uname", "uniq", "wc", "which", "whoami",
+        ],
+        [
+            "dir", "echo", "find", "findstr", "git diff", "git log", "git status",
+            "more", "tree", "type", "ver", "where", "whoami",
+        ],
+        [
+            "dir", "echo", "findstr", "git diff", "git log", "git status", "more",
+            "tree", "type", "ver", "where", "whoami",
+        ],
+        [
+            "cd", "dir", "echo", "findstr", "git diff", "git log", "git status",
+            "more", "tree", "type", "ver", "where", "whoami",
+        ],
+    )
+)  # fmt: skip
+
 # Old tool name -> new tool name. The new tools replaced these in-place, so
 # existing user configs keyed by the old names need their settings moved over.
 RENAMED_TOOLS: dict[str, str] = {"read": "read_file", "search_replace": "edit"}
+
+_LARGE_4 = "mistral-large-4-0"
+_LARGE_4_OLD_NAME = "mistral-large-4-0-3"
 
 # The value older versions wrote for an unset ``auto_compact_threshold``.
 UNSET_AUTO_COMPACT_THRESHOLD = -1
@@ -75,13 +136,15 @@ async def migrate_config_layers(layers: Iterable[ConfigLayer[RawConfig]]) -> Non
     }
 
     for layer, _ in loaded:
+        user_layer = isinstance(layer, (UserConfigLayer, SuppliedUserConfigLayer))
         seeded_shells = (
-            frozenset[str](SHELL_TOOLS) - shells_with_max
-            if isinstance(layer, (UserConfigLayer, SuppliedUserConfigLayer))
-            else frozenset()
+            frozenset[str](SHELL_TOOLS) - shells_with_max if user_layer else frozenset()
         )
         await _migrate_layer(
-            layer, complete_aliases=complete_aliases, seeded_shells=seeded_shells
+            layer,
+            complete_aliases=complete_aliases,
+            seeded_shells=seeded_shells,
+            user_layer=user_layer,
         )
 
 
@@ -90,6 +153,7 @@ async def _migrate_layer(
     *,
     complete_aliases: AbstractSet[str],
     seeded_shells: AbstractSet[str],
+    user_layer: bool,
 ) -> None:
     async def write() -> list[BaseException]:
         try:
@@ -97,7 +161,10 @@ async def _migrate_layer(
         except (EmptyLayerError, UntrustedLayerError):
             return []
         if not migrate_config(
-            data, complete_aliases=complete_aliases, seeded_shells=seeded_shells
+            data,
+            complete_aliases=complete_aliases,
+            seeded_shells=seeded_shells,
+            user_layer=user_layer,
         ):
             return []
         fingerprint = layer.fingerprint
@@ -125,6 +192,7 @@ def migrate_config(
     *,
     complete_aliases: AbstractSet[str] = frozenset(),
     seeded_shells: AbstractSet[str] = frozenset(),
+    user_layer: bool = False,
 ) -> bool:
     """Apply every config migration in order, mutating ``data`` in place.
 
@@ -133,12 +201,17 @@ def migrate_config(
     completely; completion migrations must not stamp those (see
     ``_migrate_removed_local``). ``seeded_shells`` lists the shell tools
     whose ``default_timeout = 300`` alone is the first run's seeded value
-    (see ``_migrate_seeded_shell_default_timeout``).
+    (see ``_migrate_seeded_shell_default_timeout``). ``user_layer`` says
+    ``data`` is a user config: frozen shell allowlists are only unfrozen there,
+    since a project file is shared and its list may be deliberate.
     """
     changed = False
     changed |= _migrate_bash_allowlist(data)
     changed |= _migrate_bash_read_only(data)
+    if user_layer:
+        changed |= _migrate_frozen_shell_allowlists(data)
     changed |= _migrate_model_renames(data)
+    changed |= _migrate_large_4_old_name(data)
     changed |= _migrate_removed_devstral_small(data)
     changed |= _migrate_removed_local(data, complete_aliases=complete_aliases)
     changed |= _migrate_renamed_tools(data)
@@ -213,6 +286,46 @@ def _migrate_bash_read_only(data: dict[str, Any]) -> bool:
     return True
 
 
+def _migrate_frozen_shell_allowlists(data: dict[str, Any]) -> bool:
+    """Turn a shell allowlist that holds the whole current default into the
+    user's additions.
+
+    A list missing a current entry is the user's own and stays, so this never
+    allows anything the list did not. Entries of any past default are dropped
+    rather than kept as additions. Safe to repeat, since an older build may
+    freeze a list again.
+    """
+    tools = data.get("tools", {})
+    changed = False
+    for name, current in _current_shell_default_allowlists().items():
+        section = tools.get(name)
+        if not isinstance(section, dict) or not isinstance(
+            section.get("allowlist"), list
+        ):
+            continue
+        listed = set(section["allowlist"])
+        if not set(current) <= listed:
+            continue
+        past = [d for d in HISTORICAL_SHELL_DEFAULT_ALLOWLISTS if d <= listed]
+        added = listed - set().union(*past) - set(current)
+        del section["allowlist"]
+        if extra := sorted({*section.get("allowlist_extra", []), *added}):
+            section["allowlist_extra"] = extra
+        changed = True
+    return changed
+
+
+def _current_shell_default_allowlists() -> dict[str, list[str]]:
+    from vibe.core.tools.builtins import experimental_bash
+    from vibe.core.tools.builtins.bash import _get_default_allowlist
+
+    return {
+        "bash": _get_default_allowlist(),
+        "git_bash": experimental_bash.posix_shell_default_allowlist(),
+        "powershell": experimental_bash._get_default_allowlist(),
+    }
+
+
 def _migrate_model_renames(data: dict[str, Any]) -> bool:
     """Rename devstral-2 to mistral-medium-3.5 and update its config."""
     changed = False
@@ -248,6 +361,37 @@ def _migrate_model_renames(data: dict[str, Any]) -> bool:
         changed = True
 
     return changed
+
+
+def _migrate_large_4_old_name(data: dict[str, Any]) -> bool:
+    """Name Mistral Large 4 by its ID, not the name the old GrowthBook flags gave it.
+
+    Older versions saved a whole entry under that name, without a display name.
+    Once no other layer defined the name, the entry showed as a second Large 4
+    in the model pickers. Its settings move to the model's ID, which the
+    built-in model and the catalog define. Any entry under the old name is
+    taken for Large 4, whatever its ``name`` or ``provider``.
+    """
+    models = data.get("models")
+    old = models.get(_LARGE_4_OLD_NAME) if isinstance(models, dict) else None
+
+    pin_renamed = data.get("active_model") == _LARGE_4_OLD_NAME
+    if pin_renamed:
+        data["active_model"] = _LARGE_4
+    if not isinstance(models, dict) or not isinstance(old, dict):
+        return pin_renamed
+
+    del models[_LARGE_4_OLD_NAME]
+    settings = {
+        key: value
+        for key, value in old.items()
+        if key not in {"name", "provider", "alias"}
+    }
+    if settings or _LARGE_4 in models:
+        models[_LARGE_4] = merge_model_payloads(
+            {**settings, "alias": _LARGE_4}, models.get(_LARGE_4, {})
+        )
+    return True
 
 
 def _migrate_removed_devstral_small(data: dict[str, Any]) -> bool:

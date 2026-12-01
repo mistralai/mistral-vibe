@@ -1,17 +1,13 @@
 //! Runs sharing one app-server through multiplexed channels, against a scripted server.
 
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
+use std::io::BufRead;
 use std::time::{Duration, Instant};
 
+use crate::common::self_exec::{self_launch, send};
 use serde_json::{json, Value};
 use vibe_rs::server::multiplex::CLOSE_ACK_TIMEOUT;
-use vibe_rs::server::{notification, Connected, Launch, MuxClient};
-
-fn send(frame: Value) {
-    println!("{frame}");
-    std::io::stdout().flush().unwrap();
-}
+use vibe_rs::server::{notification, Connected, MuxClient};
 
 /// Answers `test/*` methods per channel; never acknowledges closing a channel opened as `silent`.
 #[test]
@@ -59,21 +55,9 @@ fn fake_mux_server() {
 }
 
 fn spawn_mux() -> MuxClient {
-    let launch = Launch {
-        program: std::env::current_exe()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned(),
-        // `--` makes the app-server's `--multiplex` one more test name filter.
-        args: vec![
-            "--ignored".into(),
-            "--exact".into(),
-            "--nocapture".into(),
-            "--".into(),
-            test_name!("fake_mux_server"),
-        ],
-        cwd: None,
-    };
+    let mut launch = self_launch(&test_name!("fake_mux_server"));
+    // `--` makes the app-server's `--multiplex` one more test name filter.
+    launch.args.push("--".into());
     MuxClient::spawn(&launch).unwrap()
 }
 

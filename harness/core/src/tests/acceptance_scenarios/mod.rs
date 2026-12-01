@@ -7,12 +7,16 @@ use super::*;
 mod agents;
 mod async_features;
 mod builtin_features;
+mod catalogs;
 mod compaction;
 mod completion_and_tools;
+mod context_input;
 mod conversation;
 mod embedded_images;
 mod hooks;
 mod image_input;
+mod image_size;
+mod instructions_support;
 mod large_output;
 mod model_wait;
 mod output_type;
@@ -22,13 +26,36 @@ mod program_timing;
 mod read_file_images;
 mod recovery;
 mod repeated_tool_failure;
+mod rewind;
 mod runtime_driver;
 mod steering;
+mod token_usage;
 mod tool_argument_validation;
 mod tool_duration;
+mod turn_labels;
 mod turn_lifecycle;
 
 use runtime_driver::*;
+
+/// The `token_usage` and `context_tokens` of Core inspection; `null` stands
+/// for a field the inspection leaves out.
+fn reported_usage(runtime: &SynchronousRuntime) -> Value {
+    let inspection = runtime.inspection_value();
+    json!({
+        "token_usage": inspection.get("token_usage"),
+        "context_tokens": inspection.get("context_tokens"),
+    })
+}
+
+/// The `turn_token_usage` of Core inspection; `null` when the inspection
+/// leaves it out.
+fn reported_turn_usage(runtime: &SynchronousRuntime) -> Value {
+    runtime
+        .inspection_value()
+        .get("turn_token_usage")
+        .cloned()
+        .unwrap_or(Value::Null)
+}
 
 /// The call list Core adds to a failed or interrupted `run_typescript`
 /// result, from its entry lines.

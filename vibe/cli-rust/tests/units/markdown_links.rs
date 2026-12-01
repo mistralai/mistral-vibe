@@ -159,20 +159,16 @@ fn image_alt_is_a_clickable_external_link_to_the_image() {
 
 #[test]
 fn an_image_inside_a_link_keeps_the_outer_target() {
-    let lines = prepare("[![a](i.png)](page)", 80);
-    let links = links(&lines);
-    assert_eq!(links.len(), 1);
-    assert_eq!(links[0].target(), "page");
-    assert_eq!(painted(&lines, &links[0]), "🖼  a");
-}
-
-#[test]
-fn text_after_a_nested_image_keeps_the_outer_link() {
-    let lines = prepare("[![a](i.png) suffix](page)", 80);
-    let links = links(&lines);
-    assert_eq!(links.len(), 1);
-    assert_eq!(links[0].target(), "page");
-    assert_eq!(painted(&lines, &links[0]), "🖼  a suffix");
+    for (case, source, label) in [
+        ("image only", "[![a](i.png)](page)", "🖼  a"),
+        ("text suffix", "[![a](i.png) suffix](page)", "🖼  a suffix"),
+    ] {
+        let lines = prepare(source, 80);
+        let links = links(&lines);
+        assert_eq!(links.len(), 1, "{case}");
+        assert_eq!(links[0].target(), "page", "{case}");
+        assert_eq!(painted(&lines, &links[0]), label, "{case}");
+    }
 }
 
 #[test]

@@ -5,8 +5,8 @@ use vibe_rs::server::{
     method, notification, AgentSafety, AgentSummary, AgentSwitchParams, AgentType,
     ApprovalCallback, ApprovalPolicySummary, ApprovalPolicySwitchParams, ContentBlock,
     FeedbackAction, FeedbackRecordParams, FeedbackShouldShowParams, FeedbackShouldShowResponse,
-    HistoryEntry, Incoming, InitializeParams, MCPSourceKind, MCPSourceStatus, MCPState, Request,
-    SessionStartParams, SessionStartResponse, TelemetryRecordParams, TurnEnqueueParams,
+    HistoryEntry, Incoming, InitializeParams, MCPSourceKind, MCPSourceStatus, MCPState,
+    PublicSessionState, Request, SessionStartParams, TelemetryRecordParams, TurnEnqueueParams,
     TurnInputEntry, UserAnswer, UserQuestionRequest, UserQuestionResult, WorkspaceTrustDetails,
     WorkspaceTrustStatusResponse, HISTORY_LIMIT,
 };
@@ -174,27 +174,24 @@ fn approval_policy_switch_params_serialize_camel_case() {
 
 #[test]
 fn session_state_parses_with_missing_optional_fields_and_extras() {
-    let response: SessionStartResponse = serde_json::from_value(json!({
-        "state": {
-            "eventId": 9,
-            "session": {"id": "abc", "futureField": true},
-            "history": [
-                {"id": "m1", "type": "message", "role": "user", "content": [],
-                 "extra": 1}
-            ],
-            "newServerField": [1, 2]
-        }
+    let state: PublicSessionState = serde_json::from_value(json!({
+        "eventId": 9,
+        "session": {"id": "abc", "futureField": true},
+        "history": [
+            {"id": "m1", "type": "message", "role": "user", "content": [],
+             "extra": 1}
+        ],
+        "newServerField": [1, 2]
     }))
     .unwrap();
-    let state = response.state;
     assert_eq!(state.event_id, 9);
     assert_eq!(state.session.id, "abc");
     assert!(state.session.title.is_none());
     assert_eq!(state.history.as_ref().unwrap().len(), 1);
 
-    let bare: SessionStartResponse =
-        serde_json::from_value(json!({"state": {"eventId": 0, "session": {"id": "x"}}})).unwrap();
-    assert!(bare.state.history.is_none());
+    let bare: PublicSessionState =
+        serde_json::from_value(json!({"eventId": 0, "session": {"id": "x"}})).unwrap();
+    assert!(bare.history.is_none());
 }
 
 #[test]

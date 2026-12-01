@@ -17,44 +17,29 @@ fn anchor(row: i32, height: u16, landing: u16) -> ScrollAnchor {
 }
 
 #[test]
-fn a_visible_header_keeps_its_row() {
-    assert_eq!(anchored_row(&anchor(7, 2, 8), 1, 30), 7);
+fn a_toggled_entry_lands_its_header_on_a_steady_row() {
+    for (case, (row, height, landing), header, new_height, want) in [
+        ("visible header", (7, 2, 8), 1, 30, 7),
+        ("cut-off unchanged", (-5, 40, 0), 1, 40, -5),
+        ("collapse from body", (-30, 60, 12), 1, 2, 11),
+        ("loop title in gap", (-2, 9, 0), 2, 4, -2),
+        ("loop title landing", (-9, 12, 3), 2, 4, 1),
+    ] {
+        let got = anchored_row(&anchor(row, height, landing), header, new_height);
+        assert_eq!(got, want, "{case}");
+    }
 }
 
 #[test]
-fn a_cut_off_unchanged_entry_keeps_its_offset() {
-    assert_eq!(anchored_row(&anchor(-5, 40, 0), 1, 40), -5);
-}
-
-#[test]
-fn a_collapse_from_the_body_lands_the_header_on_the_clicked_row() {
-    assert_eq!(anchored_row(&anchor(-30, 60, 12), 1, 2), 11);
-}
-
-#[test]
-fn a_loop_prompt_title_under_two_gap_rows_stays_put() {
-    assert_eq!(anchored_row(&anchor(-2, 9, 0), 2, 4), -2);
-    assert_eq!(anchored_row(&anchor(-9, 12, 3), 2, 4), 1);
-}
-
-#[test]
-fn reveal_scrolls_just_enough_to_show_the_block() {
-    assert_eq!(reveal(100, VIEWPORT, 115, 125), 105);
-}
-
-#[test]
-fn reveal_stops_with_the_block_top_at_the_viewport_top() {
-    assert_eq!(reveal(100, VIEWPORT, 115, 180), 115);
-}
-
-#[test]
-fn reveal_leaves_a_block_already_in_view() {
-    assert_eq!(reveal(100, VIEWPORT, 105, 118), 100);
-}
-
-#[test]
-fn reveal_never_lifts_a_cut_off_block_top_further() {
-    assert_eq!(reveal(100, VIEWPORT, 99, 150), 100);
+fn reveal_scrolls_just_enough_to_show_the_block_top() {
+    for (case, top, bottom, want) in [
+        ("scrolls just enough", 115, 125, 105),
+        ("stops at the block top", 115, 180, 115),
+        ("block already in view", 105, 118, 100),
+        ("cut-off block top", 99, 150, 100),
+    ] {
+        assert_eq!(reveal(100, VIEWPORT, top, bottom), want, "{case}");
+    }
 }
 
 #[test]
@@ -86,15 +71,14 @@ fn ctrl_o_under_a_pinned_prompt_anchors_the_first_entry_below_it() {
 }
 
 #[test]
-fn ctrl_o_lands_a_hidden_header_just_under_the_pinned_prompt() {
-    let anchor = bulk_toggle_anchor(12, &[(3, -6, 9), (4, 3, 4)], 2).expect("anchor");
-    assert_eq!(anchored_row(&anchor, 1, 20), 1);
-}
-
-#[test]
-fn ctrl_o_folding_an_entry_whose_header_sits_under_the_pinned_prompt_lands_it_below() {
-    let anchor = bulk_toggle_anchor(12, &[(3, -1, 6)], 4).expect("anchor");
-    assert_eq!(anchored_row(&anchor, 1, 2), 3);
+fn ctrl_o_lands_a_header_under_the_pinned_prompt_just_below_it() {
+    for (case, entries, inset, new_height, want) in [
+        ("hidden header", &[(3, -6, 9), (4, 3, 4)][..], 2, 20, 1),
+        ("folding entry", &[(3, -1, 6)], 4, 2, 3),
+    ] {
+        let anchor = bulk_toggle_anchor(12, entries, inset).expect("anchor");
+        assert_eq!(anchored_row(&anchor, 1, new_height), want, "{case}");
+    }
 }
 
 #[test]

@@ -429,6 +429,7 @@ pub fn plain_output_env(command: &mut Command) -> &mut Command {
     command.env("UV_NO_PROGRESS", "1");
     command.env_remove("FORCE_COLOR");
     command.env_remove("CLICOLOR_FORCE");
+    crate::child_env::strip_tokio_command(command);
     command
 }
 
@@ -472,6 +473,7 @@ pub async fn spawn_update_command(
     };
     plain_output_env(&mut spawned);
     apply_uv_tls_trust(&mut spawned);
+    crate::child_env::strip_tokio_command(&mut spawned);
     let child = match spawned
         .env("HOMEBREW_NO_AUTO_UPDATE", "1")
         .stdin(Stdio::null())

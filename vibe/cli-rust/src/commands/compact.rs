@@ -84,6 +84,9 @@ pub fn settle_compact(app: &mut App) {
 pub fn apply_compacted(app: &mut App, state: &PublicSessionState) {
     settle_compact(app);
     crate::background_work::adopt_session(app, state);
+    if app.session.session_log_enabled {
+        app.session.session_persisted = true;
+    }
     crate::subagents::refresh(app);
 }
 
@@ -98,6 +101,9 @@ pub fn apply_compacted_notification(app: &mut App, params: &Value) {
         return;
     };
     app.set_session_id(id.to_owned());
+    if app.session.session_log_enabled {
+        app.session.session_persisted = true;
+    }
     app.subagents.seed_snapshot(Vec::new());
     crate::subagents::refresh(app);
 }

@@ -27,22 +27,16 @@ fn typed(event: Event) -> Option<Action> {
 }
 
 #[test]
-fn altgr_character_inserts_text() {
-    let event = normalize_on(key(KeyCode::Char('ą'), ALTGR), polish_altgr);
+fn altgr_character_inserts_text_and_keeps_shift() {
+    for (case, c, shift) in [
+        ("plain", 'ą', KeyModifiers::NONE),
+        ("shifted", 'Ą', KeyModifiers::SHIFT),
+    ] {
+        let event = normalize_on(key(KeyCode::Char(c), ALTGR | shift), polish_altgr);
 
-    assert_eq!(event, key(KeyCode::Char('ą'), KeyModifiers::NONE));
-    assert_eq!(typed(event), Some(Action::Insert('ą')));
-}
-
-#[test]
-fn shifted_altgr_character_keeps_shift() {
-    let event = normalize_on(
-        key(KeyCode::Char('Ą'), ALTGR | KeyModifiers::SHIFT),
-        polish_altgr,
-    );
-
-    assert_eq!(event, key(KeyCode::Char('Ą'), KeyModifiers::SHIFT));
-    assert_eq!(typed(event), Some(Action::Insert('Ą')));
+        assert_eq!(event, key(KeyCode::Char(c), shift), "{case}");
+        assert_eq!(typed(event), Some(Action::Insert(c)), "{case}");
+    }
 }
 
 #[test]

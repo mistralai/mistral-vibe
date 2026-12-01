@@ -888,6 +888,105 @@ async def test_a_catalog_listing_large_4_shows_one_row_for_the_old_pin(
     assert config.validation_warnings == ()
 
 
+_LARGE_4_OLD_WHOLE_BLOCK = {
+    "name": "mistral-large-4-0",
+    "provider": "mistral",
+    "alias": "mistral-large-4-0-3",
+    "thinking": "medium",
+}
+
+
+@pytest.mark.asyncio
+async def test_an_old_whole_large_4_block_shows_one_large_4_with_its_settings(
+    config_dir: Path,
+) -> None:
+    _write_user_config(
+        config_dir,
+        active_model="mistral-large-4-0-3",
+        models=[_LARGE_4_OLD_WHOLE_BLOCK],
+    )
+
+    config = await _config(_large_4_catalog())
+
+    assert _large_4_rows(config) == [("mistral-large-4-0", "Mistral Large 4")]
+    active = config.get_active_model()
+    assert (active.alias, active.thinking) == ("mistral-large-4-0", "medium")
+    assert config.validation_warnings == ()
+
+
+@pytest.mark.asyncio
+async def test_old_large_4_settings_apply_to_the_one_large_4(config_dir: Path) -> None:
+    _write_user_config(
+        config_dir, models={"mistral-large-4-0-3": {"thinking": "medium"}}
+    )
+
+    config = await _config(_large_4_catalog())
+
+    assert _large_4_rows(config) == [("mistral-large-4-0", "Mistral Large 4")]
+    assert config.models["mistral-large-4-0"].thinking == "medium"
+
+
+@pytest.mark.asyncio
+async def test_old_large_4_settings_merge_under_the_ones_saved_on_its_id(
+    config_dir: Path,
+) -> None:
+    _write_user_config(
+        config_dir,
+        models=[
+            {**_LARGE_4_OLD_WHOLE_BLOCK, "thinking": "low", "temperature": 0.5},
+            {"alias": "mistral-large-4-0", "thinking": "high"},
+        ],
+    )
+
+    config = await _config(_large_4_catalog())
+
+    assert _large_4_rows(config) == [("mistral-large-4-0", "Mistral Large 4")]
+    model = config.models["mistral-large-4-0"]
+    assert (model.thinking, model.temperature) == ("high", 0.5)
+
+
+def _large_4_catalog() -> ModelCatalogResponse:
+    return _catalog(
+        _entry(
+            "mistral-large-4-0",
+            label="Mistral Large 4",
+            aliases=["mistral-large-4-0", "mistral-large-4-0-3", "mistral-large-4"],
+            parameters={"reasoning": ["low", "medium", "high"]},
+        ),
+        _entry(_MEDIUM),
+    )
+
+
+def _large_4_rows(config: VibeConfigSchema) -> list[tuple[str, str | None]]:
+    return [
+        (model.alias, model.display_name)
+        for model in config.available_models().values()
+        if model.name == "mistral-large-4-0"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_old_whole_large_4_block_without_catalog_runs_the_built_in_large_4(
+    config_dir: Path,
+) -> None:
+    _write_user_config(
+        config_dir,
+        active_model="mistral-large-4-0-3",
+        models=[_LARGE_4_OLD_WHOLE_BLOCK],
+    )
+
+    config = await _config(None)
+
+    active = config.get_active_model()
+    assert (active.alias, active.display_name, active.thinking) == (
+        "mistral-large-4-0",
+        "Mistral Large 4",
+        "medium",
+    )
+    assert "mistral-large-4-0-3" not in config.models
+    assert config.validation_warnings == ()
+
+
 @pytest.mark.asyncio
 async def test_an_old_large_4_pin_without_catalog_or_growthbook_runs_large_4(
     config_dir: Path,
@@ -897,10 +996,7 @@ async def test_an_old_large_4_pin_without_catalog_or_growthbook_runs_large_4(
     config = await _config(None)
 
     assert config.get_active_model().alias == DEFAULT_ACTIVE_MODEL_CONFIG.alias
-    assert config.validation_warnings == (
-        "Model 'mistral-large-4-0-3' is not available — running 'Mistral Large 4'. "
-        "Pick another model to stop this notice.",
-    )
+    assert config.validation_warnings == ()
 
 
 @pytest.mark.asyncio

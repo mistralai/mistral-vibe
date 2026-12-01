@@ -68,10 +68,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    env:
-      # `vibe` execs the Rust TUI, built from source in this checkout. Without
-      # voice: cpal needs ALSA/libasound, absent from the runner.
-      CARGO_BUILD_FLAGS: "--no-default-features"
 
     steps:
       - name: Checkout repository
@@ -107,7 +103,7 @@ jobs:
       # Built up front so the first `vibe` launch, in a test's pexpect timeout,
       # does not pay for the release build.
       - name: Build the Rust CLI
-        run: cargo build --release --locked --manifest-path vibe/cli-rust/Cargo.toml --bin vibe-rs $CARGO_BUILD_FLAGS
+        run: cargo build --release --locked --manifest-path vibe/cli-rust/Cargo.toml --bin vibe-rs
 
       - name: Verify CLI can start
         run: |
@@ -135,32 +131,25 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # cargo_flags mirrors release.yml: Linux builds without voice (cpal
-          # needs ALSA/libasound, absent here); macOS/Windows ship voice via
-          # CoreAudio/WASAPI. This gate builds the real wheel (non-editable, so
+          # This gate builds the real wheel (non-editable, so
           # the combined build backend bundles both native components), installs
           # it, then launches the installed `vibe` console script, which execs
           # the bundled Rust TUI.
           - runner: ubuntu-22.04
             os: linux
             arch: x86_64
-            cargo_flags: "--no-default-features"
           - runner: ubuntu-22.04-arm
             os: linux
             arch: aarch64
-            cargo_flags: "--no-default-features"
           - runner: macos-15-intel
             os: darwin
             arch: x86_64
-            cargo_flags: ""
           - runner: macos-15
             os: darwin
             arch: aarch64
-            cargo_flags: ""
           - runner: windows-2022
             os: windows
             arch: x86_64
-            cargo_flags: ""
           # Sdist legs: build the wheel from the sdist the way release.yml's
           # check-sdist does, so a packaging change that only breaks the sdist
           # path fails PR CI instead of the release publish. Keep the build
@@ -168,16 +157,13 @@ jobs:
           - runner: ubuntu-22.04
             os: linux
             arch: x86_64
-            cargo_flags: "--no-default-features"
             from_sdist: true
           - runner: macos-15
             os: darwin
             arch: aarch64
-            cargo_flags: ""
             from_sdist: true
     runs-on: ${{ matrix.runner }}
     env:
-      CARGO_BUILD_FLAGS: ${{ matrix.cargo_flags }}
       # macOS only (ignored elsewhere): tag wheels macosx_11_0 so they install
       # on macOS 11+ rather than only the runner's OS version.
       MACOSX_DEPLOYMENT_TARGET: "11.0"

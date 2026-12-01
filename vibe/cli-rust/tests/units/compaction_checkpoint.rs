@@ -4,15 +4,14 @@ use serde_json::json;
 use vibe_rs::server::{HistoryEntry, PublicSessionState};
 use vibe_rs::transcript::{HistoryCursor, Transcript};
 
+use crate::common::entries;
 use crate::support::live;
 
 fn effect(id: &str) -> serde_json::Value {
-    json!({
-        "id": id,
-        "type": "effect",
-        "detail": {"kind": "shell", "display": {"verb": "Running"}},
-        "state": {"status": "completed"},
-    })
+    let detail = json!({"kind": "shell", "display": {"verb": "Running"}});
+    entries::effect(id, "shell", "completed")
+        .set("detail", detail)
+        .json()
 }
 
 fn compaction(id: &str, trigger: &str, status: &str) -> serde_json::Value {

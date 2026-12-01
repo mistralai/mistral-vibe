@@ -641,6 +641,15 @@ SessionRuntimeLifecycle = Annotated[
 ]
 
 
+def running_child_turn_ids(subagents: SubagentRuntimeState | None) -> frozenset[str]:
+    """The Turns of the subagents still running: those a restart carries on."""
+    return frozenset(
+        child.state.active.turn_id
+        for child in (subagents.children.values() if subagents is not None else ())
+        if isinstance(child.state, RunningChild)
+    )
+
+
 def lifecycle_generation(state: ChildLifecycleState) -> int | None:
     if isinstance(state, RunningChild | DeletingRunningChild):
         return state.active.generation

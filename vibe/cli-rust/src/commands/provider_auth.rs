@@ -191,6 +191,13 @@ fn render_credential(view: &Value) -> Vec<String> {
             "- **Credential**: Google Application Default Credentials · resolved on request"
                 .to_owned(),
         ],
+        Some("credential_command") => vec![
+            "- **Credential**: the provider's `credential_command` · run on request".to_owned(),
+        ],
+        Some("aws_environment") => vec![
+            "- **Credential**: AWS credentials from `AWS_ACCESS_KEY_ID` · read on request"
+                .to_owned(),
+        ],
         // `none` — and anything unrecognized — omits the field entirely.
         _ => Vec::new(),
     }

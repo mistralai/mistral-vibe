@@ -320,6 +320,16 @@ def capture_sentry_exception(
         scope.capture_exception(error)
 
 
+def set_sentry_tags(tags: Mapping[str, str]) -> None:
+    if not _started:
+        return
+    import sentry_sdk
+
+    scope = sentry_sdk.get_global_scope()
+    for key, value in tags.items():
+        scope.set_tag(key, value)
+
+
 def capture_cli_exception(
     error: BaseException, *, tags: dict[str, str], fingerprint: list[str] | None = None
 ) -> None:
@@ -351,4 +361,5 @@ __all__ = [
     "init_sentry",
     "report_unhandled_asyncio_errors",
     "scrub_paths",
+    "set_sentry_tags",
 ]

@@ -24,7 +24,6 @@ use crate::core::ProgrammaticToolSettings;
 use crate::core::RestoreError;
 #[cfg(test)]
 use crate::core::SubagentMode;
-#[cfg(test)]
 use crate::core::config::ContextSettings;
 #[cfg(test)]
 use crate::core::config::HarnessSettings;
@@ -77,10 +76,10 @@ impl HarnessEngine {
         config: HarnessConfig,
         initial_history: Vec<crate::core::Message>,
         conversation: Option<crate::core::ConversationSeed>,
-    ) -> Result<SessionHandle, String> {
+    ) -> Result<SessionHandle, RestoreError> {
         let session =
             HarnessSession::create_with_conversation(config, initial_history, conversation)?;
-        self.insert(session)
+        Ok(self.insert(session)?)
     }
 
     pub(crate) fn export_conversation(
@@ -92,12 +91,22 @@ impl HarnessEngine {
         self.with_session(handle, |session| session.export_conversation(context))?
     }
 
+    pub(crate) fn rewind_conversation(
+        &self,
+        handle: SessionHandle,
+        cut: &str,
+    ) -> Result<(), String> {
+        let cut = serde_json::from_str::<crate::core::ConversationCut>(cut)
+            .map_err(|error| format!("invalid conversation cut: {error}"))?;
+        self.with_session(handle, |session| session.rewind_conversation(cut))?
+    }
+
     pub(crate) fn restore(
         &self,
         config: HarnessConfig,
         checkpoint: Checkpoint,
         resume_input_id: u64,
-        moved_from: Option<HarnessConfig>,
+        moved_from: Option<ContextSettings>,
     ) -> Result<SessionHandle, RestoreError> {
         let session = HarnessSession::restore_moved_from(
             config,
@@ -231,6 +240,7 @@ mod tests {
                     compaction_model_input_modalities: None,
                     compaction_model_window: None,
                     instructions: Default::default(),
+                    catalogs: Default::default(),
                 },
                 tools: ToolSettings {
                     max_wait_ms: 3_600_000,
@@ -250,6 +260,7 @@ mod tests {
                     skills: Default::default(),
                     command_environment: CommandEnvironment::Unix,
                     bash_timeout: None,
+                    bash: Default::default(),
                     permissions: None,
                 },
                 prompts: Default::default(),

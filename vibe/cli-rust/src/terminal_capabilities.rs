@@ -14,6 +14,14 @@ pub struct Capabilities {
     pub mouse_pixel_reports: Option<bool>,
 }
 
+impl Capabilities {
+    pub fn answered(&self) -> bool {
+        self.status == ANSWERED
+    }
+}
+
+const ANSWERED: &str = "answered";
+
 impl Default for Capabilities {
     fn default() -> Self {
         Self {
@@ -49,7 +57,7 @@ pub fn probed() -> Capabilities {
 pub fn read(response: &[u8]) -> Capabilities {
     let answered = crate::terminal_probe::is_answered(response);
     Capabilities {
-        status: if answered { "answered" } else { "unanswered" },
+        status: if answered { ANSWERED } else { "unanswered" },
         version: xtversion(response),
         mouse_pixel_reports: Some(crate::mouse::pixels::supports(response)),
     }

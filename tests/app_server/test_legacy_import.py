@@ -92,7 +92,7 @@ def _hash_tree(root: Path) -> dict[str, str]:
 
 
 def _read_params(session_id: str) -> SessionReadParams:
-    return SessionReadParams(session_id=session_id, history=None, turns=None)
+    return SessionReadParams(session_id=session_id, turns=None)
 
 
 def test_supported_session_lists_and_reads(tmp_path: Path) -> None:
@@ -115,6 +115,19 @@ def test_supported_session_lists_and_reads(tmp_path: Path) -> None:
     assert first.role == "user"
     assert isinstance(first.content[0], TextContentBlock)
     assert first.content[0].text == "run the tests"
+
+
+def test_a_read_that_asks_no_history_returns_none(tmp_path: Path) -> None:
+    _write_legacy_session(tmp_path, SESSION_ID, PLAIN_MESSAGES)
+    store = _store(tmp_path)
+
+    response = store.read_session(
+        SessionReadParams(session_id=SESSION_ID, history=None, turns=None)
+    )
+
+    assert response is not None
+    assert response.state.history is None
+    assert response.state.history_before_cursor is None
 
 
 def test_loader_returns_quiescent_export_and_source_is_unchanged(

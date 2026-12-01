@@ -3,6 +3,14 @@
 A plugin is addressed by its manifest name, which is also what
 ``disabled_plugins`` lists.
 
+Each row is the effective entry of the RFC "Plugins local and remote
+resolution" (DSK-2061): what a new session gets where no linked project
+applies (``effective``), whether the user's switch can change it
+(``locked``), and the linked projects where sessions get something else
+(``exceptions``). One list call covers every linked project: the layers they
+all share are built once, and each project only adds its own config and
+plugins on top.
+
 The user's AI Registry plugins are listed too, as the ``remote`` scope
 (``vibe.core.plugins.remote``): those that are on resolve from their download,
 those that are off from the last synced list. Their switch writes to le-chat,
@@ -13,17 +21,17 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence, Set as AbstractSet
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import json
 import logging
 from pathlib import Path
-from typing import Any, cast
+import tempfile
+from typing import Any, TypedDict, cast
 
 from pydantic import JsonValue, ValidationError
 
 from vibe.app_server._dispatch import RequestFailure, method_not_found
 from vibe.app_server._model import ProtocolModel, validate_wire
-from vibe.app_server._projection import writable_list_field
 from vibe.app_server._session_backend_port import (
     ResolvedConnector,
     ResolvedConnectorCatalog,
@@ -34,30 +42,41 @@ from vibe.app_server.protocol import (
     LocalPluginComponent,
     LocalPluginConnector,
     LocalPluginConnectorStatus,
+    LocalPluginContents,
+    LocalPluginEffective,
+    LocalPluginException,
     LocalPluginIssue,
     LocalPluginStarterPrompt,
     LocalPluginSummary,
+    LocalPluginWarning,
     LocalSkillRefusalData,
+    PluginsLocalDetailsParams,
+    PluginsLocalDetailsResponse,
     PluginsLocalListParams,
     PluginsLocalListResponse,
     PluginsLocalSetEnabledParams,
     PluginsLocalSetEnabledResponse,
+    PluginUnsupportedPart,
     ProtocolErrorCode,
     RemoteRegistryPluginRef,
 )
 from vibe.core.config import VibeConfigSchema
+from vibe.core.config.default_orchestrator import with_project_layer
 from vibe.core.config.harness_files import HarnessFilesManager
+from vibe.core.config.layer import ConfigLayerError
 from vibe.core.config.models import MCPServer, MCPStdio
 from vibe.core.config.orchestrator import ConfigOrchestrator
-from vibe.core.paths import VIBE_HOME
+from vibe.core.paths import PLUGIN_DATA_DIR, PLUGIN_STAGING_DIR
 from vibe.core.platform_auth import PlatformCredentialFactory
 from vibe.core.plugins import (
     InstalledPlugin,
-    InstalledPluginStatus,
+    PluginConfigIssue,
     PluginDescriptor,
     PluginResolver,
+    PluginSwitchShadowedError,
     PluginToggles,
     ResolvedPluginSet,
+    is_library_switch_locked,
     is_required_plugin,
     set_plugin_enabled,
     user_facing_issues,
@@ -65,17 +84,21 @@ from vibe.core.plugins import (
 from vibe.core.plugins._compatibility import typescript_identifier
 from vibe.core.plugins.remote import (
     RemotePlugin,
+    RemotePluginConnector,
     RemotePluginsError,
     RemotePluginsState,
     current_remote_plugins_state,
+    library_plugin_data_root,
     refresh_remote_plugins,
     remote_plugin_for_root,
     remote_plugin_pending,
+    remote_plugin_preview,
+    remote_plugin_progress,
     remote_plugins_read_error,
     remote_plugins_syncing,
     set_remote_plugin_enabled,
 )
-from vibe.core.plugins.unsupported import unsupported_parts
+from vibe.core.plugins.unsupported import UnsupportedPart, unsupported_parts
 from vibe.core.plugins.views import plugin_views
 from vibe.core.skills.models import SkillScope
 
@@ -83,7 +106,11 @@ __all__ = ["LOCAL_PLUGIN_METHODS", "ConnectorCatalogReader", "LocalPluginsContro
 
 logger = logging.getLogger(__name__)
 
-LOCAL_PLUGIN_METHODS = frozenset({"plugins/local/list", "plugins/local/setEnabled"})
+LOCAL_PLUGIN_METHODS = frozenset({
+    "plugins/local/details",
+    "plugins/local/list",
+    "plugins/local/setEnabled",
+})
 
 type SessionFiles = Callable[[Path | None], HarnessFilesManager]
 type OrchestratorLoader = Callable[
@@ -112,16 +139,47 @@ class LocalPluginsController:
         self._connector_catalog = connector_catalog
         self._credentials = credentials
 
-    async def dispatch(self, method: str, raw_params: dict[str, Any]) -> ProtocolModel:
+    async def dispatch(
+        self,
+        method: str,
+        raw_params: dict[str, Any],
+        *,
+        supported: AbstractSet[UnsupportedPart] = frozenset(),
+    ) -> ProtocolModel:
+        """``supported``: the parts the client runs, never reported unsupported.
+
+        Dropped from every plugin the response carries, whether Vibe read it
+        from its files or le-chat's library list (``unsupportedParts``).
+        """
         try:
             match method:
                 case "plugins/local/list":
-                    return await self._list(
+                    listed = await self._list(
                         validate_wire(PluginsLocalListParams, raw_params)
                     )
+                    return listed.model_copy(
+                        update={
+                            "plugins": [
+                                _without_parts(plugin, supported)
+                                for plugin in listed.plugins
+                            ]
+                        }
+                    )
                 case "plugins/local/setEnabled":
-                    return await self._set_enabled(
+                    toggled = await self._set_enabled(
                         validate_wire(PluginsLocalSetEnabledParams, raw_params)
+                    )
+                    return toggled.model_copy(
+                        update={"plugin": _without_parts(toggled.plugin, supported)}
+                    )
+                case "plugins/local/details":
+                    details = await self._details(
+                        validate_wire(PluginsLocalDetailsParams, raw_params)
+                    )
+                    if details.contents is None:
+                        return details
+                    return details.model_copy(
+                        update={"contents": _without_parts(details.contents, supported)}
                     )
                 case _:
                     raise method_not_found(method)
@@ -146,22 +204,57 @@ class LocalPluginsController:
         remote = current_remote_plugins_state(user.config, self._credentials)
         catalog = await self._read_connector_catalog(orchestrator)
         listed = _listed(resolution, project_root)
+        resolved = (
+            await self._resolve_linked(orchestrator, params.linked_project_roots)
+            if project_root is None
+            else []
+        )
+        linked = [p for p in resolved if isinstance(p, _LinkedProject)]
+        unreadable = [p for p in resolved if isinstance(p, _UnreadableProject)]
+        exceptions = _exceptions(resolution, linked)
         return PluginsLocalListResponse(
             remote_syncing=project_root is None and remote_plugins_syncing(),
             plugins=[
                 *(
-                    _summary(plugin, resolution, toggles, remote, catalog)
+                    _summary(
+                        plugin,
+                        resolution,
+                        toggles,
+                        remote,
+                        catalog,
+                        exceptions.get(plugin.descriptor.name, []),
+                    )
                     for plugin in listed
                 ),
                 *(
-                    _unloaded_remote_summary(plugin, remote)
+                    _unloaded_remote_summary(
+                        plugin,
+                        remote,
+                        exceptions.get(plugin.name, []),
+                        user.config,
+                        catalog,
+                    )
                     for plugin in _unloaded_remote(listed, remote, project_root)
+                ),
+                *(
+                    _project_summary(project, plugin, remote, catalog)
+                    for project in linked
+                    for plugin in _project_plugins(project)
                 ),
             ],
             issues=[
                 *(
                     LocalPluginIssue(file=str(issue.file), message=issue.message)
                     for issue in user_facing_issues(resolution.issues)
+                ),
+                *(
+                    LocalPluginIssue(
+                        file=str(issue.file),
+                        message=issue.message,
+                        project_root=project.as_sent,
+                    )
+                    for project in linked
+                    for issue in _project_issues(project)
                 ),
                 # A name means one plugin on the page, so a library plugin
                 # another of its name hides is reported rather than listed.
@@ -185,6 +278,116 @@ class LocalPluginsController:
                     if read_error is not None and project_root is None
                 ),
             ],
+            warnings=[
+                LocalPluginWarning(project_root=project.as_sent)
+                for project in unreadable
+            ],
+        )
+
+    async def _details(
+        self, params: PluginsLocalDetailsParams
+    ) -> PluginsLocalDetailsResponse:
+        """What a plugin's package brings, for its page (DSK-2542).
+
+        Read from its folder when it is on this machine; for a library plugin
+        that is not, from a preview copy of its package, read by the same
+        resolver, so the page shows the same before and after a download.
+        """
+        project_root = _project_root(params.project_root)
+        orchestrator, resolution = await self._read(
+            project_root, params.trust_workspace
+        )
+        catalog = await self._read_connector_catalog(orchestrator)
+        listed = _listed(resolution, project_root)
+        installed = next((p for p in listed if p.descriptor.name == params.name), None)
+        if installed is not None:
+            return PluginsLocalDetailsResponse(contents=_contents(installed, catalog))
+        user = await self._load_orchestrator(self._session_files(None))
+        remote = current_remote_plugins_state(user.config, self._credentials)
+        library = next(
+            (
+                p
+                for p in _unloaded_remote(listed, remote, project_root)
+                if p.name == params.name
+            ),
+            None,
+        )
+        if library is None:
+            raise RequestFailure(
+                ProtocolErrorCode.NOT_FOUND, f"No plugin named {params.name!r}"
+            )
+        # Resolved and read (Views, unsupported parts) with the preview's
+        # lock held: no prune deletes it before the page is built.
+        async with remote_plugin_preview(
+            user.config, library, self._credentials
+        ) as package:
+            contents = (
+                None
+                if package is None
+                else await asyncio.to_thread(_preview_contents, package, catalog)
+            )
+        return PluginsLocalDetailsResponse(contents=contents)
+
+    async def _resolve_linked(
+        self, default: ConfigOrchestrator[VibeConfigSchema], roots: Sequence[str]
+    ) -> list[_LinkedProject | _UnreadableProject]:
+        """Each linked project's plugins, as a session trusting it resolves them.
+
+        The layers every project shares are the default listing's, built
+        once: a project only adds its own ``.vibe/config.toml`` above the
+        user's and its ``.vibe/plugins``. One that cannot be read is kept with
+        no resolution (a warning); one that is not a folder any more is
+        dropped, as a session cannot open there.
+        """
+        sent = list(dict.fromkeys(roots))
+        builtin_roots = self._builtin_plugin_roots()
+        return list(
+            await asyncio.gather(
+                *(
+                    self._resolve_project(default, as_sent, folder, builtin_roots)
+                    for as_sent in sent
+                    if (folder := _linked_root(as_sent)) is not None
+                )
+            )
+        )
+
+    async def _resolve_project(
+        self,
+        default: ConfigOrchestrator[VibeConfigSchema],
+        as_sent: str,
+        root: Path,
+        builtin_roots: Sequence[Path],
+    ) -> _LinkedProject | _UnreadableProject:
+        files = self._session_files(root).trusting(root)
+        try:
+            orchestrator = await with_project_layer(default, files)
+        except (ConfigLayerError, ValueError, ValidationError) as exc:
+            logger.warning(
+                "Could not read the config of the linked project %s: %s", root, exc
+            )
+            return _UnreadableProject(as_sent=as_sent)
+
+        def resolve() -> ResolvedPluginSet:
+            return PluginResolver.from_harness_files(
+                files,
+                builtin_roots=builtin_roots,
+                data_root_base=PLUGIN_DATA_DIR.path,
+                config_orchestrator=orchestrator,
+                credentials=self._credentials,
+            ).resolve()
+
+        try:
+            resolution = await asyncio.to_thread(resolve)
+        except Exception:
+            # One checkout must never take the whole list down: it is a warning.
+            logger.warning(
+                "Could not resolve the plugins of the linked project %s",
+                root,
+                exc_info=True,
+            )
+            return _UnreadableProject(as_sent=as_sent)
+        return _LinkedProject(
+            root=root, as_sent=as_sent, resolution=resolution, orchestrator=orchestrator
         )
 
     async def _set_enabled(
@@ -198,6 +401,13 @@ class LocalPluginsController:
             # A built-in keeps its name: the switch is the built-in's.
             remote_plugin = None
         if remote_plugin is not None:
+            if is_library_switch_locked(user.config, remote_plugin.name):
+                raise RequestFailure(
+                    ProtocolErrorCode.INVALID_PARAMS,
+                    f"{remote_plugin.name!r} is turned off by configuration and "
+                    "cannot be toggled here",
+                    LocalSkillRefusalData(reason="locked").model_dump(mode="json"),
+                )
             if params.enabled:
                 await self._refuse_remote_collision(remote_plugin)
             return await self._set_remote_enabled(remote_plugin, params.enabled)
@@ -212,7 +422,7 @@ class LocalPluginsController:
             )
         toggles = _toggles(orchestrator)
         turn_off = (
-            _rival_plugins(plugin, resolution)
+            _rival_plugins(plugin, resolution, toggles)
             if params.enabled and params.turn_off_collisions
             else []
         )
@@ -223,24 +433,36 @@ class LocalPluginsController:
             resolution,
             turning_off={rival.descriptor.name for rival in turn_off},
         )
-        mutation = await set_plugin_enabled(
-            await self._load_orchestrator(self._session_files(None)),
-            plugin.descriptor,
-            params.enabled,
-            turn_off=[rival.descriptor for rival in turn_off],
-        )
+        try:
+            mutation = await set_plugin_enabled(
+                await self._load_orchestrator(self._session_files(None)),
+                plugin.descriptor,
+                params.enabled,
+                turn_off=[rival.descriptor for rival in turn_off],
+            )
+        except PluginSwitchShadowedError as exc:
+            raise RequestFailure(
+                ProtocolErrorCode.INVALID_PARAMS,
+                f"{exc.name!r} is fixed by configuration and cannot be toggled here",
+                LocalSkillRefusalData(reason="locked").model_dump(mode="json"),
+            ) from exc
         if mutation.failures:
             raise RequestFailure(
                 ProtocolErrorCode.INTERNAL_ERROR,
                 f"Failed to update configuration: {mutation.failures[0]}",
             ) from mutation.failures[0]
-        # What the write did, without resolving again: an unlocked plugin is now
-        # exactly what was asked, and the refusal above ruled out a collision.
-        status: InstalledPluginStatus = "loaded" if params.enabled else "disabled"
+        # The entry as it now is, read again rather than assumed.
+        orchestrator, resolution = await self._read(
+            project_root, params.trust_workspace
+        )
+        updated = next(
+            (p for p in resolution.installed if p.descriptor.name == params.name),
+            replace(plugin, status="loaded" if params.enabled else "disabled"),
+        )
         catalog = await self._read_connector_catalog(orchestrator)
         return PluginsLocalSetEnabledResponse(
             plugin=_summary(
-                replace(plugin, status=status), resolution, toggles, remote, catalog
+                updated, resolution, _toggles(orchestrator), remote, catalog, []
             ),
             turned_off=[rival.descriptor.name for rival in turn_off],
         )
@@ -297,9 +519,18 @@ class LocalPluginsController:
             )
         except RemotePluginsError as exc:
             raise RequestFailure(
-                ProtocolErrorCode.INTERNAL_ERROR,
+                ProtocolErrorCode.INVALID_PARAMS
+                if exc.status is None
+                else ProtocolErrorCode.INTERNAL_ERROR,
                 f"Could not turn {plugin.name!r} {'on' if enabled else 'off'}: "
                 f"{exc.reason}",
+                # No answer from le-chat: the switch, which lives there, is
+                # left as it was.
+                LocalSkillRefusalData(reason="registry_unreachable").model_dump(
+                    mode="json"
+                )
+                if exc.status is None
+                else None,
             ) from exc
         updated = next((p for p in state.plugins if p.id == plugin.id), None)
         if updated is None or updated.enabled != enabled:
@@ -317,13 +548,14 @@ class LocalPluginsController:
             None,
         )
         if loaded is not None:
-            toggles = PluginToggles(config=user.config, own_disabled=[])
+            toggles = PluginToggles(config=user.config)
             catalog = await self._read_connector_catalog(user)
             return PluginsLocalSetEnabledResponse(
-                plugin=_summary(loaded, resolution, toggles, state, catalog)
+                plugin=_summary(loaded, resolution, toggles, state, catalog, [])
             )
+        catalog = await self._read_connector_catalog(user)
         return PluginsLocalSetEnabledResponse(
-            plugin=_unloaded_remote_summary(updated, state)
+            plugin=_unloaded_remote_summary(updated, state, [], user.config, catalog)
         )
 
     async def _read_connector_catalog(
@@ -361,7 +593,13 @@ class LocalPluginsController:
             return PluginResolver.from_harness_files(
                 files,
                 builtin_roots=builtin_roots,
-                data_root_base=VIBE_HOME.path / "plugin-data",
+                data_root_base=PLUGIN_DATA_DIR.path,
+                staging_root_base=PLUGIN_STAGING_DIR.path,
+                # Each plugin's data folder is keyed by where it is installed.
+                install_keys={},
+                remote_data_root=library_plugin_data_root(
+                    orchestrator.config, self._credentials
+                ),
                 config_orchestrator=orchestrator,
                 credentials=self._credentials,
             ).resolve()
@@ -370,21 +608,21 @@ class LocalPluginsController:
 
 
 def _rival_plugins(
-    plugin: InstalledPlugin, resolution: ResolvedPluginSet
+    plugin: InstalledPlugin, resolution: ResolvedPluginSet, toggles: PluginToggles
 ) -> list[InstalledPlugin]:
-    """The plugins on under its namespace that config can turn off.
+    """The plugins on under its namespace that the user's switch can turn off.
 
-    Vibe's own plugin stays on whatever config says, so it stays a rival and
-    the toggle is refused. Another locked plugin is off, so it is no rival. A
-    library plugin is turned off in le-chat, not in config, so it stays a
-    rival too: the user turns it off from its own row.
+    A locked one (Vibe's own, or one a layer above the user's keeps on) stays
+    a rival, and the toggle is refused naming it. A library plugin is turned
+    off in le-chat, not in config, so it stays a rival too: the user turns it
+    off from its own row.
     """
     rivals = set(_namespace_rivals(plugin, resolution))
     return [
         p
         for p in resolution.installed
         if p.descriptor.name in rivals
-        and not is_required_plugin(p.descriptor)
+        and not toggles.locked(p.descriptor)
         and p.descriptor.scope is not SkillScope.REMOTE
     ]
 
@@ -428,10 +666,107 @@ def _refuse_toggle(
 
 
 def _toggles(orchestrator: ConfigOrchestrator[VibeConfigSchema]) -> PluginToggles:
-    return PluginToggles(
-        config=orchestrator.config,
-        own_disabled=list(writable_list_field(orchestrator, "disabled_plugins") or []),
+    return PluginToggles(config=orchestrator.config)
+
+
+@dataclass(frozen=True, slots=True)
+class _LinkedProject:
+    root: Path
+    # The folder as the client named it, so it can match its answer to the
+    # project it linked there (``root`` is resolved: symlinks, ``~``).
+    as_sent: str
+    resolution: ResolvedPluginSet
+    orchestrator: ConfigOrchestrator[VibeConfigSchema]
+
+
+@dataclass(frozen=True, slots=True)
+class _UnreadableProject:
+    """A linked project whose config could not be read: it says nothing about
+    any plugin, and comes back as a warning.
+    """
+
+    as_sent: str
+
+
+def _linked_root(value: str) -> Path | None:
+    """A linked project's folder, or None once it is gone: no session opens there."""
+    root = Path(value).expanduser()
+    if not root.is_absolute() or not root.is_dir():
+        return None
+    return root.resolve()
+
+
+def _project_plugins(project: _LinkedProject) -> list[InstalledPlugin]:
+    """The plugins a linked project itself holds, in its ``.vibe/plugins``."""
+    return sorted(
+        (
+            plugin
+            for plugin in project.resolution.installed
+            if plugin.descriptor.scope is SkillScope.PROJECT
+        ),
+        key=lambda plugin: plugin.descriptor.name,
     )
+
+
+def _project_issues(project: _LinkedProject) -> list[PluginConfigIssue]:
+    """Only those about the project's own files: the rest are the default's."""
+    return [
+        issue
+        for issue in user_facing_issues(project.resolution.issues)
+        if issue.file.resolve().is_relative_to(project.root)
+    ]
+
+
+def _project_summary(
+    project: _LinkedProject,
+    plugin: InstalledPlugin,
+    remote: RemotePluginsState,
+    catalog: ResolvedConnectorCatalog | None,
+) -> LocalPluginSummary:
+    summary = _summary(
+        plugin, project.resolution, _toggles(project.orchestrator), remote, catalog, []
+    )
+    return summary.model_copy(update={"project_root": project.as_sent})
+
+
+def _effective(plugin: InstalledPlugin) -> LocalPluginEffective:
+    match plugin.status:
+        case "disabled":
+            return "off"
+        case "collides":
+            return "clash"
+        case "loaded":
+            return "on"
+
+
+def _exceptions(
+    default: ResolvedPluginSet, linked: Sequence[_LinkedProject]
+) -> dict[str, list[LocalPluginException]]:
+    """By plugin name, the linked projects where sessions get it another way.
+
+    Only for the same plugin: a project's own plugin of that name replaces
+    it there and is listed as a row of that project.
+    """
+    by_name = {p.descriptor.name: p for p in default.installed}
+    found: dict[str, list[LocalPluginException]] = {}
+    for project in linked:
+        for plugin in project.resolution.installed:
+            listed = by_name.get(plugin.descriptor.name)
+            if listed is None or listed.descriptor.root != plugin.descriptor.root:
+                continue
+            effective = _effective(plugin)
+            if effective == _effective(listed):
+                continue
+            found.setdefault(plugin.descriptor.name, []).append(
+                LocalPluginException(
+                    project_root=project.as_sent,
+                    effective=effective,
+                    collides_with=_namespace_rivals(plugin, project.resolution)
+                    if effective == "clash"
+                    else [],
+                )
+            )
+    return found
 
 
 def _library_read_issue(error: str) -> LocalPluginIssue:
@@ -480,12 +815,15 @@ def _summary(
     toggles: PluginToggles,
     remote: RemotePluginsState,
     catalog: ResolvedConnectorCatalog | None,
+    exceptions: list[LocalPluginException],
 ) -> LocalPluginSummary:
     descriptor = plugin.descriptor
     if descriptor.scope is SkillScope.REMOTE:
         listed = remote_plugin_for_root(descriptor.root, remote)
         if listed is not None:
-            return _remote_summary(plugin, resolution, listed, remote, catalog)
+            return _remote_summary(
+                plugin, resolution, toggles, listed, remote, catalog, exceptions
+            )
     return LocalPluginSummary(
         name=descriptor.name,
         display_name=descriptor.display_name,
@@ -505,8 +843,17 @@ def _summary(
         collides_with=_namespace_rivals(plugin, resolution)
         if plugin.status == "collides"
         else [],
-        connectors=_connectors(plugin, catalog),
+        connectors=_plugin_connectors(plugin, catalog),
+        effective=_effective(plugin),
+        exceptions=exceptions,
     )
+
+
+def _without_parts[PluginT: LocalPluginSummary | LocalPluginContents](
+    plugin: PluginT, supported: AbstractSet[UnsupportedPart]
+) -> PluginT:
+    parts = [part for part in plugin.unsupported_parts if part not in supported]
+    return plugin.model_copy(update={"unsupported_parts": parts})
 
 
 def _starter_prompt(descriptor: PluginDescriptor) -> LocalPluginStarterPrompt | None:
@@ -522,33 +869,38 @@ def _starter_prompt(descriptor: PluginDescriptor) -> LocalPluginStarterPrompt | 
 def _remote_summary(
     plugin: InstalledPlugin,
     resolution: ResolvedPluginSet,
+    toggles: PluginToggles,
     listed: RemotePlugin,
     remote: RemotePluginsState,
     catalog: ResolvedConnectorCatalog | None,
+    exceptions: list[LocalPluginException],
 ) -> LocalPluginSummary:
-    """A downloaded remote plugin: on/off and its lock come from le-chat."""
+    """A downloaded remote plugin: on/off and its lock come from le-chat.
+
+    Its row reads le-chat's list, as before the download
+    (``_unloaded_remote_summary``), so downloading it changes nothing shown
+    (DSK-2542); its page reads the package (``plugins/local/details``).
+    """
     descriptor = plugin.descriptor
     return LocalPluginSummary(
-        name=descriptor.name,
-        display_name=descriptor.display_name or listed.title,
-        description=descriptor.description,
-        version=descriptor.version,
+        **_library_row(listed, catalog),
         author=descriptor.author,
         scope="remote",
         source_format=descriptor.source_format.value,
         root=str(descriptor.root),
-        components=_components(plugin),
-        icon=_icon(descriptor.root),
-        unsupported_parts=unsupported_parts(descriptor),
         starter_prompt=_starter_prompt(descriptor),
-        enabled=listed.enabled,
-        locked=not listed.can_toggle,
+        # On in le-chat and not turned off by a config layer: what sessions get.
+        enabled=listed.enabled and plugin.status != "disabled",
+        # An admin turns it on for everyone (le-chat), or a layer above the
+        # user's config turns it off: the switch in le-chat cannot change it.
+        locked=not listed.can_toggle or toggles.locked(descriptor),
         required=False,
         collides_with=_namespace_rivals(plugin, resolution)
         if plugin.status == "collides"
         else [],
         remote=_remote_ref(listed, remote),
-        connectors=_connectors(plugin, catalog),
+        effective=_effective(plugin),
+        exceptions=exceptions,
     )
 
 
@@ -569,24 +921,103 @@ def _unloaded_remote(
 
 
 def _unloaded_remote_summary(
-    plugin: RemotePlugin, remote: RemotePluginsState
+    plugin: RemotePlugin,
+    remote: RemotePluginsState,
+    exceptions: list[LocalPluginException],
+    config: VibeConfigSchema,
+    catalog: ResolvedConnectorCatalog | None,
 ) -> LocalPluginSummary:
+    off_by_config = is_library_switch_locked(config, plugin.name)
+    enabled = plugin.enabled and not off_by_config
     return LocalPluginSummary(
-        name=plugin.name,
-        display_name=plugin.title,
-        description=plugin.description or "",
-        version=str(plugin.version),
+        **_library_row(plugin, catalog),
         author=None,
         scope="remote",
         source_format="agent_plugins_1_0",
         root="",
-        components=[],
-        icon=plugin.icon,
-        enabled=plugin.enabled,
-        locked=not plugin.can_toggle,
+        # As for a downloaded one: a config layer's off wins over le-chat's on.
+        enabled=enabled,
+        locked=not plugin.can_toggle or off_by_config,
         required=False,
         remote=_remote_ref(plugin, remote),
+        # Not on disk: off, or on with a package that failed to download.
+        effective="unavailable" if enabled else "off",
+        exceptions=exceptions,
     )
+
+
+class _LibraryRow(TypedDict):
+    name: str
+    display_name: str | None
+    description: str
+    version: str | None
+    components: list[LocalPluginComponent]
+    icon: JsonValue
+    unsupported_parts: list[PluginUnsupportedPart]
+    connectors: list[LocalPluginConnector]
+
+
+def _library_row(
+    plugin: RemotePlugin, catalog: ResolvedConnectorCatalog | None
+) -> _LibraryRow:
+    """A library plugin's row, from le-chat's list whether its package is on
+    this machine or not, so a download does not change it (DSK-2542). What
+    le-chat did not read is not shown: no version, no parts, no connectors.
+    Its components are on its page only (``plugins/local/details``).
+    """
+    return _LibraryRow(
+        name=plugin.name,
+        display_name=plugin.title,
+        description=plugin.description or "",
+        # plugin.json's, never AI Registry's revision (``remote.version``).
+        version=plugin.manifest_version,
+        components=[],
+        icon=plugin.icon,
+        unsupported_parts=plugin.unsupported_parts or [],
+        connectors=_listed_connectors(plugin.connectors or [], catalog),
+    )
+
+
+def _contents(
+    plugin: InstalledPlugin, catalog: ResolvedConnectorCatalog | None
+) -> LocalPluginContents:
+    descriptor = plugin.descriptor
+    return LocalPluginContents(
+        version=descriptor.version,
+        author=descriptor.author,
+        components=_components(plugin),
+        connectors=_plugin_connectors(plugin, catalog),
+        unsupported_parts=unsupported_parts(descriptor),
+    )
+
+
+def _read_preview(package: Path) -> InstalledPlugin | None:
+    """A preview copy as the resolver reads an installed library plugin.
+
+    What resolving stages (a generated skill) goes to a scratch folder,
+    deleted after: no session data or staging folder is made for it.
+    """
+    with tempfile.TemporaryDirectory(prefix="vibe-plugin-preview-") as scratch:
+        base = Path(scratch)
+        resolution = PluginResolver(
+            remote_dirs=[package],
+            data_root_base=base,
+            staging_root_base=base,
+            remote_data_root=base,
+        ).resolve()
+    # The resolver keeps the real path: a symlinked ``~/.vibe`` must match.
+    real = package.resolve()
+    return next(
+        (p for p in resolution.installed if p.descriptor.root.resolve() == real), None
+    )
+
+
+def _preview_contents(
+    package: Path, catalog: ResolvedConnectorCatalog | None
+) -> LocalPluginContents | None:
+    """What a preview copy brings, every read of its folder in one go."""
+    preview = _read_preview(package)
+    return None if preview is None else _contents(preview, catalog)
 
 
 def _remote_ref(
@@ -600,11 +1031,33 @@ def _remote_ref(
         sharing_scope=plugin.sharing_scope,
         error=remote.errors.get(plugin.id),
         pending=remote_plugin_pending(plugin.id),
+        progress=remote_plugin_progress(plugin.id),
+    )
+
+
+def _plugin_connectors(
+    plugin: InstalledPlugin, catalog: ResolvedConnectorCatalog | None
+) -> list[LocalPluginConnector]:
+    """The connectors its ``connectors.json`` on this machine needs."""
+    return _connectors(
+        [(definition.source_id, definition.tools) for definition in plugin.connectors],
+        catalog,
+    )
+
+
+def _listed_connectors(
+    connectors: Sequence[RemotePluginConnector],
+    catalog: ResolvedConnectorCatalog | None,
+) -> list[LocalPluginConnector]:
+    """The connectors its ``connectors.json`` needs, as le-chat read it."""
+    return _connectors(
+        [(connector.id, connector.tools) for connector in connectors], catalog
     )
 
 
 def _connectors(
-    plugin: InstalledPlugin, catalog: ResolvedConnectorCatalog | None
+    definitions: Sequence[tuple[str, Sequence[str]]],
+    catalog: ResolvedConnectorCatalog | None,
 ) -> list[LocalPluginConnector]:
     """Matched by alias, as a session matches them (``RegistryConnectorCatalog``)."""
     by_alias = (
@@ -614,14 +1067,14 @@ def _connectors(
     )
     return [
         LocalPluginConnector(
-            id=definition.source_id,
+            id=source_id,
             display_name=found.display_name if found is not None else None,
             connector_id=found.raw_id if found is not None else None,
             status=("unknown" if catalog is None else _connector_status(found)),
-            tools=list(definition.tools),
+            tools=list(tools),
         )
-        for definition in plugin.connectors
-        for found in (by_alias.get(definition.source_id),)
+        for source_id, tools in definitions
+        for found in (by_alias.get(source_id),)
     ]
 
 

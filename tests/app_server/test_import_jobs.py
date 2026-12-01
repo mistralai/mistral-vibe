@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
+import sys
 import threading
-from typing import Any, cast
+from typing import cast
 from uuid import UUID
 
 import pytest
@@ -27,10 +29,11 @@ from vibe.app_server._model import validate_wire
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._runtime import HarnessProcess, create_harness_server
 from vibe.app_server._session_backend_port import SessionBackendHost
+from vibe.app_server._session_hosts import NO_SESSION_HOSTS
 from vibe.app_server._unified_import_writer import UnifiedSessionImportWriter
 from vibe.app_server._vibe_projects import LocalProjectStoreFactory, VibeProjectService
 from vibe.app_server.client import AppServerClient
-from vibe.app_server.models import ImportHarness, ImportJobStatus
+from vibe.app_server.models import ImportHarness, ImportHarnessResult, ImportJobStatus
 from vibe.app_server.protocol import (
     ClientCapabilities,
     ClientInfo,
@@ -39,6 +42,8 @@ from vibe.app_server.protocol import (
     ImportJobStartResponse,
     ImportJobUpdatedParams,
     Notification,
+    ProjectLinksInspectedDirectory,
+    ProjectLinksResolveRootResponse,
     SessionOptions,
 )
 from vibe.app_server.server import AppServer
@@ -46,7 +51,13 @@ from vibe.app_server.session import AppServerSession
 from vibe.app_server.transport import memory_transport_pair
 from vibe.core.config import SessionLoggingConfig
 from vibe.core.config.harness_files import HarnessFilesManager
-from vibe.core.imports._harness_port import ImportDiscoverySummary, ImportProject
+from vibe.core.imports._harness_port import (
+    ImportDiscoverySummary,
+    ImportProject,
+    ImportRunResult,
+    ImportSkipReason,
+    SkippedImportSession,
+)
 from vibe.core.imports._session import VibeSessionPayload
 from vibe.core.imports.adapters.claude_project import ClaudeProjectSource
 from vibe.core.imports.adapters.claude_session import (
@@ -54,7 +65,6 @@ from vibe.core.imports.adapters.claude_session import (
     ClaudeSessionSummary,
     ClaudeTranscript,
 )
-from vibe.core.vibe_code_project import LocalProjectLink, VibeProjectsStore
 
 
 class BlockingImportRunner:
@@ -63,13 +73,14 @@ class BlockingImportRunner:
         self.release = asyncio.Event()
         self.cancelled = asyncio.Event()
 
-    async def run(self) -> None:
+    async def run(self) -> list[ImportHarnessResult]:
         self.started.set()
         try:
             await self.release.wait()
         except asyncio.CancelledError:
             self.cancelled.set()
             raise
+        return []
 
 
 class BlockingImportHarness:
@@ -79,8 +90,9 @@ class BlockingImportHarness:
     def discover(self) -> ImportDiscoverySummary:
         return ImportDiscoverySummary(project_count=0, session_count=0)
 
-    async def run(self) -> None:
+    async def run(self) -> ImportRunResult:
         await self._runner.run()
+        return ImportRunResult(imported_session_count=0, skipped_sessions=[])
 
 
 class ThreadRecordingImportHarness:
@@ -91,8 +103,8 @@ class ThreadRecordingImportHarness:
         self.discovery_thread_id = threading.get_ident()
         return ImportDiscoverySummary(project_count=1, session_count=2)
 
-    async def run(self) -> None:
-        pass
+    async def run(self) -> ImportRunResult:
+        return ImportRunResult(imported_session_count=0, skipped_sessions=[])
 
 
 class ThreadRecordingClaudeSessionSource(ClaudeSessionSource):
@@ -119,31 +131,26 @@ class RecordingProjectProvisioner:
 class RecordingProjectLinks:
     def __init__(
         self,
-        saved_links: dict[str, str] | None = None,
         failing_roots: set[str] | None = None,
         canonical_roots: dict[str, str] | None = None,
     ) -> None:
         self.calls: list[str] = []
-        self.saved_links = saved_links or {}
         self.failing_roots = failing_roots or set()
         self.canonical_roots = canonical_roots or {}
 
-    async def inspect_root(self, root_path: str) -> dict[str, Any]:
+    async def resolve_root(self, root_path: str) -> ProjectLinksResolveRootResponse:
         self.calls.append(root_path)
         if root_path in self.failing_roots:
             raise RuntimeError("project inspection failed")
-        project_id = self.saved_links.get(root_path)
-        # ProjectLinksController.inspect_root is the producer of this response shape.
-        return {
-            "eligible": True,
-            "root": {"directoryPath": self.canonical_roots.get(root_path, root_path)},
-            "savedLink": (
-                {"projectId": project_id, "projectName": "Linked"}
-                if project_id is not None
-                else None
+        directory_path = self.canonical_roots.get(root_path, root_path)
+        return ProjectLinksResolveRootResponse(
+            eligible=True,
+            root=ProjectLinksInspectedDirectory(
+                directory_path=directory_path,
+                directory_name=Path(directory_path).name,
+                git=None,
             ),
-            "staleLinkCleared": False,
-        }
+        )
 
 
 def _local_projects(store: LocalProjectStore) -> LocalProjectStoreFactory:
@@ -400,8 +407,7 @@ async def test_claude_runner_imports_every_session_from_existing_projects(
 
     async def build_writer() -> UnifiedSessionImportWriter:
         return UnifiedSessionImportWriter(
-            SessionLoggingConfig(enabled=True, save_dir=str(tmp_path / "sessions")),
-            LocalProjectStore(),
+            SessionLoggingConfig(enabled=True, save_dir=str(tmp_path / "sessions"))
         )
 
     provisioner = CanonicalizingProjectProvisioner(canonical_workspace)
@@ -498,12 +504,20 @@ async def test_claude_runner_skips_session_validation_failures(tmp_path: Path) -
     )
 
     # Do
-    await runner.run()
+    result = await runner.run()
 
     # Assert
     assert [session.source_session_id for session in writer.written] == [
         str(accepted_id)
     ]
+    assert result == ImportRunResult(
+        imported_session_count=1,
+        skipped_sessions=[
+            SkippedImportSession(
+                str(rejected_id), workspace, ImportSkipReason.UNREADABLE
+            )
+        ],
+    )
 
 
 @pytest.mark.asyncio
@@ -551,8 +565,23 @@ async def test_claude_runner_propagates_storage_failures(tmp_path: Path) -> None
     assert writer.written == []
 
 
+class ChangingClaudeSessionSource(ClaudeSessionSource):
+    def __init__(self, projects_path: Path, moved_to: Path) -> None:
+        super().__init__(projects_path)
+        self.moved_to = moved_to
+
+    def read(self, summary: ClaudeSessionSummary) -> ClaudeTranscript:
+        # As if Claude deleted or rewrote the transcript after discovery.
+        match str(summary.id):
+            case "11111111-1111-1111-1111-111111111111":
+                summary.path.unlink()
+            case "22222222-2222-2222-2222-222222222222":
+                summary.path.write_text(_user_row(self.moved_to) + "\n")
+        return super().read(summary)
+
+
 @pytest.mark.asyncio
-async def test_claude_runner_skips_an_invalid_transcript_and_continues(
+async def test_claude_runner_reports_transcripts_changed_during_the_import(
     tmp_path: Path,
 ) -> None:
     workspace = tmp_path / "workspace"
@@ -561,58 +590,87 @@ async def test_claude_runner_skips_an_invalid_transcript_and_continues(
     config_path.write_text(
         json.dumps({"projects": {str(workspace): {}}}), encoding="utf-8"
     )
-    invalid_session_id = UUID("11111111-1111-1111-1111-111111111111")
-    valid_session_id = UUID("22222222-2222-2222-2222-222222222222")
-    projects_path = tmp_path / ".claude" / "projects" / "workspace"
-    projects_path.mkdir(parents=True)
-    (projects_path / f"{invalid_session_id}.jsonl").write_text(
-        "not-json\n", encoding="utf-8"
-    )
-    (projects_path / f"{valid_session_id}.jsonl").write_text(
-        json.dumps({
-            "type": "user",
-            "cwd": str(workspace),
-            "message": {"role": "user", "content": "inspect"},
-        })
-        + "\n",
-        encoding="utf-8",
-    )
-
-    async def build_writer() -> UnifiedSessionImportWriter:
-        return UnifiedSessionImportWriter(
-            SessionLoggingConfig(enabled=True, save_dir=str(tmp_path / "sessions")),
-            LocalProjectStore(),
+    projects_path = tmp_path / ".claude" / "projects"
+    transcripts = projects_path / "workspace"
+    transcripts.mkdir(parents=True)
+    deleted_id = "11111111-1111-1111-1111-111111111111"
+    moved_id = "22222222-2222-2222-2222-222222222222"
+    kept_id = "33333333-3333-3333-3333-333333333333"
+    for session_id in (deleted_id, moved_id, kept_id):
+        (transcripts / f"{session_id}.jsonl").write_text(
+            _user_row(workspace) + "\n", encoding="utf-8"
         )
+    writer = RecordingSessionWriter()
+
+    async def build_writer() -> RecordingSessionWriter:
+        return writer
 
     runner = ClaudeImportService(
         ClaudeProjectSource(config_path),
-        ClaudeSessionSource(projects_path.parent),
+        ChangingClaudeSessionSource(projects_path, moved_to=tmp_path / "elsewhere"),
         RecordingProjectProvisioner(),
         build_writer,
     )
-    await runner.run()
 
-    session_root = tmp_path / "sessions" / "unified"
-    stores = [
-        UnifiedSessionStore(tmp_path / "sessions", path.name).load()
-        for path in session_root.iterdir()
-        if path.is_dir()
-    ]
-    assert len(stores) == 1
-    external_import = stores[0].runtime_state.session_metadata.external_import
-    assert external_import is not None
-    assert external_import.session_id == str(valid_session_id)
+    result = await runner.run()
+
+    assert [session.source_session_id for session in writer.written] == [kept_id]
+    assert result == ImportRunResult(
+        imported_session_count=1,
+        skipped_sessions=[
+            SkippedImportSession(deleted_id, workspace, ImportSkipReason.UNREADABLE),
+            SkippedImportSession(moved_id, workspace, ImportSkipReason.UNREADABLE),
+        ],
+    )
 
 
 @pytest.mark.asyncio
-async def test_claude_runner_stamps_imported_sessions_with_their_project(
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0,
+    reason="needs POSIX permissions that bind the user",
+)
+async def test_claude_runner_reports_a_session_in_an_inaccessible_folder(
     tmp_path: Path,
 ) -> None:
-    await _claude_importer(tmp_path, local_projects=LocalProjectStore()).run()
+    locked = tmp_path / "locked"
+    (locked / "repo").mkdir(parents=True)
+    config_path = tmp_path / ".claude.json"
+    config_path.write_text(
+        json.dumps({"projects": {str(locked / "repo"): {}}}), encoding="utf-8"
+    )
+    projects_path = tmp_path / ".claude" / "projects"
+    transcripts = projects_path / "repo"
+    transcripts.mkdir(parents=True)
+    session_id = "11111111-1111-1111-1111-111111111111"
+    (transcripts / f"{session_id}.jsonl").write_text(
+        _user_row(locked / "repo") + "\n", encoding="utf-8"
+    )
 
-    metadata = json.loads(_imported_meta(tmp_path).read_text(encoding="utf-8"))
-    assert metadata["project"] == {"kind": "cloud", "id": "project-id"}
-    assert metadata["environment"]["working_directory"] == str(tmp_path / "workspace")
+    async def build_writer() -> RecordingSessionWriter:
+        return RecordingSessionWriter()
+
+    runner = ClaudeImportService(
+        ClaudeProjectSource(config_path),
+        ClaudeSessionSource(projects_path),
+        RecordingProjectProvisioner(),
+        build_writer,
+    )
+    locked.chmod(0)
+    try:
+        summary = runner.discover()
+        result = await runner.run()
+    finally:
+        locked.chmod(0o700)
+
+    assert summary == ImportDiscoverySummary(project_count=0, session_count=0)
+    assert result == ImportRunResult(
+        imported_session_count=0,
+        skipped_sessions=[
+            SkippedImportSession(
+                session_id, locked / "repo", ImportSkipReason.FOLDER_MISSING
+            )
+        ],
+    )
 
 
 @pytest.mark.asyncio
@@ -621,27 +679,27 @@ async def test_claude_runner_stamps_an_unlinked_folder_with_a_new_local_project(
 ) -> None:
     store = LocalProjectStore()
 
-    await _claude_importer(tmp_path, local_projects=store, linked_project_id=None).run()
+    await _claude_importer(tmp_path, local_projects=store).run()
 
     [local] = store.list_projects()
     metadata = json.loads(_imported_meta(tmp_path).read_text(encoding="utf-8"))
     assert metadata["project"] == {"kind": "local", "id": local.id}
+    assert metadata["environment"]["working_directory"] == str(tmp_path / "workspace")
 
 
 @pytest.mark.asyncio
 async def test_claude_runner_stamps_the_local_project_backed_by_the_import_project(
     tmp_path: Path, config_dir: Path
 ) -> None:
-    # The link provisioning saves; the store imports it as a backed local project.
-    (tmp_path / "workspace").mkdir()
-    VibeProjectsStore(config_dir / "projects.toml").upsert_project_link(
-        LocalProjectLink(
-            directory_path=tmp_path / "workspace",
-            project_id="project-id",
-            project_name="Workspace",
-        )
-    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
     store = LocalProjectStore(config_dir / "local_projects.toml")
+    store.link_cloud(
+        root_path=workspace.resolve(),
+        cloud_project_id="project-id",
+        name="Workspace",
+        owner=None,
+    )
 
     await _claude_importer(tmp_path, local_projects=store).run()
 
@@ -668,10 +726,7 @@ async def test_claude_runner_rerun_leaves_an_imported_sessions_metadata_alone(
 
 
 def _claude_importer(
-    tmp_path: Path,
-    *,
-    local_projects: LocalProjectStore,
-    linked_project_id: str | None = "project-id",
+    tmp_path: Path, *, local_projects: LocalProjectStore
 ) -> ClaudeImportService:
     workspace = tmp_path / "workspace"
     workspace.mkdir(exist_ok=True)
@@ -693,20 +748,14 @@ def _claude_importer(
 
     async def build_writer() -> UnifiedSessionImportWriter:
         return UnifiedSessionImportWriter(
-            SessionLoggingConfig(enabled=True, save_dir=str(tmp_path / "sessions")),
-            local_projects,
+            SessionLoggingConfig(enabled=True, save_dir=str(tmp_path / "sessions"))
         )
 
     return ClaudeImportService(
         ClaudeProjectSource(config_path),
         ClaudeSessionSource(projects_path.parent),
         VibeProjectService(
-            RecordingProjectLinks(
-                {str(workspace): linked_project_id}
-                if linked_project_id is not None
-                else None
-            ),
-            local_projects=_local_projects(local_projects),
+            RecordingProjectLinks(), local_projects=_local_projects(local_projects)
         ),
         build_writer,
     )
@@ -717,6 +766,112 @@ def _imported_meta(tmp_path: Path) -> Path:
         path for path in (tmp_path / "sessions" / "unified").iterdir() if path.is_dir()
     ]
     return session_dir / "meta.json"
+
+
+def _user_row(cwd: Path, content: str = "inspect") -> str:
+    return json.dumps({
+        "type": "user",
+        "cwd": str(cwd),
+        "message": {"role": "user", "content": content},
+    })
+
+
+@pytest.mark.asyncio
+async def test_claude_import_imports_every_discovered_session_and_reports_skipped_ones(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    unlisted = tmp_path / "unlisted"
+    unlisted.mkdir()
+    deleted = tmp_path / "deleted-worktree"
+    config_path = tmp_path / ".claude.json"
+    config_path.write_text(
+        json.dumps({"projects": {str(workspace): {}, str(deleted): {}}}),
+        encoding="utf-8",
+    )
+    projects_path = tmp_path / ".claude" / "projects"
+    transcripts = projects_path / "encoded"
+    transcripts.mkdir(parents=True)
+    plain_id = "11111111-1111-1111-1111-111111111111"
+    damaged_id = "22222222-2222-2222-2222-222222222222"
+    unlisted_id = "33333333-3333-3333-3333-333333333333"
+    deleted_id = "44444444-4444-4444-4444-444444444444"
+    (transcripts / f"{plain_id}.jsonl").write_text(
+        _user_row(workspace) + "\n", encoding="utf-8"
+    )
+    (transcripts / f"{damaged_id}.jsonl").write_bytes(
+        b"\n".join([
+            json.dumps({"type": "summary", "summary": "earlier"}).encode(),
+            json.dumps({"type": "system", "cwd": str(unlisted)}).encode(),
+            b"",
+            b"\xff\xfe not utf-8",
+            _user_row(workspace, "still here").encode(),
+            b'{"type": "assistant", "cwd": "trunc',
+        ])
+    )
+    (transcripts / f"{unlisted_id}.jsonl").write_text(
+        _user_row(unlisted) + "\n", encoding="utf-8"
+    )
+    (transcripts / f"{deleted_id}.jsonl").write_text(
+        _user_row(deleted) + "\n", encoding="utf-8"
+    )
+    (transcripts / "55555555-5555-5555-5555-555555555555.jsonl").write_text(
+        json.dumps({"type": "summary", "summary": "no conversation"}) + "\n",
+        encoding="utf-8",
+    )
+    writer = RecordingSessionWriter()
+
+    async def build_writer() -> RecordingSessionWriter:
+        return writer
+
+    imports = ImportsService({
+        ImportHarness.CLAUDE: ClaudeImportService(
+            ClaudeProjectSource(config_path),
+            ClaudeSessionSource(projects_path),
+            RecordingProjectProvisioner(),
+            build_writer,
+        )
+    })
+    completed = asyncio.Event()
+
+    async def record_update(_method: str, params: object) -> None:
+        if (
+            isinstance(params, ImportJobUpdatedParams)
+            and params.job is not None
+            and params.job.status is ImportJobStatus.COMPLETED
+        ):
+            completed.set()
+
+    discovered = validate_wire(
+        ImportDiscoveryResponse, (await imports.discover()).response
+    )
+    start = await imports.start([ImportHarness.CLAUDE], notify=record_update)
+    assert start.after_response is not None
+    start.after_response()
+    await asyncio.wait_for(completed.wait(), timeout=5)
+    snapshot = (await imports.read(after_event_id=0, wait_ms=0)).response
+    await imports.close()
+
+    assert discovered.model_dump(mode="json", by_alias=True)["harnesses"] == [
+        {"harness": "claude", "projectCount": 2, "sessionCount": 3}
+    ]
+    assert {
+        session.source_session_id: session.source_cwd for session in writer.written
+    } == {plain_id: workspace, damaged_id: workspace, unlisted_id: unlisted}
+    assert snapshot.model_dump(mode="json", by_alias=True)["job"]["results"] == [
+        {
+            "harness": "claude",
+            "importedSessionCount": 3,
+            "skippedSessions": [
+                {
+                    "sourceSessionId": deleted_id,
+                    "sourceCwd": str(deleted),
+                    "reason": "folder_missing",
+                }
+            ],
+        }
+    ]
 
 
 @pytest.mark.asyncio
@@ -736,13 +891,18 @@ async def test_app_server_discovers_claude_projects_and_their_sessions(
     projects_path.mkdir(parents=True)
     transcript_path = projects_path / f"{session_id}.jsonl"
     transcript_path.write_text(
-        json.dumps({"cwd": str(workspace)}) + "\n", encoding="utf-8"
+        json.dumps({
+            "type": "user",
+            "cwd": str(workspace),
+            "message": {"role": "user", "content": "inspect"},
+        })
+        + "\n",
+        encoding="utf-8",
     )
 
     async def build_writer() -> UnifiedSessionImportWriter:
         return UnifiedSessionImportWriter(
-            SessionLoggingConfig(enabled=True, save_dir=str(tmp_path / "sessions")),
-            LocalProjectStore(),
+            SessionLoggingConfig(enabled=True, save_dir=str(tmp_path / "sessions"))
         )
 
     _, transport = memory_transport_pair()
@@ -766,6 +926,7 @@ async def test_app_server_discovers_claude_projects_and_their_sessions(
             experiments=process_services.experiments,
             model_catalog=process_services.model_catalog,
         ),
+        session_hosts=NO_SESSION_HOSTS,
     )
 
     dispatched = await server._dispatch_request("imports/discover", {})
@@ -777,19 +938,22 @@ async def test_app_server_discovers_claude_projects_and_their_sessions(
 
 
 @pytest.mark.asyncio
-async def test_vibe_project_service_reuses_saved_links() -> None:
-    """*Prepare*: One linked source project whose link resolves to a canonical root.
+async def test_vibe_project_service_reuses_the_backed_project_holding_the_root(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """*Prepare*: A source folder resolving to a root a backed local project holds.
     *Do*: Resolve the import projects.
-    *Assert*: The project keeps its source root and uses the linked project.
+    *Assert*: The project keeps its source root and goes by the store id, never the cloud id.
     """
     # Prepare
-    project_links = RecordingProjectLinks(
-        saved_links={"/workspace/one": "project-one"},
-        canonical_roots={"/workspace/one": "/repos/one"},
+    root = tmp_path / "repos" / "one"
+    root.mkdir(parents=True)
+    store = LocalProjectStore(config_dir / "local_projects.toml")
+    backed = store.link_cloud(
+        root_path=root, cloud_project_id="cloud-one", name="One", owner=None
     )
-    service = VibeProjectService(
-        project_links, local_projects=_local_projects(LocalProjectStore())
-    )
+    project_links = RecordingProjectLinks(canonical_roots={"/workspace/one": str(root)})
+    service = VibeProjectService(project_links, local_projects=_local_projects(store))
     projects = [ImportProject(name="One", cwd=Path("/workspace/one"))]
 
     # Do
@@ -800,9 +964,9 @@ async def test_vibe_project_service_reuses_saved_links() -> None:
     assert resolved == [
         ImportProject(
             name="One",
-            cwd=Path("/repos/one"),
+            cwd=root,
             source_cwd=Path("/workspace/one"),
-            project_id="project-one",
+            project_id=backed.id,
         )
     ]
 

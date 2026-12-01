@@ -1,4 +1,4 @@
-//! Accepted composer mentions (`/skill`, `@file`, images, long pastes): colored and atomic.
+//! Accepted composer mentions (`/skill`, `@file`, `@plugin`, images, long pastes): colored and atomic.
 
 use std::sync::Arc;
 
@@ -8,12 +8,14 @@ use crate::utils::text_diff::changed_range_from;
 /// Bound on tracked mentions; later accepted completions stay ordinary text.
 pub const MAX_MENTIONS: usize = 256;
 
-/// One mention's byte span, plus the pasted text a collapsed paste stands for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One mention's byte span, plus the pasted text a collapsed paste stands for
+/// or the plugin a `@plugin` chip names.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Mention {
     pub start: usize,
     pub end: usize,
     pub paste: Option<Arc<str>>,
+    pub plugin: Option<Arc<str>>,
 }
 
 /// Accepted mentions, valid for the composer text they were last reconciled
@@ -72,6 +74,20 @@ impl Mentions {
     /// Track `start..end` of `input` as an accepted mention, standing for
     /// `paste` when it collapses a long paste.
     pub fn add(&mut self, input: &str, start: usize, end: usize, paste: Option<Arc<str>>) {
+        self.insert(
+            input,
+            Mention {
+                start,
+                end,
+                paste,
+                plugin: None,
+            },
+        );
+    }
+
+    /// Track `mention` in `input`, unless its span is broken.
+    pub fn insert(&mut self, input: &str, mention: Mention) {
+        let (start, end) = (mention.start, mention.end);
         self.sync(input);
         if start >= end || !delimited(input, start, end) {
             return;
@@ -82,7 +98,7 @@ impl Mentions {
             return;
         }
         let at = self.spans.partition_point(|mention| mention.start < start);
-        self.spans.insert(at, Mention { start, end, paste });
+        self.spans.insert(at, mention);
     }
 
     /// Replace the spans, as captured for `input` by an edit checkpoint.

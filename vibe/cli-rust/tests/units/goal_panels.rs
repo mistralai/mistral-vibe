@@ -1,18 +1,15 @@
 //! `/goal` panels in short terminals, stale-goal guards, and the resume prompt's digits.
 
-use std::sync::Arc;
-use std::time::Duration;
-
 use crossterm::event::KeyCode;
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
 use vibe_rs::app::App;
 use vibe_rs::feedback::Message;
 use vibe_rs::goal::{self, EditForm, Panel};
-use vibe_rs::server::{Client, PublicGoal};
+use vibe_rs::server::PublicGoal;
 use vibe_rs::vim::{Mode, Vim};
 
-use crate::support::{key, press, render, send_key};
+use crate::support::wired::Wired;
+use crate::support::{key, press, render, send_key, stub};
 
 fn goal_with(goal_id: &str, objective: &str) -> PublicGoal {
     serde_json::from_value(json!({
@@ -32,7 +29,7 @@ fn long_goal() -> PublicGoal {
 
 fn panels() -> Vec<Panel> {
     let confirm = |app: &mut App| {
-        goal::command(app, &Arc::new(Client::stub()), "clear");
+        goal::command(app, &stub(), "clear");
         app.goal.panel.take().expect("the clear confirmation")
     };
     let mut app = App::default();
@@ -61,29 +58,19 @@ fn goal_panels_render_in_short_and_narrow_terminals() {
     }
 }
 
-async fn next_request(frames: &mut mpsc::UnboundedReceiver<Value>) -> Value {
-    tokio::time::timeout(Duration::from_secs(5), frames.recv())
-        .await
-        .expect("a request is sent")
-        .expect("the stub answers")
-}
-
-fn session_app() -> App {
-    let mut app = App::default();
+fn in_session(app: &mut App) {
     app.set_session_id("s".to_owned());
     app.goal.goal = Some(goal_with("goal-a", "A"));
-    app
 }
 
 #[tokio::test]
 async fn an_edit_saves_only_onto_the_goal_it_opened_on() {
-    let (client, mut frames) = Client::stub_answering();
-    let client = Arc::new(client);
-    let mut app = session_app();
-    goal::command(&mut app, &client, "edit");
-    app.goal.goal = Some(goal_with("goal-b", "B"));
-    goal::handle_key(&mut app, &client, key(KeyCode::Enter));
-    let request = next_request(&mut frames).await;
+    let mut wired = Wired::ready();
+    in_session(&mut wired.app);
+    goal::command(&mut wired.app, &wired.client, "edit");
+    wired.app.goal.goal = Some(goal_with("goal-b", "B"));
+    goal::handle_key(&mut wired.app, &wired.client, key(KeyCode::Enter));
+    let request = wired.next_frame().await;
     assert_eq!(request["method"], "goal/set");
     assert_eq!(request["params"]["expectedGoalId"], "goal-a");
     assert_eq!(request["params"]["expectedRevision"], 1);
@@ -91,13 +78,12 @@ async fn an_edit_saves_only_onto_the_goal_it_opened_on() {
 
 #[tokio::test]
 async fn a_clear_confirmation_clears_only_the_goal_it_opened_on() {
-    let (client, mut frames) = Client::stub_answering();
-    let client = Arc::new(client);
-    let mut app = session_app();
-    goal::command(&mut app, &client, "clear");
-    app.goal.goal = Some(goal_with("goal-b", "B"));
-    goal::handle_key(&mut app, &client, key(KeyCode::Enter));
-    let request = next_request(&mut frames).await;
+    let mut wired = Wired::ready();
+    in_session(&mut wired.app);
+    goal::command(&mut wired.app, &wired.client, "clear");
+    wired.app.goal.goal = Some(goal_with("goal-b", "B"));
+    goal::handle_key(&mut wired.app, &wired.client, key(KeyCode::Enter));
+    let request = wired.next_frame().await;
     assert_eq!(request["method"], "goal/clear");
     assert_eq!(request["params"]["expectedGoalId"], "goal-a");
 }
@@ -135,8 +121,9 @@ fn a_digit_rates_the_turn_before_it_answers_the_resume_prompt() {
 
 #[tokio::test]
 async fn shift_tab_in_the_edit_form_switches_the_field_not_the_policy() {
-    let client = Arc::new(Client::stub());
-    let mut app = session_app();
+    let client = stub();
+    let mut app = App::default();
+    in_session(&mut app);
     let policies: Vec<Value> = ["ask", "accept-edits"]
         .iter()
         .map(|name| json!({"name": name, "displayName": name}))

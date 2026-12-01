@@ -1,0 +1,49 @@
+[
+ {
+  "method": "hooks/list",
+  "params": {
+   "cwd": "<cwd>"
+  }
+ },
+ {
+  "method": "telemetry/record",
+  "params": {
+   "correlateLastRequest": false,
+   "name": "vibe.slash_command_used",
+   "properties": {
+    "command": "hooks",
+    "command_type": "builtin"
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "hooks/save",
+  "params": {
+   "cwd": "<cwd>",
+   "expectedVersion": "v1",
+   "hook": {
+    "command": "echo hi",
+    "match": "startup",
+    "name": "ping",
+    "strict": false,
+    "type": "session_start"
+   },
+   "path": "/home/user/.vibe/hooks.toml"
+  }
+ },
+ {
+  "method": "telemetry/record",
+  "params": {
+   "correlateLastRequest": false,
+   "name": "vibe.hook.updated",
+   "properties": {
+    "action": "create",
+    "hook_type": "session_start",
+    "scope": "user",
+    "status": "success"
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ }
+]

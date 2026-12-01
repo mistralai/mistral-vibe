@@ -6,6 +6,8 @@ use vibe_rs::image_placeholders::{
 use vibe_rs::message_queue::merge_edit_images;
 use vibe_rs::server::{ImageAttachment, ImageSource, PreparedPrompt};
 
+use crate::common::entries::user;
+
 fn file(path: &str, alias: &str) -> ImageAttachment {
     ImageAttachment {
         source: ImageSource::File { path: path.into() },
@@ -166,12 +168,7 @@ fn labels_and_image_mentions_are_read_in_order() {
 #[test]
 fn a_resumed_conversation_numbers_new_pastes_past_its_placeholders() {
     let mut transcript = vibe_rs::transcript::Transcript::default();
-    transcript.add(&serde_json::json!({"entry": {
-        "id": "u0",
-        "type": "message",
-        "role": "user",
-        "content": [{"type": "text", "text": "compare [Image #1] and [Image #3]"}],
-    }}));
+    transcript.add(&user("u0", "compare [Image #1] and [Image #3]").wrapped());
     let mut images = PastedImages::default();
 
     let used = transcript.highest_image_label();

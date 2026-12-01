@@ -11,7 +11,10 @@ from typing import Any, Literal, cast
 
 import pytest
 
+from vibe.app_server._listed_rows import ListedRows
 from vibe.app_server._process_services import ProcessServices
+from vibe.app_server._session_hosts import NO_SESSION_HOSTS
+from vibe.app_server._session_lease_poll import SharedSessionLeases
 
 pytest.importorskip("mistralai_vibe_local_harness.session_protocol")
 vibe_runtime = pytest.importorskip("mistralai_vibe_local_harness.vibe")
@@ -452,7 +455,11 @@ async def _process_host(
         return context
 
     return adapt_harness_host(
-        vibe_runtime.create_harness_host(), build_context
+        vibe_runtime.create_harness_host(),
+        build_context,
+        session_hosts=NO_SESSION_HOSTS,
+        session_leases=SharedSessionLeases(),
+        listed_rows=ListedRows(),
     ), storage_root
 
 

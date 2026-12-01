@@ -222,6 +222,80 @@ fn does_not_run_post_tool_hook_when_programmatic_tool_approval_is_rejected() {
     );
 }
 
+/// *Prepare*: A program's call waits for approval.
+/// *Do*: Reject it with a reason.
+/// *Assert*: The program's `ToolError.message` is the reason; the code stays
+/// `permission_denied`.
+#[test]
+fn rejected_programmatic_approval_reason_reaches_the_tool_error() {
+    let turn_id = "turn-rejected-programmatic-approval-reason";
+    let call_id = "program-rejected-approval-reason";
+    let source = "async function main() { try { await tools.file_system.read_file({ path: 'secrets.txt' }); return 'unexpected'; } catch (error) { return { code: error.code, reason: error.message }; } }";
+    const REASON: &str = "Smart Approve judged this read risky.";
+    let mut config_value = serde_json::to_value(config()).unwrap();
+    config_value["capabilities"]["hook_bindings"] = json!([{
+        "id": "observe-read-result",
+        "point": "post_tool_call",
+        "order": 0,
+        "selector": {"type": "always"},
+    }]);
+    config_value["settings"]["tools"]["permissions"] = json!({
+        "rules": [{
+            "tools": ["file_system.read_file"],
+            "decision": "ask",
+            "allowlist": [],
+            "denylist": [],
+            "sensitive": [],
+        }],
+        "default": "allow",
+    });
+    let harness_config = serde_json::from_value(config_value).expect("permission policy is valid");
+    let mut runtime = SynchronousRuntime::new(harness_config);
+    let first_completion = runtime.start_turn(turn_id, "Read the secret file if permitted.");
+    let operation_id = format!("{}:tool:0", typescript_execution_id(3, call_id, 0));
+    let approval = runtime
+        .complete_with_typescript_program(
+            turn_id,
+            &first_completion,
+            call_id,
+            source,
+            [expected_approval(&operation_id)],
+        )
+        .only_action();
+    let denial = json!({
+        "code": "permission_denied",
+        "reason": REASON,
+    });
+    let model_denial = denial.to_string();
+    let outer_result = run_typescript_success(denial);
+
+    let next_completion = runtime
+        .apply(
+            reject_with_reason(&approval, REASON),
+            running(turn_id)
+                .dispatch(llm_call(1))
+                .observe(programmatic_permission_result_committed(
+                    turn_id,
+                    call_id,
+                    0,
+                    0,
+                    "secrets.txt",
+                    permission_failure(REASON),
+                ))
+                .observe(tool_execution_finished(turn_id, call_id, outer_result)),
+        )
+        .only_action();
+
+    runtime.assert_last_model_message_update(
+        &next_completion,
+        "append",
+        &[
+            model_assistant_typescript(call_id, source),
+            model_tool_text(call_id, "run_typescript", &model_denial),
+        ],
+    );
+}
+
 #[test]
 fn does_not_run_post_tool_hook_when_programmatic_tool_approval_times_out() {
     let turn_id = "turn-timed-out-programmatic-approval";

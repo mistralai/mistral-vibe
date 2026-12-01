@@ -199,6 +199,10 @@ def probe_cli_oidc() -> SourceProbe:
 def _auth_kind(provider: ProviderConfig) -> ProviderAuthKind:
     if provider.uses_vertex:
         return ProviderAuthKind.GOOGLE_ADC
+    if provider.uses_credential_command:
+        return ProviderAuthKind.CREDENTIAL_COMMAND
+    if provider.uses_bedrock and not provider.api_key_env_var:
+        return ProviderAuthKind.AWS_ENVIRONMENT
     if not provider.api_key_env_var:
         return ProviderAuthKind.NONE
     return ProviderAuthKind.API_KEY
@@ -348,7 +352,9 @@ def build_provider_auth_view(
     one that was probed. ``_probe_provider_sources`` returns them in the
     shape this expects.
     """
-    kind = _auth_kind(provider)
+    kind = (
+        ProviderAuthKind.API_KEY if cli_oidc_probe is not None else _auth_kind(provider)
+    )
     env_var = provider.api_key_env_var
 
     # The environment credential is redacted for every kind: an ADC provider
@@ -439,14 +445,19 @@ def _run_probe(
         permits.release()
 
 
-async def read_provider_auth(config: VibeConfigSchema) -> ProviderAuthView:
+async def read_provider_auth(
+    config: VibeConfigSchema, *, uses_cli_oidc: bool | None = None
+) -> ProviderAuthView:
     """The ``/status`` snapshot: source inspection off the event loop, no network."""
     model = config.get_active_model()
     provider = config.get_provider_for_model(model)
-    if _auth_kind(provider) is not ProviderAuthKind.API_KEY:
+    if (
+        _auth_kind(provider) is not ProviderAuthKind.API_KEY
+        and uses_cli_oidc is not True
+    ):
         return build_provider_auth_view(model, provider, environ=os.environ)
     env_file_probe, keyring_probe, cli_oidc_probe = await _probe_provider_sources(
-        provider.api_key_env_var
+        provider.api_key_env_var, uses_cli_oidc=uses_cli_oidc
     )
     return build_provider_auth_view(
         model,
@@ -460,13 +471,16 @@ async def read_provider_auth(config: VibeConfigSchema) -> ProviderAuthView:
 
 
 async def active_credential_source(
-    provider: ProviderConfig,
+    provider: ProviderConfig, *, uses_cli_oidc: bool | None = None
 ) -> ProviderCredentialSourceKind | None:
     """The source ``provider``'s next model call would send, as ``/status`` reports it."""
-    if _auth_kind(provider) is not ProviderAuthKind.API_KEY:
+    if (
+        _auth_kind(provider) is not ProviderAuthKind.API_KEY
+        and uses_cli_oidc is not True
+    ):
         return None
     env_file_probe, keyring_probe, cli_oidc_probe = await _probe_provider_sources(
-        provider.api_key_env_var
+        provider.api_key_env_var, uses_cli_oidc=uses_cli_oidc
     )
     sources = _sources(
         env_var=provider.api_key_env_var,
@@ -481,14 +495,22 @@ async def active_credential_source(
 
 
 async def _probe_provider_sources(
-    env_var: str,
+    env_var: str, *, uses_cli_oidc: bool | None = None
 ) -> tuple[SourceProbe, SourceProbe, SourceProbe | None]:
     """The ``.env``, keyring, and CLI OIDC probes for ``env_var``.
 
     Where the CLI OIDC sign-in replaces the API key, only the sign-in is
     inspected: resolution reads no API-key source then, so none is touched.
+    When ``uses_cli_oidc`` is passed (from a connection's bound mechanism),
+    it decides instead of global state so concurrent setup or flag changes
+    cannot make ``/status`` disagree with what the connection actually sends.
     """
-    if uses_cli_oidc_credential(env_var):
+    cli_oidc = (
+        uses_cli_oidc
+        if uses_cli_oidc is not None
+        else uses_cli_oidc_credential(env_var)
+    )
+    if cli_oidc:
         cli_oidc_probe = await _probe_with_deadline(probe_cli_oidc)
         return _EMPTY_PROBE, _EMPTY_PROBE, cli_oidc_probe
     env_file_probe, keyring_probe = await asyncio.gather(

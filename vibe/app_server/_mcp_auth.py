@@ -400,7 +400,10 @@ class MCPAuthenticationService(MCPAuthorizationProvider):
             raise OAuthFlowError("Interactive MCP OAuth login is required")
 
         provider = build_oauth_provider(
-            server, redirect_handler=reject_redirect, callback_handler=reject_callback
+            server,
+            redirect_handler=reject_redirect,
+            callback_handler=reject_callback,
+            interactive=False,
         )
         try:
             async with VibeAsyncHTTPClient(

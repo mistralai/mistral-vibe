@@ -1,0 +1,231 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable, Sequence
+from pathlib import Path
+import secrets
+import time
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict
+
+from vibe.core.subscriptions import LedgerEntry, LedgerOutcome, Subscription
+from vibe.utils.io import atomic_replace, file_write_lock, read_safe_async
+
+__all__ = [
+    "MAX_LEDGER_ENTRIES",
+    "SUBSCRIPTIONS_FILE",
+    "SessionSubscriptions",
+    "SubscriptionStoreError",
+    "read_stored_subscriptions",
+]
+
+SUBSCRIPTIONS_FILE = "subscriptions.json"
+MAX_LEDGER_ENTRIES = 500
+
+
+class SubscriptionStoreError(RuntimeError):
+    pass
+
+
+class _StoredSubscriptionsV1(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    format: Literal["vibe.subscriptions/v1"] = "vibe.subscriptions/v1"
+    subscriptions: list[Subscription]
+
+
+def read_stored_subscriptions(path: Path) -> list[Subscription]:
+    """Best-effort read for callers that do not own the session's store: a
+    missing or corrupt file yields no subscriptions.
+    """
+    try:
+        if not path.exists():
+            return []
+        stored = _StoredSubscriptionsV1.model_validate_json(path.read_text())
+    except Exception:
+        return []
+    return [subscription.model_copy(deep=True) for subscription in stored.subscriptions]
+
+
+def _pruned(
+    ledger: dict[str, LedgerEntry], recorded: str, live: Callable[[str], bool] | None
+) -> dict[str, LedgerEntry]:
+    """Drop the keys that can no longer come back as events.
+
+    Age is no guide: the oldest entries are the longest-open problems, and a
+    dropped key that is still live would wake the session again. The size cap
+    is a safety net for a ledger recorded without a read (``live`` is
+    ``None``); it never drops a live key.
+    """
+    kept = {
+        key: entry
+        for key, entry in ledger.items()
+        if key == recorded or live is None or live(key)
+    }
+    excess = len(kept) - MAX_LEDGER_ENTRIES
+    if live is not None or excess <= 0:
+        return kept
+    oldest = sorted(
+        (key for key in kept if key != recorded), key=lambda key: kept[key].at
+    )
+    for key in oldest[:excess]:
+        del kept[key]
+    return kept
+
+
+def _forked(subscription: Subscription) -> Subscription:
+    update: dict[str, object] = {"enabled": False, "budget_used": 0}
+    if subscription.state == "paused":
+        update |= {"state": "active", "pause_reason": None}
+    return subscription.model_copy(update=update)
+
+
+class SessionSubscriptions:
+    def __init__(self, path: Path, *, persistent: Callable[[], bool]) -> None:
+        self._path = path
+        self._persistent = persistent
+        self._subscriptions: list[Subscription] = []
+        self._lock = asyncio.Lock()
+        self._loaded = False
+
+    async def restore(self) -> None:
+        if not self._path.exists():
+            async with self._lock:
+                self._loaded = True
+            return
+        try:
+            raw = (await read_safe_async(self._path, raise_on_error=True)).text
+            stored = _StoredSubscriptionsV1.model_validate_json(raw)
+        except Exception as exc:
+            raise SubscriptionStoreError(
+                f"Failed to read subscriptions at {self._path}: {exc}"
+            ) from exc
+        async with self._lock:
+            self._subscriptions = [
+                subscription.model_copy(deep=True)
+                for subscription in stored.subscriptions
+            ]
+            self._loaded = True
+
+    async def quarantine_corrupt_store(self) -> Path:
+        async with self._lock:
+            quarantine_path = self._path.with_name(
+                f"{self._path.stem}.corrupt-{secrets.token_hex(4)}{self._path.suffix}"
+            )
+            try:
+                async with file_write_lock(self._path):
+                    await asyncio.to_thread(self._path.replace, quarantine_path)
+            except Exception as exc:
+                raise SubscriptionStoreError(
+                    f"Failed to preserve corrupt subscriptions at {self._path}: {exc}"
+                ) from exc
+            self._subscriptions = []
+            self._loaded = True
+            return quarantine_path
+
+    async def replace(self, subscriptions: Sequence[Subscription]) -> None:
+        async with self._lock:
+            await self._commit(subscriptions)
+
+    def snapshot(self) -> list[Subscription]:
+        # Every mutation replaces the list wholesale on the event loop, so a
+        # synchronous read never sees a half-applied update.
+        return [
+            subscription.model_copy(deep=True) for subscription in self._subscriptions
+        ]
+
+    async def upsert(self, subscription: Subscription) -> Subscription:
+        async with self._lock:
+            replaced = False
+            subscriptions: list[Subscription] = []
+            for item in self._subscriptions:
+                if item.id == subscription.id:
+                    subscriptions.append(subscription)
+                    replaced = True
+                else:
+                    subscriptions.append(item)
+            if not replaced:
+                subscriptions.append(subscription)
+            await self._commit(subscriptions)
+            return subscription.model_copy(deep=True)
+
+    async def record(
+        self,
+        subscription_id: str,
+        dedupe_key: str,
+        outcome: LedgerOutcome,
+        *,
+        live: Callable[[str], bool] | None = None,
+        now: float | None = None,
+    ) -> Subscription | None:
+        """Note what was done with an event; a delivery spends the budget.
+
+        ``live`` tells, from the read the event came from, which ledger keys
+        may still come back (``Source.is_live``); the others are dropped.
+        """
+        async with self._lock:
+            subscription = next(
+                (item for item in self._subscriptions if item.id == subscription_id),
+                None,
+            )
+            if subscription is None:
+                return None
+            entry = LedgerEntry(
+                outcome=outcome, at=now if now is not None else time.time()
+            )
+            recorded = subscription.model_copy(
+                update={
+                    "ledger": _pruned(
+                        {**subscription.ledger, dedupe_key: entry}, dedupe_key, live
+                    ),
+                    "budget_used": subscription.budget_used
+                    + (1 if outcome == "delivered" else 0),
+                },
+                deep=True,
+            )
+            await self._commit([
+                recorded if item.id == subscription_id else item
+                for item in self._subscriptions
+            ])
+            return recorded.model_copy(deep=True)
+
+    async def copy_from_fork(self, parent_path: Path) -> None:
+        """Start a fork with its parent's subscriptions, disabled: the parent
+        keeps answering for the PR until the user turns the fork's on. The
+        fork is a new session: the parent's wake budget and pauses stay with
+        the parent.
+        """
+        await self.replace([
+            _forked(subscription)
+            for subscription in read_stored_subscriptions(parent_path)
+        ])
+
+    async def persist(self) -> None:
+        async with self._lock:
+            if self._loaded:
+                await self._persist(
+                    _StoredSubscriptionsV1(subscriptions=self._subscriptions)
+                )
+
+    async def _commit(self, subscriptions: Sequence[Subscription]) -> None:
+        candidate = _StoredSubscriptionsV1(subscriptions=list(subscriptions))
+        await self._persist(candidate)
+        self._subscriptions = candidate.subscriptions
+        self._loaded = True
+
+    async def _persist(self, stored: _StoredSubscriptionsV1) -> None:
+        if not self._persistent():
+            return
+        try:
+            self._path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            # Ledger keys and comment URLs describe private repositories: the
+            # file is created owner-only; an existing file keeps its mode.
+            self._path.touch(mode=0o600, exist_ok=True)
+            payload = stored.model_dump_json(indent=2, exclude_none=True) + "\n"
+            async with file_write_lock(self._path):
+                await atomic_replace(self._path, payload)
+        except Exception as exc:
+            raise SubscriptionStoreError(
+                f"Failed to persist subscriptions at {self._path}: {exc}"
+            ) from exc

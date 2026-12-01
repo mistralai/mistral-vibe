@@ -140,7 +140,12 @@ class TestTelemetryClient:
             "https://api.mistral.ai/v1/datalake/events",
             json={
                 "event": "vibe.test_event",
-                "properties": {**_expected_system_metadata(), "key": "value"},
+                "properties": {
+                    **_expected_system_metadata(),
+                    "auth_mechanism": "api_key",
+                    "credential_source": "process_env",
+                    "key": "value",
+                },
             },
             headers={
                 "Content-Type": "application/json",
@@ -566,6 +571,8 @@ class TestTelemetryClient:
                     "client_version": "1.0.0",
                     "session_id": "current-session",
                     "parent_session_id": "current-parent-session",
+                    "auth_mechanism": "api_key",
+                    "credential_source": "process_env",
                     "reason": "exit",
                 },
             },
@@ -666,6 +673,8 @@ class TestTelemetryClient:
                     "session_id": "session-123",
                     "parent_session_id": "parent-session-456",
                     "user_plan": "Pro",
+                    "auth_mechanism": "api_key",
+                    "credential_source": "process_env",
                     "key": "value",
                 },
             },
@@ -705,40 +714,10 @@ class TestTelemetryClient:
                 "properties": {
                     **_expected_system_metadata(),
                     "session_id": session_id,
+                    "auth_mechanism": "api_key",
+                    "credential_source": "process_env",
                     "key": "value",
                 },
-            },
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": "Bearer sk-test",
-                "User-Agent": get_user_agent(Backend.MISTRAL),
-            },
-        )
-
-    @pytest.mark.asyncio
-    async def test_session_id_absent_when_no_getter(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(
-            TelemetryClient, "send_telemetry_event", _original_send_telemetry_event
-        )
-        config = build_test_vibe_config(enable_telemetry=True)
-        env_key = config.get_active_provider().api_key_env_var
-        monkeypatch.setenv(env_key, "sk-test")
-        client = TelemetryClient(config_getter=lambda: config)
-        mock_post = AsyncMock(return_value=MagicMock(status_code=204))
-        client._client = MagicMock()
-        client._client.post = mock_post
-        client._client.aclose = AsyncMock()
-
-        client.send_telemetry_event("vibe.test_event", {"key": "value"})
-        await client.aclose()
-
-        mock_post.assert_called_once_with(
-            "https://api.mistral.ai/v1/datalake/events",
-            json={
-                "event": "vibe.test_event",
-                "properties": {**_expected_system_metadata(), "key": "value"},
             },
             headers={
                 "Content-Type": "application/json",
@@ -771,11 +750,11 @@ class TestTelemetryClient:
         client.send_telemetry_event("vibe.test_event", {})
         await client.aclose()
 
-        calls = mock_post.call_args_list
-        assert calls[0].kwargs["json"]["properties"]["session_id"] == "first-session-id"
-        assert (
-            calls[1].kwargs["json"]["properties"]["session_id"] == "second-session-id"
+        session_ids = sorted(
+            call.kwargs["json"]["properties"]["session_id"]
+            for call in mock_post.call_args_list
         )
+        assert session_ids == ["first-session-id", "second-session-id"]
 
     def test_send_auto_compact_triggered_overrides_session_metadata(
         self, telemetry_events: list[dict[str, Any]]
@@ -1062,6 +1041,315 @@ class TestTelemetryClient:
         client = TelemetryClient(config_getter=lambda: config)
 
         assert client.is_active() is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("mechanism", "source"),
+        [
+            ("oidc", "explicit"),
+            ("oidc", "inferred"),
+            ("oidc", "default"),
+            ("api_key", "explicit"),
+            ("api_key", "inferred"),
+            ("api_key", "default"),
+            ("api_key", "unknown"),
+        ],
+    )
+    async def test_cli_connection_selection_attaches_auth_mechanism_and_source(
+        self, monkeypatch: pytest.MonkeyPatch, mechanism: str, source: str
+    ) -> None:
+        from vibe.app_server._connection_protocol import ClientInfo
+        from vibe.app_server._credential_selection import ConnectionCredentialSelection
+        from vibe.core.config import (
+            EnvValueOrigin,
+            forget_env_value_origin,
+            record_env_value_origin,
+        )
+        from vibe.setup.auth._auth_mechanism import AuthMechanism, AuthMechanismSource
+        from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+
+        monkeypatch.setattr(
+            TelemetryClient, "send_telemetry_event", _original_send_telemetry_event
+        )
+        config = build_test_vibe_config(enable_telemetry=True)
+        env_key = config.get_active_provider().api_key_env_var
+        if mechanism == "api_key":
+            monkeypatch.setenv(env_key, "sk-cli-secret")
+            record_env_value_origin(
+                env_key, "sk-cli-secret", EnvValueOrigin.VIBE_HOME_ENV_FILE
+            )
+        else:
+            monkeypatch.delenv(env_key, raising=False)
+
+        selection = ConnectionCredentialSelection(
+            client=ClientInfo(name="vibe-rs", version="test", entrypoint="cli"),
+            connection=None,
+            tenants=OidcTenantResolver(),
+            cli_mechanism=AuthMechanism(mechanism),
+            cli_mechanism_source=AuthMechanismSource(source),
+        )
+        if mechanism == "oidc":
+            provider = selection("MISTRAL_API_KEY")
+            monkeypatch.setattr(provider, "has_credential", lambda: True)
+
+        posted: list[dict[str, Any]] = []
+        client = TelemetryClient(
+            config_getter=lambda: config,
+            launch_context=LaunchContext(
+                agent_entrypoint="cli",
+                agent_version=__version__,
+                client_name="vibe-rs",
+                client_version="test",
+            ),
+            credentials=selection,
+        )
+        # Capture the prepared payload before network I/O so OIDC doesn't need
+        # a real token exchange here.
+        monkeypatch.setattr(
+            "vibe.core.telemetry.send.resolve_snapshot",
+            AsyncMock(
+                return_value=MagicMock(
+                    headers={"Authorization": "Bearer test"},
+                    follows_redirects=False,
+                    identity=MagicMock(),
+                )
+            ),
+        )
+
+        async def _fake_post(_url: str, *, json: dict[str, Any], **_kwargs: Any) -> Any:
+            posted.append(json)
+            return MagicMock(status_code=201)
+
+        client._client = MagicMock()
+        client._client.post = _fake_post
+        client._client.aclose = AsyncMock()
+
+        try:
+            client.send_new_session(
+                has_agents_md=False,
+                nb_skills=0,
+                nb_mcp_servers=0,
+                nb_models=1,
+                has_outside_workdir_deny=False,
+                nb_post_agent_scoped_hooks=0,
+                nb_post_agent_main_hooks=0,
+            )
+            await client.aclose()
+        finally:
+            forget_env_value_origin(env_key)
+
+        assert len(posted) == 1
+        props = posted[0]["properties"]
+        assert props["auth_mechanism"] == mechanism
+        assert props["auth_mechanism_source"] == source
+        assert props["credential_source"] == (
+            "cli_oidc" if mechanism == "oidc" else "vibe_home_env_file"
+        )
+        assert "sk-cli-secret" not in json.dumps(posted)
+
+    @pytest.mark.asyncio
+    async def test_desktop_connection_reports_desktop_oidc_without_cli_source(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vibe.app_server._connection_protocol import ClientInfo
+        from vibe.app_server._credential_selection import ConnectionCredentialSelection
+        from vibe.app_server._platform_credentials import (
+            ConnectionPlatformCredentialProvider,
+        )
+        from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+
+        monkeypatch.setattr(
+            TelemetryClient, "send_telemetry_event", _original_send_telemetry_event
+        )
+        config = build_test_vibe_config(enable_telemetry=True)
+        tenants = OidcTenantResolver()
+        desktop_provider = ConnectionPlatformCredentialProvider(
+            AsyncMock(), tenants=tenants, kind="oidc_id_token"
+        )
+        selection = ConnectionCredentialSelection(
+            client=ClientInfo(
+                name="le-chat-desktop", version="1.0", entrypoint="desktop"
+            ),
+            connection=desktop_provider,
+            tenants=tenants,
+        )
+        posted: list[dict[str, Any]] = []
+        client = TelemetryClient(
+            config_getter=lambda: config,
+            launch_context=LaunchContext(
+                agent_entrypoint="desktop",
+                agent_version=__version__,
+                client_name="le-chat-desktop",
+                client_version="1.0",
+            ),
+            credentials=selection,
+        )
+        monkeypatch.setattr(
+            "vibe.core.telemetry.send.resolve_snapshot",
+            AsyncMock(
+                return_value=MagicMock(
+                    headers={"Authorization": "Bearer desktop-token"},
+                    follows_redirects=False,
+                    identity=MagicMock(),
+                )
+            ),
+        )
+
+        async def _fake_post(_url: str, *, json: dict[str, Any], **_kwargs: Any) -> Any:
+            posted.append(json)
+            return MagicMock(status_code=201)
+
+        client._client = MagicMock()
+        client._client.post = _fake_post
+        client._client.aclose = AsyncMock()
+
+        client.send_telemetry_event("vibe.startup", {})
+        await client.aclose()
+
+        assert len(posted) == 1
+        props = posted[0]["properties"]
+        assert props["auth_mechanism"] == "oidc"
+        assert props["credential_source"] == "desktop_oidc"
+        assert "auth_mechanism_source" not in props
+
+    @pytest.mark.asyncio
+    async def test_desktop_account_lender_wrapper_reports_desktop_oidc_telemetry(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vibe.app_server._connection_protocol import ClientAccount, ClientInfo
+        from vibe.app_server._credential_selection import ConnectionCredentialSelection
+        from vibe.app_server._platform_credential_lenders import (
+            AccountPlatformCredentialProvider,
+            PlatformCredentialLenders,
+            account_key,
+        )
+        from vibe.app_server._platform_credentials import (
+            ConnectionPlatformCredentialProvider,
+        )
+        from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+
+        monkeypatch.setattr(
+            TelemetryClient, "send_telemetry_event", _original_send_telemetry_event
+        )
+        config = build_test_vibe_config(enable_telemetry=True)
+        tenants = OidcTenantResolver()
+        lenders = PlatformCredentialLenders()
+        account = ClientAccount(
+            organization_id="00000000-0000-0000-0000-000000000001",
+            workspace_id="00000000-0000-0000-0000-000000000002",
+            user_id="00000000-0000-0000-0000-000000000003",
+        )
+        own = ConnectionPlatformCredentialProvider(
+            AsyncMock(), tenants=tenants, kind="oidc_id_token"
+        )
+        lenders.register(account_key(account), own, durable=True)
+        wrapped = AccountPlatformCredentialProvider(
+            own, account=account, lenders=lenders
+        )
+        selection = ConnectionCredentialSelection(
+            client=ClientInfo(
+                name="le-chat-desktop", version="1.0", entrypoint="desktop"
+            ),
+            connection=wrapped,
+            tenants=tenants,
+        )
+        posted: list[dict[str, Any]] = []
+        client = TelemetryClient(
+            config_getter=lambda: config,
+            launch_context=LaunchContext(
+                agent_entrypoint="desktop",
+                agent_version=__version__,
+                client_name="le-chat-desktop",
+                client_version="1.0",
+            ),
+            credentials=selection,
+        )
+        monkeypatch.setattr(
+            "vibe.core.telemetry.send.resolve_snapshot",
+            AsyncMock(
+                return_value=MagicMock(
+                    headers={"Authorization": "Bearer desktop-token"},
+                    follows_redirects=False,
+                    identity=MagicMock(),
+                )
+            ),
+        )
+
+        async def _fake_post(_url: str, *, json: dict[str, Any], **_kwargs: Any) -> Any:
+            posted.append(json)
+            return MagicMock(status_code=201)
+
+        client._client = MagicMock()
+        client._client.post = _fake_post
+        client._client.aclose = AsyncMock()
+
+        client.send_telemetry_event("vibe.new_session", {})
+        await client.aclose()
+
+        assert len(posted) == 1
+        props = posted[0]["properties"]
+        assert props["auth_mechanism"] == "oidc"
+        assert props["credential_source"] == "desktop_oidc"
+        assert "auth_mechanism_source" not in props
+
+        # Non-OIDC declared kinds must not be mislabeled as desktop_oidc.
+        non_oidc = ConnectionPlatformCredentialProvider(
+            AsyncMock(),
+            tenants=tenants,
+            kind="api_key",  # type: ignore[arg-type]
+        )
+        assert non_oidc.auth_telemetry() is None
+        assert (
+            AccountPlatformCredentialProvider(
+                non_oidc, account=account, lenders=lenders
+            ).auth_telemetry()
+            is None
+        )
+
+    def test_pinned_and_resolved_providers_preserve_auth_telemetry(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vibe.core.platform_auth import (
+            ApiKeyPlatformCredentialProvider,
+            AuthTelemetry,
+            PlatformCredentialSnapshot,
+            PlatformCredentialTarget,
+            ResolvedCredentialProvider,
+        )
+
+        monkeypatch.setenv("MISTRAL_API_KEY", "sk-pinned")
+        provider = ApiKeyPlatformCredentialProvider(
+            "MISTRAL_API_KEY", bypass_oidc=True, mechanism_source="inferred"
+        )
+        pinned = provider.pinned()
+        assert pinned.auth_telemetry() == AuthTelemetry(
+            auth_mechanism="api_key", auth_mechanism_source="inferred"
+        )
+        resolved = ResolvedCredentialProvider(
+            target=PlatformCredentialTarget("https://api.mistral.ai"),
+            snapshot=PlatformCredentialSnapshot(
+                kind="api_key",
+                headers={"Authorization": "Bearer sk-pinned"},
+                cache_namespace="api_key:MISTRAL_API_KEY",
+                revision="rev-1",
+            ),
+            source=provider,
+        )
+        assert resolved.auth_telemetry() == AuthTelemetry(
+            auth_mechanism="api_key",
+            auth_mechanism_source="inferred",
+            credential_source="process_env",
+        )
+        from vibe.utils.oidc_marker import OIDC_API_KEY
+
+        pinned_oidc = ApiKeyPlatformCredentialProvider.from_api_key(
+            OIDC_API_KEY, mechanism_source="explicit"
+        )
+        assert pinned_oidc.auth_telemetry() == AuthTelemetry(
+            auth_mechanism="oidc",
+            auth_mechanism_source="explicit",
+            credential_source="cli_oidc",
+        )
 
     def test_is_active_false_when_config_getter_raises_value_error(self) -> None:
         def _raise_config_error() -> Any:

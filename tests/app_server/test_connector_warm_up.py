@@ -10,6 +10,7 @@ import pytest
 
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._runtime import HarnessProcess
+from vibe.core.identity_cache import IdentityCache
 
 _start_connector_warm_up = HarnessProcess.start_connector_warm_up
 
@@ -134,12 +135,16 @@ async def test_a_process_fetches_once_however_old_its_disk_copy_is(
     orchestrator = FakeConfigOrchestrator(
         build_test_vibe_config(enable_connectors=True)
     )
-    earlier = SharedConnectorCatalog(cache_path=cache_path, fetch_bootstrap=fetch)
+    earlier = SharedConnectorCatalog(
+        identity=IdentityCache(), cache_path=cache_path, fetch_bootstrap=fetch
+    )
     await ConnectorCatalogService(
         earlier, implicit_source_enabled=False
     ).resolve_catalog(orchestrator)
     fetches = 0
-    shared = SharedConnectorCatalog(cache_path=cache_path, fetch_bootstrap=fetch)
+    shared = SharedConnectorCatalog(
+        identity=IdentityCache(), cache_path=cache_path, fetch_bootstrap=fetch
+    )
 
     # Do
     for _ in range(2):
@@ -185,7 +190,9 @@ async def test_a_failed_warm_up_does_not_hold_back_the_first_session(
     )
     service = ConnectorCatalogService(
         SharedConnectorCatalog(
-            cache_path=tmp_path / "connectors.json", fetch_bootstrap=fetch
+            identity=IdentityCache(),
+            cache_path=tmp_path / "connectors.json",
+            fetch_bootstrap=fetch,
         ),
         implicit_source_enabled=False,
     )
@@ -234,11 +241,15 @@ async def _stale_copy_service(
         return {"connectors": []}
 
     await ConnectorCatalogService(
-        SharedConnectorCatalog(cache_path=cache_path, fetch_bootstrap=before),
+        SharedConnectorCatalog(
+            identity=IdentityCache(), cache_path=cache_path, fetch_bootstrap=before
+        ),
         implicit_source_enabled=False,
     ).resolve_catalog(orchestrator)
     service = ConnectorCatalogService(
-        SharedConnectorCatalog(cache_path=cache_path, fetch_bootstrap=fetch),
+        SharedConnectorCatalog(
+            identity=IdentityCache(), cache_path=cache_path, fetch_bootstrap=fetch
+        ),
         implicit_source_enabled=False,
     )
     return service, orchestrator

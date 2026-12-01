@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import logging
+import os
 from pathlib import Path
 import shutil
 import time
@@ -19,6 +21,7 @@ from vibe.app_server._session_backend_port import (
     SessionBackendError,
     SessionBackendHost,
 )
+from vibe.app_server._session_hosts import NO_SESSION_HOSTS
 from vibe.app_server._storage_usage import files
 from vibe.app_server._worktree_cleanup import WorktreeCleanup
 from vibe.app_server.client import AppServerClient
@@ -197,6 +200,7 @@ async def test_archive_and_delete_touch_the_stale_marker(
             experiments=process_services.experiments,
             model_catalog=process_services.model_catalog,
         ),
+        session_hosts=NO_SESSION_HOSTS,
     )
     assert files.stale_marker_ms(tree.home) == 0
 
@@ -352,6 +356,7 @@ async def test_storage_sessions_delete_deletes_each_and_answers_what_it_freed(
             model_catalog=process_services.model_catalog,
         ),
         storage_usage=service,
+        session_hosts=NO_SESSION_HOSTS,
     )
     service.open_session_ids = lambda only=None: (
         {"held"}
@@ -396,6 +401,7 @@ def _storage_server(
             model_catalog=process_services.model_catalog,
         ),
         storage_usage=process_services.storage_usage,
+        session_hosts=NO_SESSION_HOSTS,
     )
 
 
@@ -686,3 +692,55 @@ def test_a_prune_that_removed_worktrees_touches_the_stale_marker(
     # Assert
     assert after_none == 0
     assert files.stale_marker_ms(tree.home) > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(120)
+async def test_a_bulk_delete_probes_only_the_leases_of_the_sessions_it_deletes(
+    tree: Tree, process_services: ProcessServices, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: Ten lease files in the store, three sessions to delete;
+    lease opens counted.
+    *Do*: Ask the server to delete the three.
+    *Assert*: All three go, after one lease probe each, not one per lease
+    file per session.
+    """
+    # Prepare
+    names = [f"s{index}" for index in range(10)]
+    active = tree.sessions_root / "active"
+    active.mkdir(parents=True)
+    for name in names:
+        tree.session(name, archived=True)
+        (active / f"{name}.lock").write_bytes(b"\0")
+    server = _storage_server(
+        tree, process_services, _DeletingHost(tree.sessions_root, set())
+    )
+    probes: list[str] = []
+    real_os_open = os.open
+    real_open = builtins.open
+
+    def count(path: Any) -> None:
+        if isinstance(path, (str, os.PathLike)) and os.fspath(path).endswith(".lock"):
+            probes.append(os.path.basename(path))
+
+    def counted_os_open(path: Any, *args: Any, **kwargs: Any) -> int:
+        count(path)
+        return real_os_open(path, *args, **kwargs)
+
+    def counted_open(path: Any, *args: Any, **kwargs: Any) -> Any:
+        count(path)
+        return real_open(path, *args, **kwargs)
+
+    # Both ways a lease file can be opened, whichever the probe uses.
+    monkeypatch.setattr(os, "open", counted_os_open)
+    monkeypatch.setattr(builtins, "open", counted_open)
+
+    # Do
+    result = await server._dispatch_request(
+        "storage/sessions/delete", {"sessionIds": names[:3]}
+    )
+
+    # Assert
+    response = validate_wire(StorageSessionsDeleteResponse, result.response)
+    assert response.removed == names[:3]
+    assert sorted(probes) == [f"{name}.lock" for name in names[:3]]

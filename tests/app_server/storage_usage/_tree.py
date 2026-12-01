@@ -40,6 +40,7 @@ class Tree:
         cwd: Path | None = None,
         parent: str | None = None,
         meta: bool = True,
+        worktrees: list[Path] = (),  # type: ignore[assignment]
     ) -> Path:
         folder = self.sessions_root / "unified" / session_id
         write(folder / "journal" / "000001", size)
@@ -60,6 +61,7 @@ class Tree:
                     "environment": {
                         "working_directory": None if cwd is None else str(cwd)
                     },
+                    "worktrees": [{"path": str(item)} for item in worktrees],
                 })
             )
         return folder

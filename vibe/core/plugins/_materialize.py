@@ -199,7 +199,7 @@ class PluginMaterializer:
         for definition in resolution.knowledge:
             plugin = plugins[definition.plugin_name]
             try:
-                PluginMaterializer._seed_knowledge(definition, plugin.data_root)
+                PluginMaterializer._seed_knowledge(definition, plugin.staging_root)
             except OSError as error:
                 issues.append(
                     PluginConfigIssue(
@@ -266,7 +266,7 @@ class PluginMaterializer:
                 )
                 continue
             try:
-                PluginMaterializer._seed_library(definition, plugin.data_root)
+                PluginMaterializer._seed_library(definition, plugin.staging_root)
             except OSError as error:
                 issues.append(
                     PluginConfigIssue(
@@ -344,9 +344,10 @@ class PluginMaterializer:
             node_roots, os.environ.get("NODE_PATH")
         )
         environment[_PLUGIN_NODE_PATHS_ENV] = os.pathsep.join(map(str, node_roots))
-        loader_root = (
-            resolution.plugins[0].data_root.parent / ".runtime" / "node-loader-v1"
+        staging = (
+            resolution.staging_root_base or resolution.plugins[0].staging_root.parent
         )
+        loader_root = staging / ".runtime" / "node-loader-v1"
         loader_root.mkdir(parents=True, exist_ok=True)
         register_file = loader_root / "register.mjs"
         _write_runtime_file(register_file, _NODE_LOADER_REGISTER)

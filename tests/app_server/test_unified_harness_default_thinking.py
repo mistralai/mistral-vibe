@@ -6,7 +6,7 @@ catalog's default. A stored level would keep the model off later changes of
 that default.
 
 The catalog lists Mistral Large 4 (``mistral-large-4-0``, also called
-``mistral-large-4-0-3``) with low, medium and high, so its catalog default is
+``mistral-large-4``) with low, medium and high, so its catalog default is
 high.
 """
 
@@ -19,12 +19,14 @@ from typing import Any, cast
 import pytest
 import tomli_w
 
+from tests.app_server._runtime_hosts import LOCAL_RUNTIME
 from tests.app_server.test_unified_harness_backend_adapter import _RecordingSession
 from vibe.app_server._process_services import ProcessServices
+from vibe.app_server._session_hosts import NO_SESSION_HOSTS
 from vibe.app_server.protocol import SessionOptions
 
 _LARGE = "mistral-large-4-0"
-_OLD = "mistral-large-4-0-3"
+_ALIAS = "mistral-large-4"
 
 
 def _write_user_config(config_dir: Path, **fields: Any) -> None:
@@ -87,7 +89,7 @@ async def _adapter(
                 "id": _LARGE,
                 "label": "Mistral Large 4",
                 "recommended": True,
-                "aliases": [_OLD],
+                "aliases": [_ALIAS],
                 "parameters": {"reasoning": ["low", "medium", "high"]},
                 "capabilities": {"function_calling": True},
             }
@@ -100,6 +102,8 @@ async def _adapter(
         cast(Any, _RecordingSession()),
         context,
         context.derive(UnifiedSessionSettings()),
+        runtime_host=LOCAL_RUNTIME,
+        session_hosts=NO_SESSION_HOSTS,
     )
 
 
@@ -186,7 +190,7 @@ async def test_picking_another_level_saves_it(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("key", [_LARGE, _OLD], ids=["id", "old-name"])
+@pytest.mark.parametrize("key", [_LARGE, _ALIAS], ids=["id", "alias"])
 async def test_picking_the_default_over_a_saved_level_removes_the_entry(
     tmp_path: Path,
     config_dir: Path,
@@ -195,7 +199,7 @@ async def test_picking_the_default_over_a_saved_level_removes_the_entry(
     key: str,
 ) -> None:
     """*Prepare*: A user file saving high for Mistral Large 4, under its id or
-    its old name, and nothing else for it; the filter sets medium.
+    a catalog alias, and nothing else for it; the filter sets medium.
     *Do*: Pick medium.
     *Assert*: The entry is gone, rather than high staying in force, and the
     session runs medium.
@@ -307,7 +311,7 @@ async def test_picking_the_default_keeps_the_other_settings_of_the_entry(
     process_services: ProcessServices,
 ) -> None:
     """*Prepare*: A user file saving high and a temperature for Mistral Large 4
-    under its old name; the filter sets medium.
+    under a catalog alias; the filter sets medium.
     *Do*: Pick medium.
     *Assert*: Only the thinking is removed: the temperature still applies.
     """
@@ -318,12 +322,12 @@ async def test_picking_the_default_keeps_the_other_settings_of_the_entry(
         config_dir,
         process_services,
         catalog_filter=_MEDIUM_FILTER,
-        models=[{"alias": _OLD, "thinking": "high", "temperature": 0.7}],
+        models=[{"alias": _ALIAS, "thinking": "high", "temperature": 0.7}],
     )
 
     await _pick(adapter, "medium")
 
-    assert _user_models(config_dir)[_OLD] == {"alias": _OLD, "temperature": 0.7}
+    assert _user_models(config_dir)[_ALIAS] == {"alias": _ALIAS, "temperature": 0.7}
     model = adapter._context.config_orchestrator.config.models[_LARGE]
     assert (model.thinking, model.temperature) == ("medium", 0.7)
 
@@ -381,6 +385,8 @@ async def test_back_to_the_built_in_default_leaves_no_models_table(
         cast(Any, _RecordingSession()),
         context,
         context.derive(UnifiedSessionSettings()),
+        runtime_host=LOCAL_RUNTIME,
+        session_hosts=NO_SESSION_HOSTS,
     )
 
     await _pick(adapter, "low")

@@ -22,6 +22,9 @@ pub(crate) struct ConversationSeed {
 pub(crate) struct ConversationMessage {
     pub message: Message,
     pub turn_index: Option<u64>,
+    /// The ID of the Turn whose group holds the message, when the source labelled it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
     pub source: ConversationSource,
 }
 
@@ -122,9 +125,17 @@ impl ConversationSeed {
                 }
                 previous = Some(index);
             }
+            if item
+                .turn_id
+                .as_deref()
+                .is_some_and(|id| id.trim().is_empty())
+            {
+                return Err("conversation Turn IDs must not be empty".into());
+            }
             messages.push(StoredMessage {
                 message: item.message,
                 turn_index: item.turn_index,
+                turn_id: item.turn_id,
                 source: match item.source {
                     ConversationSource::History => StoredMessageSource::History,
                     ConversationSource::Injection => StoredMessageSource::Injection,
@@ -139,6 +150,68 @@ impl ConversationSeed {
         assign_turn_indexes(&mut messages);
         Ok(messages)
     }
+}
+
+/// Where an in-place rewind cuts the conversation, counted from its end: the user messages
+/// that open or steer a Turn from the rewind's anchor on, and the context messages sent with
+/// the anchor, which sit just before it.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConversationCut {
+    /// The anchor and every later user message that is not context. Zero cuts at the end: the
+    /// anchor never reached the conversation.
+    pub user_messages: usize,
+    /// The context messages sent with the anchor.
+    pub context_messages: usize,
+}
+
+/// The messages a rewind keeps: those before the anchor and its context messages.
+///
+/// An instructions note between the anchor's context messages stays, after the kept messages:
+/// it was set before the anchor, and the rewind keeps the instructions set before it.
+pub(super) fn rewound(
+    messages: &[StoredMessage],
+    cut: ConversationCut,
+) -> Result<Vec<StoredMessage>, String> {
+    let user_positions = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| {
+            message.source == StoredMessageSource::History
+                && matches!(message.message, Message::User { context: false, .. })
+        })
+        .map(|(position, _)| position)
+        .collect::<Vec<_>>();
+    let Some(first_removed) = user_positions.len().checked_sub(cut.user_messages) else {
+        return Err(format!(
+            "the conversation holds {} user messages, fewer than the {} the rewind removes",
+            user_positions.len(),
+            cut.user_messages
+        ));
+    };
+    let mut kept = user_positions
+        .get(first_removed)
+        .copied()
+        .unwrap_or(messages.len());
+    let mut context_messages = cut.context_messages;
+    let mut notes = Vec::new();
+    while context_messages > 0 {
+        let Some(previous) = kept.checked_sub(1).map(|position| &messages[position]) else {
+            return Err("the anchor's context messages are not before it".to_string());
+        };
+        kept -= 1;
+        if previous.instructions.is_some() {
+            notes.push(previous.clone());
+            continue;
+        }
+        if !matches!(previous.message, Message::User { context: true, .. }) {
+            return Err("the anchor's context messages are not just before it".to_string());
+        }
+        context_messages -= 1;
+    }
+    let mut rewound = messages[..kept].to_vec();
+    rewound.extend(notes.into_iter().rev());
+    Ok(rewound)
 }
 
 /// Copies whole Turns for a new agent. When the last assistant message's tool batch is still
@@ -163,10 +236,13 @@ pub(super) fn export(
             ..
         }) => usize::try_from(turns.get()).unwrap_or(usize::MAX),
     };
+    // Core's catalogs stay out: the new agent's Core delivers its own.
     let history = messages
         .iter()
         .filter(|message| {
-            !message.is_generated_system() && !matches!(message.message, Message::System { .. })
+            !message.is_generated_system()
+                && !matches!(message.message, Message::System { .. })
+                && !message.is_core_instructions()
         })
         .collect::<Vec<_>>();
     let complete = complete_prefix_len(&history);
@@ -198,6 +274,7 @@ pub(super) fn export(
             .map(|message| ConversationMessage {
                 message: message.message.clone(),
                 turn_index: message.turn_index,
+                turn_id: message.turn_id.clone(),
                 source: if message.is_injected() {
                     ConversationSource::Injection
                 } else {
@@ -244,6 +321,7 @@ fn close_pending_calls(
                 message: (*message).clone(),
                 source: StoredMessageSource::History,
                 turn_index: call_message.turn_index,
+                turn_id: call_message.turn_id.clone(),
                 instructions: None,
             },
             None => StoredMessage {
@@ -256,6 +334,7 @@ fn close_pending_calls(
                 ),
                 source: StoredMessageSource::Injection,
                 turn_index: call_message.turn_index,
+                turn_id: call_message.turn_id.clone(),
                 instructions: None,
             },
         }
@@ -308,6 +387,7 @@ mod tests {
                 .map(|(message, turn_index)| ConversationMessage {
                     message,
                     turn_index,
+                    turn_id: None,
                     source: ConversationSource::History,
                 })
                 .collect(),
@@ -324,6 +404,7 @@ mod tests {
             messages: vec![ConversationMessage {
                 message: Message::system_text("PARENT INSTRUCTIONS"),
                 turn_index: None,
+                turn_id: None,
                 source: ConversationSource::History,
             }],
         };
@@ -413,6 +494,7 @@ mod tests {
                 message,
                 source: StoredMessageSource::History,
                 turn_index: Some(0),
+                turn_id: None,
                 instructions: None,
             })
             .collect()

@@ -181,6 +181,13 @@ pub async fn initialize_connection(client: &Client) -> Result<String> {
     {
         client.set_server_pid(pid);
     }
+    if let Some(mechanism) = initialized
+        .pointer("/cliAuthMechanism")
+        .and_then(Value::as_str)
+        .and_then(crate::server::CliAuthMechanism::from_wire)
+    {
+        client.set_cli_auth_mechanism(mechanism);
+    }
     Ok(initialized
         .pointer("/serverInfo/version")
         .and_then(Value::as_str)

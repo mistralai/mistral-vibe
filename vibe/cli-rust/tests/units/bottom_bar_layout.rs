@@ -38,7 +38,7 @@ fn app() -> App {
 fn a_wide_row_shows_every_segment_in_full() {
     let row = bottom_bar_row(&mut app(), 120);
 
-    assert!(row.starts_with("/tmp/project "), "{row:?}");
+    assert!(row.starts_with("← sessions · /tmp/project "), "{row:?}");
     assert!(!row.contains("#123"), "PRs live on the rail: {row:?}");
     assert!(row.ends_with(" ctx ▎      23k/600k"), "{row:?}");
 }
@@ -46,6 +46,7 @@ fn a_wide_row_shows_every_segment_in_full() {
 #[test]
 fn narrowing_turns_gauges_into_levels_before_the_cwd_shortens() {
     let mut app = app();
+    app.chat_input.input = "draft".into();
     app.session.cwd = Some("~/work/dashboard/vibe/cli-rust".into());
     let mut row = |width| bottom_bar_row(&mut app, width).trim_end().to_owned();
 
@@ -72,7 +73,7 @@ fn the_footer_names_neither_the_branch_nor_the_model() {
 
     let row = bottom_bar_row(&mut app, 120);
 
-    assert!(row.starts_with("/tmp/project "), "{row:?}");
+    assert!(row.starts_with("← sessions · /tmp/project "), "{row:?}");
     assert!(!row.contains('⎇') && !row.contains("mistral"), "{row:?}");
 }
 
@@ -142,7 +143,7 @@ fn without_a_context_window_the_left_side_stands_alone() {
 
     let row = bottom_bar_row(&mut app, 120);
 
-    assert_eq!(row.trim_end(), "/tmp/project");
+    assert_eq!(row.trim_end(), "← sessions · /tmp/project");
 }
 
 #[test]

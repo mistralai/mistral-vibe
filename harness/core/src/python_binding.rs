@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use pyo3::create_exception;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use serde::Deserialize;
@@ -9,6 +10,21 @@ use crate::core::RestoreError;
 use crate::engine::HarnessEngine;
 use crate::engine::SHARED_ENGINE;
 use crate::engine::SessionHandle;
+
+create_exception!(
+    _native,
+    InvalidConfigurationError,
+    PyValueError,
+    "Core refused the configuration; `field` names the offending field."
+);
+
+create_exception!(
+    _native,
+    ContextDoesNotFitError,
+    PyValueError,
+    "The Session's context cannot move to the model facts or the compaction model window \
+     named by `field`."
+);
 
 #[pyclass(name = "HarnessSession")]
 pub(crate) struct PyHarnessSession {
@@ -43,13 +59,17 @@ impl PyHarnessSession {
                     engine.create_with_conversation(config, initial_history, conversation)
                 }
             })
-            .map_err(PyValueError::new_err)?;
+            .map_err(|error| session_error(py, error))?;
         Ok(Self {
             engine,
             handle: Some(handle),
         })
     }
 
+    /// Restores a checkpoint under `config_json`. `moved_from_json`, when given,
+    /// holds the context settings (`settings.context`) of the configuration the
+    /// checkpoint was taken under: the Session first moves from them by the rule
+    /// a reconfiguration applies, which reads nothing else of that configuration.
     #[staticmethod]
     #[pyo3(signature = (config_json, checkpoint_json, resume_input_id = 0, moved_from_json = None))]
     fn restore(
@@ -71,12 +91,12 @@ impl PyHarnessSession {
                     let checkpoint = crate::core::decode_checkpoint(&checkpoint_value)?;
                     let moved_from = moved_from_value
                         .as_deref()
-                        .map(|value| decode_json(value, "harness config"))
+                        .map(|value| decode_json(value, "moved-from context settings"))
                         .transpose()?;
                     engine.restore(config, checkpoint, resume_input_id, moved_from)
                 }
             })
-            .map_err(|error| restore_error(py, error))?;
+            .map_err(|error| session_error(py, error))?;
         Ok(Self {
             engine,
             handle: Some(handle),
@@ -126,6 +146,14 @@ impl PyHarnessSession {
         .map_err(PyValueError::new_err)
     }
 
+    fn rewind_conversation(&self, py: Python<'_>, cut: &str) -> PyResult<()> {
+        let engine = Arc::clone(&self.engine);
+        let handle = self.required_handle()?;
+        let cut = cut.to_owned();
+        py.detach(move || engine.rewind_conversation(handle, &cut))
+            .map_err(PyValueError::new_err)
+    }
+
     fn close(&mut self, py: Python<'_>) -> PyResult<()> {
         let Some(handle) = self.handle.take() else {
             return Ok(());
@@ -153,6 +181,14 @@ impl Drop for PyHarnessSession {
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyHarnessSession>()?;
+    module.add(
+        "InvalidConfigurationError",
+        module.py().get_type::<InvalidConfigurationError>(),
+    )?;
+    module.add(
+        "ContextDoesNotFitError",
+        module.py().get_type::<ContextDoesNotFitError>(),
+    )?;
     module.add_function(wrap_pyfunction!(hook_tool_catalog, module)?)?;
     module.add_function(wrap_pyfunction!(direct_tool_key, module)?)?;
     module.add_function(wrap_pyfunction!(direct_tool_keys, module)?)?;
@@ -308,17 +344,23 @@ fn background_advice(
     Ok(environment.background_advice(background_processes))
 }
 
-fn restore_error(py: Python<'_>, error: RestoreError) -> PyErr {
+fn session_error(py: Python<'_>, error: RestoreError) -> PyErr {
     match error {
         RestoreError::Invalid(detail) => PyValueError::new_err(detail),
         RestoreError::InvalidConfiguration { field, detail } => {
-            let error = PyValueError::new_err(detail);
-            if let Err(attribute_error) = error.value(py).setattr("field", field) {
-                return attribute_error;
-            }
-            error
+            with_field(py, InvalidConfigurationError::new_err(detail), field)
+        }
+        RestoreError::ContextDoesNotFit { field, detail } => {
+            with_field(py, ContextDoesNotFitError::new_err(detail), field)
         }
     }
+}
+
+fn with_field(py: Python<'_>, error: PyErr, field: &str) -> PyErr {
+    if let Err(attribute_error) = error.value(py).setattr("field", field) {
+        return attribute_error;
+    }
+    error
 }
 
 fn decode_json<'a, T: Deserialize<'a>>(value: &'a str, label: &str) -> Result<T, String> {

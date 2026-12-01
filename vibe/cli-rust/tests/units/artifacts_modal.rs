@@ -90,12 +90,16 @@ async fn rows_show_the_number_title_and_state_only() {
 }
 
 #[tokio::test]
-async fn an_overflowing_list_clips_at_ten_rows_with_a_scrollbar() {
+async fn an_overflowing_list_clips_at_a_third_of_the_screen() {
     let list = (1..=30).map(|n| pr(n, 0, json!({}))).collect();
     let mut app = open_with(list);
     let lines = screen(&mut app, 40);
     let title = row_of(&lines, "Pull Requests 30");
-    assert_eq!(row_of(&lines, "Esc close"), title + 11, "10 rows");
+    assert_eq!(
+        row_of(&lines, "Esc close"),
+        title + 12,
+        "11 rows of a 40-row screen"
+    );
 }
 
 #[tokio::test]

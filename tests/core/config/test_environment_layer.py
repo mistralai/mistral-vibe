@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
+from typing import Any
 from unittest.mock import patch
+import uuid
 
+from pydantic_settings import BaseSettings
 import pytest
 
 from vibe.core.config import build_default_orchestrator
@@ -158,3 +162,46 @@ async def test_an_unparseable_nested_var_drops_only_its_group() -> None:
         data = await EnvironmentLayer(schema=VibeConfigSchema).load()
 
     assert data.model_dump() == {"active_model": "mistral-large"}
+
+
+@pytest.mark.asyncio
+async def test_layers_over_the_same_variables_parse_them_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parsed: list[str] = []
+    original = BaseSettings.__init__
+
+    def counting_init(self: BaseSettings, *args: Any, **kwargs: Any) -> None:
+        parsed.append(type(self).__name__)
+        original(self, *args, **kwargs)
+
+    model = f"model-{uuid.uuid4()}"
+    with patch.dict(os.environ, {"VIBE_ACTIVE_MODEL": model}, clear=True):
+        monkeypatch.setattr(BaseSettings, "__init__", counting_init)
+        await EnvironmentLayer(schema=VibeConfigSchema).load()
+        second = await EnvironmentLayer(schema=VibeConfigSchema).load()
+
+    assert parsed.count("_EnvSchema") == 1
+    assert second.model_dump() == {"active_model": model}
+
+
+@pytest.mark.asyncio
+async def test_a_retargeted_link_in_a_path_variable_resolves_to_its_new_target(
+    tmp_path: Path,
+) -> None:
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    link = tmp_path / "skills"
+    link.symlink_to(first)
+
+    with patch.dict(
+        os.environ, {"VIBE_SKILL_PATHS": json.dumps([str(link)])}, clear=True
+    ):
+        before = await EnvironmentLayer(schema=VibeConfigSchema).load()
+        link.unlink()
+        link.symlink_to(second)
+        after = await EnvironmentLayer(schema=VibeConfigSchema).load()
+
+    assert before.model_dump()["skill_paths"] == [first.resolve()]
+    assert after.model_dump()["skill_paths"] == [second.resolve()]

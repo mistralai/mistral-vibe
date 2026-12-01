@@ -33,7 +33,7 @@ from .common import (
 )
 from .content import UNSUPPORTED_CONTENT_ERROR
 from .history import HistoryEntry
-from .state import BackgroundProcess, Session, TurnState
+from .state import BackgroundProcess, RetryState, Session, SessionTokenUsage, TurnState
 
 type JsonPointer = str
 
@@ -142,6 +142,21 @@ class HistoryEntryCompletedEvent(SessionModel):
     entry: HistoryEntry
 
 
+class HistoryRewoundEvent(SessionModel):
+    """An in-place rewind removed every history entry from `from_index` on.
+
+    A reader drops each history entry whose index is `from_index` or more, and the Turns in
+    `removed_turn_ids`. `from_entry_id` is the user message the rewind started at, the entry at
+    `from_index`. The events that added the removed entries stay in the event log. A
+    `checkpoint` entry of kind `rollback` follows, in its own `history_entry_added` event.
+    """
+
+    type: Literal["history_rewound"] = "history_rewound"
+    from_entry_id: HistoryEntryId
+    from_index: Annotated[int, Field(ge=0)]
+    removed_turn_ids: list[TurnId] = Field(default_factory=list)
+
+
 class ToolCallArgumentsAppendedEvent(SessionModel):
     """Arguments the model just wrote for a tool call whose entry is still generating.
 
@@ -186,6 +201,55 @@ class SessionTerminatedEvent(SessionModel):
     session: Session
 
 
+class SessionTurnUsage(SessionModel):
+    """The new usage of one Turn, as ``session_usage_updated`` carries it.
+
+    This model is experimental: a minor release can change it without a compatibility path.
+    """
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
+
+    id: TurnId = Field(description="The Turn whose usage changed.")
+    usage: SessionTokenUsage = Field(
+        description="The Turn's new usage, counted like the Turn's `usage` field."
+    )
+
+
+class SessionUsageUpdatedEvent(SessionModel):
+    """The Session's token usage or context size changed.
+
+    The event carries the full current values. A client replaces ``SessionState.usage`` with
+    ``usage`` and ``SessionState.contextTokens`` with ``contextTokens``; an absent
+    ``contextTokens`` clears it. When the change happened inside a Turn, ``turn`` is set, and the
+    client replaces the usage of the Turn whose id is ``turn.id`` with ``turn.usage``.
+
+    This model is experimental: a minor release can change it without a compatibility path.
+    """
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
+
+    type: Literal["session_usage_updated"] = "session_usage_updated"
+    usage: SessionTokenUsage = Field(
+        description="The Session's new token usage, as `SessionState.usage` describes it."
+    )
+    context_tokens: Annotated[int, Field(ge=0)] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The Session's new context size, as `SessionState.contextTokens` describes it. "
+            "Absent when the runtime has no measurement."
+        ),
+    )
+    turn: SessionTurnUsage | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The Turn whose usage changed, with its new usage. Absent when the change happened "
+            "outside a Turn, such as a compaction between Turns or a settings change."
+        ),
+    )
+
+
 class BackgroundProcessesUpdatedEvent(SessionModel):
     """The Session's background processes changed: one started, changed status, or left the list.
 
@@ -197,6 +261,30 @@ class BackgroundProcessesUpdatedEvent(SessionModel):
 
     type: Literal["background_processes_updated"] = "background_processes_updated"
     processes: list[BackgroundProcess]
+
+
+class SessionRetryUpdatedEvent(SessionModel):
+    """A model call failed and will be retried, or the pending retry ended.
+
+    A client replaces ``SessionState.retrying`` with ``retrying``; ``null`` means no retry is
+    pending any more, because a later attempt answered or the call ended. A clearing event
+    names that call in ``callId``: a client ignores it while the pending retry is another
+    call's, since a clear can arrive after the next call's retry. A clear without ``callId``
+    clears any pending retry, and a reader ignores ``callId`` while ``retrying`` is set. A
+    client also ignores a retry whose ``turnId`` is not the active Turn's. The event is live
+    output, like a streaming delta: a runtime does not retain it, and the end of the Turn ends
+    its retry in every client. A missing ``retrying`` reads as ``null``, since some event
+    transports leave null fields out.
+
+    This model is experimental: a minor release can change it without a compatibility path.
+    """
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
+
+    type: Literal["session_retry_updated"] = "session_retry_updated"
+    retrying: RetryState | None = None
+    call_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    """The model call whose retry ended, on a clearing event; absent when ``retrying`` is set."""
 
 
 class CallbackOpenedEvent(SessionModel):
@@ -279,11 +367,14 @@ class ErrorEvent(SessionModel):
 
 type SessionClientEvent = (
     SessionUpdatedEvent
+    | SessionUsageUpdatedEvent
+    | SessionRetryUpdatedEvent
     | SessionTerminatedEvent
     | HistoryEntryAddedEvent
     | HistoryEntryPatchedEvent
     | HistoryEntryPatchedEncryptedEvent
     | HistoryEntryCompletedEvent
+    | HistoryRewoundEvent
     | ToolCallArgumentsAppendedEvent
     | TurnStartedEvent
     | TurnUpdatedEvent
@@ -299,11 +390,14 @@ type SessionCallbackEvent = CallbackOpenedEvent | CallbackResolvedEvent
 
 type SessionEvent = Annotated[
     SessionUpdatedEvent
+    | SessionUsageUpdatedEvent
+    | SessionRetryUpdatedEvent
     | SessionTerminatedEvent
     | HistoryEntryAddedEvent
     | HistoryEntryPatchedEvent
     | HistoryEntryPatchedEncryptedEvent
     | HistoryEntryCompletedEvent
+    | HistoryRewoundEvent
     | ToolCallArgumentsAppendedEvent
     | TurnStartedEvent
     | TurnUpdatedEvent
@@ -329,12 +423,15 @@ _KNOWN_EVENT_PAYLOAD_TYPES = frozenset(
         "history_entry_patched",
         "history_entry_patched_encrypted",
         "history_entry_completed",
+        "history_rewound",
         "tool_call_arguments_appended",
         "turn_started",
         "turn_updated",
         "turn_terminated",
         "background_processes_updated",
         "session_updated",
+        "session_usage_updated",
+        "session_retry_updated",
         "session_terminated",
         "callback_opened",
         "callback_resolved",

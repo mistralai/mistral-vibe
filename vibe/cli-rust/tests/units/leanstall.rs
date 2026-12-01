@@ -1,8 +1,5 @@
 //! `/leanstall` and `/unleanstall`: wire types, short-circuits, round-trips, and input gating.
 
-use std::sync::Arc;
-use std::time::Duration;
-
 use serde_json::json;
 use tokio::sync::mpsc;
 use vibe_rs::agents;
@@ -12,10 +9,10 @@ use vibe_rs::commands::{submission, CommandEvent};
 use vibe_rs::config;
 use vibe_rs::server::request_error::describe;
 use vibe_rs::server::{
-    AgentSummary, AgentType, AgentsListResponse, ApprovalPolicySummary, Client, RequestFailure,
-    RpcError,
+    AgentSummary, AgentType, AgentsListResponse, ApprovalPolicySummary, RequestFailure, RpcError,
 };
 
+use crate::support::wired::Wired;
 use crate::support::{messages, stub};
 
 fn agent(name: &str) -> AgentSummary {
@@ -96,27 +93,21 @@ async fn install_and_uninstall_round_trip_their_method_for_lean() {
         (true, &["default"][..], "agents/install"),
         (false, &["default", "lean"][..], "agents/uninstall"),
     ] {
-        let (client, mut frames) = Client::stub_answering();
-        let client = Arc::new(client);
-        let (tx, mut rx) = mpsc::channel(4);
-        let mut app = app_with(present);
-        app.command_tx = Some(tx);
+        let mut wired = Wired::ready();
+        wired.app.agents = app_with(present).agents;
         if installed {
-            leanstall::install_lean(&mut app, &client);
+            leanstall::install_lean(&mut wired.app, &wired.client);
         } else {
-            leanstall::uninstall_lean(&mut app, &client);
+            leanstall::uninstall_lean(&mut wired.app, &wired.client);
         }
-        assert!(app.agents.installing);
-        let frame = tokio::time::timeout(Duration::from_secs(5), frames.recv())
-            .await
-            .expect("the request is sent")
-            .expect("the stub answers");
+        assert!(wired.app.agents.installing);
+        let frame = wired.next_frame().await;
         assert_eq!(frame["method"], method);
         assert_eq!(
             frame["params"],
             json!({"sessionId": "session", "agentName": "lean"})
         );
-        let Some(CommandEvent::Leanstall(event)) = rx.recv().await else {
+        let Some(CommandEvent::Leanstall(event)) = wired.commands.recv().await else {
             panic!("the answer reaches the reducer as a Leanstall event");
         };
         assert_eq!(event.installed, installed);
@@ -124,10 +115,10 @@ async fn install_and_uninstall_round_trip_their_method_for_lean() {
             event.result.is_err(),
             "the stub's null is not an agent list"
         );
-        leanstall::apply_event(&mut app, *event);
-        assert!(!app.agents.installing);
-        assert_eq!(app.agents.all.len(), present.len());
-        assert_eq!(messages(&app)[0].0, "command_error");
+        leanstall::apply_event(&mut wired.app, *event);
+        assert!(!wired.app.agents.installing);
+        assert_eq!(wired.app.agents.all.len(), present.len());
+        assert_eq!(messages(&wired.app)[0].0, "command_error");
     }
 }
 

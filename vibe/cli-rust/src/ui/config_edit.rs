@@ -83,7 +83,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         input(f, editor, edit);
         None
     } else {
-        draw_choices(f, editor, edit, &choices)
+        Some(draw_choices(f, editor, edit, &choices))
     };
     persistence::inspector(f, layout.side, &edit.field);
     f.render_widget(
@@ -113,16 +113,10 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     if !choices.is_empty() {
         crate::mouse::register_region(app, editor, crate::mouse::MouseTarget::ConfigEditor);
     }
-    if let Some((track, total, offset)) = scrollbar {
-        scrollbar::draw_large(
-            app,
-            f,
-            crate::mouse::MouseTarget::ConfigEditor,
-            track,
-            total,
-            usize::from(editor.height),
-            offset,
-        );
+    if let Some((total, offset)) = scrollbar {
+        let target = crate::mouse::MouseTarget::ConfigEditor;
+        let x = editor.right().saturating_sub(2);
+        scrollbar::column(app, f, target, x, editor, total, offset);
     }
 }
 
@@ -186,7 +180,7 @@ fn draw_choices(
     area: Rect,
     edit: &mut ConfigEdit,
     choices: &[String],
-) -> Option<(Rect, usize, usize)> {
+) -> (usize, usize) {
     let mut content = area.inner(Margin::new(1, 0));
     let visible = usize::from(area.height);
     if choices
@@ -246,11 +240,7 @@ fn draw_choices(
             break;
         }
     }
-    overflows.then_some((
-        Rect::new(area.right() - 2, area.y, 1, area.height),
-        total,
-        offset,
-    ))
+    (total, offset)
 }
 
 /// The footer: a narrow editor (content under 60 columns) shortens the layer hint and drops navigation.

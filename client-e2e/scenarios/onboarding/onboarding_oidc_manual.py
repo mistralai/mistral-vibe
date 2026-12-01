@@ -6,7 +6,10 @@ from e2e.app_server.scenario import Timeline, take_snapshot
 
 client_args = ("--setup",)
 exit_after_last_step = True
-handshake = {"setup/status": {"oidcEnabled": True}}
+handshake = {
+    "initialize": {"cliAuthMechanism": "oidc"},
+    "setup/status": {"oidcEnabled": True, "allowMistralApiKeySetup": False},
+}
 request_methods = {
     "setup/status",
     "setup/oidc-start",

@@ -12,6 +12,7 @@ import pytest
 import respx
 import tomli_w
 
+from tests.app_server._runtime_hosts import LOCAL_RUNTIME
 from tests.skills.registry.conftest import (
     fetched_versions,
     pin_deploy,
@@ -24,12 +25,16 @@ from tests.stubs.process_services import (
     locked_catalog as _locked_catalog,
     runnable_catalog as _runnable_catalog,
 )
+from vibe.app_server._listed_rows import ListedRows
 from vibe.app_server._process_services import ProcessServices
+from vibe.app_server._session_hosts import NO_SESSION_HOSTS
+from vibe.app_server._session_lease_poll import SharedSessionLeases
 from vibe.app_server.models import AccountPlanKind
 from vibe.app_server.protocol import ClientInfo, SessionOptions
 from vibe.core.experiments.client import RemoteEvalClient
 from vibe.core.experiments.manager import ExperimentManager
 from vibe.core.experiments.models import EvalResponse, ExperimentAttributes
+from vibe.core.experiments.wait import experiments_fetch
 from vibe.core.identity import IdentityResult
 from vibe.core.paths import EXPERIMENT_EVAL_CACHE_FILE
 from vibe.core.platform_auth._api_key import api_key_principal
@@ -69,6 +74,7 @@ class _RecordingSession:
     session_id = "session-1"
     started_by_session_id: str | None = None
     cwd: str | None = None
+    widened_roots: tuple[Path, ...] = ()
 
     def __init__(self, *, active_turn_id: str | None = None) -> None:
         self.active_turn_id = active_turn_id
@@ -191,7 +197,11 @@ async def _build_adapter(
     context = replace(built, experiment_manager=ExperimentManager())
     _stub_identity_and_whoami(monkeypatch, context)
     adapter = UnifiedHarnessBackendAdapter(
-        cast(Any, session), context, context.derive(UnifiedSessionSettings())
+        cast(Any, session),
+        context,
+        context.derive(UnifiedSessionSettings()),
+        runtime_host=LOCAL_RUNTIME,
+        session_hosts=NO_SESSION_HOSTS,
     )
     return adapter, client
 
@@ -582,7 +592,12 @@ async def test_the_experiment_task_is_handed_to_the_server_as_a_done_callback(
     )
     services = _RecordingServices()
     host = UnifiedHarnessBackendHostAdapter(
-        cast(Any, None), cast(Any, None), cast(Any, services)
+        cast(Any, None),
+        cast(Any, None),
+        cast(Any, services),
+        session_hosts=NO_SESSION_HOSTS,
+        session_leases=SharedSessionLeases(),
+        listed_rows=ListedRows(),
     )
 
     host._start_experiments(adapter)
@@ -624,8 +639,10 @@ async def test_closing_a_session_drops_an_eval_still_in_flight(
         return None
 
     monkeypatch.setattr(client, "evaluate", _never_answers)
-    task = asyncio.create_task(adapter.initialize_experiments(_launch_context()))
-    adapter._experiments_task = task
+    adapter._experiments = experiments_fetch(
+        adapter.initialize_experiments(_launch_context()), holds_start=False
+    )
+    task = adapter._experiments_task
     await hung.wait()
 
     await adapter.shutdown()
@@ -644,8 +661,8 @@ def _serve_catalog(
 async def _open_catalog(adapter: Any) -> None:
     """What a session open does with the catalog: follow it, and load it."""
     adapter._start_model_catalog_fetch()
-    if (task := adapter._model_catalog_task) is not None:
-        await task
+    if (background := adapter._model_catalog_fetch) is not None:
+        await background.task
 
 
 async def _adapter_fetching(
@@ -1128,9 +1145,9 @@ async def test_unified_readiness_skips_the_catalog_for_a_locally_defined_pin(
 
     assert read.response.ready is True
     released.set()
-    task = adapter._model_catalog_task
-    assert task is not None
-    await task
+    background = adapter._model_catalog_fetch
+    assert background is not None
+    await background.task
 
 
 def _replacement_adapter(source: Any) -> Any:
@@ -1145,6 +1162,8 @@ def _replacement_adapter(source: Any) -> Any:
         cast(Any, _RecordingSession()),
         context,
         context.derive(UnifiedSessionSettings()),
+        runtime_host=LOCAL_RUNTIME,
+        session_hosts=NO_SESSION_HOSTS,
     )
 
 
@@ -1176,7 +1195,10 @@ async def test_unified_a_catalog_fetch_that_failed_is_waited_for_again_after_its
             process_services=services,
         )
         first._start_model_catalog_fetch()
-        assert first._model_catalog_wait is not None
+        assert (
+            first._model_catalog_fetch is not None
+            and first._model_catalog_fetch.holds_start
+        )
         await first.dispatch_extension("session/ready/wait", {})
 
         # Within the retry delay: not asked again, and nothing to wait for.
@@ -1197,14 +1219,17 @@ async def test_unified_a_catalog_fetch_that_failed_is_waited_for_again_after_its
         monkeypatch.setattr(after, "_announce_runtime", AsyncMock())
         monkeypatch.setattr(after, "wait_announced", AsyncMock())
         after._start_model_catalog_fetch()
-        assert after._model_catalog_wait is not None
+        assert (
+            after._model_catalog_fetch is not None
+            and after._model_catalog_fetch.holds_start
+        )
         await asyncio.wait_for(after._wait_for_first_turn_fetches(), timeout=2)
         assert len(calls) == 2
         assert "fetched-model" in _model_aliases(after)
         for adapter in (first, cleared, after):
-            task = adapter._model_catalog_task
-            assert task is not None
-            await task
+            background = adapter._model_catalog_fetch
+            assert background is not None
+            await background.task
     finally:
         await services.close()
 
@@ -1298,14 +1323,15 @@ async def test_unified_a_session_joins_a_catalog_fetch_still_running_past_anothe
     cleared._start_model_catalog_fetch()
     # Each joins the fetch still running, within its own cap.
     for joined in (second, cleared):
-        wait = joined._model_catalog_wait
-        assert wait is not None
-        assert not wait.done
+        background = joined._model_catalog_fetch
+        assert background is not None
+        assert background.holds_start
+        assert background.waiting
     released.set()
     for adapter in (first, second, cleared):
-        task = adapter._model_catalog_task
-        assert task is not None
-        await task
+        background = adapter._model_catalog_fetch
+        assert background is not None
+        await background.task
 
 
 @pytest.mark.asyncio
@@ -1331,12 +1357,15 @@ async def test_unified_no_mistral_credential_means_no_wait(
 
     adapter._start_model_catalog_fetch()
 
-    assert adapter._model_catalog_wait is None
+    assert (
+        adapter._model_catalog_fetch is not None
+        and not adapter._model_catalog_fetch.holds_start
+    )
     read = await adapter.dispatch_extension("session/ready/read", {})
     assert read.response.ready is True
-    task = adapter._model_catalog_task
-    assert task is not None
-    await task
+    background = adapter._model_catalog_fetch
+    assert background is not None
+    await background.task
 
 
 def _unpin_with_experiments(config_dir: Path) -> None:
@@ -1353,7 +1382,12 @@ def _start_experiments(adapter: Any) -> None:
     )
 
     host = UnifiedHarnessBackendHostAdapter(
-        cast(Any, None), cast(Any, None), cast(Any, _RecordingServices())
+        cast(Any, None),
+        cast(Any, None),
+        cast(Any, _RecordingServices()),
+        session_hosts=NO_SESSION_HOSTS,
+        session_leases=SharedSessionLeases(),
+        listed_rows=ListedRows(),
     )
     host._start_experiments(adapter)
 
@@ -1483,7 +1517,7 @@ async def test_unified_a_cached_eval_means_no_wait(
         process_services=process_services,
     )
     _start_experiments(first)
-    assert first._experiments_wait is not None
+    assert first._experiments is not None and first._experiments.holds_start
     first_task = first._experiments_task
     assert first_task is not None
     await first_task
@@ -1497,7 +1531,7 @@ async def test_unified_a_cached_eval_means_no_wait(
     )
     _start_experiments(second)
 
-    assert second._experiments_wait is None
+    assert second._experiments is not None and not second._experiments.holds_start
     second_task = second._experiments_task
     assert second_task is not None
     await second_task
@@ -1522,7 +1556,7 @@ async def test_unified_an_eval_that_failed_is_waited_for_again_after_its_retry_d
             process_services=services,
         )
         _start_experiments(first)
-        assert first._experiments_wait is not None
+        assert first._experiments is not None and first._experiments.holds_start
         await asyncio.wait_for(first._wait_for_first_turn_fetches(), timeout=2)
 
         # Within the retry delay: the eval is not asked again, and the first
@@ -1593,11 +1627,14 @@ async def test_unified_a_session_joins_an_eval_still_running_past_another_cap(
     # Nothing waits on the first session's turns: the cap still counts.
     await asyncio.sleep(0.2)
 
-    wait = first._experiments_wait
-    assert wait is not None
-    assert wait.done
-    # Readiness still waits for the whole eval, for the startup telemetry.
-    assert not ready.done()
+    background = first._experiments
+    assert background is not None
+    assert background.holds_start
+    assert not background.waiting
+    # Readiness ends at the same cap; the eval goes on in the background.
+    assert ready.done()
+    assert ready.result().response.ready is True
+    assert not background.task.done()
     second, _client = await _build_adapter(
         tmp_path,
         response=None,
@@ -1607,8 +1644,9 @@ async def test_unified_a_session_joins_an_eval_still_running_past_another_cap(
     )
     _start_experiments(second)
     # It joins the eval still running, within its own cap.
-    assert second._experiments_wait is not None
-    assert not second._experiments_wait.done
+    assert second._experiments is not None
+    assert second._experiments.holds_start
+    assert second._experiments.waiting
     first._cancel_experiments_task()
     await ready
     # The second session joined the eval the first one started: closing the
@@ -1618,6 +1656,122 @@ async def test_unified_a_session_joins_an_eval_still_running_past_another_cap(
     assert second_task is not None
     await asyncio.wait_for(second_task, timeout=2)
     assert _behavior(second) == _BEHAVIOR
+
+
+async def _fresh_session_with_a_held_eval(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> tuple[Any, asyncio.Event]:
+    """A fresh session reporting its start once its eval lands, as
+    ``session/start`` opens one, with an eval that answers only when released.
+    """
+    from vibe.app_server._unified_harness_backend_adapter import (
+        UnifiedHarnessBackendHostAdapter,
+    )
+    import vibe.core.experiments.wait as wait_module
+
+    _enable_experiments(config_dir)
+    monkeypatch.setattr(wait_module, "EVAL_WAIT_CAP_SECONDS", 0.05)
+    adapter, client = await _build_adapter(
+        tmp_path,
+        response=_behavior_response(),
+        session=_RecordingSession(),
+        monkeypatch=monkeypatch,
+        process_services=process_services,
+    )
+    released = _hold_eval(client, monkeypatch)
+    host = UnifiedHarnessBackendHostAdapter(
+        cast(Any, None),
+        cast(Any, None),
+        cast(Any, _RecordingServices()),
+        session_hosts=NO_SESSION_HOSTS,
+        session_leases=SharedSessionLeases(),
+        listed_rows=ListedRows(),
+    )
+    host._start_experiments(adapter, after=adapter._emit_fresh_start_telemetry)
+    return adapter, released
+
+
+def _startup_events(telemetry_events: list[dict[str, Any]]) -> list[str]:
+    return [
+        event["event_name"]
+        for event in telemetry_events
+        if event["event_name"] in {"vibe.new_session", "vibe.ready"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_unified_readiness_ends_at_the_eval_cap_and_startup_is_reported_once_it_lands(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    telemetry_events: list[dict[str, Any]],
+) -> None:
+    """*Prepare*: A fresh session whose eval does not answer.
+    *Do*: Wait for the session to be ready, read readiness, then let the eval
+      land.
+    *Assert*: Both report ready at the eval's cap; the startup telemetry fires
+      once, when the eval lands.
+    """
+    # Prepare
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    adapter, released = await _fresh_session_with_a_held_eval(
+        tmp_path, config_dir, monkeypatch, process_services
+    )
+
+    # Do
+    result = await asyncio.wait_for(
+        adapter.dispatch_extension("session/ready/wait", {}), timeout=1
+    )
+    reported_at_ready = _startup_events(telemetry_events)
+    read = await adapter.dispatch_extension("session/ready/read", {})
+    released.set()
+    task = adapter._experiments_task
+    assert task is not None
+    await asyncio.wait_for(task, timeout=2)
+
+    # Assert
+    assert result.response.ready is True
+    assert read.response.ready is True
+    assert reported_at_ready == []
+    assert _startup_events(telemetry_events) == ["vibe.new_session", "vibe.ready"]
+
+
+@pytest.mark.asyncio
+async def test_unified_a_session_closed_past_the_eval_cap_never_reports_its_start(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    telemetry_events: list[dict[str, Any]],
+) -> None:
+    """*Prepare*: A fresh session ready at its eval's cap, the eval still
+      running.
+    *Do*: Close the session as the host shutdown does, without cancelling the
+      eval, then let the eval land.
+    *Assert*: Neither new_session nor ready is reported.
+    """
+    # Prepare
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    adapter, released = await _fresh_session_with_a_held_eval(
+        tmp_path, config_dir, monkeypatch, process_services
+    )
+    await asyncio.wait_for(
+        adapter.dispatch_extension("session/ready/wait", {}), timeout=1
+    )
+    task = adapter._experiments_task
+    assert task is not None
+
+    # Do
+    adapter._emit_session_closed_telemetry()
+    released.set()
+    await asyncio.wait_for(task, timeout=2)
+
+    # Assert
+    assert _startup_events(telemetry_events) == []
 
 
 @pytest.mark.asyncio
@@ -1653,7 +1807,7 @@ async def test_unified_an_eval_outlasting_a_pinned_session_cap_is_still_waited_f
         process_services=process_services,
     )
     _start_experiments(unpinned)
-    assert unpinned._experiments_wait is not None
+    assert unpinned._experiments is not None and unpinned._experiments.holds_start
     pinned._cancel_experiments_task()
     released.set()
     task = unpinned._experiments_task
@@ -1690,7 +1844,7 @@ async def test_unified_a_cache_written_after_the_session_was_built_still_waits(
 
     _start_experiments(second)
 
-    assert second._experiments_wait is not None
+    assert second._experiments is not None and second._experiments.holds_start
     task = second._experiments_task
     assert task is not None
     await task
@@ -1727,7 +1881,7 @@ async def test_unified_a_slow_lookup_without_an_eval_is_not_an_eval_failure(
 
     await asyncio.sleep(0.2)
 
-    assert adapter._experiments_wait is None
+    assert adapter._experiments is not None and not adapter._experiments.holds_start
     released.set()
     task = adapter._experiments_task
     assert task is not None
@@ -1774,8 +1928,8 @@ async def test_unified_the_catalog_is_not_fetched_again_after_the_eval(
     _start_experiments(adapter)
     await asyncio.wait_for(adapter._wait_for_first_turn_fetches(), timeout=2)
     await adapter._experiments_task
-    if (task := adapter._model_catalog_task) is not None:
-        await task
+    if (background := adapter._model_catalog_fetch) is not None:
+        await background.task
 
     fetch.assert_awaited_once()
 
@@ -1928,7 +2082,7 @@ async def test_unified_sessions_after_the_first_share_its_catalog_fetch(
     await asyncio.sleep(0.05)
     released.set()
     for adapter in sessions:
-        await adapter._model_catalog_task
+        await adapter._model_catalog_fetch.task
     later = await _catalog_adapter(tmp_path, config_dir, monkeypatch, process_services)
     await _open_catalog(later)
 
@@ -2132,7 +2286,7 @@ async def test_unified_a_catalog_fetched_across_a_move_follows_the_new_context(
     )
 
     released.set()
-    await adapter._model_catalog_task
+    await adapter._model_catalog_fetch.task
 
     assert adapter._model_catalog_key is None
     assert "old-context-model" not in _model_aliases(adapter)

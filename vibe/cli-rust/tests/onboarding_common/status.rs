@@ -22,6 +22,7 @@ pub(crate) fn default_status() -> SetupStatus {
         supports_browser_sign_in: true,
         has_api_key: false,
         oidc_enabled: false,
+        allow_mistral_api_key_setup: None,
         enable_system_trust_store: false,
         pinned_console_url: None,
         mistral_provider: None,

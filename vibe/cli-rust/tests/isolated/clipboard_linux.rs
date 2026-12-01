@@ -3,8 +3,8 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
 
+use crate::common::self_exec::self_command;
 use vibe_rs::clipboard::{Clipboard, SystemClipboard, LINUX_COPY_HINT, NATIVE_COPY_HINT};
 
 #[test]
@@ -26,14 +26,8 @@ fn write_tool(dir: &Path, name: &str, body: &str) {
 }
 
 fn copy_with_tools_in(bin: &Path, text: &str, ssh: bool) -> String {
-    let mut command = Command::new(std::env::current_exe().unwrap());
+    let mut command = self_command(&test_name!("helper_native_copy"));
     command
-        .args([
-            "--ignored",
-            "--exact",
-            &test_name!("helper_native_copy"),
-            "--nocapture",
-        ])
         .env("PATH", bin)
         .env("VIBE_TEST_CLIPBOARD_TEXT", text)
         .env_remove("SSH_CONNECTION")

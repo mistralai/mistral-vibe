@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 import hashlib
 import logging
@@ -68,7 +68,6 @@ from mistralai_vibe_local_harness.protocol import (
     RustRuntimeBuiltinToolCall,
     RustRuntimeBuiltinToolCallAction,
     RustTextContentBlock,
-    RustToolDefinition,
     RustToolFailedEvent,
     RustToolFailureResult,
     RustToolSucceededEvent,
@@ -90,12 +89,21 @@ from mistralai_vibe_local_harness.vibe._projection import (
     SMART_APPROVE_META_KEY,
     public_notice_entry,
 )
-from mistralai_vibe_local_harness.vibe._protected_paths import protected_target
-from mistralai_vibe_local_harness.vibe._runtime import ActionExecutor
+from mistralai_vibe_local_harness.vibe._protected_paths import (
+    _WRITE_TOOLS,
+    protected_target,
+    protected_write_reason,
+)
+from mistralai_vibe_local_harness.vibe._request_size import ToolCatalogue
+from mistralai_vibe_local_harness.vibe._runtime import (
+    USER_QUESTION_GROUP,
+    USER_QUESTION_TOOL,
+    ActionExecutor,
+)
 from mistralai_vibe_local_harness.vibe._runtime_config import (
     CompletionDeltaSink,
     LocalRuntimeAdapterConfig,
-    ProviderRetry,
+    ProviderRetrySink,
     ToolApprovalMode,
 )
 from mistralai_vibe_local_harness.vibe._sandbox import (
@@ -119,8 +127,21 @@ from mistralai_vibe_local_harness.vibe._smart_approve import (
     ClassifierFactory,
     RiskClassificationResult,
     build_classification_request,
+    classified_arguments,
     classify_tool_call,
     project_checkouts,
+)
+from mistralai_vibe_local_harness.vibe._tool_policy import (
+    ToolPolicy,
+    ToolPolicyAllow,
+    ToolPolicyAskUser,
+    ToolPolicyCall,
+    ToolPolicyDecision,
+    ToolPolicyDeny,
+    ToolPolicyRules,
+    ToolPolicySettlement,
+    call_key,
+    conversation_facts,
 )
 
 logger = logging.getLogger(__name__)
@@ -148,6 +169,42 @@ class ApprovalGrant(StrEnum):
         return self in {ApprovalGrant.SESSION, ApprovalGrant.ALWAYS}
 
 
+@dataclass(frozen=True, slots=True)
+class ApprovalDenial:
+    """A human's deny that says why.
+
+    ``reason`` replaces the denied call's result and error message; a deny
+    without one is ``ApprovalGrant.DENY``. A blank reason is refused, since it
+    would replace the Runtime's denial text with nothing readable.
+    """
+
+    reason: str
+
+    def __post_init__(self) -> None:
+        if not self.reason.strip():
+            raise ValueError("an approval denial reason must not be blank")
+
+    @property
+    def value(self) -> str:
+        return ApprovalGrant.DENY.value
+
+    @property
+    def approved(self) -> bool:
+        return False
+
+    @property
+    def remembered(self) -> bool:
+        return False
+
+
+type ApprovalAnswer = ApprovalGrant | ApprovalDenial
+
+
+def denial_message(answer: ApprovalAnswer, default: str) -> str:
+    """The error message of a call ``answer`` denied: its reason, else ``default``."""
+    return answer.reason if isinstance(answer, ApprovalDenial) else default
+
+
 # A tool call the approval/classify gates act on: a Runtime builtin or a provided/MCP
 # tool. Both carry the ids and a ``call`` the classifier and approval dialog read.
 type GatedToolAction = RustRuntimeBuiltinToolCallAction | RustProvidedToolCallAction
@@ -162,7 +219,7 @@ def gated_tool_name(action: GatedToolAction) -> str:
 # The optional reason explains why approval is being asked (e.g. smart approve's risk
 # reason); it is shown in the approval dialog and is None for the static per-tool gate.
 type ApprovalRequester = Callable[
-    [GatedToolAction, str | None, tuple[JsonObject, ...]], Awaitable[ApprovalGrant]
+    [GatedToolAction, str | None, tuple[JsonObject, ...]], Awaitable[ApprovalAnswer]
 ]
 
 type HookApprovalCallback = Callable[[RustHookToolCall, str | None], Awaitable[bool]]
@@ -181,6 +238,9 @@ class HookNoticeData:
 
     kind: str
     scope: str
+    # The Turn the hook ran in. A pre_agent hook runs before its Turn's user
+    # message is recorded, so its notices come first but name that Turn.
+    turn_id: str | None
     tool_call_id: str | None = None
     tool_name: str | None = None
     hook_name: str | None = None
@@ -223,9 +283,10 @@ class HookContext:
     emit_hook_notice: HookNoticeEmitter | None = None
     record_approval_note: ApprovalNoteRecorder | None = None
     # Set for turn hooks (pre_agent_turn, post_agent_turn): the identity their
-    # handlers were selected for, so the payload names the same agent the selection
-    # saw, and the turn the action belongs to.
+    # handlers were selected for, so the payload names the same agent the selection saw.
     agent: HookAgentIdentity | None = None
+    # The Turn the action belongs to: turn hooks' payloads name it, and every hook's
+    # notices are recorded in it.
     turn_id: str | None = None
 
 
@@ -393,6 +454,14 @@ _DENY_AND_CONTINUE = "deny_and_continue"
 _ESCALATED_APPROVED = "escalated_approved"
 _ESCALATED_DENIED = "escalated_denied"
 _ESCALATED_HEADLESS_DENIED = "escalated_headless_denied"
+# What the user reads when a bound ``tool_policy`` fails to decide a call.
+_POLICY_FAILED_REASON = "This call could not be checked automatically."
+_SETTLED_GRANTS: dict[ApprovalGrant, Literal["once", "session", "always"] | None] = {
+    ApprovalGrant.ONCE: "once",
+    ApprovalGrant.SESSION: "session",
+    ApprovalGrant.ALWAYS: "always",
+    ApprovalGrant.DENY: None,
+}
 # Process calls that only observe or revoke processes this session started
 # under the ``process.start`` gate; the Host's resolver clears them by policy.
 _PROCESS_UNGATED_BUILTINS = frozenset({
@@ -517,7 +586,7 @@ type ProvidedToolApproval = ToolApprovalMode | Mapping[str, ToolApprovalMode]
 # Never gated, whatever the configured mode: asking the user is the escalation
 # channel itself, so gating it would mean an approval dialog just to ask. Per tool
 # rather than per group, so it does not widen if ``ui`` gains a second tool.
-_UNGATED_PROVIDED_TOOLS = frozenset({("ui", "ask_user_question")})
+_UNGATED_PROVIDED_TOOLS = frozenset({(USER_QUESTION_GROUP, USER_QUESTION_TOOL)})
 
 
 def build_local_action_executor(  # noqa: PLR0913 - explicit executor dependencies
@@ -568,6 +637,26 @@ _UNREAD_SHELL_WRITES = PermissionOutcome(
 )
 
 
+def _also(reason: str, guarded: str) -> str:
+    """The classifier's reason, then a guard's that holds the call too."""
+    lead = reason.rstrip()
+    if not lead.endswith((".", "!", "?")):
+        lead += "."
+    if guarded.startswith("This "):
+        guarded = "t" + guarded[1:]
+    return f"{lead} Also: {guarded}"
+
+
+def _secret_dump_reason(tool_name: str, dump: str) -> str:
+    """Why a call that returns ``dump`` whole goes to the user."""
+    if tool_name in _FILE_READ_TOOLS:
+        return f"This reads {_printable(dump)}."
+    return f"This command prints {_printable(dump)}."
+
+
+_FILE_READ_TOOLS = frozenset({"file_system.read_file"})
+
+
 def _printable(value: object) -> str:
     """``value`` with control characters escaped.
 
@@ -596,6 +685,7 @@ class _LocalActionState:
         classifier_factory: ClassifierFactory | None = None,
         classify_model: str = DEFAULT_SMART_APPROVE_MODEL,
         provided_tool_modes: Mapping[str, ProvidedToolApproval] | None = None,
+        declared_tool_groups: Callable[[], frozenset[str]] = frozenset,
     ) -> None:
         self._config = config
         self._request_approval = request_approval
@@ -605,6 +695,9 @@ class _LocalActionState:
         self._provided_tool_modes: Mapping[str, ProvidedToolApproval] = (
             provided_tool_modes or {}
         )
+        # The groups a Session API client declared, read per call: a client can
+        # declare others between Turns. They are gated at ``declared_tool_mode``.
+        self._declared_tool_groups = declared_tool_groups
         self._hook_handlers = hook_handlers
         self._session_id = session_id
         # The shell's login profile runs once per session, not per command.
@@ -635,7 +728,7 @@ class _LocalActionState:
         self._foreign_binding_ids = foreign_binding_ids
         self._notice_sink: PublicHistoryEntrySink | None = None
         self._messages: list[RustMessage] = []
-        self._tools: list[RustToolDefinition] = []
+        self._tools = ToolCatalogue()
         self._message_revision: int | None = None
         self._tool_revision: int | None = None
         # post_llm and post_agent retry counts keyed by turn_id, one budget for both;
@@ -659,6 +752,8 @@ class _LocalActionState:
         # so "approve for session" on one is remembered at the tool level: the human
         # authorized the tool, not one exact argument set. Builtins keep the
         # args-scoped grant above because their resolver patterns carry the scope.
+        # Provided tools only: the Host reads no secret print in their calls,
+        # so a tool-wide approval never covers one.
         self._session_approved_tools: set[str] = set()
         # Both per turn; the streak also clears whenever a call proceeds.
         self._smart_turn_id: str | None = None
@@ -670,9 +765,7 @@ class _LocalActionState:
         # Kept session-wide, not per turn, so a re-ask in a later turn still lands.
         self._smart_denied_keys: set[tuple[str, str]] = set()
         self._classification_sink: ClassificationSink | None = None
-        self._retry_sink: (
-            Callable[[str, ProviderRetry | None], Awaitable[None]] | None
-        ) = None
+        self._retry_sink: ProviderRetrySink | None = None
         self._delta_sink: CompletionDeltaSink | None = None
         self._project_roots_for: tuple[Path, ...] | None = None
         self._project_roots: list[str] = []
@@ -756,7 +849,7 @@ class _LocalActionState:
         action: GatedToolAction,
         reason: str | None,
         required: tuple[JsonObject, ...],
-    ) -> ApprovalGrant:
+    ) -> ApprovalAnswer:
         """Prompt through the bound requester, counting the prompt once it settles.
 
         Any answer can grant more than its call, so every prompt is counted, not
@@ -804,9 +897,7 @@ class _LocalActionState:
     def bind_classification_sink(self, sink: ClassificationSink) -> None:
         self._classification_sink = sink
 
-    def bind_retry_sink(
-        self, sink: Callable[[str, ProviderRetry | None], Awaitable[None]]
-    ) -> None:
+    def bind_retry_sink(self, sink: ProviderRetrySink) -> None:
         self._retry_sink = sink
 
     def bind_completion_delta_sink(self, sink: CompletionDeltaSink) -> None:
@@ -843,6 +934,7 @@ class _LocalActionState:
                 kind=notice.kind,
                 scope=notice.scope,
                 observed_at=time.time_ns() // 1_000_000,
+                turn_id=notice.turn_id,
                 tool_call_id=notice.tool_call_id,
                 tool_name=notice.tool_name,
                 hook_name=notice.hook_name,
@@ -861,6 +953,8 @@ class _LocalActionState:
         )
 
     def _provided_tool_mode(self, call: RustProvidedToolCall) -> ToolApprovalMode:
+        if call.group_name in self._declared_tool_groups():
+            return self._config.declared_tool_mode
         if (call.group_name, call.tool_name) in _UNGATED_PROVIDED_TOOLS:
             return "allow"
         approval = self._provided_tool_modes.get(call.group_name)
@@ -1053,7 +1147,10 @@ class _LocalActionState:
         if emit_run:
             await self._emit_notice(
                 HookNoticeData(
-                    kind="hook_run_started", scope="pre_tool", tool_call_id=call_id
+                    kind="hook_run_started",
+                    scope="pre_tool",
+                    turn_id=action.turn_id,
+                    tool_call_id=call_id,
                 )
             )
         try:
@@ -1075,6 +1172,7 @@ class _LocalActionState:
                     HookNoticeData(
                         kind="hook_run_completed",
                         scope="pre_tool",
+                        turn_id=action.turn_id,
                         tool_call_id=call_id,
                     )
                 )
@@ -1131,14 +1229,19 @@ class _LocalActionState:
         emit_run = self._emits_run_notices([bid for bid, _ in handlers])
         if emit_run:
             await self._emit_notice(
-                HookNoticeData(kind="hook_run_started", scope="pre_agent")
+                HookNoticeData(
+                    kind="hook_run_started", scope="pre_agent", turn_id=action.turn_id
+                )
             )
         try:
             context = self._hook_context(agent=agent, turn_id=action.turn_id)
-            user_content = action.input.user_content
+            # Each handler sees the turn's input kind with the content so far.
+            hook_input = action.input
+            user_content = hook_input.user_content
             for _, handler in handlers:
                 result = await handler(
-                    RustPreAgentTurnHookInput(user_content=user_content), context
+                    hook_input.model_copy(update={"user_content": user_content}),
+                    context,
                 )
                 output = result.output
                 if isinstance(output, RustHookSkip):
@@ -1152,7 +1255,11 @@ class _LocalActionState:
         finally:
             if emit_run:
                 await self._emit_notice(
-                    HookNoticeData(kind="hook_run_completed", scope="pre_agent")
+                    HookNoticeData(
+                        kind="hook_run_completed",
+                        scope="pre_agent",
+                        turn_id=action.turn_id,
+                    )
                 )
         return RustHookCompletedEvent(
             action_id=action.action_id,
@@ -1180,11 +1287,14 @@ class _LocalActionState:
         if emit_run:
             await self._emit_notice(
                 HookNoticeData(
-                    kind="hook_run_started", scope="post_tool", tool_call_id=call_id
+                    kind="hook_run_started",
+                    scope="post_tool",
+                    turn_id=action.turn_id,
+                    tool_call_id=call_id,
                 )
             )
         try:
-            context = self._hook_context()
+            context = self._hook_context(turn_id=action.turn_id)
             hook_input = action.input
             for _, handler in selected:
                 result = await handler(hook_input, context)
@@ -1209,6 +1319,7 @@ class _LocalActionState:
                     HookNoticeData(
                         kind="hook_run_completed",
                         scope="post_tool",
+                        turn_id=action.turn_id,
                         tool_call_id=call_id,
                     )
                 )
@@ -1236,7 +1347,9 @@ class _LocalActionState:
         emit_run = self._emits_run_notices([bid for bid, _ in handlers])
         if emit_run:
             await self._emit_notice(
-                HookNoticeData(kind="hook_run_started", scope="post_agent")
+                HookNoticeData(
+                    kind="hook_run_started", scope="post_agent", turn_id=action.turn_id
+                )
             )
         try:
             context = self._hook_context(agent=agent, turn_id=action.turn_id)
@@ -1265,7 +1378,11 @@ class _LocalActionState:
         finally:
             if emit_run:
                 await self._emit_notice(
-                    HookNoticeData(kind="hook_run_completed", scope="post_agent")
+                    HookNoticeData(
+                        kind="hook_run_completed",
+                        scope="post_agent",
+                        turn_id=action.turn_id,
+                    )
                 )
         if isinstance(decision, RustHookFailedEvent):
             return decision
@@ -1321,7 +1438,9 @@ class _LocalActionState:
         emit_run = self._emits_run_notices([bid for bid, _ in handlers])
         if emit_run:
             await self._emit_notice(
-                HookNoticeData(kind="hook_run_started", scope="pre_llm")
+                HookNoticeData(
+                    kind="hook_run_started", scope="pre_llm", turn_id=action.turn_id
+                )
             )
         try:
             context = self._hook_context(agent=agent, turn_id=action.turn_id)
@@ -1338,7 +1457,11 @@ class _LocalActionState:
         finally:
             if emit_run:
                 await self._emit_notice(
-                    HookNoticeData(kind="hook_run_completed", scope="pre_llm")
+                    HookNoticeData(
+                        kind="hook_run_completed",
+                        scope="pre_llm",
+                        turn_id=action.turn_id,
+                    )
                 )
         return RustHookCompletedEvent(
             action_id=action.action_id,
@@ -1367,7 +1490,9 @@ class _LocalActionState:
         emit_run = self._emits_run_notices([bid for bid, _ in handlers])
         if emit_run:
             await self._emit_notice(
-                HookNoticeData(kind="hook_run_started", scope="post_llm")
+                HookNoticeData(
+                    kind="hook_run_started", scope="post_llm", turn_id=action.turn_id
+                )
             )
         try:
             context = self._hook_context(agent=agent, turn_id=action.turn_id)
@@ -1389,7 +1514,11 @@ class _LocalActionState:
         finally:
             if emit_run:
                 await self._emit_notice(
-                    HookNoticeData(kind="hook_run_completed", scope="post_llm")
+                    HookNoticeData(
+                        kind="hook_run_completed",
+                        scope="post_llm",
+                        turn_id=action.turn_id,
+                    )
                 )
         if isinstance(decision, RustHookFailedEvent):
             return decision
@@ -1483,6 +1612,7 @@ class _LocalActionState:
             request_approval=request_approval,
             emit_hook_notice=self._emit_notice,
             record_approval_note=self._record_approval_note,
+            turn_id=turn_id,
         )
 
     def _record_approval_note(self, action_id: str, note: str) -> None:
@@ -1619,7 +1749,7 @@ class _LocalActionState:
         if mode != "ask":
             return await self._apply_approval_mode(action, mode, None)
         settled = self._settled_prompts
-        outcome = await self._resolve_permission(action)
+        outcome, held = await self._held_permission(action)
         if outcome.decision != "ask" or self._request_approval is None:
             return await self._apply_approval_mode(action, outcome.decision, outcome)
         async with self._prompt_lock:
@@ -1628,11 +1758,41 @@ class _LocalActionState:
                 # reach a file outside the workspace roots.
                 return await self._apply_approval_mode(action, "allow", outcome)
             if self._settled_prompts != settled:
-                outcome = await self._resolve_permission(action)
-            return await self._apply_approval_mode(action, outcome.decision, outcome)
+                outcome, held = await self._held_permission(action)
+            return await self._apply_approval_mode(
+                action, outcome.decision, outcome, reason=held
+            )
+
+    async def _held_permission(
+        self, action: GatedToolAction
+    ) -> tuple[PermissionOutcome, str | None]:
+        """The resolver's outcome, turned to ``ask`` with the reason when it allows
+        a file tool to write a path that decides what runs later: a grant says the
+        tool may run, not that it may change what runs later.
+        """
+        outcome = await self._resolve_permission(action)
+        protected = (
+            self._protected_file_write(action) if outcome.decision == "allow" else None
+        )
+        if protected is None:
+            return outcome, None
+        return replace(outcome, decision="ask"), protected_write_reason(
+            gated_tool_name(action), _printable(protected)
+        )
+
+    def _protected_file_write(self, action: GatedToolAction) -> str | None:
+        tool_name = gated_tool_name(action)
+        if tool_name not in _WRITE_TOOLS:
+            return None
+        return protected_target(tool_name, action.call.arguments)
 
     async def _apply_approval_mode(
-        self, action: GatedToolAction, mode: str, outcome: PermissionOutcome | None
+        self,
+        action: GatedToolAction,
+        mode: str,
+        outcome: PermissionOutcome | None,
+        *,
+        reason: str | None = None,
     ) -> RustEvent | None:
         """Act on the mode left once bypass and the resolver had their say."""
         if outcome is not None and outcome.authorized_path is not None:
@@ -1656,14 +1816,16 @@ class _LocalActionState:
                         message="Approval callbacks are not implemented yet",
                     )
                 required = outcome.required_permissions if outcome else ()
-                approved = (await self._ask_human(action, None, required)).approved
-                if not approved:
+                answer = await self._ask_human(action, reason, required)
+                if not answer.approved:
                     self._record_approval_meta(action.action_id, "skip", "ask", "user")
                     self._resolved_authorized_paths.pop(action.action_id, None)
                     return _failed_tool_action(
                         action,
                         code="tool_denied",
-                        message="Tool execution denied by approval callback",
+                        message=denial_message(
+                            answer, "Tool execution denied by approval callback"
+                        ),
                     )
                 self._record_approval_meta(action.action_id, "execute", "ask", "user")
                 return None
@@ -1694,15 +1856,18 @@ class _LocalActionState:
 
         The Host's per-call permission rules run first: a hard ``deny`` or a positive
         ``allow`` (allowlist grant, tool set to ALWAYS) settles the call without a
-        model call, and only the resolver's ``ask`` residue is classified. The
-        resolver's required permissions ride any escalation so a session/permanent
-        grant stays scoped to the call rather than the whole tool.
+        model call, and only the resolver's ``ask`` residue is classified. An allowed
+        call that writes a protected path is the exception: it goes straight to the
+        user with the guard's reason, still unclassified. The resolver's required
+        permissions ride any escalation so a session/permanent grant stays scoped to
+        the call rather than the whole tool.
         """
         # The Host permission resolver settles first. A hard deny or a positive
-        # allow (allowlist / ALWAYS grant) returns below WITHOUT emitting a
-        # ``tool_classification`` event -- those calls were never classified, so the
-        # approval-rejection metric's denominator is classified calls only, not every
-        # gated call. Account for that when defining the metric.
+        # allow (allowlist / ALWAYS grant, including one the protected-path guard
+        # asks about) returns below WITHOUT emitting a ``tool_classification``
+        # event -- those calls were never classified, so the approval-rejection
+        # metric's denominator is classified calls only, not every gated call.
+        # Account for that when defining the metric.
         required: tuple[JsonObject, ...] = ()
         outcome = await self._resolve_permission(action)
         if outcome.authorized_path is not None:
@@ -1715,19 +1880,10 @@ class _LocalActionState:
                 code="tool_denied",
                 message=outcome.reason or "Tool execution denied by approval policy",
             )
-        if outcome.decision == "allow":
-            self._record_approval_meta(action.action_id, "execute", "always", "smart")
-            # A process read or stop is cleared by policy, not by anything
-            # the user granted, so it carries no approval note -- one per
-            # poll while tailing a process would be pure spam -- and it must
-            # not reset the deny streak the escalation below counts on: a
-            # call that guards nothing should not interrupt the streak of
-            # calls that do.
-            if gated_tool_name(action) not in _PROCESS_UNGATED_BUILTINS:
-                self._smart_proceed(
-                    action.action_id, "Auto-approved: allowed by your permission rules"
-                )
-            return None
+        if (policy := self._config.tool_policy) is not None:
+            return await self._policy_gate(action, policy, outcome)
+        if outcome.decision == "allow" and outcome.secret_dump is None:
+            return await self._allowed_gate(action, outcome)
         required = outcome.required_permissions
 
         self._reset_smart_counters_on_new_turn(action.turn_id)
@@ -1771,11 +1927,15 @@ class _LocalActionState:
         # text, and ``cat a <x/Users/me/y`` reads like a file read. So does a
         # write from a root the Host cannot place before the command runs: one
         # it cannot check is not taken to be inside.
-        protected = protected_target(request.tool_name, action.call.arguments)
+        protected = protected_target(
+            request.tool_name,
+            action.call.arguments,
+            shell_read_allowlisted=outcome.shell_read_allowlisted,
+        )
         outside = self._outside_writable_roots(outcome.shell_write_paths)
         unplaced = next(iter(outcome.unplaced_shell_writes), None)
-        guarded = (
-            f"This changes {_printable(protected)}, which decides what runs later."
+        write_guard = (
+            protected_write_reason(request.tool_name, _printable(protected))
             if protected is not None
             else f"This writes {_printable(outside)}, outside the session's "
             "writable roots."
@@ -1785,6 +1945,13 @@ class _LocalActionState:
             if unplaced is not None
             else None
         )
+        # Held for a write, the user still learns the call prints secrets.
+        dump_guard = (
+            _secret_dump_reason(request.tool_name, outcome.secret_dump)
+            if outcome.secret_dump is not None
+            else None
+        )
+        guarded = " ".join(r for r in (write_guard, dump_guard) if r) or None
         if guarded is not None and result.verdict == ClassificationVerdict.ALLOW:
             result = result.model_copy(
                 update={"verdict": ClassificationVerdict.PROMPT, "reason": guarded}
@@ -1797,6 +1964,8 @@ class _LocalActionState:
             return None
 
         reason = result.reason or "Smart approve could not confirm this call is safe."
+        if guarded is not None and reason != guarded:
+            reason = _also(reason, guarded)
         if result.verdict == ClassificationVerdict.ERROR:
             # Unverifiable: never deny-and-continue silently -- ask the human now.
             return await self._smart_escalate(action, key, reason, result, required)
@@ -1823,14 +1992,65 @@ class _LocalActionState:
             message=f"Smart approve blocked this action: {reason}.{_SMART_DENY_CONTINUE_HINT}",
         )
 
+    async def _allowed_gate(
+        self, action: GatedToolAction, outcome: PermissionOutcome
+    ) -> RustEvent | None:
+        """Run a call your rules allow, unless it writes a path that decides what
+        runs later: that one call goes straight to the user, scoped to itself,
+        without a classification or a denial counted.
+
+        A POSIX line off the read allowlist goes through main's whole-line
+        scan, which over-matches by one prompt. PowerShell runs as on main, which
+        never guarded an allowed call: no scan here reads it.
+        """
+        tool_name = gated_tool_name(action)
+        protected = (
+            None
+            if outcome.powershell
+            else protected_target(
+                tool_name,
+                action.call.arguments,
+                shell_read_allowlisted=outcome.shell_read_allowlisted,
+            )
+        )
+        if protected is None:
+            self._record_approval_meta(action.action_id, "execute", "always", "smart")
+            # A process read or stop is cleared by policy, not by anything
+            # the user granted, so it carries no approval note -- one per
+            # poll while tailing a process would be pure spam -- and it must
+            # not reset the deny streak the escalation counts on: a call that
+            # guards nothing should not interrupt the streak of calls that do.
+            if tool_name not in _PROCESS_UNGATED_BUILTINS:
+                self._smart_proceed(
+                    action.action_id, "Auto-approved: allowed by your permission rules"
+                )
+            return None
+        request = build_classification_request(
+            action.call,
+            (),
+            writable_roots=[str(root) for root in self._writable_roots()],
+            project_roots=self._project_roots,
+        )
+        key = (request.tool_name, request.args_hash())
+        if key in self._session_approvals:
+            self._record_approval_meta(action.action_id, "execute", "always", "smart")
+            self._smart_proceed(action.action_id, "Approved earlier this session")
+            return None
+        reason = protected_write_reason(request.tool_name, _printable(protected))
+        return await self._smart_escalate(
+            action, key, reason, None, outcome.required_permissions
+        )
+
     def _emit_result(
         self,
         action: GatedToolAction,
         tool_name: str,
-        result: RiskClassificationResult,
+        result: RiskClassificationResult | None,
         outcome: str,
-        grant: ApprovalGrant | None = None,
+        grant: ApprovalAnswer | None = None,
     ) -> None:
+        if result is None:
+            return
         self._emit_classification(
             action,
             tool_name=tool_name,
@@ -1919,6 +2139,166 @@ class _LocalActionState:
                 "Failed to publish tool classification telemetry", exc_info=True
             )
 
+    async def _policy_gate(
+        self, action: GatedToolAction, policy: ToolPolicy, outcome: PermissionOutcome
+    ) -> RustEvent | None:
+        """Let the Host's ``tool_policy`` decide a ``classify`` call.
+
+        The resolver has already run and did not deny. The Runtime still asks the
+        human, keeps the human's session grants and writes the outcome onto the
+        tool result; the policy decides everything else.
+        """
+        tool_name = gated_tool_name(action)
+        arguments = classified_arguments(action.call)
+        key = call_key(tool_name, arguments)
+        granted = key in self._session_approvals or (
+            isinstance(action, RustProvidedToolCallAction)
+            and tool_name in self._session_approved_tools
+        )
+        rules = ToolPolicyRules(
+            # An exact-call grant first: the rules may also allow the call, but
+            # only the grant says the user already approved this very call.
+            allowed_by=(
+                "session_grant"
+                if granted
+                else "rules"
+                if outcome.decision == "allow"
+                else None
+            ),
+            shell_write_paths=tuple(
+                str(path)
+                for path in outcome.shell_write_paths
+                if self._outside_writable_roots((path,)) is not None
+            ),
+            unplaced_shell_writes=outcome.unplaced_shell_writes,
+            writable_roots=tuple(str(root) for root in self._writable_roots()),
+            project_roots=tuple(self._project_roots),
+            shell_read_allowlisted=outcome.shell_read_allowlisted,
+            secret_dump=outcome.secret_dump,
+            powershell=outcome.powershell,
+        )
+        call = ToolPolicyCall(
+            session_id=self._session_id,
+            turn_id=action.turn_id,
+            call_id=action.call_id,
+            tool_name=tool_name,
+            arguments=arguments,
+            can_ask_user=self._request_approval is not None,
+        )
+        decision = await self._policy_decision(policy, call, rules)
+        match decision:
+            case ToolPolicyAllow(note=note):
+                self._record_approval_meta(
+                    action.action_id, "execute", "always", "smart"
+                )
+                if note is not None:
+                    self._record_approval_note(action.action_id, note)
+                await self._settle_policy(
+                    policy,
+                    call,
+                    action,
+                    ToolPolicySettlement("allowed", "policy", None),
+                )
+                return None
+            case ToolPolicyDeny(reason=reason):
+                self._record_approval_meta(action.action_id, "skip", "never", "smart")
+                await self._settle_policy(
+                    policy, call, action, ToolPolicySettlement("denied", "policy", None)
+                )
+                self._resolved_authorized_paths.pop(action.action_id, None)
+                return _failed_tool_action(action, code="tool_denied", message=reason)
+            case ToolPolicyAskUser(reason=reason, approved_note=approved_note):
+                return await self._policy_ask_user(
+                    action,
+                    policy,
+                    call,
+                    key,
+                    reason=reason,
+                    approved_note=approved_note,
+                    required=outcome.required_permissions,
+                )
+
+    async def _policy_decision(
+        self, policy: ToolPolicy, call: ToolPolicyCall, rules: ToolPolicyRules
+    ) -> ToolPolicyDecision:
+        try:
+            return await policy.decide(call, rules, conversation_facts(self._messages))
+        except Exception:
+            # Cancellation is not an Exception: an interrupted Turn cancels the
+            # decision and the call, and nothing is settled.
+            logger.warning(
+                "Tool policy failed for %s; asking the user",
+                call.tool_name,
+                exc_info=True,
+            )
+            return ToolPolicyAskUser(reason=_POLICY_FAILED_REASON, approved_note=None)
+
+    async def _policy_ask_user(
+        self,
+        action: GatedToolAction,
+        policy: ToolPolicy,
+        call: ToolPolicyCall,
+        key: tuple[str, str],
+        *,
+        reason: str,
+        approved_note: str | None,
+        required: tuple[JsonObject, ...],
+    ) -> RustEvent | None:
+        if self._request_approval is None:
+            self._record_approval_meta(action.action_id, "skip", "ask", "user")
+            await self._settle_policy(
+                policy, call, action, ToolPolicySettlement("denied", "headless", None)
+            )
+            self._resolved_authorized_paths.pop(action.action_id, None)
+            return _failed_tool_action(action, code="tool_denied", message=reason)
+        grant = await self._ask_human(action, reason, required)
+        if not grant.approved or isinstance(grant, ApprovalDenial):
+            self._record_approval_meta(action.action_id, "skip", "ask", "user")
+            await self._settle_policy(
+                policy, call, action, ToolPolicySettlement("denied", "user", None)
+            )
+            self._resolved_authorized_paths.pop(action.action_id, None)
+            return _failed_tool_action(
+                action, code="tool_denied", message=denial_message(grant, reason)
+            )
+        if grant.remembered:
+            self._session_approvals.add(key)
+            if not isinstance(action, RustRuntimeBuiltinToolCallAction):
+                # Provided/MCP tools have no resolver patterns, so a session grant
+                # covers the whole tool rather than one exact argument set.
+                self._session_approved_tools.add(call.tool_name)
+        self._record_approval_meta(action.action_id, "execute", "ask", "user")
+        if approved_note is not None:
+            self._record_approval_note(action.action_id, approved_note)
+        await self._settle_policy(
+            policy,
+            call,
+            action,
+            ToolPolicySettlement("allowed", "user", _SETTLED_GRANTS[grant]),
+        )
+        return None
+
+    async def _settle_policy(
+        self,
+        policy: ToolPolicy,
+        call: ToolPolicyCall,
+        action: GatedToolAction,
+        settlement: ToolPolicySettlement,
+    ) -> None:
+        """Tell the policy how the call ended, and keep its record on the result.
+
+        A failure here never changes the call's outcome: it is already decided.
+        """
+        try:
+            record = await policy.settled(call, settlement)
+        except Exception:
+            logger.warning(
+                "Tool policy failed to settle %s", call.tool_name, exc_info=True
+            )
+            return
+        if record is not None:
+            self._classifications[action.action_id] = record
+
     def _reset_smart_counters_on_new_turn(self, turn_id: str) -> None:
         if turn_id == self._smart_turn_id:
             return
@@ -1941,7 +2321,7 @@ class _LocalActionState:
         action: GatedToolAction,
         key: tuple[str, str],
         reason: str,
-        result: RiskClassificationResult,
+        result: RiskClassificationResult | None,
         required: tuple[JsonObject, ...] = (),
     ) -> RustEvent | None:
         """Ask the human. Deny (or headless, with no responder) fails the call back to
@@ -1961,11 +2341,12 @@ class _LocalActionState:
             self._record_approval_meta(action.action_id, "skip", "ask", "user")
             self._emit_result(action, tool_name, result, _ESCALATED_DENIED, grant)
             self._resolved_authorized_paths.pop(action.action_id, None)
-            return _failed_tool_action(action, code="tool_denied", message=reason)
+            return _failed_tool_action(
+                action, code="tool_denied", message=denial_message(grant, reason)
+            )
         if grant.remembered:
-            if isinstance(action, RustRuntimeBuiltinToolCallAction):
-                self._session_approvals.add(key)
-            else:
+            self._session_approvals.add(key)
+            if not isinstance(action, RustRuntimeBuiltinToolCallAction):
                 # Provided/MCP tools have no resolver patterns, so a session grant
                 # covers the whole tool rather than one exact argument set.
                 self._session_approved_tools.add(tool_name)
@@ -1987,7 +2368,7 @@ class _LocalActionState:
 
         tools = action.model_input.tool_catalog
         if isinstance(tools, RustModelToolCatalogReplace):
-            self._tools = list(tools.tools)
+            self._tools = ToolCatalogue(tools.tools)
             self._tool_revision = tools.revision
         elif isinstance(tools, RustModelToolCatalogKeep):
             if self._tool_revision is None:
@@ -2200,6 +2581,8 @@ __all__ = [
     "AcceptOrRetryPostLlmHandler",
     "AgentScopedHook",
     "AgentScopedPreLlmHook",
+    "ApprovalAnswer",
+    "ApprovalDenial",
     "ApprovalGrant",
     "ApprovalRequester",
     "ClassificationSink",

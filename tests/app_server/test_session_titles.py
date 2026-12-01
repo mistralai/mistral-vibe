@@ -778,3 +778,116 @@ async def test_generate_gives_up_past_the_total_time_limit() -> None:
     # Assert
     assert title is None
     assert len(started) == 1
+
+
+def test_a_tool_result_held_in_structured_output_counts_and_reads() -> None:
+    # Prepare: public history keeps some results in ``output`` only.
+    state = CompletedEffectState(
+        output={"content": "def login(): ..."},
+        display=EffectResultDisplay(success=True, message="done"),
+    )
+    entry = _effect(tool_name="read_file", state=state)
+
+    # Do
+    cadence = TitleCadence([entry])
+    transcript = build_title_transcript([entry])
+
+    # Assert
+    assert cadence.steps == 1
+    assert 'tool result(read_file): {"content": "def login(): ..."}' in transcript
+
+
+def test_a_tool_result_held_in_content_blocks_reads_as_their_text() -> None:
+    # Prepare: a settled result keeps its text only in ``output.content``.
+    state = CompletedEffectState(
+        output={
+            "type": "success",
+            "content": [
+                {"type": "text", "text": "first line"},
+                {"type": "image", "data": "", "mimeType": "image/png"},
+                {"type": "text", "text": "second line"},
+            ],
+        },
+        display=EffectResultDisplay(success=True, message="done"),
+    )
+    entry = _effect(tool_name="bash", state=state)
+
+    # Do
+    cadence = TitleCadence([entry])
+    transcript = build_title_transcript([entry])
+
+    # Assert
+    assert cadence.steps == 1
+    assert "tool result(bash): first line\nsecond line" in transcript
+
+
+def test_a_transcript_without_user_text_keeps_the_assistant_and_tools() -> None:
+    # Prepare
+    entries = [
+        _user("deploy with sk-secret-123"),
+        _assistant("Deploying the service"),
+        _effect(tool_name="bash", state=_completed("deployed")),
+    ]
+
+    # Do
+    transcript = build_title_transcript(entries, include_user_text=False)
+
+    # Assert
+    assert "sk-secret-123" not in transcript
+    assert "user:" not in transcript
+    assert "assistant: Deploying the service" in transcript
+    assert "tool result(bash): deployed" in transcript
+
+
+@pytest.mark.parametrize(
+    ("output", "counts"),
+    [
+        ({"content": [{"type": "text", "text": ""}], "exit_code": 0}, True),
+        (
+            {"content": [{"type": "text", "text": ""}, {"type": "text", "text": ""}]},
+            True,
+        ),
+        ({"content": [{"type": "text", "text": "done"}]}, True),
+        ({}, False),
+        ("   ", False),
+        (0, True),
+    ],
+)
+def test_a_structured_tool_output_counts_as_a_step_when_it_reads_as_text(
+    output: JsonValue, counts: bool
+) -> None:
+    # Prepare: an output whose text blocks are all empty still reads as JSON.
+    state = CompletedEffectState(
+        output=output, display=EffectResultDisplay(success=True, message="done")
+    )
+    entry = _effect(tool_name="bash", state=state)
+
+    # Do
+    cadence = TitleCadence([entry])
+    transcript = build_title_transcript([entry])
+
+    # Assert: counting and the transcript agree.
+    assert cadence.steps == (1 if counts else 0)
+    assert ("tool result(bash):" in transcript) is counts
+
+
+def test_counting_a_large_structured_output_does_not_serialize_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Prepare
+    state = CompletedEffectState(
+        output={"rows": [{"id": index} for index in range(1000)]},
+        display=EffectResultDisplay(success=True, message="done"),
+    )
+    entry = _effect(tool_name="query", state=state)
+
+    def refuse(*_args: object, **_kwargs: object) -> str:
+        raise AssertionError("serialized")
+
+    monkeypatch.setattr("vibe.app_server._session_titles.json.dumps", refuse)
+
+    # Do
+    cadence = TitleCadence([entry])
+
+    # Assert
+    assert cadence.steps == 1

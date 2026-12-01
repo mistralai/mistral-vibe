@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use crate::server::Client;
 use crate::server::{
     method, CallbackAddress, CallbackOutput, UserAnswer, UserQuestionRequest, UserQuestionResult,
 };
+use crate::server::{Client, RequestFailure};
 
 use super::{
     callback_active, current_question, delivered, is_other_selected, is_submit_selected,
@@ -14,7 +14,7 @@ use super::{
 };
 use crate::app::App;
 
-/// The server's reply to a question's `callback/result`; `retry` reopens a rejected answer.
+/// The server's reply to a question's `callback/result`; `retry` reopens a rejected answer whose callback is still open.
 pub struct Event {
     pub reply: Result<(), String>,
     pub retry: Option<(CallbackAddress, UserQuestionRequest)>,
@@ -193,8 +193,8 @@ pub fn dismiss(app: &mut App, source: &QuestionSource) {
         question.source = None;
         close(app);
         show_pending(app);
-        settle_loading(app);
     }
+    settle_loading(app);
 }
 
 /// Hide the app without answering; the caller owns `source`.
@@ -251,14 +251,19 @@ fn respond(app: &mut App, client: &Arc<Client>, result: UserQuestionResult) {
     let client = client.clone();
     crate::ui_event::spawn(app, async move {
         let reply = client.request(method::CALLBACK_RESULT, params).await;
+        let gone = reply.as_ref().is_err_and(|error| {
+            error
+                .downcast_ref::<RequestFailure>()
+                .is_some_and(RequestFailure::is_callback_gone)
+        });
         Event {
             reply: reply.map(drop).map_err(|error| format!("{error:#}")),
-            retry,
+            retry: retry.filter(|_| !gone),
         }
     });
 }
 
-/// Show a rejected answer and reopen its question; a rejected cancel is dropped so a dead callback cannot trap the user.
+/// Show a rejected answer and reopen its question; a rejected cancel or a gone callback is dropped so it cannot trap the user.
 pub fn apply_event(app: &mut App, event: Event) {
     let Err(error) = event.reply else {
         return settle_loading(app);

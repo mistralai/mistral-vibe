@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -59,6 +60,9 @@ class SessionSeenState:
         return metadata.model_copy(
             update={"unseen_at": self.unseen_at, "seen_at": self.seen_at}
         )
+
+
+type SeenStateTransform = Callable[[SessionSeenState, datetime], SessionSeenState]
 
 
 def _ms(at: datetime) -> int:

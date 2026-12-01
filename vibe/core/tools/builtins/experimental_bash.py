@@ -12,6 +12,9 @@ from pydantic import AliasChoices, BaseModel, Field, computed_field, model_valid
 from vibe.core.scratchpad import is_scratchpad_path
 from vibe.core.tools.base import BaseTool, BaseToolConfig, BaseToolState, ToolPermission
 from vibe.core.tools.builtins._shell_command_policy import (
+    ONLY_READING_COMMANDS_POSIX,
+    READ_ONLY_COMMANDS_POSIX,
+    READ_ONLY_COMMANDS_WINDOWS,
     analyze_shell_command_policy,
     git_repository_requires_approval,
     path_candidates,
@@ -163,56 +166,14 @@ def _extract_commands(command: str) -> list[str]:
     return list(analyze_shell_command(command).command_parts)
 
 
-_READ_ONLY_COMMANDS_WINDOWS = ["dir", "findstr", "more", "type", "ver", "where"]
-_READ_ONLY_COMMANDS_POSIX = [
-    "basename",
-    "cat",
-    "comm",
-    "cut",
-    "date",
-    "diff",
-    "dirname",
-    "du",
-    "file",
-    "find",
-    "fmt",
-    "fold",
-    "grep",
-    "head",
-    "join",
-    "less",
-    "ls",
-    "md5sum",
-    "more",
-    "nl",
-    "od",
-    "paste",
-    "pwd",
-    "readlink",
-    "sha1sum",
-    "sha256sum",
-    "shasum",
-    "sort",
-    "stat",
-    "sum",
-    "tac",
-    "tail",
-    "tr",
-    "uname",
-    "uniq",
-    "wc",
-    "which",
-]
-
-
 def default_read_only_commands() -> list[str]:
     return list(
-        _READ_ONLY_COMMANDS_WINDOWS if is_windows() else _READ_ONLY_COMMANDS_POSIX
+        READ_ONLY_COMMANDS_WINDOWS if is_windows() else READ_ONLY_COMMANDS_POSIX
     )
 
 
 def posix_read_only_commands() -> list[str]:
-    return list(_READ_ONLY_COMMANDS_POSIX)
+    return list(READ_ONLY_COMMANDS_POSIX)
 
 
 def posix_shell_default_allowlist() -> list[str]:
@@ -278,7 +239,7 @@ def _get_default_denylist_standalone() -> list[str]:
 
 
 _MUTATING_PATH_COMMANDS = {"cd", "chmod", "chown", "cp", "mkdir", "mv", "rm", "touch"}
-_PATH_COMMANDS = _MUTATING_PATH_COMMANDS | set(_READ_ONLY_COMMANDS_POSIX)
+_PATH_COMMANDS = _MUTATING_PATH_COMMANDS | ONLY_READING_COMMANDS_POSIX
 
 
 def _looks_like_path(token: str, cwd: Path) -> bool:

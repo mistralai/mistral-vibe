@@ -4,9 +4,11 @@ use std::collections::HashSet;
 
 use serde_json::json;
 use vibe_rs::app::App;
-use vibe_rs::server::StorageUsage;
+use vibe_rs::server::{StorageLeftoversCleanResponse, StorageUsage};
 use vibe_rs::storage_panel::outcome::kept_row;
 use vibe_rs::storage_panel::{delete, leftovers, replace, Confirm, ReviewKind, View};
+
+use crate::support::{render, rows};
 
 fn set(ids: &[&str]) -> HashSet<String> {
     ids.iter().map(|id| (*id).to_owned()).collect()
@@ -97,6 +99,35 @@ fn a_review_left_empty_closes_and_never_sends_an_empty_request() {
     assert!(app.storage.busy.is_none());
 }
 
+/// A cleanup of everything offered, with the server's rescan handled before or after its answer.
+fn clean_all(update_first: bool) -> (bool, Option<String>) {
+    let mut app = reviewing(
+        ReviewKind::Cleanup,
+        usage(&[], &["w1"], &["f1"]),
+        &["w1", "f1"],
+    );
+    leftovers::begin(&mut app).unwrap();
+    let answer = StorageLeftoversCleanResponse {
+        removed: vec!["w1".into(), "f1".into()],
+        ..Default::default()
+    };
+    if update_first {
+        replace(&mut app, usage(&[], &[], &[]));
+        leftovers::cleaned(&mut app, Ok(answer));
+    } else {
+        leftovers::cleaned(&mut app, Ok(answer));
+        replace(&mut app, usage(&[], &[], &[]));
+    }
+    let notice = app.overlays.notice.as_ref().map(|n| n.text.clone());
+    (app.storage.view == View::Panel, notice)
+}
+
+#[test]
+fn a_rescan_during_the_clean_request_never_closes_the_review_as_changed() {
+    assert_eq!(clean_all(true), clean_all(false));
+    assert_eq!(clean_all(true), (true, None));
+}
+
 #[test]
 fn kept_rows_group_by_reason_for_sessions_and_items_alike() {
     let kept = [
@@ -109,4 +140,19 @@ fn kept_rows_group_by_reason_for_sessions_and_items_alike() {
         Some("Kept 3 sessions: in use (Santa, Flaky), already gone (Mirror).")
     );
     assert_eq!(kept_row(&[], ("item", "items")), None);
+}
+
+#[test]
+fn the_delete_review_says_only_worktrees_no_active_session_uses_go() {
+    let mut app = reviewing(ReviewKind::Delete, usage(&["a"], &[], &[]), &["a"]);
+    let screen = rows(&render(120, 30, |f| app.draw(f)));
+    let text: Vec<&str> = screen
+        .iter()
+        .flat_map(|line| line.split(|c: char| c.is_whitespace() || c == '│'))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let text = text.join(" ");
+    let why =
+        "Worktrees no active session uses are removed; uncommitted work is saved to a git ref.";
+    assert!(text.contains(why), "{text}");
 }

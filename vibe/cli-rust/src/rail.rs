@@ -6,10 +6,13 @@ use crate::app::App;
 use crate::focus::Focus;
 use crate::server::{Client, SessionStatus};
 
+mod focus;
 mod keys;
+pub mod nav;
 mod used;
 mod window;
 
+pub use focus::{back, enter, leave};
 pub use keys::{direction, handle_key, is_toggle_key, nav_key};
 pub use used::{hint_hidden, load_use, save_use};
 pub use window::{
@@ -48,8 +51,12 @@ pub struct Rail {
     pub focused: bool,
     /// The highlighted item while focused.
     pub selected: Option<Item>,
+    /// The composer or footer target navigation mode is on instead of a chip.
+    pub chrome: Option<nav::Chrome>,
     /// Jump letters show from Ctrl+X in the prompt until an item opens.
     pub letters: bool,
+    /// Whether the last frame led the rail with its `Ctrl+X to navigate` hint.
+    pub hint_painted: bool,
     /// Painted items as `(item, x, width)` inside `area`, for mouse routing.
     pub hits: Vec<(Item, u16, u16)>,
     /// Items the latest frame had no room for; the keyboard skips them too.
@@ -64,6 +71,8 @@ pub struct Rail {
     pub scroll_max: usize,
     /// Rows the last frame showed, a PageUp/PageDown step.
     pub scroll_page: usize,
+    /// Ctrl+F: windows grow to the terminal's height, until toggled back.
+    pub expanded: bool,
     /// Unix seconds of the last Ctrl+X or chip click, and the one the cache holds.
     pub used_at: Option<i64>,
     pub saved_at: Option<i64>,
@@ -83,6 +92,11 @@ impl Default for Scroll {
     }
 }
 
+/// Whether windows take the terminal's height; a child view keeps the transcript it shows.
+pub fn expanded(app: &App) -> bool {
+    app.rail.expanded && app.subagents.viewed_subagent_id.is_none()
+}
+
 /// The open tasks, PR, goal or plan window, while its item is still on the rail; a task's output stays after its task ended.
 pub fn window(app: &App) -> Option<Item> {
     let output = app.tasks_panel.shown().is_some();
@@ -96,7 +110,8 @@ pub fn prune(app: &mut App) {
     if app.rail.window.is_some() && window(app).is_none() {
         app.rail.window = None;
     }
-    if app.rail.focused && items(app).is_empty() {
+    let elsewhere = app.rail.chrome.is_some() || app.session_nav.cursor.is_some();
+    if app.rail.focused && items(app).is_empty() && !elsewhere {
         leave(app);
     }
 }
@@ -165,39 +180,12 @@ pub fn selected(app: &App) -> Option<Item> {
         .or_else(|| items.first().copied())
 }
 
-/// Enter the rail with its letters, on the open window's item or else the first one.
-pub fn enter(app: &mut App) -> bool {
-    let Some(first) = painted(app).first().copied() else {
-        return false;
-    };
-    crate::completion_manager::dismiss(app);
-    crate::selection::blur_composer(app);
-    let open = open_item(app);
-    app.rail.focused = true;
-    app.rail.letters = true;
-    app.rail.selected = open.or(Some(first));
-    used::mark_used(app);
-    true
-}
-
-/// Hand the keyboard back to the prompt; the jump letters go with the focus.
-pub fn leave(app: &mut App) {
-    app.rail.focused = false;
-    app.rail.letters = false;
-}
-
-/// Leave the letters: back to the open window, which still closes to the rail, else to the prompt.
-pub fn back(app: &mut App) {
-    match window_open(app) {
-        true => app.rail.letters = false,
-        false => leave(app),
-    }
-}
-
 /// Open what an item stands for; the rail keeps focus underneath, so closing it comes back here.
 pub fn open(app: &mut App, client: &Arc<Client>, item: Item) {
     crate::completion_manager::dismiss(app);
     app.rail.selected = Some(item);
+    app.rail.chrome = None;
+    crate::session_nav::leave(app);
     app.rail.letters = false;
     crate::selection::clear_region(app, crate::selection::RegionId::RailWindow);
     if app.subagents.viewed_subagent_id.is_some() && item != Item::Agents {
@@ -256,12 +244,21 @@ pub fn click(app: &mut App, client: &Arc<Client>, column: u16, row: u16) {
         if open_item(app) == Some(item) && window::close(app, item) {
             return;
         }
-        open(app, client, item);
-        match item {
-            Item::Prs => crate::telemetry::slash_command_clicked(app, "/pr", "rail"),
-            Item::Loops => crate::telemetry::slash_command_clicked(app, "/loop", "rail"),
-            _ => {}
-        }
+        open_recorded(app, client, item, "rail");
+    }
+}
+
+/// `open`, recording `/pr` and `/loop` when their window was not already open: a click is `rail`, a key in Ctrl+X navigation mode `navigation`, as for `/model`.
+pub(crate) fn open_recorded(app: &mut App, client: &Arc<Client>, item: Item, entry_point: &str) {
+    let was_open = open_item(app) == Some(item);
+    open(app, client, item);
+    if was_open {
+        return;
+    }
+    match item {
+        Item::Prs => crate::telemetry::slash_command_clicked(app, "/pr", entry_point),
+        Item::Loops => crate::telemetry::slash_command_clicked(app, "/loop", entry_point),
+        _ => {}
     }
 }
 
@@ -292,5 +289,5 @@ pub fn switch(app: &mut App, client: &Arc<Client>, right: bool) {
         None if right => 0,
         None => items.len() - 1,
     };
-    open(app, client, items[next]);
+    open_recorded(app, client, items[next], "navigation");
 }

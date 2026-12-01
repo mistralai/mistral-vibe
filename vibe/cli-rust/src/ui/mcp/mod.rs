@@ -3,19 +3,15 @@
 pub(crate) mod layout;
 
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
-use ratatui::widgets::{Block, Borders, Clear};
 use ratatui::Frame;
 
+use super::browser_box::{self, GUTTER, SCROLLBAR_GUTTER};
+use super::theme::on_bg;
 use super::visual_lines::VisualLine;
-use super::{hint_line, scrollbar, search_field, theme};
+use super::{hint_line, popup_box, search_field};
 use crate::app::App;
 use crate::mcp::{help_text, rows};
-
-/// Columns the option list loses to the border, the padding and its own gutter.
-const GUTTER: u16 = 6;
-/// One more column when the list overflows and reserves a scrollbar.
-const SCROLLBAR_GUTTER: u16 = 7;
+use crate::mouse::MouseTarget;
 
 /// Draw the whole screen with the browser replacing the input box.
 pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
@@ -31,14 +27,11 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
 /// Lay the rows out, reserving the scrollbar gutter once they overflow.
 fn visual_lines(app: &App, area: Rect) -> Vec<VisualLine> {
     let rows = rows::rows(&app.mcp);
-    let width = area.width.saturating_sub(GUTTER) as usize;
     let selected = app.mcp.list.selected();
-    let lines = layout::lines(&rows, selected, width);
-    if lines.len() <= visible_lines(lines.len(), area.height) {
-        return lines;
-    }
-    let width = area.width.saturating_sub(SCROLLBAR_GUTTER) as usize;
-    layout::lines(&rows, selected, width)
+    let visible = area.height as usize / 2;
+    browser_box::fit(area.width, visible, |width| {
+        layout::lines(&rows, selected, width)
+    })
 }
 
 /// Total box height: 2 borders + header + options + help.
@@ -65,33 +58,16 @@ fn draw_box(app: &mut App, f: &mut Frame, area: Rect, lines: &[VisualLine]) {
     if area.height < 5 {
         return;
     }
-    f.render_widget(Clear, area);
-    f.buffer_mut()
-        .set_style(area, Style::default().bg(theme::background()));
-    let border = theme::border_style().bg(theme::background());
-    f.render_widget(
-        Block::default().borders(Borders::ALL).border_style(border),
-        area,
-    );
-
-    f.buffer_mut().set_string(
-        area.x + 2,
-        area.y + 1,
-        rows::title(&app.mcp),
-        Style::default()
-            .fg(theme::primary())
-            .bg(theme::background())
-            .add_modifier(Modifier::BOLD),
-    );
-
+    popup_box::frame(f, area, on_bg::border());
+    popup_box::title(f, area, &rows::title(&app.mcp));
     let header = header_height(app);
+    let target = MouseTarget::Mcp;
     if header > 1 {
         let placeholder = if app.mcp.viewing_name.is_some() {
             "Search tools by name or description"
         } else {
             "Search servers and connectors"
         };
-        let target = crate::mouse::MouseTarget::Mcp;
         let field = crate::mcp::search::field;
         search_field::draw_under_title(app, f, area, field, placeholder, target);
     }
@@ -116,39 +92,9 @@ fn draw_box(app: &mut App, f: &mut Frame, area: Rect, lines: &[VisualLine]) {
         visible as u16,
     );
     let offset = app.mcp.list.layout(&options, rows);
-    crate::mouse::register_region(app, list_area, crate::mouse::MouseTarget::Mcp);
-
-    for (row, line) in lines.iter().skip(offset).take(visible).enumerate() {
-        draw_line(f, area, top + row as u16, line, overflows);
-    }
-
-    if overflows {
-        let bar = Rect::new(area.x + area.width - 4, top, 1, visible as u16);
-        scrollbar::draw(
-            app,
-            f,
-            crate::mouse::MouseTarget::Mcp,
-            bar,
-            lines.len() as u16,
-            visible as u16,
-            offset as u16,
-        );
-    }
-
+    crate::mouse::register_region(app, list_area, target);
+    browser_box::draw_lines(app, f, area, rows, lines, offset, target);
     hint_line::draw_footer(f, area, &help);
-}
-
-fn draw_line(f: &mut Frame, area: Rect, y: u16, line: &VisualLine, overflows: bool) {
-    if line.highlighted {
-        let gutter = if overflows { SCROLLBAR_GUTTER } else { GUTTER };
-        let bar = Rect::new(area.x + 3, y, area.width.saturating_sub(gutter), 1);
-        super::list_cursor::paint(f, bar);
-    }
-    let mut x = area.x + 3;
-    for span in &line.spans {
-        f.buffer_mut().set_string(x, y, &span.content, span.style);
-        x += span.content.chars().count() as u16;
-    }
 }
 
 #[cfg(test)]

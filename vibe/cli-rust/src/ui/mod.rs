@@ -31,6 +31,7 @@ pub mod goal_panel;
 pub mod goal_row;
 pub mod highlight;
 pub(crate) mod hint_line;
+pub mod hooks;
 pub mod jump_to_bottom;
 pub(crate) mod list_cursor;
 mod list_hover;
@@ -43,10 +44,12 @@ pub mod loops;
 pub mod markdown;
 pub mod mcp;
 pub mod mcp_oauth;
+pub mod mode_picker;
 pub mod model_picker;
 pub mod narrator;
 pub mod notice;
 pub mod plugins;
+mod popup_box;
 pub mod pr_row;
 pub mod proxy_setup;
 pub mod pulse;
@@ -61,6 +64,7 @@ pub mod release_notes;
 pub mod reverse_search;
 pub mod rewind;
 pub mod rng;
+mod runs;
 pub mod scrollbar;
 pub(crate) mod search_field;
 pub mod selection;
@@ -86,7 +90,7 @@ pub(crate) mod trust_folders_selection;
 mod trust_folders_text;
 pub mod trusted_folders;
 pub mod trusted_folders_add;
-pub(crate) mod visual_lines;
+pub mod visual_lines;
 pub mod voice_app;
 
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -148,6 +152,7 @@ fn draw_session_screen(app: &mut App, f: &mut Frame, area: ratatui::layout::Rect
         Focus::Mcp => mcp::draw(app, f, area),
         Focus::Plugins => plugins::draw(app, f, area),
         Focus::TrustedFolders => trusted_folders::draw(app, f, area),
+        Focus::Hooks => hooks::draw(app, f, area),
         Focus::Skills => skills_browser::draw(app, f, area),
         Focus::ContextApp => context_app::draw(app, f, area),
         Focus::McpOAuth => mcp_oauth::draw(app, f, area),
@@ -157,6 +162,7 @@ fn draw_session_screen(app: &mut App, f: &mut Frame, area: ratatui::layout::Rect
         Focus::ModelPicker => model_picker::draw(app, f, area),
         Focus::LogLevelPicker => log_level_picker::draw(app, f, area),
         Focus::ThinkingPicker => thinking_picker::draw(app, f, area),
+        Focus::ModePicker => mode_picker::draw(app, f, area),
         // The rail's letters over the loop list keep the list drawn, like the other rail windows.
         Focus::Loops | Focus::Rail if app.loops.open => loops::draw(app, f, area),
         Focus::Goal => goal_panel::draw(app, f, area),
@@ -182,6 +188,9 @@ pub fn input_box_height(app: &App, area_width: u16, area_height: u16) -> u16 {
     lines.clamp(3, max_content) + 2
 }
 
+/// Transcript rows an expanded rail window leaves above the loading row.
+pub(crate) const MIN_TRANSCRIPT_ROWS: u16 = 2;
+
 /// Render the main chat UI (chat, loading, popup, todo, input, footer).
 fn draw_base(app: &mut App, f: &mut Frame, area: ratatui::layout::Rect) {
     // The input box is back: the last bottom app's box selection goes with it.
@@ -198,7 +207,8 @@ fn draw_base(app: &mut App, f: &mut Frame, area: ratatui::layout::Rect) {
     let popup_height = completion_popup::popup_height(app, area.width);
     // A rail item's window takes the input box's place; the box is also hidden while a child is viewed.
     let box_height = input_box_height(app, area.width, area.height);
-    let window_height = rail_window::slot_height(app, area, box_height);
+    let room = bottom_app::room(app, area).saturating_sub(popup_height);
+    let window_height = rail_window::slot_height(app, area, box_height, room);
     let input_height = match app.subagents.viewed_subagent_id.is_some() || window_height > 0 {
         true => 0,
         false => box_height,
@@ -216,25 +226,20 @@ fn draw_base(app: &mut App, f: &mut Frame, area: ratatui::layout::Rect) {
 
     app.view.input_area = chunks[4];
     // A child view swaps the rendered transcript in the same scroll region.
-    // The render cache and the last measured height belong to the transcript:
-    // their revision streams are independent, so both must follow the swap.
     let viewed_child = app.subagents.viewed_subagent_id.clone();
     let mut swapped = false;
     if let Some(child_id) = &viewed_child {
         if let Some(child) = app.subagents.transcripts.child_mut(child_id) {
-            std::mem::swap(&mut app.view.transcript, &mut child.transcript);
-            std::mem::swap(&mut app.view.transcript_cache, &mut child.cache);
-            std::mem::swap(&mut app.view.last_total, &mut child.last_total);
+            child.swap_with(&mut app.view);
             swapped = true;
         }
     }
     transcript::draw(app, f, chunks[0]);
+    crate::session_nav::settled(app);
     if swapped {
         let child_id = viewed_child.clone().unwrap_or_default();
         if let Some(child) = app.subagents.transcripts.child_mut(&child_id) {
-            std::mem::swap(&mut app.view.transcript, &mut child.transcript);
-            std::mem::swap(&mut app.view.transcript_cache, &mut child.cache);
-            std::mem::swap(&mut app.view.last_total, &mut child.last_total);
+            child.swap_with(&mut app.view);
         }
         // The placeholder sits on the gap row above the first rendered row; with none, transcript::draw owns it.
         if let Some(placeholder) = app

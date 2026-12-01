@@ -8,7 +8,7 @@ from e2e.app_server.scenario import Timeline, take_snapshot
 _VIBE = entry(
     "vibe",
     "bc8a8e60fb36cc89b5fe19578a8459ae",
-    description="Skills and components shipped with the Vibe CLI.",
+    description="Skills and capabilities shipped with Vibe",
     components=[
         ("skill", "vibe:create-plugin"),
         ("skill", "vibe:import"),

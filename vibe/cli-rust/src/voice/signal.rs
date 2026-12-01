@@ -12,6 +12,7 @@ const MIN_SIGNAL_RECORDING_DURATION_MS: u64 = 500;
 pub struct RecordingSignal {
     duration_ms: AtomicU64,
     has_signal: AtomicBool,
+    device_lost: AtomicBool,
 }
 
 impl RecordingSignal {
@@ -26,7 +27,17 @@ impl RecordingSignal {
             .store(duration.as_millis() as u64, Ordering::Relaxed);
     }
 
+    /// The input device stopped on its own, e.g. the microphone was unplugged.
+    pub fn lose_device(&self) {
+        self.device_lost.store(true, Ordering::Relaxed);
+    }
+
     pub fn completion(&self, got_text: bool, platform: &str) -> Option<VoiceEvent> {
+        if self.device_lost.load(Ordering::Relaxed) {
+            return Some(VoiceEvent::Error(
+                "The microphone stopped recording.".to_owned(),
+            ));
+        }
         if got_text {
             return None;
         }

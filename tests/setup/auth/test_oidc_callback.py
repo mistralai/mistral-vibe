@@ -29,7 +29,7 @@ async def connect(
     assert len(sockets) == 1
     host, port = sockets[0].getsockname()[:2]
     assert host == "127.0.0.1"
-    return await asyncio.wait_for(asyncio.open_connection(host, port), 1)
+    return await asyncio.open_connection(host, port)
 
 
 async def send(callback: OidcCallback, request: bytes) -> bytes:
@@ -148,6 +148,7 @@ async def test_callback_decline_is_safe_and_requires_matching_state(callback) ->
     )
     with pytest.raises(OidcError, match="authorization was declined") as raised:
         await callback.result
+    assert raised.value.reason == "access_denied"
     assert "secret" not in str(raised.value)
     assert b"secret" not in response
 
@@ -162,8 +163,9 @@ async def test_callback_provider_error_other_than_denial_reports_failure(
     assert_branded_page(
         response, "Sign-in failed", "Return to your terminal and try again."
     )
-    with pytest.raises(OidcError, match="authorization was declined"):
+    with pytest.raises(OidcError, match="authorization was declined") as raised:
         await callback.result
+    assert raised.value.reason == "provider_error"
 
 
 @pytest.mark.asyncio

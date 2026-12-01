@@ -33,3 +33,19 @@ impl OutputType {
         Ok(())
     }
 }
+
+/// What a Turn's input is: a user's message, or context a Runtime sent as the Turn's
+/// input (`context_input`), which may be empty when notifications are the input.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TurnInputKind {
+    #[default]
+    User,
+    Context,
+}
+
+impl TurnInputKind {
+    pub(crate) fn is_user(&self) -> bool {
+        matches!(self, Self::User)
+    }
+}

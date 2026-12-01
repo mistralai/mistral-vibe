@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use super::model::{self, space, Space};
 use super::review::review_estimate;
-use super::{request, warn, Action, Confirm, ReviewKind, Target};
+use super::{report, request, warn, Action, Confirm, ReviewKind, Target};
 use crate::app::{App, Severity};
 use crate::commands::submission::new_message_id;
 use crate::server::{Client, StorageRefreshParams};
@@ -118,6 +118,7 @@ pub(super) fn confirm(app: &mut App, client: &Arc<Client>) {
                 "Unarchiving"
             };
             app.storage.busy = Some(format!("{verb} \"{title}\"…"));
+            app.storage.acting = Some(session_id.clone());
             request::act(app, client, action, session_id);
         }
         Some(Confirm::Review {
@@ -131,7 +132,11 @@ pub(super) fn confirm(app: &mut App, client: &Arc<Client>) {
 
 pub(super) fn acted(app: &mut App, client: &Arc<Client>, acted: Acted) {
     app.storage.busy = None;
+    app.storage.acting = None;
     let title = title_of(app, &acted.session_id);
+    if acted.action == Action::Archive {
+        record_row_archive(app, &acted);
+    }
     match acted.outcome {
         Outcome::Busy => return warn(app, BUSY),
         Outcome::Failed(error) => {
@@ -145,6 +150,9 @@ pub(super) fn acted(app: &mut App, client: &Arc<Client>, acted: Acted) {
         false => format!("Unarchived \"{title}\"."),
     };
     status(app, &text);
+    if !app.storage.open {
+        return;
+    }
     let mut usage = app.storage.usage.clone();
     if let Some(snapshot) = usage.snapshot.as_mut() {
         let id = &acted.session_id;
@@ -160,6 +168,24 @@ pub(super) fn acted(app: &mut App, client: &Arc<Client>, acted: Acted) {
         ..Default::default()
     };
     super::refresh(app, client, params);
+}
+
+/// A row's archive as a one-session bulk archive; its freed space is never measured.
+fn record_row_archive(app: &App, acted: &Acted) {
+    let id = std::iter::once(acted.session_id.clone()).collect();
+    let snapshot = app.storage.usage.snapshot.as_ref();
+    let estimated = snapshot.map_or(0, |s| model::estimate(s, &id).bytes);
+    let counts = report::BulkCounts {
+        source: report::Source::Row,
+        suggested: None,
+        selected: 1,
+        archived: usize::from(matches!(acted.outcome, Outcome::Done)),
+        refused: usize::from(matches!(acted.outcome, Outcome::Busy)),
+        estimated,
+        measured: None,
+        complete: false,
+    };
+    report::bulk_archive(app, &counts);
 }
 
 pub(super) fn title_of(app: &App, id: &str) -> String {

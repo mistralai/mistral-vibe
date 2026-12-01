@@ -102,6 +102,13 @@ A session has at most one active turn:
   rule, so clients offer retry without keeping their own list of error codes.
   Only the latest turn's value means it can be retried now: older turns keep
   theirs, and `turn/retry` refuses them.
+  Once the retry's response is sent, the retried turn's id joins the session's
+  `retriedTurnIds`, published before the retry's turn starts and kept across
+  reopening the session. A retry whose response is abandoned never runs, and
+  records nothing. The id is written to disk after the retry started: if that
+  write fails, it is logged, and only a reopened session shows the turn's
+  error again. Clients drop a recorded turn's error once a later turn exists,
+  since the retry answers it.
 - `session/turn/enqueue` accepts context entries followed by at most one user
   entry as a separate future turn, without changing the active turn.
 
@@ -114,6 +121,23 @@ does not, and rejects it as an unknown field. Injected input reaches the model l
 public user entry: no `history/entryAdded` user message, no bubble to render.
 The server uses it for its own notes and goal continuations; a client sending
 user input leaves it unset.
+
+A client mentions a plugin by adding `{type: "vibe.plugin_mention", name}` to
+the input's `userDisplayContent` (`turn/start`, `turn/steer`, or the user
+entry's annotations on `session/turn/enqueue`), `name` being the plugin's
+identity. The marker decides, not the text: a client may also write `@` and the
+plugin's name or display name in the text, and while the input carries a
+marker, the server reads no `@` word matching a mentioned plugin's name, its
+display name, or the display name's first word (case ignored) as a file to inline. A client offers a mention only for
+the `plugin_catalog/read` entries marked `mentionable` (the rule the server
+applies), labelled with `displayName`, or `name` when it has none.
+For each mentioned plugin that is on, the server adds a note for that request
+naming the plugin's skills and tools (at most 30 skills, and 20 tools per
+server or connector); a plugin with exactly one skill the user
+may invoke also gets that skill loaded, as `/plugin:skill` would. A plugin that
+is off or gone, or that has no skill or tool to list, adds nothing. Public history, the queue and the session preview
+show the text and keep the marker, so a client renders the mention again after
+a reload; a loaded skill shows as a settled `skill` effect.
 
 A completed turn may carry `finalAnswer`: the text of the answer that ended
 it, never a draft a hook sent back for a retry. When it is absent, a client
@@ -187,8 +211,9 @@ event watermark, a history page, open callbacks, current/terminal turn, queued
 turns and pause state, and the current model retry. It cannot restore execution.
 Only Runtime reads its private execution store.
 
-History entries are message, reasoning, effect, callback, checkpoint or notice
-variants. IDs are stable. In-progress entries accept typed patches; completed
+History entries are message, reasoning, effect, callback, checkpoint, notice
+or agent result variants. An agent result records how one Turn of a subagent
+ended (completed, failed or cancelled), as its parent's model received it. IDs are stable. In-progress entries accept typed patches; completed
 entries are immutable during normal event reduction. One effect spans call,
 output, approval, result, duration and terminal state. Tool names are data;
 bounded semantic categories select rich rendering with a generic fallback.
@@ -242,6 +267,56 @@ callbacks follow as `callback/call`, after the resume response and after that
 `turn/started`; if the event stream does not deliver `turn/started` within five
 seconds, they are sent anyway.
 
+A client never loses its connection over a callback. One whose kind the client
+did not advertise in `callbackKinds` is not sent: it is rejected, as is one the
+client refuses (an error response, `accepted: false`, or a malformed
+acknowledgement). A rejected question fails the question's tool call, and the
+model goes on (with the local runtime called directly, the Turn fails instead).
+A `callback/result` for a question whose `output` is not a
+`user_input` answer fails with `invalid_params`, and the question stays open
+for another answer.
+
+`session/pendingCallbacks/read` lists, in one place, every open approval and
+question of the connection's owner, so a client can show them outside each
+session's pane: each entry's `sessionId`, `title` (its title, else its
+preview, or `null`), `cwd`, `project` when the session has one, `openedAt` and
+`callback`, the `PublicCallbackEntry` `callback/call` delivers (an approval's
+`choices`, a question's `request`). Oldest first. Only a root session's own
+`approval` and `user_input` callbacks are listed: not a subagent's, not those
+of an archived session or of one a session host started, and no other
+callback kind. Like `session/turnsInFlight/read`, a
+multiplexed process answers for the other multiplexed processes of its Vibe
+home, and names those that did not answer in `unanswered`.
+
+`session/pendingCallback/answer` `{sessionId, callbackId, kind, output}`
+answers a listed callback as `callback/result` would, after the same checks
+as the list, and answers `{answered: true}`. The pane's prompt then closes as
+for any answer: the first answer wins. A refusal answers `{answered: false,
+reason}`: `not_open` (answered already, or its turn ended), `not_listed` (the
+list leaves it out), `kind_mismatch` (`kind` is not the callback's),
+`invalid_output` (`output` is not of `kind`, an approval's decision is not one
+of its `choices`, or the Runtime refused it), or `session_not_here` (neither
+this process nor any other multiplexed process of its Vibe home that answered
+holds such a session of the owner). Like the list, a multiplexed process
+passes the answer to the process that holds the session, over loopback; when
+none that answered holds it and one did not answer, the request fails with
+`internal_error`, its `data` the processes that did not answer.
+
+A client that declares `capabilities.sessionStates: true` is sent
+`session/states/changed`, with no payload, whenever the status or the set of
+open callbacks of one of its owner's root sessions changes: a turn starts or
+ends, an approval or a question opens or closes. Messages a turn streams
+change neither and send nothing. Each process compares a session's state
+with the last one it saw, and tells its own listening connections; a
+multiplexed process also tells the other multiplexed processes of its Vibe
+home, so a client connected to one of them hears the changes of all. The
+client reads again what it shows, such as `session/pendingCallbacks/read`.
+
+The list, the answer and this notice cover the other processes only through
+the multiplexed processes' loopback link (`--multiplex`, as Desktop starts
+them by default). A process that serves one channel has no such link: it
+lists, answers and tells only what it runs itself.
+
 Client-hosted filesystem/terminal operations require advertised capability.
 The server routes them through its tool-I/O contract, validates responses and
 preserves Runtime permission enforcement and result ownership. Unsupported
@@ -286,9 +361,10 @@ checks both. A call sends **`session/spawn`** `{parentSessionId, prompt,
 title?, checkout, idempotencyKey, model, reasoningEffort?, approvalPolicy,
 agent?, attached?}` to that client. `attached` is `false` when the model chose `link:
 "detached"`: the client starts an ordinary top-level session and leaves its
-`startedBySessionId` unset, so it is not archived with the caller and does not
-report back. It is left out when true, and a missing value means attached: the
-client starts the session with `startedBySessionId` set to `parentSessionId`.
+`startedBySessionId` unset, so it is not archived with the caller and its final
+message does not go back to it. It is left out when true, and a missing value
+means attached: the client starts the session with `startedBySessionId` set to
+`parentSessionId`.
 `parentSessionId` names the caller either way. `checkout` is where
 the session runs, resolved from the parent's live directory:
 `{kind: "new_worktree"}`, the parent's Vibe-managed worktree
@@ -323,90 +399,94 @@ A client that advertises `capabilities.sessionPeers` hosts the other sessions
 of a session's project: its sessions are offered `list_sessions`,
 `read_session`, `send_to_session` and `archive_sessions`, and also
 `restore_sessions` when it advertises `capabilities.sessionPeerRestore`,
-`rename_session` when it advertises `capabilities.sessionPeerRename`, and
-`mark_sessions_seen` when it advertises `capabilities.sessionPeerMarkSeen`.
-These additional requests require their individual capabilities: an older
-client may fail its whole connection on an unknown request.
-Listing, reading, marking seen and renaming are allowed by default; sending,
+`rename_session` when it advertises `capabilities.sessionPeerRename`,
+`mark_sessions_seen` when it advertises `capabilities.sessionPeerMarkSeen`, and
+`pin_sessions` when it advertises `capabilities.sessionPeerPin`.
+The capabilities only offer the tools: the server answers every call itself,
+for a session no client holds too (a turn it resumed after a restart, or a
+session it keeps open for its loops), and sends the client no request.
+Listing, reading, marking seen, renaming and pinning are allowed by default; sending,
 archiving and restoring ask, like `start_session`. Explicit per-tool permissions
 still override these defaults: an `ask` setting asks and a `never` setting denies.
 Tool filters and capability gating still determine which tools are offered.
 Only listing and reading are callable from programs, so a model filters sessions
 on any field in code; renaming remains a direct-only tool.
-Each call sends the client a request on the calling session's own
-connection, and the client answers for that session's project only:
+The peers are the caller's project's other sessions, as `session/list` places
+them, or the sessions in no project for a caller in none. Each call reaches a
+peer where it is held: the channel of the process that holds it answers as its
+client asking would be answered, so a client showing that session sees the
+change as usual; another multiplexed process holding it is asked over the
+processes' loopback registry (`$VIBE_HOME/active/app-servers`); a peer no
+process holds is read or changed in the store. A peer another process holds
+that cannot be asked fails the call with `details: {reason: "session_busy",
+process_id}`. Only `session/read`, `session/turn/enqueue`, `session/archive`,
+`session/rename`, `session/pin` and `session/markAsSeen` are ever asked of the
+holding process, which runs nothing else from that registry. A holder that
+took the request but did not answer within 150 seconds fails the call as
+possibly applied, so the model reads the session before trying again. A
+message to a peer another process is still opening is retried once a second
+until that process holds it; other requests answer busy after one retry a
+second later.
 
-- **`session/peer/list`** `{sessionIds?, statuses?, limit, cursor?}`
-  answers `{sessions, nextCursor?, notFound}`: the given sessions in that
-  order, or the project's other sessions most recently active first, a page
-  at a time, archived ones only when `statuses` names them. Each is
-  `{sessionId, title?, status, statusDetail?, url?, updatedAt?, cwd?,
-  startedBySessionId?, queuedMessages?, isUnseen?, pullRequests?}`, a field
-  left out when it says nothing: `isUnseen` when the user has not seen its
-  latest activity, `pullRequests` its artifacts with their state, checks,
-  review and branches. `notFound` lists the asked ids that are not
-  sessions of the project.
-- **`session/peer/read`** `{targetSessionId, limit, cursor?,
-  includeToolCalls, maxMessageChars}` answers at once with `{sessionId, title?, status,
-  statusDetail?, url?, queuedMessages, isUnseen, messages: [{role, text}], nextCursor?}`:
-  a page of its user and assistant messages, oldest first, the latest page
-  unless `cursor` asks for the one before it, and with `includeToolCalls` a
-  `tool` line per tool call naming what it ran or touched. A message longer
-  than `maxMessageChars` is cut and says so. It never waits for the target.
-- **`session/peer/send`** `{targetSessionId, text, idempotencyKey, sender,
-  delivery, hops, deliverWithinMs?, reply?}` hands `text` to the target through
-  `session/turn/enqueue`, with `sender`, `delivery`, `hops` and `reply` as they
-  came, and answers `{sessionId, title?, url?, queued}`, `queued` as the
-  server's `waits` says. When finding and opening the target takes longer than
-  `deliverWithinMs`, the client sends nothing, now or once it opens, and fails
-  the request with `conflict` and `data: {reason: "not_delivered_in_time"}`;
-  the server reports that to the model as not sent, with that `reason`. The
-  server sets the deadline below its own wait, so only a client that never
-  answers leaves the outcome unknown.
-- **`session/peer/archive`** `{sessionIds}` archives those sessions, as the
-  user's archive action does, and answers `{archived: [{sessionId, title?}],
-  failed: [{sessionId, error}]}`; one that is not a session of the project, is
-  the caller itself, or is working, has queued messages or waits for the user,
-  fails alone.
-- **`session/peer/restore`** `{sessionIds}` unarchives those sessions, as the
-  user's restore action does, and answers `{restored: [{sessionId, title?}],
-  failed: [{sessionId, error}]}`; one that is not a session of the project
-  fails alone, and one that is not archived is left as it is.
-- **`session/peer/rename`** `{sessionId, title}` renames a same-project peer
-  through the existing session rename operation and answers the authoritative
-  `{sessionId, title, url?}`. The title uses ECMAScript `String.trim()` semantics:
-  trim only U+0009–U+000D, U+0020, U+00A0, U+1680, U+2000–U+200A,
-  U+2028, U+2029, U+202F, U+205F, U+3000 and U+FEFF at either end.
-  U+001C–U+001F and U+0085 are preserved, unlike Python's default `str.strip()`.
-  After trimming, the title must be nonempty and at most 255 UTF-16 code units
-  (matching Desktop's title contract; emoji can count as two). It becomes a
-  manual title that automatic naming will not overwrite; the model may choose
-  a short, descriptive title. Busy and archived peers may be
-  renamed, but the caller itself and runtime subagents are outside this peer
-  scope. Project scope is best-effort: the client checks membership before
-  sending the rename request, but a concurrent project move may land afterward
-  and make the returned URL stale. Project moves and title updates are not
-  serialized. A timeout or disconnect leaves the outcome unknown; the rename
-  may still complete. No reread is required unless later work needs the current
-  title. Concurrent title changes use last-writer-wins behavior.
-- **`session/peer/markSeen`** `{sessionIds}` clears those sessions' unread
-  mark, as the user opening them does, and answers `{marked: [{sessionId,
-  title?}], failed: [{sessionId, error}]}`; one that is not a session of the
-  project, is the caller itself, or is working or waits for the user, fails
-  alone. A marked session turns unread again when it next finishes a turn.
+- `list_sessions` lists the peers most recently active first, or the given
+  ones in that order, with the status of each where it is held: `working`,
+  `waiting_for_user` (with why), `failed`, `idle` or `archived`; a peer no
+  process holds is `idle` or `archived`, and one whose holder is still
+  opening it after 3 seconds is `working` ("Opening"). Each also carries `title`,
+  `updatedAt`, `cwd`, `startedBySessionId`, `queuedMessages`, `isUnseen`,
+  `pinnedAt` and its pull requests, a field left out when it says nothing.
+- `read_session` reads a page of a peer's user and assistant messages, oldest
+  first, from its holder or its store, and with `include_tool_calls` a line per
+  tool call naming what it ran or touched. It runs nothing on the target.
+- `send_to_session` queues the message on the peer as `session/turn/enqueue`
+  does, with the sender, `delivery`, hops and reply flags. A peer no process
+  holds is opened on a channel of the server's own, under the process's resume
+  claim, as a loop reopen opens one, and that channel closes once the message
+  is in: a turn the message started runs on there, parked, and a client that
+  opens the session attaches to it. The call waits for a slow open (up to 180
+  seconds) instead of dropping the message.
+- `archive_sessions`, `restore_sessions`, `rename_session`,
+  `mark_sessions_seen` and `pin_sessions` apply `session/archive` (with
+  `requireIdle`), `session/rename`, `session/markAsSeen` and `session/pin` to
+  each peer where it is held. One that is not a peer, is the caller where the
+  tool refuses it, or is refused fails alone. Titles follow ECMAScript
+  `String.trim()` and Desktop's 255 UTF-16 code unit limit; `rename_session`
+  and `pin_sessions` target the caller when the model names none. Like a send,
+  `read_session` and these wait up to 180 seconds for a peer still opening.
 
-A client that advertises `capabilities.sessionPeers` takes replies: when a
+In the peer tools, an id from before a `/clear` names the conversation the
+clear started, and the one after it through each later clear: `/clear` writes
+`cleared_into` into the stored session it left, so this holds open or closed,
+in any process. The tools answer with the id of the session they reached, so
+every id and link a result carries names the live conversation;
+`list_sessions` leaves out a conversation a clear continued, and a session
+named by two of its ids is acted on once. A conversation stays its own when it ran again after its
+clear, or when the one the clear started is not in the caller's project. A
+session cleared before `cleared_into` existed is followed this way only while
+a process holds it open. Only the peer tools follow `cleared_into`:
+`session/list`, `session/read` and clients still show both conversations.
+
+Each of these writes, and each message delivered, is announced to the
+process's connections that called `session/stored/subscribe` with
+`session/stored/updated` (`{"sessionId": …, "earlierSessionIds": […]}`), so a
+client that lists the session without holding it re-reads it.
+`earlierSessionIds` are the ids it had before a `/clear`: a client still
+naming it by one of them re-reads that one too. Only the process that made the change
+announces it: a client with connections to several processes subscribes on
+each.
+
+A session whose client advertises `capabilities.sessionPeers` gets replies: when a
 turn another session started ends (a handed task, or a `start_turn`
 message from that session), the server sends that session one
-`session/peer/send` with `reply: true`, `delivery: "start_turn"`, one hop more
-than the turn, and the turn's final assistant message, cut to the message
+message, as `send_to_session` does, with `reply: true`, `delivery:
+"start_turn"`, one hop more than the turn, and the turn's final assistant message, cut to the message
 limit. A turn that did not simply finish puts its outcome first (failed with
 its error, stopped by the user, or cut at a limit), as does one that ended
 without a reply. It goes out once the session no
 longer runs that turn's work, so an archive right after it is not refused as
 busy. A turn the user, a `queue` message or a reply started sends none, so two
 sessions never keep replying to each other. The reply owed is saved with the
-session before the turn runs and cleared once the client takes it or the
+session before the turn runs and cleared once the target takes it or the
 target is archived or gone; `session/list` with `owesReply: true` lists the
 sessions still owing one, each with `owesReply`, and the client resumes them
 when it starts so a reply a restart interrupted still goes out, once. It leaves
@@ -431,13 +511,18 @@ absent) has none: it stamps nothing and lists nothing under
 connection that drives it, replacing any earlier stamp: on `session/start`, a
 fork, a rewind fork or a history clear (the new session), and on every
 `turn/start` and `turn/enqueue`. Opening an existing session
-(`session/resume`, `session/continue`) does not stamp it. A session never
+(`session/resume`, `session/continue`) does not stamp it, unless it has no
+stamp yet. A session never
 stored yet is stamped when its first turn stores it. `session/list` with
 `interrupted: true` lists only sessions whose stamp equals the listing
 connection's owner exactly, entrypoint and account both. A session with no
 stamp, written by an older server or a connection without an account, is never
-listed. So a client never resumes the turns of another client or another
+listed until a connection with an owner opens it. So a client never resumes the turns of another client or another
 account; they stay on disk until their owner lists them.
+
+A request naming a session that is not stored fails with `not_found` and
+`harnessCode: session_not_found`; the server's own resume of a session after a
+restart reads it as the session having been deleted meanwhile, and ends quietly.
 
 `session/resume` or `session/continue` of a session stamped with another owner,
 whose tree a stopped process left with a turn running, opens it without
@@ -459,20 +544,40 @@ left open are closed). A client uses it to stop a session it listed under
 `interrupted: true` without running it. An older server rejects the field as
 invalid params.
 
+`session/resume` with `interruptUnrecoverableLeftTurn: true` lets the server
+decide as it opens the session from its store: a left turn is carried on,
+unless a turn left in the session or its subagents was already recovered too
+often for `interrupted: true` to list it, in which case they all end as
+interrupted. In a session already open in that server, a left turn it holds
+for its owner is judged the same way; one it already carries on is left
+running. With `interruptLeftTurn: true` too,
+`interruptLeftTurn` applies. An older server rejects the field as invalid
+params.
+
 An older server rejects `account` as an unknown field; the client then
 initializes again without it.
 
-Session ids are the client's: the `clientSessionId` a `session/spawn` answer
-carries, which `start_session` then returns to the model. The model may name a
+Session ids are the server's. The model may name a
 session by its id, a unique prefix of at least 8 characters of it, or its
-title (case ignored); the server resolves each name against
-`session/peer/list` before it asks the client, so a client only ever receives
-ids. A name that matches nothing, or
+title (case ignored); the server resolves each name against its peers. A name that matches nothing, or
 more than one session, fails the tool call (one entry of `failed` for
 `archive_sessions`, `restore_sessions` and `mark_sessions_seen`) with the
 closest sessions' ids and titles, so the model can call again;
-`list_sessions` lists it in `not_found`. `send_to_session` without `session_id`
-goes to the session that started the caller. `status` is
+`list_sessions` lists it in `not_found`. `list_sessions` with
+`started_by_me: true` lists only the sessions the caller started, attached or
+detached, under any id `/clear` gave it before (`meta.json`
+`earlier_session_ids`), including one another process runs and has not saved
+yet (the caller saves the client id each `session/spawn` answers with, in
+`started_session_ids`): the server finds them in its own store and asks the client for them
+by `sessionIds`, with every status but `archived` unless `statuses` names some,
+and leaves the ones the client does not list out of `not_found`; a session
+`session_ids` names that the caller did not start is listed in
+`not_started_by_you`. Every listed session that the caller started carries
+`relation: "started_by_you"`, and the one that started the caller
+`relation: "started_you"`; others have none. Only the listed page is looked up
+in the server's store, never the whole store, unless `started_by_me` asks for it.
+`send_to_session` without `session_id` goes to the session that started the
+caller, attached or detached. `status` is
 `working`, `idle`, `waiting_for_user` (an approval or question blocks it;
 `statusDetail` says which), `failed` or `archived`; a session another process
 holds (its lease, as `session/archive` with `requireIdle` sees it) is
@@ -506,9 +611,38 @@ keeps the hops of its first turn too, so detached starts cannot chain past it.
 It also refuses `start_session` from a session attached to the one that started
 it (read from the starter the session saved, so it holds across restarts), and
 past `MAX_TURN_STARTED_SESSIONS` (32) sessions started in one turn. Each refusal is a tool error whose `details.reason` is
-`session_depth`, `started_sessions` or `session_hops`. The task a session hands with `start_session` tells the model
-to report back that way when it is done, in a block public history leaves out,
-so the starter learns the outcome without reading the session over and over. A refusal or a
+`session_depth`, `started_sessions`, `session_hops` or `reply_pending`. A turn a
+session's message or an attached `start_session` started owes that session one reply: its
+final message, sent with `reply: true` when it ends. A reply owes nothing back,
+and while the turn runs the server refuses its `send_to_session` to that session
+(`reply_pending`), so a report never arrives twice nor starts a turn that
+replies back. A Vibebot session's messages to its bot are exempt. To ask that
+session something it must answer first, the turn calls `request_answer`: its
+reply then goes with `awaitingAnswer: true`, the question first, and the
+receiving model reads `awaiting_answer="true"` in the sender block; the answer
+comes back as a new message, which starts the next turn. Until the asked
+session writes back, however its message is delivered, or the user writes, the
+asking session is listed with `awaitingAnswer: true` (patched as
+`/awaitingAnswer`), so clients show it waiting; a question that never reached
+it waits for nothing. The asked session's answer starts a turn even when sent
+with `delivery: "queue"`. A turn the user stopped, or that failed, sends its
+reply without its question and waits for nothing. A turn a bot thread started
+asks it with `send_to_session`, not `request_answer`. A subagent cannot ask:
+its turn owes no reply of its own.
+A message an attached session sends the session that started it, outside a
+turn that owes it a reply, goes with `report: true`: the turn it
+starts there owes nothing back, so an orchestrator's final message, written for
+its user, is never sent to the sessions reporting to it; its model reads
+`report="true"` in the sender block. The display marker's `kind` says which
+message a client shows: `reply`, `question` (a reply waiting for an answer) or
+`report`; a plain message has none.
+A detached session's messages to the session that started it are reports too:
+the server saves that starter in the session's `meta.json`
+(`spawned_by_session_id`), though the session still owes it no reply and is
+not attached to it. The task a
+session hands with `start_session` tells the model its final message is that
+reply, in a block public history leaves out, so the starter learns the outcome
+without reading the session over and over. A refusal or a
 malformed answer is a tool error the model reads; a disconnect during a send
 reports the outcome as unknown.
 
@@ -572,8 +706,41 @@ stays strict. Servers released before this rule reject unknown capabilities.
 `session/list` takes two optional params: `sessionIds` lists only those
 sessions, reading no other, and `include: ["pullRequests"]` adds
 `pullRequests: {[sessionId]: [artifact]}` for the page's sessions beside
-`items`. An answer that did not ask for them is unchanged. A client sends them
-only to an app server that asks it for `session/peer/*`, which is as recent.
+`items`. An answer that did not ask for them is unchanged.
+
+A client that shows one page at a time asks `session/list` for exactly that
+page. `projects: [{kind, id}]` keeps the sessions whose listed project (their
+stamp, else the local project whose folder holds them) is one of those.
+`projectless: true` keeps the sessions no local project claims: in none,
+unstamped outside every project's folders, or stamped with a project gone from
+this machine. With `account` (the signed-in account), a cloud backing another
+account made claims no session either. `hasCwd: true` keeps the sessions that
+run in a folder, `unseen: true` the sessions the user has not seen, and
+`excludeSessionIds` leaves out sessions the client lists from its own live
+copies. `startedBy: [ids]` keeps the sessions one of those sessions started,
+and `usingFolders: [paths]` the sessions whose folder is one of those or inside
+one, with links resolved on both sides. Filters combine with AND. An app server
+that does not know a filter refuses the request with `invalid_params` rather
+than ignore it, so a client never takes a wider listing for an answer. `order`
+sorts newest first by `updated` (the default), `bumped` (the last user turn,
+then creation) or `pinned` (the pin). A cursor holds its order and the previous
+page's last sort key, which places the next page in any selection, so a
+selection that changed between pages goes on where it was. A cursor reused with
+another order gets `invalid_params` with `data.reason: "cursor_mismatch"`; one
+the server cannot read gets `"cursor_invalid"`. `include: ["total"]` adds
+`total`, how many sessions match over every page. With `excludeSessionIds`,
+`excludedSessionProjects` gives the listed project of each of those sessions
+the listing holds, so the client places its copies as the listing would. It is
+also how a client looks up the listed projects of many sessions in one request,
+whatever the page holds: asking by `sessionIds` would return each row in full,
+500 to a request. Requests asked at once share one merge, unless a change to a
+listed session finished on the server since it began; later pages read the
+latest merge, and the cursor keeps the walk in order.
+
+```json
+{"method": "session/list", "params": {"projects": [{"kind": "local", "id": "p1"}], "pinned": false, "order": "bumped", "limit": 20, "include": ["total"]}}
+{"result": {"items": ["…20 sessions…"], "nextCursor": "WzE3NjQwNzI…", "total": 214}}
+```
 
 Each `session/list` row carries `repositoryRoot`, the main checkout of the git
 repository holding its `cwd`, so a client groups a repository's checkouts under
@@ -634,6 +801,17 @@ background process runs, posts a notice. The call asks for approval unless the
 target folder is trusted or it cancels; an approval releases that move only. A `permission` set in
 `[tools.move_to_project]` overrides the trust check.
 
+`archive_sessions` without `session_ids`, or naming the caller, likewise
+only records that the session archives itself: once the turn completes and
+its trailing work settles, the server archives the caller with the sessions
+it started (`session/archive` with `requireIdle` and `includeStartedSessions`),
+with no client asked. An interrupted turn drops the request silently. A failed turn drops it
+too, and so does a queued message, a paused queue, an open approval or
+question, a turn already started, or a question the session asked with
+`request_answer`: the session stays and the server posts a notice. A subagent
+cannot archive itself; a session another one started can. An archived
+session's scheduled loops stop firing.
+
 `session/relocate` moves a root session to another directory,
 `{sessionId, cwd}`, and answers `{state}`; the session keeps its id. A
 directory that is not one is `invalid_params`. A checkout of the session's own
@@ -651,7 +829,9 @@ this one to hand it `firstTurn`, and `hops`, the `session/spawn` request's, whic
 `firstTurn` carries with or without a starter. The session keeps the starter, `/clear` included, and
 every `PublicSession` of it (listed, read, or updated) returns it as
 `startedBySessionId`; a session nobody started leaves it out. App servers before
-it accept the param but do not save it, so they report no starter.
+it accept the param but do not save it, so they report no starter. A session a
+`session/spawn` started, attached or detached, also returns that session as
+`spawnedBySessionId`; sessions started before it was saved leave it out.
 
 ## Session goal
 
@@ -921,8 +1101,11 @@ comes from the merged catalog the session's runtime runs: a config entry that
 takes a plugin server's name wins it, even disabled (then neither runs and the
 name serves no app). A project plugin (shipped in the repository under
 `.vibe/plugins`, never installed) is served as a config server: `kind:
-"mcp_server"`, with its fingerprint and the user's consent; only an installed
-plugin is served as `kind: "plugin"`. Connectors keep their own apps. The effect's `mcpApp` is
+"mcp_server"`, with its fingerprint; only an installed plugin is served as
+`kind: "plugin"`. No app asks the user first: as installing a plugin does,
+adding a server to the user's config, or trusting the project folder whose
+config declares it (Vibe loads a project's config only in a trusted folder),
+is the consent. Connectors keep their own apps. The effect's `mcpApp` is
 tagged by `kind`: `{kind: "connector", resourceUri, connectorId, connectorName,
 connectorDisplayName}` (an older server sends no `kind`; read it as
 `connector`), `{kind: "plugin", resourceUri, pluginName, server}` or
@@ -930,9 +1113,9 @@ connectorDisplayName}` (an older server sends no `kind`; read it as
 catalog name. The runtime reads each tool's `_meta.ui.visibility`: one that
 omits `model` is not routed to the model, one that omits `app` cannot be called
 by its app. The client reads the app's resources with
-`session/mcpApp/readResource` (`{sessionId, server, uri, expectedFingerprint?}`)
+`session/mcpApp/readResource` (`{sessionId, server, uri}`)
 and runs the app's calls with `session/mcpApp/callTool` (`{sessionId, server,
-toolName, arguments, expectedFingerprint?}`); both reach only that server of
+toolName, arguments}`); both reach only that server of
 the session. A call runs only when the tool exists on that server, is visible
 to `app`, its arguments validate against its `inputSchema`, the session's
 `pre_tool` hooks let it through, the arguments they return validate against the
@@ -942,10 +1125,14 @@ arguments the hooks returned. An app's call never asks the user, whatever the
 approval policy and the tool's `readOnlyHint`, as an app's call in Vibe Work
 does not: Work checks only that the tool is visible to `app`. The approval
 policy's `ask` (and smart approve's classifier) applies to the model's calls
-only. A config server's app still needs the user's consent to its fingerprint
-first. Results go to the caller only, never to the history. Each
+only. Results go to the caller only, never to the history. Each
 call is logged without its arguments, with `source=plugin` or
 `source=mcp_server`.
+
+A client that renders these apps sends `initialize.capabilities.mcpServerApps:
+true`. Its `plugins/local/*` answers then leave `mcp_app` out of each plugin's
+`unsupportedParts`, and the plugin notes its sessions' model reads no longer
+say MCP Apps are not supported. Other clients (the CLI) keep both.
 
 `session/mcpApp/readResource` answers `{contents, _meta?, source}`. `source`
 comes from the session's own catalogs, never from the request, so a host
@@ -957,11 +1144,8 @@ derives the app's origin from it:
   installs of the same name, and follows a re-pin from
   another install, whose code the session then runs; once the plugin leaves the
   session's pinned set, the server counts as unknown.
-- `{kind: "mcp_server", server, fingerprint, command?, url?}`: `command` (a
-  stdio server's command and arguments as configured, never its environment)
-  or `url` (an HTTP server's) is what the host shows the user when it asks for
-  consent. `fingerprint` is the sha256 hex of what decides which code the
-  server runs or where it connects, never its name, prompt, timeouts or a
+- `{kind: "mcp_server", server, fingerprint}`: `fingerprint` is the sha256
+  hex of what decides which code the server runs or where it connects, never its name, prompt, timeouts or a
   secret value. For stdio it is hashed as the strings resolve: the absolute
   folder the process starts in (its `cwd`, or the app server's working
   directory when unset, as the process inherits it), its command (a path is
@@ -970,17 +1154,11 @@ derives the app's origin from it:
   fingerprint), its arguments, its environment variable names, and the trusted
   project folder whose `.vibe/config.toml` declares it, if one does. The same
   entry in two projects therefore has two fingerprints. For HTTP it is its
-  transport, URL and authorization fingerprint.
+  transport, URL and authorization fingerprint. A host gives each fingerprint
+  its own app origin, so a server that now runs other code gets none of its
+  former app's storage.
 
-For a config server both methods take the `expectedFingerprint` the user
-consented to: when it is missing or not the server's current one, the request
-is refused with `mcp_app_consent_required` before anything reaches the server,
-and the refusal carries the current `fingerprint` and the server's `command` or
-`url` to ask the user about. The client always sends what it has; the runtime
-decides, on the server it dispatches to and with no wait in between, whether
-that server is a plugin's (no consent needed) or a config server's, so a config
-reloaded during the request, even one that gives a plugin server's name to a
-config server, is refused too. Plugin servers ignore `expectedFingerprint`. Arguments are validated offline: a `$ref`
+Arguments are validated offline: a `$ref`
 the tool's `inputSchema` does not hold itself is never retrieved, over the
 network or from disk, and fails the call, as does a schema over 256 KiB.
 
@@ -988,11 +1166,6 @@ A refusal carries its reason in the JSON-RPC error's `data.code`:
 
 - `mcp_app_unknown_server`: no plugin's own server or config server of this
   session runs under that name.
-- `mcp_app_consent_required` (`forbidden`): a config server's request came
-  without its current fingerprint; `data` also carries `server`,
-  `fingerprint` (the server's current one) and `command` or `url`, as in
-  `source`. `vibe/tests/app_server/fixtures/mcp_app_consent_required.json` is
-  a real refusal's shape.
 - `mcp_app_unknown_tool`: the server lists no such tool.
 - `mcp_app_tool_not_app_visible`: the tool's `_meta.ui.visibility` omits `app`.
 - `mcp_app_invalid_arguments`: the arguments fail the `inputSchema`, or a
@@ -1008,6 +1181,31 @@ A refusal carries its reason in the JSON-RPC error's `data.code`:
 
 `vibe/tests/app_server/fixtures/mcp_app_refusal_codes.json` lists these codes;
 clients pin their own list to it.
+
+### Plugin of a tool call or skill load
+
+An effect that a plugin owns carries `pluginName` in its `detail`: the
+plugin's manifest name, the `name` `plugins/local/list` returns. A `kind:
+"tool"` effect carries it for a call to a tool of a plugin's own MCP server
+(`mcp_<server>.<tool>`), made directly or from a `run_typescript` program; a
+`kind: "skill"` effect carries it for a load of a skill the plugin ships.
+The app server names the plugin of a call it saw made, from the session's
+merged MCP catalog or the plugin catalogue the session runs, and records it
+with the call in the session's `tool-calls.jsonl` (`plugin_name`, keyed by
+the call's `toolCallId`). A call made before the session opened in this app
+server, and every call of a session read without being opened
+(`session/read`, `session/history/list`), names only the plugin it recorded:
+a reopened or only viewed session, even in a new app server, keeps naming the
+plugin of its earlier calls after the plugin was turned off or removed, and a
+call with no record (made before plugins were recorded) names none. A tool
+name the session's MCP runtime now routes to a server no plugin owns (a config
+server that took the name) names none for the calls made since. Other effects carry no `pluginName`: a connector, even
+one a plugin declares, a built-in tool, a client tool group, or a skill of
+the user's or the project's. A plugin skill the user invokes, with
+`/plugin:skill` or by mentioning a plugin that has a single invocable skill,
+is added to the turn's input and makes no `kind: "skill"` effect, so no effect
+names its plugin. A mention's chip names the plugin; a typed `/plugin:skill`
+shows only that text. A subagent's effects do not carry `pluginName` yet.
 
 ### Storage usage
 
@@ -1026,8 +1224,8 @@ connection) can call them. A client finds support by calling
   `deleteSuggestion` are computed at read time. `archiveSuggestion` lists
   active sessions idle 30+ days and the worktrees archiving them frees;
   `deleteSuggestion` lists archived sessions idle as long, and its
-  `reclaimableBytes` adds their histories to the worktrees no session would
-  still use. A worktree not measured yet counts for nothing in
+  `reclaimableBytes` adds their histories to the worktrees whose every
+  session would then be deleted or archived, which the delete removes. A worktree not measured yet counts for nothing in
   `reclaimableBytes`; when one the action would free is unmeasured, both
   suggestions set `reclaimableAtLeast` (absent, so false, from a server
   before it) and the number is a lower bound. A new managed worktree no
@@ -1040,26 +1238,51 @@ connection) can call them. A client finds support by calling
   one its folder is in) first; it is empty from a server before it.
   `leftoverCleanup` lists what `storage/leftovers/clean` would remove:
   `worktreeIds` (managed worktrees no session claims any more) and
-  `unknownFolders` (`id`, `path`, `bytes`: folders of a worktree bucket with
-  no claim and no `.git`), with `reclaimableBytes` their total.
+  `unknownFolders` (`id`, `path`, `bytes`, `unverified`: folders of a
+  worktree bucket with no claim and no `.git`), with `reclaimableBytes` their
+  total. A folder a saved session, active or archived, works in (its cwd or
+  a worktree its metadata lists) is not listed. A folder a cleanup answered
+  `too_large_to_check` for stays listed with `unverified: true` and is left
+  out of `reclaimableBytes`, until its own modification time changes or the
+  app server restarts; `unverified` is absent (false) from a server before
+  it.
 - `storage/sessions/delete` takes `sessionIds` and is a plain delete of
   those sessions, archived or not, exactly as `session/delete` deletes one:
   each goes through it, one at a time, unless a live process holds its
-  lease, checked again right before that session is deleted. Then each
-  worktree a deleted session claimed is removed when no other session
-  claims it any more (the rule `deleteBytes` and `deleteSuggestion` use,
-  applied to the claims on disk at removal time), through the same worktree
-  release as `storage/leftovers/clean`, so every client removes the same
-  worktrees. It answers `removed` and `kept` (`id`, `reason`: `in_use`,
-  `not_found` or `error`), `removedWorktreeIds`, `keptWorktrees` (a worktree
-  that failed is kept with `error`; the others still go) and `freedBytes`
+  lease, checked again right before that session is deleted. Then their
+  worktrees go by the same rule as `session/delete` (below). It answers `removed` and `kept` (`id`, `reason`: `in_use`,
+  `not_found` or `error`), `removedWorktreeIds`, `keptWorktrees` (`id`,
+  `reason`: `in_use` while a live process holds it or a session it names
+  became active again during the removal, `kept_dirty` when its work could
+  not be saved, `unsafe` when its claim never became a worktree Vibe can
+  judge, `error` when the removal failed; the others still go; a worktree
+  kept because another, active session still uses it is expected and in
+  neither list) and `freedBytes`
   (the removed histories and worktrees, as the last measurement sized them;
   `freedBytesAtLeast` is true when a removed worktree was not measured yet,
-  so `freedBytes` is a lower bound), then refreshes. A session row's `deleteBytes`, set at every read from the
-  snapshot, is what deleting it alone frees: its history and each worktree
-  no other session claims; `deleteBytesAtLeast` is true when one of those
+  so `freedBytes` is a lower bound), then refreshes. A session row's
+  `deleteBytes`, set at every read from the snapshot, is what deleting it
+  alone frees: its history and each worktree it claims whose other sessions
+  are all archived; `deleteBytesAtLeast` is true when one of those
   worktrees is not measured yet, so `deleteBytes` is a lower bound.
   `deleteBytes` is `null` (unknown) from a server before it.
+- Worktrees on delete: after `session/delete` (and each session
+  `storage/sessions/delete` deletes) the server reaps every managed worktree
+  whose claim names the deleted session, the same reap an archive and the
+  startup sweep run. The worktree goes once every session its claim names
+  is deleted or archived and no live process holds it; an active session
+  keeps it. Its state is first committed to
+  `refs/vibe/reaped/<name>-<sha>`, `<sha>` the first 12 hex digits of that
+  commit, so two worktrees given the same name never share a ref. While
+  an archived session is left, a recovery record lets that session restore
+  the worktree when it is unarchived and resumed; once none is left, no
+  recovery record is kept and the ref alone holds the work. Deleting that
+  last archived session later drops the recovery record too, freeing the
+  name; the ref stays. (A recovery record written before an app server
+  recorded its sessions in it is left alone.) For
+  `session/delete` this is best effort: the answer stays `{}` whether or not
+  the worktree went, and a failure is only logged. Clients need not remove a
+  deleted session's worktree themselves.
 - `storage/leftovers/clean` takes `worktreeIds` and `folderIds` and answers
   `removed` (ids) and `kept` (`id`, `reason`: `claimed`, `in_use`,
   `kept_dirty`, `not_found`, `unsafe`, `error` or `too_large_to_check`); one
@@ -1072,22 +1295,23 @@ connection) can call them. A client finds support by calling
   live process holds it or it is being created. When it has uncommitted
   changes, untracked files or commits since it was created, they are saved
   before its folder goes as one commit, on top of its HEAD, at
-  `refs/vibe/reaped/<name>`, so committed but unpushed work stays reachable
-  from that ref even though the branch Vibe created is deleted; ignored
-  files, and commits no longer reachable from HEAD, are not saved, and a
-  later removal of a worktree with the same name replaces the ref. Nothing
-  else records the removal. A folder must be a real folder directly in a bucket,
+  `refs/vibe/reaped/<name>-<sha>` (`<sha>` the first 12 hex digits of that
+  commit), so committed but unpushed work stays reachable from that ref even
+  though the branch Vibe created is deleted; ignored files, and commits no
+  longer reachable from HEAD, are not saved. A later removal of a worktree
+  with the same name gets a ref of its own; a snapshot an older Vibe saved
+  keeps its plain `refs/vibe/reaped/<name>`. Nothing else records the
+  removal. A folder must be a real folder directly in a bucket,
   strictly inside the worktrees root (no symlink), with no claim, no
-  `.git`, no open session working in it, and no folder in it, at any depth,
-  changed in the last 10 minutes (only folder times are read: a build
-  creating files shows, a file rewritten in place does not). That check
-  gives up after 5 seconds or a million entries; a folder it could not
-  finish is kept as `too_large_to_check`, and this app server process then
-  leaves it out of `leftoverCleanup.unknownFolders` (and its
-  `reclaimableBytes`) until the folder's own modification time changes or
-  the process restarts. It still counts in Other Vibe data
-  (`worktrees_unknown`), for the user to remove by hand. A removal starts a
-  refresh.
+  `.git`, no saved session working in it (kept `claimed`; an open one is
+  `in_use`), and nothing in it, folder or file, at any depth, changed in the
+  last 10 minutes (writes through a memory mapping that have not updated a
+  file's time yet are not seen). That check gives up after 5 seconds or a
+  million entries; a folder it could not finish is kept as
+  `too_large_to_check`, and stays listed in
+  `leftoverCleanup.unknownFolders` with `unverified: true`, out of its
+  `reclaimableBytes`, until the folder's own modification time changes or
+  the app server restarts. A removal starts a refresh.
 - `storage/usage/refresh` takes `maxAgeMs`, `full` and `waitForSessionIds`, all
   optional, and answers `started`, or `started: false` with `reason`
   `fresh`, `already_running` or `running_elsewhere`. A plain refresh while
@@ -1186,6 +1410,28 @@ state, stop pending work, close children and release owned processes, clients
 and other execution resources. Cleanup must attempt all owned resources even
 when one fails.
 
+A client that opens a session only to show it says so with
+`session/resume` `viewing: true`, then reports whether it still shows it with
+`session/view` (`{sessionId, viewing}`). Once no client has viewed it for at
+least `VIEWED_SESSION_RELEASE_GRACE_S` and nothing uses it (`is_unused` in
+`vibe/app_server/_idle_release.py`; one still in use then is checked again
+every `BUSY_RECHECK_S`), the server sends `session/released`
+(`{sessionId, reason: "not_viewed", lastRequestId}`), where `lastRequestId` is
+the last request it had received on the channel. The client then closes the
+channel, which saves the session and frees its lease, as for any idle session.
+A client that declares `initialize.capabilities.idleSessionRelease: true` opts
+in to general idle eviction for every attached session (`session/start`,
+`session/resume`, `session/continue`, `session/fork`): once unviewed and idle
+for `IDLE_SESSION_RELEASE_GRACE_S` (reset on requests, turn completion, or
+settling after busy work), the server sends `session/released` with
+`reason: "idle"`. A client that sent a request since `lastRequestId` keeps the
+session instead: if a view-only session received a request beyond reads
+(`REQUESTS_A_VIEW_SENDS`), it transitions to an ordinary session (released
+after `IDLE_SESSION_RELEASE_GRACE_S` when `idleSessionRelease` is declared, or
+kept until closed by the client otherwise). Once archived, by the user, another
+session or itself, either release waits only `ARCHIVED_SESSION_RELEASE_GRACE_S`;
+a restore before then keeps it.
+
 In a multiplexed process (`--multiplex`), closing a channel whose session still
 has turn work (a turn running, waiting on a callback, queued or settling) does
 not stop the session: it keeps running with no channel, and its lease stays
@@ -1221,7 +1467,10 @@ of it is in flight, then attaches to it, or opens it if it no longer runs. The
 server gives its own resume of a session two minutes, its wait for the session
 included, and a client's wait is bounded the same: past it, the
 `session/resume` fails as for a session another holder has open (`conflict`,
-`data.harnessCode: "session_busy"`).
+`data.harnessCode: "session_busy"`). That conflict names the holder's process
+in `data.details.process_id` when it can tell (as `initialize` reports
+`processId`), so a client with a channel to that process can open the session
+there instead.
 `session/leftTurns/read` answers which of the owner's left turns the process is
 carrying on (`waiting_for_lender` while no channel of its account declared
 `platformCredentials.lifetime: "process"`, so a turn never runs on a sign-in
@@ -1250,6 +1499,32 @@ listed after it, even after `listing_timed_out` or a failed listing, end as
 interrupted without running, and the next `session/leftTurns/interrupt` reports
 them.
 
+The same opt-in also reopens the owner's idle sessions with scheduled loops, so
+their loops go on after a restart: the server lists them as `session/list
+{scheduledLoops: true}` would (root sessions stamped with the owner, not
+archived, with at least one loop, that no process holds open) and opens each the
+same way, sharing the claim, the lender wait and the few at a time. A session
+has one such resume, whichever listing found it, sent with
+`interruptUnrecoverableLeftTurn: true`: the server decides as it opens the
+session, so a turn left there by then is carried on as a left turn, and one
+whose recovery kept failing ends as interrupted instead of running again. One
+still waiting for a lender does not hold the claim; if another process opens the
+session meanwhile, this one finds it busy and leaves it. A loop that came due
+meanwhile fires once, then keeps its schedule. These sessions are no left turns:
+`session/leftTurns/read` and `session/leftTurns/interrupt` leave them out,
+unless their resume carried a left turn on (from when that resume returns: while
+it opens the session, a read does not list it yet, and a stop waits for it), and
+a stop leaves the ones not reopened yet closed. A later opt-in lists them again:
+a resume of them that had not started gives way to it. A session the server
+reopened this way stays running with no client, like one with a turn in flight,
+while it has loops of its own (a subagent's loops do not count), until a channel
+attaches to it, its loops are all deleted, or it is archived; `session/delete`
+and `storage/sessions/delete` in that process close it first, unless a turn runs
+in it; they hold the session as the server's own resume of it does, so a resume
+under way is waited for, and one asked meanwhile finds the session gone and
+ends. A client that closes its own channel to such a session still closes it
+once no turn runs.
+
 Any app-server process sharing the session store may be asked to opt in, and
 the server makes sure only one of them resumes an owner's left turns at a time:
 the process that lists them takes a claim on the owner in the store (an OS file
@@ -1276,6 +1551,39 @@ another process (a client there opened it), it reads and stops that turn as
 `running_elsewhere`, never `failed`, and resumes it once that process lets the
 session go (within a few seconds of its lease being freed), or ends it as
 interrupted if a stop was asked meanwhile.
+
+`session/turnsInFlight/read` answers every root session of the connection's
+owner whose turn an app-server process runs or will run, so a client can ask
+what quitting would leave without deciding from its own view: each one's
+`sessionId`, `title` (its title, else its preview, or `null`), `holder` and
+`state`. `holder` is `client` for a session a client holds open, with `state`
+`running`, `waiting_for_user` (a question or an approval is open) or
+`subagent_running` (its own turn ended, a subagent's runs); it is `server` for
+a session no client holds: a left turn the server carries on, with its
+`session/leftTurns/read` state (`failed` ones left out), or a session a closed
+channel left running (`running`). `session/turnsInFlight/interrupt` ends them
+all at once, the left turns as `session/leftTurns/interrupt` does, and every
+other one by interrupting its turn and its subagents', and answers each one's
+`holder` and `outcome` (`interrupted`, `already_ended`, `still_running` or
+`failed`, plus the left-turn outcomes except `running_elsewhere`). A left turn
+a client took over is stopped and answered as that client's.
+
+One request, on any connection of a multiplexed (`--multiplex`) process,
+answers for every multiplexed process of the same Vibe home: the process asked
+forwards it to the others over loopback, each answers for the connection's
+owner, and each session is listed once. Each lists `unanswered`, the processes
+that could not answer, as `processId` and `reason`: `timed_out` (no answer
+within 3 seconds for a read, 8 for a stop), `unreachable` (alive, but not
+accepting the request) or `failed` (it closed the request or answered something
+unreadable). Their turns may still run, so an answer with `unanswered` is
+incomplete. It can name a process that serves another owner of the same Vibe
+home. A process that exited before it is asked is not listed; one that exits
+while it is asked is, like any other that does not answer. A process that
+closes stops taking requests but finishes the ones under way. Both answer the
+`status` `session/leftTurns/read` would, from the process that resumes the
+owner's left turns when it is another one. A connection without an `account`
+gets `no_account`, and the sessions its entrypoint's clients run with no
+account: no one resumes those, so a quit would lose them.
 
 `session/stop` does not end a running turn, and neither does closing the
 channel, losing the client or the app server exiting. The turn stops where it

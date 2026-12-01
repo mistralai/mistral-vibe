@@ -4,11 +4,13 @@ use std::sync::Arc;
 
 use serde_json::json;
 use tokio::sync::mpsc;
-use vibe_rs::app::{App, Status};
+use vibe_rs::app::App;
 use vibe_rs::commands::submission;
 use vibe_rs::message_queue::{self as mq, QueueEvent, QueueItem};
 use vibe_rs::server::{Client, PublicSessionState};
 
+use crate::common::entries::user;
+use crate::support::wired::generating;
 use crate::support::{queued, queued_texts, stub};
 
 /// Two busy-time prompts merged into one accepted server queue item `q-1`.
@@ -16,21 +18,15 @@ fn busy_app_with_merged_queue() -> App {
     let mut app = App::default();
     app.session.session_id = Some("sess".into());
     app.session.active_turn_id = Some("turn".into());
-    app.session.status = Status::Generating {
-        since: vibe_rs::clock::now(),
-    };
+    app.session.status = generating();
     for (id, text) in [("first", "first queued"), ("second", "second queued")] {
-        app.view.transcript.add(&json!({
-            "entry": {
-                "id": id,
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "text", "text": text}],
-                "generationStatus": "completed",
-                "local": true,
-                "pending": true
-            }
-        }));
+        app.view.transcript.add(
+            &user(id, text)
+                .completed()
+                .local()
+                .set("pending", true)
+                .wrapped(),
+        );
         app.queue.items.push(QueueItem {
             queue_item_id: Some("q-1".into()),
             server_message_id: "first".into(),

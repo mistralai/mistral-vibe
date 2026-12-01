@@ -13,6 +13,7 @@ from types import ModuleType
 from typing import Any, Protocol, runtime_checkable
 
 from e2e.app_server.config import SCENARIO_DIR
+from e2e.pty.capture import ResumeReport
 
 AppServerEvent = dict[str, Any]
 Release = dict[str, int]
@@ -107,6 +108,7 @@ class Scenario:
     expected_actions: list[Action] | None = None
     expected_clipboard: str | None = None
     expected_titles: tuple[str, ...] | None = None
+    expected_resume_reports: tuple[ResumeReport, ...] | None = None
     clipboard_contains: tuple[str, ...] = ()
     clipboard_excludes: tuple[str, ...] = ()
     screen_contains: tuple[str, ...] = ()
@@ -161,6 +163,7 @@ class Scenario:
             self.expected_actions is not None,
             self.expected_clipboard is not None,
             self.expected_titles is not None,
+            self.expected_resume_reports is not None,
             self.clipboard_contains,
             self.clipboard_excludes,
             self.screen_contains,
@@ -238,6 +241,7 @@ def _build_scenario(module: ModuleType, name: str, origin: str) -> Scenario:
         expected_actions=getattr(module, "expected_actions", None),
         expected_clipboard=getattr(module, "expected_clipboard", None),
         expected_titles=getattr(module, "expected_titles", None),
+        expected_resume_reports=getattr(module, "expected_resume_reports", None),
         clipboard_contains=tuple(getattr(module, "clipboard_contains", ())),
         clipboard_excludes=tuple(getattr(module, "clipboard_excludes", ())),
         screen_contains=_texts(module, "screen_contains"),

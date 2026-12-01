@@ -77,11 +77,19 @@ fn whitespace_only_draft_on_an_unset_value_is_no_change() {
 
 #[test]
 fn paste_keeps_the_first_line_in_the_focused_input() {
-    let mut app = App::default();
-    apply_read(&mut app, Ok(settings()));
-    app.proxy_setup.move_focus(true);
-    paste(&mut app, "https://pasted:1\nsecond line");
-    assert_eq!(app.proxy_setup.inputs[1].field.text, "https://pasted:1");
+    for (case, pasted) in [
+        ("line feed", "https://pasted:1\nsecond line"),
+        ("carriage return", "https://pasted:1\rsecond line"),
+    ] {
+        let mut app = App::default();
+        apply_read(&mut app, Ok(settings()));
+        app.proxy_setup.move_focus(true);
+        paste(&mut app, pasted);
+        assert_eq!(
+            app.proxy_setup.inputs[1].field.text, "https://pasted:1",
+            "{case}"
+        );
+    }
 }
 
 #[test]
@@ -90,15 +98,6 @@ fn failed_read_keeps_the_app_closed() {
     apply_read(&mut app, Err("Permission denied".into()));
     assert!(!app.proxy_setup.open);
     assert!(!app.proxy_setup.loading);
-}
-
-#[test]
-fn paste_stops_at_a_carriage_return() {
-    let mut app = App::default();
-    apply_read(&mut app, Ok(settings()));
-    app.proxy_setup.move_focus(true);
-    paste(&mut app, "https://pasted:1\rsecond line");
-    assert_eq!(app.proxy_setup.inputs[1].field.text, "https://pasted:1");
 }
 
 #[test]

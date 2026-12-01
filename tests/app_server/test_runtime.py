@@ -4,19 +4,27 @@ the session-start credential gate.
 
 from __future__ import annotations
 
+from pathlib import Path
+import threading
 from typing import Any, cast
 
 import pytest
 
 from tests.conftest import build_test_vibe_config
 from tests.stubs.fake_config_orchestrator import FakeConfigOrchestrator
+from vibe.app_server import _runtime as runtime_module
+from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._runtime import (
+    HarnessProcess,
     _effective_bypass_tool_permissions,
     _require_active_provider_credential,
     build_unified_runtime_snapshot,
 )
+from vibe.app_server.protocol import SessionOptions
 from vibe.core.agents.manager import AgentManager
 from vibe.core.config import MissingAPIKeyError, ModelConfig, VibeConfigSchema
+from vibe.core.config.orchestrator import ConfigOrchestrator
+from vibe.core.system_prompt import ProjectContextProvider
 from vibe.utils.api_keys import session_credentials
 
 
@@ -145,17 +153,221 @@ class TestRequireActiveProviderCredential:
         assert raised.value.env_key == "OTHER_API_KEY"
         assert sign_in.env_vars == []
 
-    def test_a_runs_own_key_is_checked_as_a_key(
+    def test_a_conflicting_run_key_is_rejected_on_an_oidc_connection(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        from vibe.core.platform_auth import ConflictingAuthMechanismError
+
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
-        sign_in = _SignIn(signed_in=False)
+        sign_in = _SignIn(signed_in=True)
+        run_keys = {"MISTRAL_API_KEY": "run-key"}
+
+        with session_credentials(run_keys):
+            with pytest.raises(
+                ConflictingAuthMechanismError, match="MISTRAL_API_KEY"
+            ) as raised:
+                _require_active_provider_credential(
+                    build_test_vibe_config(), sign_in, run_keys
+                )
+
+        assert "run-key" not in str(raised.value)
+        assert sign_in.env_vars == ["MISTRAL_API_KEY"]
+
+    def test_a_runs_own_key_is_checked_as_a_key_on_an_api_key_connection(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vibe.core.platform_auth._mistral import api_key_credentials
+
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         run_keys = {"MISTRAL_API_KEY": "run-key"}
 
         # As the multiplexed channel serves the run: its keys resolve first.
         with session_credentials(run_keys):
             _require_active_provider_credential(
-                build_test_vibe_config(), sign_in, run_keys
+                build_test_vibe_config(), api_key_credentials, run_keys
             )
 
-        assert sign_in.env_vars == []
+    def test_an_api_key_connection_with_missing_key_never_falls_back_to_oidc(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An API-key-bound connection with no API key raises MissingAPIKeyError
+        even if another CLI switched the global mechanism to OIDC with stored
+        OIDC tokens.
+        """
+        from vibe.app_server._connection_protocol import ClientInfo
+        from vibe.app_server._credential_selection import (
+            AuthMechanism,
+            ConnectionCredentialSelection,
+        )
+        from vibe.setup.auth._auth_mechanism import write_persisted_auth_mechanism
+        from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+        from vibe.utils.oidc_marker import OIDC_API_KEY
+
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+        selection = ConnectionCredentialSelection(
+            client=ClientInfo(name="cli", version="1", entrypoint="cli"),
+            connection=None,
+            tenants=OidcTenantResolver(),
+            cli_mechanism=AuthMechanism.API_KEY,
+        )
+        # Another CLI switches global state to OIDC with stored tokens.
+        write_persisted_auth_mechanism(AuthMechanism.OIDC)
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+        monkeypatch.setattr(
+            "vibe.setup.auth._oidc_runtime.stored_oidc_credential", lambda: OIDC_API_KEY
+        )
+
+        with pytest.raises(MissingAPIKeyError) as raised:
+            _require_active_provider_credential(
+                build_test_vibe_config(), selection, None
+            )
+
+        assert raised.value.env_key == "MISTRAL_API_KEY"
+
+    def test_explicit_shell_mistral_key_is_rejected_on_cli_oidc_connection(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vibe.core.platform_auth import ConflictingAuthMechanismError
+        from vibe.setup.auth._cli_oidc_platform_credentials import (
+            CliOidcPlatformCredentialProvider,
+        )
+        from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+
+        monkeypatch.setenv("MISTRAL_API_KEY", "shell-secret-key")
+        provider = CliOidcPlatformCredentialProvider(OidcTenantResolver())
+
+        with pytest.raises(
+            ConflictingAuthMechanismError, match="MISTRAL_API_KEY"
+        ) as raised:
+            _require_active_provider_credential(
+                build_test_vibe_config(), lambda _env: provider, None
+            )
+
+        assert "shell-secret-key" not in str(raised.value)
+
+    def test_dotenv_mistral_key_does_not_conflict_on_cli_oidc_connection(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vibe.core.config import (
+            EnvValueOrigin,
+            forget_env_value_origin,
+            record_env_value_origin,
+        )
+        from vibe.setup.auth._cli_oidc_platform_credentials import (
+            CliOidcPlatformCredentialProvider,
+        )
+        from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+
+        monkeypatch.setenv("MISTRAL_API_KEY", "leftover-dotenv-key")
+        record_env_value_origin(
+            "MISTRAL_API_KEY", "leftover-dotenv-key", EnvValueOrigin.VIBE_HOME_ENV_FILE
+        )
+        provider = CliOidcPlatformCredentialProvider(
+            OidcTenantResolver(),
+            stored_tokens=lambda: object(),  # type: ignore[arg-type, return-value]
+        )
+
+        try:
+            _require_active_provider_credential(
+                build_test_vibe_config(), lambda _env: provider, None
+            )
+        finally:
+            forget_env_value_origin("MISTRAL_API_KEY")
+
+    def test_desktop_connection_ignores_shell_mistral_api_key(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Desktop OIDC connections never reject ambient shell MISTRAL_API_KEY."""
+        monkeypatch.setenv("MISTRAL_API_KEY", "shell-key-from-cli")
+        sign_in = _SignIn(signed_in=True)
+
+        _require_active_provider_credential(build_test_vibe_config(), sign_in, None)
+
+    def test_keyless_self_hosted_mistral_backend_starts_without_oidc_credential(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A custom ``backend="mistral"`` provider with empty
+        ``api_key_env_var`` on a non-Mistral host stays keyless at session
+        start even on an OIDC connection.
+        """
+        from vibe.core.config import ModelConfig, ProviderConfig
+        from vibe.core.types import Backend
+
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        sign_in = _SignIn(signed_in=False)
+        config = build_test_vibe_config(
+            providers=[
+                ProviderConfig(
+                    name="self-hosted",
+                    api_base="http://127.0.0.1:8000/v1",
+                    api_key_env_var="",
+                    backend=Backend.MISTRAL,
+                )
+            ],
+            models=[
+                ModelConfig(name="local-model", provider="self-hosted", alias="local")
+            ],
+            active_model="local",
+        )
+
+        _require_active_provider_credential(config, sign_in, None)
+
+
+@pytest.mark.asyncio
+async def test_opening_a_session_rebuilds_its_config_off_the_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+    rebuilt_on: list[int] = []
+    rebuild = ConfigOrchestrator.rebuild
+
+    def recording_rebuild(self: ConfigOrchestrator[Any]) -> None:
+        rebuilt_on.append(threading.get_ident())
+        rebuild(self)
+
+    monkeypatch.setattr(ConfigOrchestrator, "rebuild", recording_rebuild)
+    process = HarnessProcess(services=process_services)
+    try:
+        await process.build_unified_session_context(SessionOptions(cwd=str(tmp_path)))
+    finally:
+        await process.close()
+
+    assert rebuilt_on
+    assert threading.get_ident() not in rebuilt_on
+
+
+@pytest.mark.asyncio
+async def test_opening_a_session_reads_git_and_skills_off_the_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+    ran_on: dict[str, list[int]] = {"git status": [], "skill discovery": []}
+    get_git_status = ProjectContextProvider.get_git_status
+    discover_session_skills = runtime_module.discover_session_skills
+
+    def recording_get_git_status(self: ProjectContextProvider) -> str:
+        ran_on["git status"].append(threading.get_ident())
+        return get_git_status(self)
+
+    def recording_discover_session_skills(*args: Any, **kwargs: Any) -> Any:
+        ran_on["skill discovery"].append(threading.get_ident())
+        return discover_session_skills(*args, **kwargs)
+
+    monkeypatch.setattr(
+        ProjectContextProvider, "get_git_status", recording_get_git_status
+    )
+    monkeypatch.setattr(
+        runtime_module, "discover_session_skills", recording_discover_session_skills
+    )
+    process = HarnessProcess(services=process_services)
+    try:
+        await process.build_unified_session_context(SessionOptions(cwd=str(tmp_path)))
+    finally:
+        await process.close()
+
+    assert all(ran_on.values()), ran_on
+    on_loop = [
+        call for call, threads in ran_on.items() if threading.get_ident() in threads
+    ]
+    assert on_loop == []

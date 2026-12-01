@@ -4,6 +4,8 @@ use serde_json::{json, Value};
 use vibe_rs::server::HistoryEntry;
 use vibe_rs::transcript::{apply_json_patch, effect_kind, groups_with_tools, Group, Transcript};
 
+use crate::common::entries::{assistant, user};
+
 #[test]
 fn add_and_replace_reach_nested_paths_and_create_missing_parents() {
     let mut root = json!({"a": {"b": 1}, "items": ["x", "y"]});
@@ -108,11 +110,7 @@ fn unknown_ops_and_unresolvable_paths_are_skipped() {
 #[test]
 fn transcript_update_applies_patch_ops_and_bumps_the_event_id() {
     let mut transcript = Transcript::default();
-    transcript.add(&json!({
-        "entry": {"id": "m1", "type": "message", "role": "assistant",
-                  "content": [{"type": "text", "text": "Par"}]},
-        "eventId": 1
-    }));
+    transcript.add(&json!({"entry": assistant("m1", "Par").json(), "eventId": 1}));
     transcript.update(&json!({
         "entryId": "m1",
         "patch": [{"op": "append", "path": "/content/0/text", "value": "tial"},
@@ -129,11 +127,7 @@ fn transcript_update_applies_patch_ops_and_bumps_the_event_id() {
 #[test]
 fn transcript_update_for_an_unknown_entry_is_ignored() {
     let mut transcript = Transcript::default();
-    transcript.add(&json!({
-        "entry": {"id": "m1", "type": "message", "role": "assistant",
-                  "content": [{"type": "text", "text": "Par"}]},
-        "eventId": 1
-    }));
+    transcript.add(&json!({"entry": assistant("m1", "Par").json(), "eventId": 1}));
     transcript.update(&json!({
         "entryId": "missing",
         "patch": [{"op": "append", "path": "/content/0/text", "value": "tial"}],
@@ -154,10 +148,7 @@ fn copy_skips_a_draft_a_hook_discarded() {
             json!({"type": "discarded", "cause": "failure"}),
         ),
     ] {
-        transcript.add(&json!({
-            "entry": {"id": id, "type": "message", "role": "assistant",
-                      "content": [{"type": "text", "text": text}], "outcome": outcome}
-        }));
+        transcript.add(&assistant(id, text).set("outcome", outcome).wrapped());
     }
     assert_eq!(transcript.last_assistant_message().as_deref(), Some("Kept"));
     transcript.add(&json!({
@@ -196,10 +187,7 @@ fn a_message_between_effects_starts_a_new_group() {
     transcript.add(&json!({"entry": {"id": "e1b", "type": "effect",
                                      "detail": {"kind": "file_edit"}}}));
     assert!(transcript.entry(1).unwrap().group.expect("groups").last);
-    transcript.add(
-        &json!({"entry": {"id": "m1", "type": "message", "role": "user",
-                                     "content": [{"type": "text", "text": "hi"}]}}),
-    );
+    transcript.add(&user("m1", "hi").wrapped());
     for id in ["e2", "e3"] {
         transcript.add(&json!({"entry": {"id": id, "type": "effect",
                                          "detail": {"kind": "file_search"}}}));
@@ -232,10 +220,7 @@ fn hidden_entries_do_not_render_until_reasoning_is_enabled() {
         &json!({"entry": {"id": "n1", "type": "notice", "message": "hook",
                                      "detail": {"kind": "hook_run_started"}}}),
     );
-    transcript.add(
-        &json!({"entry": {"id": "m1", "type": "message", "role": "user",
-                                     "content": [{"type": "text", "text": "hi"}]}}),
-    );
+    transcript.add(&user("m1", "hi").wrapped());
     assert_eq!(transcript.lines().count(), 1);
     transcript.set_show_reasoning(true);
     assert_eq!(transcript.lines().count(), 2);
@@ -287,6 +272,7 @@ fn group_of(kinds: Vec<(&'static str, usize)>, reasoning: bool) -> Group<'static
         reasoning,
         thinking: false,
         hooks: 0,
+        elapsed_ms: None,
     }
 }
 

@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import sys
 from uuid import UUID
+
+import pytest
 
 from vibe.core.imports.adapters.claude_project import (
     ClaudeProject,
@@ -48,29 +52,59 @@ def test_claude_project_fast_discovery_reports_every_configuration_project(
     ]
 
 
-def test_claude_session_fast_discovery_lists_files_without_opening_them(
+def test_claude_session_discovery_lists_transcripts_holding_a_conversation(
     tmp_path: Path,
 ) -> None:
     projects_path = tmp_path / "projects"
     transcript_directory = projects_path / "encoded-project"
     transcript_directory.mkdir(parents=True)
     project_path = tmp_path / "project"
-    project_path.mkdir()
     session_id = UUID("11111111-1111-1111-1111-111111111111")
-    other_session_id = UUID("22222222-2222-2222-2222-222222222222")
     session_path = transcript_directory / f"{session_id}.jsonl"
-    session_path.write_text("not JSON\n", encoding="utf-8")
-    (transcript_directory / f"{other_session_id}.jsonl").write_text(
-        "also not JSON\n", encoding="utf-8"
+    conversation_row = json.dumps({
+        "type": "user",
+        "cwd": str(project_path),
+        "message": {"role": "user", "content": "inspect"},
+    })
+    session_path.write_text(
+        f'not JSON\n{{"type": "summary", "cwd": "/elsewhere"}}\n{conversation_row}\n',
+        encoding="utf-8",
+    )
+    (transcript_directory / "22222222-2222-2222-2222-222222222222.jsonl").write_text(
+        '{"type": "summary", "summary": "no conversation"}\n', encoding="utf-8"
     )
     (transcript_directory / "not-a-session.jsonl").write_text(
-        '{"cwd":"' + str(project_path) + '"}\n', encoding="utf-8"
+        conversation_row + "\n", encoding="utf-8"
     )
+
     sessions = ClaudeSessionSource(projects_path).discover()
 
     assert sessions == [
-        ClaudeSessionSummary(id=session_id, path=session_path),
-        ClaudeSessionSummary(
-            id=other_session_id, path=transcript_directory / f"{other_session_id}.jsonl"
-        ),
+        ClaudeSessionSummary(id=session_id, path=session_path, cwd=project_path)
     ]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0,
+    reason="needs POSIX permissions that bind the user",
+)
+def test_claude_session_discovery_skips_a_transcript_it_cannot_open(
+    tmp_path: Path,
+) -> None:
+    transcript_directory = tmp_path / "projects" / "encoded-project"
+    transcript_directory.mkdir(parents=True)
+    transcript = transcript_directory / "11111111-1111-1111-1111-111111111111.jsonl"
+    transcript.write_text(
+        json.dumps({
+            "type": "user",
+            "cwd": str(tmp_path),
+            "message": {"role": "user", "content": "inspect"},
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    transcript.chmod(0)
+
+    sessions = ClaudeSessionSource(tmp_path / "projects").discover()
+
+    assert sessions == []

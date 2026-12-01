@@ -32,6 +32,7 @@ from vibe.app_server.transport import (
 )
 from vibe.observability.logging import StructuredLogFormatter, logger
 from vibe.utils.api_keys import resolve_api_key_with_origin
+from vibe.utils.http import ClientCertificate
 from vibe.utils.secrets import REDACTED
 
 _CONFIG = """
@@ -242,18 +243,45 @@ def test_a_run_config_with_another_trust_store_fails_and_another_log_level_warns
     assert settings.issues(build_test_vibe_config(log_level="WARNING")) == []
 
 
+def test_a_run_config_with_another_client_certificate_fails() -> None:
+    """*Prepare*: Process settings from a server config without a client
+    certificate.
+    *Do*: Check a run config that sets one.
+    *Assert*: The run fails as config_error, without the passphrase in the
+    message.
+    """
+    from tests.conftest import build_test_vibe_config
+
+    settings = ProcessSettings(log_level="WARNING", enable_system_trust_store=True)
+
+    with pytest.raises(SessionBackendError) as exc_info:
+        settings.check(
+            build_test_vibe_config(
+                enable_system_trust_store=True,
+                log_level="WARNING",
+                client_cert="/certs/client.pem",
+                client_key_passphrase="hunter2",
+            )
+        )
+
+    assert exc_info.value.data == {OUTCOME_ERROR_FIELD: "config_error"}
+    assert "client_cert" in str(exc_info.value)
+    assert "hunter2" not in str(exc_info.value)
+
+
 @pytest.fixture
 def pinned(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, object]]:
     """Process settings start unpinned and pin nothing process-wide."""
     calls: list[tuple[str, object]] = []
     monkeypatch.setattr(_process_settings, "_pinned", None)
-    monkeypatch.setattr(
-        "vibe.utils.http.pin_ssl_context",
-        lambda *, enable_system_trust_store: calls.append((
-            "trust_store",
-            enable_system_trust_store,
-        )),
-    )
+
+    def pin_ssl_context(
+        *, enable_system_trust_store: bool, client_certificate: object
+    ) -> None:
+        calls.append(("trust_store", enable_system_trust_store))
+        calls.append(("client_certificate", client_certificate))
+
+    monkeypatch.setattr("vibe.utils.http.pin_ssl_context", pin_ssl_context)
     monkeypatch.setattr(
         "vibe.observability.logging.set_config_log_level",
         lambda level: calls.append(("log_level", level)),
@@ -266,14 +294,26 @@ async def test_process_settings_pin_once_from_the_servers_own_config(
     config_dir: Path, pinned: list[tuple[str, object]]
 ) -> None:
     (config_dir / "config.toml").write_text(
-        'log_level = "ERROR"\nenable_system_trust_store = true\n' + _CONFIG
+        'log_level = "ERROR"\nenable_system_trust_store = true\n'
+        'client_cert = "/certs/client.pem"\n' + _CONFIG
     )
 
     first = await _process_settings.pin_process_settings()
     second = await _process_settings.pin_process_settings()
 
-    assert first == second == ProcessSettings("ERROR", enable_system_trust_store=True)
-    assert pinned == [("trust_store", True), ("log_level", "ERROR")]
+    certificate = ClientCertificate(cert_file="/certs/client.pem")
+    assert (
+        first
+        == second
+        == ProcessSettings(
+            "ERROR", enable_system_trust_store=True, client_certificate=certificate
+        )
+    )
+    assert pinned == [
+        ("trust_store", True),
+        ("client_certificate", certificate),
+        ("log_level", "ERROR"),
+    ]
 
 
 class _RunClient:
@@ -462,3 +502,75 @@ async def test_closing_a_run_channel_unsubscribes_its_mount(
     assert len(mounts) == 1
     assert subscribed[0] > 0
     assert mounts[0]._notifiers == []
+
+
+@pytest.mark.asyncio
+async def test_a_conflicting_mistral_run_key_fails_session_start_in_oidc_mode(
+    run_client: _RunClient,
+    sockets: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: CLI OIDC mechanism is active and a run channel supplies a
+      per-run ``MISTRAL_API_KEY``.
+    *Do*: Start a session on that run channel targeting the Mistral provider.
+    *Assert*: Session start fails clearly before any request is sent, naming
+      the conflicting variable without leaking the key.
+    """
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        write_persisted_auth_mechanism,
+    )
+
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+
+    async with FakeAgentServer(sockets[0], tmp_path):
+        await run_client.call(
+            "1",
+            "initialize",
+            {
+                "clientInfo": {
+                    "name": "run-channel-test",
+                    "version": "1",
+                    "entrypoint": "programmatic",
+                }
+            },
+            open=_open(
+                sockets[0],
+                config={
+                    "active_model": "devstral-latest",
+                    "providers": [
+                        {
+                            "name": "mistral",
+                            "api_base": "https://api.mistral.ai/v1",
+                            "api_key_env_var": "MISTRAL_API_KEY",
+                            "backend": "mistral",
+                        }
+                    ],
+                    "models": [
+                        {
+                            "name": "mistral-vibe-cli-latest",
+                            "provider": "mistral",
+                            "alias": "devstral-latest",
+                        }
+                    ],
+                    "enable_telemetry": False,
+                    "enable_connectors": False,
+                    "enable_model_catalog": False,
+                },
+                credentials={"MISTRAL_API_KEY": "sk-conflicting-run-secret"},
+            ),
+        )
+        await run_client.transport.send({
+            "channelId": "1",
+            "message": {"jsonrpc": "2.0", "method": "initialized", "params": {}},
+        })
+        response = await run_client.call(
+            "1", "session/start", {"agentConfig": {"headless": True}}
+        )
+
+    assert "error" in response, response
+    assert "Conflicting authentication configuration" in response["error"]["message"]
+    assert "MISTRAL_API_KEY" in response["error"]["message"]
+    assert "sk-conflicting-run-secret" not in response["error"]["message"]

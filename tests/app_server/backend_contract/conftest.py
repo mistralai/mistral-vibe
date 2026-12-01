@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass
+import importlib
 import json
 from pathlib import Path
 import sys
@@ -27,7 +28,16 @@ from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._runtime import HarnessProcess, create_harness_server
 from vibe.app_server.client import AppServerClient
 from vibe.app_server.host import AppServerHost
-from vibe.app_server.protocol import ClientCapabilities, ClientInfo, SessionOptions
+from vibe.app_server.protocol import (
+    AppServerResponseError,
+    ClientCapabilities,
+    ClientInfo,
+    ProtocolError,
+    SessionOptions,
+    SessionReadParams,
+    SessionReadResponse,
+    SessionStopParams,
+)
 from vibe.app_server.session import AppServerSession
 from vibe.app_server.transport import memory_transport_pair
 
@@ -114,6 +124,7 @@ async def connect_backend_contract_client(
     session_options: SessionOptions,
     capabilities: ClientCapabilities,
     process_services: ProcessServices,
+    client_info: ClientInfo | None = None,
 ) -> AppServerClient:
     client_transport, server_transport = memory_transport_pair()
     harness = await create_harness_server(
@@ -125,13 +136,56 @@ async def connect_backend_contract_client(
     try:
         await client.start()
         await client.initialize(
-            ClientInfo(name="backend-contract-test", version="0"), capabilities
+            client_info or ClientInfo(name="backend-contract-test", version="0"),
+            capabilities,
         )
         await client.notify("initialized")
     except BaseException:
         await client.close()
         raise
     return client
+
+
+def add_alternate_model(config_dir: Path) -> None:
+    """Add a model with the alias ``alternate`` to the user config."""
+    # GitPython's first import briefly changes the environment, which would
+    # make the derivation differ by more than the model. Import it up front.
+    importlib.import_module("vibe.core.git.repository")
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    config["models"].append({
+        "name": "alternate-model",
+        "provider": "mistral",
+        "alias": "alternate",
+    })
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+
+
+async def read_session(client: AppServerClient, session_id: str) -> SessionReadResponse:
+    return SessionReadResponse.model_validate(
+        await client.request("session/read", SessionReadParams(session_id=session_id))
+    )
+
+
+async def stop_session(client: AppServerClient, session_id: str) -> None:
+    await client.request("session/stop", SessionStopParams(session_id=session_id))
+
+
+async def until_idle(client: AppServerClient, session_id: str) -> None:
+    """Wait until the Session's last Turn has ended."""
+    async with asyncio.timeout(10):
+        while True:
+            turns = (await read_session(client, session_id)).state.turns or []
+            if turns and turns[-1].status.value != "in_progress":
+                return
+            await asyncio.sleep(0.02)
+
+
+async def refused(request: Awaitable[object]) -> ProtocolError:
+    """The error ``request`` is refused with."""
+    with pytest.raises(AppServerResponseError) as exc_info:
+        await request
+    return exc_info.value.error
 
 
 _opened_backends: list[Any] = []
@@ -275,6 +329,31 @@ def backend_contract_mistral_api(respx_mock: respx.MockRouter) -> respx.Route:
         return_value=httpx.Response(200, json={"connectors": []})
     )
     return respx_mock.post(f"{MISTRAL_BASE_URL}{CHAT_COMPLETIONS_PATH}")
+
+
+@pytest.fixture
+def target_model(backend_contract_mistral_api: respx.Route) -> Iterator[respx.Route]:
+    """The completion route of target Sessions; script it with ``mock``.
+
+    The suite's mocker does not patch the target runtime's HTTPX calls (model
+    and model facts), so they are answered here through the suite's route.
+    """
+    suite = backend_contract_mistral_api
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        response = suite.match(request)
+        assert isinstance(response, httpx.Response)
+        suite.calls.record(request, response)
+        return response
+
+    with respx.mock(using="httpcore", assert_all_called=False) as router:
+        router.get(url__regex=rf"{MISTRAL_BASE_URL}/v1/models/.*").mock(
+            return_value=httpx.Response(
+                200, json={"id": "model", "max_context_length": 128_000}
+            )
+        )
+        router.post(f"{MISTRAL_BASE_URL}/v1/chat/completions").mock(side_effect=answer)
+        yield suite
 
 
 @pytest.fixture

@@ -86,7 +86,7 @@ pub async fn run(
                     }
                 }
             },
-            () = shutdown.wait() => break 0,
+            _ = shutdown.wait() => break 0,
             Some(ended) = ended_rx.recv() => server.announce(ended),
         }
     };

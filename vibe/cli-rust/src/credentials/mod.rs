@@ -6,15 +6,32 @@ pub mod dotenv;
 pub mod keyring;
 pub mod oidc;
 
+/// Resolve the credential for `env_key` on an initialized connection:
+/// when `env_key == "MISTRAL_API_KEY"`, follows the server-bound auth
+/// mechanism on `client` (falling back to the rollout flag only for older
+/// servers that omit `cliAuthMechanism`), then reads process env and keyring.
+pub fn resolve_api_key_for_client(
+    env_key: &str,
+    client: Option<&crate::server::Client>,
+) -> Option<String> {
+    if env_key == "MISTRAL_API_KEY" && oidc::uses_oidc_for_client(client) {
+        // Optimistic: the server's handshake decides whether a session is stored.
+        return Some(oidc::API_KEY_MARKER.into());
+    }
+    resolve_local_api_key(env_key)
+}
+
 /// A non-empty process env value first (empty reads as absent), then the OS
 /// keyring — the single
 /// `ai.mistral.vibe` service only; the legacy `vibe` migration stays on the
 /// server path.
 pub fn resolve_api_key(env_key: &str) -> Option<String> {
-    if env_key == "MISTRAL_API_KEY" && oidc::enabled() {
-        // Optimistic: the server's handshake decides whether a session is stored.
-        return Some(oidc::API_KEY_MARKER.into());
-    }
+    resolve_api_key_for_client(env_key, None)
+}
+
+/// Resolve an API key directly from process env and the OS keyring, without
+/// consulting OIDC mode.
+pub fn resolve_local_api_key(env_key: &str) -> Option<String> {
     if env_key.is_empty() {
         return None;
     }

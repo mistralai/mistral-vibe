@@ -55,12 +55,8 @@ pub(super) fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         if y >= area.bottom() {
             break;
         }
-        let spans = facts::row(label, &value, width);
-        let mut x = area.x;
-        for (text, style) in spans {
-            let room = usize::from(area.right() - x);
-            (x, _) = f.buffer_mut().set_stringn(x, y, &text, room, style);
-        }
+        let runs = facts::row(label, &value, width);
+        super::super::runs::draw(f, area.x, y, area.right(), &runs);
         y += 1;
     }
     // A rule one blank row under the facts, then the conversation one blank
@@ -161,17 +157,9 @@ fn scrollbar(app: &mut App, f: &mut Frame, body: Rect) {
         return;
     }
     let position = view.total - body.height - view.scroll.min(view.total - body.height);
-    let bar = Rect::new(body.right(), body.y, 1, body.height);
-    let (total, height) = (view.total, body.height);
-    super::super::scrollbar::draw(
-        app,
-        f,
-        crate::mouse::MouseTarget::SessionsPreview,
-        bar,
-        total,
-        height,
-        position,
-    );
+    let target = crate::mouse::MouseTarget::SessionsPreview;
+    let total = view.total.into();
+    super::super::scrollbar::column(app, f, target, body.right(), body, total, position.into());
 }
 
 fn note(f: &mut Frame, area: Rect, text: &str) {

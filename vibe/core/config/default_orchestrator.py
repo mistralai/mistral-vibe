@@ -47,13 +47,7 @@ async def build_default_orchestrator(
     """
     manager = harness_files or get_harness_files_manager()
     user_layer = _user_layer(manager) if "user" in manager.sources else None
-    project_layer = (
-        ProjectConfigLayer(
-            path=manager.cwd or Path.cwd(), trust_store=manager.trust_store
-        )
-        if manager.project_source_enabled
-        else None
-    )
+    project_layer = project_config_layer(manager)
     override_layer = OverridesLayer(data=data or {})
 
     def default_layer_resolver() -> ConfigLayer[RawConfig]:
@@ -90,7 +84,44 @@ async def build_default_orchestrator(
     await asyncio.to_thread(
         configure_ssl_context,
         enable_system_trust_store=orchestrator.config.enable_system_trust_store,
+        client_certificate=orchestrator.config.tls_client_certificate(),
     )
+    return orchestrator
+
+
+def project_config_layer(manager: HarnessFilesManager) -> ProjectConfigLayer | None:
+    """The project TOML layer a session opened with *manager* reads, if any."""
+    if not manager.project_source_enabled:
+        return None
+    return ProjectConfigLayer(
+        path=manager.cwd or Path.cwd(), trust_store=manager.trust_store
+    )
+
+
+async def with_project_layer(
+    base: ConfigOrchestrator[VibeConfigSchema], harness_files: HarnessFilesManager
+) -> ConfigOrchestrator[VibeConfigSchema]:
+    """A copy of *base*, built without a project, with the project layer a
+    session opened with *harness_files* reads, where that session has it.
+
+    Saves building the shared layers (catalog, GrowthBook, user, admin) again
+    for each project. The layer goes just above the user's TOML, below the
+    environment, overrides and admin, as in ``build_default_orchestrator``.
+    """
+    orchestrator = base.copy()
+    project_layer = project_config_layer(harness_files)
+    if project_layer is None:
+        return orchestrator
+    names = [layer.name for layer in orchestrator.layers]
+    if ProjectConfigLayer.NAME in names:
+        raise ValueError("The base config already has a project layer")
+    below = (EnvironmentLayer.NAME, OverridesLayer.NAME)
+    index = next((i for i, name in enumerate(names) if name in below), len(names))
+    # With the base's file layers in view, as a session migrates them: a
+    # migration decides what to leave alone from what every file defines.
+    await migrate_config_layers([*orchestrator.layers, project_layer])
+    orchestrator.insert_layer(project_layer, index)
+    await orchestrator.arebuild()
     return orchestrator
 
 

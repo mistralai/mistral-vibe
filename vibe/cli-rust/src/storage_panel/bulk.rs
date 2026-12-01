@@ -87,7 +87,7 @@ pub(super) fn bulk_done(app: &mut App, client: &Arc<Client>, acted: Vec<Acted>) 
         .collect();
     bulk.acted = acted;
     bulk.sent_at = crate::utils::now_ms();
-    if bulk.done.is_empty() {
+    if bulk.done.is_empty() || !app.storage.open {
         return finish_bulk(app, None);
     }
     let params = StorageRefreshParams {

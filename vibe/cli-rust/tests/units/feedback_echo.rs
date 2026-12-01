@@ -1,9 +1,9 @@
 //! Feedback rows are repeated only where the conversation is hidden, and a repeated refusal stays one row.
 
-use serde_json::json;
 use vibe_rs::app::App;
 use vibe_rs::notices;
 
+use crate::common::entries::{assistant, msg};
 use crate::feedback_support::{notice_text, warnings};
 
 #[test]
@@ -23,10 +23,8 @@ fn a_repeated_refusal_stays_one_row_below_a_queue_and_the_banner() {
         ("queued", "user", "pending"),
         ("banner", "whats_new", "pinnedBottom"),
     ] {
-        let mut entry = json!({"id": id, "type": "message", "role": role,
-            "content": [{"type": "text", "text": id}], "generationStatus": "completed", "local": true});
-        entry[extra] = json!(true);
-        app.view.transcript.add(&json!({"entry": entry}));
+        let entry = msg(id, role, id).completed().local().set(extra, true);
+        app.view.transcript.add(&entry.wrapped());
     }
 
     notices::refused(&mut app, "Wait for the current turn to finish.");
@@ -39,9 +37,8 @@ fn a_repeated_refusal_stays_one_row_below_a_queue_and_the_banner() {
 fn a_hidden_server_row_below_a_refusal_does_not_split_it() {
     let mut app = App::default();
     notices::refused(&mut app, "Wait for the current turn to finish.");
-    let server = json!({"id": "server", "type": "message", "role": "assistant",
-        "content": [{"type": "text", "text": "dropped"}], "generationStatus": "completed"});
-    app.view.transcript.add(&json!({ "entry": server }));
+    let server = assistant("server", "dropped").completed();
+    app.view.transcript.add(&server.wrapped());
     app.view.transcript.dismiss("server");
 
     notices::refused(&mut app, "Wait for the current turn to finish.");

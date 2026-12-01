@@ -183,14 +183,11 @@ fn an_empty_clipboard_only_warns_when_asked_explicitly() {
 fn an_oversized_clipboard_image_is_rejected_with_both_sizes() {
     let mut app = App::default();
 
-    apply_event(
-        &mut app,
-        Event::TooLarge(MAX_IMAGE_BYTES + MAX_IMAGE_BYTES / 2),
-    );
+    apply_event(&mut app, Event::TooLarge(MAX_IMAGE_BYTES * 2));
 
     assert_eq!(
         notices(&app),
-        ["Clipboard image is 15.0 MiB; max is 10.0 MiB."]
+        ["Clipboard image is 15.0 MiB; max is 7.5 MiB."]
     );
     assert!(app.chat_input.input.is_empty());
 }

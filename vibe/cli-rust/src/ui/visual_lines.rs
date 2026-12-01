@@ -15,6 +15,39 @@ pub struct VisualLine {
     pub spans: Vec<Span<'static>>,
 }
 
+impl VisualLine {
+    /// A line that takes no cursor.
+    pub(crate) fn plain(chars: &[Sc]) -> Self {
+        Self::option(None, false, chars)
+    }
+
+    /// A line of `option`'s row, highlighted with it.
+    pub(crate) fn option(option: Option<usize>, highlighted: bool, chars: &[Sc]) -> Self {
+        Self {
+            option,
+            highlighted,
+            spans: merge(chars),
+        }
+    }
+}
+
+/// Each row's lines from `lay_out(row, highlighted)`, tagged with the row when `selectable`; only the `selected` row highlights.
+pub fn option_lines<R>(
+    rows: &[R],
+    selected: usize,
+    selectable: impl Fn(&R) -> bool,
+    mut lay_out: impl FnMut(&R, bool) -> Vec<Vec<Sc>>,
+) -> Vec<VisualLine> {
+    let mut out = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let option = selectable(row).then_some(index);
+        let highlighted = index == selected && option.is_some();
+        let lines = lay_out(row, highlighted).into_iter();
+        out.extend(lines.map(|chars| VisualLine::option(option, highlighted, &chars)));
+    }
+    out
+}
+
 /// Keeps `\n` for `wrap` to break on; other control characters never render.
 pub(crate) fn text(value: &str, style: Style) -> Vec<Sc> {
     value

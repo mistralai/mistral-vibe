@@ -1,6 +1,7 @@
 """A session whose channel closes while its turn runs keeps running, parked in
 the process's ``OpenSessions``, and a ``session/resume`` on another channel of
-the process attaches to it.
+the process attaches to it. One the server reopened itself after a restart
+also stays parked while it has scheduled loops, until a client opens it.
 
 A session runs on its channel's ``ChannelRuntime`` (host, link, catalogs) and
 reaches its client only through the link. Attaching swaps the two channels'
@@ -13,7 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING
+import os
+from typing import TYPE_CHECKING, Any
 
 from vibe.app_server import _left_turns
 from vibe.app_server._dispatch import RequestFailure
@@ -21,8 +23,13 @@ from vibe.app_server._execution import cancel_tasks
 from vibe.app_server._platform_credential_lenders import AccountKey, account_key
 from vibe.app_server._session_backend_port import (
     SessionBackend,
+    SessionBackendClientWidening,
     SessionBackendError,
     SessionBackendHostClientLoss,
+    SessionBackendLeftTurnEnd,
+    SessionBackendScheduledWork,
+    SessionBackendTreeTurnWork,
+    SessionBackendTurnEndActions,
     SessionBackendTurnWork,
 )
 from vibe.app_server.models import BlockedSessionStatus, RunningSessionStatus
@@ -46,22 +53,112 @@ _INTERRUPT_POLL_S = 0.05
 
 
 class ParkedChannel:
-    def __init__(self, server: AppServer) -> None:
-        self.server = server
+    """``server_resumed``: the server reopened the session itself, so its
+    scheduled loops and its subagents' turns keep it running too. A client that
+    closes its channel wants the session closed once its own turn ends (Desktop
+    closes one to delete or archive it).
+    """
 
-    def has_turn_work(self) -> bool:
+    def __init__(self, server: AppServer, *, server_resumed: bool) -> None:
+        self.server = server
+        self.server_resumed = server_resumed
+        # With ``server_resumed``, once the turn it was parked for ended, turns its
+        # loops start are the loops' work, not that turn carrying on.
+        self._turn_over = not _has_turn_work(server._root)
+
+    def keeps_running(self) -> bool:
         root = self.server._root
-        return isinstance(root, SessionBackendTurnWork) and root.has_turn_work
+        return (
+            self.runs_turn()
+            or _keeps_open_for_turn_end_actions(root)
+            or (
+                self.server_resumed
+                and (_has_tree_turn_work(root) or _has_scheduled_loops(root))
+            )
+        )
+
+    def runs_turn(self) -> bool:
+        """Latches: the parked-for turn is over once its work is seen gone or a
+        loop's turn seen running. The park watcher asks on every poll, so the
+        latch follows the session even when no one else asks.
+        """
+        root = self.server._root
+        if not self.server_resumed:
+            return _has_turn_work(root)
+        if not _has_turn_work(root) or _runs_loop_turn(root):
+            self._turn_over = True
+        return not self._turn_over
+
+    def ended_left_turn(self) -> bool:
+        root = self.server._root
+        return isinstance(root, SessionBackendLeftTurnEnd) and root.ended_left_turn
 
     async def stop(self) -> None:
         await self.server._close_root()
 
+    def owner(self) -> tuple[str, str, str, str] | None:
+        return self.server._activity_owner()
+
+    def root(self) -> SessionBackend | None:
+        return self.server._root
+
+    async def answer_held(
+        self, session_id: str, method: str, params: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        return await self.server.answer_held(session_id, method, params)
+
+
+def _has_turn_work(root: SessionBackend | None) -> bool:
+    return isinstance(root, SessionBackendTurnWork) and root.has_turn_work
+
+
+def _keeps_open_for_turn_end_actions(root: SessionBackend | None) -> bool:
+    return (
+        isinstance(root, SessionBackendTurnEndActions)
+        and root.keeps_open_for_turn_end_actions()
+    )
+
+
+def _has_tree_turn_work(root: SessionBackend | None) -> bool:
+    """Its own turn work, or a subagent's, even one a resume has yet to reopen.
+    Keeps the session running but is no turn of its own a stop could interrupt.
+    """
+    if isinstance(root, SessionBackendTreeTurnWork):
+        return root.has_tree_turn_work
+    return _has_turn_work(root)
+
+
+def _runs_loop_turn(root: SessionBackend | None) -> bool:
+    return isinstance(root, SessionBackendScheduledWork) and root.runs_loop_turn
+
+
+def _has_scheduled_loops(root: SessionBackend | None) -> bool:
+    return isinstance(root, SessionBackendScheduledWork) and root.has_scheduled_loops
+
+
+async def close_parked_for_delete(open_sessions: OpenSessions, session_id: str) -> None:
+    """A delete refuses a session a process holds: one parked only for its
+    scheduled loops is closed first, one running any turn, its loops' too, is
+    left running.
+    """
+    await open_sessions.stop_parked(
+        session_id,
+        unless=lambda parked: (
+            not isinstance(parked, ParkedChannel) or _has_turn_work(parked.root())
+        ),
+    )
+
 
 def park_running_session(server: AppServer, open_sessions: OpenSessions) -> bool:
     root = server._root
-    if not isinstance(root, SessionBackendTurnWork) or not root.has_turn_work:
+    if root is None:
         return False
-    open_sessions.park(root.session_id, ParkedChannel(server))
+    parked = ParkedChannel(
+        server, server_resumed=server._left_turn_session == root.session_id
+    )
+    if not parked.keeps_running():
+        return False
+    open_sessions.park(root.session_id, parked)
     return True
 
 
@@ -71,11 +168,15 @@ def _account(server: AppServer) -> AccountKey | None:
 
 
 def _still_busy(session_id: str) -> RequestFailure:
-    # As the store answers a session another holder has open.
+    # As the store answers a session another holder has open. Every holder
+    # here is a channel of this process, which the answer names.
     return RequestFailure(
         ProtocolErrorCode.CONFLICT,
         f"Session is already open: {session_id}",
-        {"harnessCode": "session_busy", "details": {"session_id": session_id}},
+        {
+            "harnessCode": "session_busy",
+            "details": {"session_id": session_id, "process_id": os.getpid()},
+        },
     )
 
 
@@ -111,8 +212,13 @@ async def attach_parked(
     server: AppServer, open_sessions: OpenSessions, params: SessionResumeParams
 ) -> SessionReadResponse | None:
     """The parked session attached to ``server``; None when no closed channel
-    left it running. The session runs on as it is: only the history page and
-    ``interruptLeftTurn`` of the resume apply.
+    left it running, or when it ran only for its loops and ``server`` declares
+    other client tools: it is then closed, for the resume to open from its
+    store. The session runs on as it is, its client tools and plugins as it
+    opened with them until it closes: only the history page,
+    ``interruptLeftTurn`` and the roots of the resume's ``agentConfig``
+    apply. A client tool ``server`` did
+    not declare fails as a tool error when called.
     """
     session_id = params.session_id
     while True:
@@ -123,8 +229,14 @@ async def attach_parked(
         root = holder._root
         if root is None:
             return None
-        # Checked while it is still parked: a refused attach must leave it so.
-        await _check_attach(server, holder, root, params)
+        # Checked while it is still parked: a refused attach must leave it so,
+        # hence before an idle loop session is closed for other client tools.
+        _check_channel(server, holder)
+        if _declares_other_client_tools(server, holder) and await _closed_if_idle(
+            open_sessions, session_id, parked
+        ):
+            continue
+        await _check_attach(server, root, params)
         # Another attach, or the process's own resume, may have taken it
         # during the checks: look again.
         if open_sessions.parked(session_id) is parked and (
@@ -133,14 +245,11 @@ async def attach_parked(
         ):
             open_sessions.take_parked(session_id)
             break
-    if params.interrupt_left_turn:
-        try:
-            await interrupt_running_turn(root)
-            # What the interrupt left open must be answerable here too.
-            await server._validate_open_callback_capabilities("session/resume", root)
-        except BaseException:
-            open_sessions.park(params.session_id, parked)
-            raise
+    try:
+        await _take_over(server, root, params)
+    except BaseException:
+        open_sessions.park(params.session_id, parked)
+        raise
     watches_artifacts = server._unsubscribe_artifacts is not None
     server._stop_artifact_subscription()
     _swap_runtime(server, holder)
@@ -172,6 +281,19 @@ async def attach_parked(
     except Exception:
         logger.warning("Could not shut down an unused session host", exc_info=True)
     return response
+
+
+async def _take_over(
+    server: AppServer, root: SessionBackend, params: SessionResumeParams
+) -> None:
+    # Widen first: a failed widening must leave the turn running. A later
+    # failure keeps the widening, in memory only, until the session closes.
+    if isinstance(root, SessionBackendClientWidening):
+        await root.widen_for_client(params.agent_config)
+    if params.interrupt_left_turn:
+        await interrupt_running_turn(root)
+        # What the interrupt left open must be answerable here too.
+        await server._validate_open_callback_capabilities("session/resume", root)
 
 
 async def interrupt_running_turn(root: SessionBackend) -> None:
@@ -219,31 +341,54 @@ async def _active_turn(root: SessionBackend) -> str | None:
     return None
 
 
-async def _check_attach(
-    server: AppServer,
-    holder: AppServer,
-    root: SessionBackend,
-    params: SessionResumeParams,
-) -> None:
+def _check_channel(server: AppServer, holder: AppServer) -> None:
     if server._root is not None:
         raise RequestFailure(
             ProtocolErrorCode.CONFLICT,
             "Resume a session that runs with no connection on a connection of its own",
-        )
-    if _client_tools(holder._client_capabilities) != _client_tools(
-        server._client_capabilities
-    ):
-        raise RequestFailure(
-            ProtocolErrorCode.CONFLICT,
-            "The session runs with client tools this connection did not declare",
         )
     if _account(holder) != _account(server):
         raise RequestFailure(
             ProtocolErrorCode.CONFLICT,
             "The session runs for another account than this connection's",
         )
+
+
+async def _check_attach(
+    server: AppServer, root: SessionBackend, params: SessionResumeParams
+) -> None:
     if not params.interrupt_left_turn:
         await server._validate_open_callback_capabilities("session/resume", root)
+
+
+def _declares_other_client_tools(server: AppServer, holder: AppServer) -> bool:
+    return _client_tools(holder._client_capabilities) != _client_tools(
+        server._client_capabilities
+    )
+
+
+async def _closed_if_idle(
+    open_sessions: OpenSessions, session_id: str, parked: ParkedChannel
+) -> bool:
+    """A session kept open only for its loops, between their turns, runs
+    nothing another client declaration could break: closed, a resume opens it
+    from its store as its own client declares.
+    """
+    if not _idle_for_loops(parked):
+        return False
+    await open_sessions.stop_parked(
+        session_id,
+        unless=lambda current: current is not parked or not _idle_for_loops(current),
+    )
+    return open_sessions.parked(session_id) is not parked
+
+
+def _idle_for_loops(parked: ParkedSession) -> bool:
+    return (
+        isinstance(parked, ParkedChannel)
+        and parked.server_resumed
+        and not _has_tree_turn_work(parked.root())
+    )
 
 
 def _swap_runtime(server: AppServer, other: AppServer) -> None:

@@ -1,11 +1,5 @@
 //! The update use-case over a fake gateway and a temp VIBE_HOME repository.
 
-// The env guard must span the awaits that touch VIBE_HOME; the single-threaded
-// test runtime serializes them, so the lock is never contended across await.
-#![allow(clippy::await_holding_lock)]
-
-use std::sync::Mutex;
-
 use vibe_rs::update_notifier::cache::{
     FileSystemUpdateCacheRepository, UpdateCache, UpdateCacheRepository,
 };
@@ -18,9 +12,6 @@ use vibe_rs::update_notifier::update::{
     record_revision_upgrade, run_was_no_op, spawn_update_command, upgraded_version, PendingUpdate,
     UpdateCommandOutcome, UpdateError,
 };
-
-/// Guards VIBE_HOME, which is process-global across this binary's tests.
-static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 const NOW: i64 = 1_000_000;
 
@@ -169,9 +160,6 @@ async fn check(
 
 #[tokio::test]
 async fn fresh_cache_answers_without_the_gateway() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("fresh-cache");
     home.seed(&cache("2.99.0", NOW - 1000));
 
@@ -184,9 +172,6 @@ async fn fresh_cache_answers_without_the_gateway() {
 
 #[tokio::test]
 async fn stale_cache_or_force_check_hits_the_gateway() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("stale-cache");
     home.seed(&cache("2.99.0", NOW - 3 * 24 * 3600));
 
@@ -207,9 +192,6 @@ async fn stale_cache_or_force_check_hits_the_gateway() {
 
 #[tokio::test]
 async fn a_newer_answer_is_cached_as_the_pending_update_and_replaces_a_stale_entry() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("newer-answer");
 
     let gateway = FakeGateway::with(Some(latest("3.0.0")));
@@ -234,9 +216,6 @@ async fn a_newer_answer_is_cached_as_the_pending_update_and_replaces_a_stale_ent
 
 #[tokio::test]
 async fn no_update_or_older_updates_write_the_cache_with_current() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("no-update");
 
     let gateway = FakeGateway::with(None);
@@ -257,9 +236,6 @@ async fn no_update_or_older_updates_write_the_cache_with_current() {
 
 #[tokio::test]
 async fn gateway_errors_write_the_cache_and_carry_the_message() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("gateway-error");
     home.seed(&UpdateCache {
         latest_version: "2.99.0".to_owned(),
@@ -356,9 +332,6 @@ async fn a_gateway_error_answers_despite_the_failed_cache_write() {
 
 #[tokio::test]
 async fn unparsable_gateway_answers_write_no_cache() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("unparsable-answer");
 
     let gateway = FakeGateway::with(Some(latest("junk")));
@@ -368,9 +341,6 @@ async fn unparsable_gateway_answers_write_no_cache() {
 
 #[tokio::test]
 async fn pending_update_from_cache_respects_dismissal_and_carries_its_source() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("pending");
     assert_eq!(
         pending_update_from_cache(&FileSystemUpdateCacheRepository, "2.25.6"),
@@ -404,9 +374,6 @@ async fn pending_update_from_cache_respects_dismissal_and_carries_its_source() {
 /// not ask brew to put the revision back.
 #[tokio::test]
 async fn a_landed_brew_revision_is_not_pending_on_the_next_launch() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("revision-upgrade");
     let mut entry = sourced("2.25.8+1", NOW - 1000, "brew");
     entry.seen_whats_new_version = Some("2.25.0".to_owned());
@@ -472,9 +439,6 @@ fn a_source_is_trusted_only_by_the_manager_that_wrote_it() {
 
 #[tokio::test]
 async fn a_stale_tag_left_by_a_foreign_write_does_not_answer_the_check() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("stale-tag");
     home.seed(&sourced("2.99.0", NOW - 1000, "uv"));
 
@@ -523,9 +487,6 @@ async fn a_stale_tag_left_by_a_foreign_write_does_not_answer_the_check() {
 
 #[tokio::test]
 async fn a_voided_tag_reads_as_a_legacy_entry() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("voided-tag");
     // A cache write voids the pairing with a -1 sentinel, which no
     // stored timestamp can ever match.
@@ -559,9 +520,6 @@ async fn a_voided_tag_reads_as_a_legacy_entry() {
 
 #[tokio::test]
 async fn a_fresh_cache_from_another_manager_does_not_answer_the_check() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("foreign-cache");
     home.seed(&sourced("2.99.0", NOW - 1000, "uv"));
 
@@ -577,9 +535,6 @@ async fn a_fresh_cache_from_another_manager_does_not_answer_the_check() {
 
 #[tokio::test]
 async fn every_contacted_check_stamps_its_manager_on_the_cache() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("stamp");
     home.seed(&sourced("2.99.0", NOW - 1000, "pypi"));
 

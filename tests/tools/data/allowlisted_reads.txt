@@ -1,0 +1,176 @@
+grep -n model ~/.zshrc
+=====
+python3 - <<'EOF'
+print(open('.vibe/config.toml').read())
+EOF
+=====
+ls -la ~/.vibe/skills ~/.claude/skills
+=====
+cat ~/.vibe/config.toml
+=====
+sed -n '1,40p' ~/.vibe/config.toml
+=====
+sed -n -e '1,40p' -- ~/.vibe/config.toml
+=====
+jq -r .rel ~/.vibe/logs/x.json
+=====
+head -n 20 .git/config
+=====
+find ~/.vibe -name '*.toml'
+=====
+grep -n model ~/.zshrc | sort | head -5
+=====
+echo 'see ~/.zshrc'
+=====
+python3 - <<'EOF'
+print(open('/home/me/.vibe/config.toml').read())
+EOF
+=====
+cd ~/dev/app && grep -n model ~/.zshrc
+=====
+python3 - <<'EOF'
+import pathlib
+print((pathlib.Path.home() / '.vibe/config.toml').read_text())
+EOF
+=====
+ls ~/.vibe/skills && git status --short
+=====
+rg -n model ~/.zshrc
+=====
+cat 2>/dev/null ~/.zshrc
+=====
+grep 2>/dev/null -n model ~/.zshrc
+=====
+git grep -n foo -- 'src/**/*.py' ':!**/i18n/**'
+=====
+python3 - <<'EOF'
+import pathlib
+print(pathlib.Path('a').read_text())
+EOF
+=====
+git grep --color=always -n --heading foo
+=====
+git grep --files-with foo -- src
+=====
+python3 - <<'EOF'
+import pathlib
+for p in sorted(pathlib.Path('.git/hooks').iterdir()):
+    print(p.name, p.stat().st_size)
+EOF
+=====
+python3 - <<'EOF'
+with open('.vibe/config.toml') as f:
+    for line in f:
+        print(line.rstrip())
+EOF
+=====
+python3 - <<'EOF'
+import re, pathlib
+seen = {}
+for line in pathlib.Path.home().joinpath('.zshrc').read_text().splitlines():
+    m = re.match(r'export (\w+)=', line)
+    if m:
+        seen[m.group(1)] = True
+print(sorted(seen))
+EOF
+=====
+cd ~/.vibe/logs/x && python3 - <<'EOF'
+import json, glob
+best = None
+for f in glob.glob('chunks/*.json'):
+    try: d = json.load(open(f))
+    except: continue
+    if isinstance(d, list) and d: best = (f, d)
+for i, m in enumerate(best[1]):
+    s = json.dumps(m['message'])
+    if 'x' in s:
+        print(i, s[:700].replace('\\n', ' '))
+EOF
+=====
+cut -d: -f1 ~/.zshrc
+=====
+cut --output-delimiter=, -f1,2 ~/.vibe/logs/x.tsv
+=====
+grep -n model ~/.zshrc | cut -c1-80 | sort | uniq -c
+=====
+sort -u ~/.vibe/skills.toml
+=====
+sort -k2,2 -t: ~/.zshrc | uniq
+=====
+uniq -c ~/.zshrc
+=====
+uniq -f 1 ~/.zshrc
+=====
+echo hi
+=====
+echo ~/.vibe/config.toml > /dev/null
+=====
+ls ~/.vibe 2>/dev/null | sort | head
+=====
+git add .vibe/skills/x/SKILL.md
+=====
+git add -A && git commit -m "update .vibe docs"
+=====
+git commit -am "x" -- .vibe/skills/x/SKILL.md
+=====
+git -C /repo commit -m x .vibe/skills/x/SKILL.md
+=====
+git add -N -- .vibe/hooks.toml
+=====
+git commit --message=x --signoff -S .vibe/x
+=====
+git commit -F /tmp/msg .vibe/x
+=====
+git commit --amend --no-edit .vibe/x
+=====
+git commit --amend -m x .vibe/x
+=====
+git -C /repo log -- .vibe/hooks.toml
+=====
+git -C ~/dev/app log --oneline -5 -- .vibe/config.toml
+=====
+git add 2>/dev/null .vibe/hooks.toml
+=====
+git add -A && git commit -m 'update .vibe docs'
+=====
+git -C ~/dev/app show HEAD:.vibe/config.toml
+=====
+git commit -m "tweak .vibe/config" -- .vibe/config.toml
+=====
+grep -n -i -E 'claude|anthropic|codex|vibe|gateway|litellm|gemini|model' ~/.zshrc | sed -E 's/((KEY|TOKEN|SECRET)[A-Z_]*=)[^ ]+/\1<hidden>/I'
+=====
+cat ~/.zshrc | sed 's/=.*/=<hidden>/'
+=====
+grep -n KEY ~/.zshrc | sed -e 's/=.*//' -e 's/^export //'
+=====
+ls ~/.vibe/skills && git -C /repo status --short
+=====
+grep -n -i -E 'claude|vibe' ~/.zshrc | sed -E 's/((KEY|TOKEN)[A-Z_]*=)[^ ]+/\1<hidden>/I'
+=====
+tree ~/.vibe/skills && whoami
+=====
+sed s/a/b/ ~/.zshrc
+=====
+stat ~/.zshrc
+=====
+du -sh ~/.vibe/logs
+=====
+diff ~/.zshrc /tmp/zshrc.bak
+=====
+ls ~/.vibe/skills 2>/dev/null || true
+=====
+cat ~/.vibe/config.toml 2>/dev/null || :
+=====
+git -C ~/.vibe log -1
+=====
+readlink -f ~/.vibe/skills/x && sha256sum ~/.vibe/config.toml
+=====
+head -5 ~/.zshrc >/dev/null 2>&1 && echo ok
+=====
+git commit -S -m x .vibe/x
+=====
+git commit -Sabc123 -m x .vibe/x
+=====
+git -C /repo add .vibe/skills/x/SKILL.md
+=====
+git -C ~/.vibe/worktrees/x/repo commit -m x .vibe/x

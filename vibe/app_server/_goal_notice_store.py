@@ -18,6 +18,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from vibe.app_server.models import (
     GoalNoticeDetail,
+    HookNoticeDetail,
+    HookScope,
     PublicEntryGenerationStatus,
     PublicHistoryEntry,
     PublicMessageEntry,
@@ -204,7 +206,7 @@ def _position(entries: list[PublicHistoryEntry], notice: PublicNoticeEntry) -> i
     if turn is not None:
         in_turn = [i for i, entry in enumerate(entries) if entry.turn_id == turn]
         if in_turn and event == "continued":
-            output = [i for i in in_turn if not _is_user_message(entries[i])]
+            output = [i for i in in_turn if not _opens_turn(entries[i])]
             return output[0] if output else in_turn[-1] + 1
         if in_turn:
             return in_turn[-1] + 1
@@ -214,5 +216,12 @@ def _position(entries: list[PublicHistoryEntry], notice: PublicNoticeEntry) -> i
     )
 
 
-def _is_user_message(entry: PublicHistoryEntry) -> bool:
-    return isinstance(entry, PublicMessageEntry) and entry.role == "user"
+def _opens_turn(entry: PublicHistoryEntry) -> bool:
+    """The turn's user message, or a line of the pre_agent hooks that ran before it."""
+    if isinstance(entry, PublicMessageEntry):
+        return entry.role == "user"
+    return (
+        isinstance(entry, PublicNoticeEntry)
+        and isinstance(entry.detail, HookNoticeDetail)
+        and entry.detail.scope == HookScope.PRE_AGENT
+    )

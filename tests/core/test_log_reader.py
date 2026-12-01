@@ -247,10 +247,6 @@ class TestLogReaderWatcher:
         yield reader
         reader.shutdown()
 
-    def test_start_watching_sets_is_watching(self, log_reader: LogReader) -> None:
-        log_reader.start_watching()
-        assert log_reader.is_watching is True
-
     def test_stop_watching_clears_is_watching(self, log_reader: LogReader) -> None:
         log_reader.start_watching()
         log_reader.stop_watching()

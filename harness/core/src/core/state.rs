@@ -8,11 +8,12 @@ use crate::core::features::compaction::{
     EstimateCorrection, ExactRequestTokens, PendingCompaction,
 };
 use crate::core::features::notifications::Notification;
+use crate::core::features::usage::CommittedTokenUsage;
 use crate::core::hooks::HookPoint;
 use crate::core::hooks::HookToolKey;
 use crate::core::model_context::ModelContext;
 use crate::core::pending_input::{Acceptance, PendingInput};
-use crate::core::prompt::build_system_prompt;
+use crate::core::prompt::generated_system_prompt;
 use crate::core::step_protocol::{
     Action, CompletionActionKind, FilesystemOperation, ModelInputUpdate, ModelMessageUpdate,
     ModelToolCatalogUpdate,
@@ -67,6 +68,13 @@ pub(crate) struct HarnessState {
     /// agent reply. A refusal as too long while it is set ends the turn
     /// instead of compacting again.
     pub rebuilt_since_reply: bool,
+    /// Tokens of the replies committed to the context and of successful
+    /// compactions. `None` until a committed call reports usage.
+    pub committed_token_usage: Option<CommittedTokenUsage>,
+    /// Tokens of the current or latest Turn's committed replies and of the
+    /// automatic compactions inside it. `None` from the start of a Turn until
+    /// one of its committed calls reports usage.
+    pub turn_token_usage: Option<CommittedTokenUsage>,
     pub turn: TurnState,
     /// The last turn to reach a terminal state.
     ///
@@ -108,6 +116,9 @@ pub(crate) struct StateInspection {
     pub(crate) last_turn_id: Option<String>,
     pub(crate) pending_actions: Vec<PendingActionInspection>,
     pub(crate) message_count: usize,
+    pub(crate) token_usage: Option<CommittedTokenUsage>,
+    pub(crate) context_tokens: Option<u64>,
+    pub(crate) turn_token_usage: Option<CommittedTokenUsage>,
 }
 
 impl HarnessState {
@@ -217,10 +228,14 @@ impl HarnessState {
     }
 
     pub(crate) fn generated_system_message(&self) -> StoredMessage {
-        StoredMessage::generated_system(Message::system_text(build_system_prompt(
+        StoredMessage::generated_system(Message::system_text(self.generated_system_prompt()))
+    }
+
+    pub(crate) fn generated_system_prompt(&self) -> String {
+        generated_system_prompt(
             self.config(),
             self.resolved_tools().tool_group_inventory_prompt_section(),
-        )))
+        )
     }
 
     pub(crate) fn active(&self) -> Option<&ActiveTurn> {
@@ -478,6 +493,9 @@ impl HarnessState {
             last_turn_id: self.last_finished_turn_id.clone(),
             pending_actions,
             message_count: self.context.message_count(),
+            token_usage: self.committed_token_usage,
+            context_tokens: self.last_reported_context_tokens,
+            turn_token_usage: self.turn_token_usage,
         }
     }
 
@@ -545,6 +563,7 @@ impl HarnessState {
                 ));
             }
         };
+        self.context.end_turn_input();
         self.last_finished_turn_id = Some(turn_id.clone());
         self.turn = TurnState::Terminal {
             turn_id: turn_id.clone(),
@@ -633,8 +652,8 @@ pub(crate) struct ActiveTurn {
     /// asks for it.
     pub output_type: Option<OutputType>,
     /// User steering messages this turn added to the model context, not counting
-    /// context messages. They follow the turn's input, so a rejected request's
-    /// input is found before them.
+    /// context messages. They follow the turn's input, so a checkpoint whose model
+    /// context does not record the input finds it before them.
     pub delivered_steering: u32,
     /// A compaction during this turn showed one of the turn's messages (its input,
     /// steering, replies or tool results) only in its reduced view, so the input,

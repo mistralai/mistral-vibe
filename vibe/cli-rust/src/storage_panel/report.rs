@@ -14,6 +14,22 @@ pub const LEFTOVER_CLEANUP_DONE: &str = "vibe.storage_leftover_cleanup.done";
 pub const LOW_DISK_ALERT_UPDATED: &str = "vibe.storage_low_disk_alert.updated";
 const SURFACE: &str = "cli";
 
+/// Where a bulk telemetry event comes from: one row's action or a review.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Row,
+    Review,
+}
+
+impl Source {
+    fn as_str(self) -> &'static str {
+        match self {
+            Source::Row => "row",
+            Source::Review => "review",
+        }
+    }
+}
+
 pub fn opened(app: &App, usage: &StorageUsage) {
     let total = usage.snapshot.as_ref().map_or(0, |s| s.totals.total_bytes);
     let properties = json!({
@@ -25,7 +41,9 @@ pub fn opened(app: &App, usage: &StorageUsage) {
 }
 
 pub struct BulkCounts {
-    pub suggested: usize,
+    pub source: Source,
+    /// `None` for a row action: no suggestion behind it.
+    pub suggested: Option<usize>,
     pub selected: usize,
     pub archived: usize,
     /// Refused because the session works or another process holds it.
@@ -39,7 +57,8 @@ pub struct BulkCounts {
 pub fn bulk_archive(app: &App, counts: &BulkCounts) {
     let properties = json!({
         "status": if counts.archived > 0 { "success" } else { "error" },
-        "suggested_bucket": count_bucket(counts.suggested),
+        "source": counts.source.as_str(),
+        "suggested_bucket": counts.suggested.map(count_bucket),
         "selected_bucket": count_bucket(counts.selected),
         "archived_bucket": count_bucket(counts.archived),
         "refused_bucket": count_bucket(counts.refused),
@@ -52,7 +71,9 @@ pub fn bulk_archive(app: &App, counts: &BulkCounts) {
 }
 
 pub struct BulkDeleteCounts {
-    pub suggested: usize,
+    pub source: Source,
+    /// `None` for a row action: no suggestion behind it.
+    pub suggested: Option<usize>,
     pub selected: usize,
     pub deleted: usize,
     /// Refused because the session works or another process holds it.
@@ -65,7 +86,8 @@ pub struct BulkDeleteCounts {
 pub fn bulk_delete(app: &App, counts: &BulkDeleteCounts) {
     let properties = json!({
         "status": if counts.deleted > 0 { "success" } else { "error" },
-        "suggested_bucket": count_bucket(counts.suggested),
+        "source": counts.source.as_str(),
+        "suggested_bucket": counts.suggested.map(count_bucket),
         "selected_bucket": count_bucket(counts.selected),
         "deleted_bucket": count_bucket(counts.deleted),
         "refused_bucket": count_bucket(counts.refused),

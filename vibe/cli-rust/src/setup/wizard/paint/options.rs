@@ -155,6 +155,7 @@ fn wrapped_warning(domain: &str, width: u16) -> Vec<String> {
 /// The cards: one 4-row card per option with an "or" divider between them,
 /// stacked inside the row's `area`.
 pub(super) fn draw_option_cards(
+    app: &mut App,
     f: &mut Frame,
     area: Rect,
     panel_x: u16,
@@ -171,6 +172,9 @@ pub(super) fn draw_option_cards(
         if selected {
             f.buffer_mut()
                 .set_string(panel_x, card_y + 1, ">", Style::default().fg(theme::ORANGE));
+            app.view
+                .bottom_app_selection_chrome
+                .push((card_y + 1, panel_x, panel_x));
         }
         let card_area = Rect::new(area.x, card_y, area.width, 4);
         let mut block = Block::default()

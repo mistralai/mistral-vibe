@@ -2,9 +2,10 @@
 
 With no catalog loaded, a session whose model is unpinned or missing may be
 about to get it from the catalog: its readiness and first turn wait for the
-fetch, for at most ``MODEL_CATALOG_WAIT_CAP_SECONDS`` from when the session
-starts waiting on it. A pick of a model the config does not offer yet waits
-for it too, within the same cap, whatever the session's model.
+fetch the session opened with, for at most ``MODEL_CATALOG_WAIT_CAP_SECONDS``
+from when that fetch started. A pick of a model the config does not offer yet
+waits for that fetch too, whatever the session's model; ``/reload`` waits for
+it or starts one. Each waits until that fetch's cap.
 
 A failed fetch, or one still running at the cap, is handled as described in
 ``vibe.core.utils.fetch_wait``.
@@ -12,12 +13,12 @@ A failed fetch, or one still running at the cap, is handled as described in
 
 from __future__ import annotations
 
-import asyncio
+from collections.abc import Coroutine
 from typing import TYPE_CHECKING, Any
 
 from vibe.core.config.layers.model_catalog import ModelCatalogLayer
 from vibe.core.model_catalog._constants import MODEL_CATALOG_WAIT_CAP_SECONDS
-from vibe.core.utils.fetch_wait import FetchWait
+from vibe.core.utils.fetch_wait import BackgroundFetch
 
 if TYPE_CHECKING:
     from vibe.core.config import VibeConfigSchema
@@ -67,7 +68,12 @@ def model_catalog_pending(
     return isinstance(layer, ModelCatalogLayer) and layer.catalog is None
 
 
-def model_catalog_wait(task: asyncio.Future[Any]) -> FetchWait:
-    return FetchWait(
-        task, name="Model catalog", cap_seconds=MODEL_CATALOG_WAIT_CAP_SECONDS
+def model_catalog_fetch(
+    fetch: Coroutine[Any, Any, None], *, holds_start: bool
+) -> BackgroundFetch:
+    return BackgroundFetch(
+        fetch,
+        name="Model catalog",
+        cap_seconds=MODEL_CATALOG_WAIT_CAP_SECONDS,
+        holds_start=holds_start,
     )

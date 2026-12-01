@@ -10,11 +10,11 @@ use super::text::{cell_width, merge, pad, pad_line, wrap_chars};
 use super::{Out, Sc, TableCell, TableCellSpan};
 use crate::ui::theme;
 
-/// Render a table with a keyline rule between every grid row.
+/// Render a table `body` columns wide, `pad` columns in, with a keyline rule between every grid row.
 pub(super) fn render_table(
     headers: &[Vec<Sc>],
     rows: &[Vec<Vec<Sc>>],
-    width: u16,
+    body: usize,
     pad: usize,
     out: &mut Out,
 ) {
@@ -23,7 +23,7 @@ pub(super) fn render_table(
         return;
     }
     let table = out.table;
-    let widths = super::table_layout::column_widths(headers, rows, width, pad);
+    let widths = super::table_layout::column_widths(headers, rows, body);
     out.lines.push(rule('┌', '┬', '┐', &widths, pad));
     render_row(headers, &widths, true, table, 0, pad, out);
     for (index, r) in rows.iter().enumerate() {

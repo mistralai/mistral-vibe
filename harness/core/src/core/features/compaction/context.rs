@@ -122,9 +122,32 @@ pub(in crate::core) enum SummaryAcceptance {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::core) enum SummaryRejection {
-    EmptyResponse,
+    /// The reply has no text.
+    EmptyReply,
+    /// A `<summary>` delimiter pair is partial, or the first block is empty.
     MalformedDelimiters,
     ToolCalls,
+}
+
+impl SummaryRejection {
+    /// The `details.reason` of the `invalid_compaction_summary` error.
+    pub(in crate::core) fn reason(self) -> &'static str {
+        match self {
+            Self::EmptyReply => "empty_reply",
+            Self::MalformedDelimiters => "malformed_delimiters",
+            Self::ToolCalls => "tool_calls",
+        }
+    }
+
+    pub(in crate::core) fn message(self) -> &'static str {
+        match self {
+            Self::EmptyReply => "compaction response was empty",
+            Self::MalformedDelimiters => {
+                "compaction response contained malformed <summary> delimiters"
+            }
+            Self::ToolCalls => "compaction response emitted tool calls",
+        }
+    }
 }
 
 pub(in crate::core) fn accept_summary(
@@ -786,7 +809,7 @@ struct ExtractedSummary {
 fn extract_summary(response: &str) -> Result<ExtractedSummary, SummaryRejection> {
     let response = response.trim();
     if response.is_empty() {
-        return Err(SummaryRejection::EmptyResponse);
+        return Err(SummaryRejection::EmptyReply);
     }
 
     let Some(summary_start) = response.find(SUMMARY_OPEN) else {

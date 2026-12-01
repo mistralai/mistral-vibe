@@ -51,34 +51,24 @@ fn outcome_display() {
 }
 
 #[test]
-fn turn_stop_from_turn_interrupted() {
-    let turn = json!({"status": "interrupted", "stopReason": null});
-    assert_eq!(stop(turn), Some(TurnStop::Interrupted));
-}
-
-#[test]
-fn turn_stop_from_turn_limit() {
-    let turn = json!({"status": "completed", "stopReason": "limit"});
-    assert_eq!(stop(turn), Some(TurnStop::Limit));
-}
-
-#[test]
-fn turn_stop_from_turn_length() {
-    let turn = json!({"status": "completed", "stopReason": "length"});
-    assert_eq!(stop(turn), Some(TurnStop::Length));
-}
-
-#[test]
-fn turn_stop_from_turn_none() {
-    let turn = json!({"status": "completed", "stopReason": null});
-    assert_eq!(stop(turn), None);
-}
-
-#[test]
-fn turn_stop_from_turn_interrupted_wins_over_reason() {
-    // Interrupted status wins even if stopReason is set.
-    let turn = json!({"status": "interrupted", "stopReason": "limit"});
-    assert_eq!(stop(turn), Some(TurnStop::Interrupted));
+fn turn_stop_comes_from_the_turn_status_then_its_stop_reason() {
+    use TurnStop::{Interrupted, Length, Limit};
+    for (case, status, reason, want) in [
+        ("interrupted", "interrupted", None, Some(Interrupted)),
+        ("limit", "completed", Some("limit"), Some(Limit)),
+        ("length", "completed", Some("length"), Some(Length)),
+        ("none", "completed", None, None),
+        // Interrupted status wins even if stopReason is set.
+        (
+            "interrupted wins",
+            "interrupted",
+            Some("limit"),
+            Some(Interrupted),
+        ),
+    ] {
+        let turn = json!({"status": status, "stopReason": reason});
+        assert_eq!(stop(turn), want, "{case}");
+    }
 }
 
 #[test]
@@ -228,6 +218,20 @@ fn redact_config_redacts_mcp_server_command() {
 }
 
 #[test]
+fn redact_config_redacts_provider_credential_command() {
+    use vibe_rs::run_export::redact_config;
+
+    let config = json!({
+        "providers": [{"name": "custom", "credential_command": ["printf", "sk-live-SECRET"]}],
+    });
+    let redacted = redact_config(config);
+    assert_eq!(
+        redacted["providers"][0]["credential_command"],
+        json!(["printf", "<redacted>"])
+    );
+}
+
+#[test]
 fn redact_config_keeps_non_secret_urls_and_values() {
     use vibe_rs::run_export::redact_config;
 
@@ -315,8 +319,8 @@ fn copy_journal_skips_partial_write_files() {
     use std::fs;
     use vibe_rs::run_export::{copy_journal, JOURNAL_DIRNAME};
 
-    // A session's `*.json.tmp` and
-    // `*.jsonl.tmp` hold unredacted config and never enter the export.
+    // A session's `*.json.tmp`, `*.jsonl.tmp`, `.vibe-<hex>.tmp` and set-aside
+    // `meta.json.unreadable-*` hold unredacted config and never enter the export.
     let root = tempfile::tempdir().unwrap();
     let session_dir = root.path().join("session-src");
     fs::create_dir_all(&session_dir).unwrap();
@@ -327,6 +331,16 @@ fn copy_journal_skips_partial_write_files() {
     )
     .unwrap();
     fs::write(session_dir.join("meta.json.tmp"), r#"{"config": {}}"#).unwrap();
+    fs::write(
+        session_dir.join(".vibe-0123456789abcdef.tmp"),
+        r#"{"config": {"headers": {"Authorization": "Bearer secret"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        session_dir.join("meta.json.unreadable-20261123T100000000000Z"),
+        r#"{"config": {"headers": {"Authorization": "Bearer secret"}}}"#,
+    )
+    .unwrap();
 
     let output_dir = root.path().join("out");
     copy_journal(&session_dir, &output_dir).unwrap();

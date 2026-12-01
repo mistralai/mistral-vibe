@@ -3,11 +3,6 @@
 //! app-server child — the child re-derives the file with python-dotenv.
 //! `std::env` is process-global: its own test binary, one test at a time.
 
-use std::sync::Mutex;
-
-/// Serializes the env-mutating test against any other in this binary.
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
 /// A temp `VIBE_HOME` whose `.env` holds `content`.
 fn write_env(content: &str) -> tempfile::TempDir {
     let home = tempfile::tempdir().expect("temp home");
@@ -18,7 +13,6 @@ fn write_env(content: &str) -> tempfile::TempDir {
 
 #[test]
 fn the_load_records_exactly_the_keys_it_set() {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
     // A non-empty shell value wins over the file and is never recorded; an
     // empty one lets the file through (as the server's `load_dotenv_values`).
     std::env::set_var("DOTENV_TEST_SHELL", "from-shell");
@@ -48,7 +42,6 @@ fn a_miss_after_a_load_clears_the_record() {
     // Every load defines the record: a later unreadable file must not
     // leave the previous load's keys behind (the record decides what
     // `Client::spawn` strips from the child).
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
     let loaded = write_env("DOTENV_TEST_ORDER=from-file\n");
     vibe_rs::credentials::dotenv::load_dotenv_values();
     assert_eq!(

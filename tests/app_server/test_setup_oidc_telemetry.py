@@ -118,6 +118,7 @@ def oidc_analytics(monkeypatch):
         raise AssertionError(request.url)
 
     def session(**kwargs):
+        kwargs.pop("transport", None)
         value = AsyncOAuth2Client(
             transport=httpx2.MockTransport(issuer_response), **kwargs
         )
@@ -170,6 +171,16 @@ async def ready(service, callbacks, set_nonce):
             await asyncio.sleep(0)
     set_nonce(service._attempt.authorization_url)
     return callbacks[-1]
+
+
+def sign_in_events(requests):
+    payloads = [json.loads(request.content) for request in requests]
+    assert sorted(p["event"] for p in payloads) == [
+        "vibe.onboarding_sign_in.done",
+        "vibe.onboarding_sign_in.started",
+    ]
+    done = next(p for p in payloads if p["event"] == "vibe.onboarding_sign_in.done")
+    return payloads, done
 
 
 @pytest.mark.asyncio
@@ -235,23 +246,22 @@ async def test_onboarding_events_follow_real_service_without_polling(
         if outcome != "success":
             assert requests == []
             return
-        payloads = [json.loads(request.content) for request in requests]
-        assert [p["event"] for p in payloads] == [
-            "vibe.onboarding_sign_in.started",
-            "vibe.onboarding_sign_in.done",
-        ]
+        payloads, done = sign_in_events(requests)
         assert all(p["properties"]["attempt_id"] == result.attempt_id for p in payloads)
-        assert payloads[1]["properties"]["status"] == (
+        assert done["properties"]["status"] == (
             "cancelled"
             if outcome == "disconnect"
             else "error"
             if outcome == "declined"
             else outcome
         )
-        assert isinstance(payloads[1]["properties"]["duration_ms"], int)
+        assert isinstance(done["properties"]["duration_ms"], int)
         for request, payload in zip(requests, payloads, strict=True):
             properties = payload["properties"]
             assert properties["auth_method"] == "oidc"
+            assert properties["oidc_flow"] == "browser"
+            assert properties["credential_source"] == "cli_oidc"
+            assert properties["auth_mechanism"] == "oidc"
             assert properties["client_name"] == "vibe-rs"
             assert properties["call_source"] == "vibe_code"
             assert properties["is_main_call"] is False
@@ -267,6 +277,7 @@ async def test_onboarding_events_follow_real_service_without_polling(
                 )
             else:
                 assert "error_type" not in properties
+                assert "error_reason" not in properties
             assert request.url.path == "/v1/datalake/events"
             # OIDC mode ignores a stored API key: the regular client sent the
             # marker and the HTTP boundary swapped in the session's ID token.
@@ -361,16 +372,18 @@ async def test_server_routes_initialize_identity_and_drains_telemetry(
         )
         await service._attempt.task
         await client.close()
-        payloads = [json.loads(request.content) for request in requests]
-        assert [p["event"] for p in payloads] == [
-            "vibe.onboarding_sign_in.started",
-            "vibe.onboarding_sign_in.done",
-        ]
+        payloads, _ = sign_in_events(requests)
         assert all(
             p["properties"]["attempt_id"] == result["attemptId"] for p in payloads
         )
         assert all(p["properties"]["client_name"] == "setup-test" for p in payloads)
         assert all(p["properties"]["agent_entrypoint"] == "cli" for p in payloads)
+        assert all(p["properties"]["oidc_flow"] == "browser" for p in payloads)
+        assert all(p["properties"]["credential_source"] == "cli_oidc" for p in payloads)
+        assert all(p["properties"]["auth_mechanism"] == "oidc" for p in payloads)
+        assert all(
+            p["properties"]["auth_mechanism_source"] == "explicit" for p in payloads
+        )
     finally:
         await client.close()
         await client_transport.close()
@@ -408,7 +421,11 @@ async def test_retry_keeps_events_on_their_own_attempt(oidc_analytics):
     config = build_test_vibe_config(enable_telemetry=True)
 
     async def factory(info):
-        return TelemetryClient(config_getter=lambda: config)
+        from vibe.app_server._setup import _launch_context
+
+        return TelemetryClient(
+            config_getter=lambda: config, launch_context=_launch_context(info)
+        )
 
     handler = SetupOidcHandler(factory)
     try:
@@ -419,26 +436,460 @@ async def test_retry_keeps_events_on_their_own_attempt(oidc_analytics):
         )
         assert isinstance(first, OidcStartResponse)
         callback = await ready(service, callbacks, set_nonce)
-        callback.result.set_exception(RuntimeError("declined"))
+        callback.result.set_exception(
+            OidcError("OIDC authorization was declined", reason="access_denied")
+        )
         await service._attempt.task
-        # No credential yet; let the best-effort deliveries fail before retrying.
+        # No credential yet: the failed attempt is deferred until a retry
+        # succeeds so fresh-onboarding failures still reach the lake without
+        # ever using an ambient API key.
         await asyncio.sleep(0)
+        assert requests == []
+
         second = await handler.dispatch(
             "setup/oidc-start",
             {},
             client_info=ClientInfo(name="vibe-rs", version="test"),
         )
+        assert isinstance(second, OidcStartResponse)
         callback = await ready(service, callbacks, set_nonce)
         callback.result.set_result(
             callback.redirect_uri + "?state=" + callback.state + "&code=synthetic-code"
         )
         await service._attempt.task
         await handler.close()
+
         payloads = [json.loads(request.content) for request in requests]
-        assert len(payloads) == 2
+        by_attempt: dict[str, dict[str, dict[str, object]]] = {}
+        for payload in payloads:
+            attempt_id = payload["properties"]["attempt_id"]
+            by_attempt.setdefault(attempt_id, {})[payload["event"]] = payload[
+                "properties"
+            ]
+        assert set(by_attempt) == {first.attempt_id, second.attempt_id}
+        assert first.attempt_id != second.attempt_id
+
+        first_events = by_attempt[first.attempt_id]
+        assert set(first_events) == {
+            "vibe.onboarding_sign_in.started",
+            "vibe.onboarding_sign_in.done",
+        }
+        assert first_events["vibe.onboarding_sign_in.done"]["status"] == "error"
+        assert (
+            first_events["vibe.onboarding_sign_in.done"]["error_type"] == "oidc_error"
+        )
+        assert (
+            first_events["vibe.onboarding_sign_in.done"]["error_reason"]
+            == "access_denied"
+        )
+        assert first_events["vibe.onboarding_sign_in.done"]["oidc_flow"] == "browser"
+        assert (
+            first_events["vibe.onboarding_sign_in.done"]["credential_source"]
+            == "cli_oidc"
+        )
+
+        second_events = by_attempt[second.attempt_id]
+        assert set(second_events) == {
+            "vibe.onboarding_sign_in.started",
+            "vibe.onboarding_sign_in.done",
+        }
+        assert second_events["vibe.onboarding_sign_in.done"]["status"] == "success"
+        assert "error_type" not in second_events["vibe.onboarding_sign_in.done"]
+        assert "error_reason" not in second_events["vibe.onboarding_sign_in.done"]
+    finally:
+        await handler.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exc", "expected_type", "expected_reason"),
+    [
+        (
+            OidcError("OIDC authorization was declined", reason="access_denied"),
+            "oidc_error",
+            "access_denied",
+        ),
+        (
+            OidcError("OIDC authorization was declined", reason="provider_error"),
+            "oidc_error",
+            "provider_error",
+        ),
+        (
+            OidcError("OIDC response did not include an ID token"),
+            "oidc_error",
+            "oidc_error",
+        ),
+        (TimeoutError(), "unexpected_error", "browser_timeout"),
+        (httpx2.ReadTimeout("sensitive-timeout-url"), "unexpected_error", "timeout"),
+        (
+            httpx2.ConnectError("sensitive-proxy-url"),
+            "unexpected_error",
+            "network_error",
+        ),
+        (OSError("non-bind-disk-error"), "unexpected_error", "unexpected_error"),
+    ],
+)
+async def test_relogin_failure_emits_granular_error_reason_immediately(
+    oidc_analytics, exc, expected_type, expected_reason
+):
+    """When an OIDC session already exists (re-login), a failed attempt emits
+    ``started`` and ``done`` immediately with closed-vocabulary ``error_reason``
+    and no raw exception text.
+    """
+    service, _, callbacks, requests, _, set_nonce = oidc_analytics
+    config = build_test_vibe_config(enable_telemetry=True)
+
+    async def factory(info):
+        from vibe.app_server._setup import _launch_context
+
+        return TelemetryClient(
+            config_getter=lambda: config, launch_context=_launch_context(info)
+        )
+
+    handler = SetupOidcHandler(factory)
+    try:
+        # First complete a sign-in so an OIDC session is stored.
+        initial = await handler.dispatch(
+            "setup/oidc-start",
+            {},
+            client_info=ClientInfo(name="vibe-rs", version="test"),
+        )
+        assert isinstance(initial, OidcStartResponse)
+        callback = await ready(service, callbacks, set_nonce)
+        callback.result.set_result(
+            callback.redirect_uri + "?state=" + callback.state + "&code=synthetic-code"
+        )
+        await service._attempt.task
+        async with asyncio.timeout(2):
+            while len(requests) < 2:
+                await asyncio.sleep(0)
+        requests.clear()
+
+        # Re-login fails: delivered immediately under the existing OIDC session.
+        failed = await handler.dispatch(
+            "setup/oidc-start",
+            {},
+            client_info=ClientInfo(name="vibe-rs", version="test"),
+        )
+        assert isinstance(failed, OidcStartResponse)
+        callback = await ready(service, callbacks, set_nonce)
+        callback.result.set_exception(exc)
+        await service._attempt.task
+        await handler.close()
+
+        payloads, done = sign_in_events(requests)
+        assert all(p["properties"]["attempt_id"] == failed.attempt_id for p in payloads)
+        assert done["properties"]["status"] == "error"
+        assert done["properties"]["error_type"] == expected_type
+        assert done["properties"]["error_reason"] == expected_reason
+        assert done["properties"]["oidc_flow"] == "browser"
+        assert done["properties"]["credential_source"] == "cli_oidc"
+        serialized = json.dumps(payloads)
+        assert "sensitive-proxy-url" not in serialized
+        assert "sensitive-timeout-url" not in serialized
+        assert "non-bind-disk-error" not in serialized
+    finally:
+        await handler.close()
+
+
+@pytest.mark.asyncio
+async def test_callback_bind_failure_emits_callback_bind_error_reason(
+    oidc_analytics, monkeypatch
+):
+    """An ``OSError`` while binding the loopback callback listener classifies as
+    ``callback_bind_error`` without leaking the OS error message.
+    """
+    service, _, callbacks, requests, _, set_nonce = oidc_analytics
+    config = build_test_vibe_config(enable_telemetry=True)
+
+    async def factory(info):
+        from vibe.app_server._setup import _launch_context
+
+        return TelemetryClient(
+            config_getter=lambda: config, launch_context=_launch_context(info)
+        )
+
+    handler = SetupOidcHandler(factory)
+    try:
+        initial = await handler.dispatch(
+            "setup/oidc-start",
+            {},
+            client_info=ClientInfo(name="vibe-rs", version="test"),
+        )
+        assert isinstance(initial, OidcStartResponse)
+        callback = await ready(service, callbacks, set_nonce)
+        callback.result.set_result(
+            callback.redirect_uri + "?state=" + callback.state + "&code=synthetic-code"
+        )
+        await service._attempt.task
+        async with asyncio.timeout(2):
+            while len(requests) < 2:
+                await asyncio.sleep(0)
+        requests.clear()
+
+        class FailingBindCallback(FakeCallback):
+            async def __aenter__(self):
+                raise OSError("address already in use")
+
+        monkeypatch.setattr(_oidc_service, "OidcCallback", FailingBindCallback)
+        failed = await handler.dispatch(
+            "setup/oidc-start",
+            {},
+            client_info=ClientInfo(name="vibe-rs", version="test"),
+        )
+        assert isinstance(failed, OidcStartResponse)
+        await asyncio.wait_for(service._attempt.task, 2)
+        await handler.close()
+
+        payloads, done = sign_in_events(requests)
+        assert all(p["properties"]["attempt_id"] == failed.attempt_id for p in payloads)
+        assert done["properties"]["status"] == "error"
+        assert done["properties"]["error_type"] == "unexpected_error"
+        assert done["properties"]["error_reason"] == "callback_bind_error"
+        assert "address already in use" not in json.dumps(payloads)
+    finally:
+        await handler.close()
+
+
+@pytest.mark.asyncio
+async def test_oidc_clear_drops_deferred_failed_attempts(oidc_analytics):
+    """Clearing OIDC credentials drops any deferred failed attempts from before
+    sign-out so a later sign-in does not flush stale failures.
+    """
+    service, _, callbacks, requests, _, set_nonce = oidc_analytics
+    config = build_test_vibe_config(enable_telemetry=True)
+
+    async def factory(info):
+        from vibe.app_server._setup import _launch_context
+
+        return TelemetryClient(
+            config_getter=lambda: config, launch_context=_launch_context(info)
+        )
+
+    handler = SetupOidcHandler(factory)
+    try:
+        first = await handler.dispatch(
+            "setup/oidc-start",
+            {},
+            client_info=ClientInfo(name="vibe-rs", version="test"),
+        )
+        assert isinstance(first, OidcStartResponse)
+        callback = await ready(service, callbacks, set_nonce)
+        callback.result.set_exception(
+            OidcError("OIDC authorization was declined", reason="access_denied")
+        )
+        await service._attempt.task
+        assert requests == []
+
+        await handler.dispatch("setup/oidc-clear", {})
+
+        second = await handler.dispatch(
+            "setup/oidc-start",
+            {},
+            client_info=ClientInfo(name="vibe-rs", version="test"),
+        )
         assert isinstance(second, OidcStartResponse)
+        callback = await ready(service, callbacks, set_nonce)
+        callback.result.set_result(
+            callback.redirect_uri + "?state=" + callback.state + "&code=synthetic-code"
+        )
+        await service._attempt.task
+        await handler.close()
+
+        payloads, done = sign_in_events(requests)
         assert all(p["properties"]["attempt_id"] == second.attempt_id for p in payloads)
-        assert all(p["properties"]["attempt_id"] != first.attempt_id for p in payloads)
-        assert payloads[-1]["properties"]["status"] == "success"
+        assert done["properties"]["status"] == "success"
+    finally:
+        await handler.close()
+
+
+@pytest.mark.asyncio
+async def test_success_never_falls_back_to_ambient_api_key_when_oidc_unavailable(
+    oidc_analytics, monkeypatch
+):
+    """Even on ``status == 'success'``, if telemetry does not resolve an OIDC
+    credential (e.g. an API-key-bound or read-only-home fallback with an
+    ambient ``MISTRAL_API_KEY``), onboarding events are not emitted over the
+    ambient API key.
+    """
+    from vibe.core.platform_auth import ApiKeyPlatformCredentialProvider
+
+    service, _, callbacks, requests, _, set_nonce = oidc_analytics
+    monkeypatch.setenv("MISTRAL_API_KEY", "synthetic-api-key")
+    config = build_test_vibe_config(enable_telemetry=True)
+
+    async def factory(info):
+        from vibe.app_server._setup import _launch_context
+
+        return TelemetryClient(
+            config_getter=lambda: config,
+            launch_context=_launch_context(info),
+            credentials=lambda env_var: ApiKeyPlatformCredentialProvider(
+                env_var, cli_oidc=False, bypass_oidc=True
+            ),
+        )
+
+    handler = SetupOidcHandler(factory)
+    try:
+        attempt = await handler.dispatch(
+            "setup/oidc-start",
+            {},
+            client_info=ClientInfo(name="vibe-rs", version="test"),
+        )
+        assert isinstance(attempt, OidcStartResponse)
+        callback = await ready(service, callbacks, set_nonce)
+        callback.result.set_result(
+            callback.redirect_uri + "?state=" + callback.state + "&code=synthetic-code"
+        )
+        await service._attempt.task
+        await handler.close()
+        assert requests == []
+    finally:
+        await handler.close()
+
+
+@pytest.mark.asyncio
+async def test_deferred_failure_from_api_key_connection_preserves_prior_auth_mechanism(
+    oidc_analytics, monkeypatch
+):
+    """When an API-key-bound CLI user tries OIDC, fails once, and succeeds on
+    retry, the deferred failure retains the prior ``api_key`` / ``inferred``
+    state rather than being stamped with the post-login ``oidc`` / ``explicit``
+    mechanism.
+    """
+    from vibe.app_server._credential_selection import ConnectionCredentialSelection
+    from vibe.setup.auth._auth_mechanism import AuthMechanism, AuthMechanismSource
+    from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+
+    service, _, callbacks, requests, _, set_nonce = oidc_analytics
+    monkeypatch.setenv("MISTRAL_API_KEY", "synthetic-api-key")
+    config = build_test_vibe_config(enable_telemetry=True)
+    selection = ConnectionCredentialSelection(
+        client=ClientInfo(name="vibe-rs", version="test", entrypoint="cli"),
+        connection=None,
+        tenants=OidcTenantResolver(),
+        cli_mechanism=AuthMechanism.API_KEY,
+        cli_mechanism_source=AuthMechanismSource.INFERRED,
+    )
+
+    async def factory(info):
+        from vibe.app_server._setup import _launch_context
+
+        return TelemetryClient(
+            config_getter=lambda: config,
+            launch_context=_launch_context(info),
+            credentials=selection,
+        )
+
+    handler = SetupOidcHandler(
+        factory, on_auth_mechanism_selected=selection.select_mechanism
+    )
+    try:
+        first = await handler.dispatch(
+            "setup/oidc-start",
+            {},
+            client_info=ClientInfo(name="vibe-rs", version="test", entrypoint="cli"),
+        )
+        assert isinstance(first, OidcStartResponse)
+        callback = await ready(service, callbacks, set_nonce)
+        callback.result.set_exception(
+            OidcError("OIDC authorization was declined", reason="access_denied")
+        )
+        await service._attempt.task
+        assert requests == []
+
+        second = await handler.dispatch(
+            "setup/oidc-start",
+            {},
+            client_info=ClientInfo(name="vibe-rs", version="test", entrypoint="cli"),
+        )
+        assert isinstance(second, OidcStartResponse)
+        callback = await ready(service, callbacks, set_nonce)
+        callback.result.set_result(
+            callback.redirect_uri + "?state=" + callback.state + "&code=synthetic-code"
+        )
+        await service._attempt.task
+        await handler.close()
+
+        payloads = [json.loads(request.content) for request in requests]
+        by_attempt: dict[str, list[dict[str, object]]] = {}
+        for payload in payloads:
+            by_attempt.setdefault(payload["properties"]["attempt_id"], []).append(
+                payload["properties"]
+            )
+        assert set(by_attempt) == {first.attempt_id, second.attempt_id}
+        for props in by_attempt[first.attempt_id]:
+            assert props["auth_mechanism"] == "api_key"
+            assert props["auth_mechanism_source"] == "inferred"
+            assert props["credential_source"] == "cli_oidc"
+        for props in by_attempt[second.attempt_id]:
+            assert props["auth_mechanism"] == "oidc"
+            assert props["auth_mechanism_source"] == "explicit"
+            assert props["credential_source"] == "cli_oidc"
+    finally:
+        await handler.close()
+
+
+@pytest.mark.asyncio
+async def test_deferred_failed_attempts_are_bounded_without_splitting_pairs(
+    oidc_analytics,
+):
+    """At most 5 prior failed attempts are retained before a retry succeeds, and
+    each flushed attempt keeps both its ``started`` and ``done`` events.
+    """
+    service, _, callbacks, requests, _, set_nonce = oidc_analytics
+    config = build_test_vibe_config(enable_telemetry=True)
+
+    async def factory(info):
+        from vibe.app_server._setup import _launch_context
+
+        return TelemetryClient(
+            config_getter=lambda: config, launch_context=_launch_context(info)
+        )
+
+    handler = SetupOidcHandler(factory)
+    try:
+        failed_ids: list[str] = []
+        for _ in range(7):
+            attempt = await handler.dispatch(
+                "setup/oidc-start",
+                {},
+                client_info=ClientInfo(name="vibe-rs", version="test"),
+            )
+            assert isinstance(attempt, OidcStartResponse)
+            failed_ids.append(attempt.attempt_id)
+            callback = await ready(service, callbacks, set_nonce)
+            callback.result.set_exception(
+                OidcError("OIDC authorization was declined", reason="access_denied")
+            )
+            await service._attempt.task
+        assert requests == []
+
+        final = await handler.dispatch(
+            "setup/oidc-start",
+            {},
+            client_info=ClientInfo(name="vibe-rs", version="test"),
+        )
+        assert isinstance(final, OidcStartResponse)
+        callback = await ready(service, callbacks, set_nonce)
+        callback.result.set_result(
+            callback.redirect_uri + "?state=" + callback.state + "&code=synthetic-code"
+        )
+        await service._attempt.task
+        await handler.close()
+
+        payloads = [json.loads(request.content) for request in requests]
+        by_attempt: dict[str, set[str]] = {}
+        for payload in payloads:
+            by_attempt.setdefault(payload["properties"]["attempt_id"], set()).add(
+                payload["event"]
+            )
+        # Only the 5 most recent failed attempts plus the final success flush.
+        assert set(by_attempt) == {*failed_ids[-5:], final.attempt_id}
+        assert all(
+            events
+            == {"vibe.onboarding_sign_in.started", "vibe.onboarding_sign_in.done"}
+            for events in by_attempt.values()
+        )
     finally:
         await handler.close()

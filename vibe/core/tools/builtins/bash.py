@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+import fnmatch
 import glob
+import os
 from pathlib import Path
 import shlex
 from typing import ClassVar, NamedTuple
@@ -14,6 +16,9 @@ from vibe.core.scratchpad import is_scratchpad_path
 from vibe.core.tools.arity import build_session_pattern
 from vibe.core.tools.base import BaseTool, BaseToolConfig, BaseToolState, ToolPermission
 from vibe.core.tools.builtins._shell_command_policy import (
+    ONLY_READING_COMMANDS_POSIX,
+    READ_ONLY_COMMANDS_POSIX,
+    READ_ONLY_COMMANDS_WINDOWS,
     analyze_shell_command_policy,
     git_repository_identity,
     git_repository_requires_approval,
@@ -53,51 +58,9 @@ def _extract_commands(command: str) -> list[str]:
     return list(analyze_shell_command(command).command_parts)
 
 
-_READ_ONLY_COMMANDS_WINDOWS = ["dir", "findstr", "more", "type", "ver", "where"]
-_READ_ONLY_COMMANDS_POSIX = [
-    "basename",
-    "cat",
-    "comm",
-    "cut",
-    "date",
-    "diff",
-    "dirname",
-    "du",
-    "file",
-    "find",
-    "fmt",
-    "fold",
-    "grep",
-    "head",
-    "join",
-    "less",
-    "ls",
-    "md5sum",
-    "more",
-    "nl",
-    "od",
-    "paste",
-    "pwd",
-    "readlink",
-    "sha1sum",
-    "sha256sum",
-    "shasum",
-    "sort",
-    "stat",
-    "sum",
-    "tac",
-    "tail",
-    "tr",
-    "uname",
-    "uniq",
-    "wc",
-    "which",
-]
-
-
 def default_read_only_commands() -> list[str]:
     return list(
-        _READ_ONLY_COMMANDS_POSIX if uses_posix_shell() else _READ_ONLY_COMMANDS_WINDOWS
+        READ_ONLY_COMMANDS_POSIX if uses_posix_shell() else READ_ONLY_COMMANDS_WINDOWS
     )
 
 
@@ -144,7 +107,7 @@ _MUTATING_PATH_COMMANDS = {"cd", "chmod", "chown", "cp", "mkdir", "mv", "rm", "t
 # paths inspected first, otherwise `grep root /etc/passwd`, `od -c ~/.ssh/id_rsa`
 # and friends would read outside the workdir without ever requiring the
 # OUTSIDE_DIRECTORY permission.
-_PATH_COMMANDS = _MUTATING_PATH_COMMANDS | set(_READ_ONLY_COMMANDS_POSIX)
+_PATH_COMMANDS = _MUTATING_PATH_COMMANDS | ONLY_READING_COMMANDS_POSIX
 
 
 def _split_command_tokens(command: str) -> list[str]:
@@ -604,7 +567,9 @@ def _sensitive_command_arguments(
     return commands, unknown
 
 
-def _sensitive_read_targets(candidate: ShellArgument, cwd: Path) -> set[Path] | None:
+def _sensitive_read_targets(
+    candidate: ShellArgument, cwd: Path, budget: _WalkBudget
+) -> set[Path] | None:
     """Files a reader operand may open from ``cwd``, or ``None`` when unknowable."""
     unresolved = resolve_tool_path(candidate, cwd)
     if not candidate.glob_positions:
@@ -617,10 +582,83 @@ def _sensitive_read_targets(candidate: ShellArgument, cwd: Path) -> set[Path] | 
     )
     if any(form in pattern for form in _UNSUPPORTED_BRACKET_FORMS):
         return None
-    return {
-        Path(match).resolve()
-        for match in glob.iglob(str(resolve_tool_path(pattern, cwd)), recursive=True)
-    } or {unresolved}
+    matches = _bounded_glob(str(resolve_tool_path(pattern, cwd)), budget)
+    if matches is None:
+        return None
+    return {Path(match).resolve() for match in matches} or {unresolved}
+
+
+_GLOB_WALK_BUDGET = 20_000
+
+
+class _GlobUnknowable(Exception):
+    pass
+
+
+@dataclass
+class _WalkBudget:
+    remaining: int
+
+    def spend(self) -> None:
+        self.remaining -= 1
+        if self.remaining < 0:
+            raise _GlobUnknowable
+
+
+def _bounded_glob(pattern: str, budget: _WalkBudget) -> list[str] | None:
+    """A superset of ``glob.glob(pattern, recursive=True)``, or ``None`` once
+    the walk has spent ``budget``.
+
+    The permission check runs before the command, so a glob over a large tree
+    must not stall it: past the budget the operand counts as unknowable.
+    """
+    root, *parts = Path(pattern).parts
+    try:
+        return list(_glob_parts(root, tuple(parts), budget))
+    except (_GlobUnknowable, RecursionError):
+        return None
+
+
+def _glob_parts(
+    base: str, parts: tuple[str, ...], budget: _WalkBudget
+) -> Iterator[str]:
+    if not parts:
+        yield base
+        return
+    head, rest = parts[0], parts[1:]
+    if head == "**":
+        yield from _glob_parts(base, rest, budget)
+        for name, is_directory in _glob_children(base, budget):
+            path = os.path.join(base, name)
+            if is_directory:
+                yield from _glob_parts(path, parts, budget)
+            elif not rest:
+                yield path
+    elif glob.has_magic(head):
+        for name, _ in _glob_children(base, budget, hidden=head.startswith(".")):
+            if fnmatch.fnmatch(name, head):
+                yield from _glob_parts(os.path.join(base, name), rest, budget)
+    elif os.path.lexists(path := os.path.join(base, head)):
+        yield from _glob_parts(path, rest, budget)
+
+
+def _glob_children(
+    directory: str, budget: _WalkBudget, *, hidden: bool = False
+) -> list[tuple[str, bool]]:
+    try:
+        entries = os.scandir(directory)
+    except OSError:
+        return []
+    children: list[tuple[str, bool]] = []
+    with entries:
+        try:
+            for entry in entries:
+                budget.spend()
+                if hidden or not entry.name.startswith("."):
+                    children.append((entry.name, entry.is_dir()))
+        except OSError as exc:
+            raise _GlobUnknowable from exc
+    return children
 
 
 def _sensitive_operand_files(
@@ -629,13 +667,14 @@ def _sensitive_operand_files(
     *,
     sensitive_patterns: list[str],
     scratchpad_dir: Path | None,
+    budget: _WalkBudget,
 ) -> set[str] | None:
     """Sensitive files one operand reads, or ``None`` when only the exact
     command can be approved.
     """
     targets: set[Path] = set()
     for cwd in possible_cwds:
-        cwd_targets = _sensitive_read_targets(candidate, cwd)
+        cwd_targets = _sensitive_read_targets(candidate, cwd, budget)
         if cwd_targets is None:
             return None
         targets |= cwd_targets
@@ -672,6 +711,7 @@ def _collect_sensitive_files(
     if not sensitive_patterns:
         return SensitiveReadPaths(sensitive_files)
     read_commands, requires_exact_command = _sensitive_command_arguments(command_parts)
+    budget = _WalkBudget(_GLOB_WALK_BUDGET)
     possible_cwds = {command_cwd}
     cwd_is_unknown = False
     glob_options_changed = False
@@ -688,7 +728,7 @@ def _collect_sensitive_files(
             or _update_guardrail_cwds(tokens, possible_cwds)
         )
         glob_options_changed = glob_options_changed or command in _GLOB_OPTION_COMMANDS
-        if command not in _READ_ONLY_COMMANDS_POSIX:
+        if command not in ONLY_READING_COMMANDS_POSIX:
             continue
         if queued.operands_from_input:
             # xargs supplies this reader's file operands at run time.
@@ -737,6 +777,7 @@ def _collect_sensitive_files(
                 possible_cwds,
                 sensitive_patterns=sensitive_patterns,
                 scratchpad_dir=scratchpad_dir,
+                budget=budget,
             )
             if operand_files is None:
                 requires_exact_command = True

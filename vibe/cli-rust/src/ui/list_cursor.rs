@@ -73,6 +73,27 @@ pub(crate) fn marker(current: bool) -> &'static str {
     }
 }
 
+/// A marked row's prologue: the bar across `row` when highlighted and the marker at its start; returns its `(text, name, dim)` styles, the name bold on the current row.
+pub(crate) fn marked_row(
+    f: &mut Frame,
+    row: Rect,
+    highlighted: bool,
+    current: bool,
+) -> (Style, Style, Style) {
+    if highlighted {
+        paint(f, row);
+    }
+    let (base, dim) = styles(highlighted);
+    let marker_style = marker_style(base, current);
+    f.buffer_mut()
+        .set_string(row.x, row.y, marker(current), marker_style);
+    let name = match current {
+        true => base.add_modifier(Modifier::BOLD),
+        false => base,
+    };
+    (base, name, dim)
+}
+
 /// Whether a pre-styled row is a cursor row, whose bar then spans the full width.
 pub(crate) fn is_bar(row: &[(String, Style)]) -> bool {
     !row.is_empty()

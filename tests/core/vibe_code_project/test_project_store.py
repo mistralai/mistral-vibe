@@ -2,225 +2,123 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import stat
-import tomllib
 
 import pytest
 import tomli_w
 
 from vibe.core.vibe_code_project import (
+    LegacyProjectLinks,
+    LegacyProjectLinksUnparsable,
     LocalProjectLink,
     RemoteProjectLink,
-    VibeProjectsStore,
 )
 
 
-def _link(
-    *,
-    repo_root: Path,
-    project_id: str = "project-1",
-    repo_url: str = "https://github.com/mistralai/mistral-vibe.git",
-) -> RemoteProjectLink:
-    return RemoteProjectLink(
-        repo_root=repo_root,
-        repo_url=repo_url,
-        project_id=project_id,
-        project_name="Mistral Vibe",
-    )
+def _write(path: Path, entries: list[dict[str, object]]) -> None:
+    path.write_text(tomli_w.dumps({"version": 1, "projects": entries}), "utf-8")
 
 
-def _local_link(
-    *, directory_path: Path, project_id: str = "project-1"
-) -> LocalProjectLink:
-    return LocalProjectLink(
-        directory_path=directory_path,
-        project_id=project_id,
-        project_name="Mistral Vibe",
-    )
-
-
-def _read_toml(path: Path) -> dict:
-    with path.open("rb") as file:
-        return tomllib.load(file)
-
-
-def test_projects_store_upserts_and_reads_remote_project(tmp_path: Path) -> None:
+def test_reads_remote_and_local_links(tmp_path: Path) -> None:
     path = tmp_path / "projects.toml"
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    store = VibeProjectsStore(path)
-
-    store.upsert_project_link(_link(repo_root=repo_root))
-
-    link = store.get_project_link(repo_root=repo_root)
-    assert link == _link(repo_root=repo_root)
-    assert _read_toml(path) == {
-        "version": 1,
-        "projects": [
+    repo, folder = tmp_path / "repo", tmp_path / "folder"
+    _write(
+        path,
+        [
             {
                 "kind": "remote",
-                "repo_root": str(repo_root.resolve()),
+                "repo_root": str(repo),
                 "repo_url": "https://github.com/mistralai/mistral-vibe.git",
                 "project_id": "project-1",
                 "project_name": "Mistral Vibe",
-            }
-        ],
-    }
-
-
-@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
-def test_projects_store_creates_owner_only_registry(tmp_path: Path) -> None:
-    """The project registry names every local project, so it lands owner-only."""
-    path = tmp_path / "projects.toml"
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    store = VibeProjectsStore(path)
-
-    store.upsert_project_link(_link(repo_root=repo_root))
-
-    assert stat.S_IMODE(path.stat().st_mode) & 0o077 == 0
-
-
-@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
-def test_projects_store_keeps_existing_file_mode(tmp_path: Path) -> None:
-    path = tmp_path / "projects.toml"
-    path.write_text("version = 1\nprojects = []\n", encoding="utf-8")
-    path.chmod(0o644)
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    store = VibeProjectsStore(path)
-
-    store.upsert_project_link(_link(repo_root=repo_root))
-
-    assert stat.S_IMODE(path.stat().st_mode) == 0o644
-
-
-def test_projects_store_upserts_and_reads_local_project(tmp_path: Path) -> None:
-    path = tmp_path / "projects.toml"
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    store = VibeProjectsStore(path)
-
-    store.upsert_project_link(_link(repo_root=repo_root, project_id="remote"))
-    store.upsert_project_link(_local_link(directory_path=repo_root))
-
-    assert store.get_project_link(repo_root=repo_root) == _local_link(
-        directory_path=repo_root
-    )
-    assert _read_toml(path) == {
-        "version": 1,
-        "projects": [
+            },
             {
                 "kind": "local",
-                "directory_path": str(repo_root.resolve()),
-                "project_id": "project-1",
-                "project_name": "Mistral Vibe",
-            }
+                "directory_path": str(folder),
+                "project_id": "project-2",
+                "project_name": "Notes",
+            },
         ],
-    }
-
-
-def test_projects_store_replaces_existing_remote_project_key(tmp_path: Path) -> None:
-    path = tmp_path / "projects.toml"
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    store = VibeProjectsStore(path)
-
-    store.upsert_project_link(_link(repo_root=repo_root, project_id="old"))
-    store.upsert_project_link(_link(repo_root=repo_root, project_id="new"))
-
-    assert [project["project_id"] for project in _read_toml(path)["projects"]] == [
-        "new"
-    ]
-    assert store.get_project_link(repo_root=repo_root) == _link(
-        repo_root=repo_root, project_id="new"
     )
 
+    assert LegacyProjectLinks(path).read() == [
+        RemoteProjectLink(
+            repo_root=repo.resolve(),
+            repo_url="https://github.com/mistralai/mistral-vibe.git",
+            project_id="project-1",
+            project_name="Mistral Vibe",
+        ),
+        LocalProjectLink(
+            directory_path=folder.resolve(),
+            project_id="project-2",
+            project_name="Notes",
+        ),
+    ]
 
-def test_projects_store_deletes_project_link_without_touching_unknown_entries(
-    tmp_path: Path,
-) -> None:
+
+def test_skips_entries_it_cannot_parse(tmp_path: Path) -> None:
     path = tmp_path / "projects.toml"
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    with path.open("wb") as file:
-        tomli_w.dump(
+    folder = tmp_path / "folder"
+    _write(
+        path,
+        [
+            {"kind": "future"},
             {
-                "version": 1,
-                "projects": [
-                    {
-                        "kind": "local_desktop",
-                        "repo_root": str(repo_root),
-                        "project_id": "local",
-                    }
-                ],
+                "kind": "local",
+                "directory_path": str(folder),
+                "project_id": "project-1",
+                "project_name": "Notes",
             },
-            file,
-        )
-    store = VibeProjectsStore(path)
-    store.upsert_project_link(_link(repo_root=repo_root))
-
-    store.delete_project_link(repo_root=repo_root)
-
-    assert _read_toml(path) == {
-        "version": 1,
-        "projects": [
-            {
-                "kind": "local_desktop",
-                "repo_root": str(repo_root),
-                "project_id": "local",
-            }
         ],
-    }
+    )
 
-
-def test_projects_store_ignores_corrupt_toml(tmp_path: Path) -> None:
-    path = tmp_path / "projects.toml"
-    path.write_text("{not-toml", encoding="utf-8")
-
-    assert VibeProjectsStore(path).list_project_links() == []
-
-
-def test_projects_store_reads_every_link_of_a_whole_file(tmp_path: Path) -> None:
-    path = tmp_path / "projects.toml"
-    store = VibeProjectsStore(path)
-    link = _local_link(directory_path=tmp_path.resolve())
-
-    assert store.read_project_links() == ([], True)
-    store.upsert_project_link(link)
-    assert store.read_project_links() == ([link], True)
+    assert LegacyProjectLinks(path).read() == [
+        LocalProjectLink(
+            directory_path=folder.resolve(),
+            project_id="project-1",
+            project_name="Notes",
+        )
+    ]
 
 
 @pytest.mark.parametrize(
     "content",
     [
-        pytest.param("{not-toml", id="corrupt"),
-        pytest.param("", id="mid-write"),
-        pytest.param(
-            'version = 1\n[[projects]]\nkind = "future"\n', id="unknown-entry"
-        ),
+        pytest.param(b"{not-toml", id="corrupt"),
+        pytest.param(b'x = "\xff"\n', id="invalid-utf8"),
     ],
 )
-def test_projects_store_reports_a_partly_read_file(
-    tmp_path: Path, content: str
-) -> None:
+def test_an_unparsable_file_raises(tmp_path: Path, content: bytes) -> None:
     path = tmp_path / "projects.toml"
-    path.write_text(content, encoding="utf-8")
+    path.write_bytes(content)
 
-    assert VibeProjectsStore(path).read_project_links() == ([], False)
+    with pytest.raises(LegacyProjectLinksUnparsable):
+        LegacyProjectLinks(path).read()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks")
-def test_projects_store_writes_through_a_symlinked_registry(tmp_path: Path) -> None:
-    target = tmp_path / "dotfiles" / "projects.toml"
-    target.parent.mkdir()
-    target.write_text("version = 1\nprojects = []\n", encoding="utf-8")
+@pytest.mark.parametrize(
+    "content",
+    [pytest.param(b"", id="empty"), pytest.param(b"version = 1\n", id="no-projects")],
+)
+def test_a_file_without_links_reads_as_none(tmp_path: Path, content: bytes) -> None:
     path = tmp_path / "projects.toml"
-    path.symlink_to(target)
-    link = _local_link(directory_path=tmp_path.resolve())
+    path.write_bytes(content)
 
-    VibeProjectsStore(path).upsert_project_link(link)
+    assert LegacyProjectLinks(path).read() == []
 
-    assert path.is_symlink()
-    assert VibeProjectsStore(target).list_project_links() == [link]
-    assert list(target.parent.iterdir()) == [target]
+
+def test_a_missing_file_reads_as_none(tmp_path: Path) -> None:
+    assert LegacyProjectLinks(tmp_path / "projects.toml").read() == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+def test_an_unreadable_file_raises(tmp_path: Path) -> None:
+    path = tmp_path / "projects.toml"
+    _write(path, [])
+    path.chmod(0)
+    try:
+        if os.access(path, os.R_OK):
+            pytest.skip("running with permission to read any file")
+        with pytest.raises(OSError):
+            LegacyProjectLinks(path).read()
+    finally:
+        path.chmod(0o600)

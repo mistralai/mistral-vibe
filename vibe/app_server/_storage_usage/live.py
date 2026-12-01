@@ -4,31 +4,22 @@ archive suggestion that follows from both.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
-import os
+from collections.abc import Collection, Iterable
 from pathlib import Path
 import shutil
 
-from vibe.app_server._storage_usage.rules import frees_worktree
 from vibe.app_server.protocol import (
-    StorageArchiveSuggestion,
     StorageDiskSpace,
+    StorageSessionSuggestion,
     StorageUsageSnapshot,
     StorageWorktreeUsage,
 )
-from vibe.core.utils.file_lock import acquire_file_lock, release_file_lock
+from vibe.core.session.session_lease import held_session_ids
 
 LOW_DISK_CAP_BYTES = 20 * 10**9
 LOW_DISK_SHARE = 0.10
 SUGGEST_AFTER_DAYS = 30
 _DAY_MS = 24 * 60 * 60 * 1000
-# The on-disk lease format (active/, {id}.lock, .registry) is shared with
-# vibe/core/session/session_lease.py and its twin in
-# agents/harness/harness/runtimes/python/.../vibe/_storage.py; change all three.
-_LEASES = "active"
-_LEASE_SUFFIX = ".lock"
-_REGISTRY = ".registry"
 
 
 def low_disk_threshold(total_bytes: int) -> int:
@@ -54,89 +45,18 @@ def disk_space(path: Path, now_ms: int) -> StorageDiskSpace:
     )
 
 
-def open_sessions(roots: Iterable[Path]) -> set[str]:
-    """Sessions whose lease a live process holds.
-
-    One pass per store under the lease directory lock that owners acquire
-    under, trying each existing lease file without blocking, as the harness's
-    ``session_is_live`` does for one (design doc 4.4). It never deletes a file
-    and never creates a lease, so it cannot make an open fail or let a second
-    owner in; taking the directory lock once keeps a read with hundreds of
-    leases fast. A store whose directory lock cannot be taken counts every
-    lease in it as held, as ``session_is_live`` reports a lease it cannot
-    probe as live.
+def open_sessions(
+    roots: Iterable[Path], only: Collection[str] | None = None
+) -> set[str]:
+    """Sessions whose lease a live process holds, in any of the stores at
+    ``roots``; with ``only``, just those of them, probing only their leases.
+    ``held_session_ids`` fails toward held: such a session is never suggested
+    for archiving or deleted as closed.
     """
     found: set[str] = set()
     for root in roots:
-        directory = root / _LEASES
-        try:
-            with _lease_directory_lock(directory):
-                found.update(_held_leases(directory))
-        except FileNotFoundError:
-            continue
-        except OSError:
-            found.update(_every_lease(directory))
+        found.update(held_session_ids(root, only=only))
     return found
-
-
-def _every_lease(directory: Path) -> set[str]:
-    try:
-        names = os.listdir(directory)
-    except OSError:
-        return set()
-    return {
-        name.removesuffix(_LEASE_SUFFIX)
-        for name in names
-        if name.endswith(_LEASE_SUFFIX)
-    }
-
-
-@contextmanager
-def _lease_directory_lock(directory: Path) -> Iterator[None]:
-    # As the harness does: no touch, so the registry's mtime stays unchanged
-    # for readers polling it. Never creates the lease directory itself.
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
-    file = os.fdopen(os.open(directory / _REGISTRY, flags, 0o600), "r+b")
-    try:
-        acquire_file_lock(file, blocking=True)
-    except BaseException:
-        file.close()
-        raise
-    try:
-        yield
-    finally:
-        try:
-            release_file_lock(file)
-        finally:
-            file.close()
-
-
-def _held_leases(directory: Path) -> set[str]:
-    # Plain strings and unbuffered files: a read probes every lease, and the
-    # pathlib and buffering overhead per file was most of a read's time.
-    folder = os.fspath(directory)
-    held: set[str] = set()
-    for name in os.listdir(folder):
-        if not name.endswith(_LEASE_SUFFIX):
-            continue
-        try:
-            file = open(os.path.join(folder, name), "r+b", buffering=0)
-        except FileNotFoundError:
-            continue
-        except PermissionError:
-            # The fail-safe direction: open sessions are never suggested.
-            held.add(name.removesuffix(_LEASE_SUFFIX))
-            continue
-        except OSError:
-            continue
-        with file:
-            try:
-                acquire_file_lock(file)
-            except BlockingIOError:
-                held.add(name.removesuffix(_LEASE_SUFFIX))
-                continue
-            release_file_lock(file)
-    return held
 
 
 def archive_suggestion(
@@ -144,7 +64,7 @@ def archive_suggestion(
     open_ids: set[str],
     never_suggested: set[str],
     now_ms: int,
-) -> StorageArchiveSuggestion:
+) -> StorageSessionSuggestion:
     """Sessions not archived, not open, idle for 30 days or more, and the space
     archiving them all would free: each worktree whose every session would then
     be archived. Histories stay, so they never count.
@@ -169,7 +89,7 @@ def archive_suggestion(
         and any(item in chosen for item in worktree.session_ids)
     ]
     reclaimable, at_least = _sum_sizes(freed)
-    return StorageArchiveSuggestion(
+    return StorageSessionSuggestion(
         inactive_days=SUGGEST_AFTER_DAYS,
         session_ids=suggested,
         reclaimable_bytes=reclaimable,
@@ -182,10 +102,10 @@ def delete_suggestion(
     open_ids: set[str],
     never_suggested: set[str],
     now_ms: int,
-) -> StorageArchiveSuggestion:
+) -> StorageSessionSuggestion:
     """Archived sessions not open and idle for 30 days or more, and the space
-    deleting them all would free: their histories, and each worktree no
-    session would still use once they are gone, as a delete removes it.
+    deleting them all would free: their histories, and each worktree whose
+    every session is then deleted or archived, as a delete removes it.
     """
     cutoff = now_ms - SUGGEST_AFTER_DAYS * _DAY_MS
     rows = [
@@ -198,7 +118,7 @@ def delete_suggestion(
     ]
     chosen = {row.session_id for row in rows}
     worktrees, at_least = _sum_sizes(_freed_worktrees(snapshot, chosen))
-    return StorageArchiveSuggestion(
+    return StorageSessionSuggestion(
         inactive_days=SUGGEST_AFTER_DAYS,
         session_ids=[row.session_id for row in rows],
         reclaimable_bytes=sum(row.history_bytes for row in rows) + worktrees,
@@ -208,9 +128,9 @@ def delete_suggestion(
 
 def delete_bytes(snapshot: StorageUsageSnapshot, session_id: str) -> tuple[int, bool]:
     """What deleting ``session_id`` alone frees: its history, and each
-    worktree no other session claims, which the delete removes. The flag is
-    true when one of those worktrees is not measured yet, so the number is a
-    lower bound.
+    worktree it claims whose other sessions are all archived, which the
+    delete removes. The flag is true when one of those worktrees is not
+    measured yet, so the number is a lower bound.
     """
     row = next(
         (item for item in snapshot.sessions if item.session_id == session_id), None
@@ -224,10 +144,16 @@ def delete_bytes(snapshot: StorageUsageSnapshot, session_id: str) -> tuple[int, 
 def _freed_worktrees(
     snapshot: StorageUsageSnapshot, deleting: set[str]
 ) -> list[StorageWorktreeUsage]:
+    """The worktrees a delete of ``deleting`` removes: one of them claims it,
+    and every session claiming it is deleted or archived, the reaper's rule
+    (``_worktree_deletion``) read from the scan.
+    """
+    archived = {row.session_id for row in snapshot.sessions if row.archived}
     return [
         worktree
         for worktree in snapshot.worktrees
-        if frees_worktree(worktree.session_ids, deleting)
+        if any(item in deleting for item in worktree.session_ids)
+        and all(item in deleting or item in archived for item in worktree.session_ids)
     ]
 
 

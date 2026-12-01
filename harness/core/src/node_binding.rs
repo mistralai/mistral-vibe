@@ -198,7 +198,7 @@ impl Task for CreateSessionTask {
                     .transpose()?;
                 self.engine
                     .create_with_conversation(config, initial_history, conversation)
-                    .map_err(node_error)
+                    .map_err(|error| node_error(error.to_string()))
             }
             SessionSource::Restore {
                 config_json,

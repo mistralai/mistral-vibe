@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 
 use super::*;
+use crate::core::ContextSettings;
 use crate::core::HarnessSettings;
 use crate::core::Message;
 use uuid::Uuid;
@@ -342,6 +343,12 @@ impl SynchronousRuntime {
         .expect("conversation serializes")
     }
 
+    /// Rewinds Core's conversation in place, as a Runtime does between Turns.
+    pub(super) fn rewind_conversation(&mut self, cut: Value) -> Result<(), String> {
+        self.session
+            .rewind_conversation(serde_json::from_value(cut).expect("a valid conversation cut"))
+    }
+
     pub(super) fn new_with_conversation(config: HarnessConfig, seed: Value) -> Self {
         let mut runtime = Self::new(config.clone());
         runtime.session = HarnessSession::create_with_conversation(
@@ -395,10 +402,10 @@ impl SynchronousRuntime {
     }
 
     /// Reopens the Session under `config` as a Runtime does after a model
-    /// change: it restores the checkpoint, moved from the configuration the
-    /// checkpoint was taken under.
+    /// change: it restores the checkpoint, moved from the context settings of
+    /// the configuration the checkpoint was taken under.
     pub(super) fn reopen_with_config(&mut self, config: HarnessConfig) {
-        let previous = self.config.clone();
+        let previous = self.config.settings.context.clone();
         self.restore_checkpoint_value_moved_from(self.checkpoint_value(), config, Some(&previous));
     }
 
@@ -411,7 +418,7 @@ impl SynchronousRuntime {
         &mut self,
         checkpoint: Value,
         config: HarnessConfig,
-        moved_from: Option<&HarnessConfig>,
+        moved_from: Option<&ContextSettings>,
     ) {
         let checkpoint = crate::core::decode_checkpoint(&checkpoint.to_string())
             .expect("valid serialized checkpoint");
@@ -643,6 +650,15 @@ impl SynchronousRuntime {
         assert_eq!(self.checkpoint_value(), before_checkpoint);
         assert_eq!(self.inspection_value(), before_inspection);
         self.assert_pending_actions_match_inspection();
+    }
+
+    /// The messages and tools the Runtime sent with its last model request.
+    pub(super) fn last_model_request(&self) -> (&[Value], &[Value]) {
+        let request = self
+            .model_requests
+            .last()
+            .expect("Runtime recorded a model request");
+        (&request.messages, &request.tools)
     }
 
     /// Checks the complete message update used for the last model request.

@@ -1,14 +1,10 @@
 //! The update cache repository's validation, round-trip, and legacy migration.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 use vibe_rs::update_notifier::cache::{
     FileSystemUpdateCacheRepository, UpdateCache, UpdateCacheRepository,
 };
-
-/// Guards VIBE_HOME, which is process-global across this binary's tests.
-static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 struct TempHome(PathBuf);
 
@@ -67,9 +63,6 @@ fn modify(
 
 #[test]
 fn round_trip_preserves_other_sections_and_keys() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("round-trip");
     home.write_cache_toml(
         "[other]\nkeep = \"me\"\n[update_cache]\nlatest_version = \"1.0.0\"\n\
@@ -105,9 +98,6 @@ fn round_trip_preserves_other_sections_and_keys() {
 
 #[test]
 fn set_merges_optional_keys() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let _home = TempHome::new("merge");
 
     set(&cache("2.0.0", 10)).unwrap();
@@ -132,9 +122,6 @@ fn set_merges_optional_keys() {
 
 #[test]
 fn missing_or_typed_wrong_required_fields_invalidate_the_cache() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("validation");
 
     home.write_cache_toml("[update_cache]\nstored_at_timestamp = 5\n");
@@ -159,9 +146,6 @@ fn missing_or_typed_wrong_required_fields_invalidate_the_cache() {
 
 #[test]
 fn missing_file_or_section_reads_as_none() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let _home = TempHome::new("missing");
     assert_eq!(get(), None);
 
@@ -171,9 +155,6 @@ fn missing_file_or_section_reads_as_none() {
 
 #[test]
 fn malformed_toml_falls_back_to_legacy_json() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("malformed");
     home.write_cache_toml("[update_cache\nbroken");
     std::fs::write(
@@ -187,9 +168,6 @@ fn malformed_toml_falls_back_to_legacy_json() {
 
 #[test]
 fn legacy_json_migrates_into_the_toml_section() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("legacy");
     home.write_cache_toml("[other]\nkeep = 1\n");
     std::fs::write(
@@ -223,9 +201,6 @@ fn legacy_json_migrates_into_the_toml_section() {
 
 #[test]
 fn empty_section_still_falls_back_to_legacy_json() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("empty-section");
     home.write_cache_toml("[update_cache]\n");
     std::fs::write(
@@ -241,9 +216,6 @@ fn empty_section_still_falls_back_to_legacy_json() {
 
 #[test]
 fn invalid_nonempty_section_suppresses_legacy_fallback() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("invalid-section");
     home.write_cache_toml("[update_cache]\nlatest_version = \"1.0.0\"\n");
     std::fs::write(
@@ -258,9 +230,6 @@ fn invalid_nonempty_section_suppresses_legacy_fallback() {
 
 #[test]
 fn a_write_that_cannot_persist_reports_the_failure() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("malformed-set");
     let broken = "[update_cache\nbroken";
     home.write_cache_toml(broken);
@@ -282,9 +251,6 @@ fn a_write_that_cannot_persist_reports_the_failure() {
 
 #[test]
 fn modify_keeps_the_seen_and_dismissed_fields() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("modify-keeps");
     home.write_cache_toml(
         "[update_cache]\nlatest_version = \"1.0.0\"\nstored_at_timestamp = 5\n\
@@ -315,9 +281,6 @@ fn modify_keeps_the_seen_and_dismissed_fields() {
 
 #[test]
 fn modify_returning_none_writes_nothing() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("modify-none");
     let seeded = "[update_cache]\nlatest_version = \"1.0.0\"\nstored_at_timestamp = 5\n";
     home.write_cache_toml(seeded);
@@ -335,9 +298,6 @@ fn modify_returning_none_writes_nothing() {
 
 #[test]
 fn modify_migrates_legacy_json_even_without_a_change() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("modify-legacy");
     home.write_cache_toml("[other]\nkeep = 1\n");
     std::fs::write(
@@ -362,9 +322,6 @@ fn modify_migrates_legacy_json_even_without_a_change() {
 
 #[test]
 fn invalid_legacy_json_reads_as_none() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("legacy-invalid");
     std::fs::write(home.0.join("update_cache.json"), "not json").unwrap();
     assert_eq!(get(), None);
@@ -381,9 +338,6 @@ fn invalid_legacy_json_reads_as_none() {
 
 #[test]
 fn a_modify_persists_the_legacy_whats_new_seen_version() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("legacy-seen-modify");
 
     // The shared section exists but has no seen version; the old Rust-only

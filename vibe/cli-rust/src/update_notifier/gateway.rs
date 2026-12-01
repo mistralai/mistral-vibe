@@ -6,8 +6,8 @@ use serde_json::Value;
 
 use super::pep440::{parse_pep440_version, Pep440Version};
 pub use crate::utils::tls::{
-    apply_tls_trust, apply_tls_trust_for, configure_tls_trust, custom_root_certificates,
-    tls_trust_store, TlsTrustStore,
+    apply_tls_trust_for, configure_tls_trust, custom_root_certificates, tls_trust_store,
+    TlsTrustStore,
 };
 
 const DEFAULT_BASE_URL: &str = "https://pypi.org";

@@ -118,6 +118,7 @@ from vibe.core.utils.matching import name_matches
 from vibe.observability.logging import logger
 from vibe.permissions import OutsideWorkdirPolicy
 from vibe.utils.api_keys import resolve_api_key
+from vibe.utils.http import ClientCertificate
 from vibe.utils.keyring import keyring_read_failure
 
 # Every shell tool scopes a grant with ``build_session_pattern``, which appends
@@ -565,6 +566,9 @@ _REQUIREMENT_LAYERS: frozenset[str] = frozenset({CATALOG_LAYER})
 
 
 VIBE_BOT_CEILING_KEY: Final = "vibe_bot_max_approval_policy"
+# Gabriel's decision (24 Nov): a Vibebot session works alone, so it runs smart
+# approve unless the user lowers it. Smart approve still asks on risky actions.
+VIBE_BOT_DEFAULT_CEILING: Final = ApprovalPolicyName.SMART_APPROVE
 VIBE_BOT_LOCAL_TOOLS_KEY: Final = "vibe_bot_local_tools"
 VIBE_BOT_LOCAL_TOOL_MAX_BYTES_KEY: Final = "vibe_bot_local_tool_max_bytes"
 # Vibebot is behind its flag: these settings stay out of the settings screens,
@@ -610,7 +614,7 @@ def _without_vibe_bot_ceiling(
     where it is stricter than what the layers below it set.
     """
     prepared: list[tuple[str, dict[str, Any]]] = []
-    below = ApprovalPolicyName.ASK.value
+    below = VIBE_BOT_DEFAULT_CEILING.value
     for name, data in layers:
         value = data.get(VIBE_BOT_CEILING_KEY)
         if value is None:
@@ -674,6 +678,7 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         "catalog_recommended_model",
         "managed_shell_tools_enabled",
         "smart_approve_available",
+        "smart_approve_in_app_server",
         "system_prompt_behavior",
     })
 
@@ -900,7 +905,9 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             )
             config._validation_warnings.append(message)
             config._missing_model_warnings.append(message)
-        # Model validators run before origins are assigned.
+        # Checks that depend on where allowed_models came from run here: model
+        # validators run before origins are assigned.
+        config._warn_unmatched_allowed_models()
         if (
             config.origin_of("allowed_models") == AdminConfigLayer.NAME
             and config.allowed_models
@@ -1120,12 +1127,12 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         ),
     )
     vibe_bot_max_approval_policy: Annotated[str, WithReplaceMerge()] = Field(
-        default=ApprovalPolicyName.ASK,
+        default=VIBE_BOT_DEFAULT_CEILING,
         description=(
             "The most a Vibebot thread may let a session it starts on this machine "
-            "do: ask, accept-edits, smart-approve, or auto-approve. Such a session "
-            "runs the strictest of this, default_approval_policy, and the policy "
-            "the bot asks for."
+            "do: ask, accept-edits, smart-approve (the default), or auto-approve. "
+            "Such a session runs the stricter of this and the policy the bot asks "
+            "for; set it to ask to approve every action yourself."
         ),
     )
     vibe_bot_local_tools: Annotated[
@@ -1199,15 +1206,18 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
     enabled_plugins: Annotated[list[str], WithConcatMerge()] = Field(
         default_factory=list,
         description=(
-            "Names of installed plugins to turn on that are off by default."
-            " 'disabled_plugins' wins when a plugin is in both."
+            "Names of installed plugins to turn on. The highest config layer"
+            " that lists a plugin in this list or 'disabled_plugins' decides it"
+            " (admin, environment, project, then user); within one layer"
+            " 'disabled_plugins' wins."
         ),
     )
     disabled_plugins: Annotated[list[str], WithConcatMerge()] = Field(
         default_factory=list,
         description=(
             "Names of installed plugins to disable. A disabled plugin stays"
-            " installed but contributes nothing to sessions."
+            " installed but contributes nothing to sessions. The highest config"
+            " layer that lists a plugin here or in 'enabled_plugins' decides it."
         ),
     )
     experimental_enable_remote_plugins: Annotated[bool, WithReplaceMerge()] = Field(
@@ -1247,6 +1257,15 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             " config is refused."
         ),
     )
+    experimental_enable_bash_descriptions: Annotated[bool, WithReplaceMerge()] = Field(
+        default=False,
+        description=(
+            "Experimental: let the agent add a short description to each bash"
+            " command, which clients may show in place of the command. Set by"
+            " the vibe_cli_bash_descriptions experiment. Read when a session"
+            " opens."
+        ),
+    )
     experimental_enable_storage_usage: Annotated[bool, WithReplaceMerge()] = Field(
         default=False,
         description=(
@@ -1276,11 +1295,20 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             " Session opens."
         ),
     )
+    smart_approve_in_app_server: Annotated[bool, WithReplaceMerge()] = Field(
+        default=False,
+        description=(
+            "Run the Smart Approve classifier in the app server instead of the"
+            " local runtime. Set by the vibe_cli_smart_approve_app_server"
+            " experiment. Read when a Session opens."
+        ),
+    )
     experimental_target_runtime: Annotated[bool, WithReplaceMerge()] = Field(
         default=False,
         description=(
-            "Create new Sessions on the target runtime. Not supported yet: while"
-            " this is on, a new Session refuses its first message."
+            "Create new Sessions on the target runtime. Experimental: such a"
+            " Session has no MCP servers, connectors, skills, hooks or"
+            " subagents, and refuses what it does not support yet."
         ),
     )
 
@@ -1403,9 +1431,10 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
     worktree_copy_on_write: Annotated[bool, WithReplaceMerge()] = Field(
         default=True,
         description=(
-            "macOS only: create managed worktrees of a trusted"
-            " repository by cloning an idle template checkout with APFS"
-            " copy-on-write, which uses less disk and is faster on large"
+            "macOS and Linux: create managed worktrees of a trusted"
+            " repository by cloning an idle template checkout with"
+            " copy-on-write (APFS on macOS; Btrfs snapshots or reflink on"
+            " Linux), which uses less disk and is faster on large"
             " repositories. Keeps one template checkout per repository under"
             " ~/.vibe/worktrees/.templates, and sets extensions.worktreeConfig"
             " in the repository's .git/config. Falls back to a normal checkout."
@@ -1498,6 +1527,29 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
     )
     experimental_enable_tab_status: Annotated[bool, WithReplaceMerge()] = True
     enable_system_trust_store: Annotated[bool, WithReplaceMerge()] = True
+    client_cert: Annotated[str | None, WithReplaceMerge()] = Field(
+        default=None,
+        description=(
+            "Absolute path (~ allowed) to a PEM client certificate presented to"
+            " servers that require one (mTLS): model providers, MCP servers and"
+            " Mistral services. May also hold the private key."
+        ),
+    )
+    client_key: Annotated[str | None, WithReplaceMerge()] = Field(
+        default=None,
+        description=(
+            "Absolute path (~ allowed) to the PEM private key of client_cert,"
+            " when client_cert does not hold it."
+        ),
+    )
+    client_key_passphrase: Annotated[str | None, WithReplaceMerge()] = Field(
+        default=None,
+        description=(
+            "Passphrase of an encrypted client_key. Prefer the"
+            " VIBE_CLIENT_KEY_PASSPHRASE environment variable to writing it in"
+            " a file."
+        ),
+    )
     api_timeout: Annotated[float, WithReplaceMerge()] = DEFAULT_API_TIMEOUT
     api_retry_max_elapsed_time: Annotated[float, WithReplaceMerge()] = (
         DEFAULT_API_RETRY_MAX_ELAPSED_TIME
@@ -1613,14 +1665,17 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             return DEFAULT_ACTIVE_MODEL_CONFIG.alias
         return next(iter(available))
 
-    def _matches_allowed(self, model: ModelConfig) -> bool:
-        if name_matches(model.name, self.allowed_models):
+    def _matches_allowed(
+        self, model: ModelConfig, patterns: list[str] | None = None
+    ) -> bool:
+        patterns = self.allowed_models if patterns is None else patterns
+        if name_matches(model.name, patterns):
             return True
         # Catalog aliases match too: a retired built-in's names (e.g. its wire
         # name) are published as aliases of the catalog model replacing it, so
         # an allowlist written against the built-in keeps matching.
         return any(
-            name_matches(alias, self.allowed_models)
+            name_matches(alias, patterns)
             for alias in self.catalog_model_aliases.get(model.alias, [])
         )
 
@@ -1651,6 +1706,18 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             for alias, model in self.available_models().items()
             if model.requires is None
         }
+
+    def tls_client_certificate(self) -> ClientCertificate | None:
+        """The client certificate outbound TLS presents (mTLS), if any."""
+        if not self.client_cert:
+            return None
+        return ClientCertificate(
+            cert_file=str(Path(self.client_cert).expanduser()),
+            key_file=str(Path(self.client_key).expanduser())
+            if self.client_key
+            else None,
+            key_password=self.client_key_passphrase or None,
+        )
 
     def get_active_model(self) -> ModelConfig:
         if self.active_model and self.active_model not in self.models:
@@ -1743,6 +1810,12 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         try:
             provider = self.get_active_provider()
         except ValueError:
+            return
+        if provider.uses_credential_command or (
+            provider.uses_bedrock and not provider.api_key_env_var
+        ):
+            # The command runs, or the AWS variables are read, at the first
+            # model call, which reports what is missing.
             return
         api_key_env = provider.api_key_env_var
         if api_key_env and not resolve_api_key(api_key_env):
@@ -2005,21 +2078,47 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         return self
 
     @model_validator(mode="after")
-    def _warn_unmatched_allowed_models(self) -> VibeConfigSchema:
+    def _warn_unusable_client_certificate(self) -> VibeConfigSchema:
+        messages: list[str] = []
+        if not self.client_cert and (self.client_key or self.client_key_passphrase):
+            messages.append(
+                "client_key or client_key_passphrase is set without client_cert,"
+                " so no client certificate is presented. Set client_cert too."
+            )
+        messages.extend(
+            f"{name} is a relative path, which resolves against the folder Vibe"
+            " was started from, not the config file. Use an absolute path."
+            for name, path in (
+                ("client_cert", self.client_cert),
+                ("client_key", self.client_key),
+            )
+            if path and not Path(path).expanduser().is_absolute()
+        )
+        for message in messages:
+            logger.warning("%s", message)
+            self._validation_warnings.append(message)
+        return self
+
+    def _warn_unmatched_allowed_models(self) -> None:
+        # An admin allowlist may name models a user has not defined: only a
+        # user's own unmatched entry is likely a typo worth a notice.
+        from_admin = self.origin_of("allowed_models") == AdminConfigLayer.NAME
         for pattern in self.allowed_models:
             if not (pattern or "").strip():
                 continue
             if any(
-                name_matches(model.name, [pattern]) for model in self.models.values()
+                self._matches_allowed(model, [pattern])
+                for model in self.models.values()
             ):
                 continue
-            logger.warning(
-                "Allowed model '%s' matches none of your configured models.", pattern
-            )
-            self._validation_warnings.append(
+            message = (
                 f"Allowed model '{pattern}' matches none of your configured models."
             )
-        return self
+            if from_admin:
+                logger.debug("%s", message)
+                continue
+            logger.warning("%s", message)
+            self._validation_warnings.append(message)
 
     @model_validator(mode="after")
     def _warn_disallowed_active_model(self) -> VibeConfigSchema:

@@ -10,11 +10,15 @@ use std::any::Any;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use common::self_exec::self_command;
 use vibe_rs::server::{Client, Launch, MuxClient};
+
+#[path = "common/mod.rs"]
+mod common;
 
 const SPAWN_ENV: &str = "VIBE_TEST_PARENT_DEATH_SPAWN";
 const PID_FD: &str = "VIBE_TEST_PARENT_DEATH_PID_FD";
@@ -97,13 +101,7 @@ fn app_server_dies_with_its_client(spawn: &str) -> (bool, Vec<String>) {
     // Inherited by the client and from it by the stand-in, never read by
     // either: it reaches its end when both have exited.
     let (alive, alive_w) = pipe();
-    let mut client = Command::new(std::env::current_exe().expect("test executable"))
-        .args([
-            "--ignored",
-            "--exact",
-            "helper_client_spawns_app_server_and_hangs",
-            "--nocapture",
-        ])
+    let mut client = self_command("helper_client_spawns_app_server_and_hangs")
         .env(SPAWN_ENV, spawn)
         .env(PID_FD, pid_w.as_raw_fd().to_string())
         .env(SIGNALS_ENV, &signals)

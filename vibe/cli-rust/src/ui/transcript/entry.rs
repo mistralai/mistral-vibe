@@ -2,6 +2,7 @@
 
 use ratatui::text::{Line, Span};
 
+mod agent_result;
 mod bordered;
 mod effect;
 mod effect_body;
@@ -21,6 +22,7 @@ mod view;
 use super::super::markdown::{self, LinkedLines};
 use super::super::theme;
 use crate::transcript::TranscriptEntry;
+use agent_result::push_agent_result;
 use bordered::{inset_prefix, prefix_group_body, push_group_header, BORDER_WIDTH, INSET_WIDTH};
 use effect::{push_effect, EffectView};
 use message::message_text;
@@ -124,7 +126,6 @@ fn render_entry(
                     in_progress,
                     local: entry.local,
                     expanded: expansion.entry,
-                    grouped: entry.group.is_some(),
                     stream_delta: entry.stream_delta,
                 },
                 entry.attached_output,
@@ -150,6 +151,7 @@ fn render_entry(
             in_progress,
             pulse_frame,
         ),
+        H::AgentResult(result) => push_agent_result(&mut content, result, content_width),
         H::Message(_) | H::Unknown => {}
     }
     if let Some(group) = &entry.group {
@@ -175,7 +177,7 @@ pub(super) fn chrome(entry: &TranscriptEntry<'_>, expanded: bool) -> (u16, u16) 
     let (own, gutter) = match entry.entry {
         H::Effect(effect) => (
             BORDER_WIDTH,
-            effect::diff_gutter(effect, entry.entry.in_progress(), expanded).unwrap_or(0),
+            effect::diff_gutter(effect, expanded).unwrap_or(0),
         ),
         H::Interrupt(_) => (INSET_WIDTH, 0),
         H::Notice(_) if entry.local => (INSET_WIDTH, 0),

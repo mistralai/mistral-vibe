@@ -11,11 +11,16 @@ fn sidebar(open: bool, visible: bool) -> TodoSidebar {
 }
 
 #[test]
-fn a_docked_panel_takes_the_escape() {
-    let mut panel = sidebar(true, true);
+fn only_a_panel_a_frame_showed_takes_the_escape() {
+    for (case, visible, takes, open_after) in [
+        ("docked panel takes it", true, true, false),
+        ("dropped column passes it", false, false, true),
+    ] {
+        let mut panel = sidebar(true, visible);
 
-    assert!(panel.close());
-    assert!(!panel.open);
+        assert_eq!(panel.close(), takes, "{case}");
+        assert_eq!(panel.open, open_after, "{case}");
+    }
 }
 
 #[test]
@@ -24,12 +29,4 @@ fn a_second_escape_before_the_next_frame_passes_through() {
     panel.close();
 
     assert!(!panel.close());
-}
-
-#[test]
-fn a_dropped_column_keeps_the_panel_open_and_passes_the_escape() {
-    let mut panel = sidebar(true, false);
-
-    assert!(!panel.close());
-    assert!(panel.open);
 }

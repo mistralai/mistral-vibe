@@ -3,12 +3,13 @@
 mod detail;
 
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use super::{list_cursor, scrollbar, theme};
+use super::theme::{self, on_bg};
+use super::{list_cursor, popup_box, scrollbar};
 use crate::app::App;
 use crate::hints::{self, action, key};
 use crate::utils::text::wrap_hard;
@@ -52,24 +53,9 @@ fn draw_box(app: &mut App, f: &mut Frame, area: Rect, rows: ApprovalRows) {
     if area.height < 3 {
         return;
     }
-    f.render_widget(Clear, area);
-    let background = theme::background();
-    f.buffer_mut()
-        .set_style(area, Style::default().bg(background));
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::border_style().bg(background));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    let content = Rect {
-        x: inner.x.saturating_add(1),
-        width: inner.width.saturating_sub(2),
-        ..inner
-    };
-    f.render_widget(
-        Paragraph::new(rows.lines).style(Style::default().bg(background)),
-        content,
-    );
+    popup_box::frame(f, area, on_bg::border());
+    let content = super::bottom_app::content(area);
+    f.render_widget(Paragraph::new(rows.lines).style(on_bg::plain()), content);
     let options = Rect {
         y: content.y.saturating_add(rows.options_start),
         height: OPTIONS.len() as u16,
@@ -78,23 +64,15 @@ fn draw_box(app: &mut App, f: &mut Frame, area: Rect, rows: ApprovalRows) {
     app.approval
         .list
         .layout_rows(OPTIONS.len(), options.intersection(content));
-    if rows.detail_total > rows.detail_viewport && rows.detail_viewport > 0 {
-        let scroll_area = Rect {
-            x: content.right().saturating_sub(1),
-            y: content.y.saturating_add(rows.detail_start),
-            width: 1,
-            height: rows.detail_viewport as u16,
-        };
-        scrollbar::draw_large(
-            app,
-            f,
-            crate::mouse::MouseTarget::Approval,
-            scroll_area,
-            rows.detail_total,
-            rows.detail_viewport,
-            rows.detail_scroll,
-        );
-    }
+    let detail = Rect {
+        y: content.y.saturating_add(rows.detail_start),
+        height: rows.detail_viewport as u16,
+        ..content
+    };
+    let target = crate::mouse::MouseTarget::Approval;
+    let x = content.right().saturating_sub(1);
+    let (total, scroll) = (rows.detail_total, rows.detail_scroll);
+    scrollbar::column(app, f, target, x, detail, total, scroll);
 }
 
 fn rows(app: &mut App, width: u16, max_rows: u16) -> ApprovalRows {

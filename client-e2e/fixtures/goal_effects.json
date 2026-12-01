@@ -1,0 +1,98 @@
+{
+  "create": {
+    "title": "vibe.create_goal",
+    "detail": {
+      "kind": "tool",
+      "toolName": "vibe.create_goal",
+      "input": {
+        "objective": "Migrate every settings screen to the new form components, keep the keyboard shortcuts working, and remove the legacy form helpers once nothing imports them before the release cut"
+      },
+      "display": {
+        "summary": "Setting goal: Migrate every settings screen to the new form components, keep the keyboard shortcuts working, and remove the legacy form helpers once nothing imports them before the release cut",
+        "verb": "Setting",
+        "message": "goal: Migrate every settings screen to the new form components, keep the keyboard shortcuts working, and remove the legacy form helpers once nothing imports them before the release cut",
+        "settledVerb": "Set",
+        "settledMessage": "goal: Migrate every settings screen to the new form components, keep the keyboard shortcuts working, and remove the legacy form helpers once nothing imports them before the release cut",
+        "statusText": "Setting goal: Migrate every settings screen to the new form components, keep the keyboard shortcuts working, and remove the legacy form helpers once nothing imports them before the release cut"
+      }
+    },
+    "state": {
+      "status": "completed",
+      "output": "{\"goal\": {\"goalId\": \"goal-1\", \"status\": \"active\"}}",
+      "outputText": "{\"goal\": {\"goalId\": \"goal-1\", \"status\": \"active\"}}",
+      "display": {
+        "success": true,
+        "verb": "Set",
+        "message": "goal: Migrate every settings screen to the new form components, keep the keyboard shortcuts working, and remove the legacy form helpers once nothing imports them before the release cut",
+        "suffix": "",
+        "warnings": []
+      }
+    }
+  },
+  "complete": {
+    "title": "vibe.update_goal",
+    "detail": {
+      "kind": "tool",
+      "toolName": "vibe.update_goal",
+      "input": {
+        "status": "complete"
+      },
+      "display": {
+        "summary": "Completing the goal",
+        "verb": "Completing",
+        "message": "the goal",
+        "settledVerb": "Completed",
+        "settledMessage": "the goal",
+        "statusText": "Completing the goal"
+      }
+    },
+    "state": {
+      "status": "completed",
+      "output": "{\"goal\": {\"goalId\": \"goal-1\", \"status\": \"complete\"}}",
+      "outputText": "{\"goal\": {\"goalId\": \"goal-1\", \"status\": \"complete\"}}",
+      "display": {
+        "success": true,
+        "verb": "Completed",
+        "message": "the goal",
+        "suffix": "",
+        "warnings": []
+      }
+    }
+  },
+  "create_refused": {
+    "title": "vibe.create_goal",
+    "detail": {
+      "kind": "tool",
+      "toolName": "vibe.create_goal",
+      "input": {
+        "objective": "Ship the release notes"
+      },
+      "display": {
+        "summary": "Setting goal: Ship the release notes",
+        "verb": "Setting",
+        "message": "goal: Ship the release notes",
+        "settledVerb": "Set",
+        "settledMessage": "goal: Ship the release notes",
+        "statusText": "Setting goal: Ship the release notes"
+      }
+    },
+    "state": {
+      "status": "failed",
+      "error": {
+        "message": "An unfinished goal already exists.",
+        "code": null,
+        "details": null
+      },
+      "output": null,
+      "outputText": "",
+      "durationMs": 0.0,
+      "display": {
+        "success": false,
+        "verb": "Set",
+        "message": "goal: Ship the release notes",
+        "suffix": "",
+        "warnings": []
+      }
+    }
+  }
+}

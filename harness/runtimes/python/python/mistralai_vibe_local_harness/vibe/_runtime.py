@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 import secrets
 import time
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, TypeGuard, cast
 
 from pydantic import JsonValue, TypeAdapter
 
@@ -25,6 +25,7 @@ from mistralai_vibe_local_harness.protocol import (
     RustAction,
     RustActionDirective,
     RustActionsNextAction,
+    RustAgentMessageEvent,
     RustBackgroundProcessNotificationSource,
     RustBashTimeoutSettings,
     RustBlobResourceContents,
@@ -33,9 +34,12 @@ from mistralai_vibe_local_harness.protocol import (
     RustCompletionFailedEvent,
     RustCompletionModelInputResyncRequestedEvent,
     RustCompletionSucceededEvent,
+    RustContentBlock,
     RustContextCompactedObservation,
     RustContextCompactionFailedObservation,
+    RustContextInputEvent,
     RustContextMessageEvent,
+    RustContextSettings,
     RustDeterminismContext,
     RustDispatchActionDirective,
     RustEmbeddedResourceContentBlock,
@@ -70,17 +74,22 @@ from mistralai_vibe_local_harness.protocol import (
     RustReconfigureEvent,
     RustRefreshActionDirective,
     RustRejectedApplyResult,
+    RustRunningTurn,
     RustRuntimeBuiltinToolCallAction,
     RustSessionInspection,
     RustSessionTransition,
     RustSettingsChange,
     RustSkillDefinition,
+    RustSubagentNotificationSource,
     RustSystemInstructionsChange,
     RustTextContentBlock,
     RustToolCallAction,
     RustToolFailedEvent,
     RustToolFailureResult,
     RustToolSucceededEvent,
+    RustTurnStartedObservation,
+    RustTurnSteeringReceivedObservation,
+    RustUserMessageEvent,
     RustWarningObservation,
     parse_apply_result,
 )
@@ -95,6 +104,7 @@ from mistralai_vibe_local_harness.session_protocol import (
     PublicSessionState,
     TitleSource,
 )
+from mistralai_vibe_local_harness.vibe._cancellation import finish_despite_cancellation
 from mistralai_vibe_local_harness.vibe._completion import request_route
 from mistralai_vibe_local_harness.vibe._completion_budget import (
     BudgetStopReason,
@@ -115,6 +125,11 @@ from mistralai_vibe_local_harness.vibe._fork import (
     SessionForkSnapshot,
     active_turn_start,
     history_for_fork,
+)
+from mistralai_vibe_local_harness.vibe._history import (
+    entry_ids,
+    entry_index,
+    turn_start,
 )
 from mistralai_vibe_local_harness.vibe._observability import (
     add_recovery_failure,
@@ -147,6 +162,7 @@ from mistralai_vibe_local_harness.vibe._processes._manager import (
 )
 from mistralai_vibe_local_harness.vibe._processes._output import (
     InvalidCursorError,
+    OutputPage,
     OutputUnavailableError,
     ProcessOutputStore,
 )
@@ -155,6 +171,7 @@ from mistralai_vibe_local_harness.vibe._projection import (
     ProjectionUpdate,
     SessionProjector,
     effect_entry_id,
+    state_updated_event,
 )
 from mistralai_vibe_local_harness.vibe._recovery_attempts import (
     count_recovery_attempt,
@@ -167,7 +184,6 @@ from mistralai_vibe_local_harness.vibe._runtime_config import (
 from mistralai_vibe_local_harness.vibe._self_tools import (
     execute_model_wait,
     execute_self_tool,
-    interrupted_model_wait,
 )
 from mistralai_vibe_local_harness.vibe._shell_tools import held_to_bash_limits
 from mistralai_vibe_local_harness.vibe._storage import (
@@ -176,6 +192,7 @@ from mistralai_vibe_local_harness.vibe._storage import (
     CoreInputRecordV1,
     HarnessStoreCapacityError,
     HeldGeneration,
+    IdleStartsV1,
     InteropHistoryMessageV1,
     InteropToolMessageV1,
     InteropUserMessageV1,
@@ -197,13 +214,14 @@ from mistralai_vibe_local_harness.vibe._storage import (
     UnifiedSessionStore,
     apply_projection_delta,
     canonical_json,
-    committed_history_from_checkpoint,
     compute_projection_delta,
+    history_from_checkpoint,
     parse_stored_settings,
     restore_core_from_checkpoint,
     sha256_json,
     stored_reply,
 )
+from mistralai_vibe_local_harness.vibe._subagents._models import running_child_turn_ids
 
 if TYPE_CHECKING:
     from mistralai_vibe_local_harness.vibe._subagents._configuration import (
@@ -222,6 +240,7 @@ type ProcessGate = Callable[
 ]
 type ApprovalNoteRider = Callable[[RustEvent, str], RustEvent]
 type WorkStateCallback = Callable[[], Awaitable[None] | None]
+type IdleTurnStarter = Callable[[], None]
 type ResponseFactory = Callable[[RustSessionTransition], JsonValue]
 type RuntimeStateUpdate = Callable[[RuntimeStateV3], RuntimeStateV3]
 type RecoveryMode = Literal[
@@ -340,6 +359,21 @@ class _PendingProcessActionResult:
 
 
 @dataclass(frozen=True, slots=True)
+class _JournaledProcessCoreInput:
+    """Outcome recorded once a pending process Core input reaches the journal.
+
+    ``emit_event`` records whether the projection event is still owed after the
+    journal write. Storing this before running a handed-off action
+    acknowledgment lets an ack-only retry skip ``record_core_input`` (which
+    would otherwise append a duplicate record after a projection fold) while
+    preserving the event-emission decision. This guard assumes retries of the
+    same pending entry are serialized.
+    """
+
+    emit_event: bool
+
+
+@dataclass(frozen=True, slots=True)
 class _PendingProcessCoreInput:
     command: RustEvent
     payload: RustHarnessInput
@@ -348,6 +382,13 @@ class _PendingProcessCoreInput:
     reservation_owner: str
     wait_for_completion: bool
     completed: asyncio.Future[None]
+    # Set when a cancelled caller abandons its wait after Core already took the
+    # input. The durability retry then acknowledges the action once the Core
+    # input write lands, freeing its journal reservation and start barrier.
+    acknowledge_action: tuple[RustAction, RustEvent] | None = None
+    # ``None`` until ``_journal_core_transition`` lands; set to
+    # ``_JournaledProcessCoreInput`` before any handed-off ack runs.
+    journal_outcome: _JournaledProcessCoreInput | None = None
 
 
 class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surface
@@ -408,12 +449,18 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         # and announced, so a read of the projector could hold state whose event
         # is still to come, labelled with the previous event's watermark.
         self._published = self._projector.projection
+        # Set when a projection write failed and the store could not be read
+        # afterwards: what the journal holds is then unknown to the projector,
+        # so the next write reads it before computing its delta.
+        self._journaled_projection_unknown = False
         self._replayed_transition = (
             replayed_transitions[-1] if replayed_transitions else None
         )
         self._replayed_core_inputs = replayed_core_inputs
         self._use_action_executor(execute_action or _unavailable_action)
         self._recover_action = recover_action
+        # Provided tool calls a client answers, asked of it again after a restart.
+        self._asked_again_provided_tool: Callable[[str], bool] = _never
         self._event_sink = event_sink
         self._process_manager = process_manager
         self._process_config = process_config
@@ -435,6 +482,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         self._pending_process_action_results: dict[
             str, _PendingProcessActionResult
         ] = {}
+        self._pending_process_action_acks: dict[str, tuple[RustAction, RustEvent]] = {}
         self._pending_process_core_input: _PendingProcessCoreInput | None = None
         self._terminal_retry_task: asyncio.Task[None] | None = None
         self._terminal_retry_wakeup = asyncio.Event()
@@ -450,7 +498,32 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         # The processes close() stopped, whose notification then says the
         # shutdown stopped them, not the model or the user.
         self._processes_stopped_by_shutdown: frozenset[str] = frozenset()
+        # Processes whose terminal notification starts no idle Turn: their stop
+        # makes way for a context replacement the Turn would race. A
+        # replacement clears the set; after a fork, or a rewind refused once
+        # the stop ran, entries stay, which is harmless since process ids are
+        # never reused.
+        self._processes_stopped_quietly: set[str] = set()
+        # Processes a rewind stopped whose news no Turn has taken yet: first
+        # their terminal notification, then the rewind's own, waits in Core.
+        # A context replacement before that Turn, including a retry after a
+        # rewind that failed once it stopped them, would drop that news, so
+        # it is announced again to the new context.
+        self._rewind_stops_awaiting_model: dict[str, ManagedProcessV1] = {}
         self._work_state_callback: WorkStateCallback | None = None
+        self._idle_turn_starter: IdleTurnStarter | None = None
+        # Input that may start a Turn on its own waits in Core: a notification
+        # whose ``ExperimentalIdleStarts`` flag is on. Cleared once any Turn is admitted,
+        # even if it ends during ``pre_agent_turn`` before starting.
+        self._idle_start_wanted = False
+        # Whether the Session started its latest Turn on its own, and whether a
+        # stop holds the next ones (``ExperimentalIdleStarts.hold_after_stop``). Every
+        # generation saves it.
+        self._idle_starts = IdleStartsV1()
+        # The last Turn ``start_idle_turn`` started: its start is no user's.
+        self._automatic_turn_id: str | None = None
+        # Whether the user was told that this hold keeps input waiting.
+        self._held_idle_start_noted = False
         self._action_applied_sink: ActionAppliedSink | None = None
         self._llm_call_observer: Callable[[RustLLMCallAction], None] | None = None
         self._subagent_controller: SubagentController | None = None
@@ -477,6 +550,9 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         # call cancelled from then on stays open, as a crash leaves it, so the
         # next process to resume the Session sends it again.
         self.closing = False
+        # Set once ``close`` starts: input that arrives from then on, such as a
+        # process that ends as the close stops it, starts no Turn.
+        self._closing_starts = False
         self._closed = False
 
     @classmethod
@@ -528,6 +604,14 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             pending_transition = _pending_transition_after(
                 pending_transition, transition
             )
+        holds_after_stop = (
+            process_config is not None
+            and process_config.idle_starts is not None
+            and process_config.idle_starts.hold_after_stop
+        )
+        idle_starts, automatic_turn_id = _replay_idle_starts(
+            stored, transitions, holds_after_stop=holds_after_stop
+        )
         replayed_transitions = (
             (pending_transition,) if pending_transition is not None else ()
         )
@@ -558,6 +642,8 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         if replayed_config.system_instructions != config.system_instructions:
             runtime._post_recovery_system_instructions = config.system_instructions
         runtime._restore_process_storage_reservations(stored)
+        runtime._idle_starts = idle_starts
+        runtime._automatic_turn_id = automatic_turn_id
         return runtime
 
     @property
@@ -597,10 +683,24 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
 
     @property
     def runtime_state(self) -> RuntimeStateV3:
-        return self._store.load().runtime_state
+        held = self._store.held_session_unlocked()
+        return (held if held is not None else self._store.load()).runtime_state
+
+    @property
+    def held_runtime_state(self) -> RuntimeStateV3 | None:
+        """``runtime_state`` from memory while the lease is held, else None."""
+        held = self._store.held_session_unlocked()
+        return None if held is None else held.runtime_state
 
     def stored_session(self) -> StoredSession:
         return self._store.load()
+
+    async def _loaded_store(self) -> StoredSession:
+        """``load`` for the event loop: from memory while the lease holds the
+        warm generation, otherwise read from disk on a worker thread.
+        """
+        held = self._store.held_session_unlocked()
+        return held if held is not None else await asyncio.to_thread(self._store.load)
 
     def held_generation(self) -> HeldGeneration | None:
         return self._store.held_generation()
@@ -621,6 +721,59 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             )
             for process in processes
         ]
+
+    async def stop_background_processes_quietly(
+        self, process_ids: Sequence[str]
+    ) -> list[ManagedProcessV1]:
+        """Stop each process for a context replacement, waking no idle Turn.
+
+        All are marked before the first stop: one that ends on its own while an
+        earlier one stops would otherwise start a Turn the replacement races.
+        A process that a failed stop leaves running wakes as usual again. Each
+        stopped process is remembered as awaiting the model at once, so a
+        replacement that fails afterwards loses none of them for a retry.
+        Returns the processes in their terminal state.
+        """
+        self._processes_stopped_quietly.update(process_ids)
+        try:
+            for process_id in process_ids:
+                await self.stop_background_process(process_id)
+                terminal = await self._require_process(process_id)
+                self._rewind_stops_awaiting_model[process_id] = terminal
+        except BaseException:
+            running = {
+                process.process_id
+                for process in self.runtime_state.processes
+                if process.status == "running"
+            }
+            self._processes_stopped_quietly.difference_update(
+                running.intersection(process_ids)
+            )
+            raise
+        return [self._rewind_stops_awaiting_model[pid] for pid in process_ids]
+
+    async def announce_rewind_stops(
+        self, processes: Sequence[ManagedProcessV1]
+    ) -> None:
+        """Tell the model, at its next Turn, that a rewind stopped ``processes``."""
+        for process in processes:
+            # The rewind stopped them, not the model: the news waits for the next Turn.
+            await self.deliver_notification(
+                build_rewind_stop_notification(process), caused_by_own_stop=True
+            )
+            self._rewind_stops_awaiting_model[process.process_id] = process
+
+    def rewind_stops_awaiting_model(self) -> list[ManagedProcessV1]:
+        """The processes whose rewind notification no Turn has taken yet."""
+        self._forget_rewind_stops_the_model_took()
+        return list(self._rewind_stops_awaiting_model.values())
+
+    def _forget_rewind_stops_the_model_took(self) -> None:
+        # A Turn commits all of Core's pending input to the model at once.
+        if self._rewind_stops_awaiting_model and not (
+            self.inspection.has_pending_model_input
+        ):
+            self._rewind_stops_awaiting_model.clear()
 
     async def stop_background_process(
         self, process_id: str
@@ -678,35 +831,23 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         except ProcessActionError as error:
             raise _harness_process_error(error) from error
 
+        if process.status != "running":
+            return await read_finished_process_output(self._store.session_root, request)
         manager = self._process_manager
-        output_status = process.status
+        if manager is None:
+            raise HarnessSessionError(
+                "process_unavailable",
+                "Background process is not attached to this runtime",
+                details={"process_id": request.process_id},
+            )
         try:
-            if process.status == "running":
-                if manager is None:
-                    raise HarnessSessionError(
-                        "process_unavailable",
-                        "Background process is not attached to this runtime",
-                        details={"process_id": request.process_id},
-                    )
-                page, output_status, _ = await manager.output(
-                    request.process_id,
-                    from_end=request.from_end,
-                    cursor=request.cursor,
-                    wait_ms=request.wait_ms,
-                    max_bytes=request.max_bytes,
-                )
-            else:
-                output = await asyncio.to_thread(
-                    ProcessOutputStore.recover,
-                    self._store.session_root,
-                    request.process_id,
-                )
-                page = await asyncio.to_thread(
-                    output.read,
-                    from_end=request.from_end,
-                    cursor=request.cursor,
-                    max_bytes=request.max_bytes,
-                )
+            page, output_status, _ = await manager.output(
+                request.process_id,
+                from_end=request.from_end,
+                cursor=request.cursor,
+                wait_ms=request.wait_ms,
+                max_bytes=request.max_bytes,
+            )
         except ProcessManagerError as error:
             raise HarnessSessionError(
                 "process_unavailable",
@@ -716,32 +857,11 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         except OutputUnavailableError:
             return BackgroundProcessOutputUnavailable(process_id=request.process_id)
         except InvalidCursorError as error:
-            raise HarnessSessionError(
-                "invalid_cursor",
-                "Cursor is outside retained process output",
-                details={
-                    "process_id": request.process_id,
-                    "cursor": error.cursor,
-                    "output_start_cursor": error.output_start_cursor,
-                    "bytes_available": error.bytes_available,
-                },
-            ) from error
+            raise _invalid_cursor_error(request.process_id, error) from error
         except OSError as error:
-            raise HarnessSessionError(
-                "process_io_failed",
-                "Background process output could not be read",
-                details={"process_id": request.process_id},
-            ) from error
-
-        return BackgroundProcessOutputAvailable(
-            process_id=request.process_id,
-            output_base64=base64.b64encode(page.output).decode("ascii"),
-            output_start_cursor=page.output_start_cursor,
-            next_cursor=page.next_cursor,
-            bytes_available=page.bytes_available,
-            has_more=page.has_more,
-            truncated_before=page.truncated_before,
-            is_final=output_status != "running",
+            raise _output_io_error(request.process_id) from error
+        return _output_available(
+            request.process_id, page, is_final=output_status != "running"
         )
 
     @property
@@ -771,6 +891,16 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         self._execute_held_action = held_to_bash_limits(
             execute_action, self._current_bash_timeout
         )
+
+    def configure_asked_again_provided_tools(
+        self, asked_again: Callable[[str], bool]
+    ) -> None:
+        """Ask again, after a restart, the provided tool calls of the groups
+        ``asked_again`` names, as a question to the user is: their client
+        answers them, and asking it again is how it learns the call is still
+        owed. Their callbacks reopen under the IDs they had.
+        """
+        self._asked_again_provided_tool = asked_again
 
     def configure_action_applied_sink(self, sink: ActionAppliedSink) -> None:
         self._action_applied_sink = sink
@@ -817,22 +947,11 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         """The conversation as the Core holds it: what the model was given."""
         async with self._lock:
             self._guard_open()
-            capture = asyncio.create_task(
+            checkpoint, _core_last_input_id = await finish_despite_cancellation(
                 asyncio.to_thread(self._capture_core_generation),
                 name=f"history-capture-{self._store.session_id}",
             )
-            try:
-                checkpoint, _core_last_input_id = await asyncio.shield(capture)
-            except asyncio.CancelledError:
-                await capture
-                raise
-            # The source only labels the export, which never leaves this call.
-            source = UnifiedInteropSourceV1(
-                session_id=self._store.session_id,
-                generation="0" * 16,
-                snapshot_sequence=0,
-            )
-            return list(committed_history_from_checkpoint(source, checkpoint).history)
+            return history_from_checkpoint(checkpoint)
 
     async def snapshot_for_fork(
         self, entry_id: str | None, *, include_entry: bool
@@ -846,22 +965,17 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             self._guard_open()
             await self._catch_up_projection()
             inspection = self.inspection
-            capture = asyncio.create_task(
+            checkpoint, _core_last_input_id = await finish_despite_cancellation(
                 asyncio.to_thread(self._capture_core_generation),
                 name=f"fork-snapshot-capture-{self._store.session_id}",
             )
-            try:
-                checkpoint, _core_last_input_id = await asyncio.shield(capture)
-            except asyncio.CancelledError:
-                await capture
-                raise
             stored = await asyncio.to_thread(self._store.load)
             source = UnifiedInteropSourceV1(
                 session_id=self._store.session_id,
                 generation=stored.manifest.generation,
                 snapshot_sequence=stored.runtime_state.snapshot_sequence,
             )
-            history = committed_history_from_checkpoint(source, checkpoint).history
+            history = history_from_checkpoint(checkpoint)
             if entry_id is None and inspection.active_turn_id is not None:
                 start = active_turn_start(checkpoint)
                 if start is None:
@@ -897,11 +1011,13 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
     def _is_active_turn_entry(self, entry_id: str, active_turn_id: str | None) -> bool:
         if active_turn_id is None:
             return False
-        return any(
+        entries = self._projector.projection.snapshot.history.entries
+        start = turn_start(entries, active_turn_id)
+        return start is not None and any(
             entry.get("id") == entry_id
             and entry.get("role") == "user"
             and entry.get("turnId") == active_turn_id
-            for entry in self._projector.projection.snapshot.history.entries
+            for entry in entries[start:]
         )
 
     async def commit_runtime_state(self, runtime_state: RuntimeStateV3) -> None:
@@ -909,7 +1025,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         async with self._lock:
             self._guard_open()
             await self._catch_up_projection()
-            stored = self._store.load()
+            stored = await self._loaded_store()
             if (
                 runtime_state.snapshot_sequence
                 != stored.runtime_state.snapshot_sequence
@@ -924,7 +1040,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         async with self._lock:
             self._guard_open()
             await self._catch_up_projection()
-            stored = self._store.load()
+            stored = await self._loaded_store()
             runtime_state = update(stored.runtime_state.model_copy(deep=True))
             if (
                 runtime_state.snapshot_sequence
@@ -947,15 +1063,10 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         still installing a replacement, so ``close`` retires the wrong Core and the new one
         leaks. Shielding keeps cancellation as atomic as it was while this ran inline.
         """
-        commit = asyncio.create_task(
+        await finish_despite_cancellation(
             asyncio.to_thread(self._commit_runtime_state_locked, stored, runtime_state),
             name=f"runtime-state-commit-{self._store.session_id}",
         )
-        try:
-            await asyncio.shield(commit)
-        except asyncio.CancelledError:
-            await commit
-            raise
 
     def _core_advanced_since(
         self, stored: StoredSession, inspection: RustSessionInspection
@@ -1015,6 +1126,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             update={
                 "pending_transition": pending_transition,
                 "core_last_input_id": core_last_input_id,
+                "idle_starts": self._idle_starts,
                 "core_capabilities": self._config.capabilities,
                 "core_settings": self._config.settings,
                 "core_plugins": list(self._config.plugins),
@@ -1045,15 +1157,307 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         )
 
     async def deliver_notification(
-        self, notification: RustHarnessNotification
+        self, notification: RustHarnessNotification, *, caused_by_own_stop: bool = False
     ) -> RustSessionTransition:
+        """Give Core ``notification``, which may start a Turn while it idles.
+
+        ``caused_by_own_stop`` marks a child's result that this Session's own
+        stop of that child caused: it never starts a Turn, whatever
+        ``ExperimentalIdleStarts`` says, and waits for the next one, so a stop does not
+        start a Turn on its own output.
+        """
         async with self._lock_after_settling_stranded_turn():
             self._guard_open()
             await self._catch_up_projection()
             transition = await self._apply(
                 RustNotificationEvent(notification=notification)
             )
+            if not caused_by_own_stop:
+                await self._request_idle_turn_locked(notification)
         return await self._drive(transition, recovering=False)
+
+    def configure_idle_turn_starter(self, start: IdleTurnStarter) -> None:
+        """Register how the Session starts a Turn for input Core holds while idle.
+
+        ``start`` must not block: the Runtime calls it under its lock, right
+        after Core took the input, and the Session starts the Turn later through
+        its own turn admission, which calls ``start_idle_turn``.
+        """
+        self._idle_turn_starter = start
+
+    async def _request_idle_turn_locked(
+        self, notification: RustHarnessNotification
+    ) -> None:
+        """Ask the Session for a Turn when ``notification`` may start one.
+
+        ``wake_idle_on_commands`` must be on, and Core run no Turn.
+        During a Turn the notification already joins it. During a compaction
+        the Turn is owed and starts once the compaction ends, when the Session
+        asks again. A Session that closes starts none: the input waits in Core.
+        """
+        if self.closing or self._closing_starts:
+            return
+        config = self._process_config
+        match notification.source:
+            case (
+                RustSubagentNotificationSource()
+                | RustBackgroundProcessNotificationSource()
+            ):
+                allowed = config is not None and config.wake_idle_on_commands
+            case _:
+                allowed = False
+        if allowed and self.inspection.active_turn_id is None:
+            self._idle_start_wanted = True
+            await self._ask_for_idle_turn()
+
+    def _track_idle_starts(
+        self, command: RustEvent, transition: RustSessionTransition
+    ) -> None:
+        """Track who starts, steers, or stops each Turn for each accepted Core step.
+
+        Runs before persisting the step so any generation fold triggered during
+        persistence writes the post-transition ``IdleStartsV1`` state.
+        """
+        update = _idle_starts_after(
+            self._idle_starts,
+            self._automatic_turn_id,
+            command,
+            transition,
+            holds_after_stop=self._holds_after_stop,
+        )
+        self._idle_starts = update.idle_starts
+        self._automatic_turn_id = update.automatic_turn_id
+        if update.turn_started:
+            self._idle_start_wanted = False
+        if update.reset:
+            self._held_idle_start_noted = False
+
+    @property
+    def _holds_after_stop(self) -> bool:
+        """Whether a stop holds the Turns the Session would start on its own
+        (``ExperimentalIdleStarts.hold_after_stop``).
+        """
+        config = self._process_config
+        return (
+            config is not None
+            and config.idle_starts is not None
+            and config.idle_starts.hold_after_stop
+        )
+
+    async def hold_idle_starts(self) -> None:
+        """Under ``ExperimentalIdleStarts.hold_after_stop``, start no Turn on the Session's
+        own until the user's next Turn or steer, and save the hold now.
+
+        For a stop that ends no Turn in Core, such as one of a Turn not in Core
+        yet: no Core input follows that would save it, so a quit and reopen
+        would lose it.
+        """
+        async with self._lock:
+            if self._closed or not self._holds_after_stop:
+                return
+            await self._save_idle_starts_hold_locked()
+
+    async def hold_idle_starts_for_stale_stop(self, expected_turn_id: str) -> None:
+        """Under ``ExperimentalIdleStarts.hold_after_stop``, hold the Turns the Session would
+        start on its own for the user's stop of ``expected_turn_id``, which ends
+        no Turn, and save the hold now.
+
+        The stop holds them when Core runs no Turn, or when ``expected_turn_id``
+        is Core's last finished Turn and a Turn the Session started on its own
+        runs since: the stop raced that start. That Turn runs on.
+        """
+        async with self._lock:
+            if (
+                self._closed
+                or not self._holds_after_stop
+                or not self._stale_stop_holds_idle_starts(expected_turn_id)
+            ):
+                return
+            await self._save_idle_starts_hold_locked()
+
+    def _stale_stop_holds_idle_starts(self, turn_id: str) -> bool:
+        inspection = self.inspection
+        if inspection.active_turn_id is None:
+            return True
+        return (
+            turn_id != inspection.active_turn_id
+            and turn_id == inspection.last_turn_id
+            and self._idle_starts.last_turn_automatic
+        )
+
+    async def _save_idle_starts_hold_locked(self) -> None:
+        self._idle_starts = self._idle_starts.model_copy(
+            update={"held_by_interrupt": True}
+        )
+        await self._catch_up_projection()
+        stored = await asyncio.to_thread(self._store.load)
+        if (
+            stored.runtime_state.idle_starts == self._idle_starts
+            and not self._core_advanced_since(stored, self.inspection)
+        ):
+            return
+        # The generation takes the hold from ``self._idle_starts``.
+        await self._commit_runtime_state_off_thread(stored, stored.runtime_state)
+
+    async def _ask_for_idle_turn(self) -> None:
+        if not self._core_wants_idle_start():
+            return
+        if self._idle_start_held():
+            await self._note_held_idle_start()
+            return
+        starter = self._idle_turn_starter
+        if starter is not None:
+            starter()
+
+    def _idle_start_held(self) -> bool:
+        """Whether a stop holds the Turn the Session would start on its own.
+
+        Under ``ExperimentalIdleStarts.hold_after_stop``, the user's stop holds every such
+        Turn until the user's next Turn or steer.
+        """
+        return self._holds_after_stop and self._idle_starts.held_by_interrupt
+
+    async def _note_held_idle_start(self) -> None:
+        """Tell the user, once per hold, that input that would start a Turn waits.
+
+        A notice for readers only, as a Core warning is: the model never sees it.
+        """
+        if self._held_idle_start_noted:
+            return
+        self._held_idle_start_noted = True
+        logger.warning(
+            "Idle start held after a stop", extra={"session_id": self._store.session_id}
+        )
+        if self._event_sink is None:
+            return
+        try:
+            emitted = self._event_sink({
+                "type": "notice",
+                "level": "warning",
+                "code": "idle_start_held",
+                "message": "Input arrived after the agent was stopped. It reads it "
+                "with the next message.",
+            })
+            if isinstance(emitted, Awaitable):
+                await emitted
+        except Exception:
+            logger.exception(
+                "Failed to publish a held idle start",
+                extra={"session_id": self._store.session_id},
+            )
+
+    @property
+    def waits_with_input(self) -> bool:
+        """Core runs no Turn and holds input that may start one; read unlocked,
+        False once closed.
+        """
+        return not self._closed and self._core_waits_with_input()
+
+    def _core_waits_with_input(self) -> bool:
+        """Core runs no Turn and holds input that may start one now, in a root
+        Session: no stop holds it.
+        """
+        return self._core_wants_idle_start() and not self._idle_start_held()
+
+    def _core_wants_idle_start(self) -> bool:
+        """Core runs no Turn and holds input that may start one, in a root Session.
+
+        A subagent Session never starts a Turn on its own: its parent numbers
+        each Turn of the subagent as a generation and starts it.
+        """
+        return (
+            self.identity.kind != "subagent"
+            and self._idle_start_wanted
+            and self._core_idle_with_input()
+        )
+
+    def _core_idle_with_input(self) -> bool:
+        inspection = self.inspection
+        return (
+            inspection.active_turn_id is None
+            and inspection.status != "compacting"
+            and inspection.has_pending_model_input
+        )
+
+    async def start_idle_turn(
+        self, *, turn_id: str, on_admitted: Callable[[], None] | None = None
+    ) -> RustSessionTransition | None:
+        """Start ``turn_id`` for the input Core holds while idle, and drive it.
+
+        Its input is that held input alone, with no user message: a context
+        Turn, whose ``pre_agent_turn`` hooks read it in ``context_messages``.
+        Returns ``None`` without starting anything when Core runs a Turn or
+        holds no input any more, because a Turn took it meanwhile.
+        ``on_admitted`` runs once Core holds the Turn, before it is driven.
+        """
+        async with self._lock_after_settling_stranded_turn():
+            self._guard_open()
+            await self._catch_up_projection()
+            if not self._core_waits_with_input():
+                return None
+            transition = await self._apply(
+                RustContextInputEvent(turn_id=turn_id, mode="queue", content=[])
+            )
+        if on_admitted is not None:
+            on_admitted()
+        terminal = await self._drive(transition, recovering=False)
+        async with self._lock:
+            self._guard_open()
+            await self._settle_idle_locked()
+        return terminal
+
+    async def steer_with_context(
+        self,
+        turn_id: str,
+        content: list[RustContentBlock],
+        *,
+        extends_turn: bool,
+        client_command_id: str,
+        params: dict[str, JsonValue],
+        abandon_on_restart: bool,
+    ) -> bool:
+        """Give the Turn ``turn_id`` model-only context, once.
+
+        With ``extends_turn`` (a ``message/send`` of context alone), the context
+        steers the running Turn ``turn_id``: it extends that Turn as a user's
+        steer does, with no steering observation, and lifts a stop's hold. When
+        ``turn_id`` does not run, nothing is applied and this returns False.
+
+        Without it (a ``turn/steer`` of context alone), the context never starts
+        or extends a Turn, so a hook that sends it after its Turn's answer
+        cannot loop that Turn: while ``turn_id`` runs, its model reads the
+        context at its next call, or the next Turn's first call when it ends
+        first; when no Turn runs, it waits for the next Turn's start.
+
+        A retry under the same ``client_command_id`` applies nothing again and
+        returns True, as the first call did.
+        """
+        async with self._lock_after_settling_stranded_turn(client_command_id):
+            self._guard_open()
+            await self._catch_up_projection()
+            if extends_turn and self.inspection.active_turn_id != turn_id:
+                stored = await asyncio.to_thread(self._store.load)
+                known = any(
+                    receipt.client_command_id == client_command_id
+                    for receipt in stored.runtime_state.command_receipts
+                )
+                if not known:
+                    return False
+            await self._receipted_command_locked(
+                client_command_id=client_command_id,
+                method="turn/steer",
+                params=params,
+                command=(
+                    RustContextInputEvent(
+                        turn_id=turn_id, mode="steer", content=content
+                    )
+                    if extends_turn
+                    else RustContextMessageEvent(content=content)
+                ),
+                response_factory=lambda _transition: {"accepted": True},
+                abandon_on_restart=abandon_on_restart,
+            )
+            return True
 
     async def fail_pending_action(
         self, *, action_id: str, expected_turn_id: str, error: RustProtocolError
@@ -1421,6 +1825,8 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         try:
             await asyncio.shield(settling)
         except asyncio.CancelledError:
+            # Stranded-turn settlement can wait on running actions and
+            # subagents, so a second cancellation must still be able to end it.
             await settling
             raise
 
@@ -1506,7 +1912,10 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             return True
         if self._process_action_reservations or self._process_lifetime_reservations:
             return True
-        if self._pending_process_core_input is not None:
+        if (
+            self._pending_process_core_input is not None
+            or self._pending_process_action_acks
+        ):
             return True
         return any(
             not task.done() or (not task.cancelled() and task.exception() is not None)
@@ -1599,7 +2008,14 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
 
     async def _mark_resumed_turn(self, turn_id: str) -> None:
         """Show where a restart cut the turn, and tell the model on its next
-        request, not the resent one: that call goes out as it was cut.
+        request, not the resent one: that call goes out as it was cut. The
+        checkpoint shows once per turn; the note goes out on every carry-on.
+
+        Not when the turn's only pending action is a model wait (Core runs a
+        wait alone) and a subagent the restart carries on is still running,
+        whatever the wait's deadline: the note, being model input, would end
+        the wait before the subagent's result. With no subagent running, the
+        note ends the wait at once rather than at its deadline.
         """
         async with self._lock:
             self._guard_open()
@@ -1607,7 +2023,17 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             update = self._projector.apply_resumed(
                 turn_id, observed_at=time.time_ns() // 1_000_000
             )
-            await self._record_projection_update(update)
+            if update is not None:
+                await self._record_projection_update(update)
+            pending = self.inspection.pending_actions
+            if (
+                pending
+                and all(_is_pending_model_wait(action) for action in pending)
+                and running_child_turn_ids(
+                    (await asyncio.to_thread(self._store.load)).runtime_state.subagents
+                )
+            ):
+                return
             await self._apply(
                 RustContextMessageEvent(
                     content=[RustTextContentBlock(text=_RESUMED_TURN_NOTE)]
@@ -1956,22 +2382,24 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
     async def _fail_unadmitted_commands_locked(self) -> None:
         """Write the failed receipts still owed, keeping each duty until its write lands.
 
-        The write is shielded as in ``_answer_command_locked``: a canceller that
-        let go of the lock around a write still in flight would let ``close``
-        write the outcome a second time.
+        The write finishes despite cancellation as in ``_answer_command_locked``:
+        a canceller that let go of the lock around a write still in flight would
+        let ``close`` write the outcome a second time.
         """
         for client_command_id, reason in tuple(self._unadmitted_commands.items()):
-            write = asyncio.create_task(
-                asyncio.to_thread(self._store.fail_command, client_command_id, reason),
-                name=f"receipt-{client_command_id}",
-            )
+
+            async def _fail_one(
+                command_id: str = client_command_id, failure_reason: str = reason
+            ) -> None:
+                await asyncio.to_thread(
+                    self._store.fail_command, command_id, failure_reason
+                )
+                self._unadmitted_commands.pop(command_id, None)
+
             try:
-                await asyncio.shield(write)
-            except asyncio.CancelledError:
-                await asyncio.wait({write})
-                if write.exception() is None:
-                    self._unadmitted_commands.pop(client_command_id, None)
-                raise
+                await finish_despite_cancellation(
+                    _fail_one(), name=f"receipt-{client_command_id}"
+                )
             except Exception:
                 logger.warning(
                     "Unified session could not settle a command Core never took",
@@ -1983,8 +2411,6 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                         "client_command_id": client_command_id,
                     },
                 )
-                continue
-            self._unadmitted_commands.pop(client_command_id, None)
 
     async def _append_accepted_history_entries(
         self, entries: Sequence[JsonObject]
@@ -1992,11 +2418,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         """Publish the accepted command's entries the projection does not hold yet."""
         if not entries:
             return
-        existing_ids = {
-            entry_id
-            for entry in self._projector.projection.snapshot.history.entries
-            if isinstance(entry_id := entry.get("id"), str)
-        }
+        existing_ids = entry_ids(self._projector.projection.snapshot.history.entries)
         missing = [
             entry
             for entry in entries
@@ -2022,24 +2444,24 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         skip the fold that puts the Session back at an exported boundary --
         around a write still in flight.
 
-        The write is shielded for the same reason ``_compact_store`` shields
-        its fold: a worker thread does not stop when the task awaiting it is
-        cancelled, so the honest thing for a canceller to do is wait for it.
+        The write finishes despite cancellation for the same reason
+        ``_compact_store`` does: a worker thread does not stop when the task
+        awaiting it is cancelled, so the honest thing for a canceller to do is
+        wait for it.
         """
-        write = asyncio.create_task(
-            asyncio.to_thread(self._store.succeed_command, client_command_id, response),
-            name=f"receipt-{client_command_id}",
+
+        async def _answer_one() -> None:
+            await asyncio.to_thread(
+                self._store.succeed_command, client_command_id, response
+            )
+            # A write that failed raises before reaching this line and leaves
+            # the claim standing: the receipt is still unanswered, and the
+            # Session still owes an answer.
+            self._unanswered_commands.pop(client_command_id, None)
+
+        await finish_despite_cancellation(
+            _answer_one(), name=f"receipt-{client_command_id}"
         )
-        try:
-            await asyncio.shield(write)
-        except asyncio.CancelledError:
-            await write
-            raise
-        finally:
-            # A write that failed leaves the claim standing: the receipt is
-            # still unanswered, and the Session still owes an answer.
-            if not write.cancelled() and write.exception() is None:
-                self._unanswered_commands.pop(client_command_id, None)
 
     async def _answer_abandoned_commands_locked(self) -> None:
         """Answer the receipts of commands whose turn ended without their caller.
@@ -2101,29 +2523,47 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         async with self._lock_after_settling_stranded_turn(client_command_id):
             self._guard_open()
             await self._catch_up_projection()
-            reservation = await asyncio.to_thread(
-                self._store.reserve_command,
-                client_command_id,
-                method,
-                params,
+            return await self._receipted_command_locked(
+                client_command_id=client_command_id,
+                method=method,
+                params=params,
+                command=command,
+                response_factory=response_factory,
                 abandon_on_restart=abandon_on_restart,
             )
-            if reservation.completed:
-                return DurableCommandResult(
-                    response=reservation.response,
-                    transition=None,
-                    replayed_receipt=True,
-                )
-            transition = (
-                await self._apply(command)
-                if reservation.newly_reserved
-                else await self._resume_reserved_command(command)
+
+    async def _receipted_command_locked(
+        self,
+        *,
+        client_command_id: str,
+        method: str,
+        params: dict[str, JsonValue],
+        command: RustEvent,
+        response_factory: ResponseFactory,
+        abandon_on_restart: bool,
+    ) -> DurableCommandResult:
+        """Apply ``command`` once per ``client_command_id``; a retry gets the receipt."""
+        reservation = await asyncio.to_thread(
+            self._store.reserve_command,
+            client_command_id,
+            method,
+            params,
+            abandon_on_restart=abandon_on_restart,
+        )
+        if reservation.completed:
+            return DurableCommandResult(
+                response=reservation.response, transition=None, replayed_receipt=True
             )
-            response = response_factory(transition)
-            await asyncio.to_thread(
-                self._store.succeed_command, client_command_id, response
-            )
-            return DurableCommandResult(response=response, transition=transition)
+        transition = (
+            await self._apply(command)
+            if reservation.newly_reserved
+            else await self._resume_reserved_command(command)
+        )
+        response = response_factory(transition)
+        await asyncio.to_thread(
+            self._store.succeed_command, client_command_id, response
+        )
+        return DurableCommandResult(response=response, transition=transition)
 
     async def save_session_api_facts(self) -> None:
         """Journal Session API facts that no projection advance carries.
@@ -2149,12 +2589,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         async with self._lock:
             self._guard_open()
             await self._catch_up_projection()
-            known_ids = {
-                entry_id
-                for entry in self._projector.projection.snapshot.history.entries
-                for entry_id in [entry.get("id")]
-                if isinstance(entry_id, str)
-            }
+            known_ids = entry_ids(self._projector.projection.snapshot.history.entries)
             for entry in entries:
                 if isinstance(entry, dict):
                     entry_id = entry.get("id")
@@ -2530,6 +2965,9 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             response_factory=_context_compaction_response,
             abandon_on_restart=abandon_on_restart,
         )
+        if not self._core_idle_with_input():
+            # Nothing the compaction left behind may start a Turn.
+            self._idle_start_wanted = False
         return _parse_context_compaction_response(result.response)
 
     async def fold_idle_journal(self) -> StoredSession:
@@ -2563,7 +3001,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             # journalled with nothing left to fold them, so a quiescent Session
             # folds them here instead of refusing the replacement.
             await self._compact_store()
-            stored = self._store.load()
+            stored = await self._loaded_store()
             if not stored.runtime_state.quiescent or stored.journal:
                 raise RuntimeError(
                     "cannot replace context while Runtime work is pending"
@@ -2589,6 +3027,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                     stored.runtime_state
                 ).model_copy(
                     update={
+                        "idle_starts": self._idle_starts,
                         "core_capabilities": self._config.capabilities,
                         "core_settings": self._config.settings,
                         "core_plugins": list(self._config.plugins),
@@ -2600,6 +3039,12 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                 core_action_ids=self.pending_action_ids,
             )
             self._facts.mark_saved(facts)
+            # The replaced ledgers took the quietly stopped processes with them,
+            # and the new context holds none of the old one's pending input.
+            self._processes_stopped_quietly.clear()
+            self._rewind_stops_awaiting_model.clear()
+            # On the loop, as the write above: an await here could leave the
+            # store on the new context and this Runtime on the old Core.
             refreshed = self._store.load()
             self._config = refreshed.replayed_config(self._config)
             replacement = _rebuilt_core(refreshed.restore_core(self._config), 0)
@@ -2612,13 +3057,13 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             self._replayed_core_inputs = ()
             self._model_input_resync_required = False
             if self._event_sink is not None:
-                event = {
-                    "type": "session_state_updated",
-                    "eventId": watermark,
-                    "sessionId": self._store.session_id,
-                    "state": projection.model_dump(mode="json", by_alias=True),
-                }
-                emitted = self._event_sink(cast(JsonObject, event))
+                emitted = self._event_sink(
+                    state_updated_event(
+                        projection,
+                        session_id=self._store.session_id,
+                        event_id=watermark,
+                    )
+                )
                 if isinstance(emitted, Awaitable):
                     await emitted
 
@@ -2980,6 +3425,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                 await self._answer_command_locked(receipt.client_command_id, {})
 
     async def close(self) -> None:
+        self._closing_starts = True
         controller = self._subagent_controller
         self._subagent_controller = None
         try:
@@ -3187,11 +3633,14 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
 
     async def _accept_settings_config(self, params: dict[str, JsonValue]) -> None:
         settings = parse_stored_settings(params.get("settings"))
+        previous = self._config.settings
         self._config = self._config.model_copy(update={"settings": settings}, deep=True)
+        await self._clear_stale_context_measurement(previous, settings)
         if not self.inspection.pending_actions:
             await self._compact_store()
 
     async def _accept_configuration(self, params: dict[str, JsonValue]) -> None:
+        previous = self._config.settings
         self._config = self._config.model_copy(
             update={
                 "settings": parse_stored_settings(params.get("settings")),
@@ -3207,8 +3656,27 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             },
             deep=True,
         )
+        await self._clear_stale_context_measurement(previous, self._config.settings)
         if not self.inspection.pending_actions:
             await self._compact_store()
+
+    async def _clear_stale_context_measurement(
+        self, previous: RustHarnessSettings, current: RustHarnessSettings
+    ) -> None:
+        """Drop the public context reading when Core dropped its own.
+
+        Core forgets the last reported context size when the model facts, the
+        compaction model's window or the image delivery change, since it
+        measured requests the new settings no longer make; the public reading
+        follows it.
+        """
+        if not _context_measurement_changed(previous.context, current.context):
+            return
+        update = self._projector.clear_context_measurement(
+            observed_at=time.time_ns() // 1_000_000
+        )
+        if update is not None:
+            await self._record_projection_update(update)
 
     async def _restore_current_plugins_locked(self) -> None:
         plugins = self._post_recovery_plugins
@@ -3305,12 +3773,9 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                     if action.action_id not in pending_ids:
                         del in_flight[action_id]
                         continue
-                    with self._store.use_journal_reservation(
-                        action.action_id
-                        if action.action_id in self._process_action_reservations
-                        else None
-                    ):
-                        current = await self._apply(event)
+                    current = await self._apply_process_action_event_locked(
+                        action, event, in_flight
+                    )
                     pending_ids = {
                         pending.action_id for pending in self.inspection.pending_actions
                     }
@@ -3343,9 +3808,10 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         turn_id: str | None,
         client_command_id: str | None,
     ) -> None:
-        # A second cancellation must not abandon this cleanup: an action task
-        # left running here never records its result, and its open intent
-        # keeps the store from ever folding again.
+        # A first cancellation during cleanup is shielded so action tasks finish
+        # recording their results and do not leave an open intent that blocks
+        # future folds; a second cancellation during cleanup can still end the
+        # wait on admitted subprocess tasks.
         if isinstance(error, Exception) and turn_id is not None:
             self._note_stranded_turn(turn_id, error, client_command_id)
         settlement = asyncio.ensure_future(
@@ -3356,8 +3822,10 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             try:
                 await asyncio.shield(settlement)
             except asyncio.CancelledError:
-                # The drive's own error is re-raised by its caller. Swallowing
-                # this cancellation lets that error survive, after cleanup and
+                # Action cleanup can wait on admitted subprocess tasks, so a
+                # second cancellation must still be able to end it. The drive's
+                # own error is re-raised by its caller; swallowing this
+                # cancellation lets that error survive after cleanup and
                 # stranding have both finished.
                 await settlement
         finally:
@@ -3461,13 +3929,13 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         """Start the transition's actions and return the replayed ones that settle at once.
 
         Each has a durable intent and is not a process or child action, which
-        reconciles by waiting on that work, nor a model call left without a
-        result, which is sent again.
+        reconciles by waiting on that work, nor a model ``wait``, which waits
+        on, nor a model call left without a result, which is sent again.
         """
         settling_at_once: set[str] = set()
         async with self._lock:
             self._guard_open()
-            stored = self._store.load()
+            stored = await self._loaded_store()
             pending_ids = {
                 pending.action_id for pending in self.inspection.pending_actions
             }
@@ -3515,7 +3983,12 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                     action_recovering
                     and (durable := durable_actions.get(action.action_id)) is not None
                     and _action_kind(action) not in {"process", "child"}
-                    and not _asked_again_on_recovery(durable, stored.runtime_state)
+                    and not _is_model_wait(action)
+                    and not _asked_again_on_recovery(
+                        durable,
+                        stored.runtime_state,
+                        provided_tool=self._asked_again_provided_tool,
+                    )
                 ):
                     settling_at_once.add(action.action_id)
         return settling_at_once
@@ -3526,9 +3999,57 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             return
         await controller.reconcile_actions(self.pending_action_ids)
 
+    async def _apply_process_action_event_locked(
+        self,
+        action: RustAction,
+        event: RustEvent,
+        in_flight: dict[str, tuple[RustAction, asyncio.Task[RustEvent]]] | None = None,
+    ) -> RustSessionTransition:
+        owner = (
+            action.action_id
+            if action.action_id in self._process_action_reservations
+            else None
+        )
+        with self._store.use_journal_reservation(owner):
+            try:
+                return await self._apply(event)
+            except BaseException:
+                if (
+                    self._handoff_pending_process_action_ack(action, event)
+                    and in_flight is not None
+                ):
+                    in_flight.pop(action.action_id, None)
+                raise
+
+    def _handoff_pending_process_action_ack(
+        self, action: RustAction, event: RustEvent
+    ) -> bool:
+        """Hand a consumed process action's acknowledgment to its pending retry.
+
+        When a caller is cancelled after Core took a process action's result
+        but before its journal write landed, the retry loop still needs the
+        action's journal reservation until the write succeeds, and then owns
+        releasing it and resolving any start barrier. Recording the handoff
+        synchronously requires no store I/O, so it works even while the store
+        is down.
+        """
+        pending_core = self._pending_process_core_input
+        if (
+            pending_core is None
+            or pending_core.reservation_owner != action.action_id
+            or pending_core.completed.done()
+        ):
+            return False
+        self._pending_process_core_input = replace(
+            pending_core, acknowledge_action=(action, event)
+        )
+        return True
+
     async def _settle_actions_after_drive_failure(
         self, tasks: dict[str, tuple[RustAction, asyncio.Task[RustEvent]]]
     ) -> None:
+        if not tasks:
+            return
         admitted: list[tuple[RustAction, asyncio.Task[RustEvent]]] = []
         async with self._lock:
             stored = await asyncio.to_thread(self._store.load)
@@ -3538,6 +4059,13 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             for action_id, pair in tasks.items():
                 durable = durable_actions.get(action_id)
                 if durable is not None and durable.process_request_sha256 is not None:
+                    admitted.append(pair)
+                elif (
+                    action_id in self._process_action_reservations
+                    and pair[1].done()
+                    and not pair[1].cancelled()
+                    and pair[1].exception() is None
+                ):
                     admitted.append(pair)
                 else:
                     pair[1].cancel()
@@ -3549,25 +4077,94 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         if cancelled:
             await asyncio.gather(*cancelled, return_exceptions=True)
         for action, task in admitted:
+            await self._settle_admitted_action(action, task)
+
+    async def _settle_admitted_action(
+        self, action: RustAction, task: asyncio.Task[RustEvent]
+    ) -> None:
+        try:
             event = await asyncio.shield(task)
-            async with self._lock:
-                pending_ids = {
-                    item.action_id for item in self.inspection.pending_actions
-                }
-                if action.action_id not in pending_ids:
-                    continue
-                owner = (
-                    action.action_id
-                    if action.action_id in self._process_action_reservations
-                    else None
-                )
-                with self._store.use_journal_reservation(owner):
-                    await self._apply(event)
+        except Exception:
+            logger.warning("background_process.operation_failed")
+            return
+        needs_apply = False
+        handed_off = False
+        async with self._lock:
+            if self._closed:
+                # Core is already retired, so we cannot inspect or apply to it,
+                # but handoff and acknowledgment need no Core and must still
+                # release reservations and resolve any process.start barrier.
+                handed_off = self._handoff_pending_process_action_ack(action, event)
+            else:
+                try:
+                    pending_ids = {
+                        item.action_id for item in self.inspection.pending_actions
+                    }
+                    if action.action_id not in pending_ids:
+                        handed_off = self._handoff_pending_process_action_ack(
+                            action, event
+                        )
+                    else:
+                        needs_apply = True
+                        await self._apply_process_action_event_locked(action, event)
+                except Exception:
+                    logger.warning("background_process.operation_failed")
+                    if (
+                        action.action_id in self._process_action_reservations
+                        and (
+                            self._closed
+                            or action.action_id not in self.pending_action_ids
+                        )
+                        and not self._handoff_pending_process_action_ack(action, event)
+                    ):
+                        self._park_process_action_ack(action, event)
+                    return
+        if handed_off:
+            return
+        try:
             await self._acknowledge_process_result_applied(action, event)
-            if self._action_applied_sink is not None:
+        except Exception:
+            logger.warning("background_process.operation_failed")
+            self._park_process_action_ack(action, event)
+            return
+        if needs_apply and self._action_applied_sink is not None:
+            try:
                 emitted = self._action_applied_sink(action, event)
                 if isinstance(emitted, Awaitable):
                     await emitted
+            except Exception:
+                logger.warning("background_process.operation_failed")
+
+    def _park_process_action_ack(self, action: RustAction, event: RustEvent) -> None:
+        if not isinstance(action, RustRuntimeBuiltinToolCallAction):
+            return
+        if self._closed:
+            # A closed runtime will never run another terminal retry or submit
+            # another notification; drop in-memory reservations and resolve the
+            # start barrier directly instead of spawning a post-close task.
+            reservation = self._process_action_reservations.pop(action.action_id, None)
+            if reservation is not None:
+                _temporary, _permanent, process_identifier = reservation
+                self._store.release_journal_capacity(action.action_id)
+                if process_identifier is not None:
+                    self._process_lifetime_reservations.pop(process_identifier, None)
+                    self._store.release_journal_capacity(process_identifier)
+            self._pending_process_action_acks.pop(action.action_id, None)
+            if action.call.name == "process.start":
+                identifier = process_id(
+                    self._store.session_id, action.action_id, action.call_id
+                )
+                barrier = self._process_start_barriers.get(identifier)
+                if barrier is not None and not barrier.done():
+                    barrier.set_result(
+                        "accepted"
+                        if isinstance(event, RustToolSucceededEvent)
+                        else "failed"
+                    )
+            self._notify_work_state_changed()
+            return
+        self._pending_process_action_acks[action.action_id] = (action, event)
+        self._ensure_terminal_retry(immediate=False)
 
     async def _resolve_action(  # noqa: PLR0912, PLR0914, PLR0915 - one branch per action kind
         self, action: RustAction, *, recovering: bool
@@ -3743,13 +4340,8 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                 event = await controller.execute_core_action(
                     action, recovering=recovering
                 )
-            elif (
-                isinstance(action, RustRuntimeBuiltinToolCallAction)
-                and action.call.name == "self.wait"
-            ):
-                # Read-only. A recovered wait answers at once instead of holding
-                # resume until its deadline (recovery mode "reconcile").
-                event = await self._execute_model_wait(action, recovering=recovering)
+            elif _is_model_wait(action):
+                event = await self._execute_model_wait(action)
             elif isinstance(
                 action, RustRuntimeBuiltinToolCallAction
             ) and action.call.name.startswith("process."):
@@ -3773,21 +4365,6 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             else:
                 event = await self._execute_held_action(action)
         except asyncio.CancelledError:
-            # Only a close: an interrupt or a failed drive keeps the failure.
-            if (
-                self.closing
-                and isinstance(action, RustRuntimeBuiltinToolCallAction)
-                and action.call.name == "self.wait"
-            ):
-                await self._record_action_result(
-                    action,
-                    durable,
-                    interrupted_model_wait(action),
-                    reconcile_started=reconcile_started,
-                    failed=False,
-                    budget_pricing=None,
-                )
-                raise
             # A close leaves what recovery carries on open, as a crash does.
             if self.closing and (
                 self._asked_again_after_restart(action)
@@ -4669,12 +5246,21 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                 await self._record_process_notification_submitted(
                     process.process_id, notification.id
                 )
+                await self._request_idle_turn_unless_quiet(process, notification)
                 return
             with self._store.use_journal_reservation(process.process_id):
                 await self._apply(RustNotificationEvent(notification=notification))
                 await self._record_process_notification_submitted(
                     process.process_id, notification.id
                 )
+            await self._request_idle_turn_unless_quiet(process, notification)
+
+    async def _request_idle_turn_unless_quiet(
+        self, process: ManagedProcessV1, notification: RustHarnessNotification
+    ) -> None:
+        if process.process_id in self._processes_stopped_quietly:
+            return
+        await self._request_idle_turn_locked(notification)
 
     async def _record_process_notification_submitted(
         self, process_id: str, notification_id: str
@@ -4789,6 +5375,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             self._pending_process_core_input is None
             and not self._pending_terminal_snapshots
             and not self._pending_process_action_results
+            and not self._pending_process_action_acks
         ):
             return
         if self._terminal_retry_task is None or self._terminal_retry_task.done():
@@ -4826,6 +5413,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             self._pending_process_core_input is not None
             or self._pending_terminal_snapshots
             or self._pending_process_action_results
+            or self._pending_process_action_acks
         ):
             delay = _PROCESS_DURABILITY_RETRY_DELAYS_SECONDS[
                 min(attempt, len(_PROCESS_DURABILITY_RETRY_DELAYS_SECONDS) - 1)
@@ -4843,26 +5431,18 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                 pending_core_input is not None
                 and not pending_core_input.completed.done()
             ):
-                try:
-                    with self._store.use_journal_reservation(
-                        pending_core_input.reservation_owner
-                    ):
-                        await self._persist_core_transition(
-                            pending_core_input.payload,
-                            pending_core_input.transition,
-                            pending_core_input.update,
-                        )
-                except Exception:
+                if not await self._retry_pending_process_core_input_from_loop(
+                    pending_core_input
+                ):
                     failed = True
-                    logger.warning("background_process.operation_failed")
-                else:
-                    self._complete_pending_process_core_input(pending_core_input)
-                    if pending_core_input.wait_for_completion:
-                        await asyncio.sleep(0)
-                        continue
+                elif pending_core_input.wait_for_completion:
+                    await asyncio.sleep(0)
+                    continue
             if failed:
                 attempt += 1
                 continue
+            if not await self._retry_pending_process_action_acks():
+                failed = True
             for action_id, pending in tuple(
                 self._pending_process_action_results.items()
             ):
@@ -4887,6 +5467,20 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                     self._terminal_tasks.pop(process_identifier, None)
                 self._notify_work_state_changed()
             attempt = attempt + 1 if failed else 0
+
+    async def _retry_pending_process_action_acks(self) -> bool:
+        ok = True
+        for action_id, (action, event) in tuple(
+            self._pending_process_action_acks.items()
+        ):
+            try:
+                await self._acknowledge_process_result_applied(action, event)
+            except Exception:
+                ok = False
+                logger.warning("background_process.operation_failed")
+                continue
+            self._pending_process_action_acks.pop(action_id, None)
+        return ok
 
     async def _commit_retried_process_action_result(
         self, action_id: str, pending: _PendingProcessActionResult
@@ -4964,11 +5558,12 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
     ) -> None:
         if not isinstance(action, RustRuntimeBuiltinToolCallAction):
             return
-        reservation = self._process_action_reservations.pop(action.action_id, None)
+        reservation = self._process_action_reservations.get(action.action_id)
         if reservation is not None:
             _temporary, permanent, process_identifier = reservation
-            self._store.release_journal_capacity(action.action_id)
             if action.call.name == "process.start" and process_identifier is not None:
+                # Load before popping the action reservation so a transient
+                # read failure leaves both reservations intact for a retry.
                 stored = await asyncio.to_thread(self._store.load)
                 process_exists = any(
                     process.process_id == process_identifier
@@ -4981,6 +5576,9 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                 if not process_exists or notification_submitted:
                     self._process_lifetime_reservations.pop(process_identifier, None)
                     self._store.release_journal_capacity(process_identifier)
+            self._process_action_reservations.pop(action.action_id, None)
+            self._store.release_journal_capacity(action.action_id)
+        self._pending_process_action_acks.pop(action.action_id, None)
         if action.call.name != "process.start":
             self._notify_work_state_changed()
             return
@@ -5127,9 +5725,9 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                 action.action_id,
                 action.turn_id,
             )
-        if any(
-            entry.get("id") == entry_id
-            for entry in self._projector.projection.snapshot.history.entries
+        if (
+            entry_index(self._projector.projection.snapshot.history.entries, entry_id)
+            is not None
         ):
             return
         update = self._projector.apply_action_started(
@@ -5161,7 +5759,13 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         )
 
     def _asked_again_after_restart(self, action: RustAction) -> bool:
-        return _asked_again_after_restart(action) or (
+        return (
+            _asked_again_after_restart(action)
+            or (
+                isinstance(action, RustProvidedToolCallAction)
+                and self._asked_again_provided_tool(action.call.group_name)
+            )
+        ) or (
             isinstance(
                 action, RustRuntimeBuiltinToolCallAction | RustProvidedToolCallAction
             )
@@ -5184,7 +5788,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         )
 
     async def _execute_model_wait(
-        self, action: RustRuntimeBuiltinToolCallAction, *, recovering: bool
+        self, action: RustRuntimeBuiltinToolCallAction
     ) -> RustEvent:
         # The Session steers queued user input into a Turn that only waits, so
         # it learns when such a wait begins and ends.
@@ -5195,7 +5799,6 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                 action,
                 self._model_input_signal,
                 max_wait_ms=self._config.settings.tools.max_wait_ms,
-                recovering=recovering,
             )
         finally:
             self._model_wait_action_ids.discard(action.action_id)
@@ -5250,6 +5853,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             return await self._apply_core_input(command)
         finally:
             self._signal_core_input_committed()
+            self._forget_rewind_stops_the_model_took()
 
     async def _apply_core_input(self, command: RustEvent) -> RustSessionTransition:
         await self._maybe_compact_journal()
@@ -5257,11 +5861,6 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         if pending is not None:
             if pending.command == command:
                 await self._retry_pending_process_core_input_once(pending)
-                if (
-                    pending.wait_for_completion
-                    and self._pending_process_core_input is pending
-                ):
-                    self._pending_process_core_input = None
                 return pending.transition
             await self._wait_for_pending_process_core_input(pending)
             if not pending.wait_for_completion:
@@ -5272,8 +5871,6 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                 await self._record_process_notification_submitted(
                     pending.reservation_owner, pending.command.notification.id
                 )
-            elif self._pending_process_core_input is pending:
-                self._pending_process_core_input = None
         inspection = self.inspection
         payload = RustHarnessInput(
             input_id=inspection.last_input_id + 1,
@@ -5304,30 +5901,32 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         update = self._projector.apply(
             transition, observed_at=payload.determinism.time_unix_ms
         )
-        # Track the Core's just-applied transition before persisting. A last-resort
-        # compaction inside _persist_core_transition (capacity error on the
-        # projection append) folds a checkpoint that already includes this input,
-        # so it must stamp this transition as pending_transition — not the previous
-        # one. Setting it here keeps _replayed_transition matching the checkpoint.
+        # Track the Core's just-applied transition and idle-start state before
+        # persisting. A last-resort compaction inside projection journaling
+        # (capacity error on the projection append) folds a checkpoint that
+        # already includes this input, so it must stamp both post-transition
+        # pending_transition and idle_starts — not the previous ones.
         self._replayed_transition = _pending_transition_after(
             previous_transition, transition
         )
+        self._track_idle_starts(command, transition)
         if self._store.current_journal_reservation_owner is None:
-            await self._persist_plain_core_transition(
-                payload, transition, update, previous_transition
-            )
-        else:
-            persistence = asyncio.create_task(
-                self._persist_process_core_transition(
-                    command, payload, transition, update
+            # Once the Core input record lands, its projection update is
+            # journaled too, even if an interrupt cancels the Turn between them.
+            # Only the event stays cancellable: a client that does not read it
+            # must not hold the canceller.
+            emit = await finish_despite_cancellation(
+                self._persist_plain_core_transition(
+                    payload, transition, update, previous_transition
                 ),
-                name=f"process-core-durability-{payload.input_id}",
+                name=f"core-durability-{payload.input_id}",
             )
-            try:
-                await asyncio.shield(persistence)
-            except asyncio.CancelledError:
-                await persistence
-                raise
+            if emit:
+                await self._emit_projection_event(update)
+        else:
+            await self._persist_process_core_transition(
+                command, payload, transition, update
+            )
         await self._publish_core_warnings(transition)
         return transition
 
@@ -5362,12 +5961,17 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                     },
                 )
 
-    async def _persist_core_transition(
+    async def _journal_core_transition(
         self,
         payload: RustHarnessInput,
         transition: RustSessionTransition,
         update: ProjectionUpdate,
-    ) -> None:
+    ) -> bool:
+        """Journal the Core input, then its projection update.
+
+        Returns whether the update's event is still to be emitted, which the
+        caller does outside the durable boundary.
+        """
         await asyncio.to_thread(
             self._store.record_core_input,
             payload,
@@ -5377,7 +5981,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             self._config.plugins,
             self._config.system_instructions,
         )
-        await self._record_projection_update(update)
+        return await self._journal_projection_update(update)
 
     async def _persist_plain_core_transition(
         self,
@@ -5385,7 +5989,12 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         transition: RustSessionTransition,
         update: ProjectionUpdate,
         previous_transition: RustSessionTransition | None,
-    ) -> None:
+    ) -> bool:
+        """Journal the Core input, then its projection update.
+
+        Returns whether the update's event is still to be emitted, which the
+        caller does outside the durable part.
+        """
         try:
             await asyncio.to_thread(
                 self._store.record_core_input,
@@ -5406,7 +6015,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                 self._discard_undurable_core_input, previous_transition
             )
             raise
-        await self._record_projection_update(update)
+        return await self._journal_projection_update(update)
 
     def _discard_undurable_core_input(
         self, previous_transition: RustSessionTransition | None
@@ -5414,7 +6023,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         # Synchronous and off the loop, like _rewrite_plugins_sync: a cancelled awaiter
         # must not observe a Runtime holding a Core it has already retired.
         stored = self._store.load()
-        replacement, _transitions = stored.restore_core_with_transitions(self._config)
+        replacement, transitions = stored.restore_core_with_transitions(self._config)
         previous = self._core
         self._core = replacement
         previous.close()
@@ -5425,6 +6034,9 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         # settle it.
         self._projector = SessionProjector(stored.projection_state, self._facts)
         self._replayed_transition = previous_transition
+        self._idle_starts, self._automatic_turn_id = _replay_idle_starts(
+            stored, transitions, holds_after_stop=self._holds_after_stop
+        )
         self._model_input_resync_required = True
         logger.warning(
             "Unified session discarded a Core input that never reached the journal",
@@ -5444,62 +6056,148 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         transition: RustSessionTransition,
         update: ProjectionUpdate,
     ) -> None:
-        failure: Exception | None = None
-        try:
-            await self._persist_core_transition(payload, transition, update)
-            return
-        except Exception as error:
-            failure = error
-            logger.warning("background_process.operation_failed")
         owner = self._store.current_journal_reservation_owner
         if owner is None:
             raise RuntimeError("process Core input has no journal reservation")
-        pending = _PendingProcessCoreInput(
-            command=command,
-            payload=payload,
-            transition=transition,
-            update=update,
-            reservation_owner=owner,
-            wait_for_completion=not isinstance(command, RustNotificationEvent),
-            completed=asyncio.get_running_loop().create_future(),
+
+        async def _attempt_initial_write() -> tuple[
+            bool, _PendingProcessCoreInput | None, Exception | None
+        ]:
+            # Park the pending entry and arm the retry loop inside the
+            # shielded work: if the caller is cancelled during a failing store
+            # write, finish_despite_cancellation raises CancelledError, and
+            # Core has already advanced past this input so it must not be lost.
+            try:
+                with self._store.use_journal_reservation(owner):
+                    emit = await self._journal_core_transition(
+                        payload, transition, update
+                    )
+            except Exception as error:
+                logger.warning("background_process.operation_failed")
+                pending = _PendingProcessCoreInput(
+                    command=command,
+                    payload=payload,
+                    transition=transition,
+                    update=update,
+                    reservation_owner=owner,
+                    wait_for_completion=not isinstance(command, RustNotificationEvent),
+                    completed=asyncio.get_running_loop().create_future(),
+                )
+                if self._pending_process_core_input is not None:
+                    raise RuntimeError(
+                        "another process Core input is awaiting durability"
+                    ) from error
+                self._pending_process_core_input = pending
+                self._ensure_terminal_retry(immediate=pending.wait_for_completion)
+                return False, pending, error
+            return emit, None, None
+
+        emit, pending, failure = await finish_despite_cancellation(
+            _attempt_initial_write(), name=f"process-core-durability-{payload.input_id}"
         )
-        if self._pending_process_core_input is not None:
-            raise RuntimeError("another process Core input is awaiting durability")
-        self._pending_process_core_input = pending
-        self._ensure_terminal_retry(immediate=pending.wait_for_completion)
+        if pending is None:
+            if emit:
+                await self._emit_projection_event(update)
+            return
         if not pending.wait_for_completion:
             if failure is None:
                 raise RuntimeError("missing process Core persistence failure")
             raise failure
+        # ``_complete_pending_process_core_input`` clears
+        # ``_pending_process_core_input`` for ``wait_for_completion=True``
+        # inputs (not terminal-notification inputs, which clear when
+        # acknowledged) before the retry loop finishes, so a cancelled caller
+        # never leaves ``close`` spinning on an already-completed pending entry.
         await self._wait_for_pending_process_core_input(pending)
-        if self._pending_process_core_input is pending:
-            self._pending_process_core_input = None
+
+    async def _commit_pending_process_core_input(
+        self, pending: _PendingProcessCoreInput, *, reraise: bool
+    ) -> bool | None:
+        """Persist one pending process Core input and complete its bookkeeping.
+
+        Runs the write, any handed-off action acknowledgment, and pending
+        completion inside ``finish_despite_cancellation`` so cancellation
+        cannot leave waiters stuck or reservations leaked. Returns whether the
+        projection event is still to be emitted, or ``None`` when ``reraise``
+        is False and the write failed.
+        """
+
+        async def _attempt() -> bool | None:
+            try:
+                current = self._pending_process_core_input
+                active = (
+                    current
+                    if current is not None and current.completed is pending.completed
+                    else pending
+                )
+                outcome = active.journal_outcome
+                if outcome is None:
+                    with self._store.use_journal_reservation(pending.reservation_owner):
+                        emit = await self._journal_core_transition(
+                            pending.payload, pending.transition, pending.update
+                        )
+                    # Read the latest pending entry after the write in case a
+                    # cancelled drive attached ``acknowledge_action`` while the
+                    # write ran, and record ``journal_outcome`` before the ack
+                    # so an ack-only retry skips re-journaling (see
+                    # ``_JournaledProcessCoreInput``).
+                    outcome = _JournaledProcessCoreInput(emit_event=emit)
+                    current = self._pending_process_core_input
+                    if current is not None and current.completed is pending.completed:
+                        active = replace(current, journal_outcome=outcome)
+                        self._pending_process_core_input = active
+                    else:
+                        active = replace(active, journal_outcome=outcome)
+                if active.acknowledge_action is not None:
+                    await self._acknowledge_process_result_applied(
+                        *active.acknowledge_action
+                    )
+            except Exception:
+                logger.warning("background_process.operation_failed")
+                if reraise:
+                    self._ensure_terminal_retry(immediate=False)
+                    raise
+                return None
+            self._complete_pending_process_core_input(pending)
+            return outcome.emit_event
+
+        return await finish_despite_cancellation(
+            _attempt(), name=f"process-core-durability-retry-{pending.payload.input_id}"
+        )
+
+    async def _retry_pending_process_core_input_from_loop(
+        self, pending: _PendingProcessCoreInput
+    ) -> bool:
+        emit = await self._commit_pending_process_core_input(pending, reraise=False)
+        if emit is None:
+            return False
+        if emit:
+            try:
+                await self._emit_projection_event(pending.update)
+            except Exception:
+                logger.exception(
+                    "Failed to emit a committed process projection event",
+                    extra={"session_id": self._store.session_id},
+                )
+        return True
 
     async def _retry_pending_process_core_input_once(
         self, pending: _PendingProcessCoreInput
     ) -> None:
         if pending.completed.done():
             return
-        try:
-            with self._store.use_journal_reservation(pending.reservation_owner):
-                await self._persist_core_transition(
-                    pending.payload, pending.transition, pending.update
-                )
-        except Exception:
-            logger.warning("background_process.operation_failed")
-            self._ensure_terminal_retry(immediate=False)
-            raise
-        self._complete_pending_process_core_input(pending)
+        emit = await self._commit_pending_process_core_input(pending, reraise=True)
+        if emit:
+            await self._emit_projection_event(pending.update)
 
     async def _wait_for_pending_process_core_input(
         self, pending: _PendingProcessCoreInput
     ) -> None:
         self._ensure_terminal_retry(immediate=True)
-        try:
-            await asyncio.shield(pending.completed)
-        except asyncio.CancelledError:
-            await pending.completed
-            raise
+        # ``pending.completed`` is shared by every waiter on this input, so it
+        # must stay shielded: cancelling one waiter (even twice) must never
+        # cancel the shared future for the other waiters.
+        await asyncio.shield(pending.completed)
 
     def _complete_pending_process_core_input(
         self, pending: _PendingProcessCoreInput
@@ -5509,18 +6207,39 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         )
         if not pending.completed.done():
             pending.completed.set_result(None)
+        current = self._pending_process_core_input
+        if (
+            pending.wait_for_completion
+            and current is not None
+            and current.completed is pending.completed
+        ):
+            self._pending_process_core_input = None
 
     async def _record_projection_update(self, update: ProjectionUpdate) -> None:
+        journal: Awaitable[bool] = self._journal_projection_update(update)
+        if update.delta is not None:
+            # The projector has already advanced past ``update``: a canceller
+            # that abandoned the write would leave it out of the journal while
+            # the next delta is diffed from it, and the saved history would
+            # lose its entries. The event stays cancellable.
+            journal = finish_despite_cancellation(
+                journal, name=f"projection-journal-{self._store.session_id}"
+            )
+        if await journal:
+            await self._emit_projection_event(update)
+
+    async def _journal_projection_update(self, update: ProjectionUpdate) -> bool:
+        """Journal ``update`` and make it the published view.
+
+        Returns whether its event is still to be emitted: False when the store
+        already held this advance. The caller finishes it despite cancellation.
+        """
         delta = update.delta
         if delta is None:
             # In-memory advance: no journal write, and no store read to decide
             # on one. Both are per-fragment costs on the live provider stream.
             self._published = update.projection
-            if self._event_sink is not None:
-                emitted = self._event_sink(update.event)
-                if isinstance(emitted, Awaitable):
-                    await emitted
-            return
+            return True
         effective = (await asyncio.to_thread(self._store.load)).projection_state
         if effective.watermark >= update.projection.watermark:
             if (
@@ -5530,7 +6249,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                 raise RuntimeError("conflicting public projection persistence retry")
             self._projector = self._projector.rebased(effective)
             self._published = self._projector.projection
-            return
+            return False
         await self._advance_projection(
             update.projection.watermark,
             delta,
@@ -5538,6 +6257,9 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             update.session_api,
         )
         self._published = update.projection
+        return True
+
+    async def _emit_projection_event(self, update: ProjectionUpdate) -> None:
         if self._event_sink is not None:
             emitted = self._event_sink(update.event)
             if isinstance(emitted, Awaitable):
@@ -5549,16 +6271,59 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         delta: ProjectionDelta,
         snapshot: PublicSessionState,
         session_api: SessionApiFactsV1 | None = None,
+        *,
+        before: ProjectionStateV1 | None = None,
     ) -> None:
-        persistence = asyncio.create_task(
-            self._advance_projection_durably(watermark, delta, snapshot, session_api),
-            name=f"projection-persistence-{self._store.session_id}",
-        )
+        """Journal ``delta``. When the write fails, the next delta describes the
+        change from what the journal still holds.
+
+        A caller that applies the input again after a failure passes ``before``,
+        the projection before that input: the projector then drops the input,
+        so applying it again does not count it twice.
+        """
         try:
-            await asyncio.shield(persistence)
-        except asyncio.CancelledError:
-            await persistence
+            await self._write_projection(watermark, delta, snapshot, session_api)
+        except Exception as write_error:
+            try:
+                stored = (await asyncio.to_thread(self._store.load)).projection_state
+            except Exception as reload_error:
+                # The write error is what the caller must see; a store that
+                # cannot be read either is reported alongside it.
+                write_error.add_note(
+                    f"Reloading the session store after the failed write also "
+                    f"failed: {reload_error!r}"
+                )
+                logger.exception(
+                    "Failed to reload the session store after a projection write failed",
+                    extra={"session_id": self._store.session_id},
+                )
+                self._journaled_projection_unknown = True
+                if before is not None:
+                    self._projector = self._projector.rebased(before)
+            else:
+                self._journaled_projection_unknown = False
+                if before is not None:
+                    self._projector = self._projector.rebased(stored)
+                else:
+                    self._projector.reset_journaled_snapshot(stored.snapshot)
             raise
+
+    async def _write_projection(
+        self,
+        watermark: int,
+        delta: ProjectionDelta,
+        snapshot: PublicSessionState,
+        session_api: SessionApiFactsV1 | None,
+    ) -> None:
+        if self._journaled_projection_unknown:
+            # ``delta`` was computed against a snapshot the journal may not
+            # hold; describe the change from what it does hold instead. A
+            # store that still cannot be read raises here, before any write.
+            stored = (await asyncio.to_thread(self._store.load)).projection_state
+            self._projector.reset_journaled_snapshot(stored.snapshot)
+            delta = compute_projection_delta(stored.snapshot, snapshot)
+            self._journaled_projection_unknown = False
+        await self._advance_projection_durably(watermark, delta, snapshot, session_api)
 
     async def _advance_projection_durably(
         self,
@@ -5653,15 +6418,20 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             if replayed.sequence > projected_sequence
         )
         for replayed in pending:
+            before = self._projector.projection
             update = self._projector.apply(
                 replayed.transition, observed_at=replayed.observed_at
             )
             if update.delta is not None:
-                await self._advance_projection(
-                    update.projection.watermark,
-                    update.delta,
-                    update.journaled_snapshot,
-                    update.session_api,
+                await finish_despite_cancellation(
+                    self._advance_projection(
+                        update.projection.watermark,
+                        update.delta,
+                        update.journaled_snapshot,
+                        update.session_api,
+                        before=before,
+                    ),
+                    name=f"projection-catch-up-{self._store.session_id}",
                 )
         # Replayed inputs were announced before the restart, if at all; they
         # have no events of their own to wait for.
@@ -5714,15 +6484,10 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         holding the Core while ``close`` retires it, and the Core rejects the
         second borrow. The canceller waits for a fold already under way instead.
         """
-        compaction = asyncio.create_task(
+        return await finish_despite_cancellation(
             asyncio.to_thread(self._compact_store_sync, allow_recoverable),
             name=f"journal-fold-{self._store.session_id}",
         )
-        try:
-            return await asyncio.shield(compaction)
-        except asyncio.CancelledError:
-            await compaction
-            raise
 
     def _compact_store_sync(self, allow_recoverable: bool = False) -> bool:
         started = time.perf_counter()
@@ -5813,6 +6578,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                         "snapshot_sequence": sequence,
                         "plugin_lock": plugin_lock,
                         "core_last_input_id": core_last_input_id,
+                        "idle_starts": self._idle_starts,
                         "core_capabilities": config.capabilities,
                         "core_settings": config.settings,
                         "core_plugins": list(config.plugins),
@@ -5937,7 +6703,9 @@ def _check_context_moves_to_model(
             by_alias=True, exclude_none=False
         ),
         core.checkpoint(),
-        moved_from_json=replayed.model_dump_json(by_alias=True, exclude_none=False),
+        moved_from_json=replayed.settings.context.model_dump_json(
+            by_alias=True, exclude_none=True
+        ),
     ).close()
 
 
@@ -6029,6 +6797,102 @@ def build_terminal_notification(
         ),
         level=cast(Literal["info", "warning", "error"], level),
         message=message,
+    )
+
+
+async def read_finished_process_output(
+    session_root: Path, request: BackgroundProcessOutputRead
+) -> BackgroundProcessOutputResult:
+    """A page of a finished process's saved output, read from its Session's store.
+
+    Needs no live Runtime, so a Session that is not loaded still serves the
+    output of its finished processes. Output that was never saved, as for a
+    process that failed to start, or that cannot be trusted is unavailable.
+    """
+    try:
+        output = await asyncio.to_thread(
+            ProcessOutputStore.recover, session_root, request.process_id
+        )
+    except (FileNotFoundError, ValueError):
+        return BackgroundProcessOutputUnavailable(process_id=request.process_id)
+    except OSError as error:
+        raise _output_io_error(request.process_id) from error
+    try:
+        page = await asyncio.to_thread(
+            output.read,
+            from_end=request.from_end,
+            cursor=request.cursor,
+            max_bytes=request.max_bytes,
+        )
+    except OutputUnavailableError:
+        return BackgroundProcessOutputUnavailable(process_id=request.process_id)
+    except InvalidCursorError as error:
+        raise _invalid_cursor_error(request.process_id, error) from error
+    except OSError as error:
+        raise _output_io_error(request.process_id) from error
+    return _output_available(request.process_id, page, is_final=True)
+
+
+def _output_available(
+    process_id: str, page: OutputPage, *, is_final: bool
+) -> BackgroundProcessOutputAvailable:
+    return BackgroundProcessOutputAvailable(
+        process_id=process_id,
+        output_base64=base64.b64encode(page.output).decode("ascii"),
+        output_start_cursor=page.output_start_cursor,
+        next_cursor=page.next_cursor,
+        bytes_available=page.bytes_available,
+        has_more=page.has_more,
+        truncated_before=page.truncated_before,
+        is_final=is_final,
+    )
+
+
+def _invalid_cursor_error(
+    process_id: str, error: InvalidCursorError
+) -> HarnessSessionError:
+    return HarnessSessionError(
+        "invalid_cursor",
+        "Cursor is outside retained process output",
+        details={
+            "process_id": process_id,
+            "cursor": error.cursor,
+            "output_start_cursor": error.output_start_cursor,
+            "bytes_available": error.bytes_available,
+        },
+    )
+
+
+def _output_io_error(process_id: str) -> HarnessSessionError:
+    return HarnessSessionError(
+        "process_io_failed",
+        "Background process output could not be read",
+        details={"process_id": process_id},
+    )
+
+
+def build_rewind_stop_notification(
+    process: ManagedProcessV1,
+) -> RustHarnessNotification:
+    """Tell the model that a rewind stopped a process its kept history started.
+
+    A rewind replaces the context the process's terminal notification was
+    waiting in, and the new timeline no longer tracks the process. The model
+    still sees the start, so this notification closes it. It has its own ID: its
+    message differs from the terminal notification's, and a notification ID
+    names one payload.
+    """
+    terminal = build_terminal_notification(process)
+    return RustHarnessNotification(
+        id=f"background-process:{process.process_id}:rewind",
+        source=terminal.source,
+        level=terminal.level,
+        message=(
+            f"Background process {process.process_id} was stopped when the"
+            " conversation was rewound. Start it again if you still need it."
+            if process.status == "stopped"
+            else terminal.message
+        ),
     )
 
 
@@ -6173,6 +7037,27 @@ def _configuration_reconfigure_params(
     }
 
 
+def _context_measurement_changed(
+    previous: RustContextSettings, current: RustContextSettings
+) -> bool:
+    """Whether a move between these settings changes the model facts, the
+    compaction model's window or the image delivery, the change after which
+    Core drops its context measurement.
+    """
+    return (
+        previous.model_facts != current.model_facts
+        or previous.compaction_model_window != current.compaction_model_window
+        or _image_delivery(previous) != _image_delivery(current)
+    )
+
+
+def _image_delivery(context: RustContextSettings) -> tuple[bool, bool]:
+    """Whether the agent model and the compaction model each read images."""
+    compaction = context.compaction_model_input_modalities
+    agent_images = "image" in context.model_facts.input_modalities
+    return (agent_images, agent_images if compaction is None else "image" in compaction)
+
+
 def _settings_reconfigure_params(settings: RustHarnessSettings) -> dict[str, JsonValue]:
     return {
         "settings": cast(
@@ -6304,10 +7189,14 @@ def _sent_again_on_recovery(durable: RuntimeActionV1) -> bool:
 
 
 def _asked_again_on_recovery(
-    durable: RuntimeActionV1, runtime_state: RuntimeStateV3
+    durable: RuntimeActionV1,
+    runtime_state: RuntimeStateV3,
+    *,
+    provided_tool: Callable[[str], bool],
 ) -> bool:
-    """A model call, a question, or a tool waiting on its approval, that a stop
-    or a crash left without a result.
+    """A model call, a question, a provided tool call ``provided_tool`` names by
+    its group, or a tool waiting on its approval, that a stop or a crash left
+    without a result.
     """
     if durable.state not in {"pending", "running"}:
         return False
@@ -6316,6 +7205,14 @@ def _asked_again_on_recovery(
     request = durable.request
     if not isinstance(request, dict):
         return False
+    call = request.get("call")
+    if (
+        request.get("type") == "provided_tool_call"
+        and isinstance(call, dict)
+        and isinstance(group_name := call.get("group_name"), str)
+        and provided_tool(group_name)
+    ):
+        return True
     call_id = request.get("call_id")
     return (
         isinstance(call_id, str)
@@ -6354,11 +7251,29 @@ def _pending_approval_callback(
 _CARRIED_ON_BY_RECOVERY = frozenset({"idempotent_retry", "reconcile", "redeliver"})
 
 
+def _is_model_wait(action: RustAction) -> TypeGuard[RustRuntimeBuiltinToolCallAction]:
+    return (
+        isinstance(action, RustRuntimeBuiltinToolCallAction)
+        and action.call.name == "self.wait"
+    )
+
+
+def _is_pending_model_wait(pending: RustPendingAction) -> bool:
+    return (
+        isinstance(pending, RustPendingRuntimeBuiltinToolCallAction)
+        and pending.name == "self.wait"
+    )
+
+
 def _asked_again_after_restart(action: RustAction) -> bool:
     return isinstance(action, RustLLMCallAction) or (
         isinstance(action, RustProvidedToolCallAction)
         and _is_user_question(action.call.group_name, action.call.tool_name)
     )
+
+
+def _never(_group_name: str) -> bool:
+    return False
 
 
 def _requests_user_question(request: JsonValue) -> bool:
@@ -6370,8 +7285,12 @@ def _requests_user_question(request: JsonValue) -> bool:
     )
 
 
+USER_QUESTION_GROUP = "ui"
+USER_QUESTION_TOOL = "ask_user_question"
+
+
 def _is_user_question(group_name: object, tool_name: object) -> bool:
-    return group_name == "ui" and tool_name == "ask_user_question"
+    return group_name == USER_QUESTION_GROUP and tool_name == USER_QUESTION_TOOL
 
 
 # The random part ``_unique_callback_id`` appends to a callback ID.
@@ -6393,12 +7312,8 @@ def _recovery_mode(action: RustAction) -> RecoveryMode:
         return "reconcile"
     if kind == "filesystem":
         return "idempotent_retry"
-    if (
-        isinstance(action, RustRuntimeBuiltinToolCallAction)
-        and action.call.name == "self.wait"
-    ):
-        # Recovery answers a standalone wait from the current Session state
-        # instead of waiting again.
+    if _is_model_wait(action):
+        # Recovery waits on until the wait's own deadline.
         return "reconcile"
     return "fail"
 
@@ -6471,6 +7386,110 @@ def _failed_action_event(action: RustAction, reason: str | Exception) -> RustEve
     if isinstance(action, RustFilesystemAction):
         return RustFilesystemFailedEvent(action_id=action.action_id, error=error)
     raise TypeError(f"Unsupported action type: {type(action).__name__}")
+
+
+@dataclass(frozen=True, slots=True)
+class _IdleStartsUpdate:
+    idle_starts: IdleStartsV1
+    automatic_turn_id: str | None
+    turn_started: bool = False
+    reset: bool = False
+
+
+def _replay_idle_starts(
+    stored: StoredSession,
+    transitions: Sequence[RustSessionTransition],
+    *,
+    holds_after_stop: bool,
+) -> tuple[IdleStartsV1, str | None]:
+    """Reconstruct ``IdleStartsV1`` and active automatic turn ID from a generation and journal."""
+    idle_starts = stored.runtime_state.idle_starts
+    pending = stored.runtime_state.pending_transition
+    automatic_turn_id = (
+        pending.turn.turn_id
+        if idle_starts.last_turn_automatic
+        and pending is not None
+        and isinstance(pending.turn, RustRunningTurn)
+        else None
+    )
+    records = tuple(
+        record for record in stored.journal if isinstance(record, CoreInputRecordV1)
+    )
+    for record, transition in zip(records, transitions, strict=True):
+        update = _idle_starts_after(
+            idle_starts,
+            automatic_turn_id,
+            record.payload.input.command,
+            transition,
+            holds_after_stop=holds_after_stop,
+        )
+        idle_starts = update.idle_starts
+        automatic_turn_id = update.automatic_turn_id
+    return idle_starts, automatic_turn_id
+
+
+def _idle_starts_after(
+    idle_starts: IdleStartsV1,
+    automatic_turn_id: str | None,
+    command: RustEvent,
+    transition: RustSessionTransition,
+    *,
+    holds_after_stop: bool,
+) -> _IdleStartsUpdate:
+    """Advance idle-start tracking for one accepted Core command and transition."""
+    next_idle_starts = idle_starts
+    next_automatic_turn_id = automatic_turn_id
+    turn_started = False
+    reset = False
+
+    if isinstance(command, RustContextInputEvent):
+        if command.mode == "queue":
+            turn_started = True
+            if not command.content:
+                next_automatic_turn_id = command.turn_id
+                next_idle_starts = next_idle_starts.model_copy(
+                    update={"last_turn_automatic": True}
+                )
+            else:
+                reset = True
+        elif command.mode == "steer":
+            reset = True
+    elif (
+        isinstance(command, RustUserMessageEvent | RustAgentMessageEvent)
+        and command.mode == "queue"
+    ):
+        turn_started = True
+        reset = True
+
+    for observation in transition.observations:
+        if isinstance(observation, RustTurnStartedObservation):
+            turn_started = True
+            if observation.turn_id != next_automatic_turn_id:
+                reset = True
+        elif isinstance(observation, RustTurnSteeringReceivedObservation):
+            reset = True
+
+    if reset:
+        next_automatic_turn_id = None
+        next_idle_starts = next_idle_starts.model_copy(
+            update={"last_turn_automatic": False, "held_by_interrupt": False}
+        )
+
+    if (
+        holds_after_stop
+        and isinstance(command, RustInterruptEvent)
+        and command.reason not in {_UNDRIVABLE_LEFT_TURN, "token_limit", "price_limit"}
+    ):
+        next_idle_starts = next_idle_starts.model_copy(
+            update={"held_by_interrupt": True}
+        )
+
+    return _IdleStartsUpdate(
+        idle_starts=next_idle_starts,
+        automatic_turn_id=next_automatic_turn_id,
+        turn_started=turn_started,
+        reset=reset,
+    )
 
 
 def _pending_transition_after(
@@ -6581,12 +7600,15 @@ def _sha256_request(value: JsonValue) -> str:
 
 
 __all__ = [
+    "USER_QUESTION_GROUP",
+    "USER_QUESTION_TOOL",
     "ActionExecutor",
     "ActionRecoverer",
     "DurableCommandResult",
     "DurableSessionRuntime",
     "EventSink",
     "action_from_recovery_state",
+    "build_rewind_stop_notification",
     "build_terminal_notification",
 ]
 

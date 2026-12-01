@@ -475,19 +475,13 @@ def test_glibc_floor_is_the_newest_symbol_version(
     assert backend._glibc_floor(binary) == floor
 
 
-ALSA_PROBE = ["pkg-config", "--exists", "alsa"]
-PKGCONF_PROBE = ["pkgconf", "--exists", "alsa"]
-
-
 def _stage_rust_cli_commands(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     *,
     platform: str,
     flags: str,
-    probes: dict[str, int],
     build_target: str | None = None,
-    pkg_config: str | None = None,
     maturin_args: str | None = None,
 ) -> list[list[str]]:
     backend = _load_backend(monkeypatch)
@@ -502,10 +496,6 @@ def _stage_rust_cli_commands(
         command: list[str], **_kwargs: object
     ) -> subprocess.CompletedProcess[bytes]:
         commands.append(command)
-        if command[0] != "cargo":
-            if command[0] not in probes:
-                raise FileNotFoundError(command[0])
-            return subprocess.CompletedProcess(command, probes[command[0]])
         triple = backend._cargo_target_triple(command) or build_target
         built = (target / triple if triple else target) / "release" / backend._TUI_NAME
         built.parent.mkdir(parents=True)
@@ -523,10 +513,6 @@ def _stage_rust_cli_commands(
         monkeypatch.delenv("CARGO_BUILD_TARGET", raising=False)
     else:
         monkeypatch.setenv("CARGO_BUILD_TARGET", build_target)
-    if pkg_config is None:
-        monkeypatch.delenv("PKG_CONFIG", raising=False)
-    else:
-        monkeypatch.setenv("PKG_CONFIG", pkg_config)
     if maturin_args is None:
         monkeypatch.delenv("MATURIN_PEP517_ARGS", raising=False)
     else:
@@ -540,197 +526,60 @@ def _stage_rust_cli_commands(
     return commands
 
 
-def _assert_voice_disabled_warning(capsys: pytest.CaptureFixture[str]) -> None:
-    _assert_voice_disabled_warning_text(capsys.readouterr().err)
-
-
-def _assert_voice_disabled_warning_text(warning: str) -> None:
-    assert "without voice mode" in warning
-    assert "libasound2-dev" in warning
-    assert "alsa-lib-devel" in warning
-
-
-@pytest.mark.parametrize("flags", ["", "--jobs 2", "--frozen"])
-def test_linux_build_without_alsa_disables_voice_and_warns(
+@pytest.mark.parametrize(
+    ("platform", "maturin_args", "build_target"),
+    [
+        ("linux", None, None),
+        ("linux", "--locked --compatibility manylinux_2_28 --zig", None),
+        ("linux", None, "aarch64-unknown-linux-gnu"),
+        ("darwin", None, None),
+        ("win32", None, None),
+    ],
+)
+def test_rust_cli_build_keeps_voice(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
-    flags: str,
+    platform: str,
+    maturin_args: str | None,
+    build_target: str | None,
 ) -> None:
-    commands = _stage_rust_cli_commands(
-        monkeypatch, tmp_path, platform="linux", flags=flags, probes={"pkg-config": 1}
-    )
-
-    probe, cargo = commands
-    assert probe == ALSA_PROBE
-    assert cargo[0] == "cargo"
-    assert cargo[-1] == "--no-default-features"
-    assert cargo[len(cargo) - 1 - len(flags.split()) : -1] == flags.split()
-    _assert_voice_disabled_warning(capsys)
-
-
-def test_linux_build_without_pkg_config_or_pkgconf_disables_voice(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    commands = _stage_rust_cli_commands(
-        monkeypatch, tmp_path, platform="linux", flags="", probes={}
-    )
-
-    *probes, cargo = commands
-    assert probes == [ALSA_PROBE, PKGCONF_PROBE]
-    assert cargo[-1] == "--no-default-features"
-    _assert_voice_disabled_warning(capsys)
-
-
-def test_linux_build_falls_back_to_pkgconf(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    commands = _stage_rust_cli_commands(
-        monkeypatch, tmp_path, platform="linux", flags="", probes={"pkgconf": 0}
-    )
-
-    *probes, cargo = commands
-    assert probes == [ALSA_PROBE, PKGCONF_PROBE]
-    assert "--no-default-features" not in cargo
-    assert capsys.readouterr().err == ""
-
-
-def test_linux_build_probes_alsa_with_pkg_config_override_only(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    override = "/opt/cross/bin/pkg-config"
-    commands = _stage_rust_cli_commands(
-        monkeypatch,
-        tmp_path,
-        platform="linux",
-        flags="",
-        probes={override: 1, "pkg-config": 0, "pkgconf": 0},
-        pkg_config=override,
-    )
-
-    probe, cargo = commands
-    assert probe == [override, "--exists", "alsa"]
-    assert cargo[-1] == "--no-default-features"
-    _assert_voice_disabled_warning(capsys)
-
-
-def test_linux_build_with_alsa_keeps_voice(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    commands = _stage_rust_cli_commands(
-        monkeypatch,
-        tmp_path,
-        platform="linux",
-        flags="--jobs 2",
-        probes={"pkg-config": 0},
-    )
-
-    probe, cargo = commands
-    assert probe == ALSA_PROBE
-    assert cargo[-2:] == ["--jobs", "2"]
-    assert "--no-default-features" not in cargo
-    assert capsys.readouterr().err == ""
-
-
-@pytest.mark.parametrize("probes", [{"pkg-config": 0}, {"pkg-config": 1}])
-def test_portable_linux_build_disables_voice_and_names_the_opt_ins(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    probes: dict[str, int],
-) -> None:
-    """*Prepare*: A manylinux wheel build from a checkout (zig) on x86_64 Linux,
-    with no Cargo features chosen, with and without ALSA development files.
+    """*Prepare*: vibe-rs builds on each platform, including the portable Linux
+    wheel linked with zig, with no Cargo features chosen.
     *Do*: Stage vibe-rs.
-    *Assert*: vibe-rs is built without voice for the zig target, because zig
-    cannot link the host's libasound for the wheel's older glibc, and the
-    warning names the opt-ins: a wheel for this machine only, or Cargo flags.
+    *Assert*: The build keeps the default `voice` feature without probing for
+    system audio packages: miniaudio needs none to build.
     """
     # Prepare / Do
     commands = _stage_rust_cli_commands(
         monkeypatch,
         tmp_path,
-        platform="linux",
-        flags="",
-        probes=probes,
-        maturin_args="--locked --compatibility manylinux_2_28 --zig",
+        platform=platform,
+        flags="--jobs 2",
+        build_target=build_target,
+        maturin_args=maturin_args,
     )
 
     # Assert
     [cargo] = commands
-    assert cargo[-3:] == [
-        "--no-default-features",
-        "--target",
-        "x86_64-unknown-linux-gnu",
-    ]
-    warning = capsys.readouterr().err
-    assert warning.count("without voice mode") == 1
-    assert "glibc 2.28 and later" in warning
-    assert 'MATURIN_PEP517_ARGS="--compatibility linux"' in warning
-    assert "CARGO_BUILD_FLAGS" in warning
-    _assert_voice_disabled_warning_text(warning)
+    assert cargo[0] == "cargo"
+    assert "--no-default-features" not in cargo
+    assert ["--jobs", "2"] == cargo[cargo.index("--jobs") : cargo.index("--jobs") + 2]
+    assert capsys.readouterr().err == ""
 
 
 @pytest.mark.parametrize(
-    "flags",
-    [
-        "--features voice",
-        "--features=voice",
-        "-F voice",
-        "-Fvoice",
-        "--all-features",
-        "--no-default-features",
-    ],
+    "flags", ["--features voice", "-Fvoice", "--all-features", "--no-default-features"]
 )
-def test_linux_build_respects_explicit_cargo_features(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    flags: str,
+def test_rust_cli_build_passes_explicit_cargo_features_through(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flags: str
 ) -> None:
     commands = _stage_rust_cli_commands(
-        monkeypatch, tmp_path, platform="linux", flags=flags, probes={"pkg-config": 1}
+        monkeypatch, tmp_path, platform="linux", flags=flags
     )
 
     [cargo] = commands
     assert cargo[-len(flags.split()) :] == flags.split()
-    assert cargo.count("--no-default-features") == flags.count("--no-default-features")
-    assert capsys.readouterr().err == ""
-
-
-@pytest.mark.parametrize(
-    ("platform", "flags", "build_target"),
-    [
-        ("darwin", "", None),
-        ("win32", "", None),
-        ("linux", "--target x86_64-apple-darwin", None),
-        ("linux", "", "x86_64-pc-windows-msvc"),
-        ("linux", "--target aarch64-linux-android", None),
-        ("linux", "--target aarch64-unknown-linux-gnu", None),
-        ("linux", "", "x86_64-unknown-linux-gnu"),
-        ("darwin", "--target=aarch64-unknown-linux-gnu", None),
-    ],
-)
-def test_non_native_linux_build_keeps_voice_without_probing_alsa(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    platform: str,
-    flags: str,
-    build_target: str | None,
-) -> None:
-    commands = _stage_rust_cli_commands(
-        monkeypatch,
-        tmp_path,
-        platform=platform,
-        flags=flags,
-        probes={"pkg-config": 1},
-        build_target=build_target,
-    )
-
-    [cargo] = commands
-    assert "--no-default-features" not in cargo
-    assert capsys.readouterr().err == ""
 
 
 def test_stage_rust_cli_skip_preserves_existing_binary(

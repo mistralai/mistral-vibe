@@ -928,6 +928,37 @@ async def test_an_expired_token_refreshes_at_the_advertised_off_host_endpoint(
 
 
 @pytest.mark.asyncio
+async def test_a_background_refresh_never_saves_a_client_registration(
+    off_host_oauth: respx.MockRouter,
+) -> None:
+    # Prepare: another session is mid-login, so no client registration is stored yet.
+    service = MCPAuthenticationService()
+    server = _off_host_server()
+    await service.bind_catalog([server])
+    with patch("vibe.core.auth.mcp_oauth.time.time", return_value=1000):
+        await KeyringTokenStorage(alias=server.name).set_tokens(
+            OAuthToken(access_token="old", expires_in=60, refresh_token="refresh")
+        )
+    await Fingerprint.compute(server).save(server.name)
+    off_host_oauth.get("https://mcp.example.test/mcp").respond(401)
+    register = off_host_oauth.post("https://mcp.example.test/register").respond(
+        201,
+        json={
+            "client_id": "orphan",
+            "redirect_uris": ["http://127.0.0.1:8765/callback"],
+        },
+    )
+
+    # Do
+    result = await service.resolve(service.reference_for(server))
+
+    # Assert
+    assert isinstance(result, MCPAuthorizationRequired)
+    assert register.called
+    assert await KeyringTokenStorage(alias=server.name).get_client_info() is None
+
+
+@pytest.mark.asyncio
 async def test_metadata_naming_another_issuer_never_receives_the_refresh_token(
     off_host_oauth: respx.MockRouter,
 ) -> None:

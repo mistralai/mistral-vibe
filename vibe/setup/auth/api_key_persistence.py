@@ -18,11 +18,16 @@ from vibe.core.config import (
 from vibe.core.config.default_orchestrator import build_default_orchestrator
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.paths import GLOBAL_ENV_FILE
+from vibe.core.platform_auth import ApiKeyPlatformCredentialProvider
 from vibe.core.telemetry.send import TelemetryClient
 from vibe.core.telemetry.types import LaunchContext
 from vibe.core.types import Backend
 from vibe.core.utils.concurrency import run_sync
 from vibe.observability.logging import logger
+from vibe.setup.auth._auth_mechanism import (
+    AuthMechanism,
+    write_persisted_auth_mechanism,
+)
 from vibe.utils.keyring import delete_api_key_from_keyring, set_api_key_in_keyring
 from vibe.utils.platform import is_windows
 
@@ -250,11 +255,34 @@ def persist_api_key(
                 "Failed to remove stale plaintext API key from env file", exc_info=err
             )
     if provider.backend == Backend.MISTRAL:
+        is_first_party_mistral_key = (
+            not provider.api_key_env_var
+            or provider.api_key_env_var == "MISTRAL_API_KEY"
+        )
+        if is_first_party_mistral_key:
+            # Persist the user's explicit choice of API-key authentication for
+            # first-party Mistral so restarts and rollout-flag flips keep it.
+            # Custom-env-var gateways and third-party providers remain independent.
+            try:
+                write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+            except OSError as err:
+                logger.warning(
+                    "Could not persist API-key authentication mechanism: %s", err
+                )
         try:
             config_orchestrator = orchestrator or run_sync(build_default_orchestrator())
             telemetry = TelemetryClient(
                 config_getter=lambda: config_orchestrator.config,
                 launch_context=launch_context,
+                credentials=(
+                    (
+                        lambda env_var: ApiKeyPlatformCredentialProvider(
+                            env_var, bypass_oidc=True, mechanism_source="explicit"
+                        )
+                    )
+                    if is_first_party_mistral_key
+                    else None
+                ),
             )
             telemetry.send_onboarding_api_key_added(custom_domain=custom_domain)
         except Exception:

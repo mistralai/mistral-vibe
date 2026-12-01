@@ -36,7 +36,7 @@ pub fn turn_settled(
     let Some(entry_id) = prompt else {
         return give_up_take_back(app);
     };
-    app.session.take_back_sent = rewind(app, client, entry_id, false, true);
+    app.session.take_back_sent = rewind(app, client, entry_id, false, true, false);
     if !app.session.take_back_sent {
         give_up_take_back(app);
     }

@@ -1,6 +1,7 @@
 ---
 # client-e2e is a standalone harness; generated golden artifacts are not linted.
-exclude: ^(vibe/)?client-e2e/(?!.*\.py$)
+# vendor/ holds third-party sources kept byte-identical to upstream.
+exclude: ^(vibe/)?(client-e2e/(?!.*\.py$)|vibe/cli-rust/vendor/)
 repos:
   - repo: https://github.com/mpalmer/action-validator
     rev: 7fa61514fb806fc9afd664b909e83584aca84f78 # v0.7.0

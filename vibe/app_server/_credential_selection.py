@@ -1,20 +1,23 @@
 """Which platform credential one app-server connection authenticates with.
 
-One provider per connection, decided by who connected:
+One provider per connection, decided by who connected and bound when the
+connection initializes:
 
 - a client that resolves its own tokens (Desktop) uses them;
-- a CLI client (``cli``, ``programmatic``, ``acp``) uses the CLI's own OIDC
-  session when the flag is on;
-- otherwise the API key, as before.
+- a Desktop connection without its own credential is refused with
+  ``credential_unavailable`` — never reading the CLI keyring or an API key;
+- a CLI client (``cli``, ``programmatic``, ``acp``) binds the persisted setup
+  auth mechanism (``oidc`` or ``api_key``), falling back to the rollout flag
+  when no setup choice has been persisted yet.
 
-A Desktop connection never reads the CLI keyring, even when the CLI flag
-leaks into its environment, nor an API key: without the Desktop's own
-credential it is refused with ``credential_unavailable``.
+Once bound on a connection, rollout flag changes or another CLI's setup do not
+silently switch that connection to a different mechanism. Only an explicit
+setup action on that connection rebinds it.
 """
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, cast
 
 from vibe.app_server._connection_protocol import ClientInfo
 from vibe.core.platform_auth import (
@@ -24,18 +27,34 @@ from vibe.core.platform_auth import (
     PlatformCredentialRequired,
     PlatformCredentialResult,
     PlatformCredentialTarget,
+    TelemetryAuthMechanismSource,
+)
+from vibe.setup.auth._auth_mechanism import (
+    AuthMechanism,
+    AuthMechanismSource,
+    effective_cli_auth_mechanism,
+    resolve_cli_auth_mechanism,
 )
 from vibe.setup.auth._oidc_tenant import OidcTenantResolver
-from vibe.utils.api_keys import uses_cli_oidc_credential
 
 _CLI_ENTRYPOINTS = frozenset({"cli", "programmatic", "acp"})
 MISTRAL_API_KEY_ENV = "MISTRAL_API_KEY"
 
 
-def uses_cli_oidc(client: ClientInfo | None, api_key_env_var: str) -> bool:
-    return uses_cli_oidc_credential(api_key_env_var or MISTRAL_API_KEY_ENV) and _is_cli(
-        client
-    )
+def _is_mistral_env_var(api_key_env_var: str) -> bool:
+    return (api_key_env_var or MISTRAL_API_KEY_ENV) == MISTRAL_API_KEY_ENV
+
+
+def uses_cli_oidc(
+    client: ClientInfo | None,
+    api_key_env_var: str,
+    *,
+    mechanism: AuthMechanism | None = None,
+) -> bool:
+    if not _is_cli(client) or not _is_mistral_env_var(api_key_env_var):
+        return False
+    resolved = mechanism if mechanism is not None else effective_cli_auth_mechanism()
+    return resolved is AuthMechanism.OIDC
 
 
 def select_platform_credentials(
@@ -44,18 +63,38 @@ def select_platform_credentials(
     connection: PlatformCredentialProvider | None,
     tenants: OidcTenantResolver,
     api_key_env_var: str,
+    cli_mechanism: AuthMechanism | None = None,
+    cli_mechanism_source: AuthMechanismSource | None = None,
 ) -> PlatformCredentialProvider:
     if connection is not None:
         return connection
     if client is not None and client.entrypoint == "desktop":
         return DesktopCredentialUnavailable()
-    if uses_cli_oidc(client, api_key_env_var):
+    mechanism_source: TelemetryAuthMechanismSource | None = (
+        cast(TelemetryAuthMechanismSource, cli_mechanism_source.value)
+        if _is_cli(client)
+        and _is_mistral_env_var(api_key_env_var)
+        and cli_mechanism_source is not None
+        else None
+    )
+    if uses_cli_oidc(client, api_key_env_var, mechanism=cli_mechanism):
         from vibe.setup.auth._cli_oidc_platform_credentials import (
             CliOidcPlatformCredentialProvider,
         )
 
-        return CliOidcPlatformCredentialProvider(tenants)
-    return ApiKeyPlatformCredentialProvider(api_key_env_var, cli_oidc=_is_cli(client))
+        return CliOidcPlatformCredentialProvider(
+            tenants, mechanism_source=mechanism_source
+        )
+    # For a CLI connection bound to API-key mode, read API-key sources directly
+    # (``bypass_oidc=True``) so a rollout flag flip or another CLI's OIDC setup
+    # cannot hijack this connection. For a non-CLI connection, keep
+    # ``cli_oidc=False, bypass_oidc=False`` so it never borrows the CLI session.
+    return ApiKeyPlatformCredentialProvider(
+        api_key_env_var,
+        cli_oidc=False,
+        bypass_oidc=_is_cli(client) and cli_mechanism is AuthMechanism.API_KEY,
+        mechanism_source=mechanism_source,
+    )
 
 
 class DesktopCredentialUnavailable:
@@ -93,11 +132,19 @@ def _is_cli(client: ClientInfo | None) -> bool:
 class ConnectionCredentialSelection:
     """One connection's ``PlatformCredentialFactory``.
 
-    The CLI OIDC provider is built once per connection and kept, so the tokens
-    it saw rejected stay withheld for the connection's lifetime instead of one
-    call. An API key is still read afresh on every call, as before: a key the
-    platform refused once is tried again on a later request. The CLI flag is
-    read on every call.
+    Binds the connection's CLI authentication mechanism (``api_key`` or
+    ``oidc``) at initialization so rollout flag changes or concurrent setup
+    changes in another connection/process never silently switch this
+    connection's mechanism.
+
+    The CLI OIDC provider is built once per connection (or per explicit
+    rebind) and kept, so tokens the platform refused stay withheld for the
+    connection's lifetime instead of one call. An API-key provider is still
+    built afresh on every call, preserving operation-scoped key reads and
+    rejection behavior.
+
+    An explicit setup change on this connection calls :meth:`select_mechanism`
+    to rebind this connection deliberately without affecting other connections.
     """
 
     def __init__(
@@ -106,18 +153,80 @@ class ConnectionCredentialSelection:
         client: ClientInfo | None,
         connection: PlatformCredentialProvider | None,
         tenants: OidcTenantResolver,
+        cli_mechanism: AuthMechanism | None = None,
+        cli_mechanism_source: AuthMechanismSource | None = None,
     ) -> None:
         self._client = client
         self._connection = connection
         self._tenants = tenants
+        self._cli_mechanism: AuthMechanism | None = None
+        self._cli_mechanism_source: AuthMechanismSource | None = None
+        if connection is None and _is_cli(client):
+            if cli_mechanism is not None:
+                self._cli_mechanism = cli_mechanism
+                self._cli_mechanism_source = cli_mechanism_source
+            else:
+                resolved = resolve_cli_auth_mechanism()
+                self._cli_mechanism = resolved.mechanism
+                self._cli_mechanism_source = resolved.source
         self._cli_oidc: PlatformCredentialProvider | None = None
 
+    @property
+    def cli_mechanism(self) -> AuthMechanism | None:
+        """The CLI auth mechanism bound to this connection, if it is a CLI connection."""
+        return self._cli_mechanism
+
+    @property
+    def cli_mechanism_source(self) -> AuthMechanismSource | None:
+        """How this CLI connection's bound auth mechanism was decided, if known."""
+        return self._cli_mechanism_source
+
+    def uses_cli_oidc(self, api_key_env_var: str = MISTRAL_API_KEY_ENV) -> bool:
+        """Whether this connection uses the CLI OIDC mechanism for ``api_key_env_var``."""
+        return (
+            self._connection is None
+            and self._cli_mechanism is AuthMechanism.OIDC
+            and _is_mistral_env_var(api_key_env_var)
+        )
+
+    def select_mechanism(self, mechanism: AuthMechanism) -> AuthMechanism | None:
+        """Deliberately switch this CLI connection's bound authentication mechanism.
+
+        Desktop and non-CLI connections ignore CLI setup mechanism changes:
+        Desktop always keeps its own OIDC credential source. Returns the
+        connection's bound CLI mechanism, or ``None`` when this connection is
+        not CLI-bound.
+        """
+        if self._connection is not None or not _is_cli(self._client):
+            return None
+        if (
+            self._cli_mechanism is not mechanism
+            or self._cli_mechanism_source is not AuthMechanismSource.EXPLICIT
+        ):
+            self._cli_mechanism = mechanism
+            self._cli_mechanism_source = AuthMechanismSource.EXPLICIT
+            self._cli_oidc = None
+        return self._cli_mechanism
+
     def __call__(self, api_key_env_var: str) -> PlatformCredentialProvider:
-        if self._connection is None and uses_cli_oidc(self._client, api_key_env_var):
+        if self.uses_cli_oidc(api_key_env_var):
             if self._cli_oidc is None:
                 self._cli_oidc = self._select(api_key_env_var)
             return self._cli_oidc
         return self._select(api_key_env_var)
+
+    def invalidate_cli_oidc(self) -> None:
+        if self._cli_oidc is None:
+            self._tenants.invalidate()
+            return
+        from vibe.setup.auth._cli_oidc_platform_credentials import (
+            CliOidcPlatformCredentialProvider,
+        )
+
+        if isinstance(self._cli_oidc, CliOidcPlatformCredentialProvider):
+            self._cli_oidc.invalidate()
+        else:
+            self._tenants.invalidate()
 
     def _select(self, api_key_env_var: str) -> PlatformCredentialProvider:
         return select_platform_credentials(
@@ -125,6 +234,8 @@ class ConnectionCredentialSelection:
             connection=self._connection,
             tenants=self._tenants,
             api_key_env_var=api_key_env_var,
+            cli_mechanism=self._cli_mechanism,
+            cli_mechanism_source=self._cli_mechanism_source,
         )
 
 
@@ -133,16 +244,21 @@ def cli_process_credentials(api_key_env_var: str) -> PlatformCredentialProvider:
     which run outside any app-server connection. Each client discovers its
     tenant once, with its own resolver.
     """
+    resolved = resolve_cli_auth_mechanism()
     return select_platform_credentials(
         client=ClientInfo(name="vibe_cli_process", version="", entrypoint="cli"),
         connection=None,
         tenants=OidcTenantResolver(),
         api_key_env_var=api_key_env_var,
+        cli_mechanism=resolved.mechanism,
+        cli_mechanism_source=resolved.source,
     )
 
 
 __all__ = [
     "MISTRAL_API_KEY_ENV",
+    "AuthMechanism",
+    "AuthMechanismSource",
     "ConnectionCredentialSelection",
     "DesktopCredentialUnavailable",
     "cli_process_credentials",

@@ -7,6 +7,7 @@ use vibe_rs::program_status::{encode_report, BlockedKind, ProgramState};
 use vibe_rs::server::notification;
 use vibe_rs::terminal_notifier::{NotificationContext, TerminalNotifier};
 
+use crate::common::entries::effect;
 use crate::support::notify;
 
 fn notifier() -> TerminalNotifier {
@@ -246,10 +247,7 @@ fn shell_effect_outcome_survives_a_successful_rpc() {
         notify(
             &mut app,
             notification::HISTORY_ENTRY_ADDED,
-            json!({"entry":{
-                "id":"shell-1", "type":"effect", "state":{"status":status},
-                "detail":{"kind":"shell"}
-            }}),
+            effect("shell-1", "shell", status).wrapped(),
         );
         assert_eq!(
             vibe_rs::program_status::shell_outcome(&app, "shell-1", false),

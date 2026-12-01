@@ -51,11 +51,15 @@ pub async fn run_wizard(
     let mut redraw_tick = crate::clock::interval_real(REDRAW_INTERVAL);
     // The onboarding petit chat animates on every screen that shows it, on UI time like every animation.
     let mut chat_tick = crate::clock::interval(crate::ui::banner::petit_chat::FRAME_INTERVAL);
+    let mut copy_light = crate::clock::interval(crate::ui::copy_light::FRAME);
     let mut sign_in_rx: Option<SignInHandle> = None;
     loop {
         tokio::select! {
             biased;
-            _ = shutdown.wait() => return Ok(Close::Cancelled),
+            _ = shutdown.wait() => {
+                mouse::cleanup_overlay(app);
+                return Ok(Close::Cancelled);
+            }
             setup = async { boot_rx.as_mut().expect("armed").await }, if boot_rx.is_some() => {
                 boot_rx = None;
                 match setup {
@@ -66,8 +70,12 @@ pub async fn run_wizard(
                         state.redraw_pending = true;
                     }
                     // The loud error path: main's `?` drops the TerminalGuard, restoring the terminal.
-                    Ok(SetupBoot::Spawn(error)) => return Err(error),
+                    Ok(SetupBoot::Spawn(error)) => {
+                        mouse::cleanup_overlay(app);
+                        return Err(error);
+                    }
                     Ok(failure) => {
+                        mouse::cleanup_overlay(app);
                         super::close(wizard);
                         return Ok(Close::BootFailed(failure));
                     }
@@ -87,6 +95,15 @@ pub async fn run_wizard(
                     state.redraw_pending = true;
                 }
             }
+            _ = copy_light.tick(), if app.view.copy_light.active() => {
+                app.view.copy_light.step();
+                state.redraw_pending = true;
+                redraw_tick.reset_immediately();
+            }
+            _ = crate::clock::sleep_until(crate::ui::notice::expiry(app)) => {
+                crate::ui::notice::clear(app);
+                state.redraw_pending = true;
+            }
             // The success dwell is UI time: it runs before the next key's fence, so a scenario advances past it.
             _ = crate::clock::sleep_until(wizard.browser_sign_in.finished_at()), if wizard.open => {
                 let (_, action) = wizard.browser_sign_in.finished.take().expect("armed");
@@ -94,6 +111,7 @@ pub async fn run_wizard(
                 if let Some(close) =
                     handle_onboarding_action(wizard, &mut sign_in_rx, client, action).await
                 {
+                    mouse::cleanup_overlay(app);
                     return Ok(close);
                 }
                 state.redraw_pending = true;
@@ -101,29 +119,37 @@ pub async fn run_wizard(
             Some(event) = input.recv() => {
                 if matches!(event, Event::Resize(..)) {
                     let _ = crate::terminal::sync_pixel_reports();
+                    crate::selection::clear_region(app, crate::selection::RegionId::BottomApp);
                 }
                 if crate::replay_fence::observe(&event) {
                     state.redraw_pending = true;
                 } else if let Event::Mouse(mouse) = event {
-                    mouse::end_dropped_gesture(app, &event);
+                    let ended = mouse::end_dropped_gesture(app, &event);
                     let (mouse, row) = crate::mouse::pixels::to_cells(mouse);
-                    // The wizard ignores pointer movement entirely: a move
-                    // neither repaints nor tracks hover.
-                    if mouse.kind != crossterm::event::MouseEventKind::Moved {
-                        // The wizard runs before the app-server, so mouse
-                        // events route through the region map but dispatch
-                        // to the wizard's own client-free handlers.
+                    if mouse.kind == crossterm::event::MouseEventKind::Moved {
+                        let prev = app.view.mouse_position;
+                        let next = (!crate::mouse::pixels::past_last_row(row))
+                            .then_some((mouse.column, mouse.row));
+                        app.view.mouse_position = next;
+                        crate::pointer::sync(app);
+                        if ended || mouse::hover_changed(app, wizard, prev, next) {
+                            state.redraw_pending = true;
+                        }
+                    } else {
                         if let Some(target) = crate::mouse::route_at(app, mouse, row) {
                             mouse::handle_mouse(app, wizard, mouse, target);
                         }
-                        // A preview-scrollbar drag writes its live position
-                        // through the shared capture; copy it back so it
-                        // stays put when the drag ends.
                         if let Some(position) = crate::mouse::drag_scroll(
                             app,
                             crate::mouse::MouseTarget::OnboardingPreview,
                         ) {
-                            wizard.preview_scroll = position;
+                            if position != wizard.preview_scroll {
+                                wizard.preview_scroll = position;
+                                crate::selection::clear_region(
+                                    app,
+                                    crate::selection::RegionId::BottomApp,
+                                );
+                            }
                         }
                         let down = matches!(
                             mouse.kind,
@@ -134,19 +160,24 @@ pub async fn run_wizard(
                         state.apply_input(InputOutcome::Redraw { reset_blink: down });
                     }
                 } else if let Event::Paste(text) = event {
-                    // Paste goes to the focused single-line input.
+                    crate::selection::clear_region(app, crate::selection::RegionId::BottomApp);
                     screens::paste(wizard, &text);
+                    state.apply_input(InputOutcome::Redraw { reset_blink: false });
+                } else if matches!(event, Event::FocusLost) {
+                    mouse::end_dropped_gesture(app, &event);
+                    app.view.mouse_position = None;
+                    crate::pointer::sync(app);
                     state.apply_input(InputOutcome::Redraw { reset_blink: false });
                 } else {
                     mouse::end_dropped_gesture(app, &event);
                     if let Some(close) =
-                        wizard_key(wizard, &mut sign_in_rx, client.as_ref(), event).await
+                        wizard_key(app, wizard, &mut sign_in_rx, client.as_ref(), event).await
                     {
+                        mouse::cleanup_overlay(app);
                         return Ok(close);
                     }
                     state.apply_input(InputOutcome::Redraw { reset_blink: false });
                 }
-                // Cell reports are held exactly while a gesture is captured.
                 crate::terminal::hold_cell_reports(app.view.mouse.holds_target());
             }
             Some(event) = async {
@@ -175,10 +206,9 @@ pub async fn run_wizard(
     }
 }
 
-/// One wizard key: the wizard action's close, or nothing when it does not
-/// act. Pre-boot (`--setup`'s welcome gate holds the theme transition), a
-/// key can only cancel — no browser sign-in can be running yet.
+/// One wizard key: the wizard action's close, or nothing when it does not act.
 async fn wizard_key(
+    app: &mut App,
     wizard: &mut OnboardingState,
     sign_in_rx: &mut Option<SignInHandle>,
     client: Option<&Arc<Client>>,
@@ -190,10 +220,30 @@ async fn wizard_key(
     if key.kind != KeyEventKind::Press {
         return None;
     }
+    if crate::input::is_copy_key(&key) {
+        if let Some(sel) = app.selection.region.as_mut() {
+            let text = sel.text.clone();
+            if !text.is_empty() {
+                sel.pending_copy = false;
+                crate::ui::notice::copied(app, &text);
+                crate::ui::selection::flash(app);
+            }
+        }
+        return None;
+    }
     if super::holds_welcome_enter(client.is_none(), wizard, &key) {
         return None;
     }
+    crate::selection::clear_region(app, crate::selection::RegionId::BottomApp);
     let action = screens::handle_key(wizard, key)?;
+    if matches!(action, Action::CopySignInUrl) {
+        if let Some(url) = wizard.browser_sign_in.sign_in_url.clone() {
+            crate::ui::notice::copied(app, &url);
+            wizard.browser_sign_in.show_url_help = true;
+            wizard.browser_sign_in.reveal_sign_in_url = true;
+        }
+        return None;
+    }
     match client {
         Some(client) => handle_onboarding_action(wizard, sign_in_rx, client, action).await,
         // Pre-boot only Cancel can act: the welcome gate holds Enter.
@@ -217,7 +267,7 @@ fn draw(
         terminal.draw(|f| {
             app.chat_input.normalize_positions();
             app.view.mouse_regions.clear();
-            crate::mouse::register_region(app, f.area(), crate::mouse::MouseTarget::Blocked);
+            crate::mouse::register_region(app, f.area(), crate::mouse::MouseTarget::Onboarding);
             app.view.link_hitmap.clear();
             super::paint::draw(app, wizard, f, f.area());
             crate::terminal_hyperlinks::mark(

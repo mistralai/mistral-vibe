@@ -86,3 +86,41 @@ impl ReadFileImages {
         matches!(self, Self::Unsupported)
     }
 }
+
+/// How the bash tool is offered beyond its command environment. Omission keeps
+/// the command-only contract, so settings recorded before this field existed
+/// read back unchanged.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BashSettings {
+    #[serde(default, skip_serializing_if = "BashDescriptions::is_disabled")]
+    pub descriptions: BashDescriptions,
+}
+
+impl BashSettings {
+    /// Whether a serialized document can omit the setting.
+    pub(crate) fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Whether the bash input offers the model an optional `description`, a short
+/// line a Host may show the user in place of the command. It is presentation
+/// only: the Runtime never runs it, and a call without it runs as before.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum BashDescriptions {
+    #[default]
+    Disabled,
+    Enabled,
+}
+
+impl BashDescriptions {
+    pub(crate) fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+
+    fn is_disabled(&self) -> bool {
+        matches!(self, Self::Disabled)
+    }
+}

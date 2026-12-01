@@ -19,7 +19,7 @@ not a message. The decisions live here; the client only passes requests on.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import contextmanager
 import hashlib
 from http import HTTPStatus
@@ -36,7 +36,18 @@ from pydantic import Field, ValidationError
 from vibe.app_server._client_instance import is_dev_desktop_copy
 from vibe.app_server._dispatch import RequestFailure
 from vibe.app_server._model import ProtocolModel, validate_wire
-from vibe.app_server._session_peers import VIBE_BOT_SENDER_PREFIX, SessionPeerError
+from vibe.app_server._session_hosts import HostedSendParams, SessionHosts
+from vibe.app_server._session_peers import SessionPeerError
+from vibe.app_server._vibe_bot_session_policy import (
+    MAX_BOT_REPLY_CHARS,
+    MAX_BOT_TOOL_CHARS,
+    MAX_BOT_WAITING_SUMMARY_CHARS,
+    VIBE_BOT_SENDER_PREFIX,
+    bot_session_options,
+    cut_utf16,
+    is_vibe_bot_sender,
+)
+from vibe.app_server._vibe_bot_start import vibe_bot_start
 from vibe.app_server._vibe_bot_tools import (
     LIST_TOOL,
     LOCAL_TOOLS,
@@ -50,12 +61,24 @@ from vibe.app_server._vibe_bot_tools import (
     approval_text,
     args_hash,
 )
+from vibe.app_server.models import (
+    ApprovalCallbackDetail,
+    ApprovalDecisionType,
+    OpenCallbackState,
+    PublicCallbackEntry,
+)
 from vibe.app_server.protocol import (
     PeerDelivery,
     ProtocolErrorCode,
-    SessionPeerSendParams,
+    PublicGitHubPullRequestDetails,
+    PublicSessionArtifact,
+    SessionBotApprovalParams,
+    SessionOptions,
     SessionPeerSendResponse,
+    SessionPeerWaitingParams,
+    SessionStartParams,
 )
+from vibe.core.config.vibe_schema import VibeConfigSchema
 from vibe.core.platform_auth import (
     PlatformCredentialProvider,
     PlatformCredentialUnavailable,
@@ -75,6 +98,16 @@ VIBE_BOT_SEND_LOCAL_METHOD: Final = "vibebot/sendLocal"
 VIBE_BOT_STOP_LOCAL_METHOD: Final = "vibebot/stopLocal"
 VIBE_BOT_ARCHIVE_LOCAL_METHOD: Final = "vibebot/archiveLocal"
 VIBE_BOT_REPORT_METHOD: Final = "vibebot/report"
+VIBE_BOT_ANSWER_LOCAL_METHOD: Final = "vibebot/answerLocal"
+# The longest call input a session's approval sends its bot, as its inbox card
+# shows it (`approval_text`): the bot's inbox shows up to 20,000 characters, of
+# its own indented JSON. A longer one goes without it, and the user answers it
+# in the session.
+MAX_SESSION_APPROVAL_ARGUMENTS: Final = 16_000
+# A session approval's report is tried this many times, waiting longer each
+# time: the user reads the approval in the session's pane anyway.
+SESSION_APPROVAL_REPORT_TRIES: Final = 3
+SESSION_APPROVAL_RETRY_SECONDS: Final = 1.0
 # A followed session's callbacks stream, opened again after it closes or
 # fails: the wait doubles up to the maximum, and is reset by a frame.
 RECONNECT_SECONDS: Final = 1.0
@@ -86,6 +119,8 @@ NOT_YET_RETRY_SECONDS: Final = 1.0
 # How long a call this machine cannot serve yet (a session another machine
 # just started, a report that failed) waits before it fails.
 NOT_YET_GRACE_SECONDS: Final = 30.0
+# The most pull requests a report takes (`workflow_api.MAX_REPORTED_PULL_REQUESTS`).
+MAX_PULL_REQUESTS: Final = 10
 VIBE_BOT_CLIENT_ID_FILE: Final = "vibe_bot_client_id"
 VIBE_BOT_INSTANCE_CLIENT_IDS_FILE: Final = "vibe_bot_client_ids.json"
 # Client tools of bot builds before `spawn_thread(kind: "code_local")`: a session
@@ -151,8 +186,8 @@ class VibeBotFollowResponse(ProtocolModel):
     # It starts code_local threads from `start` deliveries: the client says so
     # in its heartbeat, so the bot sends no start to a server that drops it.
     starts_local: bool = True
-    # False once this server has nothing left to do for the bot: the client
-    # stops asking about it.
+    # False when this server has nothing to do for the bot until the client
+    # follows it again (a new run): the client stops asking about it.
     following: bool = True
 
 
@@ -214,6 +249,18 @@ class VibeBotReportParams(ProtocolModel):
 class VibeBotReportResponse(ProtocolModel):
     duplicate: bool = False
     refused: str | None = None
+
+
+class VibeBotAnswerLocalParams(ProtocolModel):
+    """The user's answer, from the bot's inbox, to an approval of a local
+    session the bot started: the option this server chose, which the client
+    sends as the session's pane would, and checks nothing.
+    """
+
+    bot_workflow_id: str
+    local_session_id: str
+    callback_id: str
+    option_id: str
 
 
 class VibeBotLocalSessionGone(Exception):
@@ -303,6 +350,14 @@ class VibeBotClient(Protocol):
         """True when the workflow took another machine's answer first."""
         ...
 
+    async def answer_local(
+        self, *, bot: str, local_session_id: str, callback_id: str, option_id: str
+    ) -> None:
+        """Answers a local session's callback with `option_id`, as its pane
+        would. This server checked it is the bot's to answer (`answer_option`).
+        """
+        ...
+
 
 type Credentials = Callable[[], PlatformCredentialProvider]
 
@@ -318,7 +373,9 @@ def _brief(
         )
     note = _THREADS_NOTE.format(handle=handle)
     if can_message:
-        note += f" {_MESSAGING_NOTE}"
+        note += f" {_MESSAGING_NOTE} {_ASK_BY_MESSAGE}"
+    else:
+        note += f" {_ASK_IN_REPLY}"
     return f"# Task `{handle}`\n\n{brief}{done}\n\n{note}"
 
 
@@ -337,7 +394,26 @@ _MESSAGING_NOTE: Final = (
     "set to its handle; leave `session_id` out to ask the thread that gave you "
     "this task. A message sent with `start_turn` asks that thread for an answer, "
     "unless it answers a question that thread asked you; one sent with `queue` "
-    "only informs it."
+    "only informs it. These threads are not sessions: `send_to_session` is never "
+    "refused for them while your turn runs, and `request_answer` does not reach "
+    "them."
+)
+
+
+_ASK_THE_THREAD: Final = (
+    "Only the orchestrator asks the user. When you need a decision or facts "
+    "only the user has,"
+)
+
+_ASK_BY_MESSAGE: Final = (
+    f"{_ASK_THE_THREAD} ask the thread that gave you this task with "
+    "`start_turn`, then end your turn: its answer starts your next one."
+)
+
+_ASK_IN_REPLY: Final = (
+    f"{_ASK_THE_THREAD} end your turn with a final reply that starts with "
+    "`Question:` and asks it: the thread that gave you this task answers in "
+    "its next message."
 )
 
 
@@ -395,9 +471,26 @@ class VibeBotLocalSessions:
         self._instance_client_ids: dict[tuple[str, str], str] = {}
         self._bots: dict[str, _BotLocalSessions] = {}
         self.reporter: Callable[[str, dict[str, Any]], Awaitable[bool]] | None = None
+        self.session_artifacts: SessionArtifacts | None = None
+        self._reported_pull_requests: dict[
+            tuple[str, str, str], list[dict[str, str]]
+        ] = {}
+        self._held_waits: dict[
+            tuple[str, str], tuple[SessionPeerWaitingParams, str | None]
+        ] = {}
 
     def of(self, bot: str) -> _BotLocalSessions:
         return self._bots.setdefault(bot, _BotLocalSessions())
+
+    def forget_pull_requests(self, bot: str, live: set[tuple[str, str]]) -> None:
+        """A thread no longer live (archived, or gone with a restored state)
+        comes back with none: its next turn end reports them again.
+        """
+        self._reported_pull_requests = {
+            key: reported
+            for key, reported in self._reported_pull_requests.items()
+            if key[0] != bot or (key[1], key[2]) in live
+        }
 
     def hold_tool(self, bot: str, callback_id: str, call: dict[str, Any]) -> None:
         """A retry of the same call keeps its hold: a `running` or `outcome` it
@@ -603,31 +696,25 @@ class VibeBotLocalSessions:
             return []
         return [str(k) for k in loaded] if isinstance(loaded, dict) else []
 
-    def handles(self, target_session_id: str) -> bool:
-        return _bot_thread_of_sender(target_session_id) is not None
-
     async def deliver_reply(
-        self, params: SessionPeerSendParams, *, instance: str | None = None
+        self, params: HostedSendParams, *, instance: str | None = None
     ) -> SessionPeerSendResponse:
         """A local session's message to its bot, reported to that bot's
         workflow: the end of the turn the thread it works for started, or a
-        message mid-turn to the thread it names (`bot_to`, by handle), or to
-        the thread it works for. The workflow decides; a refusal fails the send.
+        message mid-turn to the thread it names (`to`, by handle), or to the
+        thread it works for. The workflow decides; a refusal fails the send.
         """
-        target = _bot_thread_of_sender(params.target_session_id)
-        if target is None or self.reporter is None:
+        if self.reporter is None:
             raise RequestFailure(
                 ProtocolErrorCode.NOT_FOUND, "No Vibebot is followed here"
             )
+        target = _bot_thread_of_sender(params.target_session_id)
+        if target is None:
+            raise SessionPeerError(
+                f"No bot thread is named `{params.target_session_id}`", final=True
+            )
         bot, thread_id = target
-        # The Desktop that runs the session, whichever connection the reply
-        # leaves on: one with no instance would name another Desktop.
-        session = self.of(bot).threads.get(thread_id)
-        client_id = (
-            session.client_id
-            if session is not None and session.client_id is not None
-            else self.client_id(bot, instance=instance)
-        )
+        client_id = self._thread_client_id(bot, thread_id, instance)
         if not params.reply:
             try:
                 await self.reporter(
@@ -639,7 +726,7 @@ class VibeBotLocalSessions:
                         "threadId": thread_id,
                         "localSessionId": params.sender.session_id,
                         "text": params.text,
-                        **({"to": params.bot_to} if params.bot_to else {}),
+                        **({"to": params.to} if params.to else {}),
                         **(
                             {"delivery": "deferred"}
                             if params.delivery == "queue"
@@ -654,9 +741,12 @@ class VibeBotLocalSessions:
                     f"The message may not have reached the bot: {exc}"
                 ) from exc
             return SessionPeerSendResponse(
-                session_id=params.bot_to or params.target_session_id,
+                session_id=params.to or params.target_session_id,
                 queued=params.delivery == "queue",
             )
+        await self._report_pull_requests(
+            bot, client_id, thread_id, params.sender.session_id
+        )
         try:
             await self.reporter(
                 bot,
@@ -668,16 +758,298 @@ class VibeBotLocalSessions:
                     **(
                         {"turnId": params.reply_turn_id} if params.reply_turn_id else {}
                     ),
-                    "result": {"outcome": "completed", "finalText": params.text},
+                    "result": _turn_result(params),
                 },
             )
         except VibeBotCallRefused as exc:
             # Final: `send_reply` stops sending it (a thread the bot no longer
             # has, or that no longer runs this session). An error stays retried.
-            raise SessionPeerError(str(exc)) from exc
+            raise SessionPeerError(str(exc), final=True) from exc
         return SessionPeerSendResponse(
             session_id=params.target_session_id, queued=False
         )
+
+    async def report_approval(
+        self,
+        params: SessionBotApprovalParams,
+        *,
+        instance: str | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        """An approval of a local session the bot started opened or closed,
+        reported to the bot's workflow: it shows it in the user's inbox, and
+        hands the answer back (`session_approval`). Best effort: a refusal (a
+        bot or BFF from before it) is final, an error is tried again a few
+        times, and neither fails the session.
+        """
+        target = _bot_thread_of_sender(params.starter_session_id)
+        if target is None or self.reporter is None:
+            return
+        bot, thread_id = target
+        session = self.of(bot).threads.get(thread_id)
+        client_id = (
+            session.client_id
+            if session is not None and session.client_id is not None
+            else self.client_id(bot, instance=instance)
+        )
+        event = _approval_event(params, client_id, thread_id)
+        delay = SESSION_APPROVAL_RETRY_SECONDS
+        for attempt in range(SESSION_APPROVAL_REPORT_TRIES):
+            try:
+                await self.reporter(bot, event)
+                return
+            except VibeBotCallRefused as exc:
+                logger.info("The bot took no session approval: %s", exc)
+                return
+            except Exception:
+                if attempt == SESSION_APPROVAL_REPORT_TRIES - 1:
+                    logger.warning(
+                        "Could not report a local session's approval to its bot",
+                        exc_info=True,
+                    )
+                    return
+            await sleep(delay)
+            delay *= 2
+
+    async def _report_pull_requests(
+        self, bot: str, client_id: str, thread_id: str, session_id: str
+    ) -> None:
+        """The session's whole current set of pull requests, before its
+        turn's end, when it changed: the bot replaces the thread's with it
+        (an empty one clears them), and keeps what it shows. A failure (a BFF
+        or a bot from before this report) never holds the turn's end.
+        """
+        if self.session_artifacts is None or self.reporter is None:
+            return
+        key = (bot, thread_id, session_id)
+        try:
+            pull_requests = _pull_requests(await self.session_artifacts(session_id))
+            if self._reported_pull_requests.get(key, []) == pull_requests:
+                return
+            await self.reporter(
+                bot,
+                {
+                    "kind": "pull_requests",
+                    "clientId": client_id,
+                    "threadId": thread_id,
+                    "localSessionId": session_id,
+                    "pullRequests": pull_requests,
+                },
+            )
+            self._reported_pull_requests[key] = pull_requests
+        except VibeBotCallRefused as exc:
+            logger.info("The bot took no pull requests from a local session: %s", exc)
+        except Exception:
+            logger.warning(
+                "Could not report a local session's pull requests to its bot",
+                exc_info=True,
+            )
+
+    async def deliver_waiting(
+        self, params: SessionPeerWaitingParams, *, instance: str | None = None
+    ) -> None:
+        """A local turn the thread it works for started waits on the user,
+        reported to that bot's workflow. A refusal raises, like any failure:
+        the session tells it again on its next open. A thread the bot does not
+        know yet (its start's accept not acked, or not listed again since a
+        restart) gets its latest wait held in memory and told once it is; it
+        still raises, so the session keeps it untold and tells it again on its
+        next open should this process stop first.
+        """
+        target = _bot_thread_of_sender(params.target_session_id)
+        if target is None or self.reporter is None:
+            raise RequestFailure(
+                ProtocolErrorCode.NOT_FOUND, "No Vibebot is followed here"
+            )
+        bot, thread_id = target
+        if thread_id not in self.of(bot).threads:
+            self._held_waits[bot, thread_id] = (params, instance)
+            raise SessionPeerError(
+                f"`{thread_id}` is not started yet: told once its bot has it"
+            )
+        self._held_waits.pop((bot, thread_id), None)
+        await self._tell_waiting(bot, thread_id, params, instance)
+
+    async def release_wait(self, bot: str, thread_id: str) -> None:
+        """Tells the thread's held wait, once its bot has the thread. A failure
+        drops it: the session, which kept it untold, tells it on its next open.
+        """
+        if thread_id not in self.of(bot).threads:
+            return
+        held = self._held_waits.pop((bot, thread_id), None)
+        if held is None:
+            return
+        params, instance = held
+        try:
+            await self._tell_waiting(bot, thread_id, params, instance)
+        except Exception:
+            logger.warning(
+                "Could not tell the bot a local turn's held wait", exc_info=True
+            )
+
+    def drop_wait(self, bot: str, thread_id: str) -> None:
+        self._held_waits.pop((bot, thread_id), None)
+
+    def held_wait_threads(self, bot: str) -> list[str]:
+        return [thread for b, thread in self._held_waits if b == bot]
+
+    async def _tell_waiting(
+        self,
+        bot: str,
+        thread_id: str,
+        params: SessionPeerWaitingParams,
+        instance: str | None,
+    ) -> None:
+        assert self.reporter is not None
+        try:
+            await self.reporter(
+                bot,
+                {
+                    "kind": "waiting_for_user",
+                    "clientId": self._thread_client_id(bot, thread_id, instance),
+                    "threadId": thread_id,
+                    "localSessionId": params.sender.session_id,
+                    "turnId": params.turn_id,
+                    "waitingFor": params.waiting.kind,
+                    "summary": cut_utf16(
+                        params.waiting.summary, MAX_BOT_WAITING_SUMMARY_CHARS
+                    ),
+                }
+                | _bot_tool(params.waiting.tool),
+            )
+        except VibeBotCallRefused as exc:
+            raise SessionPeerError(str(exc)) from exc
+
+    def _thread_client_id(self, bot: str, thread_id: str, instance: str | None) -> str:
+        # The Desktop that runs the session, whichever connection the report
+        # leaves on: one with no instance would name another Desktop.
+        session = self.of(bot).threads.get(thread_id)
+        return (
+            session.client_id
+            if session is not None and session.client_id is not None
+            else self.client_id(bot, instance=instance)
+        )
+
+
+def _bot_tool(tool: str | None) -> dict[str, str]:
+    if not tool or cut_utf16(tool, MAX_BOT_TOOL_CHARS) != tool:
+        return {}
+    return {"tool": tool}
+
+
+type SessionArtifacts = Callable[[str], Awaitable[Sequence[PublicSessionArtifact]]]
+# A live session's starter and open callbacks, read from its own state; None
+# when no channel holds it open or parked (nothing of it waits on an answer).
+type SessionCallbacks = Callable[
+    [str], Awaitable[tuple[str | None, list[PublicCallbackEntry]] | None]
+]
+
+
+def answer_option(
+    *,
+    bot: str,
+    thread_id: str,
+    starter: str | None,
+    callbacks: Sequence[PublicCallbackEntry],
+    session_id: str,
+    callback_id: str,
+    decision: Literal["allow", "deny"],
+) -> str | None:
+    """The option that answers a bot's approval in a local session, or None
+    when the delivery names nothing the bot may answer (polco on #87376): the
+    session must be the one this bot's thread started, and the callback an
+    open approval of that session, not a subagent's or a question, whose
+    choices take the decision. Read from the session's own state, so it holds
+    after a restart, and a stale or another bot's delivery answers nothing.
+    """
+    if starter != bot_sender_id(bot, thread_id):
+        return None
+    wanted = (
+        ApprovalDecisionType.APPROVE
+        if decision == "allow"
+        else ApprovalDecisionType.DENY
+    )
+    for callback in callbacks:
+        if callback.callback_id != callback_id or callback.session_id != session_id:
+            continue
+        detail = callback.detail
+        if (
+            isinstance(detail, ApprovalCallbackDetail)
+            and isinstance(callback.state, OpenCallbackState)
+            and wanted in detail.choices
+        ):
+            return wanted.value
+        return None
+    return None
+
+
+def _approval_event(
+    params: SessionBotApprovalParams, client_id: str, thread_id: str
+) -> dict[str, Any]:
+    """The bot's `approval_pending` or `approval_settled` for a session's
+    approval. A call input longer than its inbox shows goes without it.
+    """
+    event: dict[str, Any] = {
+        "clientId": client_id,
+        "threadId": thread_id,
+        "localSessionId": params.session_id,
+        "callbackId": params.callback_id,
+    }
+    if params.state == "settled":
+        return {"kind": "approval_settled", **event}
+    arguments = params.arguments
+    if arguments is not None and len(approval_text(arguments)) > (
+        MAX_SESSION_APPROVAL_ARGUMENTS
+    ):
+        arguments = None
+    return {
+        "kind": "approval_pending",
+        **event,
+        **({"turnId": params.turn_id} if params.turn_id else {}),
+        "tool": (params.tool or "tool")[:_MAX_APPROVAL_TOOL],
+        "arguments": arguments,
+        **({"reason": params.reason[:_MAX_APPROVAL_REASON]} if params.reason else {}),
+    }
+
+
+_MAX_APPROVAL_TOOL: Final = 256
+_MAX_APPROVAL_REASON: Final = 1000
+
+
+def _pull_requests(artifacts: Sequence[PublicSessionArtifact]) -> list[dict[str, str]]:
+    found: list[dict[str, str]] = []
+    for artifact in artifacts:
+        if artifact.provider != "github":
+            continue
+        details = artifact.details
+        found.append({
+            "url": artifact.external_url,
+            "title": artifact.display_title or _pull_request_name(artifact),
+            "state": (details.state if details else None) or "open",
+            "checks": (details.checks_status if details else None) or "none",
+        })
+    return found[-MAX_PULL_REQUESTS:]
+
+
+def _pull_request_name(artifact: PublicSessionArtifact) -> str:
+    match artifact.details:
+        case PublicGitHubPullRequestDetails(pull_request_number=int(number)) as gh:
+            return f"{gh.repo_owner}/{gh.repo_name}#{number}"
+        case _:
+            return artifact.external_url
+
+
+def _turn_result(params: HostedSendParams) -> dict[str, Any]:
+    """The bot's turn result has no text for a cancelled turn and no
+    final text for a failed one: the reply's text is the failure's error.
+    """
+    match params.reply_outcome:
+        case "failed":
+            return {"outcome": "failed", "error": params.text}
+        case "interrupted":
+            return {"outcome": "cancelled"}
+        case _:
+            return {"outcome": "completed", "finalText": params.text}
 
 
 class _Follower:
@@ -909,6 +1281,10 @@ def _failed_locally(exc: Exception, name: str, server: object) -> LocalToolFailu
     return LocalToolFailure("local_tool_failed", _LOCAL_TOOL_FAILED)
 
 
+class _SessionNotLoaded(Exception):
+    """No channel of this process holds the session open or parked."""
+
+
 class _OtherMachine(Exception):
     pass
 
@@ -935,13 +1311,23 @@ class VibeBotController:
         not_yet_retry_seconds: float = NOT_YET_RETRY_SECONDS,
         local_tools: LocalTools | None = None,
         client_instance: Callable[[], str | None] = lambda: None,
+        session_artifacts: SessionArtifacts | None = None,
+        session_state: SessionCallbacks | None = None,
     ) -> None:
         self._local_tools = local_tools
+        self._session_callbacks = session_state
+        self._session_artifacts = session_artifacts
         self._client_instance = client_instance
         # A restart or a reconnect claims anew: the workflow tells a claim with
         # another nonce that the call may have run, rather than letting it run again.
         self._claim_nonce = uuid.uuid4().hex
         self._approved_runs: dict[tuple[str, str], asyncio.Task[None]] = {}
+        # Session approvals being answered, by bot, local session and
+        # callback: a heartbeat that hands one out again meanwhile does not
+        # answer it twice.
+        self._answering: set[tuple[str, str, str]] = set()
+        self._answer_tasks: set[asyncio.Task[None]] = set()
+        self._releases: set[asyncio.Task[None]] = set()
         self._dropping: set[asyncio.Task[None]] = set()
         self.not_yet_grace_seconds = not_yet_grace_seconds
         self.not_yet_retry_seconds = not_yet_retry_seconds
@@ -976,8 +1362,11 @@ class VibeBotController:
                         client_id=client_id, following=not await self._archived(params)
                     )
                 if params.ended == "stopped":
+                    # A new run starts only on the user's word: the client
+                    # follows the bot again then, and the closed run is not
+                    # asked about in between.
                     self._unfollow_bot(params.bot_workflow_id)
-                    return VibeBotFollowResponse(client_id=client_id)
+                    return VibeBotFollowResponse(client_id=client_id, following=False)
                 self._follow(params)
                 return VibeBotFollowResponse(client_id=client_id)
             case "vibebot/deliver":
@@ -994,10 +1383,23 @@ class VibeBotController:
     def _follow(self, params: VibeBotFollowParams) -> None:
         bot = params.bot_workflow_id
         self._sessions.reporter = self._client.report
+        self._sessions.session_artifacts = self._session_artifacts
         local = self._sessions.of(bot)
         # The bot's live local threads, archived ones left out: a send to one
         # not listed fails before it reaches any session.
         local.threads = {s.thread_id: s for s in params.local_sessions}
+        self._sessions.forget_pull_requests(
+            bot, {(s.thread_id, s.local_session_id) for s in params.local_sessions}
+        )
+        for thread_id in self._sessions.held_wait_threads(bot):
+            if thread_id in local.threads:
+                # Not awaited: the follow answers at once. A release cut short
+                # by close() leaves the wait to the session's next open.
+                task = asyncio.get_running_loop().create_task(
+                    self._sessions.release_wait(bot, thread_id)
+                )
+                self._releases.add(task)
+                task.add_done_callback(self._releases.discard)
         # Once the workflow expires a call it stops sending its approval: an
         # outcome whose report was lost goes out without one.
         for callback_id in self._sessions.held_outcomes(bot, self.client_id(bot)):
@@ -1423,11 +1825,13 @@ class VibeBotController:
             await self._client.report(
                 bot, report | {"kind": "refused", "error": str(exc)}
             )
+            self._sessions.drop_wait(bot, report["threadId"])
             return
         accepted = report | {"kind": "accepted", "localSessionId": local_session_id}
         if turn_id:
             accepted["turnId"] = turn_id
         if await self._client.report(bot, accepted):
+            self._sessions.drop_wait(bot, delivery.thread_id)
             await self._client.archive_local(bot=bot, local_session_id=local_session_id)
             return
         self._sessions.of(bot).threads[delivery.thread_id] = VibeBotLocalSession(
@@ -1436,6 +1840,7 @@ class VibeBotController:
             local_session_id=local_session_id,
             client_id=self.client_id(bot),
         )
+        await self._sessions.release_wait(bot, delivery.thread_id)
 
     async def _deliver(self, bot: str, deliveries: list[dict[str, Any]]) -> None:
         """Delivers each, in order, then reports it; a delivery whose report
@@ -1447,6 +1852,9 @@ class VibeBotController:
             local_session_id = str(delivery.get("localSessionId") or "")
             if delivery.get("kind") == "tool_approval":
                 self._start_approved(bot, delivery)
+                continue
+            if delivery.get("kind") == "session_approval":
+                self._start_answer(bot, delivery)
                 continue
             starts = delivery.get("kind") == "start"
             if not request_id or not (
@@ -1466,6 +1874,112 @@ class VibeBotController:
                     exc_info=exc,
                 )
                 return
+
+    def _start_answer(self, bot: str, delivery: dict[str, Any]) -> None:
+        """In the background, as an approved run: answering may first attach
+        the session, and the heartbeat's other deliveries go on meanwhile. One
+        already being answered is not answered twice.
+        """
+        local_session_id = str(delivery.get("localSessionId") or "")
+        callback_id = str(delivery.get("callbackId") or "")
+        thread_id = str(delivery.get("threadId") or "")
+        decision = delivery.get("decision")
+        key = (bot, local_session_id, callback_id)
+        if (
+            not (local_session_id and callback_id and thread_id)
+            or decision not in {"allow", "deny"}
+            or key in self._answering
+        ):
+            return
+        self._answering.add(key)
+        task = asyncio.get_running_loop().create_task(
+            self._answer_session_approval(
+                bot, thread_id, local_session_id, callback_id, decision
+            )
+        )
+        self._answer_tasks.add(task)
+
+        def done(_: asyncio.Task[None]) -> None:
+            self._answer_tasks.discard(task)
+            self._answering.discard(key)
+
+        task.add_done_callback(done)
+
+    async def _answer_session_approval(
+        self,
+        bot: str,
+        thread_id: str,
+        local_session_id: str,
+        callback_id: str,
+        decision: Literal["allow", "deny"],
+    ) -> None:
+        """The user's answer, from the bot's inbox, to an approval of a local
+        session the bot started: the client answers it in the session, then
+        the bot hears it settled. One no longer open settles too; an error
+        leaves it to the bot, which hands it out again.
+        """
+        try:
+            option = await self._answer_option(
+                bot, thread_id, local_session_id, callback_id, decision
+            )
+            # None: nothing of the bot's waits on it (another bot's or the
+            # user's session, a question, or answered already): it settles.
+            if option is not None:
+                await self._client.answer_local(
+                    bot=bot,
+                    local_session_id=local_session_id,
+                    callback_id=callback_id,
+                    option_id=option,
+                )
+        except _SessionNotLoaded:
+            # Not loaded here yet (a restart): its call may still wait. The bot
+            # hands the answer out again, until the session is live or its
+            # turn's end, a stop or an archive settles it (Cursor on #87376).
+            return
+        except VibeBotLocalSessionGone:
+            pass  # Nothing waits on it any more.
+        except Exception:
+            logger.warning(
+                "Answering a local session's approval failed",
+                extra={"callback_id": callback_id},
+                exc_info=True,
+            )
+            return
+        await self._sessions.report_approval(
+            SessionBotApprovalParams(
+                starter_session_id=bot_sender_id(bot, thread_id),
+                session_id=local_session_id,
+                callback_id=callback_id,
+                state="settled",
+            ),
+            instance=self._client_instance(),
+        )
+
+    async def _answer_option(
+        self,
+        bot: str,
+        thread_id: str,
+        local_session_id: str,
+        callback_id: str,
+        decision: Literal["allow", "deny"],
+    ) -> str | None:
+        live = (
+            None
+            if self._session_callbacks is None
+            else await self._session_callbacks(local_session_id)
+        )
+        if live is None:
+            raise _SessionNotLoaded(local_session_id)
+        starter, callbacks = live
+        return answer_option(
+            bot=bot,
+            thread_id=thread_id,
+            starter=starter,
+            callbacks=callbacks,
+            session_id=local_session_id,
+            callback_id=callback_id,
+            decision=decision,
+        )
 
     async def _deliver_one(
         self, bot: str, delivery: dict[str, Any], local_session_id: str
@@ -1510,6 +2024,9 @@ class VibeBotController:
         not cancelled: the user allowed it, and its tool's timeout bounds it.
         """
         tasks = [f.task for f in self._followers.values() if f.task is not None]
+        # An answer not sent yet goes again: the bot hands it out until it
+        # hears it settled.
+        tasks += list(self._answer_tasks)
         self._followers.clear()
         for task in tasks:
             task.cancel()
@@ -1628,7 +2145,45 @@ def _validated[ModelT: ProtocolModel](
         raise RuntimeError(f"Invalid input: {exc.errors()[0]['msg']}") from exc
 
 
+class VibeBotSessionHost:
+    """The bots as the host of the local sessions their threads start."""
+
+    max_reply_chars = MAX_BOT_REPLY_CHARS
+
+    def __init__(self, sessions: VibeBotLocalSessions) -> None:
+        self._sessions = sessions
+
+    def owns(self, session_id: str) -> bool:
+        return is_vibe_bot_sender(session_id)
+
+    def hosted_start(
+        self, params: SessionStartParams, config: VibeConfigSchema
+    ) -> SessionStartParams:
+        started = vibe_bot_start(params, ceiling=config.vibe_bot_max_approval_policy)
+        return started.model_copy(
+            update={"agent_config": bot_session_options(started.agent_config)}
+        )
+
+    def session_options(self, options: SessionOptions) -> SessionOptions:
+        return bot_session_options(options)
+
+    async def deliver(
+        self, params: HostedSendParams, *, instance: str | None
+    ) -> SessionPeerSendResponse:
+        return await self._sessions.deliver_reply(params, instance=instance)
+
+    async def deliver_waiting(
+        self, params: SessionPeerWaitingParams, *, instance: str | None
+    ) -> None:
+        await self._sessions.deliver_waiting(params, instance=instance)
+
+
+def vibe_bot_session_hosts(sessions: VibeBotLocalSessions) -> SessionHosts:
+    return SessionHosts((VibeBotSessionHost(sessions),))
+
+
 __all__ = [
+    "VIBE_BOT_ANSWER_LOCAL_METHOD",
     "VIBE_BOT_ARCHIVE_LOCAL_METHOD",
     "VIBE_BOT_CLIENT_ID_FILE",
     "VIBE_BOT_METHODS",
@@ -1636,6 +2191,7 @@ __all__ = [
     "VIBE_BOT_SEND_LOCAL_METHOD",
     "VIBE_BOT_START_LOCAL_METHOD",
     "VIBE_BOT_STOP_LOCAL_METHOD",
+    "VibeBotAnswerLocalParams",
     "VibeBotArchiveLocalParams",
     "VibeBotCallRefused",
     "VibeBotClient",
@@ -1646,8 +2202,11 @@ __all__ = [
     "VibeBotReportResponse",
     "VibeBotSendLocalParams",
     "VibeBotSendLocalResponse",
+    "VibeBotSessionHost",
     "VibeBotStartLocalParams",
     "VibeBotStartLocalResponse",
     "VibeBotStopLocalParams",
+    "answer_option",
     "bot_sender_id",
+    "vibe_bot_session_hosts",
 ]

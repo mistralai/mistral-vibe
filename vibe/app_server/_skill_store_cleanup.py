@@ -5,13 +5,14 @@ build bundles the module the worker loads.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from vibe.app_server._background_worker import BackgroundWorker
 from vibe.app_server._skill_store_jobs import skill_store_jobs
-from vibe.core.skills.registry import still_served
+from vibe.core.skills.registry import cleanup_ran_lately, still_served
 
 if TYPE_CHECKING:
     from vibe.core.config import VibeConfigSchema
@@ -35,6 +36,8 @@ class SkillStoreCleanup:
         """A machine runs one cleanup a day: a call within a day of the last evicts
         nothing.
         """
+        if await asyncio.to_thread(cleanup_ran_lately):
+            return []
         unused = await self._worker.run(
             "skill_store.candidates", {"roots": [str(root) for root in roots]}
         )

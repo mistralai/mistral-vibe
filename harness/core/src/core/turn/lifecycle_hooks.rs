@@ -1,7 +1,7 @@
 use crate::core::error::CoreError;
 use crate::core::hooks::{
-    CompletionHookOutput, HookCall, HookPoint, HookResult, PreAgentTurnOutput, PreLlmCallOutput,
-    hook_action_id,
+    CompletionHookOutput, HookCall, HookContextMessage, HookPoint, HookResult, PreAgentTurnOutput,
+    PreLlmCallOutput, hook_action_id,
 };
 use crate::core::require_action_id;
 use crate::core::step_protocol::Action;
@@ -10,6 +10,7 @@ use crate::core::wire::content::ContentBlock;
 use crate::core::wire::content::validate_non_empty_content;
 use crate::core::wire::message::{Message, StoredMessage};
 use crate::core::wire::tool::ProtocolError;
+use crate::core::wire::user_message::TurnInputKind;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum PendingLifecycleHook {
@@ -17,7 +18,14 @@ pub(crate) enum PendingLifecycleHook {
         action_id: String,
         hook_binding_ids: Vec<String>,
         turn_id: String,
+        /// The user's message; empty for a `Context` Turn.
         user_content: Vec<ContentBlock>,
+        input_kind: TurnInputKind,
+        /// A `Context` Turn's own context, which the Turn commits as its input whatever the
+        /// hook answers; empty otherwise.
+        context_input: Vec<ContentBlock>,
+        /// The context waiting for the Turn when it started, before `context_input`.
+        context_messages: Vec<HookContextMessage>,
     },
     PreLlmCall {
         action_id: String,
@@ -41,7 +49,7 @@ pub(crate) enum PendingLifecycleHook {
 impl PendingLifecycleHook {
     pub(in crate::core::turn) fn pre_agent_turn(
         turn_id: String,
-        user_content: Vec<ContentBlock>,
+        input: PreAgentTurnInput,
         hook_binding_ids: Vec<String>,
     ) -> Result<Self, CoreError> {
         if hook_binding_ids.is_empty() {
@@ -49,11 +57,20 @@ impl PendingLifecycleHook {
                 "cannot start PreAgentTurn without a matching hook binding",
             ));
         }
+        let PreAgentTurnInput {
+            user_content,
+            input_kind,
+            context_input,
+            context_messages,
+        } = input;
         Ok(Self::PreAgentTurn {
             action_id: hook_action_id(&turn_id, HookPoint::PreAgentTurn),
             hook_binding_ids,
             turn_id,
             user_content,
+            input_kind,
+            context_input,
+            context_messages,
         })
     }
 
@@ -146,13 +163,23 @@ impl PendingLifecycleHook {
                 hook_binding_ids,
                 turn_id,
                 user_content,
-                ..
+                input_kind,
+                context_input,
+                context_messages,
             } => (
                 action_id.clone(),
                 turn_id.clone(),
                 hook_binding_ids.clone(),
                 HookCall::PreAgentTurn {
                     user_content: user_content.clone(),
+                    input_kind: *input_kind,
+                    context_messages: context_messages
+                        .iter()
+                        .cloned()
+                        .chain((!context_input.is_empty()).then(|| HookContextMessage {
+                            content: context_input.clone(),
+                        }))
+                        .collect(),
                 },
             ),
             Self::PreLlmCall {
@@ -219,16 +246,20 @@ pub(in crate::core::turn) enum HookResolution {
     PreAgentSkip {
         turn_id: String,
         content: Vec<ContentBlock>,
+        input_kind: TurnInputKind,
         reason: Vec<ContentBlock>,
     },
     PreAgentFailed {
         turn_id: String,
         content: Vec<ContentBlock>,
+        input_kind: TurnInputKind,
         error: ProtocolError,
     },
     CommitPreAgentTurn {
         turn_id: String,
-        message: StoredMessage,
+        /// `None` for a Turn started by context with no content.
+        message: Option<StoredMessage>,
+        input_kind: TurnInputKind,
     },
     ResolveCompletion(CompletionHookResolution),
 }
@@ -274,22 +305,25 @@ pub(in crate::core::turn) fn resolve_lifecycle_hook(
             PendingLifecycleHook::PreAgentTurn {
                 turn_id,
                 user_content,
+                input_kind,
+                context_input,
                 ..
             },
             HookResult::PreAgentTurn(output),
         ) => match output {
-            PreAgentTurnOutput::Continue { user_content } => {
-                validate_non_empty_content(&user_content, "pre-agent hook user content")?;
-                Ok(HookResolution::CommitPreAgentTurn {
-                    turn_id,
-                    message: StoredMessage::visible(Message::user(user_content)),
-                })
-            }
+            PreAgentTurnOutput::Continue {
+                user_content: continued,
+            } => Ok(HookResolution::CommitPreAgentTurn {
+                turn_id,
+                message: continued_turn_input(input_kind, context_input, continued)?,
+                input_kind,
+            }),
             PreAgentTurnOutput::Skip { reason } => {
                 validate_non_empty_content(&reason, "pre-agent hook skip reason")?;
                 Ok(HookResolution::PreAgentSkip {
                     turn_id,
-                    content: user_content,
+                    content: reviewed_turn_input(input_kind, user_content, context_input),
+                    input_kind,
                     reason,
                 })
             }
@@ -350,10 +384,13 @@ pub(in crate::core::turn) fn resolve_failed_lifecycle_hook(
         PendingLifecycleHook::PreAgentTurn {
             turn_id,
             user_content,
+            input_kind,
+            context_input,
             ..
         } => Ok(HookResolution::PreAgentFailed {
             turn_id,
-            content: user_content,
+            content: reviewed_turn_input(input_kind, user_content, context_input),
+            input_kind,
             error,
         }),
         PendingLifecycleHook::PreLlmCall {
@@ -373,5 +410,62 @@ pub(in crate::core::turn) fn resolve_failed_lifecycle_hook(
                 error,
             },
         )),
+    }
+}
+
+/// What a `pre_agent_turn` hook reads and the Turn it reviews commits.
+pub(in crate::core::turn) struct PreAgentTurnInput {
+    pub(in crate::core::turn) user_content: Vec<ContentBlock>,
+    pub(in crate::core::turn) input_kind: TurnInputKind,
+    pub(in crate::core::turn) context_input: Vec<ContentBlock>,
+    pub(in crate::core::turn) context_messages: Vec<HookContextMessage>,
+}
+
+/// The input a Turn commits after its pre-agent hook continues. A user's Turn commits the
+/// hook's `user_content`. A `Context` Turn commits its own context, which the hook cannot
+/// change, followed by any content the hook added; with neither, notifications or context
+/// waiting for the Turn are its input.
+fn continued_turn_input(
+    input_kind: TurnInputKind,
+    mut context_input: Vec<ContentBlock>,
+    continued: Vec<ContentBlock>,
+) -> Result<Option<StoredMessage>, CoreError> {
+    match input_kind {
+        TurnInputKind::User => turn_input_message(continued, input_kind),
+        TurnInputKind::Context => {
+            context_input.extend(continued);
+            turn_input_message(context_input, input_kind)
+        }
+    }
+}
+
+/// The input a Turn reports when its pre-agent hook skips or fails it.
+fn reviewed_turn_input(
+    input_kind: TurnInputKind,
+    user_content: Vec<ContentBlock>,
+    context_input: Vec<ContentBlock>,
+) -> Vec<ContentBlock> {
+    match input_kind {
+        TurnInputKind::User => user_content,
+        TurnInputKind::Context => context_input,
+    }
+}
+
+/// The message a Turn's input becomes: a user's message, which must not be empty, or an
+/// injected context message, absent when the context is empty.
+pub(in crate::core::turn) fn turn_input_message(
+    content: Vec<ContentBlock>,
+    input_kind: TurnInputKind,
+) -> Result<Option<StoredMessage>, CoreError> {
+    match input_kind {
+        TurnInputKind::User => {
+            validate_non_empty_content(&content, "pre-agent hook user content")?;
+            Ok(Some(StoredMessage::visible(Message::user(content))))
+        }
+        TurnInputKind::Context if content.is_empty() => Ok(None),
+        TurnInputKind::Context => {
+            validate_non_empty_content(&content, "context input content")?;
+            Ok(Some(StoredMessage::injected(Message::context(content))))
+        }
     }
 }

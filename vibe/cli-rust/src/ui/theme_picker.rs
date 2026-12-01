@@ -2,11 +2,10 @@
 //! list (live-preview highlight, `›` on the current theme), and a hint.
 
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
-use ratatui::widgets::{Block, Borders, Clear};
 use ratatui::Frame;
 
-use super::{hint_line, list_cursor, scrollbar, theme};
+use super::theme::on_bg;
+use super::{hint_line, list_cursor, popup_box, scrollbar};
 use crate::app::App;
 use crate::hints::{self, action, key, Hint};
 use crate::theme_picker::options;
@@ -33,31 +32,9 @@ fn draw_box(app: &mut App, f: &mut Frame, area: Rect) {
     if area.height < 5 {
         return;
     }
-    f.render_widget(Clear, area);
-    f.buffer_mut()
-        .set_style(area, Style::default().bg(theme::background()));
-    let border = theme::border_style().bg(theme::background());
-    f.render_widget(
-        Block::default().borders(Borders::ALL).border_style(border),
-        area,
-    );
-
-    let bx = area.x;
-    let by = area.y;
-    let w = area.width;
-    let h = area.height;
-
-    // Title: bold $primary, one padding col in from the border.
-    f.buffer_mut().set_string(
-        bx + 2,
-        by + 1,
-        "Select Theme",
-        Style::default()
-            .fg(theme::primary())
-            .bg(theme::background())
-            .add_modifier(Modifier::BOLD),
-    );
-
+    popup_box::frame(f, area, on_bg::border());
+    popup_box::title(f, area, "Select Theme");
+    let (bx, by, w, h) = (area.x, area.y, area.width, area.height);
     let visible = h.saturating_sub(5 + hint_line::extra(HINTS, w)) as usize;
     let top = by + 2;
     let opts = options();
@@ -72,37 +49,14 @@ fn draw_box(app: &mut App, f: &mut Frame, area: Rect) {
         let y = top + row as u16;
         let is_hl = i == app.theme_picker.list.selected();
         let is_current = i == current_opt;
-        // Highlight bar spans the option text (from the option's own left
-        // padding up to, but not including, the scrollbar gutter).
-        if is_hl {
-            list_cursor::paint(f, Rect::new(bx + 3, y, w.saturating_sub(7), 1));
-        }
-        // The marker is styled green only; the bold comes from the row
-        // highlight, so an unhighlighted current row keeps a regular `›`.
-        let (base, _) = list_cursor::styles(is_hl);
-        let marker_style = list_cursor::marker_style(base, is_current);
-        f.buffer_mut()
-            .set_string(bx + 3, y, list_cursor::marker(is_current), marker_style);
-        let name_style = match is_current {
-            true => base.add_modifier(Modifier::BOLD),
-            false => base,
-        };
+        // The bar spans the option text up to, but not including, the scrollbar gutter.
+        let row = Rect::new(bx + 3, y, w.saturating_sub(7), 1);
+        let (_, name_style, _) = list_cursor::marked_row(f, row, is_hl, is_current);
         f.buffer_mut().set_string(bx + 5, y, opts[i], name_style);
     }
 
-    // Scrollbar in the last interior column when the list overflows.
-    if total > visible {
-        let bar = Rect::new(bx + w - 4, top, 1, visible as u16);
-        scrollbar::draw(
-            app,
-            f,
-            crate::mouse::MouseTarget::ThemePicker,
-            bar,
-            total as u16,
-            visible as u16,
-            offset as u16,
-        );
-    }
+    let target = crate::mouse::MouseTarget::ThemePicker;
+    scrollbar::column(app, f, target, bx + w - 4, options, total, offset);
 
     hint_line::draw_footer(f, area, HINTS);
 }

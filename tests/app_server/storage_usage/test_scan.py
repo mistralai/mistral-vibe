@@ -717,3 +717,31 @@ def test_older_server_payloads_parse_without_a_scan_id() -> None:
     # Assert
     assert refresh.scan_id is None
     assert update.scan_id is None
+
+
+@pytest.mark.parametrize("how", ["cwd", "worktree"])
+def test_a_folder_a_saved_session_points_to_is_not_offered(
+    tree: Tree, how: str
+) -> None:
+    """*Prepare*: Two unknown bucket folders; a closed, archived session
+    working in a subfolder of the first, by its cwd or by a worktree its
+    metadata lists.
+    *Do*: Scan.
+    *Assert*: Only the second folder is offered for cleanup.
+    """
+    # Prepare
+    bucket = tree.worktrees_root / "repo-0123456789ab"
+    write(bucket / "scratch" / "sub" / "f", 1_000)
+    write(bucket / "other" / "f", 1_000)
+    inside = bucket / "scratch" / "sub"
+    if how == "cwd":
+        tree.session("closed", archived=True, cwd=inside)
+    else:
+        tree.session("closed", archived=True, worktrees=[inside])
+
+    # Do
+    snapshot = _snapshot(scan(_request(tree)))
+
+    # Assert
+    offered = [item.id for item in snapshot.leftover_cleanup.unknown_folders]
+    assert offered == ["repo-0123456789ab/other"]

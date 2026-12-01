@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 from pydantic import ValidationError
 
+from vibe.app_server._remote_value_service import KeyedDiskStore, RemoteValueService
 from vibe.core.experiments._constants import (
     EVAL_CACHE_TTL_SECONDS,
     EVAL_REQUEST_TIMEOUT_SECONDS,
@@ -44,10 +45,8 @@ from vibe.core.telemetry.send import (
 )
 from vibe.core.utils.keyed_json_cache import load_keyed_record, store_keyed_entry
 from vibe.core.utils.remote_cache import (
-    Cached,
     CacheStore,
     RefreshPolicy,
-    RemoteCache,
     RemoteFetchFailedError,
 )
 from vibe.setup.auth.whoami import WhoAmICache
@@ -136,6 +135,11 @@ class ExperimentsKey:
         digest = hashlib.sha256(json.dumps(parts).encode("utf-8")).hexdigest()
         return digest[:32]
 
+    def is_current(self) -> bool:
+        return credential_cache_key_is_current(
+            self.credential, self.config, self.credentials
+        )
+
     @classmethod
     async def of(
         cls,
@@ -177,7 +181,7 @@ class ExperimentsKey:
         )
 
 
-class DiskHeldEvalStore:
+class DiskHeldEvalStore(KeyedDiskStore[ExperimentsKey, HeldEval]):
     """The evals the process serves, on disk for the next process: an app
     server that restarts serves its sessions at once instead of asking
     GrowthBook again. Kept apart from the variants-only eval cache session
@@ -185,34 +189,34 @@ class DiskHeldEvalStore:
     segments the eval by.
     """
 
-    def load(self, key: ExperimentsKey) -> Cached[HeldEval] | None:
-        record = load_keyed_record(
-            EXPERIMENT_HELD_EVAL_CACHE_FILE.path,
-            key.disk_key,
-            ttl_seconds=EVAL_CACHE_TTL_SECONDS,
-            parse=_parse_held_eval,
-        )
-        if record is None:
-            return None
-        held, stored_at = record
-        return Cached(held, stored_at=stored_at)
+    def __init__(self) -> None:
+        super().__init__(_load_held_eval, _store_held_eval)
 
-    def save(self, key: ExperimentsKey, entry: Cached[HeldEval]) -> None:
-        held = entry.value
-        store_keyed_entry(
-            EXPERIMENT_HELD_EVAL_CACHE_FILE.path,
-            key.disk_key,
-            {
-                "response": held.response.model_dump(mode="json"),
-                "attributes": (
-                    held.attributes.model_dump(mode="json")
-                    if held.attributes is not None
-                    else None
-                ),
-                "user_plan": held.user_plan,
-            },
-            stored_at=int(entry.stored_at),
-        )
+
+def _load_held_eval(disk_key: str) -> tuple[HeldEval, int] | None:
+    return load_keyed_record(
+        EXPERIMENT_HELD_EVAL_CACHE_FILE.path,
+        disk_key,
+        ttl_seconds=EVAL_CACHE_TTL_SECONDS,
+        parse=_parse_held_eval,
+    )
+
+
+def _store_held_eval(disk_key: str, held: HeldEval, *, stored_at: int) -> None:
+    store_keyed_entry(
+        EXPERIMENT_HELD_EVAL_CACHE_FILE.path,
+        disk_key,
+        {
+            "response": held.response.model_dump(mode="json"),
+            "attributes": (
+                held.attributes.model_dump(mode="json")
+                if held.attributes is not None
+                else None
+            ),
+            "user_plan": held.user_plan,
+        },
+        stored_at=stored_at,
+    )
 
 
 def _parse_held_eval(payload: Any) -> HeldEval | None:
@@ -236,7 +240,7 @@ def _parse_held_eval(payload: Any) -> HeldEval | None:
         return None
 
 
-class ExperimentsService:
+class ExperimentsService(RemoteValueService[ExperimentsKey, HeldEval, HeldEval]):
     def __init__(
         self,
         *,
@@ -247,11 +251,14 @@ class ExperimentsService:
     ) -> None:
         self._client_factory = client_factory or (lambda url: RemoteEvalClient(url=url))
         self._policy = policy
-        self._cache: RemoteCache[ExperimentsKey, HeldEval] = RemoteCache(
+        # ``evaluate`` waits for the whole fetch: the fetch bounds itself, after
+        # reading the disk copy, so a shorter wait would give up on one about to
+        # answer.
+        super().__init__(
             "Experiments eval",
             policy,
-            self._fetch,
             store=store if store is not None else DiskHeldEvalStore(),
+            first_wait_s=math.inf,
             clock=clock,
         )
 
@@ -262,9 +269,7 @@ class ExperimentsService:
         failed, failed recently, or outlasted its timeout.
         """
         try:
-            # The fetch bounds itself, after reading the disk copy: a shorter
-            # wait here would give up on a fetch about to answer.
-            entry = await self._cache.first(key, timeout_s=math.inf)
+            entry = await self._first(key)
         except RemoteFetchFailedError as exc:
             cause = exc.cause
             if isinstance(cause, ExperimentsEvalFailedError):
@@ -276,10 +281,7 @@ class ExperimentsService:
             raise ExperimentsEvalFailedError("GrowthBook eval timed out")
         return entry.value
 
-    async def close(self) -> None:
-        await self._cache.close()
-
-    async def _fetch(self, key: ExperimentsKey) -> HeldEval:
+    async def _request(self, key: ExperimentsKey) -> HeldEval:
         manager = ExperimentManager(client=self._client_factory(key.eval_url))
         try:
             _, user_plan = await initialize_experiments(
@@ -302,13 +304,10 @@ class ExperimentsService:
             # Without the hash attribute the eval assigns nothing: not held,
             # so a later session retries once the backoff lets it.
             raise ExperimentsEvalFailedError(attributes=attributes, user_plan=user_plan)
-        if not credential_cache_key_is_current(
-            key.credential, key.config, key.credentials
-        ):
-            # A CLI OIDC sign-in during the fetch made it another account's:
-            # neither held for this key nor written to disk.
-            raise ExperimentsEvalFailedError("Signed in to another account")
         return HeldEval(response, attributes, user_plan)
+
+    def _parse(self, fetched: HeldEval) -> HeldEval:
+        return fetched
 
 
 __all__ = [

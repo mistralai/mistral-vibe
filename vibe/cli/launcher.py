@@ -38,6 +38,7 @@ _APP_SERVER_ENV_KEYS = (
     "VIBE_APP_SERVER_BIN",
     "VIBE_APP_SERVER_CWD",
 )
+_INVOCATION_BIN_ENV = "VIBE_INVOCATION_BIN"
 
 
 def main() -> None:
@@ -52,17 +53,20 @@ def exec_rust_cli(
 ) -> None:
     """Run the Rust TUI in the caller's cwd; `app_server_cmd` sets its app-server."""
     env = {**os.environ, **(extra_env or {})}
+    invocation = env.get(_INVOCATION_BIN_ENV) or _invocation_bin(env)
+    if invocation:
+        env[_INVOCATION_BIN_ENV] = invocation
     binary = _rust_cli_binary()
     selected = _app_server_env(env, app_server_cmd, bundled=binary == _BUNDLED_BIN)
     # Stale values from the parent env must not shadow the selected app-server.
     for name in _APP_SERVER_ENV_KEYS:
         env.pop(name, None)
     env.update(selected)
-    argv = [str(binary), *passthrough]
     if sys.platform == "win32":
         # execvpe does not overlay the process on Windows; run and forward the code.
         import subprocess
 
+        argv = [str(binary), *passthrough]
         returncode = subprocess.run(argv, env=env).returncode
         # Windows reports the NTSTATUS unsigned here and signed in shells.
         if returncode & 0xFFFFFFFF == _STATUS_DLL_NOT_FOUND:
@@ -71,7 +75,50 @@ def exec_rust_cli(
                 file=sys.stderr,
             )
         sys.exit(returncode)
+    # Preserve the user-facing invocation as argv[0] across exec so tools
+    # inspecting /proc/<pid>/cmdline see the launched command rather than _bin/vibe-rs.
+    argv = [invocation or str(binary), *passthrough]
     os.execvpe(str(binary), argv, env)
+
+
+def _invocation_bin(env: dict[str, str]) -> str | None:
+    if not sys.argv:
+        return None
+    raw = sys.argv[0]
+    if not raw or raw.startswith("-"):
+        return None
+    if "/" in raw or "\\" in raw:
+        path = Path(raw)
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        normalized = os.path.normpath(str(path))
+        # Console scripts receive their resolved path in sys.argv[0] even when
+        # invoked by bare name on PATH; prefer the bare name when PATH resolves
+        # back to the exact same entry.
+        if bare := _bare_name_on_path(normalized, env.get("PATH")):
+            return bare
+        return normalized
+    return raw
+
+
+def _bare_name_on_path(normalized: str, path_env: str | None) -> str | None:
+    name = Path(normalized).name
+    if not name or name.startswith("-") or not path_env:
+        return None
+    for entry in path_env.split(os.pathsep):
+        if not entry:
+            continue
+        candidate = os.path.join(entry, name)
+        if not os.path.isfile(candidate) or not os.access(candidate, os.X_OK):
+            continue
+        try:
+            if os.path.samefile(candidate, normalized):
+                return name
+        except OSError:
+            pass
+        # First executable match on PATH shadows anything later in PATH.
+        return None
+    return None
 
 
 def _rust_cli_binary() -> Path:

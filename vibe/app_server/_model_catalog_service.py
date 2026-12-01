@@ -18,6 +18,7 @@ import math
 import time
 from typing import Final
 
+from vibe.app_server._remote_value_service import KeyedDiskStore, RemoteValueService
 from vibe.core.config import VibeConfigSchema
 from vibe.core.config._defaults import DEFAULT_MISTRAL_API_BASE
 from vibe.core.model_catalog._constants import (
@@ -40,11 +41,8 @@ from vibe.core.platform_auth._mistral import (
     resolve_principal,
 )
 from vibe.core.utils.remote_cache import (
-    Cached,
     CacheStore,
-    Followed,
     RefreshPolicy,
-    RemoteCache,
     RemoteFetchFailedError,
 )
 from vibe.observability.logging import logger
@@ -127,23 +125,14 @@ class ModelCatalogFetchFailedError(Exception):
     pass
 
 
-class DiskModelCatalogStore:
-    def load(self, key: ModelCatalogKey) -> Cached[ModelCatalogResponse] | None:
-        record = load_cached_model_catalog(key.disk_key)
-        if record is None:
-            return None
-        catalog, stored_at = record
-        return Cached(catalog, stored_at=stored_at)
-
-    def save(self, key: ModelCatalogKey, entry: Cached[ModelCatalogResponse]) -> None:
-        if not key.is_current():
-            return
-        store_cached_model_catalog(
-            key.disk_key, entry.value, stored_at=int(entry.stored_at)
-        )
+class DiskModelCatalogStore(KeyedDiskStore[ModelCatalogKey, ModelCatalogResponse]):
+    def __init__(self) -> None:
+        super().__init__(load_cached_model_catalog, store_cached_model_catalog)
 
 
-class ModelCatalogService:
+class ModelCatalogService(
+    RemoteValueService[ModelCatalogKey, ModelCatalogResponse, ModelCatalogResponse]
+):
     def __init__(
         self,
         *,
@@ -153,28 +142,16 @@ class ModelCatalogService:
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._fetch_catalog = fetch
-        self._cache: RemoteCache[ModelCatalogKey, ModelCatalogResponse] = RemoteCache(
+        # ``ensure`` waits for the whole fetch: the fetch bounds itself, after
+        # reading the disk copy, so a shorter wait would give up on one about to
+        # answer.
+        super().__init__(
             "Model catalog",
             policy,
-            self._fetch,
             store=store if store is not None else DiskModelCatalogStore(),
+            first_wait_s=math.inf,
             clock=clock,
         )
-
-    def on_changed(
-        self, callback: Callable[[ModelCatalogKey], None]
-    ) -> Callable[[], None]:
-        """Be told when the catalog held for a key changes, before any session
-        loads it. Returns the function that stops the callback.
-        """
-        return self._cache.on_changed(callback)
-
-    async def load(self, key: ModelCatalogKey | None) -> ModelCatalogResponse | None:
-        """The catalog held, from memory or disk, never fetched."""
-        if key is None:
-            return None
-        entry = await self._cache.load(key)
-        return entry.value if entry is not None else None
 
     async def check(
         self, key: ModelCatalogKey | None, *, model_locked: bool = False
@@ -186,7 +163,7 @@ class ModelCatalogService:
         caller runs a model the catalog locks), it is old after
         ``LOCKED_MODEL_REFRESH_AFTER_S``.
         """
-        if key is None or await self._cache.load(key) is None:
+        if key is None or await self.load(key) is None:
             return
         self._cache.check(
             key, refresh_after_s=LOCKED_MODEL_REFRESH_AFTER_S if model_locked else None
@@ -237,9 +214,7 @@ class ModelCatalogService:
         ``None`` when the fetch failed, or failed recently.
         """
         try:
-            # The fetch bounds itself, after reading the disk copy: a shorter
-            # wait here would give up on a fetch about to answer.
-            entry = await self._cache.first(key, timeout_s=math.inf)
+            entry = await self._first(key)
         except RemoteFetchFailedError:
             return None
         return entry.value if entry is not None else None
@@ -251,27 +226,19 @@ class ModelCatalogService:
             return None
         return entry.value
 
-    def followed(
-        self, key: ModelCatalogKey
-    ) -> Followed[ModelCatalogKey, ModelCatalogResponse]:
-        return self._cache.followed(key)
-
-    async def close(self) -> None:
-        await self._cache.close()
-
-    async def _fetch(self, key: ModelCatalogKey) -> ModelCatalogResponse:
+    async def _request(self, key: ModelCatalogKey) -> ModelCatalogResponse:
         catalog = await self._fetch_catalog(key.api_base, key.credentials)
         if catalog is None:
             raise ModelCatalogFetchFailedError("Model catalog fetch failed")
-        if not key.is_current():
-            # Neither held for this key nor written to disk.
-            raise ModelCatalogFetchFailedError("Signed in to another account")
+        return catalog
+
+    def _parse(self, fetched: ModelCatalogResponse) -> ModelCatalogResponse:
         logger.info(
             "Model catalog fetched: %d models, recommended=%s",
-            len(catalog.models),
-            next((entry.id for entry in catalog.models if entry.recommended), "none"),
+            len(fetched.models),
+            next((entry.id for entry in fetched.models if entry.recommended), "none"),
         )
-        return catalog
+        return fetched
 
 
 __all__ = [

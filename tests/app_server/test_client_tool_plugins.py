@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import replace
 import json
 from pathlib import Path
+import shutil
 
 import pytest
 
@@ -16,9 +17,14 @@ from vibe.app_server._client_provided_tools import (
     ClientToolResult,
     ClientTools,
 )
-from vibe.app_server._connection_protocol import AgentPlugin, ClientToolDefinitionParams
+from vibe.app_server._connection_protocol import (
+    AgentPlugin,
+    ClientCapabilities,
+    ClientToolDefinitionParams,
+)
 from vibe.app_server._plugins import SessionPlugins, resolve_session_plugins
 from vibe.app_server._process_services import ProcessServices
+from vibe.app_server._provided_tool_executor import provided_tool_executor_factory
 from vibe.app_server._runtime import (
     BoundSessionClientToolRunner,
     HarnessProcess,
@@ -50,6 +56,14 @@ def _definition() -> ClientToolDefinitionParams:
         description="Echo a value",
         input_schema={"type": "object", "properties": {"value": {"type": "string"}}},
         output_schema={"type": "object"},
+    )
+
+
+def _declaring_echo(tmp_path: Path) -> ClientCapabilities:
+    return ClientCapabilities(
+        client_tools=["tools/call"],
+        agent_plugins=[AgentPlugin(name="browser", root=str(_plugin(tmp_path)))],
+        client_tool_definitions=[_definition()],
     )
 
 
@@ -278,7 +292,7 @@ async def test_common_client_executor_preserves_errors_and_caller_identity(
     runner.result = ClientToolResult(
         error=ClientToolError("closed", "browser_interrupted", {"id": "one"})
     )
-    execute = executor.executor_factory(caller)("child")
+    execute = provided_tool_executor_factory(executor.runner_factory(caller))("child")
     result = await execute(
         RustProvidedToolCallAction(
             action_id="action",
@@ -330,7 +344,7 @@ def test_client_tool_call_serialization_preserves_required_input(
 async def test_client_tool_runner_uses_correlated_app_server_requests(
     process_services: ProcessServices, tmp_path: Path
 ) -> None:
-    from vibe.app_server._connection_protocol import ClientCapabilities, ClientInfo
+    from vibe.app_server._connection_protocol import ClientInfo
     from vibe.app_server._runtime import create_harness_server
     from vibe.app_server.client import AppServerClient
     from vibe.app_server.protocol import (
@@ -357,8 +371,7 @@ async def test_client_tool_runner_uses_correlated_app_server_requests(
     assert invalid.value.error.code is ProtocolErrorCode.INVALID_PARAMS
     assert invalid.value.error.message == "Client plugins require tools/call"
     await client.initialize(
-        ClientInfo(name="desktop-test", version="1"),
-        ClientCapabilities(client_tools=["tools/call"]),
+        ClientInfo(name="desktop-test", version="1"), _declaring_echo(tmp_path)
     )
     await client.notify("initialized")
     await client.request(
@@ -436,7 +449,7 @@ async def test_pinned_plugin_calls_client_over_existing_rpc(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
 ) -> None:
     from tests.stubs.local_sandbox import EXECUTE_COMPLETION, ScriptedModel
-    from vibe.app_server._connection_protocol import ClientCapabilities, ClientInfo
+    from vibe.app_server._connection_protocol import ClientInfo
     from vibe.app_server._runtime import create_harness_server
     from vibe.app_server.client import AppServerClient
     from vibe.app_server.protocol import ServerRequest
@@ -518,7 +531,16 @@ async def test_pinned_plugin_calls_client_over_existing_rpc(
 
         host = process._experimental_harness_host
         assert isinstance(host, UnifiedHarnessSessionBackendHost)
-        assert host._provided_tool_groups["browser"].mode == "allow"
+        # The Session API path declares the plugin's tools to the runtime and
+        # answers their calls; nothing is registered on the Host.
+        assert "browser" not in host._provided_tool_groups
+        live = host._live_session(session_id)
+        assert live is not None
+        assert [
+            (group.name, [tool.name for tool in group.tools])
+            for group in live.client_tools.groups
+            if group.name == "browser"
+        ] == [("browser", ["echo"])]
         await client.request(
             "turn/start",
             {
@@ -552,7 +574,7 @@ async def test_pinned_plugin_calls_client_over_existing_rpc(
 async def test_a_client_tool_call_cut_by_a_close_says_it_may_have_run(
     process_services: ProcessServices, tmp_path: Path
 ) -> None:
-    from vibe.app_server._connection_protocol import ClientCapabilities, ClientInfo
+    from vibe.app_server._connection_protocol import ClientInfo
     from vibe.app_server._runtime import create_harness_server
     from vibe.app_server.client import AppServerClient
     from vibe.app_server.protocol import ServerRequest
@@ -567,8 +589,7 @@ async def test_a_client_tool_call_cut_by_a_close_says_it_may_have_run(
     )
     client = AppServerClient(client_transport, run_peer=server.serve)
     await client.initialize(
-        ClientInfo(name="desktop-test", version="1"),
-        ClientCapabilities(client_tools=["tools/call"]),
+        ClientInfo(name="desktop-test", version="1"), _declaring_echo(tmp_path)
     )
     await client.notify("initialized")
     await client.request(
@@ -590,3 +611,181 @@ async def test_a_client_tool_call_cut_by_a_close_says_it_may_have_run(
     assert result.error is not None
     assert result.error.code == "client_tool_unavailable"
     assert "may or may not have run" in result.error.message
+
+
+@pytest.mark.asyncio
+async def test_an_idle_plugin_reload_declares_the_client_tools_it_binds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """*Prepare*: A Desktop client that provides ``browser.echo`` for its
+    ``browser`` plugin, and a session started before that plugin is installed.
+    *Do*: Install the plugin, then reload the session's plugins while idle.
+    *Assert*: The session declares ``browser`` at once, before any Turn: the
+    re-pin changes which client plugin tools it may call.
+    """
+    from vibe.app_server._connection_protocol import ClientCapabilities, ClientInfo
+    from vibe.app_server._runtime import create_harness_server
+    from vibe.app_server.client import AppServerClient
+    from vibe.app_server.transport import memory_transport_pair
+
+    # Prepare
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+    builtins = tmp_path / "builtins"
+    plugin = builtins / "browser"
+    plugin.mkdir(parents=True)
+    process = HarnessProcess(
+        services=process_services, additional_builtin_plugin_roots=[builtins]
+    )
+    client_transport, server_transport = memory_transport_pair()
+    server = await create_harness_server(
+        server_transport, transport_kind="in_process", process=process
+    )
+    client = AppServerClient(client_transport, run_peer=server.serve)
+    try:
+        await client.initialize(
+            ClientInfo(name="desktop-test", version="1"),
+            ClientCapabilities(
+                client_tools=["tools/call"],
+                agent_plugins=[AgentPlugin(name="browser", root=str(plugin))],
+                client_tool_definitions=[_definition()],
+            ),
+        )
+        await client.notify("initialized")
+        started = await client.request(
+            "session/start",
+            {
+                "agentConfig": {
+                    "cwd": str(tmp_path),
+                    "headless": True,
+                    "trustWorkspace": True,
+                }
+            },
+        )
+        session_id = started["state"]["session"]["id"]
+        from mistralai_vibe_local_harness.vibe import UnifiedHarnessSessionBackendHost
+
+        host = process._experimental_harness_host
+        assert isinstance(host, UnifiedHarnessSessionBackendHost)
+        live = host._live_session(session_id)
+        assert live is not None
+
+        def declared() -> list[str]:
+            return [group.name for group in live.client_tools.groups]
+
+        before = declared()
+
+        # Do
+        shutil.rmtree(plugin)
+        _plugin(builtins)
+        await client.request("plugin/reload", {"sessionId": session_id})
+
+        # Assert
+        assert "browser" not in before
+        assert "browser" in declared()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_a_client_tool_its_connection_did_not_declare_fails_without_a_call(
+    process_services: ProcessServices, tmp_path: Path
+) -> None:
+    from vibe.app_server._connection_protocol import ClientInfo
+    from vibe.app_server._runtime import create_harness_server
+    from vibe.app_server.client import AppServerClient
+    from vibe.app_server.protocol import ServerRequest
+    from vibe.app_server.server import _ConnectionClientToolRunner
+    from vibe.app_server.transport import memory_transport_pair
+
+    # Prepare: a connection that declares browser.echo only, as a client
+    # attaching a session opened with more browser tools does.
+    client_transport, server_transport = memory_transport_pair()
+    server = await create_harness_server(
+        server_transport,
+        transport_kind="in_process",
+        process=HarnessProcess(services=process_services),
+    )
+    client = AppServerClient(client_transport, run_peer=server.serve)
+    await client.initialize(
+        ClientInfo(name="desktop-test", version="1"), _declaring_echo(tmp_path)
+    )
+    await client.notify("initialized")
+    await client.request(
+        "session/start", {"agentConfig": {"cwd": str(tmp_path), "headless": True}}
+    )
+    runner = _ConnectionClientToolRunner(server._server.session_link)
+    incoming = client.incoming()
+    sent: list[str] = []
+
+    async def record() -> None:
+        async for message in incoming:
+            if isinstance(message, ServerRequest):
+                sent.append(message.method)
+
+    recording = asyncio.create_task(record())
+
+    # Do: the session calls browser.read.
+    try:
+        result = await asyncio.wait_for(runner.call_tool(_call(name="read")), 2)
+        await asyncio.sleep(0.1)
+    finally:
+        recording.cancel()
+        await asyncio.gather(recording, return_exceptions=True)
+        await incoming.aclose()
+        await client.close()
+
+    # Assert: a tool error naming it; the client is not asked.
+    assert result.error is not None
+    assert result.error.code == "client_tool_undeclared"
+    assert "browser.read" in result.error.message
+    assert "tools/call" not in sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opened_on_session_api", [True, False])
+async def test_client_plugin_tools_follow_the_path_the_session_opened_on(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    opened_on_session_api: bool,
+) -> None:
+    """*Prepare*: A process whose client provides ``browser.echo`` for its
+    ``browser`` plugin, and a Session API switch set the other way from the
+    path a session opened on, as after a switch flip and a move.
+    *Do*: Build a context, as a move does, and derive it for that session.
+    *Assert*: Core holds the plugin's client tools only on the direct path: the
+    Session API path declares them in ``AgentConfig.tools`` instead.
+    """
+    from vibe.app_server._unified_harness_backend_adapter import UnifiedSessionSettings
+    from vibe.app_server.protocol import SessionOptions
+
+    # Prepare
+    monkeypatch.setenv(
+        "VIBE_EXPERIMENTAL_LOCAL_RUNTIME_SESSION_API",
+        "false" if opened_on_session_api else "true",
+    )
+    builtins = tmp_path / "builtins"
+    plugin = _plugin(builtins)
+    process = HarnessProcess(
+        HarnessFilesManager(sources=()),
+        services=process_services,
+        additional_builtin_plugin_roots=[builtins],
+    )
+    process.configure_agent_plugins(
+        [AgentPlugin(name="browser", root=str(plugin))], [_definition()], Runner()
+    )
+
+    # Do
+    context = await process.build_unified_session_context(
+        SessionOptions(cwd=str(tmp_path), trust_workspace=True)
+    )
+    context.derive(UnifiedSessionSettings(session_api=opened_on_session_api))
+
+    # Assert: what the session's plugins give Core when it binds them.
+    [browser] = [
+        definition
+        for definition in context.plugin_provider.core_plugins(context.plugins)
+        if definition.name == "browser"
+    ]
+    in_core = [group.name for group in browser.capabilities.tool_groups]
+    assert in_core == ([] if opened_on_session_api else ["browser"])

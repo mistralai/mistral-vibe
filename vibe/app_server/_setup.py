@@ -8,6 +8,7 @@ semantics stay identical to the in-process wizard.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from vibe import __version__
@@ -34,7 +35,9 @@ from vibe.core.config import (
 from vibe.core.config.harness_files import HarnessFilesManager
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.telemetry.types import LaunchContext
+from vibe.core.types import Backend
 from vibe.observability.logging import logger
+from vibe.setup.auth._auth_mechanism import AuthMechanism
 from vibe.setup.auth._oidc_config import oidc_enabled
 from vibe.setup.auth.api_key_persistence import (
     ProviderCredentialsPersistRequest,
@@ -60,7 +63,13 @@ class SetupRequestHandler:
         self._harness_files = harness_files
 
     async def dispatch(
-        self, method: str, raw_params: dict[str, Any], *, client_info: ClientInfo
+        self,
+        method: str,
+        raw_params: dict[str, Any],
+        *,
+        client_info: ClientInfo,
+        on_auth_mechanism_selected: Callable[[AuthMechanism], AuthMechanism | None]
+        | None = None,
     ) -> ProtocolModel:
         match method:
             case "setup/status":
@@ -68,7 +77,11 @@ class SetupRequestHandler:
                 response = await self._status(params)
             case "setup/store-credential":
                 params = validate_wire(SetupStoreCredentialParams, raw_params)
-                response = await self._store_credential(params, client_info)
+                response = await self._store_credential(
+                    params,
+                    client_info,
+                    on_auth_mechanism_selected=on_auth_mechanism_selected,
+                )
             case "setup/submit-choices":
                 params = validate_wire(SetupSubmitChoicesParams, raw_params)
                 response = await self._submit_choices(params)
@@ -92,6 +105,8 @@ class SetupRequestHandler:
             provider = _named_provider(config, params.provider)
         env_var = provider.api_key_env_var
         offered = _offered_mistral_provider(config, provider)
+        flag_enabled = oidc_enabled()
+        allow_api_key_setup = _allow_mistral_api_key_setup(flag_enabled=flag_enabled)
         return SetupStatusResponse(
             provider=_provider_view(provider),
             console_base_url=config.console_base_url,
@@ -105,7 +120,8 @@ class SetupRequestHandler:
             enable_system_trust_store=config.enable_system_trust_store,
             pinned_console_url=_pinned_console_url(),
             mistral_provider=_provider_view(offered) if offered is not None else None,
-            oidc_enabled=oidc_enabled(),
+            oidc_enabled=flag_enabled,
+            allow_mistral_api_key_setup=(allow_api_key_setup if flag_enabled else None),
             active_credential_source=await active_credential_source(provider),
             mistral_active_credential_source=(
                 await active_credential_source(offered) if offered is not None else None
@@ -113,11 +129,22 @@ class SetupRequestHandler:
         )
 
     async def _store_credential(
-        self, params: SetupStoreCredentialParams, client_info: ClientInfo
+        self,
+        params: SetupStoreCredentialParams,
+        client_info: ClientInfo,
+        *,
+        on_auth_mechanism_selected: Callable[[AuthMechanism], AuthMechanism | None]
+        | None = None,
     ) -> SetupStoreCredentialResponse:
         orchestrator = await self._orchestrator()
         provider = _named_provider(orchestrator.config, params.provider)
-        if uses_cli_oidc_credential(provider.api_key_env_var):
+        target_provider = resolve_api_key_provider(provider)
+        # While the experimental OIDC flag is on without a persisted API-key
+        # setup, keep rejecting Mistral API-key writes when OIDC is active.
+        if (
+            target_provider.api_key_env_var == "MISTRAL_API_KEY"
+            and not _allow_mistral_api_key_setup()
+        ):
             raise RequestFailure(
                 ProtocolErrorCode.INVALID_PARAMS,
                 "OIDC mode requires browser sign-in; disable VIBE_CLI_OIDC_ENABLED to use an API key",
@@ -126,13 +153,26 @@ class SetupRequestHandler:
         # emits needs the running loop. The orchestrator built above is reused
         # for that telemetry instead of paying a second config build.
         outcome = persist_api_key(
-            resolve_api_key_provider(provider),
+            target_provider,
             params.api_key,
             orchestrator=orchestrator,
             launch_context=_launch_context(client_info),
             custom_domain=params.custom_domain,
         )
-        return _store_response(outcome)
+        response = _store_response(outcome)
+        if (
+            response.outcome == "completed"
+            and target_provider.backend == Backend.MISTRAL
+            and (
+                not target_provider.api_key_env_var
+                or target_provider.api_key_env_var == "MISTRAL_API_KEY"
+            )
+            and on_auth_mechanism_selected is not None
+        ):
+            bound = on_auth_mechanism_selected(AuthMechanism.API_KEY)
+            if bound is not None:
+                response = response.model_copy(update={"cli_auth_mechanism": bound})
+        return response
 
     async def _submit_choices(
         self, params: SetupSubmitChoicesParams
@@ -186,6 +226,12 @@ class SetupRequestHandler:
         for failure in failures:
             logger.error("Failed to persist theme to config", exc_info=failure)
         return ["theme"]
+
+
+def _allow_mistral_api_key_setup(*, flag_enabled: bool | None = None) -> bool:
+    """Whether ``setup/store-credential`` accepts a Mistral API key."""
+    enabled = oidc_enabled() if flag_enabled is None else flag_enabled
+    return not (enabled and uses_cli_oidc_credential("MISTRAL_API_KEY"))
 
 
 def _seed_provider(config: VibeConfigSchema) -> ProviderConfig:

@@ -308,7 +308,9 @@ def _get_lock(path: Path) -> asyncio.Lock:
     if _FILE_WRITE_LOCK_LOOP is not loop:
         _FILE_WRITE_LOCKS.clear()
         _FILE_WRITE_LOCK_LOOP = loop
-    key = str(path.resolve())
+    # Not resolve(): a syscall on the event loop. Callers build each path
+    # from one already resolved root.
+    key = os.path.abspath(path)
     lock = _FILE_WRITE_LOCKS.get(key)
     if lock is None:
         lock = _FILE_WRITE_LOCKS[key] = asyncio.Lock()

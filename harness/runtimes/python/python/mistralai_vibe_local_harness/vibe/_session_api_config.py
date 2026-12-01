@@ -8,6 +8,8 @@ with one ``AgentConfig``. This module converts between them.
 
 Only the model route converts both ways: the model, its sampling settings, its
 limits (context window, output cap, image input) and the compaction threshold.
+The declared tools (``AgentConfig.tools``) are not Runtime settings: the Session
+API transport offers them itself and answers their calls through callbacks.
 A caller states the limits it knows, as an Agents SDK caller does on its
 completion config, and the Runtime's profile compiler fills in the rest. Every
 other ``AgentConfig`` field is reported back as written and refused on write
@@ -254,7 +256,11 @@ def _route_from_completion(
         if completion.reasoning_effort is None
         else completion.reasoning_effort
     )
-    if thinking not in _THINKING_LEVELS:
+    # A level of the model's own (say ``turbo``) reads back as it runs, so a
+    # write that keeps it and the model, such as one that only changes the
+    # tools, keeps it. Another model may not know that level.
+    kept = thinking == route.thinking and completion.model in {None, route.model}
+    if thinking not in _THINKING_LEVELS and not kept:
         raise SessionConfigRejectedError(["completion.reasoning_effort"])
     max_output = (
         completion.max_tokens
@@ -275,6 +281,13 @@ def _route_from_completion(
     )
 
 
+_APPLIED_ELSEWHERE = frozenset({"completion", "auto_compact_threshold", "tools"})
+"""Fields compared on their own: the model route, and the declared tools, which
+the Session API transport offers through ``client_tool`` callbacks."""
+
+
+# TODO(ADR 0042): read `subagent_policy.experimental_idle_starts` into `LocalRuntimeAdapterConfig.idle_starts`, and
+# `builtins.wake_idle_on_commands` into `LocalRuntimeAdapterConfig.wake_idle_on_commands`, once a Session is created from an `AgentConfig`; today the CLI's own config creates it and `config/write` refuses `subagent_policy` here.
 def _refused_fields(current: AgentConfig, written: AgentConfig) -> list[str]:
     refused: list[str] = []
     for key in sorted(set(current.completion) | set(written.completion)):
@@ -282,12 +295,8 @@ def _refused_fields(current: AgentConfig, written: AgentConfig) -> list[str]:
             continue
         if current.completion.get(key) != written.completion.get(key):
             refused.append(f"completion.{key}")
-    current_rest = current.model_dump(
-        mode="json", exclude={"completion", "auto_compact_threshold"}
-    )
-    written_rest = written.model_dump(
-        mode="json", exclude={"completion", "auto_compact_threshold"}
-    )
+    current_rest = current.model_dump(mode="json", exclude=set(_APPLIED_ELSEWHERE))
+    written_rest = written.model_dump(mode="json", exclude=set(_APPLIED_ELSEWHERE))
     # Both sides' keys: a field one dump leaves out, such as a stream idle limit left
     # to the Runtime's default, still differs from a value the other side states.
     refused.extend(

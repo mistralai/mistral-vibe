@@ -15,7 +15,13 @@ from vibe.app_server._import_jobs import (
 )
 from vibe.app_server._model import ProtocolModel
 from vibe.app_server._vibe_projects import LocalProjectStoreFactory, VibeProjectService
-from vibe.app_server.models import ImportHarness, ImportHarnessDiscovery
+from vibe.app_server.models import (
+    ImportHarness,
+    ImportHarnessDiscovery,
+    ImportHarnessResult,
+    ImportSkippedSession,
+    ImportSkipReason,
+)
 from vibe.app_server.protocol import (
     ImportDiscoveryResponse,
     ImportJobReadResponse,
@@ -23,7 +29,7 @@ from vibe.app_server.protocol import (
     ImportJobUpdatedParams,
     ProtocolErrorCode,
 )
-from vibe.core.imports._harness_port import ImportHarnessPort
+from vibe.core.imports._harness_port import ImportHarnessPort, ImportRunResult
 from vibe.core.imports._session import ImportedSessionWriter
 from vibe.core.imports.adapters.claude_home import ClaudeHome
 from vibe.core.imports.adapters.claude_project import ClaudeProjectSource
@@ -35,12 +41,33 @@ logger = logging.getLogger(__name__)
 class _ImportHarnessesRunner:
     """Runs the selected source harnesses in their requested order."""
 
-    def __init__(self, harnesses: list[ImportHarnessPort]) -> None:
+    def __init__(
+        self, harnesses: list[tuple[ImportHarness, ImportHarnessPort]]
+    ) -> None:
         self._harnesses = harnesses
 
-    async def run(self) -> None:
-        for harness in self._harnesses:
-            await harness.run()
+    async def run(self) -> list[ImportHarnessResult]:
+        return [
+            _harness_result(harness, await importer.run())
+            for harness, importer in self._harnesses
+        ]
+
+
+def _harness_result(
+    harness: ImportHarness, result: ImportRunResult
+) -> ImportHarnessResult:
+    return ImportHarnessResult(
+        harness=harness,
+        imported_session_count=result.imported_session_count,
+        skipped_sessions=[
+            ImportSkippedSession(
+                source_session_id=skipped.source_session_id,
+                source_cwd=str(skipped.source_cwd),
+                reason=ImportSkipReason(skipped.reason.value),
+            )
+            for skipped in result.skipped_sessions
+        ],
+    )
 
 
 type Notify = Callable[[str, ProtocolModel], Awaitable[None]]
@@ -92,10 +119,10 @@ class ImportsService:
     async def start(
         self, harnesses: list[ImportHarness], *, notify: Notify
     ) -> DispatchResult:
-        selected_harnesses: list[ImportHarnessPort] = []
+        selected_harnesses: list[tuple[ImportHarness, ImportHarnessPort]] = []
         for harness in harnesses:
             try:
-                selected_harnesses.append(self._harnesses[harness])
+                selected_harnesses.append((harness, self._harnesses[harness]))
             except KeyError as exc:
                 raise ValueError(f"Unsupported import harness: {harness}") from exc
         try:

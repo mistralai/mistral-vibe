@@ -164,7 +164,10 @@ pub(super) fn rename_session(app: &mut App, client: &Arc<Client>, value: &str) {
                 .unwrap_or_else(|| {
                     CommandEvent::Error("Failed to rename session: invalid response".to_owned())
                 }),
-            Err(error) => CommandEvent::Error(format!("Failed to rename session: {error}")),
+            Err(error) => CommandEvent::Error(format!(
+                "Failed to rename session: {}",
+                crate::server::request_error::describe(&error)
+            )),
         };
         let _ = tx.try_send(event);
     });

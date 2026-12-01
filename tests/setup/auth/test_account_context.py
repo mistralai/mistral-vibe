@@ -188,3 +188,76 @@ def test_account_context_cache_invalidates_legacy_format():
         entry["format"] = 2
     WHOAMI_CACHE_FILE.path.write_text(json.dumps(entries))
     assert load_cached_whoami("principal") is None
+
+
+@pytest.mark.asyncio
+async def test_account_context_403_does_not_reject_or_refresh_oidc_credentials(
+    monkeypatch, tokens, respx_mock
+):
+    """HTTP 403 on /api/vibe/account-context must not invalidate the OIDC
+    credential or trigger a token refresh.
+    """
+    from vibe.setup.auth.whoami import AccountGatewayForbidden
+
+    monkeypatch.setenv("VIBE_CLI_OIDC_ORGANIZATION_ID", "org")
+    refresh_calls = 0
+
+    def unexpected_refresh(rejected_revision: str) -> str:
+        nonlocal refresh_calls
+        del rejected_revision
+        refresh_calls += 1
+        return "must-not-refresh"
+
+    credentials = CliOidcPlatformCredentialProvider(
+        OidcTenantResolver(),
+        id_token=lambda: tokens.id_token.get_secret_value(),
+        refresh_id_token=unexpected_refresh,
+        stored_tokens=lambda: tokens,
+    )
+    route = respx_mock.get("https://console.mistral.ai/api/vibe/account-context").mock(
+        return_value=httpx.Response(403)
+    )
+
+    with pytest.raises(AccountGatewayForbidden):
+        await HttpAccountGateway().read(
+            base_url="https://console.mistral.ai", credentials=credentials
+        )
+
+    assert route.call_count == 1
+    assert refresh_calls == 0
+    # The credential must still resolve cleanly afterwards.
+    from vibe.core.platform_auth import (
+        PlatformCredentialSnapshot,
+        PlatformCredentialTarget,
+    )
+
+    still_valid = await credentials.resolve(
+        PlatformCredentialTarget("https://console.mistral.ai")
+    )
+    assert isinstance(still_valid, PlatformCredentialSnapshot)
+
+
+@pytest.mark.asyncio
+async def test_account_controller_403_maps_to_unavailable_without_clearing_whoami(
+    tokens,
+):
+    """AccountController maps HTTP 403 (AccountGatewayForbidden) to UNAVAILABLE
+    without clearing cached whoami or prompting re-authentication.
+    """
+    from vibe.app_server.models import AccountStatus
+    from vibe.setup.auth.whoami import AccountGatewayForbidden
+
+    config = build_test_vibe_config()
+    host = MagicMock(
+        config=config,
+        config_orchestrator=MagicMock(config=config),
+        apply_account_whoami=AsyncMock(),
+        clear_account_whoami=AsyncMock(),
+    )
+    gateway = MagicMock(read=AsyncMock(side_effect=AccountGatewayForbidden()))
+    controller = AccountController(host, gateway, credentials=lambda _: _oidc(tokens))
+
+    view = await controller.read()
+
+    assert view.status is AccountStatus.UNAVAILABLE
+    host.clear_account_whoami.assert_not_awaited()

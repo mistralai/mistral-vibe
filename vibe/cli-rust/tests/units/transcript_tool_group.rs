@@ -4,6 +4,7 @@ use serde_json::json;
 use vibe_rs::server::PublicSessionState;
 use vibe_rs::transcript::Transcript;
 
+use crate::common::entries::user;
 use crate::support::live;
 
 fn effect(id: &str, state: &str) -> serde_json::Value {
@@ -16,12 +17,7 @@ fn effect(id: &str, state: &str) -> serde_json::Value {
 }
 
 fn user_message(id: &str) -> serde_json::Value {
-    json!({
-        "id": id,
-        "type": "message",
-        "role": "user",
-        "content": [{"type": "text", "text": "hi"}],
-    })
+    user(id, "hi").json()
 }
 
 fn answered_callback(id: &str) -> serde_json::Value {
@@ -133,137 +129,43 @@ fn trailing_group_settles_on_a_rebuild() {
     );
 }
 
-/// A widget-less entry between two call rounds must not open a second block:
-/// every call lands in the same collapsed group (VIBE-4587).
+/// A widget-less entry never opens a second block, and the header and border land on the calls that paint (VIBE-4587).
 #[test]
-fn answered_callback_keeps_call_rounds_in_one_group() {
-    let transcript = live(&[
-        effect("e1", "completed"),
-        answered_callback("cb1"),
-        effect("e2", "completed"),
-    ]);
-    assert_eq!(
-        transcript.expandable_ids(),
-        vec!["tool-group:e1".to_owned()]
-    );
-    assert!(transcript.entry(0).unwrap().group.unwrap().first);
-    assert!(transcript.entry(2).unwrap().group.unwrap().last);
+fn widget_less_entries_keep_call_rounds_in_one_group() {
+    for (case, entry, at, first, last) in [
+        ("callback between", answered_callback("cb1"), 1, 0, 2),
+        ("server notice between", server_notice("n1"), 1, 0, 2),
+        ("unknown entry between", unknown_entry("u1"), 1, 0, 2),
+        ("agent change between", agent_change("c1"), 1, 0, 2),
+        // The notice paints nothing: the fired loop shows on its prompt instead.
+        ("loop notice", scheduled_loop_notice("n1"), 1, 0, 2),
+        ("callback first", answered_callback("cb1"), 0, 1, 2),
+        ("callback last", answered_callback("cb1"), 2, 0, 1),
+    ] {
+        let mut entries = vec![effect("e1", "completed"), effect("e2", "completed")];
+        entries.insert(at, entry);
+        let transcript = live(&entries);
+        let group = |index| transcript.entry(index).unwrap().group.unwrap();
+        assert_eq!(transcript.expandable_ids(), ["tool-group:e1"], "{case}");
+        assert!(group(first).first && group(last).last, "{case}");
+    }
 }
 
 #[test]
-fn widget_less_server_notice_keeps_call_rounds_in_one_group() {
-    let transcript = live(&[
-        effect("e1", "completed"),
-        server_notice("n1"),
-        effect("e2", "completed"),
-    ]);
-    assert_eq!(
-        transcript.expandable_ids(),
-        vec!["tool-group:e1".to_owned()]
-    );
-}
-
-#[test]
-fn unknown_entry_keeps_call_rounds_in_one_group() {
-    let transcript = live(&[
-        effect("e1", "completed"),
-        unknown_entry("u1"),
-        effect("e2", "completed"),
-    ]);
-    assert_eq!(
-        transcript.expandable_ids(),
-        vec!["tool-group:e1".to_owned()]
-    );
-}
-
-#[test]
-fn agent_change_keeps_call_rounds_in_one_group() {
-    let transcript = live(&[
-        effect("e1", "completed"),
-        agent_change("c1"),
-        effect("e2", "completed"),
-    ]);
-    assert_eq!(
-        transcript.expandable_ids(),
-        vec!["tool-group:e1".to_owned()]
-    );
-}
-
-/// The group's header and border land on the first and last rows that paint,
-/// so a widget-less entry may also open or close the run.
-#[test]
-fn widget_less_entry_first_keeps_header_on_first_call() {
-    let transcript = live(&[
-        answered_callback("cb1"),
-        effect("e1", "completed"),
-        effect("e2", "completed"),
-    ]);
-    assert_eq!(
-        transcript.expandable_ids(),
-        vec!["tool-group:e1".to_owned()]
-    );
-    assert!(transcript.entry(1).unwrap().group.unwrap().first);
-    assert!(transcript.entry(2).unwrap().group.unwrap().last);
-}
-
-#[test]
-fn widget_less_entry_last_keeps_border_on_last_call() {
-    let transcript = live(&[
-        effect("e1", "completed"),
-        effect("e2", "completed"),
-        answered_callback("cb1"),
-    ]);
-    assert_eq!(
-        transcript.expandable_ids(),
-        vec!["tool-group:e1".to_owned()]
-    );
-    assert!(transcript.entry(0).unwrap().group.unwrap().first);
-    assert!(transcript.entry(1).unwrap().group.unwrap().last);
-}
-
-#[test]
-fn scheduled_loop_notice_does_not_split_call_rounds() {
-    // The notice paints nothing: the fired loop shows on its prompt instead.
-    let transcript = live(&[
-        effect("e1", "completed"),
-        scheduled_loop_notice("n1"),
-        effect("e2", "completed"),
-    ]);
-    assert_eq!(
-        transcript.expandable_ids(),
-        vec!["tool-group:e1".to_owned()]
-    );
-}
-
-#[test]
-fn scheduled_loop_prompt_splits_call_rounds() {
-    let transcript = live(&[
-        effect("e1", "completed"),
-        effect("e2", "completed"),
-        user_message("u1"),
-        scheduled_loop_notice("n1"),
-        effect("e3", "completed"),
-        effect("e4", "completed"),
-    ]);
-    assert_eq!(
-        transcript.expandable_ids(),
-        vec!["tool-group:e1".to_owned(), "tool-group:e3".to_owned()]
-    );
-}
-
-#[test]
-fn local_notice_still_splits_call_rounds() {
-    let mut notice = server_notice("n1");
-    notice["local"] = true.into();
-    let transcript = live(&[
-        effect("e1", "completed"),
-        effect("e2", "completed"),
-        notice,
-        effect("e3", "completed"),
-        effect("e4", "completed"),
-    ]);
-    assert_eq!(
-        transcript.expandable_ids(),
-        vec!["tool-group:e1".to_owned(), "tool-group:e3".to_owned()]
-    );
+fn a_loop_prompt_or_a_local_notice_splits_call_rounds() {
+    let mut local_notice = server_notice("n1");
+    local_notice["local"] = true.into();
+    for (case, between) in [
+        (
+            "scheduled loop prompt",
+            vec![user_message("u1"), scheduled_loop_notice("n1")],
+        ),
+        ("local notice", vec![local_notice]),
+    ] {
+        let mut entries = vec![effect("e1", "completed"), effect("e2", "completed")];
+        entries.extend(between);
+        entries.extend([effect("e3", "completed"), effect("e4", "completed")]);
+        let ids = live(&entries).expandable_ids();
+        assert_eq!(ids, ["tool-group:e1", "tool-group:e3"], "{case}");
+    }
 }

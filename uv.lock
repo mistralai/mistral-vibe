@@ -16,6 +16,7 @@ exclude-newer-span = "P2D"
 
 [options.exclude-newer-package]
 mistralai = false
+mistralai-vibe-harness = false
 
 [manifest]
 constraints = [
@@ -743,14 +744,14 @@ wheels = [
 
 [[package]]
 name = "jsonpatch"
-version = "1.33"
+version = "1.48"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jsonpointer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/42/78/18813351fe5d63acad16aec57f94ec2b70a09e53ca98145589e185423873/jsonpatch-1.33.tar.gz", hash = "sha256:9fcd4009c41e6d12348b4a0ff2563ba56a2923a7dfee731d004e212e1ee5030c", size = 21699, upload-time = "2023-06-26T12:07:29.144Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/9c/b5/0236966b8a3d5b9bf147ea81932c0cd59358a77497bdb95d137e5ee3f080/jsonpatch-1.48.tar.gz", hash = "sha256:81e9a03754137a1201d9b534ddd599cc0eb5983fe941bce238dc8a76e442bb94", size = 85549, upload-time = "2026-11-19T21:16:43.769Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/73/07/02e16ed01e04a374e644b575638ec7987ae846d25ad97bcc9945a3ee4b0e/jsonpatch-1.33-py2.py3-none-any.whl", hash = "sha256:0ae28c0cd062bbd8b8ecc26d7d164fbbea9652a1a3693f3b956c1eae5145dade", size = 12898, upload-time = "2023-06-16T21:01:28.466Z" },
+    { url = "https://files.pythonhosted.org/packages/76/79/524d5f481ffd5095dd8fdf273bc410214d1a2bb19e6c9a3f379071f1cfc4/jsonpatch-1.48-py3-none-any.whl", hash = "sha256:389f25f006940b7bc939c33ca0f6cf8875527dc70599520652a269040ce40b63", size = 27220, upload-time = "2026-11-19T21:16:42.63Z" },
 ]
 
 [[package]]
@@ -764,11 +765,11 @@ wheels = [
 
 [[package]]
 name = "jsonpointer"
-version = "3.1.1"
+version = "3.12"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/18/c7/af399a2e7a67fd18d63c40c5e62d3af4e67b836a2107468b6a5ea24c4304/jsonpointer-3.1.1.tar.gz", hash = "sha256:0b801c7db33a904024f6004d526dcc53bbb8a4a0f4e32bfd10beadf60adf1900", size = 9068, upload-time = "2026-03-23T22:32:32.458Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/46/cb/2c3112a061a718d93866c2555dad1e9d53865e4703d0f3be550d252b277b/jsonpointer-3.12.tar.gz", hash = "sha256:7a3dcc11b64053eaa9c549e85e413f8d40a075215f793a331bed9182a14251ae", size = 23217, upload-time = "2026-11-11T09:34:22.894Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/9e/6a/a83720e953b1682d2d109d3c2dbb0bc9bf28cc1cbc205be4ef4be5da709d/jsonpointer-3.1.1-py3-none-any.whl", hash = "sha256:8ff8b95779d071ba472cf5bc913028df06031797532f08a7d5b602d8b2a488ca", size = 7659, upload-time = "2026-03-23T22:32:31.568Z" },
+    { url = "https://files.pythonhosted.org/packages/72/07/3c953fceee478798f6bdf7b39e0da0793f437e8b5f9e9e1360fba32fb25c/jsonpointer-3.12-py3-none-any.whl", hash = "sha256:89f391335ee2719ae72149e1bf30a4d4c7c5d92f15a3f53faa8d20cc7c6c7f19", size = 10562, upload-time = "2026-11-11T09:34:21.711Z" },
 ]
 
 [[package]]
@@ -999,7 +1000,7 @@ wheels = [
 
 [[package]]
 name = "mistral-vibe"
-version = "3.1.5"
+version = "3.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "agent-client-protocol" },
@@ -1091,7 +1092,7 @@ dependencies = [
     { name = "starlette" },
     { name = "structlog" },
     { name = "tenacity" },
-    { name = "tomli-w" },
+    { name = "tomlkit" },
     { name = "tree-sitter" },
     { name = "tree-sitter-bash" },
     { name = "truststore" },
@@ -1131,7 +1132,7 @@ dev = [
     { name = "respx" },
     { name = "rich" },
     { name = "ruff" },
-    { name = "tomlkit" },
+    { name = "tomli-w" },
     { name = "twine" },
     { name = "typos" },
     { name = "vulture" },
@@ -1174,9 +1175,9 @@ requires-dist = [
     { name = "jaraco-functools", specifier = "==4.4.0" },
     { name = "jeepney", marker = "sys_platform == 'linux'", specifier = "==0.9.0" },
     { name = "joserfc", specifier = "==1.7.7" },
-    { name = "jsonpatch", specifier = "==1.33" },
+    { name = "jsonpatch", specifier = "==1.48" },
     { name = "jsonpath-python", specifier = "==1.1.5" },
-    { name = "jsonpointer", specifier = "==3.1.1" },
+    { name = "jsonpointer", specifier = "==3.12" },
     { name = "jsonschema", specifier = "==4.26.0" },
     { name = "jsonschema-specifications", specifier = "==2025.9.1" },
     { name = "keyring", specifier = "==25.7.0" },
@@ -1185,7 +1186,7 @@ requires-dist = [
     { name = "mcp-types", specifier = "==2.3.0" },
     { name = "miniaudio", specifier = "==1.73" },
     { name = "mistralai", specifier = "==3.5.0" },
-    { name = "mistralai-vibe-harness", specifier = "==0.1.22", index = "https://pypi.org/simple" },
+    { name = "mistralai-vibe-harness", specifier = "==0.1.28", index = "https://pypi.org/simple" },
     { name = "more-itertools", specifier = "==11.0.2" },
     { name = "opentelemetry-api", specifier = "==1.45.1" },
     { name = "opentelemetry-exporter-http-transport", specifier = "==0.66b1" },
@@ -1228,7 +1229,7 @@ requires-dist = [
     { name = "starlette", specifier = "==1.3.1" },
     { name = "structlog", specifier = "==26.1.0" },
     { name = "tenacity", specifier = "==9.2.1" },
-    { name = "tomli-w", specifier = "==1.2.0" },
+    { name = "tomlkit", specifier = "==0.15.2" },
     { name = "tree-sitter", specifier = "==0.26.0" },
     { name = "tree-sitter-bash", specifier = "==0.25.1" },
     { name = "truststore", specifier = "==0.10.4" },
@@ -1268,7 +1269,7 @@ dev = [
     { name = "respx", specifier = ">=0.22.0" },
     { name = "rich", specifier = ">=14.0.0" },
     { name = "ruff", specifier = ">=0.15.18" },
-    { name = "tomlkit", specifier = ">=0.13.0" },
+    { name = "tomli-w", specifier = ">=1.2.0" },
     { name = "twine", specifier = ">=5.0.0" },
     { name = "typos", specifier = ">=1.34.0" },
     { name = "vulture", specifier = ">=2.14" },
@@ -1295,7 +1296,7 @@ wheels = [
 
 [[package]]
 name = "mistralai-vibe-harness"
-version = "0.1.22"
+version = "0.1.28"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
@@ -1308,11 +1309,11 @@ dependencies = [
     { name = "tenacity" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/04/88/38db574d03b48cb45c25a9682815c33412fb4c802a1872653c4b80bf2c51/mistralai_vibe_harness-0.1.22-cp312-abi3-macosx_10_12_x86_64.whl", hash = "sha256:978c8988bec51880599d8f8dd3a63cc96f775e4ba01ebc8f8f37132facdd1b10", size = 23296043, upload-time = "2026-11-13T13:25:44.962Z" },
-    { url = "https://files.pythonhosted.org/packages/01/fc/64d065bf5d5f1791a366bf301d7e4d7a5343d1c7c36d98087214121d04d2/mistralai_vibe_harness-0.1.22-cp312-abi3-macosx_11_0_arm64.whl", hash = "sha256:3d6e18ee40ad5b591342f482dbe1944e5ba6a50ca4e8d94760752474e8bbbd37", size = 21889782, upload-time = "2026-11-13T13:25:48.126Z" },
-    { url = "https://files.pythonhosted.org/packages/82/8c/e531fb88a5b1d6e38416e87fc860d829259b305216180de698b2ede29da1/mistralai_vibe_harness-0.1.22-cp312-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:ba6910440bc2f29d958d08857cc1707072ee711749c1efb20dc41a2f1b60e9a8", size = 23202060, upload-time = "2026-11-13T13:25:51.154Z" },
-    { url = "https://files.pythonhosted.org/packages/d3/cb/e9040e4525ad48ffa1a1977db48b18e529eff454775e1022dfb1fe5a247e/mistralai_vibe_harness-0.1.22-cp312-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:f72696c9698c609851097fcc8762473eee226b46882a79dbd980102c45619845", size = 24575803, upload-time = "2026-11-13T13:25:54.373Z" },
-    { url = "https://files.pythonhosted.org/packages/5f/dc/173d8de4cfae5334470f1285f501d8333d6782a5123b6e0118421a535983/mistralai_vibe_harness-0.1.22-cp312-abi3-win_amd64.whl", hash = "sha256:19659dd9f63c8b03d66726b5b95ce9e6896f85b8d2c92dd5ea0fb2965a9b1438", size = 23968532, upload-time = "2026-11-13T13:25:58.368Z" },
+    { url = "https://files.pythonhosted.org/packages/de/16/59eaccf77bf9c8a3ddfeb6628319f0dd7c3fce58b8281bb4faf8606a7dda/mistralai_vibe_harness-0.1.28-cp312-abi3-macosx_10_12_x86_64.whl", hash = "sha256:0e57c484395af010f804745f5f820c9cdf8735e8fb81420acd794e31f6dc7dc0", size = 24078778, upload-time = "2026-11-26T13:42:59.232Z" },
+    { url = "https://files.pythonhosted.org/packages/28/1d/c6286ae90d9d9b46d37ea705b8c2bfe006550f075ad539fbe12693853526/mistralai_vibe_harness-0.1.28-cp312-abi3-macosx_11_0_arm64.whl", hash = "sha256:a6e370d768aa912f38224336d9e957eea6af4ca7e6f94f653f67cb59d0d087dc", size = 22643334, upload-time = "2026-11-26T13:43:03.229Z" },
+    { url = "https://files.pythonhosted.org/packages/de/c5/0529f86bc5946b2798dc460447481a796bd70384bb6102841e83ccecf6a0/mistralai_vibe_harness-0.1.28-cp312-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:f1c48c2f3c8de02af8c4f605f8d3fae2850f42929b044f37a7c6924575a79fd4", size = 24012628, upload-time = "2026-11-26T13:43:07.92Z" },
+    { url = "https://files.pythonhosted.org/packages/be/fe/52d03dbb4178ee7ea5792fc0353a1564c841ca37044134fbed36251ab3dc/mistralai_vibe_harness-0.1.28-cp312-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:2d71404d5d24f160c35fed2287fd5cd0519176bc669a857f8061806c78da1662", size = 25398141, upload-time = "2026-11-26T13:43:13.278Z" },
+    { url = "https://files.pythonhosted.org/packages/5f/3d/4bb94c8ffcd8e32463a2a6c9509e4a32f06d2c5926c9da021f28c88a93d1/mistralai_vibe_harness-0.1.28-cp312-abi3-win_amd64.whl", hash = "sha256:20e24475edba1885dd9487cec39ae90e2f726af0d704c512b3a8f314c005b2b1", size = 24789051, upload-time = "2026-11-26T13:43:17.56Z" },
 ]
 
 [[package]]
@@ -2504,11 +2505,11 @@ wheels = [
 
 [[package]]
 name = "tomlkit"
-version = "0.14.0"
+version = "0.15.2"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/c3/af/14b24e41977adb296d6bd1fb59402cf7d60ce364f90c890bd2ec65c43b5a/tomlkit-0.14.0.tar.gz", hash = "sha256:cf00efca415dbd57575befb1f6634c4f42d2d87dbba376128adb42c121b87064", size = 187167, upload-time = "2026-01-13T01:14:53.304Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/08/72/fc01563df95c189a9f65850096bdc205bc2fe37da6c740cd64afaf18d07e/tomlkit-0.15.2.tar.gz", hash = "sha256:83e32755ba1d20d9340bd069ee97e9f6232ba2346b63ffcba425de01f7e327a6", size = 190522, upload-time = "2026-10-16T04:07:08.166Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b5/11/87d6d29fb5d237229d67973a6c9e06e048f01cf4994dee194ab0ea841814/tomlkit-0.14.0-py3-none-any.whl", hash = "sha256:592064ed85b40fa213469f81ac584f67a4f2992509a7c3ea2d632208623a3680", size = 39310, upload-time = "2026-01-13T01:14:51.965Z" },
+    { url = "https://files.pythonhosted.org/packages/da/46/7d84138a60a8bd796825b2d38ebe92d0d16501ca57d501b7c5d677401bbc/tomlkit-0.15.2-py3-none-any.whl", hash = "sha256:05562412163a3037b94497385fb7f9204c637bc605af7a48199e41cf2272f437", size = 52225, upload-time = "2026-10-16T04:07:09.216Z" },
 ]
 
 [[package]]

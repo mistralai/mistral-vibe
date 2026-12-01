@@ -8,8 +8,6 @@ use serde::Deserialize;
 #[serde(rename_all = "camelCase")]
 pub struct PublicSessionArtifact {
     pub id: String,
-    pub session_id: String,
-    pub kind: String,
     pub provider: String,
     pub external_key: String,
     pub external_url: String,
@@ -95,15 +93,10 @@ pub enum CheckOutcome {
     Unknown,
 }
 
-/// The CI checks summary (`checks` on the details): an overall state plus the
-/// per-check entries rendered in the PR window.
+/// The CI checks summary (`checks` on the details): the per-check entries rendered in the PR window.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChecksSummary {
-    #[serde(default)]
-    pub state: Option<String>,
-    #[serde(default)]
-    pub checked_at: Option<String>,
     #[serde(default)]
     pub checks: Vec<CheckStatus>,
 }

@@ -6,7 +6,7 @@ use ratatui::Frame;
 
 use super::browser_box::{self, draw_frame};
 use super::theme;
-use super::visual_lines::{merge, text, wrap_folded, wrap_indented, Sc, VisualLine};
+use super::visual_lines::{option_lines, text, wrap_folded, wrap_indented, Sc, VisualLine};
 use crate::app::App;
 use crate::mouse::MouseTarget;
 use crate::plugins::rows::{self, Row};
@@ -44,11 +44,10 @@ fn lay_out(app: &App, width: usize) -> Vec<VisualLine> {
         })
         .max()
         .unwrap_or(0);
-    let mut out = Vec::new();
-    for (index, row) in rows.iter().enumerate() {
-        let highlighted = index == state.list.selected() && row.selectable();
+    let selected = state.list.selected();
+    option_lines(&rows, selected, Row::selectable, |row, highlighted| {
         let (base, dim) = styles(highlighted);
-        let wrapped = match row {
+        match row {
             Row::Entry(entry) => {
                 let mut chars = entry_chars(&plugins[*entry], name_width, base, dim);
                 chars.truncate(width);
@@ -62,15 +61,8 @@ fn lay_out(app: &App, width: usize) -> Vec<VisualLine> {
             }
             Row::Dim(line) => wrap_indented(line, dim, width),
             Row::Detail(line) => detail_chars(line, base, dim, width),
-        };
-        let option = row.selectable().then_some(index);
-        out.extend(wrapped.into_iter().map(|chars| VisualLine {
-            option,
-            highlighted,
-            spans: merge(&chars),
-        }));
-    }
-    out
+        }
+    })
 }
 
 /// Disabled options take `$text-disabled`.

@@ -111,6 +111,19 @@ pub fn slash_command_used(app: &App, command: &str, command_type: &str) {
     );
 }
 
+/// A builtin command typed with arguments, such as `/loop 10m check the build`.
+pub fn slash_command_with_args(app: &App, command: &str) {
+    record(
+        app,
+        event::SLASH_COMMAND_USED,
+        bmap(json!({
+            "command": command.trim_start_matches('/'),
+            "command_type": "builtin",
+            "has_args": true,
+        })),
+    );
+}
+
 /// A builtin command opened by a click instead of typed; `entry_point` names the control.
 pub fn slash_command_clicked(app: &App, command: &str, entry_point: &str) {
     record(
@@ -198,6 +211,26 @@ pub fn trusted_folder_updated(app: &App, action: &str) {
     );
 }
 
+/// A `/hooks` change the server stored (`status` success) or refused (failed); names, commands and paths never leave the machine.
+pub fn hook_updated(app: &App, action: &str, scope: &str, hook_type: &str, stored: bool) {
+    let status = if stored { "success" } else { "failed" };
+    record(
+        app,
+        event::HOOK_UPDATED,
+        bmap(json!({"action": action, "scope": scope, "hook_type": hook_type, "status": status})),
+    );
+}
+
+/// Ctrl+X entered navigation mode, `landed_on` the conversation, the rail's chips or the input box.
+pub fn navigation_mode_started(app: &App, landed_on: &str) {
+    let mouse = crate::terminal::captures_mouse(app.session.startup_config.enable_mouse_capture);
+    record(
+        app,
+        event::NAVIGATION_MODE_STARTED,
+        bmap(json!({"landed_on": landed_on, "has_mouse_capture": mouse})),
+    );
+}
+
 /// The first Normal-mode entry since `vim_keybindings` turned on.
 pub fn vim_normal_mode_entered(app: &App) {
     record(app, event::VIM_NORMAL_MODE_ENTERED, BTreeMap::new());
@@ -226,6 +259,16 @@ pub fn raw_mode_toggled(app: &App, enabled: bool) {
     );
 }
 
+/// Ctrl+F grew a status rail window to the terminal's height, or shrank it back.
+pub fn rail_window_toggled(app: &App, expanded: bool, window: crate::rail::Item) {
+    let window = format!("{window:?}").to_lowercase();
+    record(
+        app,
+        event::RAIL_WINDOW_TOGGLED,
+        bmap(json!({"expanded": expanded, "window": window})),
+    );
+}
+
 pub fn voice_mode_toggled(app: &App, enabled: bool) {
     record(
         app,
@@ -239,6 +282,27 @@ pub fn at_mention_inserted(app: &App, mentions: Option<&Value>, message_id: &str
     if let Some(properties) = mention_properties(mentions, message_id) {
         record(app, event::AT_MENTION_INSERTED, properties);
     }
+}
+
+/// `mentions` (the prompt's `MentionStats`) counting `plugins` plugin chips as
+/// `plugin` mentions too; counts only, never names.
+pub fn with_plugin_mentions(mentions: Option<&Value>, plugins: usize) -> Option<Value> {
+    if plugins == 0 {
+        return mentions.cloned();
+    }
+    let mut stats = mentions
+        .filter(|stats| stats.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let count = stats.get("count").and_then(Value::as_u64).unwrap_or(0);
+    stats["count"] = json!(count + plugins as u64);
+    if !stats.get("contextTypes").is_some_and(Value::is_object) {
+        stats["contextTypes"] = json!({});
+    }
+    let types = &mut stats["contextTypes"];
+    let before = types.get("plugin").and_then(Value::as_u64).unwrap_or(0);
+    types["plugin"] = json!(before + plugins as u64);
+    Some(stats)
 }
 
 /// `at_mention_inserted` for async effects that start the turn themselves.
@@ -290,7 +354,10 @@ pub mod event {
     pub const SESSION_BRANCHED: &str = "vibe.session_branched";
     pub const VOICE_MODE_TOGGLED: &str = "vibe.voice_mode_toggled";
     pub const RAW_MODE_TOGGLED: &str = "vibe.raw_mode_toggled";
+    pub const RAIL_WINDOW_TOGGLED: &str = "vibe.rail_window.toggled";
     pub const VIM_NORMAL_MODE_ENTERED: &str = "vibe.vim_normal_mode_entered";
+    /// Ctrl+X entered keyboard navigation mode.
+    pub const NAVIGATION_MODE_STARTED: &str = "vibe.navigation_mode.started";
     pub const TMUX_MOUSE_HINT_RENDERED: &str = "vibe.tmux_mouse_hint.rendered";
     pub const TMUX_MOUSE_HINT_DISABLED: &str = "vibe.tmux_mouse_hint.disabled";
     /// The code preview popup was first painted, so the user saw it.
@@ -298,6 +365,9 @@ pub mod event {
     /// A code preview attempt ended: `success` once seen, `error` on a failed read, else `cancelled`.
     pub const CODE_PREVIEW_DONE: &str = "vibe.code_preview.done";
     pub const TRUSTED_FOLDER_UPDATED: &str = "vibe.trusted_folder.updated";
+    /// A `loops/*` change from the `/loop` manager settled; Desktop sends the same name and schema.
+    pub const SCHEDULE_DONE: &str = "vibe.schedule.done";
+    pub const HOOK_UPDATED: &str = "vibe.hook.updated";
     pub const TRANSCRIPTION_START: &str = "vibe.audio.transcription.start";
     pub const TRANSCRIPTION_CANCEL: &str = "vibe.audio.transcription.cancel_recording";
     pub const TRANSCRIPTION_DONE: &str = "vibe.audio.transcription.done";

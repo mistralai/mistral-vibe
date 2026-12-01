@@ -135,13 +135,44 @@ class _ChannelTransport:
         self.receive(None)
 
 
+class _SeenChannelIds:
+    """The channel ids a client has used. Clients number channels from 1 in
+    the order they open them, but may send their first frames in another
+    order. Every id up to ``all_seen_up_to`` was seen, and ``seen_above`` holds
+    the seen ids above it. Once more than ``MAX_SEEN_ABOVE`` wait there, the
+    missing ids below the lowest of them are given up as seen: a first frame
+    arriving later for one of them is dropped.
+    """
+
+    MAX_SEEN_ABOVE = 1024
+
+    def __init__(self) -> None:
+        self.all_seen_up_to = 0
+        self.seen_above: set[int] = set()
+
+    def has(self, channel_id: int) -> bool:
+        return channel_id <= self.all_seen_up_to or channel_id in self.seen_above
+
+    def add(self, channel_id: int) -> None:
+        self.seen_above.add(channel_id)
+        if len(self.seen_above) > self.MAX_SEEN_ABOVE:
+            lowest = min(self.seen_above)
+            logger.warning(
+                "Giving up on app-server channels %s-%s: never opened",
+                self.all_seen_up_to + 1,
+                lowest - 1,
+            )
+            self.all_seen_up_to = lowest - 1
+        while self.all_seen_up_to + 1 in self.seen_above:
+            self.all_seen_up_to += 1
+            self.seen_above.discard(self.all_seen_up_to)
+
+
 async def serve_multiplexed(
     transport: JsonRpcTransport, create_server: ServerFactory
 ) -> None:
     channels: dict[str, _ChannelTransport] = {}
-    # Opening IDs increase monotonically. A watermark avoids retaining one
-    # tombstone per closed connection for the entire desktop lifetime.
-    last_channel_id = 0
+    seen = _SeenChannelIds()
 
     async def serve_channel(
         channel_id: str, channel: _ChannelTransport, options: ChannelOpen | None
@@ -164,16 +195,23 @@ async def serve_multiplexed(
             channels.pop(channel_id, None)
             # Acknowledge only after the harness has flushed and released its
             # lease, or parked a session whose turn still runs.
+            await send_close(close)
+
+    async def send_close(close: dict[str, Any]) -> None:
+        try:
             await transport.send(close)
+        except RuntimeError:
+            # The client is gone, as when it quits during a SIGTERM shutdown:
+            # nobody reads the close, and raising would cancel the shutdown
+            # of the other channels through the task group.
+            logger.debug("Close not acknowledged: the client is gone", exc_info=True)
 
     try:
         async with asyncio.TaskGroup() as tasks:
             async for value in transport.messages():
                 frame = parse_frame(value)
                 channel = channels.get(frame.channel_id)
-                opens_channel = (
-                    channel is None and int(frame.channel_id) > last_channel_id
-                )
+                opens_channel = channel is None and not seen.has(int(frame.channel_id))
                 if frame.open is not None and (
                     not opens_channel or frame.message is None
                 ):
@@ -186,13 +224,13 @@ async def serve_multiplexed(
                         # session/stop can finish the server while client frames
                         # are still in flight. Its close already acknowledged them.
                         continue
+                    seen.add(int(frame.channel_id))
                     if frame.message is None:
-                        logger.warning(
-                            "Ignoring close for unknown app-server channel %s",
-                            frame.channel_id,
+                        # A client may close a channel before its first message.
+                        tasks.create_task(
+                            send_close({"channelId": frame.channel_id, "message": None})
                         )
                         continue
-                    last_channel_id = int(frame.channel_id)
                     channel = _ChannelTransport(frame.channel_id, transport)
                     channels[frame.channel_id] = channel
                     tasks.create_task(

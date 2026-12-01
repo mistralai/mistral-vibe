@@ -41,7 +41,6 @@ def test_completion_attribution_names_the_local_host_and_the_call() -> None:
     tool_loop = holder.metadata("agent", 3)
     compaction = holder.metadata("compaction", 0)
     classify = holder.metadata("classify", 0)
-    title = holder.metadata("title", 0)
 
     # Assert
     # An unbound holder has no session to name, so it attributes nothing rather
@@ -57,15 +56,12 @@ def test_completion_attribution_names_the_local_host_and_the_call() -> None:
     assert first_call["call_type"] == "main_call"
     assert tool_loop["call_type"] == "secondary_call"
     assert compaction["call_type"] == "secondary_call"
-    # The smart-approve classifier and the background title answer no user
-    # prompt, so they never ride the main/secondary pair that request-volume
-    # metrics count model turns by.
+    # The smart-approve classifier answers no user prompt, so it never rides
+    # the main/secondary pair that request-volume metrics count model turns by.
     assert classify["call_type"] == "smart_approve"
-    assert title["call_type"] == "title_generation"
     assert tool_loop == compaction
     assert tool_loop | {"call_type": "main_call"} == first_call
     assert tool_loop | {"call_type": "smart_approve"} == classify
-    assert tool_loop | {"call_type": "title_generation"} == title
 
 
 def test_fork_uses_root_cache_affinity_and_child_request_metadata() -> None:

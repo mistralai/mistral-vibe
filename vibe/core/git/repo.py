@@ -312,7 +312,9 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
 
     HEAD and refs are read with git commands, not GitPython's ref objects:
     those read .git/HEAD and the loose ref files, and a reftable repository
-    keeps only the placeholder "ref: refs/heads/.invalid" there.
+    keeps only the placeholder "ref: refs/heads/.invalid" there. The one
+    exception, :meth:`has_commits_on_disk`, is for paths that must not start
+    git, and asks git for a reftable repository.
     """
 
     def __init__(
@@ -477,6 +479,43 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
                 return False
             raise GitError(f"Failed to read the HEAD commit: {e}") from e
         return True
+
+    def has_commits_on_disk(self) -> bool:
+        """:meth:`has_commits` read from the ref files, without starting git.
+
+        A reftable repository keeps its refs where GitPython cannot read them;
+        only there does this ask git. Unlike :meth:`has_commits`, it does not
+        see what git would refuse, such as a repository of another owner.
+        """
+        from git.refs.symbolic import SymbolicReference
+
+        try:
+            SymbolicReference.dereference_recursive(self._repo, "HEAD")
+        except ValueError:
+            if (Path(self._repo.common_dir) / "reftable").is_dir():
+                return self.has_commits()
+            return False
+        # GitPython asserts and indexes its way through a malformed ref file.
+        except Exception as e:
+            raise GitError(f"Failed to read the HEAD ref: {e!r}") from e
+        return True
+
+    def owned_by_this_user(self) -> bool:
+        """Whether this user owns the checkout and its git folders, which git
+        requires before it reads them (``safe.directory`` aside). Never on a
+        platform without user IDs.
+        """
+        if not hasattr(os, "geteuid"):
+            return False
+        folders = [self._repo.git_dir, self._repo.common_dir]
+        if self._repo.working_tree_dir is not None:
+            folders.append(self._repo.working_tree_dir)
+        # The effective user, as git compares.
+        user = os.geteuid()
+        try:
+            return all(Path(folder).stat().st_uid == user for folder in folders)
+        except OSError:
+            return False
 
     def branch_changes(self) -> BranchChanges | None:
         """Committed lines added and removed on this branch, against its base.

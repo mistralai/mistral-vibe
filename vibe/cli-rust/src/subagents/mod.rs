@@ -8,8 +8,8 @@ pub mod transcripts;
 mod view;
 
 pub use child::{
-    Event, FetchState, Severity, HISTORY_PAGE_LIMIT, HISTORY_RESUME_TAIL_MESSAGES,
-    MAX_CACHED_SUBAGENT_TRANSCRIPTS, READY_MESSAGE, READ_ONLY_MESSAGE, REFRESH_DEBOUNCE,
+    Event, Severity, MAX_CACHED_SUBAGENT_TRANSCRIPTS, READY_MESSAGE, READ_ONLY_MESSAGE,
+    REFRESH_DEBOUNCE,
 };
 pub use display::StatusTone;
 pub use display::{display_name, is_active, status_label, status_tone, subagent_loading_status};

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Coroutine
 import contextlib
 from typing import Any
 
 import pytest
 
-from vibe.core.utils.fetch_wait import FetchWait
+from vibe.core.utils.fetch_wait import BackgroundFetch, FetchWait
 
 
 def _wait(task: asyncio.Task[Any], cap: float) -> FetchWait:
@@ -67,3 +68,38 @@ async def test_a_cancelled_fetch_ends_the_wait() -> None:
     await wait.wait()
 
     assert task.cancelled()
+
+
+def _fetch(fetch: Coroutine[Any, Any, None], cap: float) -> BackgroundFetch:
+    return BackgroundFetch(fetch, name="Test fetch", cap_seconds=cap, holds_start=True)
+
+
+@pytest.mark.asyncio
+async def test_every_wait_on_a_fetch_ends_at_its_one_deadline() -> None:
+    # A wait that starts 0.1 s into the fetch still ends 0.2 s after the
+    # fetch started, not 0.2 s after the wait did.
+    loop = asyncio.get_running_loop()
+    fetch = _fetch(asyncio.sleep(3600), 0.2)
+    started = loop.time()
+    await asyncio.sleep(0.1)
+
+    await fetch.wait()
+
+    assert loop.time() - started < 0.29
+    assert fetch.waiting is False
+    fetch.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await fetch.task
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_fetch_returns_it_once() -> None:
+    background = _fetch(asyncio.sleep(3600), 30)
+
+    cancelled = background.cancel()
+
+    assert cancelled is not None
+    assert cancelled is background.task
+    with contextlib.suppress(asyncio.CancelledError):
+        await cancelled
+    assert background.cancel() is None

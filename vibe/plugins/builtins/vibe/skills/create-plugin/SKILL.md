@@ -185,8 +185,11 @@ project.
 
 As for MCP servers, the plugin root is the session's read-only copy of the
 plugin, so editing the installed plugin does not change a running session, and
-`PLUGIN_DATA` is the session's data directory, shared with the plugin's MCP
-servers. Write state to `PLUGIN_DATA`, never next to the hook script.
+`PLUGIN_DATA` is the plugin's own data folder, shared with its MCP servers.
+It is kept between sessions, restarts and updates of the plugin, and sessions
+running at the same time share it. It belongs to the plugin's install path:
+moving the plugin's folder starts it with an empty one. Write state to
+`PLUGIN_DATA`, never next to the hook script.
 
 ```toml
 [[hooks]]

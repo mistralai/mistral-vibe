@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 import ssl
 import tomllib
-from typing import Literal, TypedDict, Unpack
+from typing import Any, Literal, TypedDict, Unpack
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -24,7 +24,11 @@ from vibe.core.config import (
     ProviderConfig,
     VibeConfigSchema,
 )
-from vibe.core.config._migration import BASH_READ_ONLY_MIGRATION, migrate_config_layers
+from vibe.core.config._migration import (
+    BASH_READ_ONLY_MIGRATION,
+    migrate_config,
+    migrate_config_layers,
+)
 from vibe.core.config.builder import ConfigBuilder as _LayeredConfigBuilder
 from vibe.core.config.default_orchestrator import build_default_orchestrator
 from vibe.core.config.harness_files import (
@@ -39,7 +43,7 @@ from vibe.core.paths import VIBE_HOME
 from vibe.core.trusted_folders import trusted_folders_manager
 from vibe.core.types import Backend
 from vibe.setup.auth.onboarding_context import OnboardingContext
-from vibe.utils.http import build_ssl_context, configure_ssl_context
+from vibe.utils.http import ClientCertificate, build_ssl_context, configure_ssl_context
 
 
 class _ProviderConfigOverrides(TypedDict, total=False):
@@ -118,7 +122,7 @@ class TestResolveConfigFile:
         local_config = local_config_dir / "config.toml"
         local_config.write_text('active_model = "test"', encoding="utf-8")
 
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
 
         reset_harness_files_manager()
         init_harness_files_manager("user", "project")
@@ -269,7 +273,9 @@ class TestSystemTrustStoreConfig:
             orch = await make_orchestrator()
 
         assert orch.config.enable_system_trust_store is True
-        configure.assert_called_once_with(enable_system_trust_store=True)
+        configure.assert_called_once_with(
+            enable_system_trust_store=True, client_certificate=None
+        )
 
     @pytest.mark.asyncio
     async def test_build_configures_ssl_context_from_env(
@@ -287,7 +293,37 @@ class TestSystemTrustStoreConfig:
             orch = await make_orchestrator()
 
         assert orch.config.enable_system_trust_store is True
-        configure.assert_called_once_with(enable_system_trust_store=True)
+        configure.assert_called_once_with(
+            enable_system_trust_store=True, client_certificate=None
+        )
+
+    @pytest.mark.asyncio
+    async def test_build_configures_the_client_certificate_from_env(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        make_orchestrator: Callable[
+            [], Awaitable[ConfigOrchestrator[VibeConfigSchema]]
+        ],
+    ) -> None:
+        monkeypatch.setenv("VIBE_ENABLE_SYSTEM_TRUST_STORE", "true")
+        monkeypatch.setenv("VIBE_CLIENT_CERT", "~/certs/client.pem")
+        monkeypatch.setenv("VIBE_CLIENT_KEY", "~/certs/client.key")
+        monkeypatch.setenv("VIBE_CLIENT_KEY_PASSPHRASE", "hunter2")
+
+        with patch(
+            "vibe.core.config.default_orchestrator.configure_ssl_context"
+        ) as configure:
+            await make_orchestrator()
+
+        home = Path("~").expanduser()
+        configure.assert_called_once_with(
+            enable_system_trust_store=True,
+            client_certificate=ClientCertificate(
+                cert_file=str(home / "certs" / "client.pem"),
+                key_file=str(home / "certs" / "client.key"),
+                key_password="hunter2",
+            ),
+        )
 
     @pytest.mark.asyncio
     async def test_build_clears_cached_ssl_context_when_setting_changes(
@@ -355,7 +391,9 @@ class TestSystemTrustStoreConfig:
         ) as configure:
             orchestrator = await make_orchestrator()
 
-        configure.assert_called_once_with(enable_system_trust_store=True)
+        configure.assert_called_once_with(
+            enable_system_trust_store=True, client_certificate=None
+        )
         with pytest.raises(MissingAPIKeyError):
             orchestrator.config.require_active_provider_api_key()
 
@@ -792,29 +830,6 @@ class TestMigrateStripsBashAllowlistWildcardSuffix:
             result = tomllib.load(f)
         assert result["tools"]["bash"]["allowlist"] == ["find", "git commit"]
 
-    def test_noop_when_no_wildcard_suffix_present(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        run_migration: Callable[[], None],
-    ) -> None:
-        monkeypatch.setenv("VIBE_HOME", str(tmp_path))
-        config_file = tmp_path / "config.toml"
-        data = {
-            "applied_migrations": [BASH_READ_ONLY_MIGRATION],
-            "tools": {"bash": {"allowlist": ["echo", "find", "ls"]}},
-        }
-        with config_file.open("wb") as f:
-            tomli_w.dump(data, f)
-
-        reset_harness_files_manager()
-        init_harness_files_manager("user")
-        run_migration()
-
-        with config_file.open("rb") as f:
-            result = tomllib.load(f)
-        assert result["tools"]["bash"]["allowlist"] == ["echo", "find", "ls"]
-
 
 class TestMigrateBashReadOnlyDefaults:
     def test_merges_read_only_commands_into_existing_allowlist(
@@ -921,35 +936,6 @@ class TestMigrateMistralVibeCliLatestDefaults:
         assert result["models"][0]["input_price"] == 1.5
         assert result["models"][0]["output_price"] == 7.5
         assert result["models"][0]["thinking"] == "high"
-
-    def test_updates_active_model_when_devstral_2(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        run_migration: Callable[[], None],
-    ) -> None:
-        monkeypatch.setenv("VIBE_HOME", str(tmp_path))
-        config_file = tmp_path / "config.toml"
-        data = {
-            "active_model": "devstral-2",
-            "models": [
-                {
-                    "name": "mistral-vibe-cli-latest",
-                    "provider": "mistral",
-                    "alias": "devstral-2",
-                }
-            ],
-        }
-        with config_file.open("wb") as f:
-            tomli_w.dump(data, f)
-
-        reset_harness_files_manager()
-        init_harness_files_manager("user")
-        run_migration()
-
-        with config_file.open("rb") as f:
-            result = tomllib.load(f)
-        assert result["active_model"] == "mistral-medium-3.5"
 
     def test_adds_temperature_and_thinking_when_missing(
         self,
@@ -1206,6 +1192,123 @@ class TestMigrateMistralVibeCliLatestDefaults:
         with config_file.open("rb") as f:
             result = tomllib.load(f)
         assert result["models"][0]["supports_images"] is False
+
+
+class TestMigrateLarge4OldName:
+    @pytest.fixture
+    def migrate(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        run_migration: Callable[[], None],
+    ) -> Callable[[str], dict[str, Any]]:
+        monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+        reset_harness_files_manager()
+        init_harness_files_manager("user")
+
+        def _migrate(content: str) -> dict[str, Any]:
+            (tmp_path / "config.toml").write_text(content, encoding="utf-8")
+            run_migration()
+            with (tmp_path / "config.toml").open("rb") as f:
+                return tomllib.load(f)
+
+        return _migrate
+
+    def test_renames_the_pin(self, migrate: Callable[[str], dict[str, Any]]) -> None:
+        result = migrate('active_model = "mistral-large-4-0-3"\n')
+
+        assert result == {"active_model": "mistral-large-4-0"}
+
+    def test_moves_settings_to_the_model_id(
+        self, migrate: Callable[[str], dict[str, Any]]
+    ) -> None:
+        result = migrate('[models.mistral-large-4-0-3]\nthinking = "medium"\n')
+
+        assert result["models"] == [
+            {"alias": "mistral-large-4-0", "thinking": "medium"}
+        ]
+
+    def test_turns_a_whole_block_into_settings_of_the_model_id(
+        self, migrate: Callable[[str], dict[str, Any]]
+    ) -> None:
+        result = migrate("""\
+active_model = "mistral-large-4-0-3"
+
+[[models]]
+name = "mistral-large-4-0"
+provider = "mistral"
+alias = "mistral-large-4-0-3"
+thinking = "high"
+""")
+
+        assert result == {
+            "active_model": "mistral-large-4-0",
+            "models": [{"alias": "mistral-large-4-0", "thinking": "high"}],
+        }
+
+    def test_the_model_id_entry_wins_on_a_field_both_set(
+        self, migrate: Callable[[str], dict[str, Any]]
+    ) -> None:
+        result = migrate("""\
+[[models]]
+name = "mistral-large-4-0"
+provider = "mistral"
+alias = "mistral-large-4-0-3"
+thinking = "low"
+temperature = 0.5
+
+[[models]]
+alias = "mistral-large-4-0"
+thinking = "medium"
+""")
+
+        assert result["models"] == [
+            {"alias": "mistral-large-4-0", "thinking": "medium", "temperature": 0.5}
+        ]
+
+    def test_takes_any_entry_under_the_old_name_for_large_4(
+        self, migrate: Callable[[str], dict[str, Any]]
+    ) -> None:
+        result = migrate("""\
+active_model = "mistral-large-4-0-3"
+
+[[models]]
+name = "my-large"
+provider = "my-provider"
+alias = "mistral-large-4-0-3"
+temperature = 0.3
+""")
+
+        assert result == {
+            "active_model": "mistral-large-4-0",
+            "models": [{"alias": "mistral-large-4-0", "temperature": 0.3}],
+        }
+
+    def test_a_second_run_changes_nothing(
+        self,
+        migrate: Callable[[str], dict[str, Any]],
+        run_migration: Callable[[], None],
+        tmp_path: Path,
+    ) -> None:
+        migrate("""\
+active_model = "mistral-large-4-0-3"
+
+[models.mistral-large-4-0-3]
+thinking = "medium"
+""")
+        migrated = (tmp_path / "config.toml").read_text(encoding="utf-8")
+
+        run_migration()
+
+        assert (tmp_path / "config.toml").read_text(encoding="utf-8") == migrated
+
+    def test_a_file_without_the_old_name_is_not_rewritten(self) -> None:
+        data: dict[str, Any] = {
+            "active_model": "mistral-large-4-0",
+            "models": {"mistral-large-4-0": {"alias": "mistral-large-4-0"}},
+        }
+
+        assert migrate_config(data) is False
 
 
 class TestAutoCompactThresholdFallback:

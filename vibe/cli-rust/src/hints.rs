@@ -9,6 +9,8 @@ pub type Hint = (&'static str, &'static str);
 pub mod key {
     pub const NAV: &str = "↑↓/jk";
     pub const ARROWS: &str = "↑↓";
+    /// Moves in both directions, as navigation mode does.
+    pub const ALL_ARROWS: &str = "↑↓←→/hjkl";
     pub const UP: &str = "↑";
     pub const LEFT_RIGHT: &str = "←→";
     pub const LEFT: &str = "←";
@@ -18,6 +20,7 @@ pub mod key {
     pub const ENTER: &str = "Enter";
     pub const ENTER_S: &str = "Enter/s";
     pub const ENTER_E: &str = "Enter/e";
+    pub const ENTER_O: &str = "Enter/o";
     pub const SPACE: &str = "Space";
     pub const SPACE_ENTER: &str = "Space/Enter";
     pub const YES_ENTER: &str = "y/Enter";
@@ -32,8 +35,8 @@ pub mod key {
     pub const BACKSPACE_CTRL_C: &str = "Backspace/Ctrl+C";
     pub const CTRL_C: &str = "Ctrl+C";
     pub const CTRL_J: &str = "Ctrl+J";
-    pub const CTRL_O: &str = "Ctrl+O";
     pub const CTRL_X: &str = "Ctrl+X";
+    pub const CTRL_F: &str = "Ctrl+F";
     pub const N_SHIFT_N: &str = "n/N";
     pub const SHIFT_ARROWS: &str = "Shift+↑↓";
     pub const CTRL_R: &str = "Ctrl+R";
@@ -55,6 +58,7 @@ pub mod action {
     pub const SESSION_ONLY: &str = "session only";
     pub const CANCEL: &str = "cancel";
     pub const CLOSE: &str = "close";
+    pub const CLOSE_KEEP_RUNNING: &str = "close, keep running";
     pub const BACK: &str = "back";
     pub const EXIT: &str = "exit";
     pub const QUIT: &str = "quit";
@@ -98,8 +102,10 @@ pub mod action {
     pub const STEER: &str = "steer";
     pub const SEND: &str = "send";
     pub const STOP: &str = "stop";
+    pub const EXPAND: &str = "expand";
     pub const NEXT_PREVIOUS: &str = "next/previous";
     pub const KEEP: &str = "keep";
+    pub const COLLAPSE: &str = "collapse";
     pub const CANCEL_LAST_QUEUED: &str = "cancel last queued message";
     pub const REMOVE: &str = "remove";
     pub const DISCARD: &str = "discard";
@@ -110,14 +116,12 @@ pub mod action {
     pub const UNTRUST: &str = "untrust";
     pub const FORGET: &str = "forget";
     pub const CHANGE: &str = "change";
+    pub const OPEN_FILE: &str = "open file";
     pub const PIN: &str = "pin";
     pub const UNPIN: &str = "unpin";
-    pub const SHOW: &str = "show";
-    pub const HIDE: &str = "hide";
     pub const MORE_KEYS: &str = "all keys & marks";
     pub const RENAME: &str = "rename";
     pub const FOLD: &str = "fold";
-    pub const COLLAPSE: &str = "collapse";
     pub const THIS_FOLDER: &str = "this folder";
     pub const SORT: &str = "sort";
     pub const ARCHIVED: &str = "archived";
@@ -142,6 +146,10 @@ pub mod action {
     pub const ALL: &str = "all";
     pub const SORT_SIZE: &str = "sort: size";
     pub const SORT_DATE: &str = "sort: date";
+    pub const COPY: &str = "copy";
+    pub const LEAVE: &str = "leave";
+    pub const COPY_MARKDOWN: &str = "copy markdown";
+    pub const REWIND: &str = "rewind";
 }
 
 pub const NAVIGATE: Hint = (key::NAV, action::NAVIGATE);
@@ -150,6 +158,23 @@ pub const SEARCH: Hint = (key::SEARCH, action::SEARCH);
 pub const CANCEL: Hint = (key::ESC, action::CANCEL);
 pub const CLOSE: Hint = (key::ESC, action::CLOSE);
 pub const BACK: Hint = (key::ESC, action::BACK);
+/// Enters navigation mode, named wherever no mouse can click.
+pub const NAVIGATION_MODE: Hint = (key::CTRL_X, action::NAVIGATE);
+
+/// Ctrl+F grows a rail window to the terminal's height, or shrinks it back.
+pub fn expand(expanded: bool) -> Hint {
+    match expanded {
+        true => (key::CTRL_F, action::COLLAPSE),
+        false => (key::CTRL_F, action::EXPAND),
+    }
+}
+
+/// `hints` with the expand toggle before its trailing Esc hint.
+pub fn with_expand(mut hints: Vec<Hint>, expanded: bool) -> Vec<Hint> {
+    let at = hints.len().saturating_sub(1);
+    hints.insert(at, expand(expanded));
+    hints
+}
 
 /// A hint row as `(text, is_key)` runs: `key action` pairs, two spaces apart.
 pub fn runs(hints: &[Hint]) -> Vec<(&'static str, bool)> {

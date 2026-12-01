@@ -16,28 +16,41 @@ runtime connection moves. Ownership stays as in
   direct path, which stays as a rollback until the local runtime is removed.
   The value is pinned in memory for that Session and never saved, so turning
   the switch off moves every Session back to the direct path at its next open.
-  `meta.json` records `runtime_path`.
+  `meta.json` records `runtime_path`. A Host procedure that opens no Session
+  has no path to pin: `session/delete` of a local Session always sends
+  `app_server/catalog/delete` through the local runtime's `LocalSessionApiHost`,
+  whatever the switch says.
 - **Runtime per Session, saved.** The runtime that owns a Session (`local` or
   `target`) is saved as `runtime` in `meta.json` when the Session is created,
   and never changes; a Session without it is local. Only a new Session reads
   `experimental_target_runtime` (off by default); a fork, rewind, clear or
   subagent takes its source's runtime. Every later
   open follows the saved owner, read apart from the rest of `meta.json`, and is
-  never retried on the other runtime. The app server cannot run target Sessions
-  yet: with the flag on, a new Session opens but its first use is refused, and
-  a target Session is refused when opened, both with `NOT_IMPLEMENTED` and
-  reason `target_runtime_unsupported`.
+  never retried on the other runtime. The app server drives target Sessions
+  through the Session API, and gives them a
+  core-only binding (file tools, host `bash` and background processes); what
+  they do not support yet
+  is refused with `NOT_IMPLEMENTED` and reason `target_runtime_unsupported`.
 - **Direct calls are gaps.** On that path, a direct call to a runtime object is
   allowed only where the Session API has no procedure or field for the request.
   Each one is temporary and is removed when the procedure or field exists.
 - **No product extension point.** Vibe-only data does not become a Session API
-  extension. The app server keeps its own per-Session data in `meta.json`,
+  extension. Data the runtime produces becomes a Session API field. The app
+  server keeps its own per-Session data in its files in the Session folder
+  (`meta.json`, `tool-calls.jsonl`; see [0006](0006-local-sessions.md)),
   recomputes what it can from history, and sends data that belongs to a history
-  entry as optional annotations on the request that creates the entry. The
-  local runtime's `vibe.*` extension items are a stopgap for the same data.
+  entry as optional annotations on the request that creates the entry, with the
+  `vibe.*` keys `_vibe_annotations` names. The local runtime's `vibe.*`
+  extension items are a stopgap for the same data. One exception, not a gap:
+  the model and tool facts of a target Session reach the app server through
+  the runtime's in-process observability interface, because the runtime runs
+  in the app server's process (the "Model and tool facts" row of
+  [vibe-cli-app-server-migration.md](../../../agents/harness/harness/docs/vibe-cli-app-server-migration.md)).
 - **Vibe work stays in the app server.** The prompt queue, titles, Smart
-  Approve, approval text, rewind's file restore and worktrees are app-server
-  responsibilities, so they survive the runtime swap.
+  Approve, approval rules and grants, approval text, rewind's file restore and
+  worktrees are app-server responsibilities, so they survive the runtime swap.
+  The app server answers the runtime's approvals itself: the runtime only ever
+  receives "allow once" or "deny".
 
 ## Rationale
 
@@ -60,7 +73,10 @@ stops new target Sessions without stranding the ones that exist.
 - Read the Session's pinned value, never the switch, after the Session opens.
 - Route an existing Session by its saved `runtime`, never by
   `experimental_target_runtime`; read the flag only when a client creates a
-  Session. Keep both checks in `_session_runtime_owner.py`.
+  Session. Reach a Session's runtime through its `RuntimeHost`
+  (`_runtime_host.py`), which refuses what its runtime does not support.
+  Branch on `runtime_type` only where a route's own work differs by runtime,
+  such as pinning a closed Session the target runtime cannot read.
 - Translate Session API errors back to the runtime errors the adapter maps in
   `_session_api_commands.py`, rather than branching on the path elsewhere.
 - After a change to the Session API models, refresh the local runtime's copy

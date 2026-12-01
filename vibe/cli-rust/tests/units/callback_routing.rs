@@ -2,7 +2,6 @@
 
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use crossterm::event::KeyCode;
 use serde_json::{json, Value};
@@ -13,23 +12,27 @@ use vibe_rs::server::{
     callback, method, server_method, ActiveSession, CallbackAddress, CallbackOutput, Client,
     Pending, CALLBACK_KINDS,
 };
-use vibe_rs::ui_event::{self, UiEvent};
+use vibe_rs::ui_event;
 use vibe_rs::{approval, question_app};
 
 use crate::feedback_support::errors;
+use crate::support::wired::{generating, Wired};
 use crate::support::{key, with_status};
 
 const ROOT: &str = "session-root";
 const TITLE: &str = "User input required";
 
-fn app() -> (App, mpsc::Receiver<UiEvent>) {
-    let mut app = with_status(Status::Generating {
-        since: vibe_rs::clock::now(),
-    });
+/// `wired` generating a turn in the root session.
+fn at_root(mut wired: Wired) -> Wired {
+    wired.app.session.status = generating();
+    wired.app.session.session_id = Some(ROOT.into());
+    wired
+}
+
+fn root_app() -> App {
+    let mut app = with_status(generating());
     app.session.session_id = Some(ROOT.into());
-    let (events, received) = mpsc::channel(8);
-    app.events = Some(events);
-    (app, received)
+    app
 }
 
 fn callback(kind: &str, callback_id: &str, session_id: Value) -> Value {
@@ -54,11 +57,8 @@ fn answer_question(app: &mut App, client: &Arc<Client>) {
     question_app::select(app, client);
 }
 
-async fn result_target(frames: &mut mpsc::UnboundedReceiver<Value>) -> (String, String) {
-    let frame = tokio::time::timeout(Duration::from_secs(5), frames.recv())
-        .await
-        .expect("no callback/result was sent")
-        .expect("callback/result frame");
+async fn result_target(wired: &mut Wired) -> (String, String) {
+    let frame = wired.next_frame().await;
     assert_eq!(frame["method"], method::CALLBACK_RESULT);
     let params = &frame["params"];
     (
@@ -67,21 +67,15 @@ async fn result_target(frames: &mut mpsc::UnboundedReceiver<Value>) -> (String, 
     )
 }
 
-fn answering() -> (Arc<Client>, mpsc::UnboundedReceiver<Value>) {
-    let (client, frames) = Client::stub_answering();
-    (Arc::new(client), frames)
-}
-
 #[tokio::test]
 async fn a_subagent_question_is_answered_at_the_subagent_session() {
-    let (mut app, _events) = app();
-    let (client, mut frames) = answering();
-    ask(&mut app, "q1", json!("child"));
+    let mut wired = at_root(Wired::ready());
+    ask(&mut wired.app, "q1", json!("child"));
 
-    answer_question(&mut app, &client);
+    answer_question(&mut wired.app, &wired.client);
 
     assert_eq!(
-        result_target(&mut frames).await,
+        result_target(&mut wired).await,
         ("child".into(), "q1".into())
     );
 }
@@ -89,68 +83,65 @@ async fn a_subagent_question_is_answered_at_the_subagent_session() {
 #[tokio::test]
 async fn a_question_without_a_session_falls_back_to_the_root() {
     for session_id in [Value::Null, json!("")] {
-        let (mut app, _events) = app();
-        let (client, mut frames) = answering();
-        ask(&mut app, "q1", session_id);
+        let mut wired = at_root(Wired::ready());
+        ask(&mut wired.app, "q1", session_id);
 
-        answer_question(&mut app, &client);
+        answer_question(&mut wired.app, &wired.client);
 
-        assert_eq!(result_target(&mut frames).await, (ROOT.into(), "q1".into()));
+        assert_eq!(result_target(&mut wired).await, (ROOT.into(), "q1".into()));
     }
 }
 
 #[tokio::test]
 async fn a_subagent_approval_is_answered_at_the_subagent_session() {
-    let (mut app, _events) = app();
-    let (client, mut frames) = answering();
-    app.set_status(Status::Ready);
+    let mut wired = at_root(Wired::ready());
+    wired.app.set_status(Status::Ready);
     assert!(approval::on_callback_call(
-        &mut app,
+        &mut wired.app,
         &callback("approval", "a1", json!("child"))
     ));
-    app.approval.mount_time = None;
+    wired.app.approval.mount_time = None;
 
-    approval::handle_key(&mut app, &client, key(KeyCode::Enter));
+    approval::handle_key(&mut wired.app, &wired.client, key(KeyCode::Enter));
 
     assert_eq!(
-        result_target(&mut frames).await,
+        result_target(&mut wired).await,
         ("child".into(), "a1".into())
     );
 }
 
 #[tokio::test]
 async fn concurrent_questions_queue_and_each_answer_reaches_its_session() {
-    let (mut app, mut events) = app();
-    let (client, mut frames) = answering();
-    ask(&mut app, "q1", json!("child-a"));
-    ask(&mut app, "q2", json!("child-b"));
-    ask(&mut app, "q1", json!("child-a"));
-    assert_eq!(app.question_app.pending.len(), 1);
+    let mut wired = at_root(Wired::ready());
+    ask(&mut wired.app, "q1", json!("child-a"));
+    ask(&mut wired.app, "q2", json!("child-b"));
+    ask(&mut wired.app, "q1", json!("child-a"));
+    assert_eq!(wired.app.question_app.pending.len(), 1);
 
-    answer_question(&mut app, &client);
+    answer_question(&mut wired.app, &wired.client);
     assert_eq!(
-        result_target(&mut frames).await,
+        result_target(&mut wired).await,
         ("child-a".into(), "q1".into())
     );
-    let accepted = events.recv().await.expect("first reply");
-    ui_event::apply(&mut app, &client, accepted);
-    assert_eq!(app.view.loading.label(), TITLE);
+    let accepted = wired.events.recv().await.expect("first reply");
+    ui_event::apply(&mut wired.app, &wired.client, accepted);
+    assert_eq!(wired.app.view.loading.label(), TITLE);
 
-    answer_question(&mut app, &client);
+    answer_question(&mut wired.app, &wired.client);
     assert_eq!(
-        result_target(&mut frames).await,
+        result_target(&mut wired).await,
         ("child-b".into(), "q2".into())
     );
-    assert!(!app.question_app.open);
-    assert_eq!(app.view.loading.label(), TITLE);
-    let accepted = events.recv().await.expect("second reply");
-    ui_event::apply(&mut app, &client, accepted);
-    assert_ne!(app.view.loading.label(), TITLE);
+    assert!(!wired.app.question_app.open);
+    assert_eq!(wired.app.view.loading.label(), TITLE);
+    let accepted = wired.events.recv().await.expect("second reply");
+    ui_event::apply(&mut wired.app, &wired.client, accepted);
+    assert_ne!(wired.app.view.loading.label(), TITLE);
 }
 
 #[test]
 fn the_question_backlog_is_bounded_and_defers_delivery() {
-    let (mut app, _events) = app();
+    let mut app = root_app();
     for index in 0..=MAX_PENDING_QUESTIONS {
         assert!(ask(&mut app, &format!("q{index}"), json!("child")));
     }
@@ -161,44 +152,42 @@ fn the_question_backlog_is_bounded_and_defers_delivery() {
 
 #[tokio::test]
 async fn a_rejected_answer_reopens_the_question_and_a_rejected_cancel_drops_it() {
-    let (mut app, mut events) = app();
-    let client = Arc::new(Client::stub());
-    ask(&mut app, "q1", json!("child"));
+    let mut wired = at_root(Wired::refusing());
+    ask(&mut wired.app, "q1", json!("child"));
 
-    answer_question(&mut app, &client);
-    let event = events.recv().await.expect("answer reply");
-    ui_event::apply(&mut app, &client, event);
-    assert!(app.question_app.open);
-    assert_eq!(errors(&app).len(), 1);
-    assert_eq!(app.view.loading.label(), TITLE);
+    answer_question(&mut wired.app, &wired.client);
+    let event = wired.events.recv().await.expect("answer reply");
+    ui_event::apply(&mut wired.app, &wired.client, event);
+    assert!(wired.app.question_app.open);
+    assert_eq!(errors(&wired.app).len(), 1);
+    assert_eq!(wired.app.view.loading.label(), TITLE);
 
-    app.question_app.mount_time = None;
-    question_app::cancel(&mut app, &client);
-    let event = events.recv().await.expect("cancel reply");
-    ui_event::apply(&mut app, &client, event);
-    assert!(!app.question_app.open);
-    assert!(app.question_app.pending.is_empty());
-    assert_ne!(app.view.loading.label(), TITLE);
+    wired.app.question_app.mount_time = None;
+    question_app::cancel(&mut wired.app, &wired.client);
+    let event = wired.events.recv().await.expect("cancel reply");
+    ui_event::apply(&mut wired.app, &wired.client, event);
+    assert!(!wired.app.question_app.open);
+    assert!(wired.app.question_app.pending.is_empty());
+    assert_ne!(wired.app.view.loading.label(), TITLE);
 }
 
 #[tokio::test]
 async fn a_rejected_answer_is_not_reopened_twice_after_a_redelivery() {
-    let (mut app, mut events) = app();
-    let client = Arc::new(Client::stub());
-    ask(&mut app, "q1", json!("child"));
-    answer_question(&mut app, &client);
-    ask(&mut app, "q1", json!("child"));
+    let mut wired = at_root(Wired::refusing());
+    ask(&mut wired.app, "q1", json!("child"));
+    answer_question(&mut wired.app, &wired.client);
+    ask(&mut wired.app, "q1", json!("child"));
 
-    let event = events.recv().await.expect("answer reply");
-    ui_event::apply(&mut app, &client, event);
+    let event = wired.events.recv().await.expect("answer reply");
+    ui_event::apply(&mut wired.app, &wired.client, event);
 
-    assert!(app.question_app.open);
-    assert!(app.question_app.pending.is_empty());
+    assert!(wired.app.question_app.open);
+    assert!(wired.app.question_app.pending.is_empty());
 }
 
 #[test]
 fn closing_a_question_keeps_a_pending_approval_flagged() {
-    let (mut app, _events) = app();
+    let mut app = root_app();
     ask(&mut app, "q1", json!("child"));
     assert!(approval::on_callback_call(
         &mut app,

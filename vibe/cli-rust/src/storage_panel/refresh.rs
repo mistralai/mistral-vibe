@@ -48,12 +48,15 @@ pub fn replace(app: &mut App, usage: StorageUsage) {
 }
 
 /// Keep the open review to what the new snapshot still offers, so a stale id is never sent; with
-/// nothing left the review closes with a note.
+/// nothing left the review closes with a note. Once its request is sent, its answer closes it.
 fn prune_review(app: &mut App) {
     let (Some(snapshot), View::Review) = (app.storage.usage.snapshot.as_ref(), app.storage.view)
     else {
         return;
     };
+    if app.storage.cleanup.is_some() || app.storage.deleting.is_some() {
+        return;
+    }
     let review = &mut app.storage.review;
     if review.kind == ReviewKind::Archive {
         return;

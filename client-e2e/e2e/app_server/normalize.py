@@ -84,8 +84,10 @@ def _normalize_request(request: Request, replacement_keys: dict[str, str]) -> Re
         params["repoLocalPaths"] = ["<cwd>" for _ in params.get("repoLocalPaths", [])]
         if params.get("sessionCwd") is not None:
             params["sessionCwd"] = "<cwd>"
-    # The startup config read names the checkout too.
-    if request.method == "config/read" and isinstance(params.get("cwd"), str):
+    # The startup config read and `/hooks` name the checkout too.
+    if (
+        request.method == "config/read" or request.method.startswith("hooks/")
+    ) and isinstance(params.get("cwd"), str):
         params["cwd"] = "<cwd>"
     # The trusted-folder add view starts on the checkout and resolves against it.
     if request.method.startswith("workspace/trust/folders/") and isinstance(

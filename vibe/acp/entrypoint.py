@@ -30,8 +30,10 @@ if TYPE_CHECKING:
 # Read by vibe-rs; an env var rather than a flag so an older vibe-rs ignores it.
 SETUP_ENTRYPOINT_ENV = "VIBE_SETUP_ENTRYPOINT"
 # Hidden mode the bundled vibe-rs spawns for `--setup`: only setup/* RPCs work, the
-# bundle lacks vibe-app-server's PTY helper, built-in skills and backend adapter.
+# bundle lacks vibe-app-server's built-in skills and backend adapter.
 SETUP_APP_SERVER_FLAG = "--setup-app-server"
+# The harness re-executes sys.executable with it to start PTY processes.
+POSIX_PTY_HELPER_FLAG = "--internal-posix-pty-helper"
 
 
 @dataclass
@@ -83,6 +85,12 @@ def main() -> None:
         FLAG as BACKGROUND_WORKER_FLAG,
     )
 
+    if sys.argv[1:2] == [POSIX_PTY_HELPER_FLAG]:
+        from mistralai_vibe_local_harness.vibe._processes._posix_helper import (
+            main as pty_helper_main,
+        )
+
+        raise SystemExit(pty_helper_main(sys.argv[2:]))
     # A frozen bundle runs itself as the background worker of its in-process
     # app server: it has no interpreter to start one with.
     if sys.argv[1:2] == [BACKGROUND_WORKER_FLAG]:

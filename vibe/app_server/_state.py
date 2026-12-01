@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from vibe.app_server._history_projection import project_message_history
-from vibe.app_server._utils import now_ms, optional_time_ms, time_ms
+from vibe.app_server._time import now_ms, optional_time_ms, time_ms
 from vibe.app_server.models import (
     IdleSessionStatus,
     PublicHistoryEntry,
@@ -13,22 +13,17 @@ from vibe.app_server.models import (
     PublicTurn,
     PublicTurnStatus,
 )
+from vibe.app_server.protocol import SessionReadParams
 from vibe.core.types import LLMMessage, Role, SessionMetadata
 
 
 def build_stored_public_state(
-    session_id: str,
-    messages: Sequence[LLMMessage],
-    metadata: SessionMetadata,
-    *,
-    history_limit: int,
-    turns_limit: int | None = None,
-    include_history: bool = True,
-    include_turns: bool = True,
+    messages: Sequence[LLMMessage], metadata: SessionMetadata, params: SessionReadParams
 ) -> PublicSessionState:
+    session_id = params.session_id
     history = project_message_history(session_id, messages, metadata)
     cwd = metadata.environment.get("working_directory")
-    return PublicSessionState(
+    state = PublicSessionState(
         event_id=0,
         session=PublicSession(
             id=session_id,
@@ -47,18 +42,33 @@ def build_stored_public_state(
             archived_at=optional_time_ms(metadata.archived_at),
             cwd=cwd,
         ),
-        history=history[-history_limit:] if include_history else None,
-        history_before_cursor=(
-            history[-history_limit].id
-            if include_history and len(history) > history_limit
-            else None
-        ),
+        history=history,
         turns=(
-            _turns_from_history(history, session_id)[-(turns_limit or history_limit) :]
-            if include_turns
+            _turns_from_history(history, session_id)[-params.turns_limit :]
+            if params.include_turns
             else None
         ),
         active_callbacks=[],
+    )
+    return with_requested_history(state, params)
+
+
+def with_requested_history(
+    state: PublicSessionState, params: SessionReadParams
+) -> PublicSessionState:
+    """``state`` with only the latest history entries ``params`` asks for."""
+    if not params.include_history:
+        return state.model_copy(update={"history": None, "history_before_cursor": None})
+    if state.history is None:
+        return state
+    latest = history_page(state.history, limit=params.history_limit)
+    return state.model_copy(
+        update={
+            "history": latest.entries,
+            # Untrimmed, the state still knows whether older history exists.
+            "history_before_cursor": latest.cursor.before
+            or state.history_before_cursor,
+        }
     )
 
 

@@ -12,6 +12,25 @@ chooses a new fork that preserves the source, or in-place history truncation.
 Never infer destructive rewind from an omitted option. File restoration is a
 separate choice. Metadata replacement remains atomic.
 
+The app server keeps its own per-Session data in its files in a Unified
+Session's folder, next to the runtime's: `meta.json` for small per-Session
+values and `tool-calls.jsonl` for data per tool call, one appended line each,
+keyed by `(session_id, tool_call_id)`. One module, `_session_data_store`,
+writes them under a short cross-process file lock taken from a fixed pool in
+the store root (never adding a lock file inside each Session's folder) that
+depends on no runtime.
+`meta.json` is compatible both ways between builds sharing a store: a write
+starts from the file on disk and replaces only the top-level fields its caller
+changed, so a field, value or subfield this build does not know is kept; an
+invalid field or list item is dropped alone from what this build reads (and an
+invalid list item is dropped from the file when a caller rewrites that list, as
+the artifact service does for `artifacts`); and a
+file it cannot use (not a JSON object, or a required field missing or invalid)
+is set aside as `meta.json.unreadable-<timestamp>` before a new one is written,
+never overwritten. A fork writes a new file and copies the tool-call records
+its history keeps; a delete removes the app server's files; an in-place rewind
+leaves them.
+
 Historical Vibe 2.0+ folders (`meta.json`, `messages.jsonl`) import validated
 committed history into an independent Unified session with provenance. The
 importer never executes stored tools, restores source checkpoints or modifies
@@ -28,9 +47,15 @@ private recovery formats to evolve independently of client projections.
 - Preserve source history on import and fork.
 - Test durable recovery through session operations, including failure paths.
 - Keep ordinary history writes append-friendly outside explicit truncation.
+- Write a Unified Session's `meta.json` and `tool-calls.jsonl` only through
+  `_session_data_store`, and read them through it in new code. Give every new
+  `meta.json` field a value for "absent" and its fork rule, and never write a
+  new optional field as null where an older build expects a value.
 
 ## Flag To User When
 
 - A change breaks supported resume/import or silently discards history.
+- A change makes an older or newer build lose a `meta.json` field it did not
+  write, or makes `meta.json` unreadable to a released build.
 - Compaction changes identity or rewrites earlier public transcript entries.
 - Recovery would promise exactly-once external effects beyond its guarantees.

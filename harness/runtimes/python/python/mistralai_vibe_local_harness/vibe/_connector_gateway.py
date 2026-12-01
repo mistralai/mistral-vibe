@@ -27,6 +27,7 @@ from mistralai_vibe_local_harness.vibe._mcp_models import (
     ResolvedMCPServerConfig,
 )
 from mistralai_vibe_local_harness.vibe._observability import record_connector_operation
+from mistralai_vibe_local_harness.vibe._ssl import ClientCertificate
 
 logger = logging.getLogger(__name__)
 _tracer = trace.get_tracer(__name__)
@@ -39,22 +40,31 @@ class ConnectorGatewayClient:
         base_url: str,
         api_key: str,
         enable_system_trust_store: bool = False,
+        client_certificate: ClientCertificate | None = None,
         startup_timeout_s: float = 30.0,
         tool_timeout_s: float = 300.0,
         headers_resolver: Callable[[str], Awaitable[Mapping[str, str]]] | None = None,
+        user_agent: str | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._headers_resolver = headers_resolver
         self._http_policy = MCPHTTPTransportPolicy(
-            enable_system_trust_store=enable_system_trust_store
+            enable_system_trust_store=enable_system_trust_store,
+            client_certificate=client_certificate,
+            user_agent=user_agent,
         )
         self._startup_timeout_s = startup_timeout_s
         self._tool_timeout_s = tool_timeout_s
         self._closed = False
 
     async def call(
-        self, *, raw_connector_id: str, remote_tool_name: str, arguments: JsonObject
+        self,
+        *,
+        raw_connector_id: str,
+        remote_tool_name: str,
+        arguments: JsonObject,
+        session_id: str | None = None,
     ) -> ConnectorNormalizedResult:
         started_at = time.perf_counter()
         with _tracer.start_as_current_span("connector.gateway.call") as span:
@@ -64,6 +74,7 @@ class ConnectorGatewayClient:
                     raw_connector_id=raw_connector_id,
                     remote_tool_name=remote_tool_name,
                     arguments=arguments,
+                    session_id=session_id,
                 )
             except asyncio.CancelledError:
                 span.set_attribute(
@@ -118,7 +129,12 @@ class ConnectorGatewayClient:
             return result
 
     async def _call(
-        self, *, raw_connector_id: str, remote_tool_name: str, arguments: JsonObject
+        self,
+        *,
+        raw_connector_id: str,
+        remote_tool_name: str,
+        arguments: JsonObject,
+        session_id: str | None = None,
     ) -> ConnectorNormalizedResult:
         if self._closed:
             raise ConnectorRuntimeFailure(
@@ -154,7 +170,10 @@ class ConnectorGatewayClient:
             descriptor_revision="connector-gateway/v1",
         )
         # Imported on use: the MCP SDK is slow to import and most sessions skip it.
-        from mistralai_vibe_local_harness.vibe._mcp_transport import call_http
+        from mistralai_vibe_local_harness.vibe._mcp_transport import (
+            SESSION_ID_META_KEY,
+            call_http,
+        )
 
         try:
             result = await call_http(
@@ -163,6 +182,8 @@ class ConnectorGatewayClient:
                 http_transport_policy=self._http_policy,
                 tool_name=remote_tool_name,
                 arguments=arguments,
+                # The gateway relays request `_meta` to the connector's server.
+                meta={SESSION_ID_META_KEY: session_id} if session_id else None,
             )
         except asyncio.CancelledError:
             raise

@@ -5,6 +5,7 @@ use serde_json::Value;
 use crate::core::capabilities::HarnessCapabilitySet;
 use crate::core::capabilities::PluginContextDefinition;
 use crate::core::features::background_processes;
+use crate::core::features::catalogs::CatalogPlacement;
 use crate::core::features::compaction::CompactionPolicy;
 use crate::core::features::file_system;
 use crate::core::features::instructions;
@@ -122,6 +123,10 @@ pub(crate) struct ContextSettings {
     /// Absent means the defaults.
     #[serde(default, skip_serializing_if = "instructions::Settings::is_default")]
     pub instructions: instructions::Settings,
+    /// Where requests carry the Session's catalogs. Absent means the system
+    /// prompt.
+    #[serde(default, skip_serializing_if = "CatalogPlacement::is_system_prompt")]
+    pub catalogs: CatalogPlacement,
 }
 
 impl ContextSettings {
@@ -334,6 +339,9 @@ pub(crate) struct ToolSettings {
     /// without its own; omitted, the schema states none and Core fills nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bash_timeout: Option<file_system::BashTimeoutSettings>,
+    /// Whether the bash input offers an optional user-facing `description`.
+    #[serde(default, skip_serializing_if = "file_system::BashSettings::is_default")]
+    pub bash: file_system::BashSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<PermissionPolicy>,
 }
@@ -536,6 +544,37 @@ mod tests {
         );
     }
 
+    /// *Prepare*: Settings written before `bash` existed, and settings that enable bash descriptions.
+    /// *Do*: Read both and write them back.
+    /// *Assert*: The old settings read as disabled and write back without the field; enabled settings round-trip.
+    #[test]
+    fn bash_descriptions_default_to_disabled_and_round_trip() {
+        // Prepare
+        let mut older = serde_json::to_value(config()).unwrap();
+        older["settings"]["tools"]
+            .as_object_mut()
+            .unwrap()
+            .remove("bash");
+        let mut enabled = older.clone();
+        enabled["settings"]["tools"]["bash"] = json!({"descriptions": {"mode": "enabled"}});
+
+        // Do
+        let older_config = serde_json::from_value::<HarnessConfig>(older.clone()).unwrap();
+        let enabled_config = serde_json::from_value::<HarnessConfig>(enabled.clone()).unwrap();
+
+        // Assert
+        assert_eq!(
+            older_config.settings.tools.bash.descriptions,
+            file_system::BashDescriptions::Disabled
+        );
+        assert_eq!(serde_json::to_value(&older_config).unwrap(), older);
+        assert_eq!(
+            enabled_config.settings.tools.bash.descriptions,
+            file_system::BashDescriptions::Enabled
+        );
+        assert_eq!(serde_json::to_value(&enabled_config).unwrap(), enabled);
+    }
+
     #[test]
     fn omitted_command_environment_is_rejected() {
         // Prepare
@@ -581,7 +620,7 @@ mod tests {
         // Prepare
         let mut config = config();
         config.settings.tools.command_environment = CommandEnvironment::Disabled;
-        config.settings.tools.background_processes = background_processes::Mode::Enabled;
+        config.settings.tools.background_processes = background_processes::Mode::ENABLED;
 
         // Do
         let error = initial_state(config).unwrap_err();

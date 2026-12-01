@@ -245,7 +245,7 @@ class RemoteCache[K: Hashable, V]:
         state = self._states.get(key)
         if state is None or self._clock() >= state.retry_at or state.error is None:
             return None
-        return _copy(state.error)
+        return copy_error(state.error)
 
     def followed(self, key: K) -> Followed[K, V]:
         """``key``'s value, as a session's ``RemoteFollower`` follows it."""
@@ -291,7 +291,7 @@ class RemoteCache[K: Hashable, V]:
             return state.flight
         if self._clock() < state.retry_at:
             assert state.error is not None
-            raise RemoteFetchFailedError(_copy(state.error))
+            raise RemoteFetchFailedError(copy_error(state.error))
         return self._start(key, state, force=False)
 
     def _start(
@@ -353,7 +353,7 @@ class RemoteCache[K: Hashable, V]:
         except Exception as exc:
             # Only a copy leaves this block: the error itself holds the frames
             # it was raised through, the fetch's and its first caller's.
-            failed = _copy(exc)
+            failed = copy_error(exc)
         if failed is not None:
             if force:
                 state.doubted = True
@@ -435,11 +435,11 @@ async def _joined[T](awaitable: Awaitable[T]) -> T:
     except RemoteFetchFailedError as exc:
         # Raising it here put this caller's frames on the shared error.
         exc.__traceback__ = None
-        failed = RemoteFetchFailedError(_copy(exc.cause))
+        failed = RemoteFetchFailedError(copy_error(exc.cause))
     raise failed
 
 
-def _copy(exc: Exception) -> Exception:
+def copy_error(exc: Exception) -> Exception:
     """``exc``'s type, arguments and attributes, without its traceback."""
     try:
         copy = type(exc).__new__(type(exc), *exc.args)
@@ -458,4 +458,5 @@ __all__ = [
     "RefreshPolicy",
     "RemoteCache",
     "RemoteFetchFailedError",
+    "copy_error",
 ]

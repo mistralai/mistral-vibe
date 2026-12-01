@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 import json
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from vibe.core.agents.models import ApprovalPolicyName
 from vibe.core.config._catalog_filter import CATALOG_FILTER_KEY, parse_catalog_filter
@@ -10,6 +10,10 @@ from vibe.core.config.fingerprint import create_dict_fingerprint
 from vibe.core.config.layer import ConfigLayer, RawConfig
 from vibe.core.config.types import EMPTY_CONFIG_SNAPSHOT, LayerConfigSnapshot
 from vibe.core.experiments.active import ExperimentName
+
+if TYPE_CHECKING:
+    from vibe.core.config.orchestrator import ConfigOrchestrator
+    from vibe.core.config.vibe_schema import VibeConfigSchema
 
 type GrowthbookConfigMapper = Callable[[object], str | bool | None]
 
@@ -91,12 +95,18 @@ GROWTHBOOK_CONFIG_MAPPINGS: Final[
         ),
     ),
     ExperimentName.SMART_APPROVE: (("smart_approve_available", _map_on),),
+    ExperimentName.SMART_APPROVE_APP_SERVER: (
+        ("smart_approve_in_app_server", _map_on),
+    ),
     ExperimentName.DEFAULT_AGENT: (("default_agent", _map_default_agent),),
     ExperimentName.REGISTRY_SKILLS: (("experimental_enable_registry_skills", _map_on),),
     ExperimentName.MISTRAL_MCP_CONNECTOR: (
         ("experimental_enable_mistral_mcp_connector", _map_on),
     ),
     ExperimentName.STORAGE_USAGE: (("experimental_enable_storage_usage", _map_on),),
+    ExperimentName.BASH_DESCRIPTIONS: (
+        ("experimental_enable_bash_descriptions", _map_on),
+    ),
 }
 
 
@@ -153,3 +163,24 @@ class GrowthbookLayer(ConfigLayer[RawConfig]):
 
     async def _save_to_store(self, _next_config: RawConfig) -> str:
         raise NotImplementedError("GrowthbookLayer is read-only")
+
+
+async def set_variants_and_reload(
+    orchestrator: ConfigOrchestrator[VibeConfigSchema],
+    layer: GrowthbookLayer,
+    variants: Mapping[str, object],
+) -> None:
+    """Rebuild the config on *variants*, re-reading this layer alone. A failed
+    rebuild restores the previous variants, so the layer never holds ones the
+    config could not be built from.
+    """
+    previous = dict(layer.variants)
+    layer.set_variants(variants)
+    try:
+        await orchestrator.reload_layer(layer.name)
+    except BaseException:
+        layer.set_variants(previous)
+        # The reload may have cached the rejected variants before failing; a
+        # later non-forcing rebuild would bring them back.
+        await layer.invalidate_cache()
+        raise

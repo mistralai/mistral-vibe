@@ -94,5 +94,8 @@ def test_rejects_oversized_image() -> None:
         mime_type="image/png",
     )
 
-    with pytest.raises(InvalidImageAttachmentError):
+    with pytest.raises(
+        InvalidImageAttachmentError,
+        match=rf"image too large \({MAX_IMAGE_BYTES + 1} bytes",
+    ):
         extract_image_attachments([block])

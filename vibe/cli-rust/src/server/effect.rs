@@ -5,10 +5,14 @@ use std::sync::OnceLock;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::answered_questions;
 use super::connector_web;
 use super::effect_output::*;
 use crate::utils::clean::clean_output;
 use crate::utils::text::bounded_message;
+
+/// A header worded by the client: verb, message, suffix.
+pub type Header = (&'static str, String, &'static str);
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,7 +26,7 @@ pub struct EffectEntry {
     #[serde(default)]
     pub tool_call_id: Option<String>,
     #[serde(skip)]
-    connector_header: OnceLock<Option<connector_web::Header>>,
+    derived_header: OnceLock<Option<Header>>,
 }
 
 impl EffectEntry {
@@ -46,7 +50,7 @@ impl EffectEntry {
 
     /// Header verb, message, and suffix for the effect's state.
     pub fn summary(&self) -> (&str, &str, &str) {
-        if let Some((verb, message, suffix)) = self.connector_header() {
+        if let Some((verb, message, suffix)) = self.derived_header() {
             return (verb, message.as_str(), suffix);
         }
         let detail = self.detail.as_ref().and_then(|side| side.display.as_ref());
@@ -72,8 +76,9 @@ impl EffectEntry {
         (&display.verb, &display.message, &display.suffix)
     }
 
-    /// A web connector call's built-in header, computed once per entry revision.
-    fn connector_header(&self) -> Option<&connector_web::Header> {
+    /// A header worded from the call's input and output (web connectors,
+    /// answered questions), computed once per entry revision.
+    fn derived_header(&self) -> Option<&Header> {
         // Muted calls and error results keep the server's own message.
         let completed = self.status() == Some("completed");
         if self.is_muted() || (completed && !self.success()) {
@@ -86,8 +91,11 @@ impl EffectEntry {
             completed,
             terminal: self.is_terminal(),
         };
-        self.connector_header
-            .get_or_init(|| connector_web::header(&call))
+        self.derived_header
+            .get_or_init(|| match self.is_question() {
+                true => answered_questions::header(call.input, call.output.filter(|_| completed)),
+                false => connector_web::header(&call),
+            })
             .as_ref()
     }
 
@@ -122,6 +130,9 @@ impl EffectEntry {
             Some("completed") if self.output().is_some() && self.is_subagent() => {
                 python_json_lines(self.output())
             }
+            Some("completed") if self.is_question() => {
+                answered_questions::body(self.input(), self.output())
+            }
             Some("completed") if self.output().is_some() => {
                 let web = self.output().and_then(|out| {
                     connector_web::output(self.connector_tool(), self.input(), out)
@@ -145,11 +156,6 @@ impl EffectEntry {
         lines.into_iter().map(BodyLine::from).collect()
     }
 
-    /// Whether the result folds under a disclosure header; answers always render in full.
-    pub fn is_collapsible(&self) -> bool {
-        self.kind() != Some("user_question")
-    }
-
     /// The standalone `wait` the model calls for its background work. A program
     /// `sleep` is not one: its program still runs around it.
     pub fn is_model_wait(&self) -> bool {
@@ -164,6 +170,18 @@ impl EffectEntry {
         )
     }
 
+    /// An `ask_user_question` call.
+    pub fn is_question(&self) -> bool {
+        self.kind() == Some("user_question")
+    }
+
+    /// An `ask_user_question` call the user answered: not dismissed, skipped or failed.
+    pub fn is_answered(&self) -> bool {
+        self.is_question()
+            && self.status() == Some("completed")
+            && answered_questions::is_answered(self.output())
+    }
+
     /// Whether the folded result section has anything to
     /// unfold; a running call mounts no result section yet.
     pub fn has_body(&self) -> bool {
@@ -172,6 +190,9 @@ impl EffectEntry {
         }
         if self.status() != Some("completed") {
             return true;
+        }
+        if self.is_question() {
+            return answered_questions::is_answered(self.output());
         }
         self.output().is_some()
             || !clean_output(self.output_text()).trim().is_empty()

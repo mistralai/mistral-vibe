@@ -226,18 +226,25 @@ fn ctrl_d_leaves_the_draft_a_rail_window_hides() {
 }
 
 #[test]
-fn scrolling_a_window_drops_its_selection() {
-    let mut app = App::default();
-    with_todos(&mut app, 14);
-    rail::open(&mut app, &stub(), Item::Plan);
-    let y = row_of(&draw(&mut app), "todo number 0").expect("first todo");
-    vibe_rs::selection::press_owned(&mut app, (4, y), vibe_rs::selection::RegionId::RailWindow);
-    vibe_rs::selection::drag(&mut app, (12, y));
-    vibe_rs::selection::release(&mut app);
-    assert!(app.selection.region.is_some());
+fn a_window_drops_its_selection_when_it_scrolls_or_its_item_leaves() {
+    let scroll: fn(&mut App) = |app| rail::scroll(app, true, 2);
+    let leave: fn(&mut App) = |app| {
+        app.todo_tracker.record(Vec::new());
+        draw(app);
+    };
+    for (case, todos, change) in [("scrolling", 14, scroll), ("item leaving", 3, leave)] {
+        let mut app = App::default();
+        with_todos(&mut app, todos);
+        rail::open(&mut app, &stub(), Item::Plan);
+        let y = row_of(&draw(&mut app), "todo number 0").expect("first todo");
+        vibe_rs::selection::press_owned(&mut app, (4, y), vibe_rs::selection::RegionId::RailWindow);
+        vibe_rs::selection::drag(&mut app, (12, y));
+        vibe_rs::selection::release(&mut app);
+        assert!(app.selection.region.is_some(), "{case}");
 
-    rail::scroll(&mut app, true, 2);
-    assert!(app.selection.region.is_none());
+        change(&mut app);
+        assert!(app.selection.region.is_none(), "{case}");
+    }
 }
 
 #[test]
@@ -269,22 +276,6 @@ fn ctrl_c_closes_the_goal_edit_over_its_window_and_keeps_the_draft() {
     assert!(app.goal.panel.is_none());
     assert_eq!(rail::window(&app), Some(Item::Goal));
     assert_eq!(app.chat_input.full_text(), "secret draft");
-}
-
-#[test]
-fn a_window_whose_item_leaves_drops_its_selection() {
-    let mut app = App::default();
-    with_todos(&mut app, 3);
-    rail::open(&mut app, &stub(), Item::Plan);
-    let y = row_of(&draw(&mut app), "todo number 0").expect("first todo");
-    vibe_rs::selection::press_owned(&mut app, (4, y), vibe_rs::selection::RegionId::RailWindow);
-    vibe_rs::selection::drag(&mut app, (12, y));
-    vibe_rs::selection::release(&mut app);
-    assert!(app.selection.region.is_some());
-
-    app.todo_tracker.record(Vec::new());
-    draw(&mut app);
-    assert!(app.selection.region.is_none());
 }
 
 #[test]

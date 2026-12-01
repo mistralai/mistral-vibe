@@ -554,6 +554,39 @@ provider = "mistral"
 
 
 @pytest.mark.asyncio
+async def test_build_default_orchestrator_renames_large_4_old_name_in_project_config(
+    tmp_working_directory: Path,
+) -> None:
+    config_path = tmp_working_directory / ".vibe" / "config.toml"
+    config_path.parent.mkdir(parents=True)
+    config_path.write_text(
+        """\
+active_model = "mistral-large-4-0-3"
+
+[[models]]
+name = "mistral-large-4-0"
+provider = "mistral"
+alias = "mistral-large-4-0-3"
+thinking = "low"
+""",
+        encoding="utf-8",
+    )
+    trusted_folders_manager.add_trusted(config_path.parent)
+
+    orchestrator = await build_default_orchestrator()
+
+    model = orchestrator.config.get_active_model()
+    assert (model.alias, model.thinking) == ("mistral-large-4-0", "low")
+    assert "mistral-large-4-0-3" not in orchestrator.config.models
+    with config_path.open("rb") as file:
+        persisted = tomllib.load(file)
+    assert persisted == {
+        "active_model": "mistral-large-4-0",
+        "models": [{"alias": "mistral-large-4-0", "thinking": "low"}],
+    }
+
+
+@pytest.mark.asyncio
 async def test_build_default_orchestrator_merges_sparse_local_over_complete_definition(
     config_dir: Path, tmp_working_directory: Path
 ) -> None:

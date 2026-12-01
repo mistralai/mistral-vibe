@@ -82,20 +82,63 @@ def test_start_restrict_session_log_permissions_runs_once_per_process(
     """The session-config build starts the sweep per session; only the first wins."""
     started: list[object] = []
 
-    class RecordingThread:
-        def __init__(self, *, args: tuple[object, ...], **_unused: object) -> None:
+    class RecordingTimer:
+        def __init__(
+            self, _interval: float, _function: object, args: tuple[object, ...]
+        ) -> None:
             self._args = args
+            self.daemon = False
+            self.name = ""
 
         def start(self) -> None:
             started.append(self._args[0])
 
     monkeypatch.setattr(session_permissions, "_STARTED", False)
-    monkeypatch.setattr(session_permissions, "Thread", RecordingThread)
+    monkeypatch.setattr(session_permissions, "Timer", RecordingTimer)
 
     start_restrict_session_log_permissions(session_config)
     start_restrict_session_log_permissions(session_config)
 
     assert started == [session_config]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_start_restrict_session_log_permissions_waits_out_the_startup(
+    session_config: SessionLoggingConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The walk covers the whole log root, so it must not compete with the
+    first session listings of a starting app server.
+    """
+    timers: list[RecordingTimer] = []
+
+    class RecordingTimer:
+        def __init__(
+            self, interval: float, function: object, args: tuple[object, ...]
+        ) -> None:
+            self.interval = interval
+            self.function = function
+            self.args = args
+            self.daemon = False
+            self.started = False
+            timers.append(self)
+
+        def start(self) -> None:
+            self.started = True
+
+    monkeypatch.setattr(session_permissions, "_STARTED", False)
+    monkeypatch.setattr(session_permissions, "Timer", RecordingTimer)
+
+    start_restrict_session_log_permissions(session_config)
+
+    [timer] = timers
+    assert timer.interval == session_permissions.STARTUP_GRACE_S
+    assert (
+        timer.function
+        is session_permissions.restrict_session_log_permissions_entrypoint
+    )
+    assert timer.args == (session_config,)
+    assert timer.daemon
+    assert timer.started
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")

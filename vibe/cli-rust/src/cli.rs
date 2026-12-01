@@ -1,7 +1,7 @@
 //! Typed CLI arguments.
 
 use std::{
-    fmt, io,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -237,65 +237,6 @@ pub enum CliCommand {
     },
 }
 
-#[derive(Debug)]
-pub enum WorkingDirectoryError {
-    Deleted(io::Error),
-    Current(io::Error),
-    Override { path: PathBuf, source: io::Error },
-}
-
-impl fmt::Display for WorkingDirectoryError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Deleted(_) => formatter.write_str(DELETED_CWD_ERROR),
-            Self::Current(source) => {
-                write!(
-                    formatter,
-                    "Error: Could not read current working directory: {source}"
-                )
-            }
-            Self::Override { path, source } => {
-                write!(
-                    formatter,
-                    "Error: Could not use --workdir {}: {source}",
-                    path.display()
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for WorkingDirectoryError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Deleted(source) | Self::Current(source) => Some(source),
-            Self::Override { source, .. } => Some(source),
-        }
-    }
-}
-
-/// Resolve the session cwd and apply an explicit override to the process.
-pub fn resolve_working_directory(cwd: Option<PathBuf>) -> Result<PathBuf, WorkingDirectoryError> {
-    let Some(path) = cwd else {
-        return std::env::current_dir().map_err(|source| {
-            if source.kind() == io::ErrorKind::NotFound {
-                WorkingDirectoryError::Deleted(source)
-            } else {
-                WorkingDirectoryError::Current(source)
-            }
-        });
-    };
-    let resolved = path
-        .canonicalize()
-        .map_err(|source| WorkingDirectoryError::Override {
-            path: path.clone(),
-            source,
-        })?;
-    std::env::set_current_dir(&resolved)
-        .map_err(|source| WorkingDirectoryError::Override { path, source })?;
-    Ok(resolved)
-}
-
 fn nonempty_env(name: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(name).filter(|value| !value.is_empty())
 }
@@ -366,6 +307,17 @@ pub enum StartupResume {
     ById(String),
     /// `--continue` resumes the session the server picks for this terminal and folder.
     Continue,
+}
+
+/// The input an interactive launch's startup accepts before its first surface is on screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StartupInput {
+    /// The composer is up from the first frame: typed-ahead input drafts or submits.
+    #[default]
+    Composer,
+    /// A picker or wizard opens first: input typed before the TUI starts is discarded. The session
+    /// loop then drops input until the `--resume` Sessions page has been on screen for a grace period.
+    Ignored,
 }
 
 /// The new session's model and thinking level, applied to it only.
@@ -647,6 +599,19 @@ impl Cli {
             Some(Some(id)) => StartupResume::ById(id.clone()),
             Some(None) => StartupResume::Picker,
             None => StartupResume::None,
+        }
+    }
+
+    /// Classify the launch by the input its startup accepts; every resume intent is matched by name.
+    pub fn startup_input(&self) -> StartupInput {
+        if self.setup {
+            return StartupInput::Ignored;
+        }
+        match self.startup_resume() {
+            StartupResume::None | StartupResume::Continue | StartupResume::ById(_) => {
+                StartupInput::Composer
+            }
+            StartupResume::Picker => StartupInput::Ignored,
         }
     }
 

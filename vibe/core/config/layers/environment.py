@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import copy
+import functools
+import os
+from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, get_args
 
 from pydantic import BaseModel, ValidationError, create_model
@@ -41,8 +45,7 @@ class EnvironmentLayer(ConfigLayer[RawConfig]):
     def __init__(self, *, name: str = NAME, schema: type[BaseModel]) -> None:
         super().__init__(name=name)
 
-        self._fields = schema.model_fields
-        self._settings_class = _settings_class(self._fields)
+        self._settings_class = _schema_settings_class(schema)
         self._load_warnings: tuple[str, ...] = ()
 
     @property
@@ -63,28 +66,76 @@ class EnvironmentLayer(ConfigLayer[RawConfig]):
         )
 
     def _read_environment(self) -> dict[str, Any]:
-        self._load_warnings = ()
+        variables = _vibe_variables()
+        parse = (
+            _parse_environment.__wrapped__
+            if _resolves_paths(self._settings_class, variables)
+            else _parse_environment
+        )
+        data, self._load_warnings = parse(self._settings_class, variables)
+        return copy.deepcopy(data)
+
+
+def _vibe_variables() -> tuple[tuple[str, str], ...]:
+    return tuple(
+        sorted(
+            (name, value)
+            for name, value in os.environ.items()
+            if name.upper().startswith("VIBE_")
+        )
+    )
+
+
+def _resolves_paths(
+    settings_class: type[BaseSettings], variables: tuple[tuple[str, str], ...]
+) -> bool:
+    """Whether a variable sets a field whose validation can resolve a path."""
+    fields = _path_fields(settings_class)
+    return any(
+        name[len("VIBE_") :].lower().split("__", 1)[0] in fields
+        for name, _ in variables
+    )
+
+
+@functools.cache
+def _path_fields(settings_class: type[BaseSettings]) -> frozenset[str]:
+    # A Path or a nested model's validators may follow a symlink, which can be retargeted.
+    return frozenset(
+        name
+        for name, info in settings_class.model_fields.items()
+        if _may_resolve_paths(info.annotation)
+    )
+
+
+def _may_resolve_paths(annotation: object) -> bool:
+    if isinstance(annotation, type) and issubclass(annotation, PurePath | BaseModel):
+        return True
+    return any(_may_resolve_paths(arg) for arg in get_args(annotation))
+
+
+# Every config build reads the environment: the same variables parse once.
+@functools.lru_cache(maxsize=16)
+def _parse_environment(
+    settings_class: type[BaseSettings], _variables: tuple[tuple[str, str], ...]
+) -> tuple[dict[str, Any], tuple[str, ...]]:
+    try:
+        return settings_class().model_dump(exclude_unset=True), ()
+    except (SettingsError, ValidationError):
+        pass
+    data: dict[str, Any] = {}
+    warnings: list[str] = []
+    for field_name, info in settings_class.model_fields.items():
         try:
-            return self._settings_class().model_dump(exclude_unset=True)
-        except (SettingsError, ValidationError):
-            pass
-        data: dict[str, Any] = {}
-        warnings: list[str] = []
-        for field_name, info in self._fields.items():
-            try:
-                data |= _settings_class({field_name: info})().model_dump(
-                    exclude_unset=True
-                )
-            except (SettingsError, ValidationError) as error:
-                env_name = f"VIBE_{field_name.upper()}"
-                warning = (
-                    f"Ignoring unparseable {env_name} or {env_name}__* environment"
-                    f" value{_reasons(error)}"
-                )
-                logger.warning("%s", warning)
-                warnings.append(warning)
-        self._load_warnings = tuple(warnings)
-        return data
+            data |= _settings_class({field_name: info})().model_dump(exclude_unset=True)
+        except (SettingsError, ValidationError) as error:
+            env_name = f"VIBE_{field_name.upper()}"
+            warning = (
+                f"Ignoring unparseable {env_name} or {env_name}__* environment"
+                f" value{_reasons(error)}"
+            )
+            logger.warning("%s", warning)
+            warnings.append(warning)
+    return data, tuple(warnings)
 
 
 def _reasons(error: SettingsError | ValidationError) -> str:
@@ -106,6 +157,11 @@ def _input_free_message(detail: ErrorDetails) -> str:
 
 
 _BUILTIN_ERROR_TYPES = frozenset(get_args(ErrorType))
+
+
+@functools.cache
+def _schema_settings_class(schema: type[BaseModel]) -> type[BaseSettings]:
+    return _settings_class(schema.model_fields)
 
 
 def _settings_class(fields: dict[str, FieldInfo]) -> type[BaseSettings]:

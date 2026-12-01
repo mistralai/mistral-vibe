@@ -12,7 +12,7 @@ use crate::skills_browser::page::{selectable, Page, Property};
 use crate::skills_browser::picker::{Picker, PickerRow};
 use crate::skills_browser::pins::{page_pin, scope_choice};
 use crate::skills_browser::State;
-use crate::ui::visual_lines::{merge, text, wrap_folded, wrap_indented, Sc, VisualLine};
+use crate::ui::visual_lines::{option_lines, text, wrap_folded, wrap_indented, Sc, VisualLine};
 use crate::ui::{list_cursor, theme};
 use crate::utils::paths::collapse_home;
 
@@ -46,7 +46,8 @@ fn page_lines(state: &State, page: &Page, width: usize) -> Vec<VisualLine> {
         let highlighted = index == selected;
         let (base, dim) = list_cursor::styles(highlighted);
         let chars = property_chars(state, page, *property, base, dim);
-        out.push(option(takes[index].then_some(index), highlighted, &chars));
+        let option = takes[index].then_some(index);
+        out.push(VisualLine::option(option, highlighted, &chars));
     }
     out
 }
@@ -104,30 +105,27 @@ fn fact(label: &str, value: Vec<Sc>, width: usize) -> Vec<VisualLine> {
         let head = if index == 0 { label } else { "" };
         let mut chars = text(&format!("  {head:<width$}", width = LABEL_WIDTH), dim);
         chars.extend(row);
-        out.push(option(None, false, &chars));
+        out.push(VisualLine::plain(&chars));
     }
     out
 }
 
 fn picker_lines(state: &State, page: &Page, open: &Picker) -> Vec<VisualLine> {
     let selected = open.list.selected();
-    let mut out = Vec::new();
-    for (index, row) in open.rows.iter().enumerate() {
-        let highlighted = index == selected && row.selectable();
-        let (base, dim) = list_cursor::styles(highlighted);
-        let chars = match row {
-            PickerRow::Heading(name) => text(name, base.add_modifier(Modifier::BOLD)),
-            PickerRow::Pick(choice) => pick_chars(state, page, open.scope, choice, base, dim),
-            PickerRow::Blank => Vec::new(),
-            PickerRow::Unpin { inert } => unpin_chars(page, open.scope, *inert, base, dim),
-        };
-        out.push(option(
-            row.selectable().then_some(index),
-            highlighted,
-            &chars,
-        ));
-    }
-    out
+    option_lines(
+        &open.rows,
+        selected,
+        PickerRow::selectable,
+        |row, highlighted| {
+            let (base, dim) = list_cursor::styles(highlighted);
+            vec![match row {
+                PickerRow::Heading(name) => text(name, base.add_modifier(Modifier::BOLD)),
+                PickerRow::Pick(choice) => pick_chars(state, page, open.scope, choice, base, dim),
+                PickerRow::Blank => Vec::new(),
+                PickerRow::Unpin { inert } => unpin_chars(page, open.scope, *inert, base, dim),
+            }]
+        },
+    )
 }
 
 /// `● Enabled`: on in the current color, off dim, a locked one in the warning color.
@@ -164,7 +162,7 @@ fn described(description: &str, width: usize) -> Vec<VisualLine> {
     description
         .lines()
         .flat_map(|line| wrap_indented(&format!("  {line}"), base, width))
-        .map(|chars| option(None, false, &chars))
+        .map(|chars| VisualLine::plain(&chars))
         .collect()
 }
 
@@ -243,12 +241,4 @@ fn unpin_chars(page: &Page, scope: SkillScope, inert: bool, base: Style, dim: St
         chars.extend(text(&format!("  {}", labels::unpin_refused(page)), dim));
     }
     chars
-}
-
-fn option(option: Option<usize>, highlighted: bool, chars: &[Sc]) -> VisualLine {
-    VisualLine {
-        option,
-        highlighted,
-        spans: merge(chars),
-    }
 }

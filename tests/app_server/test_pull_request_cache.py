@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+from dataclasses import replace
+import json
 from pathlib import Path
 
 import pytest
@@ -19,6 +21,8 @@ from vibe.core.git.forge_sync import (
     ForgeSyncError,
     GitHubPullRequestRef,
     GitHubQuota,
+    PullRequestActivity,
+    PullRequestFingerprint,
     PullRequestSnapshot,
     RateLimitedSyncError,
 )
@@ -62,17 +66,25 @@ class _GitHub:
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.fingerprints: dict[int, str] = {}
+        self.activity: dict[int, str] = {}
         self.states: dict[int, str] = {}
         self.missing: set[int] = set()
         self.check_batches: list[list[int]] = []
         self.full_batches: list[list[int]] = []
+        self.subscribed_reads: list[list[int]] = []
         self.quota: GitHubQuota | None = None
         self.error: Exception | None = None
         monkeypatch.setattr(cache_module, "find_cli_binary", lambda name: name)
         monkeypatch.setattr(cache_module, "read_github_checks", self.checks)
         monkeypatch.setattr(cache_module, "read_github_pull_requests", self.full)
 
-    def checks(self, gh_path, host, refs: list[GitHubPullRequestRef]):
+    def checks(
+        self,
+        gh_path,
+        host,
+        refs: list[GitHubPullRequestRef],
+        subscribed: frozenset[GitHubPullRequestRef] = frozenset(),
+    ):
         if self.error is not None:
             raise self.error
         self.check_batches.append([ref.number for ref in refs])
@@ -80,16 +92,35 @@ class _GitHub:
             {
                 ref: None
                 if ref.number in self.missing
-                else self.fingerprints.get(ref.number, "a")
+                else PullRequestFingerprint(
+                    self.fingerprints.get(ref.number, "a"),
+                    self.activity.get(ref.number, "x") if ref in subscribed else None,
+                )
                 for ref in refs
             },
             self.quota,
         )
 
-    def full(self, gh_path, host, refs: list[GitHubPullRequestRef], checked_at):
+    def full(
+        self,
+        gh_path,
+        host,
+        refs: list[GitHubPullRequestRef],
+        checked_at,
+        subscribed: frozenset[GitHubPullRequestRef] = frozenset(),
+    ):
         self.full_batches.append([ref.number for ref in refs])
+        self.subscribed_reads.append(sorted(ref.number for ref in subscribed))
         return (
-            {ref: _snapshot(self.states.get(ref.number, "open")) for ref in refs},
+            {
+                ref: replace(
+                    _snapshot(self.states.get(ref.number, "open")),
+                    activity=PullRequestActivity(head_sha="abc")
+                    if ref in subscribed
+                    else None,
+                )
+                for ref in refs
+            },
             self.quota,
         )
 
@@ -511,4 +542,145 @@ async def test_a_read_by_another_process_reaches_the_owners(
     assert read.entry.snapshot.state == "merged"
     assert not read.local
     assert github.check_batches == []
+    await cache.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_subscribed_pull_request_is_read_with_its_activity(
+    cache: PullRequestCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = _GitHub(monkeypatch)
+    _Owner(cache).watch("s1", 1, 2)
+    cache.set_subscribed([_key(1)])
+
+    await _pass(cache)
+
+    assert github.subscribed_reads == [[], [1]]
+    subscribed = cache.get(_key(1))
+    assert subscribed is not None
+    assert subscribed.snapshot.activity == PullRequestActivity(head_sha="abc")
+    assert subscribed.activity_fingerprint == "x"
+    other = cache.get(_key(2))
+    assert other is not None
+    assert other.snapshot.activity is None
+
+
+@pytest.mark.asyncio
+async def test_a_subscribed_pull_request_is_read_again_when_its_activity_changes(
+    cache: PullRequestCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = _GitHub(monkeypatch)
+    owner = _Owner(cache)
+    owner.watch("s1", 1)
+    cache.set_subscribed([_key(1)])
+    await _pass(cache)
+    github.full_batches.clear()
+    owner.reads.clear()
+    monkeypatch.setattr(cache_module, "REFRESH_SECONDS", 0.0)
+
+    await _pass(cache)
+    assert github.full_batches == []
+
+    github.activity[1] = "y"
+    await _pass(cache)
+
+    assert github.full_batches == [[1]]
+    # A comment is not a change of status.
+    assert owner.states() == [("open", False), ("open", False)]
+
+
+@pytest.mark.asyncio
+async def test_a_newly_subscribed_pull_request_is_read_in_full_once(
+    cache: PullRequestCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = _GitHub(monkeypatch)
+    _Owner(cache).watch("s1", 1)
+    await _pass(cache)
+    github.full_batches.clear()
+    monkeypatch.setattr(cache_module, "REFRESH_SECONDS", 0.0)
+
+    cache.set_subscribed([_key(1)])
+    await _pass(cache)
+    await _pass(cache)
+
+    assert github.full_batches == [[1]]
+
+
+@pytest.mark.asyncio
+async def test_a_newly_subscribed_pull_request_is_read_before_its_status_goes_stale(
+    cache: PullRequestCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = _GitHub(monkeypatch)
+    _Owner(cache).watch("s1", 1)
+    await _pass(cache)
+    github.full_batches.clear()
+
+    cache.set_subscribed([_key(1)])
+    await _pass(cache)
+
+    assert github.full_batches == [[1]]
+    subscribed = cache.get(_key(1))
+    assert subscribed is not None
+    assert subscribed.snapshot.activity == PullRequestActivity(head_sha="abc")
+
+
+@pytest.mark.asyncio
+async def test_subscribed_pull_requests_are_read_in_smaller_batches(
+    cache: PullRequestCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = _GitHub(monkeypatch)
+    numbers = range(1, 9)
+    _Owner(cache).watch("s1", *numbers)
+    cache.set_subscribed(_key(n) for n in numbers)
+
+    await _pass(cache)
+
+    assert [len(batch) for batch in github.full_batches] == [3, 3, 2]
+
+
+def test_an_entry_written_before_subscriptions_still_loads(tmp_path: Path) -> None:
+    directory = tmp_path / "pull-requests"
+    directory.mkdir()
+    now = cache_module._now_iso()
+    legacy = {
+        "external_key": _key(1),
+        "snapshot": {
+            "state": "open",
+            "title": "Fix login",
+            "source_branch": "fix/login",
+            "target_branch": "main",
+            "author": "pierre",
+        },
+        "read_at": now,
+        "full_read_at": now,
+        "fingerprint": "a",
+    }
+    cache_module._entry_file(directory, _key(1)).write_text(json.dumps(legacy))
+
+    entry = PullRequestCache(directory).get(_key(1))
+
+    assert entry is not None
+    assert entry.snapshot.activity is None
+    assert entry.activity_fingerprint is None
+
+
+@pytest.mark.asyncio
+async def test_watching_no_pull_requests_starts_no_background_tasks(
+    tmp_path: Path,
+) -> None:
+    cache = PullRequestCache(tmp_path / "pull-requests")
+    owner = _Owner(cache, attached=True)
+
+    owner.watch("s1")
+    assert cache._task is None
+    assert cache._watch_task is None
+
+    owner.watch("s1", 1)
+    assert cache._task is not None
+    assert cache._watch_task is not None
+
+    cache.unwatch(owner, "s1")
+    await asyncio.sleep(0)
+    assert cache._task is None
+    assert cache._watch_task is None
     await cache.aclose()

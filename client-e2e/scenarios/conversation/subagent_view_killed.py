@@ -57,7 +57,8 @@ timeline: Timeline = [
     turn_completed(),
     child_session_updated(status="archived"),  # the kill, held until the view is open
     {"release": 5},  # the running turn plus the idle child; the kill is held
-    "\x18",  # Ctrl+X — focus the rail on its agents item
+    "\x18",  # Ctrl+X — navigation mode, on the newest conversation item
+    "\x1b[B",  # Down — the rail's first chip, its agents item
     "\r",  # Enter — open the subagent list on the Main row
     "\x1b[B",  # Down — highlight the idle child row
     "\r",  # Enter — open the view

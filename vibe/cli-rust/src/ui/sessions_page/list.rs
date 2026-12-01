@@ -89,16 +89,8 @@ pub(super) fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     if total > usize::from(area.height) {
         let bar = Rect::new(area.right() - 1, area.y, 1, area.height);
         chrome.extend((bar.y..bar.bottom()).map(|y| (y, bar.x, bar.x)));
-        let visible = usize::from(area.height);
-        scrollbar::draw_large(
-            app,
-            f,
-            MouseTarget::SessionsPage,
-            bar,
-            total,
-            visible,
-            scroll,
-        );
+        let target = MouseTarget::SessionsPage;
+        scrollbar::column(app, f, target, bar.x, area, total, scroll);
     }
     app.view.bottom_app_selection_chrome.extend(chrome);
 }

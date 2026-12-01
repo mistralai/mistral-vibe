@@ -72,7 +72,10 @@ must not be lost).
 
 Before retention removes an inactive worktree, save its state to a ref: stage
 all files (including untracked, excluding ignored) and commit to
-`refs/vibe/reaped/<name>`. Use a separate index file so the worktree's own
+`refs/vibe/reaped/<name>-<sha>`, where `<sha>` is the first 12 hex digits of
+that commit: a later worktree with the same name never overwrites the ref.
+Keep the ref you wrote in `recovery.json`, never rebuild it from the name.
+Use a separate index file so the worktree's own
 index is untouched. Keep `recovery.json` after removing the active claim so
 reopening a chat can recreate the checkout automatically.
 

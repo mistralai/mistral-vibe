@@ -10,8 +10,11 @@ use crate::server::{method, Client, PublicSessionState, ScheduledLoop};
 
 mod form;
 mod input;
+pub mod rpc;
 mod run;
 pub mod schedule;
+
+use rpc::request;
 
 pub use form::{Editing, FieldArea, Form, FormField, INSTRUCTIONS_ROWS};
 pub use input::{edit, handle_key, paste};
@@ -221,25 +224,6 @@ pub fn save(
         app.loops.submissions = submission;
     }
     sent
-}
-
-/// Send `method` in the background; false when there is no event loop to answer.
-fn request(
-    app: &App,
-    client: &Arc<Client>,
-    method: &'static str,
-    params: Value,
-    answer: impl FnOnce(Result<Value, String>) -> Event + Send + 'static,
-) -> bool {
-    if app.events.is_none() {
-        return false;
-    }
-    let client = client.clone();
-    crate::ui_event::spawn(app, async move {
-        let result = client.request(method, params).await;
-        answer(result.map_err(|error| crate::server::request_error::describe(&error)))
-    });
-    true
 }
 
 /// Apply a `loops/*` answer; one for another session, or for a form since closed, is dropped.

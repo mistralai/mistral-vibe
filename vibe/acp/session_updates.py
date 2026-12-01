@@ -54,6 +54,7 @@ from vibe.app_server.models import (
     FileWriteEffectDetail,
     FileWriteEffectInput,
     FileWriteEffectOutput,
+    HookNoticeDetail,
     ImageContentBlock,
     InlineImageSource,
     PendingEffectState,
@@ -149,14 +150,45 @@ def replay_history_entry(entry: PublicHistoryEntry) -> list[SessionUpdate]:
                 if entry.kind in _JOURNAL_ONLY_CHECKPOINT_KINDS
                 else [_checkpoint_start(entry)]
             )
-        case PublicNoticeEntry(detail=SessionTitleUpdatedNoticeDetail(title=title)):
-            return [_session_info_update(title, entry.updated_at)]
+        case PublicNoticeEntry():
+            return _notice_updates(entry)
         case _:
             return []
 
 
-def session_updates_for_event(event: AppServerEvent) -> list[SessionUpdate]:
+def _notice_updates(entry: PublicNoticeEntry) -> list[SessionUpdate]:
+    match entry.detail:
+        case SessionTitleUpdatedNoticeDetail(title=title):
+            return [_session_info_update(title, entry.updated_at)]
+        case HookNoticeDetail() as detail:
+            return _hook_updates(entry.id, detail)
+        case _:
+            return []
+
+
+def _hook_updates(entry_id: str, detail: HookNoticeDetail) -> list[SessionUpdate]:
+    # Like the TUI, show only a finished hook's output; lifecycle notices stay hidden.
+    if detail.kind != "hook_completed" or not detail.hook_name or not detail.content:
+        return []
+    return [
+        AgentThoughtChunk(
+            session_update="agent_thought_chunk",
+            content=AcpTextContentBlock(
+                type="text", text=f"[{detail.hook_name}] {detail.content}"
+            ),
+            message_id=entry_id,
+        )
+    ]
+
+
+def session_updates_for_event(
+    event: AppServerEvent, *, omit_user_message_id: str | None = None
+) -> list[SessionUpdate]:
     match event:
+        case HistoryEntryAdded(entry=entry) | HistoryEntryUpdated(entry=entry) if (
+            _is_user_message(entry, omit_user_message_id)
+        ):
+            return []
         case HistoryEntryAdded(entry=entry):
             return _added_entry_updates(entry)
         case HistoryEntryUpdated(previous=previous, entry=entry):
@@ -171,6 +203,15 @@ def session_updates_for_event(event: AppServerEvent) -> list[SessionUpdate]:
             return [_session_info_update(display_title, session.updated_at)]
         case _:
             return []
+
+
+def _is_user_message(entry: PublicHistoryEntry, message_id: str | None) -> bool:
+    return (
+        message_id is not None
+        and isinstance(entry, PublicMessageEntry)
+        and entry.role == "user"
+        and entry.id == message_id
+    )
 
 
 def _added_entry_updates(entry: PublicHistoryEntry) -> list[SessionUpdate]:
@@ -399,8 +440,9 @@ def _replayed_effect_content(
             content.append(_text_tool_content(output))
         return content or None
 
-    content = _result_effect_content(entry, "")
-    if output := _output_text(entry):
+    output = _output_text(entry)
+    content = _result_effect_content(entry, output)
+    if output:
         content.insert(0, _text_tool_content(output))
     return content or None
 

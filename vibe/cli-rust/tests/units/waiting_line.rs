@@ -1,15 +1,13 @@
 //! A turn that only waits: its wait is hidden, its group reads as done, and a still grey line names what it waits for.
 
-use std::sync::Arc;
-
 use crossterm::event::KeyCode;
 use serde_json::{json, Value};
 use vibe_rs::app::{App, Status};
-use vibe_rs::input::handle_key;
-use vibe_rs::server::{notification, Client};
+use vibe_rs::server::notification;
 use vibe_rs::ui;
 
-use crate::support::{ctrl, key, notify, press, queued, render, rows, send_key};
+use crate::support::wired::{generating, Wired};
+use crate::support::{ctrl, notify, press, queued, render, rows, send_key};
 
 fn wait_entry(status: &str) -> Value {
     json!({
@@ -32,9 +30,7 @@ fn waiting_app(history: Vec<Value>, children: Value, processes: Value) -> App {
     let mut app = App::default();
     app.session.session_id = Some("session".into());
     app.session.active_turn_id = Some("turn".into());
-    app.set_status(Status::Generating {
-        since: vibe_rs::clock::now(),
-    });
+    app.set_status(generating());
     notify(
         &mut app,
         notification::SESSION_SNAPSHOT,
@@ -211,14 +207,12 @@ fn a_subagent_view_keeps_its_running_wait() {
 
 #[tokio::test]
 async fn esc_interrupts_a_turn_that_only_waits() {
-    let mut app = waiting_app(vec![wait_entry("running")], json!([]), json!([]));
-    let (client, _frames) = Client::stub_answering();
-    let client = Arc::new(client);
-    let (config_tx, _config_rx) = tokio::sync::mpsc::channel(1);
+    let mut wired = Wired::ready();
+    wired.app = waiting_app(vec![wait_entry("running")], json!([]), json!([]));
 
-    handle_key(&mut app, &client, &config_tx, key(KeyCode::Esc));
+    wired.press(KeyCode::Esc);
 
-    assert!(matches!(app.session.status, Status::Ready));
+    assert!(matches!(wired.app.session.status, Status::Ready));
 }
 
 #[test]

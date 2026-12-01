@@ -4,7 +4,7 @@ use crate::core::error::CoreError;
 use crate::core::features::compaction::prompt_message;
 use crate::core::features::skills;
 use crate::core::model_input_budget::estimate_model_input_tokens;
-use crate::core::prompt::build_system_prompt;
+use crate::core::prompt::budgeted_system_prompt;
 use crate::core::tools::resolved::ResolvedTools;
 use crate::core::wire::message::{Message, StoredMessage};
 
@@ -44,7 +44,7 @@ impl CompiledConfig {
             return Ok(());
         };
         let messages = vec![
-            StoredMessage::generated_system(Message::system_text(build_system_prompt(
+            StoredMessage::generated_system(Message::system_text(budgeted_system_prompt(
                 config,
                 self.resolved_tools.tool_group_inventory_prompt_section(),
             ))),

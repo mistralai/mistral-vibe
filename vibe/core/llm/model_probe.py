@@ -284,7 +284,7 @@ async def _probe(
     from mistralai_vibe_local_harness.vibe import UtilityCompletionError
     from vibe.core.llm.completion import CompletionTransport, complete_once
     from vibe.core.telemetry.build_metadata import build_request_metadata
-    from vibe.utils.http import system_trust_store_enabled
+    from vibe.utils.http import client_certificate, system_trust_store_enabled
 
     start = time.perf_counter()
     try:
@@ -304,6 +304,7 @@ async def _probe(
                     retry_budget_s=0,
                     stream_idle_timeout_s=None,
                     enable_system_trust_store=system_trust_store_enabled(),
+                    client_certificate=client_certificate(),
                 ),
                 credentials=None
                 if credentials is None

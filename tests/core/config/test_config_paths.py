@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 import sys
 
@@ -24,7 +25,7 @@ class TestCwdIsUserConfigHome:
     def test_trusted_workdir_none_when_cwd_is_home(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         mgr = HarnessFilesManager(
             sources=("user", "project"), cwd=VIBE_HOME.path.parent
         )
@@ -33,7 +34,7 @@ class TestCwdIsUserConfigHome:
     def test_hook_files_not_duplicated_when_cwd_is_home(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         mgr = HarnessFilesManager(
             sources=("user", "project"), cwd=VIBE_HOME.path.parent
         )
@@ -42,7 +43,7 @@ class TestCwdIsUserConfigHome:
     def test_config_file_is_user_config_when_cwd_is_home(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         mgr = HarnessFilesManager(
             sources=("user", "project"), cwd=VIBE_HOME.path.parent
         )
@@ -61,7 +62,9 @@ class TestTrustedWorkdir:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: False)
+        monkeypatch.setattr(
+            trusted_folders_manager, "is_trusted", lambda _, **__: False
+        )
         mgr = HarnessFilesManager(sources=("user", "project"))
         assert mgr._trusted_workdir is None
 
@@ -69,7 +72,7 @@ class TestTrustedWorkdir:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         mgr = HarnessFilesManager(sources=("user", "project"))
         assert mgr._trusted_workdir == tmp_path
 
@@ -83,7 +86,7 @@ class TestDeletedProcessCwd:
         cwd = tmp_path / "deleted"
         cwd.mkdir()
         monkeypatch.chdir(cwd)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         cwd.rmdir()
         return cwd
 
@@ -118,7 +121,9 @@ class TestProjectToolsDirs:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: False)
+        monkeypatch.setattr(
+            trusted_folders_manager, "is_trusted", lambda _, **__: False
+        )
         (tmp_path / ".vibe" / "tools").mkdir(parents=True)
         mgr = HarnessFilesManager(sources=("user", "project"))
         assert mgr.project_tools_dirs == []
@@ -127,7 +132,7 @@ class TestProjectToolsDirs:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         mgr = HarnessFilesManager(sources=("user", "project"))
         assert mgr.project_tools_dirs == []
 
@@ -135,7 +140,7 @@ class TestProjectToolsDirs:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         tools_dir = tmp_path / ".vibe" / "tools"
         tools_dir.mkdir(parents=True)
         mgr = HarnessFilesManager(sources=("user", "project"))
@@ -145,7 +150,7 @@ class TestProjectToolsDirs:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         (tmp_path / ".vibe").mkdir()
         (tmp_path / ".vibe" / "tools").write_text("", encoding="utf-8")
         mgr = HarnessFilesManager(sources=("user", "project"))
@@ -155,7 +160,7 @@ class TestProjectToolsDirs:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         (tmp_path / ".vibe" / "tools").mkdir(parents=True)
         (tmp_path / "sub" / ".vibe" / "tools").mkdir(parents=True)
         mgr = HarnessFilesManager(sources=("user", "project"))
@@ -174,7 +179,9 @@ class TestProjectAgentsDirs:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: False)
+        monkeypatch.setattr(
+            trusted_folders_manager, "is_trusted", lambda _, **__: False
+        )
         (tmp_path / ".vibe" / "agents").mkdir(parents=True)
         mgr = HarnessFilesManager(sources=("user", "project"))
         assert mgr.project_agents_dirs == []
@@ -183,7 +190,7 @@ class TestProjectAgentsDirs:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         mgr = HarnessFilesManager(sources=("user", "project"))
         assert mgr.project_agents_dirs == []
 
@@ -191,7 +198,7 @@ class TestProjectAgentsDirs:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         agents_dir = tmp_path / ".vibe" / "agents"
         agents_dir.mkdir(parents=True)
         mgr = HarnessFilesManager(sources=("user", "project"))
@@ -201,7 +208,7 @@ class TestProjectAgentsDirs:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         (tmp_path / ".vibe").mkdir()
         (tmp_path / ".vibe" / "agents").write_text("", encoding="utf-8")
         mgr = HarnessFilesManager(sources=("user", "project"))
@@ -211,7 +218,7 @@ class TestProjectAgentsDirs:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         (tmp_path / ".vibe" / "agents").mkdir(parents=True)
         (tmp_path / "sub" / "deep" / ".vibe" / "agents").mkdir(parents=True)
         mgr = HarnessFilesManager(sources=("user", "project"))
@@ -302,7 +309,9 @@ class TestLoadProjectDocs:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: False)
+        monkeypatch.setattr(
+            trusted_folders_manager, "is_trusted", lambda _, **__: False
+        )
         (tmp_path / "AGENTS.md").write_text("# Hello", encoding="utf-8")
         mgr = HarnessFilesManager(sources=("user", "project"))
         assert mgr.load_project_docs() == []
@@ -311,7 +320,7 @@ class TestLoadProjectDocs:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         monkeypatch.setattr(
             trusted_folders_manager, "find_trust_root", lambda _: tmp_path.resolve()
         )
@@ -327,7 +336,7 @@ class TestLoadProjectDocs:
         child = tmp_path / "sub" / "deep"
         child.mkdir(parents=True)
         monkeypatch.chdir(child)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         monkeypatch.setattr(
             trusted_folders_manager, "find_trust_root", lambda _: tmp_path.resolve()
         )
@@ -345,7 +354,7 @@ class TestLoadProjectDocs:
         child = tmp_path / "sub" / "deep"
         child.mkdir(parents=True)
         monkeypatch.chdir(child)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         monkeypatch.setattr(
             trusted_folders_manager, "find_trust_root", lambda _: tmp_path.resolve()
         )
@@ -363,7 +372,7 @@ class TestLoadProjectDocs:
         child = trust_root / "sub"
         child.mkdir(parents=True)
         monkeypatch.chdir(child)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         monkeypatch.setattr(
             trusted_folders_manager, "find_trust_root", lambda _: trust_root.resolve()
         )
@@ -383,7 +392,7 @@ class TestLoadProjectDocs:
         trust_root = tmp_path / "other-root"
         trust_root.mkdir()
         monkeypatch.chdir(child)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         monkeypatch.setattr(
             trusted_folders_manager, "find_trust_root", lambda _: trust_root.resolve()
         )
@@ -396,7 +405,7 @@ class TestLoadProjectDocs:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         monkeypatch.setattr(
             trusted_folders_manager, "find_trust_root", lambda _: tmp_path.resolve()
         )
@@ -437,7 +446,7 @@ class TestFindSubdirectoryAgentsMd:
         cwd = tmp_path / "project"
         cwd.mkdir()
         monkeypatch.chdir(cwd)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         outside = tmp_path / "other" / "file.py"
         outside.parent.mkdir(parents=True)
         outside.write_text("", encoding="utf-8")
@@ -448,7 +457,7 @@ class TestFindSubdirectoryAgentsMd:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         (tmp_path / "AGENTS.md").write_text("# Root", encoding="utf-8")
         target = tmp_path / "file.py"
         target.write_text("", encoding="utf-8")
@@ -460,7 +469,7 @@ class TestFindSubdirectoryAgentsMd:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         sub = tmp_path / "sub"
         sub.mkdir()
         (sub / "AGENTS.md").write_text("# Sub instructions", encoding="utf-8")
@@ -475,7 +484,7 @@ class TestFindSubdirectoryAgentsMd:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         outer = tmp_path / "a"
         inner = outer / "b"
         inner.mkdir(parents=True)
@@ -493,7 +502,7 @@ class TestFindSubdirectoryAgentsMd:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         outer = tmp_path / "a"
         inner = outer / "b"
         inner.mkdir(parents=True)
@@ -510,7 +519,7 @@ class TestFindSubdirectoryAgentsMd:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         sub = tmp_path / "sub"
         sub.mkdir()
         (sub / "AGENTS.md").write_text("   \n  ", encoding="utf-8")
@@ -525,7 +534,7 @@ class TestProjectSkillsDirs:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         mgr = HarnessFilesManager(sources=("user", "project"))
         assert mgr.project_skills_dirs == []
 
@@ -533,7 +542,7 @@ class TestProjectSkillsDirs:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         vibe_skills = tmp_path / ".vibe" / "skills"
         vibe_skills.mkdir(parents=True)
         mgr = HarnessFilesManager(sources=("user", "project"))
@@ -543,7 +552,7 @@ class TestProjectSkillsDirs:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         agents_skills = tmp_path / ".agents" / "skills"
         agents_skills.mkdir(parents=True)
         mgr = HarnessFilesManager(sources=("user", "project"))
@@ -553,7 +562,7 @@ class TestProjectSkillsDirs:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         vibe_skills = tmp_path / ".vibe" / "skills"
         agents_skills = tmp_path / ".agents" / "skills"
         vibe_skills.mkdir(parents=True)
@@ -565,7 +574,7 @@ class TestProjectSkillsDirs:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         (tmp_path / ".vibe").mkdir()
         (tmp_path / ".vibe" / "skills").write_text("", encoding="utf-8")
         mgr = HarnessFilesManager(sources=("user", "project"))
@@ -575,7 +584,7 @@ class TestProjectSkillsDirs:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         vibe_skills = tmp_path / ".vibe" / "skills"
         vibe_skills.mkdir(parents=True)
         mgr = HarnessFilesManager(sources=("user",))
@@ -585,7 +594,9 @@ class TestProjectSkillsDirs:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: False)
+        monkeypatch.setattr(
+            trusted_folders_manager, "is_trusted", lambda _, **__: False
+        )
         vibe_skills = tmp_path / ".vibe" / "skills"
         vibe_skills.mkdir(parents=True)
         mgr = HarnessFilesManager(sources=("user", "project"))
@@ -595,7 +606,7 @@ class TestProjectSkillsDirs:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
         (tmp_path / ".vibe" / "skills").mkdir(parents=True)
         (tmp_path / "sub" / ".agents" / "skills").mkdir(parents=True)
         (tmp_path / "sub" / "deep" / ".vibe" / "skills").mkdir(parents=True)
@@ -624,3 +635,67 @@ class TestLoadUserDoc:
         (config_dir / "AGENTS.md").write_text("   \n  ", encoding="utf-8")
         mgr = HarnessFilesManager(sources=("user",))
         assert mgr.load_user_doc() == ""
+
+
+class TestResolvedOncePerManager:
+    @staticmethod
+    def _count_resolves(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+        resolved: list[Path] = []
+        real_resolve = Path.resolve
+
+        def counting_resolve(self: Path, strict: bool = False) -> Path:
+            resolved.append(self)
+            return real_resolve(self, strict)
+
+        monkeypatch.setattr(Path, "resolve", counting_resolve)
+        return resolved
+
+    def test_project_roots_resolve_nothing_once_the_cwd_is_resolved(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mgr = HarnessFilesManager(sources=("user", "project"), cwd=tmp_path).trusting(
+            tmp_path
+        )
+        expected = [tmp_path.resolve()]
+        first = mgr.project_roots
+        resolved = self._count_resolves(monkeypatch)
+
+        assert mgr.project_roots == first == expected
+        assert mgr.workspace_roots == expected
+        assert mgr.cwd_is_user_config_home is False
+        assert resolved == []
+
+    def test_a_session_manager_reuses_the_cwd_it_resolved(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        base = HarnessFilesManager(sources=("user", "project")).trusting(tmp_path)
+        expected = [tmp_path.resolve()]
+        resolved = self._count_resolves(monkeypatch)
+
+        mgr = base.for_session(tmp_path)
+
+        assert mgr.project_roots == mgr.workspace_roots == expected
+        assert mgr.cwd_is_user_config_home is False
+        assert resolved.count(tmp_path) == 1
+
+    def test_a_replaced_cwd_is_resolved_afresh(self, tmp_path: Path) -> None:
+        first = tmp_path / "first"
+        other = tmp_path / "other"
+        first.mkdir()
+        other.mkdir()
+        session = HarnessFilesManager(sources=("user", "project")).for_session(first)
+
+        moved = replace(session, cwd=other)
+
+        assert moved.workspace_roots == [other.resolve()]
+
+    def test_a_manager_without_a_cwd_follows_the_process_cwd(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mgr = HarnessFilesManager(sources=("user", "project"))
+        monkeypatch.chdir(VIBE_HOME.path.parent)
+        assert mgr.cwd_is_user_config_home is True
+
+        monkeypatch.chdir(tmp_path)
+
+        assert mgr.cwd_is_user_config_home is False

@@ -6,6 +6,7 @@ no CLI invocation, no repository.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, cast
@@ -14,6 +15,7 @@ import pytest
 
 from vibe.core.git.forge_sync import (
     ForgeSyncError,
+    GitHubPullRequestRef,
     derive_pr_status,
     parse_github_pull_request,
     parse_glab_mr_view,
@@ -663,7 +665,8 @@ class TestBatchedGitHubReads:
         ref = fs.GitHubPullRequestRef("o", "r", 1)
 
         def fingerprint() -> str | None:
-            return fs.read_github_checks("gh", "github.com", [ref])[0][ref]
+            checked = fs.read_github_checks("gh", "github.com", [ref])[0][ref]
+            return None if checked is None else checked.status
 
         first = fingerprint()
         assert first is not None
@@ -692,6 +695,200 @@ class TestBatchedGitHubReads:
                 "gh", "github.com", [fs.GitHubPullRequestRef("o", "r", 1)]
             )
         assert raised.value.reset_at == reset_at
+
+
+class TestSubscribedGitHubReads:
+    # sha256 of the queries sent for MistralAI/Dashboard#40557 before
+    # subscriptions existed: an unsubscribed PR must cost exactly the same.
+    _CHECK_QUERY_SHA256 = (
+        "d9fdd634da9bd67eebf3e3678cf8dac8f27581e5d207acc3ee0bd76fb352746e"
+    )
+    _FULL_QUERY_SHA256 = (
+        "b1055da68e54921a016b7a23f8a5f614363485ef2ad7af30121c583e9e07faf0"
+    )
+    _REF = GitHubPullRequestRef("MistralAI", "Dashboard", 40557)
+
+    @staticmethod
+    def _queries(monkeypatch, answer: str = '{"data": {}}') -> list[str]:
+        import vibe.core.git.forge_sync as fs
+
+        queries: list[str] = []
+
+        def run(cmd, env_name, host, label):
+            queries.append(cmd[-1].removeprefix("query="))
+            return _gh_process(answer)
+
+        monkeypatch.setattr(fs, "_run_process", run)
+        return queries
+
+    def test_unsubscribed_queries_are_unchanged(self, monkeypatch):
+        import vibe.core.git.forge_sync as fs
+
+        queries = self._queries(monkeypatch)
+
+        fs.read_github_checks("gh", "github.com", [self._REF])
+        fs.read_github_pull_requests("gh", "github.com", [self._REF], "T")
+
+        assert [hashlib.sha256(query.encode()).hexdigest() for query in queries] == [
+            self._CHECK_QUERY_SHA256,
+            self._FULL_QUERY_SHA256,
+        ]
+
+    def test_only_subscribed_pull_requests_read_their_activity(self, monkeypatch):
+        import vibe.core.git.forge_sync as fs
+
+        other = GitHubPullRequestRef("o", "r", 1)
+        queries = self._queries(monkeypatch)
+
+        fs.read_github_checks(
+            "gh", "github.com", [self._REF, other], frozenset({self._REF})
+        )
+        fs.read_github_pull_requests(
+            "gh", "github.com", [self._REF, other], "T", frozenset({self._REF})
+        )
+
+        for query in queries:
+            subscribed, unsubscribed = query.split(" p1: ")
+            assert "reviews" in subscribed
+            assert "reviews" not in unsubscribed
+            # Conversation comments never wake a session.
+            assert "comments { totalCount }" not in query
+        assert "reviewThreads" in queries[1].split(" p1: ")[0]
+
+    def test_the_status_fingerprint_ignores_the_subscription(self, monkeypatch):
+        import vibe.core.git.forge_sync as fs
+
+        check: dict[str, object] = {"headRefOid": "a", "rollup": "PENDING"}
+        activity: dict[str, object] = {"reviews": {"totalCount": 1}}
+        answers = iter([
+            _batch_answer(check),
+            _batch_answer({**check, **activity}),
+            _batch_answer({**check, "reviews": {"totalCount": 2}}),
+        ])
+        monkeypatch.setattr(
+            fs,
+            "_run_process",
+            lambda cmd, env_name, host, label: _gh_process(next(answers)),
+        )
+        subscribed = frozenset({self._REF})
+
+        plain = fs.read_github_checks("gh", "github.com", [self._REF])[0][self._REF]
+        first = fs.read_github_checks("gh", "github.com", [self._REF], subscribed)[0][
+            self._REF
+        ]
+        second = fs.read_github_checks("gh", "github.com", [self._REF], subscribed)[0][
+            self._REF
+        ]
+
+        assert plain is not None and first is not None and second is not None
+        assert plain.activity is None
+        assert plain.status == first.status == second.status
+        assert first.activity is not None
+        assert first.activity != second.activity
+
+    def test_a_subscribed_read_parses_the_review_threads(self, monkeypatch):
+        import vibe.core.git.forge_sync as fs
+
+        pull_request = _pull_request(_github_page([_check_run("lint", "SUCCESS")]))
+        pull_request.update({
+            "updatedAt": "2026-11-03T10:00:00Z",
+            "headRefOid": "abc123",
+            "reviewThreads": {
+                "nodes": [
+                    {
+                        "isResolved": False,
+                        "comments": {
+                            "nodes": [
+                                {
+                                    "databaseId": 42,
+                                    "bodyText": "Rename this",
+                                    "url": "https://github.com/c/42",
+                                    "author": {"__typename": "User", "login": "ana"},
+                                    "authorAssociation": "MEMBER",
+                                },
+                                # A deleted account.
+                                {
+                                    "databaseId": 43,
+                                    "bodyText": "+1",
+                                    "url": "https://github.com/c/43",
+                                    "author": None,
+                                    "authorAssociation": "NONE",
+                                },
+                                {"bodyText": "no id"},
+                            ]
+                        },
+                    },
+                    {"isResolved": True, "comments": {"nodes": []}},
+                ]
+            },
+            "reviews": {
+                "nodes": [
+                    {
+                        "databaseId": 7,
+                        "state": "CHANGES_REQUESTED",
+                        "bodyText": "Needs tests",
+                        "url": "https://github.com/r/7",
+                        "author": {"__typename": "User", "login": "ana"},
+                        "authorAssociation": "MEMBER",
+                    },
+                    {"state": "APPROVED"},
+                ]
+            },
+        })
+        self._queries(monkeypatch, _batch_answer(pull_request))
+
+        results, _quota = fs.read_github_pull_requests(
+            "gh", "github.com", [self._REF], "T", frozenset({self._REF})
+        )
+
+        snapshot = results[self._REF]
+        assert isinstance(snapshot, fs.PullRequestSnapshot)
+        assert snapshot.activity == fs.PullRequestActivity(
+            head_sha="abc123",
+            updated_at="2026-11-03T10:00:00Z",
+            threads=(
+                fs.ReviewThread(
+                    resolved=False,
+                    comments=(
+                        fs.ReviewComment(
+                            id=42,
+                            body="Rename this",
+                            url="https://github.com/c/42",
+                            author_login="ana",
+                            author_type="User",
+                            author_association="MEMBER",
+                        ),
+                        fs.ReviewComment(
+                            id=43,
+                            body="+1",
+                            url="https://github.com/c/43",
+                            author_login="",
+                            author_type="",
+                            author_association="NONE",
+                        ),
+                    ),
+                ),
+                fs.ReviewThread(resolved=True),
+            ),
+            reviews=(
+                fs.Review(
+                    id=7,
+                    body="Needs tests",
+                    url="https://github.com/r/7",
+                    author_login="ana",
+                    author_type="User",
+                    author_association="MEMBER",
+                    state="CHANGES_REQUESTED",
+                ),
+            ),
+        )
+
+    def test_an_unsubscribed_read_has_no_activity(self):
+        snapshot = parse_github_pull_request(
+            [_github_page([_check_run("lint", "SUCCESS")])], "T"
+        )
+
+        assert snapshot.activity is None
 
 
 class TestFetchGitLabMergeRequest:

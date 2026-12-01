@@ -71,10 +71,19 @@ def invoked_skill_names(text: str) -> list[str]:
 
 
 def with_skill_invocation_display(
-    display: UserDisplayContent | None, names: Sequence[str]
+    display: UserDisplayContent | None,
+    names: Sequence[str],
+    *,
+    selected: Sequence[str] = (),
 ) -> UserDisplayContent | None:
+    """Record the invoked skills. ``selected`` ones were not typed: a mentioned
+    plugin chose them, so no ``/name`` in the text vouches for their body.
+    """
     markers: list[dict[str, JsonValue]] = [
-        {"type": SKILL_INVOCATION_DISPLAY_BLOCK, "name": name} for name in names
+        {"type": SKILL_INVOCATION_DISPLAY_BLOCK, "name": name}
+        if name not in selected
+        else {"type": SKILL_INVOCATION_DISPLAY_BLOCK, "name": name, "selected": True}
+        for name in names
     ]
     if not markers:
         return display
@@ -95,6 +104,20 @@ def skill_invocation_display_names(display: UserDisplayContent | None) -> list[s
     ]
 
 
+def selected_skill_display_names(display: UserDisplayContent | None) -> list[str]:
+    """Skills a mentioned plugin chose for the message, not typed as ``/name``."""
+    if display is None:
+        return []
+    return [
+        name
+        for block in display.content
+        if block.get("type") == SKILL_INVOCATION_DISPLAY_BLOCK
+        and block.get("selected") is True
+        and isinstance(name := block.get("name"), str)
+        and name
+    ]
+
+
 def without_skill_invocation_display(
     display: UserDisplayContent | None,
 ) -> UserDisplayContent | None:
@@ -109,14 +132,17 @@ def without_skill_invocation_display(
 
 
 def invoked_skill_payloads(
-    texts: Sequence[str | None], display_names: Sequence[str]
+    texts: Sequence[str | None],
+    display_names: Sequence[str],
+    selected: Sequence[str] = (),
 ) -> list[tuple[int, str]]:
     """Locate adapter-appended skill bodies among a message's content blocks.
 
     ``texts`` holds each block's text, ``None`` for non-text blocks. A block
     counts as a payload when it is a rendered body or an already-loaded note for
     a skill the display provenance names (any name before provenance existed)
-    and the remaining visible text still invokes that skill. Returns
+    and the remaining visible text still invokes that skill, or a mentioned
+    plugin ``selected`` it. Returns
     ``(block index, skill name)`` pairs in content order.
     """
     candidates: list[tuple[int, str]] = []
@@ -141,7 +167,7 @@ def invoked_skill_payloads(
         for index, text in enumerate(texts)
         if text is not None and index not in indices
     )
-    invoked = invoked_skill_names(visible)
+    invoked = [*invoked_skill_names(visible), *(name.casefold() for name in selected)]
     return sorted(
         (index, name) for index, name in candidates if name.casefold() in invoked
     )
@@ -270,6 +296,7 @@ __all__ = [
     "leading_skill_name",
     "mentioned_skill_names",
     "public_session_preview",
+    "selected_skill_display_names",
     "skill_invocation_display_names",
     "with_skill_invocation_display",
     "without_skill_invocation_display",

@@ -2,8 +2,9 @@
 
 use serde_json::Value;
 
-use super::QueueItem;
+use super::{Prompt, QueueItem};
 use crate::app::App;
+use crate::display_content;
 use crate::server::{ContentBlock, ImageAttachment, PublicTurnQueue, QueuedTurn};
 use crate::transcript::local;
 
@@ -63,21 +64,32 @@ fn restore(app: &mut App, queued_turn: &QueuedTurn) {
     if let Some(index) = app.queue.position(message_id) {
         let item = &mut app.queue.items[index];
         item.queue_item_id = Some(queue_item_id.to_owned());
-        item.images = images.clone();
+        item.prompt.images = images.clone();
         if item.sent {
             item.ever_sent = true;
-            local::set_prompt(&mut app.view.transcript, message_id, &item.text, &images);
+            let text = &item.prompt.text;
+            local::set_prompt(&mut app.view.transcript, message_id, text, &images);
         }
         return;
     }
     local::add_prompt(&mut app.view.transcript, message_id, &text, &images, true);
+    let display = entry.annotations.get(display_content::ANNOTATION).cloned();
+    let plugins = crate::plugin_mention::names(display.as_ref());
+    if let Some(display) = display {
+        app.view.transcript.patch_local(message_id, |entry| {
+            entry["userDisplayContent"] = display;
+        });
+    }
     let revision = app.queue.revise_group(message_id);
     app.queue.items.push(QueueItem {
         queue_item_id: Some(queue_item_id.to_owned()),
         message_id: message_id.to_owned(),
         server_message_id: message_id.to_owned(),
-        text,
-        images,
+        prompt: Prompt {
+            text,
+            images,
+            plugins,
+        },
         mentions: None,
         sent: true,
         ever_sent: true,

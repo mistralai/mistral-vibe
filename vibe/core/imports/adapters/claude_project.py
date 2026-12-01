@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum, auto
+import os
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
@@ -53,7 +54,7 @@ class ClaudeProjectSource:
                     cwd=cwd,
                     directory_status=(
                         ProjectDirectoryStatus.DIRECTORY_EXISTS
-                        if cwd.is_dir()
+                        if is_accessible_dir(cwd)
                         else ProjectDirectoryStatus.NO_DIRECTORY
                     ),
                 )
@@ -62,3 +63,8 @@ class ClaudeProjectSource:
 
     def translate(self, source: ClaudeProject) -> ImportProject:
         return ImportProject(name=source.name, cwd=source.cwd)
+
+
+def is_accessible_dir(path: Path) -> bool:
+    # Unlike Path.is_dir, returns False instead of raising on a folder it may not access.
+    return os.path.isdir(path)

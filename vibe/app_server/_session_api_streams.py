@@ -14,7 +14,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import aclosing, suppress
 from dataclasses import dataclass
 import logging
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     ListPageRequest,
@@ -31,9 +31,12 @@ from mistralai_vibe_local_harness.vibe._session_api_extensions import (
     StreamBatch,
     VibeSessionReadResponse,
 )
-from mistralai_vibe_local_harness.vibe._session_api_transport import (
-    LocalSessionApiTransport,
-)
+
+if TYPE_CHECKING:
+    from mistralai_vibe_local_harness.vibe._session_api_transport import (
+        LocalSessionApiTransport,
+    )
+    from vibe.app_server._target_session_transport import TargetSessionApiTransport
 
 logger = logging.getLogger(__name__)
 
@@ -59,10 +62,21 @@ class _StreamEnded:
 
 
 class SessionApiStreams:
-    """Follow one root Session's stream and its subagents' streams as one sequence."""
+    """Follow one root Session's stream and its subagents' streams as one sequence.
 
-    def __init__(self, transport: LocalSessionApiTransport) -> None:
+    ``strict`` makes a subagent's failure the sequence's failure: a subagent
+    that cannot be listed, read or followed raises, as the root's stream does,
+    so a caller that must see every subagent reads the Session again.
+    """
+
+    def __init__(
+        self,
+        transport: LocalSessionApiTransport | TargetSessionApiTransport,
+        *,
+        strict: bool = False,
+    ) -> None:
         self._transport = transport
+        self._strict = strict
         self._root_id = transport.session_id
         self._queue: asyncio.Queue[SessionBatch | _StreamEnded | None] = asyncio.Queue()
         self._followers: dict[str, asyncio.Task[None]] = {}
@@ -81,11 +95,14 @@ class SessionApiStreams:
         after that read's bookmark. The reads are kept: see ``child_reads``. A
         subagent that cannot be read is logged and skipped, and so is the whole
         list when it cannot be read: the root still opens without its subagents.
+        With ``strict``, either failure is raised instead.
         """
         self._follow(self._root_id, after_event_id)
         try:
             child_ids = await self._list_subagents()
         except Exception:
+            if self._strict:
+                raise
             logger.warning(
                 "Could not list the subagents of Session %s",
                 self._root_id,
@@ -96,6 +113,8 @@ class SessionApiStreams:
             try:
                 await self.add_child(child_id)
             except Exception:
+                if self._strict:
+                    raise
                 logger.warning(
                     "Could not open subagent Session %s", child_id, exc_info=True
                 )
@@ -127,7 +146,8 @@ class SessionApiStreams:
 
         Batches of one Session keep their order. Ends when the root's stream
         ends or ``close`` is called; a failure of the root's stream is raised.
-        A child stream that ends or fails is logged and dropped.
+        A child stream that ends or fails is logged and dropped; with
+        ``strict``, a child's failure is raised too.
         """
         while (item := await self._queue.get()) is not None:
             if isinstance(item, SessionBatch):
@@ -135,11 +155,18 @@ class SessionApiStreams:
                 continue
             self._end(item)
             if item.session_id != self._root_id:
+                if self._strict and item.error is not None:
+                    self._stop()
+                    raise item.error
                 continue
             self._stop()
             if item.error is not None:
                 raise item.error
             return
+
+    def add(self, batch: SessionBatch) -> None:
+        """Queue an app server batch after the batches already read."""
+        self._queue.put_nowait(batch)
 
     def observed(self, session_id: str, event_ids: Sequence[str]) -> None:
         """Mark these IDs as published by the adapter, after it emitted their batch."""

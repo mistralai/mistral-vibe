@@ -5,27 +5,34 @@ from contextlib import suppress
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from vibe.core.llm.reasoning import profile_thinking, written_reasoning_levels
 from vibe.core.types import FileImageSource, InlineImageSource, LLMMessage, Role
 from vibe.utils.api_keys import resolve_api_key
+from vibe.utils.http import harness_client_certificate
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
     from mistralai_vibe_local_harness.protocol import RustContentBlock, RustMessage
     from mistralai_vibe_local_harness.vibe import (
+        CompletionPricing,
         LocalRuntimeAdapterConfig,
         ProviderCredentialProvider,
+        ProviderRetryObserver,
+        SharedCompletionBudget,
         UtilityReply,
     )
     from mistralai_vibe_local_harness.vibe.completion_profile import (
         CompiledProfile,
+        ReasoningSupport,
         RequestReasoning,
     )
+    from vibe.config_values import ThinkingLevel
     from vibe.core.config import ModelConfig, ProviderConfig, VibeConfigSchema
     from vibe.core.types import ImageAttachment
+    from vibe.utils.http import ClientCertificate
 
 __all__ = ["CompletionTransport", "ImageReadError", "complete_once"]
 
@@ -38,12 +45,15 @@ class ImageReadError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class CompletionTransport:
-    """How long a side call may take, and which certificate roots it trusts."""
+    """How long a side call may take, which certificate roots it trusts, and
+    which client certificate it presents.
+    """
 
     timeout_s: float
     retry_budget_s: float
     stream_idle_timeout_s: float | None
     enable_system_trust_store: bool
+    client_certificate: ClientCertificate | None = None
 
     @classmethod
     def from_config(cls, config: VibeConfigSchema) -> CompletionTransport:
@@ -53,10 +63,11 @@ class CompletionTransport:
             retry_budget_s=config.api_retry_max_elapsed_time,
             stream_idle_timeout_s=config.api_stream_idle_timeout or None,
             enable_system_trust_store=config.enable_system_trust_store,
+            client_certificate=config.tls_client_certificate(),
         )
 
 
-async def complete_once(
+async def complete_once(  # noqa: PLR0913 - one request knob each, all keyword-only
     *,
     provider: ProviderConfig,
     model: ModelConfig,
@@ -68,6 +79,13 @@ async def complete_once(
     request_thinking: RequestReasoning | None = None,
     credentials: ProviderCredentialProvider | None = None,
     on_request: Callable[[str], None] | None = None,
+    thinking: ThinkingLevel | None = None,
+    max_output_tokens: int | None | Literal["model"] = "model",
+    extra_headers: Mapping[str, str] | None = None,
+    on_retry: ProviderRetryObserver | None = None,
+    pricing: CompletionPricing | None = None,
+    reasoning: ReasoningSupport | None | Literal["model"] = "model",
+    budget: SharedCompletionBudget | None = None,
 ) -> UtilityReply:
     """One completion outside a turn, on the Harness provider adapters.
 
@@ -76,6 +94,14 @@ async def complete_once(
     API key. Raises ``UtilityCompletionError`` when the provider call fails,
     or when ``credentials`` has no credential to send. ``on_request`` gets the
     reasoning setting the request sends just before the provider call.
+
+    ``thinking`` replaces the model's compiled level; ``max_output_tokens``
+    replaces the model's output cap (``None`` sends none); ``extra_headers``
+    replaces the provider's headers; ``on_retry`` sees each provider retry;
+    ``pricing`` is the model's price, which a budget charges the call at;
+    ``reasoning`` replaces the reasoning levels compiled for the model;
+    ``budget`` admits the call before it is sent and is charged its usage, a
+    refusal raising ``UtilityCompletionError`` from ``CompletionBudgetDenied``.
     """
     # Imported here: the Harness pulls the provider SDKs, which stay off the
     # CLI startup path.
@@ -112,13 +138,17 @@ async def complete_once(
         reasoning_field_name=provider.reasoning_field_name,
         emits_finish_reason=provider.emits_finish_reason,
         tool_result_images=provider.sends_tool_result_images,
-        extra_headers=provider.extra_headers,
+        extra_headers=dict(
+            provider.extra_headers if extra_headers is None else extra_headers
+        ),
         project_id=provider.project_id,
         region=provider.region,
         timeout_s=transport.timeout_s,
         stream_idle_timeout_s=transport.stream_idle_timeout_s,
         retry_max_elapsed_time_s=transport.retry_budget_s,
         enable_system_trust_store=transport.enable_system_trust_store,
+        completion_budget=budget,
+        client_certificate=harness_client_certificate(transport.client_certificate),
     )
     compiled = _compile_reasoning(model, config)
     route = LocalModelRoute(
@@ -127,10 +157,17 @@ async def complete_once(
         # alongside greedy sampling.
         temperature=model.temperature if temperature is None else temperature,
         top_p=model.top_p if temperature is None else None,
-        thinking=profile_thinking(compiled),
-        reasoning=compiled.profile.format.reasoning,
+        thinking=profile_thinking(compiled) if thinking is None else thinking,
+        reasoning=(
+            compiled.profile.format.reasoning if reasoning == "model" else reasoning
+        ),
         request_thinking=request_thinking,
-        max_output_tokens=model.max_output_tokens,
+        max_output_tokens=(
+            model.max_output_tokens
+            if max_output_tokens == "model"
+            else max_output_tokens
+        ),
+        pricing=pricing,
     )
     if on_request is not None:
         on_request(sent_reasoning(config, route))
@@ -141,6 +178,7 @@ async def complete_once(
             credential=credential,
             route=route,
             metadata=metadata,
+            on_retry=on_retry,
         )
     except UtilityCompletionError as exc:
         if credentials is not None and exc.rejection is not None:

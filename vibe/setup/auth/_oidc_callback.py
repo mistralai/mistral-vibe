@@ -76,10 +76,13 @@ class OidcCallback:
                 and not self.result.done()
             ):
                 if "error" in query:
-                    self.result.set_exception(
-                        OidcError("OIDC authorization was declined")
-                    )
                     cancelled = query["error"] == ["access_denied"]
+                    self.result.set_exception(
+                        OidcError(
+                            "OIDC authorization was declined",
+                            reason="access_denied" if cancelled else "provider_error",
+                        )
+                    )
                     status = "200 OK"
                     page = CallbackPage.CANCELLED if cancelled else CallbackPage.FAILED
                 elif len(query.get("code", [])) == 1:

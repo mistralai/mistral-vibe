@@ -4,8 +4,8 @@
 use std::fs::{File, OpenOptions};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
-use std::process::Command;
 
+use crate::common::self_exec::self_command;
 use vibe_rs::platform::{disable_vt_input, keep_key_records, restore_vt_input};
 use windows_sys::Win32::System::Console::{
     GetConsoleMode, SetConsoleMode, ENABLE_VIRTUAL_TERMINAL_INPUT,
@@ -33,13 +33,7 @@ fn vt_input(input: &File) -> bool {
 
 #[test]
 fn vt_input_stays_off_while_owned_and_is_restored() {
-    let output = Command::new(std::env::current_exe().expect("test executable"))
-        .args([
-            "--ignored",
-            "--exact",
-            &test_name!("helper_vt_input_in_new_console"),
-            "--nocapture",
-        ])
+    let output = self_command(&test_name!("helper_vt_input_in_new_console"))
         .creation_flags(CREATE_NEW_CONSOLE)
         .output()
         .expect("run helper in its own console");

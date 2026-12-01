@@ -1,8 +1,9 @@
 //! Regression: app-server EOF must wake notification consumers.
 
-use std::io::{BufRead, Write};
+use std::io::BufRead;
 use std::time::Duration;
 
+use crate::common::self_exec::{reply, self_launch};
 use serde_json::json;
 use vibe_rs::server::{notification, Client, Launch};
 
@@ -14,33 +15,13 @@ fn fake_server_exits_after_turn_start() {
         if message.get("method").and_then(serde_json::Value::as_str) != Some("turn/start") {
             continue;
         }
-        println!(
-            "{}",
-            json!({
-                "jsonrpc": "2.0",
-                "id": message["id"],
-                "result": {"turn": {"id": "turn-1"}}
-            })
-        );
-        std::io::stdout().flush().unwrap();
+        reply(&message["id"], json!({"turn": {"id": "turn-1"}}));
         std::process::exit(0);
     }
 }
 
 fn exiting_server() -> Launch {
-    Launch {
-        program: std::env::current_exe()
-            .expect("test executable")
-            .to_string_lossy()
-            .into_owned(),
-        args: vec![
-            "--ignored".into(),
-            "--exact".into(),
-            test_name!("fake_server_exits_after_turn_start"),
-            "--nocapture".into(),
-        ],
-        cwd: None,
-    }
+    self_launch(&test_name!("fake_server_exits_after_turn_start"))
 }
 
 #[tokio::test]

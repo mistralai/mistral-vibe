@@ -68,18 +68,8 @@ fn draw_open(app: &mut App, f: &mut Frame, bounds: Rect) -> bool {
     };
     crate::code_preview::telemetry::rendered(app);
     crate::mouse::register_region(app, area, MouseTarget::CodePreview);
-    if total > visible {
-        let bar = Rect::new(inner.right() - 1, inner.y, 1, inner.height);
-        scrollbar::draw_large(
-            app,
-            f,
-            MouseTarget::CodePreview,
-            bar,
-            total,
-            visible,
-            scroll,
-        );
-    }
+    let x = inner.right().saturating_sub(1);
+    scrollbar::column(app, f, MouseTarget::CodePreview, x, inner, total, scroll);
     super::selection::overlay_region(app, f, RegionId::CodePreview);
     true
 }
@@ -122,7 +112,7 @@ fn paint(
     digits: usize,
     scroll: usize,
 ) -> (usize, usize, Rect) {
-    let surface = Style::default().bg(theme::background());
+    let surface = theme::on_bg::plain();
     f.render_widget(Clear, area);
     f.buffer_mut().set_style(area, surface);
     let title = Span::styled(
@@ -131,7 +121,7 @@ fn paint(
     );
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(theme::border_style().bg(theme::background()))
+        .border_style(theme::on_bg::border())
         .title(Line::from(title));
     let visible = area.height.saturating_sub(2) as usize;
     let max_scroll = snippet.lines.len().saturating_sub(visible);
@@ -140,7 +130,7 @@ fn paint(
     let last = first + visible.min(snippet.lines.len() - scroll) - 1;
     let position = Span::styled(
         format!(" {first}-{last} of {} ", snippet.total),
-        theme::muted_style().bg(theme::background()),
+        theme::on_bg::muted(),
     );
     let block = block.title_bottom(Line::from(position).right_aligned());
     let inner = block.inner(area);

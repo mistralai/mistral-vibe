@@ -35,6 +35,23 @@ INSTRUCTIONS_KEY_PATTERN = r"^[A-Za-z0-9._:-]+$"
 """The characters an instructions key may use, matching Core: letters, digits, `.`, `_`, `:`
 and `-`."""
 
+CORE_INSTRUCTIONS_KEY_PREFIXES = ("core.", "core:")
+"""Instructions keys starting with these, in any letter case, belong to Core, which holds the
+Session's catalogs under them."""
+
+
+def reject_core_instructions_key(key: str) -> str:
+    """Return `key` unchanged. Raise `ValueError` when it starts with `core.` or `core:`, in any
+    letter case."""
+
+    if key.lower().startswith(CORE_INSTRUCTIONS_KEY_PREFIXES):
+        raise ValueError(
+            "instructions keys starting with 'core.' or 'core:', in any letter case, "
+            "are reserved for the harness"
+        )
+    return key
+
+
 INSTRUCTIONS_CONTENT_PATTERN = r"\S"
 """Instructions content must hold a character that is not whitespace, as Core requires."""
 
@@ -191,6 +208,12 @@ class CompletedTermination(SessionModel):
     The worker writes it, and the clients of the Session decrypt it. This field is experimental: a
     minor release can change it without a compatibility path."""
 
+
+type RetryCategory = Annotated[
+    Literal["rate_limited", "server_error", "timed_out", "connection", "unknown"],
+    Field(json_schema_extra=EXPERIMENTAL),
+]
+"""Why a model call failed before the runtime tries it again. Experimental, like `RetryState`."""
 
 # Open: a newer server may name a cause this client does not know yet.
 type CancelledCause = Literal["lifetime_limit", "idle_limit", "budget_limit"] | str

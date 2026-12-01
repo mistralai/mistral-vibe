@@ -1,26 +1,21 @@
 //! The headless run's `session/subagents/*` calls against a scripted app-server.
 #![allow(clippy::disallowed_methods)] // Tests drive tasks and real time directly; replay acks never run here.
 
-use std::io::{BufRead, Write};
+use std::io::BufRead;
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::self_exec::{notify, reply, self_launch, send};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use vibe_rs::headless::{read_subagents, stop_subagents, wait_for_subagents};
 use vibe_rs::headless_run::StopRequests;
 use vibe_rs::run_export::{RunLimits, RunOutcome, RunSubagentStatus};
-use vibe_rs::server::{ChildHandle, Client, Launch, Notification};
+use vibe_rs::server::{ChildHandle, Client, Notification};
 
-fn send(frame: Value) {
-    println!("{frame}");
-    std::io::stdout().flush().unwrap();
-}
-
-fn reply(id: &Value, result: Value) {
-    send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
-}
+#[path = "common/mod.rs"]
+mod common;
 
 #[test]
 #[ignore]
@@ -48,9 +43,7 @@ fn fake_server_scripts_subagents() {
             ("session/subagents/wait", _) => {
                 waits += 1;
                 if waits == 1 {
-                    send(
-                        json!({"jsonrpc": "2.0", "method": "agentSocket/aborted", "params": {"message": "budget gone"}}),
-                    );
+                    notify("agentSocket/aborted", json!({"message": "budget gone"}));
                 }
                 reply(id, json!({"settled": waits > 1, "running": []}));
             }
@@ -77,21 +70,10 @@ fn fake_server_scripts_subagents() {
 }
 
 async fn scripted_server() -> (Arc<Client>, mpsc::Receiver<Notification>, ChildHandle) {
-    let launch = Launch {
-        program: std::env::current_exe()
-            .expect("test executable")
-            .to_string_lossy()
-            .into_owned(),
-        args: vec![
-            "--ignored".into(),
-            "--exact".into(),
-            "fake_server_scripts_subagents".into(),
-            "--nocapture".into(),
-        ],
-        cwd: None,
-    };
     let (client, child, notifications, _crash_rx) =
-        Client::spawn(launch).await.expect("spawn backend");
+        Client::spawn(self_launch("fake_server_scripts_subagents"))
+            .await
+            .expect("spawn backend");
     (Arc::new(client), notifications, child)
 }
 

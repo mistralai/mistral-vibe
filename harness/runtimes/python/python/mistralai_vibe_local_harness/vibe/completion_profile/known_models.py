@@ -33,11 +33,24 @@ _SNAPSHOT_DATE = "20" + "[0-9]" * 6
 
 
 def _claude(*names: str) -> tuple[str, ...]:
-    """Match a Claude id, its dated snapshots and its Vertex form."""
+    """Match a Claude id, its dated snapshots, and its Vertex and Bedrock forms.
+
+    A Bedrock id prefixes the name with ``anthropic.`` and, for an inference
+    profile, a geography (``eu.anthropic.claude-sonnet-5-5``), and may end with
+    a version (``-v1:0``), after a snapshot date for most models
+    (``anthropic.claude-haiku-4-5-20251001-v1:0``).
+    """
     return tuple(
         form
         for name in names
-        for form in (name, f"{name}-{_SNAPSHOT_DATE}", f"{name}@{_SNAPSHOT_DATE}")
+        for form in (
+            name,
+            f"{name}-{_SNAPSHOT_DATE}",
+            f"{name}@{_SNAPSHOT_DATE}",
+            f"*anthropic.{name}",
+            f"*anthropic.{name}-v[0-9]*",
+            f"*anthropic.{name}-{_SNAPSHOT_DATE}-v[0-9]*",
+        )
     )
 
 
@@ -81,6 +94,20 @@ _GPT_5_5 = _openai_model(
     1_050_000, ReasoningSupport(_OPENAI_TO_XHIGH, can_turn_off=True)
 )
 
+_GEMINI_WINDOW = 1_048_576
+_GEMINI_MAX_OUTPUT = 65_536
+_GEMINI_LEVELS: tuple[ReasoningLevel, ...] = ("low", "medium", "high")
+_GEMINI_TO_XHIGH: tuple[ReasoningLevel, ...] = ("low", "medium", "high", "xhigh")
+
+
+def _gemini_model(levels: tuple[ReasoningLevel, ...]) -> KnownModel:
+    return KnownModel(
+        context_window=_GEMINI_WINDOW,
+        max_output_tokens=_GEMINI_MAX_OUTPUT,
+        input_modalities=TEXT_AND_IMAGE,
+        reasoning=ReasoningSupport(levels, can_turn_off=False),
+    )
+
 
 # The most one image costs on these Mistral models: a 1,540-pixel side in 28-pixel
 # cells gives 55 rows of 55 image tokens, each row ended by one more token.
@@ -112,6 +139,16 @@ _GLM_5_3 = KnownModel(
     input_modalities=TEXT_ONLY,
     reasoning=ReasoningSupport(("low", "high", "max"), can_turn_off=False),
 )
+# The Mistral API lists the same window with image input for GLM 5.3 Flash, which
+# takes the same efforts as GLM 5.3. Its -eu id is a separate model with the same facts.
+_GLM_5_3_FLASH = replace(_GLM_5_3, input_modalities=TEXT_AND_IMAGE)
+# The Mistral API lists this window and image input for DeepSeek V4.1 Flash, and
+# takes the efforts none, low, high, xhigh and max.
+_DEEPSEEK_V4_1_FLASH = KnownModel(
+    context_window=1_048_576,
+    input_modalities=TEXT_AND_IMAGE,
+    reasoning=ReasoningSupport(("low", "high", "xhigh", "max"), can_turn_off=True),
+)
 
 KNOWN_MODELS: Sequence[KnownModelRow] = (
     (
@@ -129,6 +166,8 @@ KNOWN_MODELS: Sequence[KnownModelRow] = (
     (("mistral-large-4", "mistral-large-4-0"), _MISTRAL_LARGE_4),
     (("mistral-large-2512",), _MISTRAL_LARGE_2512),
     (("zai-glm-5-3", "zai-glm-5", "zai-glm-latest"), _GLM_5_3),
+    (("zai-glm-5-3-flash", "zai-glm-5-3-flash-eu"), _GLM_5_3_FLASH),
+    (("deepseek-v4-1-flash-1017",), _DEEPSEEK_V4_1_FLASH),
     (_claude("claude-haiku-5-5"), _claude_model(can_turn_off=True)),
     (
         _claude("claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"),
@@ -201,6 +240,11 @@ KNOWN_MODELS: Sequence[KnownModelRow] = (
         _openai("gpt-5.6-cyber", "gpt-5-mini", "gpt-5-nano"),
         _openai_model(400_000, None),
     ),
+    # Google's Gemini 4 model pages list a unified 1,048,576-token window, a
+    # 65,536-token single-segment foreground output limit, image input and thinking
+    # levels that cannot be turned off.
+    (("gemini-4-neon", "gemini-4-hydrogen"), _gemini_model(_GEMINI_TO_XHIGH)),
+    (("gemini-4-carbon", "gemini-4-argon"), _gemini_model(_GEMINI_LEVELS)),
 )
 
 

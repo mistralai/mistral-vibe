@@ -49,7 +49,8 @@
    "name": "vibe.slash_command_used",
    "properties": {
     "command": "loop",
-    "command_type": "builtin"
+    "command_type": "builtin",
+    "has_args": true
    },
    "sessionId": "00000000-0000-4000-8000-000000000001"
   }
@@ -89,7 +90,8 @@
    "name": "vibe.slash_command_used",
    "properties": {
     "command": "loop",
-    "command_type": "builtin"
+    "command_type": "builtin",
+    "has_args": true
    },
    "sessionId": "00000000-0000-4000-8000-000000000001"
   }
@@ -138,7 +140,8 @@
    "name": "vibe.slash_command_used",
    "properties": {
     "command": "loop",
-    "command_type": "builtin"
+    "command_type": "builtin",
+    "has_args": true
    },
    "sessionId": "00000000-0000-4000-8000-000000000001"
   }

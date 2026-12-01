@@ -11,6 +11,9 @@ from vibe.app_server import _unified_scheduled_loops as scheduled_loops_module
 from vibe.app_server._unified_scheduled_loops import (
     ScheduledLoopStoreError,
     UnifiedScheduledLoops,
+    load_stored_loops,
+    read_stored_loops,
+    stored_loops_path,
 )
 from vibe.core.loop import LoopError
 
@@ -338,3 +341,19 @@ async def test_running_an_unknown_loop_is_refused(tmp_path: Path) -> None:
         await loops.run_now("missing")
     assert str(caught.value) == "No scheduled loop with id `missing`."
     assert await loops.list() == [created]
+
+
+def test_a_missing_loop_store_loads_as_none(tmp_path: Path) -> None:
+    assert load_stored_loops(stored_loops_path(tmp_path, "gone")) is None
+
+
+def test_a_corrupt_loop_store_raises_on_load_and_reads_as_no_loops(
+    tmp_path: Path,
+) -> None:
+    path = stored_loops_path(tmp_path, "broken")
+    path.parent.mkdir(parents=True)
+    path.write_text("{not json")
+
+    with pytest.raises(ValueError):
+        load_stored_loops(path)
+    assert read_stored_loops(path) == []

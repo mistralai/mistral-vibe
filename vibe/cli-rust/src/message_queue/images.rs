@@ -7,8 +7,9 @@ impl QueueItem {
     /// The prompt as the composer edits it, led by an `@` mention for each
     /// file-backed attachment its text does not mention.
     pub fn raw_edit_text(&self) -> String {
-        let text = self.text.clone();
+        let text = self.prompt.text.clone();
         let mentions: Vec<String> = self
+            .prompt
             .images
             .iter()
             .filter_map(|image| match &image.source {

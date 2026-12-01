@@ -1,49 +1,47 @@
 """The commands the adapter sends through the Session API.
 
-``SessionApiCommands`` owns the ``LocalSessionApiTransport`` of one root
-Session and sends the commands the Session API defines: Turn start, steer and
-interrupt, callback answers, compaction and model switches. Each reply has the
-shape of the Runtime's own reply, so the adapter reads both paths the same way.
-
-``rename_session`` sends ``catalog/rename`` over any Session API transport. The
-local transport does not serve the catalog, so a local Session is renamed
-through its Host; a Session on another runtime is renamed with this command.
-
-Some commands go to the Runtime directly, because the API cannot carry them:
-
-- a Turn start or steer with Vibe display content or the ``injected`` flag;
-- a settings change other than a model switch, and a model switch applied
-  while a Turn is reserved.
+``SessionApiCommands`` sends one root Session's Turn, callback, compaction and
+model-switch commands, and the tools the app server runs, with replies shaped
+like the Runtime's own. Every ``config/write`` goes through one
+``SessionConfigWriter``, so two changes never undo each other. Its stream
+raises ``SessionEventGapError`` when it cannot resume. ``rename_session`` and
+``delete_session`` use the catalog. Commands the API cannot carry go to the
+Runtime directly: display content, a local ``injected`` Turn start, other
+settings changes and a model switch while a Turn is reserved.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager
 from dataclasses import replace
+import json
 import logging
-from typing import TYPE_CHECKING, Any, Protocol, assert_never
+from typing import TYPE_CHECKING, Any, Protocol, assert_never, cast
 
 from mistralai_vibe_local_harness.protocol import RustHarnessConfig
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+    AgentConfig,
+    CallbackResult as ApiCallbackResult,
     ContentBlock,
     EmbeddedResourceContentBlock,
     ImageContentBlock,
+    ProtocolError,
     ResourceLinkContentBlock,
     Session,
     SessionModel,
     TextContentBlock,
+    ToolDefinition,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
     CallbackResultParams as ApiCallbackResultParams,
     CallbackResultResponse as ApiCallbackResultResponse,
+    CatalogDeleteParams,
+    CatalogDeleteResponse,
     CatalogRenameParams,
     CatalogRenameResponse,
-    ConfigReadParams,
-    ConfigReadResponse,
-    ConfigWriteParams,
-    ConfigWriteResponse,
+    EventsReadParams,
     SessionCompactParams as ApiCompactParams,
     SessionCompactResponse as ApiCompactResponse,
     SessionReadParams as ApiReadParams,
@@ -56,6 +54,7 @@ from mistralai_vibe_local_harness.session_api.app_server.session.procedures impo
     TurnSteerResponse as ApiTurnSteerResponse,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.transport import (
+    ChildSessionProcedureRefusedError,
     SessionCallbackRejectedError,
     SessionCallbackSettledError,
     SessionIdempotencyConflictError,
@@ -65,6 +64,7 @@ from mistralai_vibe_local_harness.vibe import (
     HarnessSessionError,
     HarnessSessionNotFoundError,
     HarnessStaleTurnError,
+    HarnessTurnConflictError,
     HarnessTurnQueueIdempotencyConflictError,
     SessionConfig,
     UnifiedHarnessSessionBackend,
@@ -75,11 +75,17 @@ from mistralai_vibe_local_harness.vibe._session_api_config import (
     AppliedCompletion,
     SessionConfigRejectedError,
 )
+from mistralai_vibe_local_harness.vibe._session_api_events import (
+    SessionApiEventGapError,
+)
+from mistralai_vibe_local_harness.vibe._session_api_extensions import StreamBatch
 from mistralai_vibe_local_harness.vibe._session_api_transport import (
     ChildSessions,
     LocalSessionApiTransport,
     session_api_view_of,
 )
+from vibe.app_server._config_writer import SessionConfigWriter
+from vibe.app_server._session_api_projection import INJECTED
 from vibe.app_server._session_commands import (
     Accepted,
     CommandResult,
@@ -88,14 +94,17 @@ from vibe.app_server._session_commands import (
     accepted,
     turn_started,
 )
+from vibe.app_server._session_projection import CLIENT_INTERRUPT
 from vibe.app_server._time import now_ms
 from vibe.app_server.models import (
     ContentBlock as VibeContentBlock,
     ImageContentBlock as VibeImageContentBlock,
     InlineImageSource,
     TextContentBlock as VibeTextContentBlock,
+    UserInputCallbackOutput,
 )
 from vibe.app_server.protocol import (
+    CallbackResult,
     CallbackResultParams,
     TurnInterruptParams,
     TurnStartParams,
@@ -105,6 +114,8 @@ from vibe.user_content import UserBlobResource, UserResourceLink, UserTextResour
 
 if TYPE_CHECKING:
     from vibe.app_server._runtime_session_port import RuntimeSessionPort
+    from vibe.app_server._target_session_transport import TargetSessionApiTransport
+    from vibe.app_server.approvals import ApprovalTransport
 
 logger = logging.getLogger(__name__)
 
@@ -123,16 +134,24 @@ It receives a reader of the active Turn ID, which a Turn conflict names.
 """
 
 
+class SessionEventGapError(LookupError):
+    """The Session's event stream cannot resume after the cursor it was given.
+
+    The runtime no longer holds the events after it, or never gave it. Nothing
+    changed on the Session: read it again, then follow the stream from the new
+    read's bookmark.
+    """
+
+
+type StreamGapTranslation = Callable[[], AbstractAsyncContextManager[None]]
+"""Turns a runtime's own "cannot resume after this cursor" error into
+``SessionEventGapError``."""
+
+
 class SessionApiCommands(SessionCommands):
     """The Session API commands of one root Session and its subagents.
 
-    A local Session gets them from ``local``, over the local runtime's
-    transport. A connection to another runtime passes its own ``transport``
-    and the ``refusals`` that
-    translate that runtime's errors: its Session API classes are not the local
-    runtime's copies, so the default translation would not catch them. Such a
-    runtime settles its callbacks on its own, so it also passes
-    ``grant_before_answer=False``.
+    Built by ``local`` or ``for_target``, for the runtime the Session runs on.
     """
 
     def __init__(
@@ -140,15 +159,21 @@ class SessionApiCommands(SessionCommands):
         session: RuntimeSessionPort,
         children: ChildSessions | None = None,
         *,
-        transport: LocalSessionApiTransport,
+        transport: LocalSessionApiTransport | TargetSessionApiTransport,
         refusals: RefusalTranslation | None = None,
-        grant_before_answer: bool = True,
+        stream_gaps: StreamGapTranslation | None = None,
+        on_target: bool = False,
+        approvals: ApprovalTransport | None = None,
     ) -> None:
         self._session = session
         self._children = children
-        self.grant_before_answer = grant_before_answer
+        self._on_target = on_target
+        self.approvals = approvals
+        """Set when the approval gate answers the Session's approvals."""
         self.transport = transport
-        self._refusals: RefusalTranslation = refusals or _runtime_errors
+        self.refusals: RefusalTranslation = refusals or _runtime_errors
+        self._stream_gaps: StreamGapTranslation = stream_gaps or _runtime_stream_gaps
+        self._config = SessionConfigWriter(transport, session.session_id)
         self._opened = False
         self._open_lock = asyncio.Lock()
 
@@ -167,6 +192,33 @@ class SessionApiCommands(SessionCommands):
             ),
         )
 
+    @classmethod
+    def for_target(
+        cls,
+        session: RuntimeSessionPort,
+        transport: TargetSessionApiTransport,
+        approvals: ApprovalTransport,
+    ) -> SessionApiCommands:
+        """The commands of a target runtime Session.
+
+        The approval gate answers its approvals. A hidden Turn is marked in its
+        blocks' ``meta`` for the projection to hide.
+        """
+        from vibe.app_server._target_session_errors import (
+            target_refusals,
+            target_stream_gaps,
+        )
+
+        return cls(
+            session,
+            None,
+            transport=transport,
+            refusals=target_refusals,
+            stream_gaps=target_stream_gaps,
+            on_target=True,
+            approvals=approvals,
+        )
+
     async def ensure_open(self) -> None:
         async with self._open_lock:
             if self._opened:
@@ -179,19 +231,42 @@ class SessionApiCommands(SessionCommands):
             await self.transport.close()
             self._opened = False
 
+    async def read_stream(self, params: EventsReadParams) -> AsyncIterator[StreamBatch]:
+        """The Session's event stream after ``params.after_event_id``.
+
+        Raises ``SessionEventGapError`` when it cannot resume after that
+        cursor, whichever runtime serves the Session.
+        """
+        stream = cast(AsyncGenerator[StreamBatch], self.transport.read_stream(params))
+        async with self._stream_gaps(), aclosing(stream):
+            async for batch in stream:
+                yield batch
+
     async def start_turn(self, params: TurnStartParams) -> CommandResult[StartedTurn]:
-        if params.user_display_content is not None or params.injected:
+        if params.user_display_content is not None or (
+            params.injected and not self._on_target
+        ):
             # The API's Turn start has no field for Vibe display content.
             return turn_started(await self._session.start_turn(params))
+        message = api_blocks(params.message)
+        if params.injected:
+            message = [
+                block.model_copy(
+                    update={"meta": {**(block.meta or {}), INJECTED: True}}
+                )
+                if isinstance(block, TextContentBlock)
+                else block
+                for block in message
+            ]
         await self.ensure_open()
-        async with self._refusals(self._active_turn_id):
+        async with self.refusals(self._active_turn_id):
             response = await self.transport.request(
                 "app_server/session/turn/start",
                 ApiTurnStartParams(
                     idempotency_key=params.idempotency_key,
                     session_id=params.session_id,
                     message_entry_id=params.client_user_message_id,
-                    message=api_blocks(params.message),
+                    message=message,
                 ),
                 ApiTurnStartResponse,
             )
@@ -210,7 +285,7 @@ class SessionApiCommands(SessionCommands):
             # The API's steer has no field for Vibe display content.
             return accepted(await self._session.steer_turn(params))
         await self.ensure_open()
-        async with self._refusals(self._active_turn_id):
+        async with self.refusals(self._active_turn_id):
             await self.transport.request(
                 "app_server/session/turn/steer",
                 ApiTurnSteerParams(
@@ -225,17 +300,20 @@ class SessionApiCommands(SessionCommands):
         return _ACCEPTED
 
     async def interrupt_turn(
-        self, params: TurnInterruptParams
+        self, params: TurnInterruptParams, *, reason: str | None = None
     ) -> CommandResult[Accepted]:
         await self.ensure_open()
-        async with self._refusals(self._active_turn_id):
+        interrupt = ApiInterruptParams(
+            session_id=params.session_id,
+            expected_turn_id=params.expected_turn_id,
+            # Default to the reason the direct path's runtime records, so both
+            # paths agree on a client's interrupt (goal accounting checks
+            # USER_INTERRUPT_REASONS).
+            reason=CLIENT_INTERRUPT if reason is None else reason,
+        )
+        async with self.refusals(self._active_turn_id):
             await self.transport.request(
-                "app_server/session/turn/interrupt",
-                ApiInterruptParams(
-                    session_id=params.session_id,
-                    expected_turn_id=params.expected_turn_id,
-                ),
-                ApiInterruptResponse,
+                "app_server/session/turn/interrupt", interrupt, ApiInterruptResponse
             )
         return _ACCEPTED
 
@@ -245,13 +323,32 @@ class SessionApiCommands(SessionCommands):
         """Answer a callback of this Session or of one of its subagents."""
         self._require_known_session(params.session_id)
         await self.ensure_open()
-        async with self._refusals(self._active_turn_id):
+        async with self.refusals(self._active_turn_id):
             await self.transport.request(
                 "app_server/session/callback/result",
                 ApiCallbackResultParams.model_validate({
                     "sessionId": params.session_id,
                     "result": params.result.model_dump(mode="json", by_alias=True),
                 }),
+                ApiCallbackResultResponse,
+            )
+        return _ACCEPTED
+
+    async def answer_question(
+        self, params: CallbackResultParams, callback_id: str
+    ) -> CommandResult[Accepted]:
+        """Answer a question to the user, the ``client_tool`` callback
+        ``callback_id``, with the client's answer in ``params``.
+        """
+        self._require_known_session(params.session_id)
+        await self.ensure_open()
+        async with self.refusals(self._active_turn_id):
+            await self.transport.request(
+                "app_server/session/callback/result",
+                ApiCallbackResultParams(
+                    session_id=params.session_id,
+                    result=question_answer(callback_id, params.result),
+                ),
                 ApiCallbackResultResponse,
             )
         return _ACCEPTED
@@ -325,39 +422,63 @@ class SessionApiCommands(SessionCommands):
     async def _write_model(self, config: SessionConfig) -> None:
         """Write the model, its settings and its resolved limits to ``completion``."""
         await self.ensure_open()
-        current = (
-            await self.transport.request(
-                "app_server/session/config/read",
-                ConfigReadParams(session_id=self._session.session_id),
-                ConfigReadResponse,
-            )
-        ).config
         facts = config.core.settings.context.model_facts
-        # The write is the whole configuration: a key the new model leaves unset,
-        # such as ``top_p``, must not keep the previous model's value. The
-        # provider type is not the model's, and a switch keeps it.
-        kept = {
-            key: value
-            for key, value in current.completion.items()
-            if key == "type" or key not in COMPLETION_FIELDS_APPLIED
-        }
+
+        def with_model(current: AgentConfig) -> AgentConfig:
+            # The write is the whole configuration: a key the new model leaves
+            # unset, such as ``top_p``, must not keep the previous model's value.
+            # The provider type is not the model's, and a switch keeps it.
+            kept = {
+                key: value
+                for key, value in current.completion.items()
+                if key == "type" or key not in COMPLETION_FIELDS_APPLIED
+            }
+            return current.model_copy(
+                update={
+                    "completion": {
+                        **kept,
+                        **AppliedCompletion.of(config.local.active_model, facts).dump(),
+                    },
+                    "auto_compact_threshold": facts.compaction_threshold,
+                }
+            )
+
+        await self._config.update(with_model)
+
+    async def write_tools(self, tools: Sequence[ToolDefinition]) -> None:
+        """Make ``tools`` the Session's ``AgentConfig.tools``.
+
+        The app server is the only client that declares tools on its Sessions,
+        so it owns the whole list: a group an earlier process declared and this
+        one no longer provides (an agent socket's, a client plugin's) is
+        dropped. Raises the runtime's refusal: ``SessionTurnConflictError``
+        while a Turn runs, or ``SessionConfigRejectedError`` for tools it
+        cannot offer.
+        """
+        await self.ensure_open()
+        written = list(tools)
+        try:
+            await self._config.update(
+                lambda current: current.model_copy(update={"tools": written})
+            )
+        except HarnessTurnConflictError as exc:
+            # The local runtime refuses it as its own Turn conflict.
+            raise SessionTurnConflictError(str(exc)) from exc
+
+    async def answer_client_tool(
+        self, session_id: str, result: ApiCallbackResult
+    ) -> None:
+        """Answer a ``client_tool`` callback of this Session or of one of its subagents.
+
+        Raises ``SessionCallbackSettledError`` when the callback already closed,
+        for example because its Turn was interrupted.
+        """
+        self._require_known_session(session_id)
+        await self.ensure_open()
         await self.transport.request(
-            "app_server/session/config/write",
-            ConfigWriteParams(
-                session_id=self._session.session_id,
-                config=current.model_copy(
-                    update={
-                        "completion": {
-                            **kept,
-                            **AppliedCompletion.of(
-                                config.local.active_model, facts
-                            ).dump(),
-                        },
-                        "auto_compact_threshold": facts.compaction_threshold,
-                    }
-                ),
-            ),
-            ConfigWriteResponse,
+            "app_server/session/callback/result",
+            ApiCallbackResultParams(session_id=session_id, result=result),
+            ApiCallbackResultResponse,
         )
 
     def _require_known_session(self, session_id: str) -> None:
@@ -379,8 +500,8 @@ class SessionApiCommands(SessionCommands):
         return response.state.active_turn_id
 
 
-class _RequestTransport(Protocol):
-    """The slice of ``SessionTransport`` that ``rename_session`` needs."""
+class RequestTransport(Protocol):
+    """The slice of ``SessionTransport`` that the catalog commands need."""
 
     async def request[ResultT: SessionModel](
         self, method: str, params: SessionModel, result_type: type[ResultT]
@@ -388,7 +509,7 @@ class _RequestTransport(Protocol):
 
 
 async def rename_session(
-    transport: _RequestTransport, session_id: str, title: str
+    transport: RequestTransport, session_id: str, title: str
 ) -> Session:
     """Give a Session a new title through ``catalog/rename``.
 
@@ -409,6 +530,52 @@ async def rename_session(
     return response.session
 
 
+async def delete_session(
+    transport: RequestTransport, session_id: str
+) -> CatalogDeleteResponse:
+    """Delete a root Session and its subagent Sessions through ``catalog/delete``.
+
+    Errors go through the same mapping as every other command: a subagent's
+    Session is refused with the Runtime's own refusal, and an unknown Session
+    or one another process holds keep the Runtime's errors.
+    """
+    async with _runtime_errors(_no_active_turn):
+        return await transport.request(
+            "app_server/catalog/delete",
+            CatalogDeleteParams(session_id=session_id),
+            CatalogDeleteResponse,
+        )
+
+
+QUESTION_DELIVERY_FAILED = "callback_delivery_failed"
+"""The error code of a question the client refused or could not show."""
+
+
+def question_answer(callback_id: str, result: CallbackResult) -> ApiCallbackResult:
+    """The tool result of a question to the user, from the client's callback result.
+
+    The model reads the answer as JSON text, with the answer as the structured
+    output, as on the direct path. An error, such as a client that could not
+    show the question, fails the call with the code the direct path fails the
+    Turn with; the client's own code is not passed on to the model.
+    """
+    if result.error is not None:
+        return ApiCallbackResult(
+            callback_id=callback_id,
+            error=ProtocolError(
+                code=QUESTION_DELIVERY_FAILED, message=result.error.message
+            ),
+        )
+    answer = UserInputCallbackOutput.model_validate(result.output).model_dump(
+        mode="json", by_alias=True
+    )["result"]
+    return ApiCallbackResult(
+        callback_id=callback_id,
+        output=answer,
+        content=[TextContentBlock(text=json.dumps(answer))],
+    )
+
+
 async def _no_active_turn() -> str | None:
     """A catalog command names no Turn, so a Turn conflict names none either."""
     return None
@@ -425,12 +592,14 @@ def _is_model_switch(
     The task ID, plugins and hook bindings are left out: the app server
     derives template values for them, and the Session keeps its own. So are
     the request callbacks: each derivation brings fresh ones, which the adapter
-    binds to the same Session sources (``_bind_completion_sources``). So are the
-    tool groups: a resident Core takes them from the Session's own MCP and
-    connector snapshots, and ``apply_config`` never pushes them to it, on
-    either path. The classifier model and pricing stay fixed: they configure a
-    utility completion, not the active model being switched. Only a resident
-    Session gets here (``ephemeral`` is checked first).
+    binds to the same Session sources (``_bind_completion_sources``), and the
+    Smart Approve policy, whose counters and classifier route live in the
+    Session context. So are the tool groups: a resident Core takes them from
+    the Session's own MCP and connector snapshots, and ``apply_config`` never
+    pushes them to it, on either path. The classifier model and pricing stay
+    fixed: they configure a utility completion, not the active model being
+    switched. Only a resident Session gets here (``ephemeral`` is checked
+    first).
 
     ``config/write`` carries no price, so the Runtime keeps the previous
     model's. A switch that changes the price under a price budget therefore
@@ -459,6 +628,10 @@ def _is_model_switch(
         completion_metadata=config.local.completion_metadata,
         request_sent_sink=config.local.request_sent_sink,
         model_request_sink=config.local.model_request_sink,
+        # Each derivation builds its own Smart Approve policy, and every one
+        # reads the Session's counters and adopted classifier route from the
+        # context: the running one decides as the new one would.
+        tool_policy=config.local.tool_policy,
     )
     if config.local != moved:
         return False
@@ -486,7 +659,8 @@ async def _runtime_errors(
     The API's Turn conflict carries no active Turn ID, so it is read back from
     the API state. The API's settled callback error does not say whether the
     callback was closed, unknown or answered differently, so the Runtime's own
-    reason is taken from the error's cause.
+    reason is taken from the error's cause. A refusal on a subagent's Session
+    that the Runtime raised keeps the Runtime's error, its cause, too.
     """
     try:
         yield
@@ -494,10 +668,23 @@ async def _runtime_errors(
         raise HarnessStaleTurnError(await active_turn_id()) from exc
     except SessionIdempotencyConflictError as exc:
         raise HarnessTurnQueueIdempotencyConflictError(exc.idempotency_key) from exc
-    except (SessionCallbackSettledError, SessionCallbackRejectedError) as exc:
+    except (
+        SessionCallbackSettledError,
+        SessionCallbackRejectedError,
+        ChildSessionProcedureRefusedError,
+    ) as exc:
         if isinstance(exc.__cause__, HarnessSessionError):
             raise exc.__cause__ from exc
         raise
+
+
+@asynccontextmanager
+async def _runtime_stream_gaps() -> AsyncIterator[None]:
+    """The local runtime's stream gap, as the Session API-level error."""
+    try:
+        yield
+    except SessionApiEventGapError as exc:
+        raise SessionEventGapError(str(exc)) from exc
 
 
 def api_blocks(message: Sequence[VibeContentBlock]) -> list[ContentBlock]:
@@ -539,4 +726,12 @@ def _api_block(block: VibeContentBlock) -> ContentBlock:
             assert_never(block.resource)
 
 
-__all__ = ["SessionApiCommands", "api_blocks", "rename_session"]
+__all__ = [
+    "RequestTransport",
+    "SessionApiCommands",
+    "SessionEventGapError",
+    "StreamGapTranslation",
+    "api_blocks",
+    "delete_session",
+    "rename_session",
+]

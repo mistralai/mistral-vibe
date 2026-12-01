@@ -159,12 +159,8 @@ class FakeIssuer:
                 assert form["redirect_uri"] == [self.authorization["redirect_uri"][0]]
                 verifier = form["code_verifier"][0]
                 assert 43 <= len(verifier) <= 128
-                challenge = (
-                    base64
-                    .urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
-                    .rstrip(b"=")
-                    .decode()
-                )
+                digest = hashlib.sha256(verifier.encode()).digest()
+                challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
                 assert self.authorization["code_challenge"] == [challenge]
                 assert verifier not in urlencode(self.authorization, doseq=True)
                 payload = self.initial_response
@@ -265,6 +261,7 @@ def flow(monkeypatch: pytest.MonkeyPatch, rsa_key: RSAKey) -> Flow:
     sessions: list[httpx2.AsyncClient] = []
 
     def make_session(**kwargs: Any) -> AsyncOAuth2Client:
+        kwargs.pop("transport", None)
         session = AsyncOAuth2Client(
             transport=httpx2.MockTransport(issuer.reply), **kwargs
         )
@@ -1048,14 +1045,35 @@ async def test_probe_uses_bearer_access_token_and_returns_only_verified_identity
 
 
 @pytest.mark.asyncio
-async def test_probe_uses_direct_tls_transport(flow: Flow) -> None:
+async def test_probe_uses_shared_proxy_aware_platform_transport(
+    flow: Flow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vibe.core.platform_auth import MistralPlatformHTTPClient
     from vibe.utils import http
 
     assert (await flow.login()).status == "completed"
     await flow.service.probe()
-    [transport] = flow.platform_transports
-    assert type(transport) is httpx2.AsyncHTTPTransport
-    assert transport._pool._ssl_context is http.build_ssl_context()
+    assert flow.platform_transports == [None]
+
+    monkeypatch.setattr(
+        "vibe.utils.http.getproxies",
+        lambda: {"https": "http://proxy.local:8080", "no": "10.0.0.0/8"},
+    )
+    http.configure_ssl_context(enable_system_trust_store=True)
+    async with MistralPlatformHTTPClient(
+        base_url=f"{ISSUER}/userinfo",
+        audience=AUDIENCE,
+        credentials=cast(Any, object()),
+        timeout=20,
+    ) as client:
+        assert client._trust_env is False
+        assert isinstance(client._transport, http._EnvProxyTransport)
+        assert client._transport._no_proxy == ("10.0.0.0/8",)
+        assert client._transport._direct._pool._ssl_context is http.build_ssl_context()
+        assert (
+            client._transport._proxies["https"]._pool._ssl_context
+            is http.build_ssl_context()
+        )
 
 
 @pytest.mark.parametrize("identity", [{"sub": "other-subject"}, {}, {"sub": 123}])
@@ -1201,7 +1219,7 @@ async def test_probe_off_origin_userinfo_never_receives_access_token(
 
 
 @pytest.mark.asyncio
-async def test_clear_waits_for_inflight_refresh_and_prevents_resave(
+async def test_clear_invalidates_inflight_refresh_before_save_or_return(
     flow: Flow, monkeypatch
 ) -> None:
     assert (await flow.login()).status == "completed"
@@ -1246,9 +1264,12 @@ async def test_clear_waits_for_inflight_refresh_and_prevents_resave(
         assert not clear_task.done()
         assert flow.store.clears == 0
         release.set()
-        updated, _ = await asyncio.wait_for(asyncio.gather(refresh_task, clear_task), 1)
-        assert updated.access_token == SecretStr("refreshed-access-secret")
-        assert operations == ["save", "clear"]
+        with pytest.raises(OidcError, match="changed during refresh"):
+            await asyncio.wait_for(refresh_task, 1)
+        await asyncio.wait_for(clear_task, 1)
+        # Logout invalidated the in-flight refresh before it could be saved or
+        # returned to its caller.
+        assert operations == ["clear"]
         assert await flow.store.load() is None
         assert flow.store.clears == 1
         requests = len(flow.issuer.requests)
@@ -1256,7 +1277,7 @@ async def test_clear_waits_for_inflight_refresh_and_prevents_resave(
             await flow.service.access_tokens()
         await asyncio.sleep(0)
         assert len(flow.issuer.requests) == requests
-        assert operations == ["save", "clear"]
+        assert operations == ["clear"]
         assert await flow.store.load() is None
     finally:
         release.set()
@@ -1338,9 +1359,20 @@ async def test_blocked_discovery_is_owned_and_cancelled_without_callback_or_save
 @pytest.mark.parametrize("first", ["start", "clear"])
 @pytest.mark.asyncio
 async def test_concurrent_start_and_clear_follow_lock_order(
-    flow: Flow, first: str
+    flow: Flow, first: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await flow.service._lock.acquire()
+    acquire = flow.service._lock.acquire
+    queued: list[None] = []
+    both_queued = asyncio.Event()
+
+    async def queue_on_lock() -> bool:
+        queued.append(None)
+        if len(queued) == 2:
+            both_queued.set()
+        return await acquire()
+
+    monkeypatch.setattr(flow.service._lock, "acquire", queue_on_lock)
     operations = (
         (flow.service.start(), flow.service.clear())
         if first == "start"
@@ -1348,9 +1380,9 @@ async def test_concurrent_start_and_clear_follow_lock_order(
     )
     tasks = [asyncio.create_task(operation) for operation in operations]
     try:
-        await asyncio.sleep(0)
+        await both_queued.wait()
         flow.service._lock.release()
-        results = await asyncio.wait_for(asyncio.gather(*tasks), 1)
+        results = await asyncio.gather(*tasks)
         attempt = results[0] if first == "start" else results[1]
         assert attempt is not None
         assert flow.store.clears == 1
@@ -1528,7 +1560,7 @@ async def test_revocation_timeout_does_not_block_sign_out(
     monkeypatch.setattr(flow.issuer, "reply", hanging_reply)
     monkeypatch.setattr(_oidc_service, "REVOCATION_TIMEOUT_SECONDS", 0.05)
     with caplog.at_level(logging.WARNING, logger="vibe"):
-        await asyncio.wait_for(flow.service.clear(), 1)
+        await flow.service.clear()
     assert await flow.store.load() is None
     assert "TimeoutError" in caplog.text
     assert all(session.is_closed for session in flow.sessions)
@@ -1587,3 +1619,124 @@ async def test_clear_skips_revocation_when_stored_session_is_unreadable(
         "OIDC sign-out skipped revocation: no readable stored session"
         in caplog.messages
     )
+
+
+@pytest.mark.parametrize("new_subject", ["other-account", SUBJECT])
+@pytest.mark.asyncio
+async def test_newer_signin_during_refresh_is_preserved_including_after_restart(
+    flow: Flow, monkeypatch, new_subject: str
+) -> None:
+    """Whether the newer sign-in is a different account or the same user
+    re-authenticating, an older in-flight refresh neither returns stale tokens
+    nor overwrites storage, and restarting reads the newer session.
+    """
+    assert (await flow.login()).status == "completed"
+    first_tokens = await flow.store.expire()
+    assert first_tokens.session_id is not None
+
+    refreshing = asyncio.Event()
+    release = asyncio.Event()
+    original_reply = flow.issuer.reply
+
+    async def blocked_refresh_reply(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/token":
+            body = parse_qs(request.content.decode())
+            if body.get("grant_type") == ["refresh_token"]:
+                refreshing.set()
+                await release.wait()
+        return original_reply(request)
+
+    monkeypatch.setattr(flow.issuer, "reply", blocked_refresh_reply)
+
+    # Refresh runs on a second service instance sharing the same store (as in
+    # runtime HTTP refresh vs. setup login).
+    refresh_service = OidcService(flow.client, flow.store)
+    refresh_task = asyncio.create_task(refresh_service.access_tokens())
+    try:
+        await asyncio.wait_for(refreshing.wait(), 2)
+
+        # Complete a newer browser sign-in while the refresh is in flight.
+        flow.issuer.initial_response = {
+            "access_token": "newer-signin-access",
+            "refresh_token": "newer-signin-refresh",
+            "id_token": flow.issuer.sign(sub=new_subject),
+            "token_type": "Bearer",
+            "expires_in": 3600,
+        }
+        attempt, callback = await flow.start()
+        # Re-sign the ID token with the new attempt's nonce.
+        flow.issuer.initial_response["id_token"] = flow.issuer.sign(sub=new_subject)
+        callback.result.set_result(
+            f"{callback.redirect_uri}?"
+            + urlencode({"code": "authorization-code-secret", "state": callback.state})
+        )
+        assert attempt.task is not None
+        await asyncio.wait_for(attempt.task, 2)
+        assert attempt.status == "completed", attempt.detail
+
+        newer_tokens = await flow.store.load()
+        assert newer_tokens is not None
+        assert newer_tokens.subject == new_subject
+        assert newer_tokens.session_id != first_tokens.session_id
+        assert newer_tokens.access_token == SecretStr("newer-signin-access")
+
+        # Release the obsolete refresh: it must fail and leave storage untouched.
+        release.set()
+        with pytest.raises(OidcError, match="changed during refresh"):
+            await asyncio.wait_for(refresh_task, 2)
+
+        assert await flow.store.load() == newer_tokens
+
+        # Restart: a fresh service reading from persisted storage gets the newer session.
+        restart_store = FakeStore(flow.store.raw)
+        restarted = OidcService(OidcClient(flow.client.config), restart_store)
+        assert await restarted.access_tokens() == newer_tokens
+    finally:
+        release.set()
+        if not refresh_task.done():
+            refresh_task.cancel()
+        await asyncio.gather(refresh_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_logout_during_refresh_persists_signed_out_across_restart(
+    flow: Flow, monkeypatch
+) -> None:
+    """Logout while a refresh is in flight invalidates the refresh before it
+    can save or return, and a restart afterward remains signed out.
+    """
+    assert (await flow.login()).status == "completed"
+    await flow.store.expire()
+
+    refreshing = asyncio.Event()
+    release = asyncio.Event()
+    original_reply = flow.issuer.reply
+
+    async def blocked_refresh(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/token":
+            refreshing.set()
+            await release.wait()
+        return original_reply(request)
+
+    monkeypatch.setattr(flow.issuer, "reply", blocked_refresh)
+
+    refresh_service = OidcService(flow.client, flow.store)
+    refresh_task = asyncio.create_task(refresh_service.access_tokens())
+    try:
+        await asyncio.wait_for(refreshing.wait(), 2)
+        await flow.service.clear()
+        release.set()
+        with pytest.raises(OidcError, match="changed during refresh"):
+            await asyncio.wait_for(refresh_task, 2)
+        assert await flow.store.load() is None
+
+        # Restart: fresh store/service sees the user stays signed out.
+        restart_store = FakeStore(flow.store.raw)
+        restarted = OidcService(OidcClient(flow.client.config), restart_store)
+        with pytest.raises(OidcError, match="no stored credentials"):
+            await restarted.access_tokens()
+    finally:
+        release.set()
+        if not refresh_task.done():
+            refresh_task.cancel()
+        await asyncio.gather(refresh_task, return_exceptions=True)

@@ -2,7 +2,7 @@
 
 With no cached eval result, a session whose model is not set may be about to
 get it from the catalog filter: its first turn waits for the eval, for at most
-``EVAL_WAIT_CAP_SECONDS`` from when the session opened. A pick of a model the
+``EVAL_WAIT_CAP_SECONDS`` from when the eval started. A pick of a model the
 config does not offer yet waits for it too, whatever the session's model.
 
 A failed eval, or one still running at the cap, is handled as described in
@@ -11,7 +11,7 @@ A failed eval, or one still running at the cap, is handled as described in
 
 from __future__ import annotations
 
-import asyncio
+from collections.abc import Coroutine
 from typing import TYPE_CHECKING, Any
 
 from vibe.core.config._self_hosted import experiments_allowed
@@ -20,7 +20,7 @@ from vibe.core.experiments._constants import EVAL_WAIT_CAP_SECONDS
 from vibe.core.experiments.cache import load_cached_eval_response
 from vibe.core.experiments.manager import config_variants_from_response
 from vibe.core.platform_auth._mistral import mistral_credentials
-from vibe.core.utils.fetch_wait import FetchWait
+from vibe.core.utils.fetch_wait import BackgroundFetch
 
 if TYPE_CHECKING:
     from vibe.core.config import VibeConfigSchema
@@ -73,5 +73,12 @@ def _loaded_the_cached_eval(
     ) or layer.variants == config_variants_from_response(cached)
 
 
-def experiments_wait(task: asyncio.Future[Any]) -> FetchWait:
-    return FetchWait(task, name="GrowthBook eval", cap_seconds=EVAL_WAIT_CAP_SECONDS)
+def experiments_fetch(
+    fetch: Coroutine[Any, Any, None], *, holds_start: bool
+) -> BackgroundFetch:
+    return BackgroundFetch(
+        fetch,
+        name="GrowthBook eval",
+        cap_seconds=EVAL_WAIT_CAP_SECONDS,
+        holds_start=holds_start,
+    )

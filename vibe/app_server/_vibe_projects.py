@@ -7,32 +7,29 @@ from collections.abc import Awaitable, Callable
 from dataclasses import replace
 import logging
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Protocol
 
 from vibe.app_server._local_projects import LocalProjectStore
-from vibe.app_server._local_projects_controller import list_local_projects
 from vibe.app_server._project_links import ProjectLinksController
+from vibe.app_server.protocol import ProjectLinksResolveRootResponse
 from vibe.core.imports._harness_port import ImportProject
 
 logger = logging.getLogger(__name__)
 
 
-class _ProjectLinkInspector(Protocol):
-    async def inspect_root(self, root_path: str) -> dict[str, Any]: ...
+class _ProjectRootResolver(Protocol):
+    async def resolve_root(self, root_path: str) -> ProjectLinksResolveRootResponse: ...
 
 
 type LocalProjectStoreFactory = Callable[[], Awaitable[LocalProjectStore]]
 
 
 class VibeProjectService:
-    """Reuses a directory's saved project link, or its local project.
-
-    Never creates a cloud project: an unlinked directory gets a local project.
-    """
+    """Reuses the local project holding a directory, or creates one; never a cloud project."""
 
     def __init__(
         self,
-        project_links: _ProjectLinkInspector | None = None,
+        project_links: _ProjectRootResolver | None = None,
         *,
         local_projects: LocalProjectStoreFactory,
     ) -> None:
@@ -62,31 +59,23 @@ class VibeProjectService:
     async def _resolve(
         self, project: ImportProject, store: LocalProjectStore
     ) -> ImportProject:
-        inspection = await self._project_links.inspect_root(str(project.cwd))
-        root = inspection.get("root")
-        directory_path = root.get("directoryPath") if isinstance(root, dict) else None
-        if not isinstance(directory_path, str) or not directory_path:
+        resolved = await self._project_links.resolve_root(str(project.cwd))
+        if resolved.root is None:
             return project
-        saved_link = inspection.get("savedLink")
-        project_id = (
-            saved_link.get("projectId") if isinstance(saved_link, dict) else None
+        root = Path(resolved.root.directory_path)
+        project_id = await asyncio.to_thread(
+            _local_project_id, store, root, project.name
         )
-        if not isinstance(project_id, str):
-            project_id = await asyncio.to_thread(
-                _local_project_id, store, Path(directory_path), project.name
-            )
-        if not isinstance(project_id, str):
-            return project
         return replace(
             project,
-            cwd=Path(directory_path),
+            cwd=root,
             source_cwd=project.source_cwd or project.cwd,
             project_id=project_id,
         )
 
 
 def _local_project_id(store: LocalProjectStore, root: Path, name: str) -> str:
-    for local_project in list_local_projects(store):
+    for local_project in store.list_projects():
         if root in local_project.root_paths:
             return local_project.id
     return store.create(name=name, root_path=root).id

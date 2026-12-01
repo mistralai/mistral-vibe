@@ -14,6 +14,7 @@ from typing import Final, Literal, Protocol
 
 from pydantic import JsonValue
 
+from mistralai_vibe_local_harness.vibe._ssl import ClientCertificate
 from mistralai_vibe_local_harness.vibe._tool_schemas import ToolsLeftOutSignal
 
 type JsonObject = dict[str, JsonValue]
@@ -87,9 +88,6 @@ class ResolvedMCPServerConfig:
     # The project whose config declares the server, if one does: the same
     # command there is another program, so its app another one.
     project_root: Path | None = None
-    # Who declared it: a plugin, whose install is its apps' consent, or the
-    # user's or the project's config, whose apps need the user's.
-    owner: Literal["config", "plugin"] = "config"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "env", MappingProxyType(dict(self.env)))
@@ -115,15 +113,15 @@ class MCPToolFilter:
         return not (
             self.disabled_globs
             and _pattern_matches(
-                display_name, self.disabled_globs, unparseable_matches=True
+                display_name, self.disabled_globs, unparsable_matches=True
             )
         )
 
 
-# An unparseable ``re:`` pattern cannot be evaluated, so the caller says which way to
+# An unparsable ``re:`` pattern cannot be evaluated, so the caller says which way to
 # miss; both callers miss toward leaving the tool unpublished.
 def _pattern_matches(
-    name: str, patterns: tuple[str, ...], *, unparseable_matches: bool = False
+    name: str, patterns: tuple[str, ...], *, unparsable_matches: bool = False
 ) -> bool:
     lowered = name.lower()
     for raw in patterns:
@@ -133,7 +131,7 @@ def _pattern_matches(
         if pattern.startswith("re:"):
             compiled = _compile_icase(pattern[3:])
             if compiled is None:
-                if unparseable_matches:
+                if unparsable_matches:
                     return True
                 continue
             if compiled.fullmatch(name):
@@ -184,6 +182,9 @@ class MCPDescriptorCachePolicy:
 @dataclass(frozen=True, slots=True)
 class MCPHTTPTransportPolicy:
     enable_system_trust_store: bool = False
+    client_certificate: ClientCertificate | None = None
+    # Sent when the server config sets none; None sends the Vibe CLI's.
+    user_agent: str | None = None
 
 
 # Bumped when a cached descriptor gains a field: a record written before is a
@@ -247,6 +248,15 @@ class MCPToolGroup:
     name: str
     description: str
     tools: tuple[MCPToolDescriptor, ...]
+
+
+# What an MCP App's request to its server must pass. The Runtime calls it
+# synchronously when contact starts, with the config of the server the request
+# reaches (a reload after it does not change that config) and, for a tool call,
+# the tool as the snapshot lists it then. It raises to refuse: the server is
+# not contacted.
+type MCPReadAdmit = Callable[[ResolvedMCPServerConfig], None]
+type MCPCallAdmit = Callable[[ResolvedMCPServerConfig, MCPToolDescriptor], None]
 
 
 # The source error of a server a cached-only reconfigure did not contact.
@@ -385,6 +395,7 @@ __all__ = [
     "MCPAuthorizationRequiredSignal",
     "MCPAuthorizationResult",
     "MCPAuthorizationSnapshot",
+    "MCPCallAdmit",
     "MCPClientConnection",
     "MCPDescriptorCacheFormatVersion",
     "MCPDescriptorCacheKey",
@@ -392,6 +403,7 @@ __all__ = [
     "MCPDescriptorCacheRecordV1",
     "MCPHTTPTransportPolicy",
     "MCPNormalizedResult",
+    "MCPReadAdmit",
     "MCPRemoteToolDescriptor",
     "MCPRouteSnapshot",
     "MCPRuntimeEventSink",

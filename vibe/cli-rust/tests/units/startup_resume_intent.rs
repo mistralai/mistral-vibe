@@ -7,33 +7,21 @@ use vibe_rs::server::{AgentConfig, RequestFailure, RpcError, WorktreeInput, HIST
 use vibe_rs::startup::{continue_params, nothing_to_continue, resume_params, start_kind};
 
 #[test]
-fn no_flags_is_no_intent() {
-    let cli = Cli::parse_from(["vibe-rs"]);
-    assert_eq!(cli.startup_resume(), StartupResume::None);
-}
-
-#[test]
-fn continue_flag_is_continue_intent() {
-    let cli = Cli::parse_from(["vibe-rs", "--continue"]);
-    assert_eq!(cli.startup_resume(), StartupResume::Continue);
-}
-
-#[test]
-fn short_continue_flag_is_continue_intent() {
-    let cli = Cli::parse_from(["vibe-rs", "-c"]);
-    assert_eq!(cli.startup_resume(), StartupResume::Continue);
-}
-
-#[test]
-fn resume_with_id_is_by_id_intent() {
-    let cli = Cli::parse_from(["vibe-rs", "--resume", "abc123"]);
-    assert_eq!(cli.startup_resume(), StartupResume::ById("abc123".into()));
-}
-
-#[test]
-fn resume_without_id_is_picker_intent() {
-    let cli = Cli::parse_from(["vibe-rs", "--resume"]);
-    assert_eq!(cli.startup_resume(), StartupResume::Picker);
+fn continue_and_resume_flags_resolve_the_startup_intent() {
+    for (case, args, want) in [
+        ("no flags", &[][..], StartupResume::None),
+        ("--continue", &["--continue"], StartupResume::Continue),
+        ("-c", &["-c"], StartupResume::Continue),
+        (
+            "resume with id",
+            &["--resume", "abc123"],
+            StartupResume::ById("abc123".into()),
+        ),
+        ("resume without id", &["--resume"], StartupResume::Picker),
+    ] {
+        let cli = Cli::parse_from([&["vibe-rs"][..], args].concat());
+        assert_eq!(cli.startup_resume(), want, "{case}");
+    }
 }
 
 /// Only a session a resume replaces at once starts as a warm-up; the picker's is the user's own.

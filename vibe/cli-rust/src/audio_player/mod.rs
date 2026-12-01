@@ -8,7 +8,7 @@ pub mod wav;
 #[cfg(feature = "voice")]
 pub use output::{check_available, play};
 
-/// Whether this build can play audio at all (cpal ships with `voice`).
+/// Whether this build can play audio at all (miniaudio ships with `voice`).
 pub const SUPPORTED: bool = cfg!(feature = "voice");
 
 /// A narration failure with an exception-style type name, for `vibe.read_aloud.ended`.
@@ -49,7 +49,7 @@ impl AudioError {
     }
 }
 
-/// Builds without `voice` (no cpal) cannot play audio.
+/// Builds without `voice` (no miniaudio) cannot play audio.
 #[cfg(not(feature = "voice"))]
 pub fn check_available() -> Result<(), AudioError> {
     Err(AudioError::backend(

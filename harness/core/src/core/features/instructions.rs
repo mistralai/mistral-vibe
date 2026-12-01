@@ -19,11 +19,12 @@ use crate::core::features::compaction::{
 };
 use crate::core::model_input_budget::estimate_model_input_tokens;
 use crate::core::pending_input::PendingEntry;
-use crate::core::prompt::build_system_prompt;
+use crate::core::prompt::budgeted_system_prompt;
 use crate::core::state::HarnessState;
 use crate::core::tools::resolved::ResolvedTools;
+use crate::core::wire::content::ContentBlock;
 use crate::core::wire::message::{
-    InstructionsNote, Message, StoredMessage, validate_instructions_key,
+    InstructionsNote, Message, StoredMessage, is_core_key, validate_runtime_instructions_key,
 };
 
 const DEFAULT_MAX_TOKENS: u64 = 16_000;
@@ -121,7 +122,7 @@ impl Prompts {
 
 /// Checks a key and the text given for it.
 pub(crate) fn validate_upsert(key: &str, content: &str) -> Result<(), String> {
-    validate_instructions_key(key)?;
+    validate_runtime_instructions_key(key)?;
     if content.trim().is_empty() {
         return Err("instructions content must not be empty".to_string());
     }
@@ -131,16 +132,78 @@ pub(crate) fn validate_upsert(key: &str, content: &str) -> Result<(), String> {
 /// The note that delivers `content` as the live text for `key`: the
 /// overwrite note when the key is live, the plain note otherwise.
 pub(crate) fn upsert_note(state: &HarnessState, key: String, content: &str) -> StoredMessage {
-    let prompts = &state.config().settings.prompts.instructions;
-    let text = render(&prompts.note, &key, content);
-    if !is_live(state, &key) {
+    let live = is_live(state, &key);
+    let text = note_text(state, &key, content);
+    upsert_note_given(state, key, content, text, live)
+}
+
+/// [`upsert_note`] for a caller that already rendered the plain note `text`
+/// for `content` and knows whether `key` is live.
+pub(crate) fn upsert_note_given(
+    state: &HarnessState,
+    key: String,
+    content: &str,
+    text: String,
+    live: bool,
+) -> StoredMessage {
+    if !live {
         return StoredMessage::instructions(InstructionsNote::Upsert { key }, text);
     }
-    let overwrite = render(&prompts.overwrite_note, &key, content);
+    let overwrite = render(
+        &state.config().settings.prompts.instructions.overwrite_note,
+        &key,
+        content,
+    );
     StoredMessage::instructions(
         InstructionsNote::Overwrite { key, carried: text },
         overwrite,
     )
+}
+
+/// The plain note that delivers `content` for `key`, as compaction carries it.
+pub(crate) fn note_text(state: &HarnessState, key: &str, content: &str) -> String {
+    render(
+        &state.config().settings.prompts.instructions.note,
+        key,
+        content,
+    )
+}
+
+/// Each live key, with the plain note text it holds when that is one text
+/// block.
+pub(crate) fn live_note_texts(state: &HarnessState) -> HashMap<&str, Option<&str>> {
+    let messages = session_messages(state);
+    live_instructions_notes(messages.iter().copied())
+        .into_iter()
+        .filter_map(|index| {
+            let stored = messages[index];
+            let note = stored.instructions.as_ref()?;
+            let text = match (note, &stored.message) {
+                (InstructionsNote::Overwrite { carried, .. }, _) => Some(carried.as_str()),
+                (InstructionsNote::Upsert { .. }, Message::User { content, .. }) => {
+                    match content.as_slice() {
+                        [ContentBlock::Text(text)] => Some(text.text.as_str()),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            Some((note.key(), text))
+        })
+        .collect()
+}
+
+/// The keys a Runtime set that are live, sorted. Core's catalog keys are left
+/// out. The live instructions stay within their token limit and each key is at
+/// most a bounded length, so the list stays bounded.
+pub(crate) fn live_runtime_keys(state: &HarnessState) -> Vec<String> {
+    let mut keys = live_note_texts(state)
+        .into_keys()
+        .filter(|key| !is_core_key(key))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    keys.sort_unstable();
+    keys
 }
 
 fn render(template: &str, key: &str, content: &str) -> String {
@@ -166,16 +229,7 @@ fn carried_note(stored: &StoredMessage) -> StoredMessage {
 /// Whether `key` holds text in the history or the context waiting for the
 /// Turn.
 fn is_live(state: &HarnessState, key: &str) -> bool {
-    let messages = session_messages(state);
-    live_instructions_notes(messages.iter().copied())
-        .into_iter()
-        .any(|index| {
-            messages[index]
-                .instructions
-                .as_ref()
-                .map(InstructionsNote::key)
-                == Some(key)
-        })
+    live_note_texts(state).contains_key(key)
 }
 
 /// The note that says the instructions for `key` no longer apply, or `None`
@@ -184,6 +238,12 @@ pub(crate) fn delete_note(state: &HarnessState, key: String) -> Option<StoredMes
     if !is_live(state, &key) {
         return None;
     }
+    Some(deletion_note(state, key))
+}
+
+/// The note that says the instructions for `key`, which is live, no longer
+/// apply.
+pub(crate) fn deletion_note(state: &HarnessState, key: String) -> StoredMessage {
     let text = state
         .config()
         .settings
@@ -191,10 +251,7 @@ pub(crate) fn delete_note(state: &HarnessState, key: String) -> Option<StoredMes
         .instructions
         .deletion_note
         .replace("{key}", &key);
-    Some(StoredMessage::instructions(
-        InstructionsNote::Delete { key },
-        text,
-    ))
+    StoredMessage::instructions(InstructionsNote::Delete { key }, text)
 }
 
 /// The indexes, ascending, of the newest note of each live key. A key whose
@@ -234,7 +291,7 @@ pub(crate) fn live_notes<'m>(
 pub(crate) fn admit(state: &HarnessState, notes: &[StoredMessage]) -> Result<(), CoreError> {
     let mut candidates = session_messages(state);
     candidates.extend(notes);
-    let live = live_notes(candidates);
+    let live = bounded(live_notes(candidates));
     let config = state.config();
     let correction = state.estimate_correction;
     let reason = match over_limit(config, &live, correction)? {
@@ -257,7 +314,7 @@ pub(crate) fn validate_settings(
     next_tools: &ResolvedTools,
     correction: EstimateCorrection,
 ) -> Result<(), CoreError> {
-    let live = live_notes(session_messages(state));
+    let live = bounded(live_notes(session_messages(state)));
     if live.is_empty() {
         return Ok(());
     }
@@ -269,21 +326,60 @@ pub(crate) fn validate_settings(
     })
 }
 
+/// Adds a note between Turns, before the next Turn. With catalogs as
+/// instructions, notes added before the Session's first Turn go right after
+/// the system prompt instead, ahead of any imported history, so a Session
+/// rebuilt from the same history before each Turn sends its instructions at
+/// the same place.
+///
+/// Stored history does not tell imported messages from those a Turn produced,
+/// so "first Turn" is the Session's own record: no Turn has finished. A Session restored from a checkpoint taken before its first Turn
+/// therefore still places notes there, as it did before the checkpoint, and a
+/// child seeded with its parent's conversation places them ahead of that
+/// conversation, like any Session created from history. Such a note belongs
+/// to the first Turn group after it, so a fork that copies fewer Turns leaves
+/// it out, as it leaves out that Turn.
+pub(crate) fn push_note(state: &mut HarnessState, note: StoredMessage) -> Result<(), CoreError> {
+    state.ensure_system_prompt();
+    if !state.config().settings.context.catalogs.is_system_prompt()
+        && state.last_finished_turn_id.is_none()
+    {
+        return state.context.push_initial_instructions(note);
+    }
+    state.context.push_before_next_turn(note)
+}
+
 /// The history, then the context the active Turn holds and the steering waiting
-/// in the Session queue for its next model input.
+/// in the Session queue for its next model input, or carried to the next Turn.
 fn session_messages(state: &HarnessState) -> Vec<&StoredMessage> {
-    let pending = state.active().into_iter().flat_map(|active| {
-        let steering = state
-            .pending_input
-            .entries()
-            .iter()
-            .filter_map(|entry| match entry {
-                PendingEntry::Steering(message) => Some(message),
-                PendingEntry::Notification(_) => None,
-            });
-        active.pending_context.iter().chain(steering)
-    });
-    state.context.messages().iter().chain(pending).collect()
+    let context = state
+        .active()
+        .into_iter()
+        .flat_map(|active| active.pending_context.iter());
+    let steering = state
+        .pending_input
+        .entries()
+        .iter()
+        .filter_map(|entry| match entry {
+            PendingEntry::Steering(message) => Some(message),
+            PendingEntry::Notification(_) => None,
+        });
+    state
+        .context
+        .messages()
+        .iter()
+        .chain(context)
+        .chain(steering)
+        .collect()
+}
+
+/// The live notes the bound counts: Core's catalogs are left out, since the
+/// checks count them in the system prompt, as the compaction budget of the
+/// configuration does.
+fn bounded(live: Vec<StoredMessage>) -> Vec<StoredMessage> {
+    live.into_iter()
+        .filter(|stored| !stored.is_core_instructions())
+        .collect()
 }
 
 fn estimate(
@@ -324,7 +420,7 @@ fn no_room_for_summary(
     };
     let budget = CompactionBudgets::from_settings(&settings.context, correction).replacement;
     let generated_system = StoredMessage::generated_system(Message::system_text(
-        build_system_prompt(config, resolved_tools.tool_group_inventory_prompt_section()),
+        budgeted_system_prompt(config, resolved_tools.tool_group_inventory_prompt_section()),
     ));
     if minimum_replacement_fits(
         live,

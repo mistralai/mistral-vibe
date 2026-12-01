@@ -32,6 +32,8 @@ from vibe.app_server._storage_usage.rules import (
     META_FILENAME,
     UNIFIED_DIR,
     meta_cwd,
+    meta_worktree_paths,
+    resolved,
     unattached_and_young,
 )
 from vibe.app_server.protocol import StorageOtherKind
@@ -58,6 +60,8 @@ class SessionFolder:
     path: Path
     title: str | None = None
     cwd: str | None = None
+    # The worktrees its meta.json lists (``worktrees[].path``).
+    worktree_paths: tuple[str, ...] = ()
     archived: bool = False
     # None: no meta.json, so the newest file time stands in.
     last_activity_at: int | None = None
@@ -103,7 +107,7 @@ def read_sessions(
             if name.startswith(_CHILD_PREFIX) and not (entry / _META).exists():
                 pending_children.append((name, entry))
                 continue
-            layout.sessions.setdefault(name, _read_session(name, entry))
+            layout.sessions.setdefault(name, read_session(name, entry))
     for name, path in pending_children:
         root_id = known_child_roots.get(name) or _child_root(path)
         session = layout.sessions.get(root_id) if root_id is not None else None
@@ -165,7 +169,10 @@ def _worktree(bucket: str, path: Path, claim: WorktreeClaim | None) -> WorktreeF
     )
 
 
-def _read_session(session_id: str, path: Path) -> SessionFolder:
+def read_session(session_id: str, path: Path) -> SessionFolder:
+    """The session in folder ``path``, from its ``meta.json``; with
+    ``has_meta`` false when that file is missing or unreadable.
+    """
     try:
         raw = json.loads((path / _META).read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -180,9 +187,17 @@ def _read_session(session_id: str, path: Path) -> SessionFolder:
         path,
         title=title if isinstance(title, str) and title else None,
         cwd=meta_cwd(raw),
+        worktree_paths=meta_worktree_paths(raw),
         archived=raw.get("archived_at") is not None,
         last_activity_at=_last_activity(raw),
     )
+
+
+def session_places(session: SessionFolder) -> list[Path]:
+    """Where a saved session works, resolved: its cwd and the worktrees its
+    ``meta.json`` lists. A folder holding one is that session's.
+    """
+    return resolved([session.cwd or "", *session.worktree_paths])
 
 
 def _last_activity(raw: dict[str, object]) -> int | None:
@@ -228,6 +243,8 @@ __all__ = [
     "Layout",
     "SessionFolder",
     "WorktreeFolder",
+    "read_session",
     "read_sessions",
     "read_worktrees",
+    "session_places",
 ]

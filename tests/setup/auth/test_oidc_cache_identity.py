@@ -23,6 +23,7 @@ from vibe.core.experiments import cache as eval_cache, session as experiment_ses
 from vibe.core.experiments.active import ExperimentSurface
 from vibe.core.experiments.manager import hash_api_key
 from vibe.core.experiments.models import EvalResponse
+from vibe.core.identity_cache import IdentityCache
 from vibe.core.model_catalog import cache as model_cache
 from vibe.core.model_catalog.models import ModelCatalogResponse
 from vibe.core.platform_auth import ApiKeyPlatformCredentialProvider
@@ -194,6 +195,12 @@ def test_managed_policy_write_skips_replaced_session_identity(
 def test_unsafe_identity_bypasses_shared_caches_without_api_key_fallback(
     credentials, monkeypatch, tmp_path, missing
 ):
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        write_persisted_auth_mechanism,
+    )
+
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
     if missing == "tokens":
         credentials[0] = None
     elif missing == "tenant":
@@ -292,7 +299,7 @@ def _connector_service(path, fetch):
     """A channel's catalog service over a fresh process's catalog."""
     return connector_catalog.ConnectorCatalogService(
         connector_catalog.SharedConnectorCatalog(
-            cache_path=path, fetch_bootstrap=fetch
+            identity=IdentityCache(), cache_path=path, fetch_bootstrap=fetch
         ),
         implicit_source_enabled=True,
     )
@@ -420,6 +427,12 @@ async def test_first_bootstrap_discovery_publishes_resolved_cache_identity(
 async def test_no_oidc_tokens_never_reads_connector_cache_or_uses_api_key(
     credentials, tmp_path
 ):
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        write_persisted_auth_mechanism,
+    )
+
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
     credentials[0] = None
     orchestrator = FakeConfigOrchestrator(
         build_test_vibe_config(enable_connectors=True)

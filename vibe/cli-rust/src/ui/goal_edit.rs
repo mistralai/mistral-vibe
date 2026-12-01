@@ -115,7 +115,7 @@ fn draw_objective(f: &mut Frame, form: &mut EditForm, area: Rect, cursor_on: boo
     bar(f, area.x - 2, area.y, focused);
     let layout = form.layout();
     let top = layout.viewport_top(form.scroll, area.height as usize);
-    let text = theme::text(theme::foreground()).bg(theme::background());
+    let text = theme::on_bg::text();
     let caret = theme::fixed::input_caret(text);
     for (index, row) in layout
         .rows()

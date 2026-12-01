@@ -1,12 +1,13 @@
 //! History paging against a scripted app-server.
 
-use std::io::{BufRead, Write};
+use std::io::BufRead;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::common::self_exec::{reply, self_launch};
 use serde_json::{json, Value};
 use vibe_rs::headless_history::read_history;
-use vibe_rs::server::{Client, Launch};
+use vibe_rs::server::Client;
 
 const PAGE: usize = 500;
 const TOTAL: usize = 1200;
@@ -35,31 +36,13 @@ fn fake_server_pages_history_backward() {
         // Mirror the server: the latest window has no after-cursor, so a forward walk stops after one page.
         let older_exist = start > 0 && direction == "backward";
         let next = older_exist.then(|| json!(start.to_string()));
-        let reply = json!({
-            "jsonrpc": "2.0",
-            "id": msg["id"],
-            "result": {"items": items, "nextCursor": next},
-        });
-        println!("{}", serde_json::to_string(&reply).unwrap());
-        std::io::stdout().flush().unwrap();
+        reply(&msg["id"], json!({"items": items, "nextCursor": next}));
     }
 }
 
 #[tokio::test]
 async fn read_history_walks_all_pages_in_ascending_order() {
-    let launch = Launch {
-        program: std::env::current_exe()
-            .expect("test executable")
-            .to_string_lossy()
-            .into_owned(),
-        args: vec![
-            "--ignored".into(),
-            "--exact".into(),
-            test_name!("fake_server_pages_history_backward"),
-            "--nocapture".into(),
-        ],
-        cwd: None,
-    };
+    let launch = self_launch(&test_name!("fake_server_pages_history_backward"));
     let (client, _child, _notifications, _crash_rx) =
         Client::spawn(launch).await.expect("spawn backend");
     let client = Arc::new(client);

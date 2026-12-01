@@ -49,21 +49,16 @@ fn empty_prompt_is_falsy_and_falls_back_to_stdin() {
 }
 
 #[test]
-fn output_format_defaults_to_text() {
-    let cli = Cli::parse_from(["vibe-rs", "-p", "hi"]);
-    assert_eq!(cli.output, OutputFormat::Text);
-}
-
-#[test]
-fn output_format_json() {
-    let cli = Cli::parse_from(["vibe-rs", "-p", "hi", "--output", "json"]);
-    assert_eq!(cli.output, OutputFormat::Json);
-}
-
-#[test]
-fn output_format_streaming() {
-    let cli = Cli::parse_from(["vibe-rs", "-p", "hi", "--output", "streaming"]);
-    assert_eq!(cli.output, OutputFormat::Streaming);
+fn output_format_defaults_to_text_and_parses_each_format() {
+    use OutputFormat::{Json, Streaming, Text};
+    for (case, extra, want) in [
+        ("default", &[][..], Text),
+        ("json", &["--output", "json"], Json),
+        ("streaming", &["--output", "streaming"], Streaming),
+    ] {
+        let cli = Cli::parse_from([&["vibe-rs", "-p", "hi"][..], extra].concat());
+        assert_eq!(cli.output, want, "{case}");
+    }
 }
 
 #[test]
@@ -166,18 +161,16 @@ fn trust_flag_parsed() {
 }
 
 #[test]
-fn add_dir_append_repeated() {
-    let cli = Cli::parse_from(["vibe-rs", "-p", "hi", "--add-dir", "/a", "--add-dir", "/b"]);
-    let opts = cli.headless_options(None).unwrap();
-    assert_eq!(opts.add_dir.len(), 2);
-}
-
-#[test]
-fn add_dir_comma_is_a_single_literal_path() {
-    // A repeatable flag: a comma is part of the path, not a separator.
-    let cli = Cli::parse_from(["vibe-rs", "-p", "hi", "--add-dir", "/a,/b"]);
-    let opts = cli.headless_options(None).unwrap();
-    assert_eq!(opts.add_dir.len(), 1);
+fn add_dir_repeats_and_keeps_commas_in_a_single_literal_path() {
+    for (case, args, want) in [
+        ("repeated", &["--add-dir", "/a", "--add-dir", "/b"][..], 2),
+        // A repeatable flag: a comma is part of the path, not a separator.
+        ("comma is part of the path", &["--add-dir", "/a,/b"], 1),
+    ] {
+        let cli = Cli::parse_from([&["vibe-rs", "-p", "hi"][..], args].concat());
+        let opts = cli.headless_options(None).unwrap();
+        assert_eq!(opts.add_dir.len(), want, "{case}");
+    }
 }
 
 #[test]
@@ -200,38 +193,19 @@ fn positional_prompt_is_initial_prompt_not_headless() {
 }
 
 #[test]
-fn interactive_positional_prompt_wins_over_stdin() {
-    let cli = Cli::parse_from(["vibe-rs", "hello"]);
-    assert_eq!(
-        cli.interactive_initial_prompt(Some("from stdin".into())),
-        Some("hello".into())
-    );
-}
-
-#[test]
-fn interactive_empty_positional_falls_back_to_stdin() {
-    // `echo hi | vibe ""`: the empty positional falls back to the piped
-    // prompt.
-    let cli = Cli::parse_from(["vibe-rs", ""]);
-    assert_eq!(
-        cli.interactive_initial_prompt(Some("from stdin".into())),
-        Some("from stdin".into())
-    );
-}
-
-#[test]
-fn interactive_no_positional_uses_stdin() {
-    let cli = Cli::parse_from(["vibe-rs"]);
-    assert_eq!(
-        cli.interactive_initial_prompt(Some("from stdin".into())),
-        Some("from stdin".into())
-    );
-}
-
-#[test]
-fn interactive_no_prompt_anywhere_is_none() {
-    let cli = Cli::parse_from(["vibe-rs"]);
-    assert_eq!(cli.interactive_initial_prompt(None), None);
+fn interactive_initial_prompt_prefers_a_non_empty_positional_over_stdin() {
+    let piped = Some("from stdin");
+    for (case, args, stdin, want) in [
+        ("positional wins", &["hello"][..], piped, Some("hello")),
+        // `echo hi | vibe ""`: the empty positional falls back to the piped prompt.
+        ("empty positional falls back", &[""], piped, piped),
+        ("no positional uses stdin", &[], piped, piped),
+        ("no prompt anywhere", &[], None, None),
+    ] {
+        let cli = Cli::parse_from([&["vibe-rs"][..], args].concat());
+        let prompt = cli.interactive_initial_prompt(stdin.map(Into::into));
+        assert_eq!(prompt.as_deref(), want, "{case}");
+    }
 }
 
 #[test]

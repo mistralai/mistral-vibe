@@ -31,7 +31,13 @@ handshake = {
     "loops/run": {"loop": _DUE},
 }
 on_request = {"loops/run": [loops_updated([_DUE, _SOON])]}
-request_methods = {"loops/run", "loops/delete", "turn/start", "session/turn/enqueue"}
+request_methods = {
+    "loops/run",
+    "loops/delete",
+    "turn/start",
+    "session/turn/enqueue",
+    "telemetry/record",
+}
 
 _DOWN = "\x1b[B"
 timeline: Timeline = ["/loop\r", _DOWN, "r", take_snapshot()]

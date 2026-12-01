@@ -11,24 +11,27 @@ check that decides a removal runs again here, at removal time:
   it or it is still being created. When it has uncommitted changes,
   untracked files or commits since it was created, they are saved before
   the folder goes as one commit on top of its HEAD, at
-  ``refs/vibe/reaped/<name>``, so commits not pushed stay reachable there;
-  ignored files, and commits no longer reachable from HEAD, are not. The
-  branch goes with the folder when Vibe created it. A later removal of a
-  worktree of the same name replaces the ref. No recovery record is
-  written: the ref and a log line are the only trace of the removal.
+  ``refs/vibe/reaped/<name>-<sha>`` (the commit's first 12 hex digits), so
+  commits not pushed stay reachable there; ignored files, and commits no
+  longer reachable from HEAD, are not. The branch goes with the folder when
+  Vibe created it. A later removal of a worktree of the same name gets a ref
+  of its own. No recovery record is written: the ref and a log line are the
+  only trace of the removal.
 - An unknown folder (no claim, no ``.git``, not named like Vibe's own
   ``.claims``, ``.trash`` or ``.templates``) must sit directly in a worktree
   bucket, strictly inside the worktrees root, be a real folder (never a
-  symlink), have no claim, holder or recovery record, hold no open session's
-  working directory, and have no folder in it, at any depth, changed in the
-  last ``RESERVATION_GRACE_S``. Only folders are looked at, never files:
-  creating, renaming or deleting a file changes its folder's time, so a
-  build adding files shows, but a file rewritten in place does not. That
+  symlink), have no claim, holder or recovery record, hold no saved
+  session's working directory or listed worktree (``claimed``; an open
+  session's is ``in_use``), and have nothing in it, folder or file, at any depth,
+  changed in the last ``RESERVATION_GRACE_S``: a build adding, removing or
+  rewriting files shows. Still unseen: writes through a memory mapping that
+  have not updated the file's time yet, and any write after the check. That
   walk stops after ``FRESH_CHECK_BUDGET_S`` or ``FRESH_CHECK_MAX_ENTRIES``
   entries; a folder whose walk did not finish is kept as
   ``too_large_to_check``, with its top folder's time in
-  ``CleanProgress.unverified`` so the service stops offering it until that
-  time changes. Otherwise it moves to the
+  ``CleanProgress.unverified``, so the service lists it as unverified, out
+  of the reclaimable total, until that time changes. Otherwise it moves to
+  the
   trash under the prune lock and is deleted once the lock is released,
   without following symlinks.
 
@@ -39,10 +42,9 @@ grace period alone.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from enum import Enum, auto
-import json
 import os
 from pathlib import Path
 import stat
@@ -50,13 +52,18 @@ import time
 from uuid import uuid4
 
 from vibe.app_server._storage_usage import live
+from vibe.app_server._storage_usage.attribution import (
+    Layout,
+    read_session,
+    read_sessions,
+    session_places,
+)
 from vibe.app_server._storage_usage.files import touch_stale_marker
 from vibe.app_server._storage_usage.rules import (
     BUCKET_PATTERN,
-    META_FILENAME,
     RESERVATION_GRACE_S,
     UNIFIED_DIR,
-    meta_cwd,
+    points_into,
     unattached_and_young,
 )
 from vibe.app_server.protocol import (
@@ -81,8 +88,9 @@ _RESERVED = frozenset({CLAIMS_DIR_NAME, TEMPLATES_DIR_NAME, TRASH_DIR_NAME})
 # In an id, a Windows separator or a NUL could name another path or none.
 _FORBIDDEN = frozenset({"\\", "\x00"})
 # Bounds on the walk that looks for a recent change in an unknown folder,
-# measured at about 30,000 folders a second: a folder of about 150,000
-# finishes inside them. Neither Desktop nor the CLI times the request out.
+# measured at about 95,000 entries (folders and files) a second: a folder of
+# about 450,000 finishes inside them. Neither Desktop nor the CLI times the
+# request out.
 FRESH_CHECK_BUDGET_S = 5.0
 FRESH_CHECK_MAX_ENTRIES = 1_000_000
 _ID_PARTS = 2
@@ -142,6 +150,13 @@ def _clean_folders(request: CleanRequest, root: Path, progress: CleanProgress) -
     def keep(item: str, reason: StorageLeftoverKeptReason) -> None:
         progress.kept.append(StorageLeftoverKept(id=item, reason=reason))
 
+    # Read once per request: where every saved session works, open or not,
+    # so a session closing while other folders are walked still protects its
+    # own. One open at the start answers in use, any other claimed; the move
+    # checks again under the lock who is open then.
+    opened, closed = _saved_session_places(
+        request.session_roots, live.open_sessions(request.session_roots)
+    )
     # One folder at a time: its deep walk, then right away the quick checks
     # and the move, so a walk is never a whole request old when its folder
     # moves. The walk runs before the prune lock, which attaching a session to
@@ -150,6 +165,12 @@ def _clean_folders(request: CleanRequest, root: Path, progress: CleanProgress) -
         path = _inside(root, item)
         if not isinstance(path, Path):
             keep(item, path)
+            continue
+        if points_into(path, opened):
+            keep(item, "in_use")
+            continue
+        if points_into(path, closed):
+            keep(item, "claimed")
             continue
         match _freshness_safely(path, time.time()):
             case Freshness.CHANGED:
@@ -329,10 +350,10 @@ def freshness(
     budget_s: float | None = None,
     max_entries: int | None = None,
 ) -> Freshness:
-    """Whether ``path`` or a folder in it, at any depth, changed less than
-    ``RESERVATION_GRACE_S`` before ``now_s``. A folder that cannot be read
-    counts as changed. Folders only, never following a symlink or leaving
-    ``path``'s device.
+    """Whether ``path``, or a folder or file in it at any depth, changed less
+    than ``RESERVATION_GRACE_S`` before ``now_s``. A folder that cannot be
+    read counts as changed. Never follows a symlink or leaves ``path``'s
+    device; stops at the first recent change.
     """
     cutoff = now_s - RESERVATION_GRACE_S
     try:
@@ -371,37 +392,48 @@ def _changed_below(
                     entries += 1
                     if entries > max_entries:
                         return Freshness.UNVERIFIED
-                    if not entry.is_dir(follow_symlinks=False):
-                        continue
+                    # lstat: a symlink's own time, never its target's.
                     info = entry.stat(follow_symlinks=False)
                     if info.st_mtime >= cutoff:
                         return Freshness.CHANGED
-                    if info.st_dev == device:
+                    if entry.is_dir(follow_symlinks=False) and info.st_dev == device:
                         stack.append(entry.path)
         except OSError:
             return Freshness.CHANGED
     return Freshness.UNCHANGED
 
 
+def _saved_session_places(
+    session_roots: Iterable[Path], open_ids: Collection[str]
+) -> tuple[list[Path], list[Path]]:
+    """Where every saved session, active or archived, works (its cwd and the
+    worktrees its ``meta.json`` lists, resolved): those of ``open_ids``, then
+    those of the others.
+    """
+    layout = Layout()
+    read_sessions(list(session_roots), {}, layout)
+    opened: list[Path] = []
+    closed: list[Path] = []
+    for session_id, session in layout.sessions.items():
+        places = session_places(session)
+        (opened if session_id in open_ids else closed).extend(places)
+    return opened, closed
+
+
 def _open_session_cwds(session_roots: Iterable[Path]) -> list[Path]:
-    """The working directory of every session a live process holds."""
+    """Where every session a live process holds works: its cwd and the
+    worktrees its ``meta.json`` lists, resolved.
+    """
     roots = tuple(session_roots)
-    cwds: list[Path] = []
+    places: list[Path] = []
     for session_id in live.open_sessions(roots):
         for root in roots:
-            meta = root / UNIFIED_DIR / session_id / META_FILENAME
-            try:
-                raw = json.loads(meta.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+            session = read_session(session_id, root / UNIFIED_DIR / session_id)
+            if not session.has_meta:
                 continue
-            cwd = meta_cwd(raw)
-            if cwd:
-                try:
-                    cwds.append(Path(cwd).resolve())
-                except OSError:
-                    continue
+            places.extend(session_places(session))
             break
-    return cwds
+    return places
 
 
 __all__ = [

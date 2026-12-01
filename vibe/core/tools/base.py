@@ -47,6 +47,8 @@ class BaseToolConfig(BaseModel):
     Attributes:
         permission: The permission level required to use the tool.
         allowlist: Patterns that automatically allow tool execution.
+        allowlist_extra: Patterns allowed on top of ``allowlist``. "Always allow"
+            writes here, so a configured tool keeps the default list as it changes.
         denylist: Patterns that automatically deny tool execution.
         sensitive_patterns: Patterns that trigger ASK even when permission is ALWAYS.
         outside_workdir: Per-tool override of the global ``outside_workdir`` policy.
@@ -56,6 +58,7 @@ class BaseToolConfig(BaseModel):
 
     permission: ToolPermission = ToolPermission.ASK
     allowlist: list[str] = Field(default_factory=list)
+    allowlist_extra: list[str] = Field(default_factory=list)
     denylist: list[str] = Field(default_factory=list)
     sensitive_patterns: list[str] = Field(default_factory=list)
     outside_workdir: OutsideWorkdirPolicy | None = Field(

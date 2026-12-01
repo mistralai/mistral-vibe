@@ -26,6 +26,7 @@ use vibe_rs::server::Client;
 use vibe_rs::ui::theme;
 
 use crate::feedback_support::notice_text;
+use crate::support::wired::Wired;
 use crate::support::{ctrl, key, mouse, press, send_mouse, stub};
 
 fn entry(id: &str, level: &str, message: &str) -> LogEntry {
@@ -327,19 +328,15 @@ async fn a_stale_poll_after_a_reopen_retries_the_first_page() {
 
 #[tokio::test]
 async fn a_stale_page_from_the_previous_session_is_dropped_and_refetched() {
-    let (client, mut frames) = Client::stub_answering();
-    let client = Arc::new(client);
-    let (tx, _rx) = mpsc::channel::<vibe_rs::ui_event::UiEvent>(8);
-    let mut app = App::default();
-    app.debug_console.open = true;
-    app.events = Some(tx);
-    app.set_session_id("old".to_owned());
-    let current = app.debug_console.generation.load(Ordering::Relaxed);
+    let mut wired = Wired::ready();
+    wired.app.debug_console.open = true;
+    wired.app.set_session_id("old".to_owned());
+    let current = wired.app.debug_console.generation.load(Ordering::Relaxed);
     // The session switched while the old session's page was in flight.
-    app.set_session_id("new".to_owned());
+    wired.app.set_session_id("new".to_owned());
     apply_event(
-        &mut app,
-        &client,
+        &mut wired.app,
+        &wired.client,
         Event::Page {
             generation: current,
             session: "old".to_owned(),
@@ -347,11 +344,8 @@ async fn a_stale_page_from_the_previous_session_is_dropped_and_refetched() {
             page: Some(page(&["x"], true, Some(1))),
         },
     );
-    assert!(app.debug_console.entries.is_empty());
-    let frame = tokio::time::timeout(Duration::from_secs(5), frames.recv())
-        .await
-        .expect("the new session's page is requested")
-        .expect("the stub answers");
+    assert!(wired.app.debug_console.entries.is_empty());
+    let frame = wired.next_frame().await;
     assert_eq!(frame["params"]["sessionId"], "new");
     assert_eq!(frame["params"]["offset"], 0);
 }
@@ -740,17 +734,13 @@ async fn the_debug_command_toggles_the_console() {
 
 #[tokio::test]
 async fn polls_follow_session_changes_while_the_console_is_open() {
-    let (client, mut frames) = Client::stub_answering();
-    let client = Arc::new(client);
-    let mut app = App::default();
-    let (tx, mut rx) = mpsc::channel::<vibe_rs::ui_event::UiEvent>(8);
-    app.events = Some(tx);
-    app.set_session_id("old".to_owned());
-    debug_console::toggle(&mut app, &client);
-    assert!(app.debug_console.open);
-    assert!(app.debug_console.session_tx.is_some());
+    let mut wired = Wired::ready();
+    wired.app.set_session_id("old".to_owned());
+    debug_console::toggle(&mut wired.app, &wired.client);
+    assert!(wired.app.debug_console.open);
+    assert!(wired.app.debug_console.session_tx.is_some());
     // `/clear`, `/compact`, `/rewind` and `/resume` all switch the session id.
-    app.set_session_id("new".to_owned());
+    wired.app.set_session_id("new".to_owned());
     // The poll task reads the current id on every tick. Drive the answer
     // channel like the event loop does (applying a page answer releases the
     // in-flight slot a poll skips while it is held) and collect two polls.
@@ -758,7 +748,7 @@ async fn polls_follow_session_changes_while_the_console_is_open() {
     let mut polls = 0;
     while polls < 2 && std::time::Instant::now() < deadline {
         tokio::select! {
-            frame = frames.recv() => {
+            frame = wired.frames.recv() => {
                 let Some(frame) = frame else { break };
                 // Polls read the newest entries; pages carry a page size and an offset.
                 if frame["method"] == "diagnostics/logs/read" && frame["params"]["limit"] == 500 {
@@ -766,16 +756,16 @@ async fn polls_follow_session_changes_while_the_console_is_open() {
                     polls += 1;
                 }
             }
-            event = rx.recv() => {
+            event = wired.events.recv() => {
                 let Some(event) = event else { break };
-                vibe_rs::ui_event::apply(&mut app, &client, event);
+                vibe_rs::ui_event::apply(&mut wired.app, &wired.client, event);
             }
         }
     }
     assert!(polls >= 1);
     // Closing drops the watch, so a later session change sends nowhere.
-    debug_console::toggle(&mut app, &client);
-    assert!(app.debug_console.session_tx.is_none());
+    debug_console::toggle(&mut wired.app, &wired.client);
+    assert!(wired.app.debug_console.session_tx.is_none());
 }
 
 #[test]
@@ -809,33 +799,30 @@ fn a_session_switch_clears_the_consoles_log_state() {
 
 #[tokio::test]
 async fn a_filling_poll_after_a_session_switch_keeps_older_history_reachable() {
-    let (client, mut frames) = Client::stub_answering();
-    let client = Arc::new(client);
-    let (tx, _rx) = mpsc::channel::<vibe_rs::ui_event::UiEvent>(8);
-    let mut app = App::default();
-    app.debug_console.open = true;
-    app.events = Some(tx);
-    app.set_session_id("old".to_owned());
-    app.set_session_id("new".to_owned());
-    let current = app.debug_console.generation.load(Ordering::Relaxed);
+    let mut wired = Wired::ready();
+    wired.app.debug_console.open = true;
+    wired.app.set_session_id("old".to_owned());
+    wired.app.set_session_id("new".to_owned());
+    let current = wired.app.debug_console.generation.load(Ordering::Relaxed);
     // The first poll of the new session delivers more entries than the
     // viewport holds, so the fill loop never kicks a first page: only the
     // poll can establish the cursor.
-    app.debug_console.wrap_width = 20;
-    app.debug_console.body_height = 2;
+    wired.app.debug_console.wrap_width = 20;
+    wired.app.debug_console.body_height = 2;
     let polled: Vec<LogEntry> = (0..3)
         .map(|index| entry(&format!("n{index}"), "INFO", "message"))
         .collect();
-    apply_event(&mut app, &client, Event::Polled(current, polled));
-    assert_eq!(app.debug_console.cursor, Some(3));
+    apply_event(
+        &mut wired.app,
+        &wired.client,
+        Event::Polled(current, polled),
+    );
+    assert_eq!(wired.app.debug_console.cursor, Some(3));
     // Scrolling to the top pages the new session's older history from the
     // poll-established offset instead of refusing on a missing cursor.
-    debug_console::scroll_home(&mut app, &client);
-    assert!(at_top(&app.debug_console));
-    let frame = tokio::time::timeout(Duration::from_secs(5), frames.recv())
-        .await
-        .expect("the older page is requested")
-        .expect("the stub answers");
+    debug_console::scroll_home(&mut wired.app, &wired.client);
+    assert!(at_top(&wired.app.debug_console));
+    let frame = wired.next_frame().await;
     assert_eq!(frame["params"]["sessionId"], "new");
     assert_eq!(frame["params"]["offset"], 3);
     assert_eq!(frame["params"]["limit"], PAGE_SIZE);

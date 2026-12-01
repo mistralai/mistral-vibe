@@ -51,6 +51,12 @@ pub struct SetupStatus {
     pub has_api_key: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub oidc_enabled: bool,
+    /// Whether storing a Mistral API key via `setup/store-credential` is
+    /// permitted under the server's auth mechanism and rollout flag: absent
+    /// when the rollout flag is off or on older servers (where `oidc_enabled`
+    /// decides), `Some(true)`/`Some(false)` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_mistral_api_key_setup: Option<bool>,
     /// The server-resolved TLS trust flag (ADR 0015): the fully-resolved
     /// effective config, not just env var and user config.toml.
     #[serde(default)]
@@ -80,7 +86,10 @@ pub struct SetupStatus {
 pub enum StoreOutcome {
     /// The key is stored (keyring or `.env`), and the server's own process
     /// env carries it — the reused child's session authenticates.
-    Completed,
+    Completed {
+        #[serde(default, rename = "cliAuthMechanism")]
+        cli_auth_mechanism: Option<String>,
+    },
     /// The derived env var name is empty or invalid; nothing was saved
     /// (`env_var_error` — exit 1). `detail` carries the env var name.
     EnvVarError {

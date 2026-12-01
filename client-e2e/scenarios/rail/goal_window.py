@@ -13,5 +13,5 @@ screen_contains = (
     "▶ Goal active",
     "Make the parity suite pass",
     "4m · 12.5K / 50K tokens",
-    "p pause  e edit  c clear  Esc close",
+    "p pause  e edit  c clear  Ctrl+F expand  Esc close",
 )

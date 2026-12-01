@@ -2,7 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
 from threading import Event, get_ident
+import time
 import traceback
 
 import keyring
@@ -15,12 +21,18 @@ from keyring.errors import (
 from pydantic import SecretStr, ValidationError
 import pytest
 
+from vibe.setup.auth import _oidc_credentials
 from vibe.setup.auth._oidc_client import OidcClient
 from vibe.setup.auth._oidc_config import OidcConfig
 from vibe.setup.auth._oidc_credentials import (
     OidcCredentialStore,
     OidcStorageError,
+    OidcTenant,
     OidcTokens,
+    bump_oidc_slot_generation,
+    clear_oidc_token_cache,
+    oidc_session_generation,
+    oidc_slot_generation,
 )
 from vibe.setup.auth._oidc_service import OidcService
 
@@ -659,3 +671,369 @@ async def test_take_cannot_interleave_with_a_conditional_write(
         await asyncio.gather(
             take, *([refresh] if refresh else []), return_exceptions=True
         )
+
+
+@pytest.mark.asyncio
+async def test_generation_fence_rejects_stale_refresh_even_when_relogged_with_same_tokens(
+    tokens, fake_keyring
+):
+    """If a logout + re-login happens in this process while a refresh was in
+    flight, even identical token material is fenced by the slot generation.
+    """
+    store = OidcCredentialStore()
+    await store.save(tokens)
+    loaded, generation = await store.load_with_generation()
+    assert loaded == tokens
+
+    await store.clear()
+    await store.save(tokens)
+
+    rotated = tokens.model_copy(update={"access_token": SecretStr("stale-refresh")})
+    assert not await store.save_if_current(
+        rotated, expected=tokens, expected_generation=generation
+    )
+    assert await store.load() == tokens
+
+
+@pytest.mark.asyncio
+async def test_session_id_fences_same_account_relogin_from_delayed_refresh_and_tenant(
+    tokens, fake_keyring
+):
+    """A newer sign-in of the same account carries a different ``session_id``;
+    a delayed refresh or tenant write from the older session is rejected and
+    restarting preserves the newer sign-in.
+    """
+    store = OidcCredentialStore()
+    old_session = tokens.model_copy(update={"session_id": "session-1"})
+    new_session = tokens.model_copy(
+        update={
+            "session_id": "session-2",
+            "access_token": SecretStr("new-access"),
+            "refresh_token": SecretStr("new-refresh"),
+        }
+    )
+    await store.save(old_session)
+    # Another process signs in again as the same user (different session_id).
+    fake_keyring.values[_SERVICE, _ENTRY] = new_session.model_dump_json()
+
+    delayed_refresh = old_session.model_copy(
+        update={"access_token": SecretStr("delayed-old-refresh")}
+    )
+    assert not await store.save_if_current(delayed_refresh, expected=old_session)
+    store.save_tenant(
+        old_session,
+        OidcTenant(selection="", organization_id="stale-org", workspace_id="stale-ws"),
+    )
+
+    # Simulate restart: clear in-memory cache and reload from storage.
+    clear_oidc_token_cache()
+    restarted = await OidcCredentialStore().load()
+    assert restarted == new_session
+    assert restarted is not None
+    assert restarted.tenant is None
+
+
+@pytest.mark.asyncio
+async def test_generation_fence_rejects_delayed_tenant_write_after_logout(
+    tokens, fake_keyring
+):
+    store = OidcCredentialStore()
+    await store.save(tokens)
+    generation = oidc_session_generation()
+    bump_oidc_slot_generation()
+
+    store.save_tenant(
+        tokens,
+        OidcTenant(selection="", organization_id="stale-org", workspace_id="stale-ws"),
+        expected_generation=generation,
+    )
+
+    clear_oidc_token_cache()
+    reloaded = await OidcCredentialStore().load()
+    assert reloaded is not None
+    assert reloaded.tenant is None
+    assert oidc_slot_generation() > 0
+
+
+@pytest.mark.parametrize("intervening", ["logout", "relogin"])
+def test_concurrent_processes_sharing_storage_fence_delayed_refresh(
+    tokens: OidcTokens, tmp_path: Path, intervening: str
+) -> None:
+    """Two real OS processes share one backing credential file and the
+    cross-process slot lock. Process A begins a conditional refresh write and
+    blocks only after acquiring the lock, or starts its write after Process B
+    holds the lock for logout/re-login: in both cases Process B's logout or
+    newer sign-in survives, including on a fresh restart read afterward.
+    """
+    slot_file = tmp_path / "shared-keyring.json"
+    lock_base = tmp_path / "slot-lock"
+    ready_file = tmp_path / "proc-b-holding-lock"
+    release_file = tmp_path / "release-proc-b"
+
+    old_session = tokens.model_copy(update={"session_id": "session-old"})
+    new_session = tokens.model_copy(
+        update={
+            "session_id": "session-new",
+            "subject": "user-new",
+            "access_token": SecretStr("new-access"),
+            "refresh_token": SecretStr("new-refresh"),
+            "id_token": SecretStr("new-id"),
+        }
+    )
+    stale_refresh = old_session.model_copy(
+        update={
+            "access_token": SecretStr("stale-refreshed-access"),
+            "refresh_token": SecretStr("stale-refreshed-refresh"),
+        }
+    )
+    slot_file.write_text(old_session.model_dump_json(), encoding="utf-8")
+
+    # Shared helper snippet that wires keyring to ``slot_file`` and pins the
+    # cross-process lock path to ``lock_base`` so both child processes contend
+    # on the same OS lock without touching the host keyring.
+    setup_snippet = """
+import json, os, sys, time
+from pathlib import Path
+import keyring
+from keyring.errors import PasswordDeleteError
+from vibe.setup.auth import _oidc_credentials
+from vibe.setup.auth._oidc_credentials import OidcCredentialStore, OidcTokens
+
+slot_file = Path(sys.argv[1])
+lock_base = Path(sys.argv[2])
+_oidc_credentials._cross_process_lock_path = lambda: lock_base
+os.environ.pop("VIBE_TEST_DISABLE_KEYRING", None)
+
+def get_pw(service, username):
+    return slot_file.read_text("utf-8") if slot_file.exists() else None
+
+def set_pw(service, username, value):
+    slot_file.write_text(value, "utf-8")
+
+def del_pw(service, username):
+    if not slot_file.exists():
+        raise PasswordDeleteError()
+    slot_file.unlink()
+
+keyring.get_password = get_pw
+keyring.set_password = set_pw
+keyring.delete_password = del_pw
+"""
+
+    # Process B acquires the cross-process slot lock, performs logout or
+    # newer sign-in, signals readiness, and holds the lock until released so
+    # Process A's delayed conditional write genuinely contends on the OS lock.
+    proc_b_script = (
+        setup_snippet
+        + """
+ready_file = Path(sys.argv[3])
+release_file = Path(sys.argv[4])
+mode = sys.argv[5]
+new_json = sys.argv[6]
+
+orig_del = keyring.delete_password
+orig_set = keyring.set_password
+
+def slow_del(s, u):
+    orig_del(s, u)
+    ready_file.write_text("ready", "utf-8")
+    while not release_file.exists():
+        time.sleep(0.01)
+
+def slow_set(s, u, v):
+    orig_set(s, u, v)
+    ready_file.write_text("ready", "utf-8")
+    while not release_file.exists():
+        time.sleep(0.01)
+
+store = OidcCredentialStore()
+if mode == "logout":
+    keyring.delete_password = slow_del
+    store._clear_locked()
+else:
+    keyring.set_password = slow_set
+    store._save_locked(OidcTokens.model_validate_json(new_json))
+"""
+    )
+
+    # Process A tries to commit its stale refresh against ``old_session``.
+    proc_a_script = (
+        setup_snippet
+        + """
+old_tokens = OidcTokens.model_validate_json(sys.argv[3])
+stale_tokens = OidcTokens.model_validate_json(sys.argv[4])
+saved = OidcCredentialStore()._save_if_current(stale_tokens, expected=old_tokens)
+print("SAVED" if saved else "REJECTED")
+"""
+    )
+
+    proc_b = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            proc_b_script,
+            str(slot_file),
+            str(lock_base),
+            str(ready_file),
+            str(release_file),
+            intervening,
+            new_session.model_dump_json(),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    proc_a: subprocess.Popen[str] | None = None
+    try:
+        end = time.monotonic() + 5.0
+        while not ready_file.exists():
+            assert proc_b.poll() is None, proc_b.stderr.read() if proc_b.stderr else ""
+            assert time.monotonic() < end, "Timed out waiting for process B lock"
+            time.sleep(0.01)
+
+        proc_a = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                proc_a_script,
+                str(slot_file),
+                str(lock_base),
+                old_session.model_dump_json(),
+                stale_refresh.model_dump_json(),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        # Process A must block on the cross-process lock until Process B exits.
+        time.sleep(0.1)
+        assert proc_a.poll() is None
+
+        release_file.write_text("go", encoding="utf-8")
+        out_b, err_b = proc_b.communicate(timeout=5)
+        assert proc_b.returncode == 0, f"proc_b failed: {out_b} {err_b}"
+        out_a, err_a = proc_a.communicate(timeout=5)
+        assert proc_a.returncode == 0, f"proc_a failed: {out_a} {err_a}"
+        assert out_a.strip() == "REJECTED"
+    finally:
+        release_file.write_text("go", encoding="utf-8")
+        for proc in (proc_a, proc_b):
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    # Restart check: fresh read from shared storage sees the logout or new login.
+    if intervening == "logout":
+        assert not slot_file.exists()
+    else:
+        persisted = OidcTokens.model_validate_json(slot_file.read_text("utf-8"))
+        assert persisted == new_session
+    # Sanity check that the cross-process lock file itself was exercised.
+    assert _oidc_credentials._cross_process_lock_path() != lock_base
+    assert lock_base.with_name(f".{lock_base.name}.lock").exists()
+
+
+def test_generation_reads_and_bumps_do_not_block_behind_slot_lock() -> None:
+    """Event-loop callers reading or bumping generations must never block while
+    a worker thread holds ``_slot_lock`` (e.g. waiting on the cross-process
+    file lock or a macOS keyring unlock prompt).
+    """
+    entered = Event()
+    release = Event()
+
+    def hold_slot_lock() -> None:
+        with _oidc_credentials._slot_lock:
+            entered.set()
+            release.wait(timeout=5)
+
+    holder = threading.Thread(target=hold_slot_lock)
+    holder.start()
+    try:
+        assert entered.wait(timeout=2)
+        before_slot = oidc_slot_generation()
+        before_session = oidc_session_generation()
+        after_slot = bump_oidc_slot_generation()
+        assert after_slot == before_slot + 1
+        assert oidc_slot_generation() == before_slot + 1
+        assert oidc_session_generation() == before_session + 1
+    finally:
+        release.set()
+        holder.join(timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_generation_bump_during_keyring_load_returns_pre_bump_generation(
+    tokens: OidcTokens, fake_keyring, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If ``bump_oidc_slot_generation()`` runs while ``_load_with_generations``
+    is blocked on a keyring read, the returned generation must be the pre-bump
+    value so callers detect the logout on their post-check.
+    """
+    store = OidcCredentialStore()
+    await store.save(tokens)
+    clear_oidc_token_cache()
+    original_get = fake_keyring.get_password
+
+    def get_with_concurrent_bump(service: str, username: str) -> str | None:
+        value = original_get(service, username)
+        bump_oidc_slot_generation()
+        return value
+
+    monkeypatch.setattr(keyring, "get_password", get_with_concurrent_bump)
+    loaded, slot_gen, session_gen = await store.load_with_generations()
+    assert loaded == tokens
+    assert slot_gen < oidc_slot_generation()
+    assert session_gen < oidc_session_generation()
+
+
+@pytest.mark.asyncio
+async def test_generation_bump_during_keyring_save_fences_refresh_commit(
+    tokens: OidcTokens, fake_keyring, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If ``bump_oidc_slot_generation()`` runs while
+    ``save_if_current_with_generation`` is inside the keyring write
+    (``_save``), it must return ``None`` rather than stamping the refreshed
+    tokens with the post-logout session generation.
+    """
+    store = OidcCredentialStore()
+    await store.save(tokens)
+    loaded, generation, _session_gen = await store.load_with_generations()
+    assert loaded == tokens
+    rotated = tokens.model_copy(update={"access_token": SecretStr("rotated-access")})
+    original_set = fake_keyring.set_password
+
+    def set_with_concurrent_bump(service: str, username: str, value: str) -> None:
+        original_set(service, username, value)
+        bump_oidc_slot_generation()
+
+    monkeypatch.setattr(keyring, "set_password", set_with_concurrent_bump)
+    committed = await store.save_if_current_with_generation(
+        rotated, expected=tokens, expected_generation=generation
+    )
+    assert committed is None
+
+
+def test_cross_process_lock_path_prefers_private_xdg_runtime_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """On Linux (or anywhere ``XDG_RUNTIME_DIR`` is a user-private 0700 dir),
+    the cross-process lock sits inside ``XDG_RUNTIME_DIR`` rather than a
+    world-writable temp directory; insecure or missing dirs fall back to temp.
+    """
+    private_dir = tmp_path / "runtime-private"
+    private_dir.mkdir(mode=0o700)
+    private_dir.chmod(0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(private_dir))
+    assert _oidc_credentials._cross_process_lock_path().parent == private_dir
+
+    if sys.platform != "win32":
+        world_dir = tmp_path / "runtime-world"
+        world_dir.mkdir()
+        world_dir.chmod(0o755)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(world_dir))
+        assert _oidc_credentials._cross_process_lock_path().parent != world_dir
+
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    assert _oidc_credentials._cross_process_lock_path().parent == Path(
+        tempfile.gettempdir()
+    )

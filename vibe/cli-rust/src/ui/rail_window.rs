@@ -15,7 +15,7 @@ use crate::hints::{self, action, key, Hint};
 use crate::rail::{self, Item, Scroll};
 use crate::todo_tracker::TodoStatus;
 
-/// Content rows a window shows at most before it clips.
+/// Content rows a window shows at least before it clips, unless the screen is short.
 const MAX_ROWS: u16 = 10;
 
 /// The open window, unless it is a subagent list with no rows to show; the loop manager draws as its own box.
@@ -27,20 +27,27 @@ fn shown(app: &App) -> Option<Item> {
     })
 }
 
-/// The window's rows in the box's slot: at least `box_height`, so opening one never moves the rail.
-pub fn slot_height(app: &App, screen: Rect, box_height: u16) -> u16 {
-    match height(app, screen) {
+/// The window's rows in the box's slot: at least `box_height`, so opening one never moves the rail; up to `room` expanded.
+pub fn slot_height(app: &App, screen: Rect, box_height: u16, room: u16) -> u16 {
+    match height(app, screen, room) {
         0 => 0,
         rows => rows.max(box_height),
     }
 }
 
 /// Rows the window takes on `screen`, borders included; 0 when none is open.
-fn height(app: &App, screen: Rect) -> u16 {
+fn height(app: &App, screen: Rect, room: u16) -> u16 {
     let Some(item) = shown(app) else {
         return 0;
     };
-    let cap = MAX_ROWS.min((screen.height / 2).saturating_sub(2));
+    let cap = match rail::expanded(app) {
+        true => room.saturating_sub(2).max(1),
+        // A third of the screen, never fewer than ten rows unless half the screen is fewer.
+        false => (screen.height / 3)
+            .saturating_sub(2)
+            .max(MAX_ROWS)
+            .min((screen.height / 2).saturating_sub(2)),
+    };
     match content_rows(app, item, screen.width.saturating_sub(4), cap).min(cap) {
         0 => 0,
         rows => rows + 2,
@@ -189,6 +196,7 @@ fn title(app: &App, item: Item) -> Vec<Span<'static>> {
 }
 
 fn hints(app: &App, item: Item, scrolls: bool) -> Vec<Hint> {
+    let expanded = app.rail.expanded;
     let mut hints = match item {
         Item::Agents if app.subagents.viewed_subagent_id.is_some() => vec![hints::BACK],
         Item::Agents => vec![hints::NAVIGATE, (key::ENTER, action::VIEW), hints::CLOSE],
@@ -202,7 +210,10 @@ fn hints(app: &App, item: Item, scrolls: bool) -> Vec<Hint> {
     if scrolls {
         hints.insert(0, (key::NAV, action::SCROLL));
     }
-    hints
+    match app.subagents.viewed_subagent_id.is_some() {
+        true => hints,
+        false => hints::with_expand(hints, expanded),
+    }
 }
 
 /// The objective wrapped to `width`, then its time and token usage.

@@ -1,7 +1,9 @@
 //! Piped prompts hand keyboard input back to the terminal and still work headless.
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+
+use crate::common::self_exec::self_command;
 
 #[tokio::test]
 #[ignore]
@@ -23,14 +25,8 @@ fn read_prompt(bytes: &[u8], expected: &str) {
 }
 
 fn run_helper(bytes: &[u8], expected: &str, stdout: Stdio, terminal: bool) {
-    let mut command = Command::new(std::env::current_exe().unwrap());
+    let mut command = self_command(&test_name!("helper_read_prompt"));
     command
-        .args([
-            "--ignored",
-            "--exact",
-            &test_name!("helper_read_prompt"),
-            "--nocapture",
-        ])
         .env("VIBE_TEST_PROMPT", expected)
         .env_remove("VIBE_TEST_TERMINAL")
         .stdin(Stdio::piped())

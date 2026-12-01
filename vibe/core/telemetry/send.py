@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from enum import Enum
 import math
 from types import NoneType, UnionType
@@ -14,6 +15,8 @@ from vibe import __version__
 from vibe.core.config import ProviderConfig, VibeConfigSchema
 from vibe.core.config.admin_config import AdminConfigOutcome
 from vibe.core.platform_auth import (
+    AuthTelemetry,
+    AuthTelemetryProvider,
     PlatformCredentialFactory,
     PlatformCredentialRequired,
     PlatformCredentialTarget,
@@ -61,6 +64,33 @@ type SubagentProfileSource = Literal["generic", "vibe_profile"]
 type AgentModeTrigger = Literal[
     "user", "agent_uninstalled", "org_policy", "agent_unavailable"
 ]
+
+type DrivePathForm = Literal["backslash", "forward_slash", "git_bash"]
+type ShellRepeatKind = Literal["exact", "path_respelled"]
+
+
+@dataclass(frozen=True, slots=True)
+class ShellCallQuality:
+    """Why a shell call may have been wasted, without its command or output.
+
+    ``drive_path_forms``: the Windows drive spellings the command uses
+    (``C:\\``, ``C:/``, ``/c/``). ``is_stderr_discarded``: the command sends
+    stderr nowhere or silences PowerShell errors. ``is_output_empty``: nothing
+    in stdout and stderr, including notes the runtime adds there (a timeout);
+    None for a skipped or cancelled call (``status`` ``skipped``), which may
+    never have run. ``is_exit_nonzero``: the command exited with a non-zero
+    code, a timeout included (``status`` stays ``success`` for it); None when
+    no exit code was reported (a tool error) or the call is skipped. ``repeat_kind`` compares the command with
+    every earlier shell call of the same Turn to settle: the same text, or the
+    same once drive paths, separators, quotes and spaces are spelled one way.
+    """
+
+    command_environment: Literal["unix", "git_bash", "powershell"]
+    drive_path_forms: tuple[DrivePathForm, ...]
+    is_stderr_discarded: bool
+    is_output_empty: bool | None
+    is_exit_nonzero: bool | None
+    repeat_kind: ShellRepeatKind | None
 
 
 type ConfigValue = bool | int | float | str | None
@@ -234,14 +264,16 @@ def send_unified_tool_call_finished(  # noqa: PLR0913
     | None = None,
     error_code: str | None = None,
     error_reason: str | None = None,
+    shell_call: ShellCallQuality | None = None,
 ) -> None:
     """Record one terminal ordinary (non-subagent) Unified tool call.
 
     The harness runs tool calls in Core, so they never pass through the legacy
-    ``ResolvedToolCall`` path. Hand-build the same ``vibe.tool_call_finished``
-    payload the legacy loop emits, sourcing name/status/file counts from the
-    reconciled effect and ``decision``/``approval_type``/``approval_source``
-    from the effect state.
+    ``ResolvedToolCall`` path. Hand-build the ``vibe.tool_call_finished``
+    payload with the legacy loop's property names, sourcing name/status/file
+    counts from the reconciled effect and ``decision``/``approval_type``/
+    ``approval_source`` from the effect state. A shell call adds
+    ``shell_call``'s fields; never its command or output.
     """
     payload: dict[str, Any] = {
         "tool_name": tool_name,
@@ -259,10 +291,19 @@ def send_unified_tool_call_finished(  # noqa: PLR0913
         "error_code": error_code,
         "error_reason": error_reason,
     }
+    if shell_call is not None:
+        payload |= {
+            "command_environment": shell_call.command_environment,
+            "drive_path_forms": list(shell_call.drive_path_forms),
+            "is_stderr_discarded": shell_call.is_stderr_discarded,
+            "is_output_empty": shell_call.is_output_empty,
+            "is_exit_nonzero": shell_call.is_exit_nonzero,
+            "repeat_kind": shell_call.repeat_kind,
+        }
     client.send_telemetry_event("vibe.tool_call_finished", payload)
 
 
-class TelemetryClient:
+class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
     def __init__(
         self,
         config_getter: Callable[[], VibeConfigSchema],
@@ -306,6 +347,30 @@ class TelemetryClient:
     def is_active(self) -> bool:
         return self._is_enabled() and self._mistral() is not None
 
+    def current_auth_telemetry(self) -> AuthTelemetry | None:
+        """Current non-secret auth metadata when telemetry is enabled and active."""
+        if not self._is_enabled():
+            return None
+        mistral = self._mistral()
+        if mistral is None:
+            return None
+        return self._resolve_auth_telemetry(mistral)
+
+    def has_oidc_credential(self) -> bool:
+        """Whether telemetry is active and currently backed by an OIDC credential."""
+        auth = self.current_auth_telemetry()
+        return auth is not None and auth.auth_mechanism == "oidc"
+
+    def _resolve_auth_telemetry(
+        self, mistral: MistralCredentials
+    ) -> AuthTelemetry | None:
+        if not isinstance(mistral.credentials, AuthTelemetryProvider):
+            return None
+        try:
+            return mistral.credentials.auth_telemetry()
+        except Exception:
+            return None
+
     @property
     def client(self) -> VibeAsyncHTTPClient:
         if self._client is None:
@@ -334,7 +399,9 @@ class TelemetryClient:
             return None
         return self._user_plan_getter()
 
-    def build_client_event_metadata(self) -> dict[str, Any]:
+    def build_client_event_metadata(
+        self, *, auth_telemetry: AuthTelemetry | None = None
+    ) -> dict[str, Any]:
         experiment_assignments = (
             self._experiments_getter() if self._experiments_getter is not None else None
         )
@@ -358,6 +425,17 @@ class TelemetryClient:
                 else None
             ),
             harness_backend=self._harness_backend,
+            auth_mechanism=(
+                auth_telemetry.auth_mechanism if auth_telemetry is not None else None
+            ),
+            auth_mechanism_source=(
+                auth_telemetry.auth_mechanism_source
+                if auth_telemetry is not None
+                else None
+            ),
+            credential_source=(
+                auth_telemetry.credential_source if auth_telemetry is not None else None
+            ),
         )
 
     def send_telemetry_event(
@@ -375,7 +453,10 @@ class TelemetryClient:
         credentials = mistral.credentials
         telemetry_url = self._get_telemetry_url(mistral.provider.api_base)
         user_agent = get_user_agent(mistral.provider.backend)
-        properties = self.build_client_event_metadata() | properties
+        auth_telemetry = self._resolve_auth_telemetry(mistral)
+        properties = (
+            self.build_client_event_metadata(auth_telemetry=auth_telemetry) | properties
+        )
         logger.debug(
             "telemetry event=%s properties=%s correlation_id=%s",
             event_name,
@@ -696,8 +777,15 @@ class TelemetryClient:
         }
         self.send_telemetry_event("vibe.tool_call.detected", payload)
 
-    def send_ready(self, *, init_duration_ms: int) -> None:
-        payload = {"init_duration_ms": init_duration_ms}
+    def send_ready(
+        self,
+        *,
+        init_duration_ms: int,
+        startup_properties: dict[str, int | str] | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {"init_duration_ms": init_duration_ms}
+        if startup_properties:
+            payload.update(startup_properties)
         self.send_telemetry_event("vibe.ready", payload)
 
     def send_user_rating_feedback(self, rating: int, model: str) -> None:

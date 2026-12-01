@@ -8,6 +8,7 @@ use ratatui::Frame;
 
 use crate::app::App;
 use crate::hints;
+use crate::mouse::{self, MouseTarget};
 use crate::setup::wizard::OnboardingState;
 use crate::ui::{hint_line, scrollbar, theme};
 
@@ -43,7 +44,12 @@ fn text_color() -> ratatui::style::Color {
     }
 }
 
-pub(super) fn draw(app: &mut App, wizard: &mut OnboardingState, f: &mut Frame, area: Rect) {
+pub(super) fn draw(
+    app: &mut App,
+    wizard: &mut OnboardingState,
+    f: &mut Frame,
+    area: Rect,
+) -> Option<Rect> {
     // Paint-time hit targets are rebuilt every frame.
     wizard.theme_rows.clear();
     let opts = crate::theme_picker::options();
@@ -69,7 +75,7 @@ pub(super) fn draw(app: &mut App, wizard: &mut OnboardingState, f: &mut Frame, a
         } else {
             super::draw_too_small(f, area);
         }
-        return;
+        return None;
     }
     let preview = preview_pane(area.width, area.height.saturating_sub(17).max(7));
     // The preview may not push the stack past the screen: the fixed rows
@@ -89,7 +95,7 @@ pub(super) fn draw(app: &mut App, wizard: &mut OnboardingState, f: &mut Frame, a
     .split(area);
     draw_title(f, area, chunks[1].y);
     draw_list(app, wizard, f, chunks[3], selected, &opts);
-    draw_preview(app, wizard, f, chunks[5], preview);
+    Some(draw_preview(app, wizard, f, chunks[5], preview))
 }
 
 /// The screen's title, centered on `y`.
@@ -142,11 +148,8 @@ fn draw_list(
     draw_navigation_hints(f, list_x, list_w, selected_y + 1);
     draw_neighboring_themes(app, wizard, f, list_area, list_x, list_w, selected, opts);
     // The whole list wheel-navigates and click-selects through one region.
-    crate::mouse::register_region(
-        app,
-        Rect::new(list_x, list_area.y, list_w, list_area.height),
-        crate::mouse::MouseTarget::OnboardingThemeList,
-    );
+    let list_rect = Rect::new(list_x, list_area.y, list_w, list_area.height);
+    mouse::register_region(app, list_rect, MouseTarget::OnboardingThemeList);
 }
 
 /// Whether the pointer currently sits inside `rect` (hover highlight).
@@ -247,52 +250,46 @@ fn draw_preview(
     f: &mut Frame,
     area: Rect,
     preview: Preview,
-) {
+) -> Rect {
     let (pane_h, content_w, lines) = preview;
     // The chunk shrinks with the screen; a pane taller than it would hand
     // the widgets a rect outside the buffer.
     let pane_h = pane_h.min(area.height);
     let width = 70u16.min(area.width);
     let x = area.x + (area.width.saturating_sub(width)) / 2;
-    f.render_widget(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(theme::border_style())
-            .title(Line::styled(
-                " Preview ",
-                theme::text(theme::popup_border()),
-            ))
-            .title_alignment(Alignment::Center),
-        Rect::new(x, area.y, width, pane_h),
-    );
+    let box_rect = Rect::new(x, area.y, width, pane_h);
+    let title = Line::styled(" Preview ", theme::text(theme::popup_border()));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme::border_style())
+        .title(title)
+        .title_alignment(Alignment::Center);
+    f.render_widget(block, box_rect);
     let window = pane_h.saturating_sub(2);
     let doc = lines.len().min(u16::MAX as usize) as u16;
     // A drag writes its live position through the shared scrollbar capture
     // (the wizard state is not app-owned); it lands in `preview_scroll` on
     // the next mouse event, so the release keeps the position.
-    let position = crate::mouse::drag_scroll(app, crate::mouse::MouseTarget::OnboardingPreview)
+    let position = mouse::drag_scroll(app, MouseTarget::OnboardingPreview)
         .unwrap_or(wizard.preview_scroll)
         .min(doc.saturating_sub(window) as usize) as u16;
-    f.render_widget(
-        Paragraph::new(lines).scroll((position, 0)),
-        Rect::new(x + 2, area.y + 1, content_w, window),
-    );
+    let content = Rect::new(x + 2, area.y + 1, content_w, window);
+    f.render_widget(Paragraph::new(lines).scroll((position, 0)), content);
     // The content rect owns wheel scrolling; the gutter owns the drag.
-    crate::mouse::register_region(
-        app,
-        Rect::new(x + 1, area.y + 1, width.saturating_sub(2), window),
-        crate::mouse::MouseTarget::OnboardingPreview,
-    );
+    let inner = Rect::new(x + 1, area.y + 1, width.saturating_sub(2), window);
+    mouse::register_region(app, inner, MouseTarget::OnboardingPreview);
     if doc > window && width > 4 {
         let gutter = Rect::new(x + width.saturating_sub(3), area.y + 1, 2, window);
+        let (doc, win, pos) = (doc as usize, window as usize, position as usize);
         scrollbar::draw_large(
             app,
             f,
-            crate::mouse::MouseTarget::OnboardingPreview,
+            MouseTarget::OnboardingPreview,
             gutter,
-            doc as usize,
-            window as usize,
-            position as usize,
+            doc,
+            win,
+            pos,
         );
     }
+    box_rect
 }

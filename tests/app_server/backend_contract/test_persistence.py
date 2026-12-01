@@ -705,6 +705,31 @@ async def test_a_bounded_read_pages_back_to_the_first_entry(
 
 
 @pytest.mark.asyncio
+async def test_a_read_with_null_history_gets_the_latest_entry(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[[str], httpx.Response],
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_session: AppServerSession,
+) -> None:
+    await _answer_three_times(
+        backend_contract_session,
+        backend_contract_mistral_api,
+        backend_contract_mistral_response,
+    )
+    session_id = backend_contract_session.session_id
+
+    latest = await _read_state(backend_contract_connection, session_id, 1)
+    read = SessionReadResponse.model_validate(
+        await backend_contract_connection.client.request(
+            "session/read", SessionReadParams(session_id=session_id, history=None)
+        )
+    )
+
+    assert len(latest.state.history or []) == 1
+    assert read.state.history == latest.state.history
+
+
+@pytest.mark.asyncio
 async def test_a_stored_session_preview_pages_back_to_the_first_entry(
     backend_contract_mistral_api: respx.Route,
     backend_contract_mistral_response: Callable[[str], httpx.Response],
@@ -784,3 +809,80 @@ async def test_a_bounded_resume_pages_back_to_the_first_entry(
 
     assert response.state.history_before_cursor is not None
     assert paged == [entry.id for entry in full.state.history or []]
+
+
+def _write_file_call(target: Path, index: int) -> dict[str, Any]:
+    return {
+        "id": f"call_write_{index}",
+        "index": 0,
+        "function": {
+            "name": "write_file",
+            "arguments": json.dumps({"path": str(target), "content": f"v{index}"}),
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_bounded_read_and_resume_count_a_tool_as_one_entry(
+    backend_contract_persistent_config: None,
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+    tmp_path: Path,
+) -> None:
+    """A page's limit counts the client's entries, a tool's call and result as one."""
+    target = tmp_path / "notes.txt"
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            response
+            for index in range(3)
+            for response in (
+                backend_contract_mistral_response(
+                    "", tool_calls=[_write_file_call(target, index)]
+                ),
+                backend_contract_mistral_response(f"wrote {index}"),
+            )
+        ]
+    )
+    options = SessionOptions(cwd=str(tmp_path), auto_approve=True)
+    writer = await connect_backend_contract_host(
+        session_options=options,
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    try:
+        session = await writer.host.open_session()
+        try:
+            for index in range(3):
+                _ = [event async for event in session.act(f"write {index}")]
+            session_id = session.session_id
+        finally:
+            await session.close()
+    finally:
+        await writer.host.close()
+    resumed = await connect_backend_contract_host(
+        session_options=options,
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    try:
+        response = SessionResumeResponse.model_validate(
+            await resumed.client.request(
+                "session/resume",
+                SessionResumeParams(session_id=session_id, history_limit=5),
+            )
+        )
+        full = await _read_state(resumed, session_id, 500)
+        every = [entry.id for entry in full.state.history or []]
+        bounded = {
+            limit: await _read_state(resumed, session_id, limit)
+            for limit in range(1, len(every) + 1)
+        }
+    finally:
+        await resumed.host.close()
+
+    assert len(every) > 5
+    assert [entry.id for entry in response.state.history or []] == every[-5:]
+    for limit, read in bounded.items():
+        assert [entry.id for entry in read.state.history or []] == every[-limit:]
+        assert (read.state.history_before_cursor is None) == (limit == len(every))

@@ -11,7 +11,7 @@ use vibe_rs::sessions_page::row::Session;
 use vibe_rs::sessions_page::{self, keys, preview, Trigger};
 use vibe_rs::ui_event::UiEvent;
 
-use crate::support::stub;
+use crate::support::{message, session_state, stub};
 
 fn session(id: &str, activity: u64) -> Session {
     Session {
@@ -26,18 +26,7 @@ fn session(id: &str, activity: u64) -> Session {
 }
 
 fn state(id: &str, text: &str) -> PublicSessionState {
-    serde_json::from_value(json!({
-        "eventId": 1,
-        "session": { "id": id },
-        "history": [{
-            "id": format!("{id}-reply"),
-            "type": "message",
-            "role": "assistant",
-            "generationStatus": "completed",
-            "content": [{ "type": "text", "text": text }],
-        }],
-    }))
-    .expect("state")
+    session_state(id, vec![message(&format!("{id}-reply"), "assistant", text)])
 }
 
 fn page(count: u64) -> (App, mpsc::Receiver<UiEvent>) {
@@ -310,12 +299,7 @@ async fn a_click_clearing_a_selection_folds_only_on_a_header() {
             "state": { "status": "completed", "outputText": "private body" },
         })
     };
-    let state = serde_json::from_value(json!({
-        "eventId": 1,
-        "session": { "id": "s0" },
-        "history": [skill("skill-1"), skill("skill-2")],
-    }))
-    .expect("state");
+    let state = session_state("s0", vec![skill("skill-1"), skill("skill-2")]);
     preview::store(&mut app, "s0".into(), 100, Some(&state));
     render_at(&mut app, 120);
     let opened = app.sessions_page.preview.view.entries[0].0;
@@ -388,7 +372,7 @@ async fn closing_or_opening_drops_the_settling_preview_read() {
 
     let (mut app, _rx) = page(3);
     press(&mut app, KeyCode::Down);
-    sessions_page::close(&mut app);
+    sessions_page::close(&mut app, &stub());
     assert!(app.sessions_page.preview.at.is_none());
     sessions_page::read_preview(&mut app, &stub());
     assert!(app.sessions_page.preview.inflight().is_empty());

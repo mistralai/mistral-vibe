@@ -42,6 +42,7 @@ from vibe.setup.auth.api_key_persistence import (
 from vibe.setup.auth.whoami import (
     NO_PLAN_DATA,
     AccountGateway,
+    AccountGatewayForbidden,
     AccountGatewayUnauthorized,
     AccountGatewayUnavailable,
     HttpAccountGateway,
@@ -59,6 +60,7 @@ from vibe.setup.auth.whoami import (
 __all__ = [
     "AccountController",
     "AccountGateway",
+    "AccountGatewayForbidden",
     "AccountGatewayUnauthorized",
     "AccountGatewayUnavailable",
     "AccountHost",
@@ -335,6 +337,12 @@ class AccountController:
             result = await self._gateway.read(
                 base_url=console_base_url, credentials=mistral.credentials
             )
+        except AccountGatewayForbidden:
+            # HTTP 403 refuses the account/plan/RBAC request, not the
+            # credential itself: keep the cached whoami intact and do not
+            # prompt the user to re-authenticate.
+            logger.warning("Account lookup refused with HTTP 403")
+            return None, AccountView(status=AccountStatus.UNAVAILABLE)
         except AccountGatewayUnauthorized:
             # The credential was rejected: drop any cached plan so telemetry
             # reports null ("lookup failed"), not a stale cached plan for the TTL.

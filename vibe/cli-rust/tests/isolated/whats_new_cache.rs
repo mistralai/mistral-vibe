@@ -1,11 +1,6 @@
 //! The what's-new gate over the shared `[update_cache]` section.
 
-use std::sync::Mutex;
-
 use vibe_rs::utils::whats_new_cache;
-
-/// Guards VIBE_HOME, which is process-global across this binary's tests.
-static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 struct TempHome(std::path::PathBuf);
 
@@ -33,9 +28,6 @@ impl Drop for TempHome {
 
 #[test]
 fn no_cache_shows_nothing_and_stamps_nothing() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("missing");
 
     assert!(!whats_new_cache::should_show("1.2.3"));
@@ -53,9 +45,6 @@ fn no_cache_shows_nothing_and_stamps_nothing() {
 
 #[test]
 fn a_cache_shows_until_the_version_is_marked_seen() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("seen");
     std::fs::write(
         home.0.join("cache.toml"),
@@ -83,9 +72,6 @@ fn a_cache_shows_until_the_version_is_marked_seen() {
 
 #[test]
 fn a_legacy_whats_new_seen_version_keeps_the_gate_closed() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("legacy-seen");
 
     // A check seeded the shared section but the seen version only exists in
@@ -108,9 +94,6 @@ fn a_legacy_whats_new_seen_version_keeps_the_gate_closed() {
 
 #[test]
 fn marking_seen_without_a_cache_creates_one() {
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = TempHome::new("create");
 
     whats_new_cache::mark_seen("1.2.3");

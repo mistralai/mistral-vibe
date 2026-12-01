@@ -1,26 +1,15 @@
 //! `vibe -p` against a scripted app-server: denied tool calls, answerless runs and bad agents.
 
-use std::io::{BufRead, Write};
+use std::io::BufRead;
 use std::process::Command;
 
+use crate::common::entries::assistant;
+use crate::common::self_exec::{notify, reply, self_launch, send};
 use serde_json::{json, Value};
 
 const DENIAL: &str =
     "Tool call denied: file_system.bash (needs approval, which a headless run cannot give)";
 const NO_ANSWER: &str = "The agent finished without an answer.";
-
-fn send(frame: Value) {
-    println!("{frame}");
-    std::io::stdout().flush().unwrap();
-}
-
-fn reply(id: &Value, result: Value) {
-    send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
-}
-
-fn notify(method: &str, params: Value) {
-    send(json!({"jsonrpc": "2.0", "method": method, "params": params}));
-}
 
 fn denied_call(turn_id: &str) -> Value {
     json!({
@@ -86,10 +75,7 @@ fn fake_server_denies_a_tool_call() {
                     // An earlier run's denial: that run reported it.
                     denied_call("turn-0"),
                     denied_call("turn-1"),
-                    {
-                        "id": "answer-1", "type": "message", "role": "assistant", "turnId": "turn-1",
-                        "generationStatus": "completed", "content": [{"type": "text", "text": " "}],
-                    },
+                    assistant("answer-1", " ").turn("turn-1").completed().json(),
                 ]}),
             ),
             "session/subagents/wait" => reply(id, json!({"settled": true, "running": []})),
@@ -109,14 +95,8 @@ struct Run {
 
 fn run(scenario: &str, args: &[&str]) -> Run {
     let dir = tempfile::tempdir().unwrap();
-    let exe = std::env::current_exe().unwrap();
-    let server = [
-        exe.to_str().unwrap(),
-        "--ignored",
-        "--exact",
-        &test_name!("fake_server_denies_a_tool_call"),
-        "--nocapture",
-    ];
+    let server = self_launch(&test_name!("fake_server_denies_a_tool_call"));
+    let server = [vec![server.program], server.args].concat();
     let output = Command::new(env!("CARGO_BIN_EXE_vibe-rs"))
         .args(["-p", "run the tests", "--output-dir"])
         .arg(dir.path().join("out"))
@@ -124,7 +104,10 @@ fn run(scenario: &str, args: &[&str]) -> Run {
         .arg(dir.path())
         .args(args)
         .env("VIBE_HOME", dir.path().join("home"))
-        .env("VIBE_APP_SERVER_CMD", shlex::try_join(server).unwrap())
+        .env(
+            "VIBE_APP_SERVER_CMD",
+            shlex::try_join(server.iter().map(String::as_str)).unwrap(),
+        )
         .env("FAKE_SCENARIO", scenario)
         .env_remove("VIBE_APP_SERVER_BIN")
         .env_remove("VIBE_CWD")

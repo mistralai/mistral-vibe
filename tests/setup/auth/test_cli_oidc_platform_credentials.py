@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from hashlib import sha256
+import threading
 import time
 from unittest.mock import AsyncMock
 
@@ -17,7 +18,7 @@ from vibe.setup.auth._cli_oidc_platform_credentials import (
     CliOidcPlatformCredentialProvider,
 )
 from vibe.setup.auth._oidc_config import OidcError
-from vibe.setup.auth._oidc_credentials import OidcTokens
+from vibe.setup.auth._oidc_credentials import OidcTokens, bump_oidc_slot_generation
 from vibe.setup.auth._oidc_tenant import (
     OidcTenant,
     OidcTenantResolver,
@@ -333,3 +334,652 @@ async def test_a_refreshed_token_refused_much_later_is_refreshed_again(tokens):
 
     assert isinstance(replacement, PlatformCredentialSnapshot)
     assert replacement.headers["Authorization"] == "Bearer refreshed-id-2"
+
+
+@pytest.mark.asyncio
+async def test_refresh_and_resolve_continue_after_rollout_flag_is_disabled(
+    monkeypatch, tokens
+):
+    """Once OIDC is bound on a connection, turning off ``VIBE_CLI_OIDC_ENABLED``
+    must not break credential resolution or token refresh.
+    """
+    provider, _ = _provider(tokens, refresh_succeeds=True)
+    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+
+    sent = await provider.resolve(API)
+    assert isinstance(sent, PlatformCredentialSnapshot)
+    assert sent.kind == "oidc_id_token"
+
+    refreshed = await provider.reject(
+        API, observed=sent.identity, reason="http_unauthorized"
+    )
+    assert isinstance(refreshed, PlatformCredentialSnapshot)
+    assert refreshed.kind == "oidc_id_token"
+    assert refreshed.headers["Authorization"] == "Bearer refreshed-id-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["logout", "account_change"])
+async def test_logout_or_account_change_during_discovery_discards_stale_snapshot(
+    monkeypatch, tokens, change
+):
+    """If logout or a new account sign-in lands while workspace discovery is in
+    flight, the old snapshot is never returned: logout requires re-auth while
+    an interactive account switch reports ``transient`` so callers retry with
+    the new session rather than showing "sign-in expired".
+    """
+    monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID")
+    started = asyncio.Event()
+    release = asyncio.Event()
+    current: list[OidcTokens | None] = [tokens.model_copy(update={"session_id": "s1"})]
+
+    async def slow_discover(
+        audience: str, id_token: str, workspace_id: str
+    ) -> OidcTenant:
+        del audience, id_token, workspace_id
+        started.set()
+        await release.wait()
+        return OidcTenant("stale-org", "stale-ws")
+
+    resolver = OidcTenantResolver(slow_discover)
+    provider = CliOidcPlatformCredentialProvider(
+        resolver,
+        id_token=lambda: (
+            current[0].id_token.get_secret_value()
+            if current[0] is not None
+            else (_ for _ in ()).throw(OidcError("signed out"))
+        ),
+        stored_tokens=lambda: current[0],
+    )
+    pending = asyncio.create_task(provider.resolve(API))
+    await asyncio.wait_for(started.wait(), 2)
+    if change == "logout":
+        current[0] = None
+    else:
+        current[0] = tokens.model_copy(
+            update={
+                "subject": "other-user",
+                "session_id": "s2",
+                "id_token": SecretStr("other-id"),
+            }
+        )
+    bump_oidc_slot_generation()
+    provider.invalidate()
+    release.set()
+
+    expected_reason = "reauthentication_required" if change == "logout" else "transient"
+    assert await asyncio.wait_for(pending, 2) == PlatformCredentialRequired(
+        reason=expected_reason
+    )
+    assert (
+        resolver.cached(
+            "https://api.mistral.ai",
+            f"{tokens.issuer}\0{tokens.client_id}\0{tokens.subject}",
+            TenantSelection(),
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_generation_bump_before_storage_clear_fences_discovery_and_401_retry(
+    monkeypatch, tokens
+):
+    """``OidcService.clear()`` bumps ``_slot_generation`` before acquiring
+    ``_lock`` and calling ``store.take()``, so storage still holds the old
+    tokens during that window. Both a completing discovery and a 401 discovery
+    retry must return ``reauthentication_required`` without returning stale
+    tokens or triggering a refresh.
+    """
+    monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID")
+    old_tokens = tokens.model_copy(update={"session_id": "s1"})
+
+    # Case 1: discovery succeeds after generation bump while storage still holds old_tokens.
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_discover(
+        audience: str, id_token: str, workspace_id: str
+    ) -> OidcTenant:
+        del audience, id_token, workspace_id
+        started.set()
+        await release.wait()
+        return OidcTenant("stale-org", "stale-ws")
+
+    provider = CliOidcPlatformCredentialProvider(
+        OidcTenantResolver(slow_discover),
+        id_token=lambda: old_tokens.id_token.get_secret_value(),
+        stored_tokens=lambda: old_tokens,
+    )
+    pending = asyncio.create_task(provider.resolve(API))
+    await asyncio.wait_for(started.wait(), 2)
+    # Storage still returns ``old_tokens`` (pre-take() window).
+    bump_oidc_slot_generation()
+    release.set()
+
+    assert await asyncio.wait_for(pending, 2) == PlatformCredentialRequired(
+        reason="reauthentication_required"
+    )
+
+    # Case 2: discovery raises 401 after generation bump while storage still holds old_tokens.
+    started_401 = asyncio.Event()
+    release_401 = asyncio.Event()
+    refresh_calls = 0
+
+    async def slow_401_discover(
+        audience: str, id_token: str, workspace_id: str
+    ) -> OidcTenant:
+        del audience, id_token, workspace_id
+        started_401.set()
+        await release_401.wait()
+        raise OidcUnauthorized("refused")
+
+    def unexpected_refresh(rejected_revision: str) -> str:
+        nonlocal refresh_calls
+        del rejected_revision
+        refresh_calls += 1
+        return "must-not-run"
+
+    provider_401 = CliOidcPlatformCredentialProvider(
+        OidcTenantResolver(slow_401_discover),
+        id_token=lambda: old_tokens.id_token.get_secret_value(),
+        refresh_id_token=unexpected_refresh,
+        stored_tokens=lambda: old_tokens,
+    )
+    pending_401 = asyncio.create_task(provider_401.resolve(API))
+    await asyncio.wait_for(started_401.wait(), 2)
+    bump_oidc_slot_generation()
+    release_401.set()
+
+    assert await asyncio.wait_for(pending_401, 2) == PlatformCredentialRequired(
+        reason="reauthentication_required"
+    )
+    assert refresh_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_benign_same_session_refresh_during_discovery_does_not_fail_snapshot(
+    monkeypatch, tokens
+):
+    """A concurrent same-session token refresh (``save_if_current``) bumps the
+    slot generation but NOT the session-invalidation generation, so an in-flight
+    ``_snapshot`` workspace discovery succeeds rather than spuriously returning
+    ``reauthentication_required``. An interactive re-login (``save()``) DOES
+    bump the session generation and still fails the stale discovery.
+    """
+    import keyring
+
+    from vibe.setup.auth._oidc_credentials import (
+        OidcCredentialStore,
+        clear_oidc_token_cache,
+    )
+
+    monkeypatch.undo()
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
+    monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID", raising=False)
+    monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
+    stored: dict[tuple[str, str], str] = {}
+    monkeypatch.setattr(keyring, "get_password", lambda s, u: stored.get((s, u)))
+    monkeypatch.setattr(
+        keyring, "set_password", lambda s, u, v: stored.__setitem__((s, u), v)
+    )
+    clear_oidc_token_cache()
+    store = OidcCredentialStore()
+    initial = tokens.model_copy(update={"session_id": "s1"})
+    await store.save(initial)
+
+    # Case 1: benign same-session refresh via save_if_current during discovery.
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_discover(
+        audience: str, id_token: str, workspace_id: str
+    ) -> OidcTenant:
+        del audience, id_token, workspace_id
+        started.set()
+        await release.wait()
+        return OidcTenant("org-1", "ws-1")
+
+    provider = CliOidcPlatformCredentialProvider(
+        OidcTenantResolver(slow_discover),
+        id_token=lambda: initial.id_token.get_secret_value(),
+        stored_tokens=lambda: initial,
+    )
+    pending = asyncio.create_task(provider.resolve(API))
+    await asyncio.wait_for(started.wait(), 2)
+
+    rotated = initial.model_copy(update={"access_token": SecretStr("rotated-access")})
+    assert await store.save_if_current(rotated, expected=initial)
+    release.set()
+
+    resolved = await asyncio.wait_for(pending, 2)
+    assert isinstance(resolved, PlatformCredentialSnapshot)
+    assert resolved.headers["x-external-organization-id"] == "org-1"
+
+    # Case 2: interactive re-login via store.save() during discovery discards
+    # the stale snapshot and returns ``transient`` (not ``reauthentication_required``)
+    # when the new session is stored, so callers retry with the new session.
+    started_relogin = asyncio.Event()
+    release_relogin = asyncio.Event()
+
+    async def slow_discover_relogin(
+        audience: str, id_token: str, workspace_id: str
+    ) -> OidcTenant:
+        del audience, id_token, workspace_id
+        started_relogin.set()
+        await release_relogin.wait()
+        return OidcTenant("org-stale", "ws-stale")
+
+    provider_relogin = CliOidcPlatformCredentialProvider(
+        OidcTenantResolver(slow_discover_relogin),
+        id_token=lambda: initial.id_token.get_secret_value(),
+        stored_tokens=lambda: store._load(),
+    )
+    pending_relogin = asyncio.create_task(provider_relogin.resolve(API))
+    await asyncio.wait_for(started_relogin.wait(), 2)
+
+    newer_login = initial.model_copy(
+        update={"session_id": "s2", "id_token": SecretStr("newer-id")}
+    )
+    await store.save(newer_login)
+    release_relogin.set()
+
+    assert await asyncio.wait_for(pending_relogin, 2) == PlatformCredentialRequired(
+        reason="transient"
+    )
+
+
+@pytest.mark.asyncio
+async def test_relogin_during_discovery_401_returns_transient_without_refreshing(
+    monkeypatch, tokens
+):
+    """If a newer interactive sign-in lands while workspace discovery is in
+    flight and the old discovery returns 401, ``_recover_unauthorized`` must
+    not refresh the superseded session and must return ``transient`` rather
+    than ``reauthentication_required``.
+    """
+    monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID")
+    old_tokens = tokens.model_copy(update={"session_id": "s1"})
+    new_tokens = tokens.model_copy(
+        update={"session_id": "s2", "id_token": SecretStr("newer-id")}
+    )
+    current: list[OidcTokens | None] = [old_tokens]
+    started = asyncio.Event()
+    release = asyncio.Event()
+    refresh_calls = 0
+
+    async def slow_401_discover(
+        audience: str, id_token: str, workspace_id: str
+    ) -> OidcTenant:
+        del audience, id_token, workspace_id
+        started.set()
+        await release.wait()
+        raise OidcUnauthorized("refused")
+
+    def unexpected_refresh(rejected_revision: str) -> str:
+        nonlocal refresh_calls
+        del rejected_revision
+        refresh_calls += 1
+        return "must-not-run"
+
+    provider = CliOidcPlatformCredentialProvider(
+        OidcTenantResolver(slow_401_discover),
+        id_token=lambda: old_tokens.id_token.get_secret_value(),
+        refresh_id_token=unexpected_refresh,
+        stored_tokens=lambda: current[0],
+    )
+    pending = asyncio.create_task(provider.resolve(API))
+    await asyncio.wait_for(started.wait(), 2)
+
+    current[0] = new_tokens
+    bump_oidc_slot_generation()
+    release.set()
+
+    assert await asyncio.wait_for(pending, 2) == PlatformCredentialRequired(
+        reason="transient"
+    )
+    assert refresh_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_concurrent_401_rejections_trigger_a_single_refresh(tokens):
+    """Concurrent 401s for the same token revision must serialize behind the
+    rejection lock and perform at most one refresh, returning the refreshed
+    token to every caller without tripping the refresh loop guard.
+    """
+    current = [tokens]
+    refresh_calls = 0
+    refresh_started = threading.Event()
+    release_refresh = threading.Event()
+
+    def slow_refresh(rejected_revision: str) -> str:
+        nonlocal refresh_calls
+        del rejected_revision
+        refresh_calls += 1
+        refresh_started.set()
+        release_refresh.wait(timeout=5.0)
+        current[0] = current[0].model_copy(
+            update={"id_token": SecretStr(f"refreshed-id-{refresh_calls}")}
+        )
+        return current[0].id_token.get_secret_value()
+
+    provider = CliOidcPlatformCredentialProvider(
+        OidcTenantResolver(AsyncMock(side_effect=AssertionError("discovery"))),
+        id_token=lambda: current[0].id_token.get_secret_value(),
+        refresh_id_token=slow_refresh,
+        stored_tokens=lambda: current[0],
+    )
+    sent = await provider.resolve(API)
+    assert isinstance(sent, PlatformCredentialSnapshot)
+
+    first = asyncio.create_task(
+        provider.reject(API, observed=sent.identity, reason="http_unauthorized")
+    )
+    await asyncio.to_thread(refresh_started.wait, 2.0)
+    assert refresh_started.is_set()
+    others = [
+        asyncio.create_task(
+            provider.reject(API, observed=sent.identity, reason="http_unauthorized")
+        )
+        for _ in range(4)
+    ]
+    await asyncio.sleep(0.02)
+    release_refresh.set()
+
+    results = await asyncio.wait_for(asyncio.gather(first, *others), 5)
+    assert refresh_calls == 1
+    assert all(isinstance(r, PlatformCredentialSnapshot) for r in results)
+    assert {
+        r.headers["Authorization"]
+        for r in results
+        if isinstance(r, PlatformCredentialSnapshot)
+    } == {"Bearer refreshed-id-1"}
+
+
+@pytest.mark.asyncio
+async def test_delayed_401_for_older_revision_after_rotation_does_not_invalidate_new_token(
+    tokens,
+):
+    """A delayed 401 naming the pre-rotation revision must never refresh again
+    or withhold the newly rotated token.
+    """
+    current = [tokens]
+    refresh_calls = 0
+
+    def refresh(rejected_revision: str) -> str:
+        nonlocal refresh_calls
+        del rejected_revision
+        refresh_calls += 1
+        current[0] = current[0].model_copy(
+            update={"id_token": SecretStr(f"refreshed-id-{refresh_calls}")}
+        )
+        return current[0].id_token.get_secret_value()
+
+    provider = CliOidcPlatformCredentialProvider(
+        OidcTenantResolver(AsyncMock(side_effect=AssertionError("discovery"))),
+        id_token=lambda: current[0].id_token.get_secret_value(),
+        refresh_id_token=refresh,
+        stored_tokens=lambda: current[0],
+    )
+    old = await provider.resolve(API)
+    assert isinstance(old, PlatformCredentialSnapshot)
+
+    # First 401 rotates to refreshed-id-1.
+    refreshed = await provider.reject(
+        API, observed=old.identity, reason="http_unauthorized"
+    )
+    assert isinstance(refreshed, PlatformCredentialSnapshot)
+    assert refresh_calls == 1
+
+    # A late 401 still naming ``old`` arrives after rotation.
+    late = await provider.reject(API, observed=old.identity, reason="http_unauthorized")
+    assert late == refreshed
+    assert refresh_calls == 1
+    assert await provider.resolve(API) == refreshed
+
+
+@pytest.mark.asyncio
+async def test_unauthorized_after_refresh_stops_sending_across_all_targets(tokens):
+    """When a refreshed token is refused with 401 on endpoint A, endpoint B must
+    also receive ``unauthorized_after_refresh`` instead of sending the refused
+    token or triggering another refresh.
+    """
+    chat = PlatformCredentialTarget(base_url="https://chat.mistral.ai")
+    console = PlatformCredentialTarget(base_url="https://console.mistral.ai")
+    provider, current = _provider(tokens, refresh_succeeds=True)
+
+    sent = await provider.resolve(API)
+    assert isinstance(sent, PlatformCredentialSnapshot)
+    refreshed = await provider.reject(
+        API, observed=sent.identity, reason="http_unauthorized"
+    )
+    assert isinstance(refreshed, PlatformCredentialSnapshot)
+
+    # Endpoint A rejects the refreshed token.
+    refused = await provider.reject(
+        API, observed=refreshed.identity, reason="http_unauthorized"
+    )
+    expected = PlatformCredentialRequired(
+        reason="unauthorized_after_refresh", observed_revision=refreshed.revision
+    )
+    assert refused == expected
+
+    # Endpoints B and C also refuse to send the token and never trigger another refresh.
+    assert await provider.resolve(chat) == expected
+    assert await provider.resolve(console) == expected
+    assert (
+        await provider.reject(
+            chat, observed=refreshed.identity, reason="http_unauthorized"
+        )
+        == expected
+    )
+    assert current[0].id_token.get_secret_value() == "refreshed-id-1"
+
+
+@pytest.mark.asyncio
+async def test_stale_401_does_not_reset_unauthorized_after_refresh_guard(tokens):
+    """If the refreshed token has already been refused (``unauthorized_after_refresh``),
+    a late 401 for the pre-refresh revision must not trigger another refresh or
+    clear the loop guard.
+    """
+    provider, current = _provider(tokens, refresh_succeeds=True)
+    old = await provider.resolve(API)
+    assert isinstance(old, PlatformCredentialSnapshot)
+
+    refreshed = await provider.reject(
+        API, observed=old.identity, reason="http_unauthorized"
+    )
+    assert isinstance(refreshed, PlatformCredentialSnapshot)
+
+    refused = await provider.reject(
+        API, observed=refreshed.identity, reason="http_unauthorized"
+    )
+    expected = PlatformCredentialRequired(
+        reason="unauthorized_after_refresh", observed_revision=refreshed.revision
+    )
+    assert refused == expected
+
+    # Late 401 for the older revision must keep the refused-after-refresh state.
+    late = await provider.reject(API, observed=old.identity, reason="http_unauthorized")
+    assert late == expected
+    assert await provider.resolve(API) == expected
+    assert current[0].id_token.get_secret_value() == "refreshed-id-1"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_401s_on_refreshed_token_never_trigger_second_refresh(tokens):
+    """Concurrent 401s for the refreshed token must all see
+    ``unauthorized_after_refresh`` and never start a second refresh.
+    """
+    provider, current = _provider(tokens, refresh_succeeds=True)
+    old = await provider.resolve(API)
+    assert isinstance(old, PlatformCredentialSnapshot)
+    refreshed = await provider.reject(
+        API, observed=old.identity, reason="http_unauthorized"
+    )
+    assert isinstance(refreshed, PlatformCredentialSnapshot)
+
+    results = await asyncio.gather(
+        *(
+            provider.reject(
+                API, observed=refreshed.identity, reason="http_unauthorized"
+            )
+            for _ in range(5)
+        )
+    )
+    expected = PlatformCredentialRequired(
+        reason="unauthorized_after_refresh", observed_revision=refreshed.revision
+    )
+    assert results == [expected] * 5
+    assert current[0].id_token.get_secret_value() == "refreshed-id-1"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_401s_trigger_single_refresh_when_refresh_fails(tokens):
+    """When N concurrent 401s arrive for the same revision and refresh fails
+    with ``OidcError``, queued callers must see the withheld ``rejected``
+    result directly without re-calling ``_refresh()``.
+    """
+    refresh_calls = 0
+    refresh_started = threading.Event()
+    release_refresh = threading.Event()
+
+    def failing_refresh(rejected_revision: str) -> str:
+        nonlocal refresh_calls
+        del rejected_revision
+        refresh_calls += 1
+        refresh_started.set()
+        release_refresh.wait(timeout=5.0)
+        raise OidcError("OIDC re-login required: refresh token revoked")
+
+    provider = CliOidcPlatformCredentialProvider(
+        OidcTenantResolver(AsyncMock(side_effect=AssertionError("discovery"))),
+        id_token=lambda: tokens.id_token.get_secret_value(),
+        refresh_id_token=failing_refresh,
+        stored_tokens=lambda: tokens,
+    )
+    sent = await provider.resolve(API)
+    assert isinstance(sent, PlatformCredentialSnapshot)
+
+    first = asyncio.create_task(
+        provider.reject(API, observed=sent.identity, reason="http_unauthorized")
+    )
+    await asyncio.to_thread(refresh_started.wait, 2.0)
+    assert refresh_started.is_set()
+    others = [
+        asyncio.create_task(
+            provider.reject(API, observed=sent.identity, reason="http_unauthorized")
+        )
+        for _ in range(4)
+    ]
+    await asyncio.sleep(0.02)
+    release_refresh.set()
+
+    results = await asyncio.wait_for(asyncio.gather(first, *others), 5)
+    expected = PlatformCredentialRequired(
+        reason="rejected", observed_revision=sent.revision
+    )
+    assert results == [expected] * 5
+    assert refresh_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_session_generation_advance_clears_stale_withholding_without_invalidate(
+    tokens, monkeypatch
+):
+    """Standalone ``CliOidcPlatformCredentialProvider`` instances auto-clear
+    stale ``_withheld``, ``_withheld_after_refresh``, ``_refreshed``, and cached
+    tenants when ``oidc_session_generation()`` advances (e.g. logout/re-login).
+    """
+    monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
+    discoveries = 0
+
+    async def discover(_audience: str, _token: str, selection: TenantSelection):
+        nonlocal discoveries
+        discoveries += 1
+        return OidcTenant(
+            organization_id=f"org-{discoveries}", workspace_id=f"ws-{discoveries}"
+        )
+
+    provider, _ = _provider(
+        tokens, refresh_succeeds=True, discover=AsyncMock(side_effect=discover)
+    )
+    old = await provider.resolve(API)
+    assert isinstance(old, PlatformCredentialSnapshot)
+    assert old.headers["x-external-organization-id"] == "org-1"
+    refreshed = await provider.reject(
+        API, observed=old.identity, reason="http_unauthorized"
+    )
+    assert isinstance(refreshed, PlatformCredentialSnapshot)
+    refused = await provider.reject(
+        API, observed=refreshed.identity, reason="http_unauthorized"
+    )
+    assert refused == PlatformCredentialRequired(
+        reason="unauthorized_after_refresh", observed_revision=refreshed.revision
+    )
+    assert await provider.resolve(API) == refused
+
+    # Advance session generation without explicitly calling provider.invalidate().
+    bump_oidc_slot_generation()
+
+    resolved = await provider.resolve(API)
+    assert isinstance(resolved, PlatformCredentialSnapshot)
+    assert resolved.revision == refreshed.revision
+    assert resolved.headers["x-external-organization-id"] == "org-2"
+    assert discoveries == 2
+
+
+@pytest.mark.asyncio
+async def test_session_generation_sync_only_invalidates_cli_users_tenant_on_shared_resolver(
+    tokens, monkeypatch
+):
+    """Advancing ``oidc_session_generation()`` on a CLI provider sharing an
+    ``OidcTenantResolver`` with another connection (e.g. Desktop) must
+    invalidate only the CLI user's cached tenant, leaving unrelated users'
+    cached tenants untouched.
+    """
+    monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
+    monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID", raising=False)
+    discover = AsyncMock(
+        side_effect=[
+            OidcTenant("desktop-org", "desktop-ws"),
+            OidcTenant("cli-org-1", "cli-ws-1"),
+            OidcTenant("cli-org-2", "cli-ws-2"),
+        ]
+    )
+    shared_tenants = OidcTenantResolver(discover)
+    desktop_principal = "https://auth.mistral.ai\0desktop\0desktop-user"
+    cli_principal = f"{tokens.issuer}\0{tokens.client_id}\0{tokens.subject}"
+
+    # Populate an unrelated Desktop user's tenant in the shared resolver.
+    await shared_tenants.resolve(
+        "https://api.mistral.ai", desktop_principal, "desktop-token", TenantSelection()
+    )
+    assert shared_tenants.cached(
+        "https://api.mistral.ai", desktop_principal, TenantSelection()
+    ) == OidcTenant("desktop-org", "desktop-ws")
+
+    provider = CliOidcPlatformCredentialProvider(
+        shared_tenants,
+        id_token=lambda: tokens.id_token.get_secret_value(),
+        stored_tokens=lambda: tokens,
+    )
+    first = await provider.resolve(API)
+    assert isinstance(first, PlatformCredentialSnapshot)
+    assert first.headers["x-external-organization-id"] == "cli-org-1"
+
+    # CLI session generation advances (e.g. CLI logout/re-login).
+    bump_oidc_slot_generation()
+    second = await provider.resolve(API)
+    assert isinstance(second, PlatformCredentialSnapshot)
+    assert second.headers["x-external-organization-id"] == "cli-org-2"
+
+    # CLI user's tenant was re-discovered, while Desktop user's cache stayed intact.
+    assert shared_tenants.cached(
+        "https://api.mistral.ai", desktop_principal, TenantSelection()
+    ) == OidcTenant("desktop-org", "desktop-ws")
+    assert shared_tenants.cached(
+        "https://api.mistral.ai", cli_principal, TenantSelection()
+    ) == OidcTenant("cli-org-2", "cli-ws-2")
+    assert discover.await_count == 3

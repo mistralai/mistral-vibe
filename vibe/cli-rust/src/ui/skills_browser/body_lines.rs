@@ -6,7 +6,7 @@ use crate::skills_browser::labels;
 use crate::skills_browser::model::Body;
 use crate::ui::list_cursor;
 use crate::ui::markdown;
-use crate::ui::visual_lines::{merge, wrap_indented, VisualLine};
+use crate::ui::visual_lines::{wrap_indented, VisualLine};
 use crate::utils::text::expand_tabs;
 
 /// The columns every pane line starts with.
@@ -60,20 +60,12 @@ pub(super) fn paragraph(content: &str, width: usize) -> Vec<VisualLine> {
     content
         .lines()
         .flat_map(|line| wrap_indented(&format!("  {}", expand_tabs(line)), dim, width))
-        .map(|chars| VisualLine {
-            option: None,
-            highlighted: false,
-            spans: merge(&chars),
-        })
+        .map(|chars| VisualLine::plain(&chars))
         .collect()
 }
 
 pub(super) fn blank() -> VisualLine {
-    VisualLine {
-        option: None,
-        highlighted: false,
-        spans: Vec::new(),
-    }
+    VisualLine::plain(&[])
 }
 
 #[cfg(test)]

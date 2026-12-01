@@ -2,6 +2,7 @@
 
 mod done;
 mod request;
+mod stop;
 mod unanswered;
 
 use std::sync::Arc;
@@ -28,12 +29,14 @@ pub fn is_double_escape(last: Option<UiInstant>, now: UiInstant) -> bool {
     last.is_some_and(|at| now.duration_since(at) < DOUBLE_ESC_DELAY)
 }
 
-/// The two option sets the panel walks through.
+/// The option sets the panel walks through.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Step {
     #[default]
     Action,
     Persistence,
+    /// The rewind was refused while background processes run: offer to stop them.
+    StopProcesses,
 }
 
 /// A server answer for the rewind flow, applied on the main thread.
@@ -54,7 +57,17 @@ pub enum Event {
         inplace: bool,
         state: Box<PublicSessionState>,
     },
+    /// `session/rewind` refused while the session's background processes run.
+    ProcessesRunning {
+        entry_id: String,
+        inplace: bool,
+        commands: Vec<String>,
+        message: String,
+    },
+    /// `session/rewind` failed.
     Failed(String),
+    /// `session/rewind/read` failed: the highlight stays where it was.
+    ReadFailed(String),
 }
 
 /// `/rewind`: like [`start`], but says so when there is no message to rewind to.
@@ -78,6 +91,9 @@ pub fn prev(app: &mut App, client: &Arc<Client>) {
     if matches!(app.session.status, Status::Generating { .. }) || app.session.taking_back {
         return;
     }
+    if app.rewind.sending {
+        return wait_for_the_rewind(app);
+    }
     let messages = app.view.transcript.user_messages();
     if messages.is_empty() {
         return;
@@ -94,6 +110,27 @@ pub fn prev(app: &mut App, client: &Arc<Client>) {
         Some(index) => index - 1,
     };
     select(app, client, &messages, index);
+}
+
+/// Open rewind mode on the user message `entry_id`, under `prev`'s gates.
+pub fn select_entry(app: &mut App, client: &Arc<Client>, entry_id: &str) {
+    if matches!(app.session.status, Status::Generating { .. }) || app.session.taking_back {
+        let text = "Wait for the current job to finish to rewind.";
+        return crate::ui::notice::show(app, Severity::Warning, text, 4);
+    }
+    if app.rewind.sending {
+        return wait_for_the_rewind(app);
+    }
+    let messages = app.view.transcript.user_messages();
+    if let Some(index) = messages.iter().position(|(_, id, _)| id == entry_id) {
+        select(app, client, &messages, index);
+    }
+}
+
+/// The panel stays shut until the rewind it sent answers, even after `q`: it could send that rewind again.
+fn wait_for_the_rewind(app: &mut App) {
+    let text = "Wait for the rewind to finish.";
+    crate::ui::notice::show(app, Severity::Warning, text, 4);
 }
 
 /// Move the highlight to the next user message.
@@ -118,14 +155,22 @@ pub fn quit(app: &mut App) {
     app.rewind.preview = Collapsed::default();
     app.rewind.step = Step::Action;
     app.rewind.restore_files = false;
+    app.rewind.processes.clear();
     app.rewind.list.highlight(0);
 }
 
 /// The panel owns keys while open.
 pub fn handle_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
+    // While a rewind is on its way, only `q` leaves: anything else could send another rewind.
+    if app.rewind.sending && key.code != KeyCode::Char('q') {
+        return;
+    }
     match key.code {
         // Escape backs out of the persistence step, else it walks further back.
         KeyCode::Esc if app.rewind.step == Step::Persistence => reset_to_action(app),
+        KeyCode::Esc if app.rewind.step == Step::StopProcesses => stop::back(app),
+        // The stop offer stays on the refused message: Escape backs out of it instead.
+        KeyCode::Left | KeyCode::Right if app.rewind.step == Step::StopProcesses => {}
         KeyCode::Esc | KeyCode::Left => prev(app, client),
         KeyCode::Right => next(app, client),
         KeyCode::Up | KeyCode::Char('k') => navigate(app, false),
@@ -149,6 +194,7 @@ pub fn options(app: &App) -> Vec<&'static str> {
         ],
         Step::Action => vec!["Edit message from here"],
         Step::Persistence => vec!["Keep in current session", "Fork to a new session"],
+        Step::StopProcesses => vec!["Stop them and rewind"],
     }
 }
 
@@ -172,6 +218,7 @@ fn choose(app: &mut App, client: &Arc<Client>, option: usize) {
             app.rewind.list.highlight(0);
         }
         Step::Persistence => confirm(app, client, option == 0),
+        Step::StopProcesses => stop::confirm(app, client),
     }
 }
 
@@ -190,6 +237,8 @@ fn current_index(app: &App, messages: &[(usize, String, Collapsed)]) -> Option<u
 /// Apply a server answer on the main thread.
 pub fn apply_event(app: &mut App, event: Event) {
     match event {
+        // A highlight answered late must not pull the panel off the stop offer or a rewind on its way.
+        Event::Selected { .. } if app.rewind.sending || app.rewind.step == Step::StopProcesses => {}
         Event::Selected {
             entry_index,
             entry_id,
@@ -205,7 +254,9 @@ pub fn apply_event(app: &mut App, event: Event) {
             app.view.scroll_to_entry = Some(entry_index);
         }
         // The user left the session meanwhile: its rewind must not pull it back.
-        Event::Done { old_session_id, .. } if !app.is_session(&old_session_id) => {}
+        Event::Done { old_session_id, .. } if !app.is_session(&old_session_id) => {
+            app.rewind.sending = false;
+        }
         Event::Done {
             entry_id,
             message,
@@ -213,17 +264,33 @@ pub fn apply_event(app: &mut App, event: Event) {
             old_session_id,
             inplace,
             state,
-        } => apply_done(
-            app,
-            &entry_id,
-            message,
-            restore_errors,
-            old_session_id,
+        } => {
+            app.rewind.sending = false;
+            apply_done(
+                app,
+                &entry_id,
+                message,
+                restore_errors,
+                old_session_id,
+                inplace,
+                *state,
+            );
+        }
+        Event::ProcessesRunning {
+            entry_id,
             inplace,
-            *state,
-        ),
+            commands,
+            message,
+        } => stop::ask(app, &entry_id, inplace, commands, message),
         Event::Failed(message) => {
+            app.rewind.sending = false;
             unanswered::take_back_failed(app);
+            crate::notices::inline(app, Severity::Error, &message);
+            if app.rewind.entry_id.is_none() {
+                quit(app);
+            }
+        }
+        Event::ReadFailed(message) => {
             crate::notices::inline(app, Severity::Error, &message);
             if app.rewind.entry_id.is_none() {
                 quit(app);

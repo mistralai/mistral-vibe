@@ -20,10 +20,10 @@ pub fn keyring_disabled() -> bool {
 
 #[cfg(target_os = "macos")]
 fn find_generic_password(service: &str, account: &str) -> Option<String> {
-    let output = std::process::Command::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", service, "-a", account, "-w"])
-        .output()
-        .ok()?;
+    let mut cmd = std::process::Command::new("/usr/bin/security");
+    cmd.args(["find-generic-password", "-s", service, "-a", account, "-w"]);
+    crate::child_env::strip_std_command(&mut cmd);
+    let output = cmd.output().ok()?;
     if !output.status.success() {
         return None;
     }

@@ -125,13 +125,18 @@ async def test_rejection_is_revision_aware() -> None:
         params: PlatformCredentialsResolveParams,
     ) -> PlatformCredentialsSnapshot:
         rejected_revisions.append(params.rejected_revision)
+        revision = (
+            "revision-2" if params.rejected_revision == "revision-1" else "revision-1"
+        )
         return PlatformCredentialsSnapshot(
             status="ready",
             kind="oauth_access_token",
-            token="new-access-token",
+            token="new-access-token"
+            if revision == "revision-2"
+            else "old-access-token",
             audience=params.audience,
             expires_at=2_000_000_000_000,
-            revision="revision-2",
+            revision=revision,
         )
 
     provider = ConnectionPlatformCredentialProvider(
@@ -140,6 +145,7 @@ async def test_rejection_is_revision_aware() -> None:
     target = PlatformCredentialTarget(base_url="https://api.mistral.ai/v1")
     first = await provider.resolve(target)
     assert isinstance(first, PlatformCredentialSnapshot)
+    assert first.revision == "revision-1"
 
     result = await provider.reject(
         target, observed=first.identity, reason="http_unauthorized"
@@ -147,7 +153,7 @@ async def test_rejection_is_revision_aware() -> None:
 
     assert isinstance(result, PlatformCredentialSnapshot)
     assert result.revision == "revision-2"
-    assert rejected_revisions == [None, "revision-2"]
+    assert rejected_revisions == [None, "revision-1"]
 
 
 @pytest.mark.asyncio
@@ -1490,3 +1496,941 @@ async def test_initialize_says_whether_the_app_server_took_desktop_credentials(
         assert response.platform_credentials is offered
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_desktop_invalidation_during_discovery_401_does_not_trigger_stale_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If Desktop invalidates the session (logout/account change) while
+    workspace discovery is returning HTTP 401 for an older token, the app
+    server must not issue a follow-up refresh request carrying the stale
+    revision; it must report ``reauthentication_required`` instead.
+    """
+    monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
+    monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID", raising=False)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    requests: list[PlatformCredentialsResolveParams] = []
+
+    async def discover(audience: str, id_token: str, workspace_id: str) -> OidcTenant:
+        del audience, id_token, workspace_id
+        started.set()
+        await release.wait()
+        raise OidcUnauthorized("refused")
+
+    provider = ConnectionPlatformCredentialProvider(
+        _id_token_resolver(_id_token("alice"), requests),
+        kind="oidc_id_token",
+        tenants=OidcTenantResolver(discover),
+    )
+    target = PlatformCredentialTarget("https://api.mistral.ai/v1")
+    pending = asyncio.create_task(provider.resolve(target))
+    await asyncio.wait_for(started.wait(), 2)
+    provider.invalidate()
+    release.set()
+
+    assert await asyncio.wait_for(pending, 2) == PlatformCredentialRequired(
+        reason="reauthentication_required"
+    )
+    # Only the initial resolve was sent to Desktop; no follow-up rejected_revision call.
+    assert [request.rejected_revision for request in requests] == [None]
+    assert provider.cached_principal() is None
+
+
+@pytest.mark.asyncio
+async def test_desktop_invalidation_discards_concurrent_discoveries_for_multiple_users(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When two resolutions for different users are both in workspace discovery
+    and Desktop invalidates, neither stale user's tenant is cached or committed.
+    """
+    monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
+    monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID", raising=False)
+    started_alice = asyncio.Event()
+    started_bob = asyncio.Event()
+    release = asyncio.Event()
+    tokens_iter = iter([_id_token("alice"), _id_token("bob")])
+
+    async def resolve(
+        params: PlatformCredentialsResolveParams,
+    ) -> PlatformCredentialsSnapshot:
+        tok = next(tokens_iter)
+        return PlatformCredentialsSnapshot(
+            status="ready",
+            kind="oidc_id_token",
+            token=tok,
+            audience=params.audience,
+            expires_at=2_000_000_000_000,
+            revision=f"rev-{tok[-8:]}",
+        )
+
+    async def discover(audience: str, id_token: str, workspace_id: str) -> OidcTenant:
+        del audience, workspace_id
+        if id_token == _id_token("alice"):
+            started_alice.set()
+        else:
+            started_bob.set()
+        await release.wait()
+        return OidcTenant("stale-org", "stale-ws")
+
+    tenants = OidcTenantResolver(discover)
+    provider = ConnectionPlatformCredentialProvider(
+        resolve, kind="oidc_id_token", tenants=tenants
+    )
+    target = PlatformCredentialTarget("https://api.mistral.ai/v1")
+    first = asyncio.create_task(provider.resolve(target))
+    await asyncio.wait_for(started_alice.wait(), 2)
+    second = asyncio.create_task(provider.resolve(target))
+    await asyncio.wait_for(started_bob.wait(), 2)
+
+    provider.invalidate()
+    release.set()
+
+    results = await asyncio.wait_for(asyncio.gather(first, second), 2)
+    assert results == [
+        PlatformCredentialRequired(reason="reauthentication_required"),
+        PlatformCredentialRequired(reason="reauthentication_required"),
+    ]
+    assert provider.cached_principal() is None
+    from vibe.setup.auth._oidc_tenant import TenantSelection
+
+    for subject in ("alice", "bob"):
+        assert (
+            tenants.cached(
+                "https://api.mistral.ai",
+                f"https://auth.mistral.ai\0desktop\0{subject}",
+                TenantSelection(),
+            )
+            is None
+        )
+
+
+@pytest.mark.asyncio
+async def test_desktop_invalidation_clears_same_user_when_one_of_two_discoveries_finishes_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two concurrent discoveries for the same user (different workspace
+    selections): the first fails and exits its ``finally`` block before
+    ``invalidate()`` fires while the second is still in flight. Because
+    ``_discovery_users`` is reference-counted, ``invalidate()`` still sees the
+    in-flight user and drops its stale tenant cache entry.
+    """
+    from vibe.setup.auth._oidc_tenant import TenantSelection
+
+    monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
+    monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID", raising=False)
+    first_started = asyncio.Event()
+    second_started = asyncio.Event()
+    release_first = asyncio.Event()
+    release_second = asyncio.Event()
+    token = _id_token("alice")
+
+    async def discover(audience: str, id_token: str, workspace_id: str) -> OidcTenant:
+        del audience, id_token
+        if workspace_id == "ws-a":
+            first_started.set()
+            await release_first.wait()
+            raise OidcError("no access to ws-a")
+        second_started.set()
+        await release_second.wait()
+        return OidcTenant("stale-org", "ws-b")
+
+    tenants = OidcTenantResolver(discover)
+    provider = ConnectionPlatformCredentialProvider(
+        _id_token_resolver(token), kind="oidc_id_token", tenants=tenants
+    )
+    target = PlatformCredentialTarget("https://api.mistral.ai/v1")
+
+    monkeypatch.setenv("VIBE_CLI_OIDC_WORKSPACE_ID", "ws-a")
+    first = asyncio.create_task(provider.resolve(target))
+    await asyncio.wait_for(first_started.wait(), 2)
+
+    monkeypatch.setenv("VIBE_CLI_OIDC_WORKSPACE_ID", "ws-b")
+    second = asyncio.create_task(provider.resolve(target))
+    await asyncio.wait_for(second_started.wait(), 2)
+
+    # First discovery exits (failure, so ``self._user`` is never committed)
+    # while second discovery is still in flight for the same user.
+    release_first.set()
+    assert await asyncio.wait_for(first, 2) == PlatformCredentialRequired(
+        reason="reauthentication_required"
+    )
+
+    provider.invalidate()
+    release_second.set()
+    assert await asyncio.wait_for(second, 2) == PlatformCredentialRequired(
+        reason="reauthentication_required"
+    )
+    assert provider.cached_principal() is None
+    assert (
+        tenants.cached(
+            "https://api.mistral.ai",
+            "https://auth.mistral.ai\0desktop\0alice",
+            TenantSelection(workspace_id="ws-b"),
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_desktop_old_discovery_finally_does_not_decrement_post_invalidation_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Discovery #1 for user U starts -> ``invalidate()`` clears
+    ``_discovery_users`` -> Discovery #2 for U starts -> Discovery #1 finishes
+    (its ``finally`` must NOT decrement Discovery #2's entry) -> second
+    ``invalidate()`` still sees U in ``_discovery_users`` and clears its tenant
+    cache.
+    """
+    from vibe.setup.auth._oidc_tenant import TenantSelection
+
+    monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
+    monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID", raising=False)
+    first_started = asyncio.Event()
+    second_started = asyncio.Event()
+    release_first = asyncio.Event()
+    release_second = asyncio.Event()
+    token = _id_token("alice")
+
+    async def discover(audience: str, id_token: str, workspace_id: str) -> OidcTenant:
+        del audience, id_token
+        if workspace_id == "ws-1":
+            first_started.set()
+            await release_first.wait()
+            return OidcTenant("org-1", "ws-1")
+        second_started.set()
+        await release_second.wait()
+        return OidcTenant("org-2", "ws-2")
+
+    tenants = OidcTenantResolver(discover)
+    provider = ConnectionPlatformCredentialProvider(
+        _id_token_resolver(token), kind="oidc_id_token", tenants=tenants
+    )
+    target = PlatformCredentialTarget("https://api.mistral.ai/v1")
+
+    # 1. Start discovery #1 for alice.
+    monkeypatch.setenv("VIBE_CLI_OIDC_WORKSPACE_ID", "ws-1")
+    first = asyncio.create_task(provider.resolve(target))
+    await asyncio.wait_for(first_started.wait(), 2)
+
+    # 2. First invalidation clears ``_discovery_users`` and bumps generation.
+    provider.invalidate()
+
+    # 3. Start discovery #2 for alice under the new generation.
+    monkeypatch.setenv("VIBE_CLI_OIDC_WORKSPACE_ID", "ws-2")
+    second = asyncio.create_task(provider.resolve(target))
+    await asyncio.wait_for(second_started.wait(), 2)
+
+    # 4. Discovery #1 finishes: its ``finally`` must NOT pop alice's new count.
+    release_first.set()
+    assert await asyncio.wait_for(first, 2) == PlatformCredentialRequired(
+        reason="reauthentication_required"
+    )
+
+    # 5. Second invalidation must still know alice has discovery #2 in flight.
+    provider.invalidate()
+    release_second.set()
+    assert await asyncio.wait_for(second, 2) == PlatformCredentialRequired(
+        reason="reauthentication_required"
+    )
+    assert provider.cached_principal() is None
+    assert (
+        tenants.cached(
+            "https://api.mistral.ai",
+            "https://auth.mistral.ai\0desktop\0alice",
+            TenantSelection(workspace_id="ws-2"),
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_desktop_non_compliant_broker_returning_same_revision_stops_looping() -> (
+    None
+):
+    """If a buggy or racing Desktop broker returns the exact same rejected
+    revision, ``ConnectionPlatformCredentialProvider`` refuses to resend it and
+    returns a clear ``PlatformCredentialRequired`` error instead of looping.
+    """
+    requests: list[PlatformCredentialsResolveParams] = []
+    token = _id_token("alice")
+
+    async def sticky_broker(
+        params: PlatformCredentialsResolveParams,
+    ) -> PlatformCredentialsSnapshot:
+        requests.append(params)
+        return PlatformCredentialsSnapshot(
+            status="ready",
+            kind="oidc_id_token",
+            token=token,
+            audience=params.audience,
+            expires_at=2_000_000_000_000,
+            revision="stuck-revision",
+            organization_id="5dd1788a-dd1b-43f5-b95c-aeb48676a276",
+        )
+
+    provider = ConnectionPlatformCredentialProvider(
+        sticky_broker,
+        kind="oidc_id_token",
+        tenants=OidcTenantResolver(AsyncMock(side_effect=AssertionError)),
+    )
+    target = PlatformCredentialTarget("https://api.mistral.ai/v1")
+    first = await provider.resolve(target)
+    assert isinstance(first, PlatformCredentialSnapshot)
+
+    rejected = await provider.reject(
+        target, observed=first.identity, reason="http_unauthorized"
+    )
+    assert rejected == PlatformCredentialRequired(
+        reason="rejected", observed_revision="stuck-revision"
+    )
+    # Subsequent resolves must also withhold the stuck revision.
+    again = await provider.resolve(target)
+    assert again == PlatformCredentialRequired(
+        reason="rejected", observed_revision="stuck-revision"
+    )
+    # Subsequent reject for the same withheld revision does not even hit Desktop.
+    calls_before = len(requests)
+    assert await provider.reject(
+        target, observed=first.identity, reason="http_unauthorized"
+    ) == PlatformCredentialRequired(
+        reason="rejected", observed_revision="stuck-revision"
+    )
+    assert len(requests) == calls_before
+
+
+@pytest.mark.asyncio
+async def test_desktop_delayed_401_for_older_revision_does_not_invalidate_newer_token() -> (
+    None
+):
+    """A delayed 401 naming an older revision after rotation must not ask
+    Desktop to refresh the newer revision or withhold it.
+    """
+    requests: list[PlatformCredentialsResolveParams] = []
+    current_revision = ["rev-1"]
+
+    async def broker(
+        params: PlatformCredentialsResolveParams,
+    ) -> PlatformCredentialsSnapshot:
+        requests.append(params)
+        if params.rejected_revision == current_revision[0]:
+            current_revision[0] = "rev-2"
+        return PlatformCredentialsSnapshot(
+            status="ready",
+            kind="oauth_access_token",
+            token=f"token-{current_revision[0]}",
+            audience=params.audience,
+            expires_at=2_000_000_000_000,
+            revision=current_revision[0],
+        )
+
+    provider = ConnectionPlatformCredentialProvider(
+        broker, tenants=OidcTenantResolver()
+    )
+    target = PlatformCredentialTarget("https://api.mistral.ai/v1")
+    old = await provider.resolve(target)
+    assert isinstance(old, PlatformCredentialSnapshot)
+    assert old.revision == "rev-1"
+
+    # First 401 rotates rev-1 -> rev-2.
+    fresh = await provider.reject(
+        target, observed=old.identity, reason="http_unauthorized"
+    )
+    assert isinstance(fresh, PlatformCredentialSnapshot)
+    assert fresh.revision == "rev-2"
+
+    # Late 401 still naming rev-1 arrives after rotation.
+    late = await provider.reject(
+        target, observed=old.identity, reason="http_unauthorized"
+    )
+    assert isinstance(late, PlatformCredentialSnapshot)
+    assert late.revision == "rev-2"
+    # Answered from the cached latest snapshot without any extra Desktop round-trip.
+    assert [r.rejected_revision for r in requests] == [None, "rev-1"]
+
+
+@pytest.mark.asyncio
+async def test_desktop_concurrent_401s_forward_single_refresh_request() -> None:
+    """Concurrent 401s for the same Desktop revision serialize behind the
+    rejection lock so Desktop only refreshes once and queued 401s reuse the
+    refreshed snapshot without extra Desktop resolve round-trips.
+    """
+    requests: list[PlatformCredentialsResolveParams] = []
+    refresh_started = asyncio.Event()
+    release_refresh = asyncio.Event()
+    current_revision = ["rev-1"]
+
+    async def broker(
+        params: PlatformCredentialsResolveParams,
+    ) -> PlatformCredentialsSnapshot:
+        requests.append(params)
+        if params.rejected_revision == "rev-1":
+            refresh_started.set()
+            await release_refresh.wait()
+            current_revision[0] = "rev-2"
+        return PlatformCredentialsSnapshot(
+            status="ready",
+            kind="oauth_access_token",
+            token=f"token-{current_revision[0]}",
+            audience=params.audience,
+            expires_at=2_000_000_000_000,
+            revision=current_revision[0],
+        )
+
+    provider = ConnectionPlatformCredentialProvider(
+        broker, tenants=OidcTenantResolver()
+    )
+    target = PlatformCredentialTarget("https://api.mistral.ai/v1")
+    old = await provider.resolve(target)
+    assert isinstance(old, PlatformCredentialSnapshot)
+
+    first = asyncio.create_task(
+        provider.reject(target, observed=old.identity, reason="http_unauthorized")
+    )
+    await asyncio.wait_for(refresh_started.wait(), 2)
+    others = [
+        asyncio.create_task(
+            provider.reject(target, observed=old.identity, reason="http_unauthorized")
+        )
+        for _ in range(3)
+    ]
+    await asyncio.sleep(0.01)
+    release_refresh.set()
+
+    results = await asyncio.wait_for(asyncio.gather(first, *others), 5)
+    assert all(
+        isinstance(r, PlatformCredentialSnapshot) and r.revision == "rev-2"
+        for r in results
+    )
+    # Only the initial resolve and a single refresh for rev-1 hit Desktop:
+    # the 3 queued rejects reuse the cached rev-2 snapshot with zero extra RPCs.
+    assert [r.rejected_revision for r in requests] == [None, "rev-1"]
+
+
+@pytest.mark.asyncio
+async def test_desktop_discovery_401_stops_looping_if_broker_keeps_rotating() -> None:
+    """Even if a non-compliant Desktop broker keeps minting new revisions
+    instead of answering ``unauthorized_after_refresh`` during workspace
+    discovery, the app server stops after one refresh attempt.
+    """
+    requests: list[PlatformCredentialsResolveParams] = []
+    counter = 0
+
+    async def endlessly_rotating_broker(
+        params: PlatformCredentialsResolveParams,
+    ) -> PlatformCredentialsSnapshot:
+        nonlocal counter
+        requests.append(params)
+        counter += 1
+        return PlatformCredentialsSnapshot(
+            status="ready",
+            kind="oidc_id_token",
+            token=_id_token(f"user-{counter}"),
+            audience=params.audience,
+            expires_at=2_000_000_000_000,
+            revision=f"rev-{counter}",
+        )
+
+    discovery = AsyncMock(side_effect=OidcUnauthorized("refused"))
+    provider = ConnectionPlatformCredentialProvider(
+        endlessly_rotating_broker,
+        kind="oidc_id_token",
+        tenants=OidcTenantResolver(discovery),
+    )
+
+    result = await provider.resolve(
+        PlatformCredentialTarget("https://api.mistral.ai/v1")
+    )
+
+    assert result == PlatformCredentialRequired(
+        reason="unauthorized_after_refresh", observed_revision="rev-3"
+    )
+    assert discovery.await_count == 2
+    assert [r.rejected_revision for r in requests] == [None, "rev-1", "rev-2"]
+
+
+@pytest.mark.asyncio
+async def test_desktop_concurrent_401s_short_circuit_after_post_refresh_discovery_401(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When ``reject(R1)`` asks Desktop to refresh R1 -> R2 and post-refresh
+    workspace discovery returns 401 (``unauthorized_after_refresh``), queued
+    concurrent 401s for R1 must short-circuit with ``unauthorized_after_refresh``
+    instead of repeating refresh + discovery.
+    """
+    monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
+    monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID", raising=False)
+    requests: list[PlatformCredentialsResolveParams] = []
+    refresh_started = asyncio.Event()
+    release_refresh = asyncio.Event()
+    r1_token = _id_token("alice")
+    r2_token = _id_token("alice-refreshed")
+
+    async def broker(
+        params: PlatformCredentialsResolveParams,
+    ) -> PlatformCredentialsSnapshot | PlatformCredentialsUnavailable:
+        requests.append(params)
+        if params.rejected_revision is None:
+            return PlatformCredentialsSnapshot(
+                status="ready",
+                kind="oidc_id_token",
+                token=r1_token,
+                audience=params.audience,
+                expires_at=2_000_000_000_000,
+                revision="rev-1",
+            )
+        if params.rejected_revision == "rev-1":
+            refresh_started.set()
+            await release_refresh.wait()
+            return PlatformCredentialsSnapshot(
+                status="ready",
+                kind="oidc_id_token",
+                token=r2_token,
+                audience=params.audience,
+                expires_at=2_000_000_000_000,
+                revision="rev-2",
+            )
+        return PlatformCredentialsUnavailable(
+            status="unavailable", reason="unauthorized_after_refresh"
+        )
+
+    discovery_calls = 0
+
+    async def discover(audience: str, id_token: str, workspace_id: str) -> OidcTenant:
+        nonlocal discovery_calls
+        del audience, workspace_id
+        discovery_calls += 1
+        if id_token == r1_token:
+            return OidcTenant("org-1", "ws-1")
+        raise OidcUnauthorized("refreshed token rejected")
+
+    provider = ConnectionPlatformCredentialProvider(
+        broker, kind="oidc_id_token", tenants=OidcTenantResolver(discover)
+    )
+    target = PlatformCredentialTarget("https://api.mistral.ai/v1")
+    first = await provider.resolve(target)
+    assert isinstance(first, PlatformCredentialSnapshot)
+    assert first.revision == "rev-1"
+
+    # Simulate concurrent 401s on rev-1 after discovery cache is cleared/different user.
+    first_reject = asyncio.create_task(
+        provider.reject(target, observed=first.identity, reason="http_unauthorized")
+    )
+    await asyncio.wait_for(refresh_started.wait(), 2)
+    queued_rejects = [
+        asyncio.create_task(
+            provider.reject(target, observed=first.identity, reason="http_unauthorized")
+        )
+        for _ in range(3)
+    ]
+    await asyncio.sleep(0.01)
+    release_refresh.set()
+
+    results = await asyncio.wait_for(asyncio.gather(first_reject, *queued_rejects), 5)
+    assert all(
+        isinstance(r, PlatformCredentialRequired)
+        and r.reason == "unauthorized_after_refresh"
+        for r in results
+    )
+    # Only one refresh for rev-1 and one post-refresh refusal report for rev-2.
+    assert [r.rejected_revision for r in requests] == [None, "rev-1", "rev-2"]
+    assert discovery_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_desktop_unauthorized_after_refresh_latches_until_invalidate() -> None:
+    """When a non-compliant broker keeps minting new revisions instead of
+    answering ``unauthorized_after_refresh`` itself during workspace discovery,
+    the local loop guard stops subsequent ``resolve()`` calls within its
+    cooldown window, and clears on ``invalidate()`` (or after the window).
+    """
+    requests: list[PlatformCredentialsResolveParams] = []
+    counter = 0
+    now = [1_000.0]
+
+    async def endlessly_rotating_broker(
+        params: PlatformCredentialsResolveParams,
+    ) -> PlatformCredentialsSnapshot:
+        nonlocal counter
+        requests.append(params)
+        counter += 1
+        return PlatformCredentialsSnapshot(
+            status="ready",
+            kind="oidc_id_token",
+            token=_id_token(f"user-{counter}"),
+            audience=params.audience,
+            expires_at=2_000_000_000_000,
+            revision=f"rev-{counter}",
+        )
+
+    discovery_fail = True
+
+    async def discover(audience: str, id_token: str, workspace_id: str) -> OidcTenant:
+        del audience, id_token, workspace_id
+        if discovery_fail:
+            raise OidcUnauthorized("refused")
+        return OidcTenant("org-1", "ws-1")
+
+    provider = ConnectionPlatformCredentialProvider(
+        endlessly_rotating_broker,
+        kind="oidc_id_token",
+        tenants=OidcTenantResolver(discover),
+        clock=lambda: now[0],
+    )
+    target = PlatformCredentialTarget("https://api.mistral.ai/v1")
+
+    first = await provider.resolve(target)
+    assert isinstance(first, PlatformCredentialRequired)
+    assert first.reason == "unauthorized_after_refresh"
+    calls_at_latch = len(requests)
+
+    # Subsequent resolve() calls within the cooldown short-circuit locally.
+    second = await provider.resolve(target)
+    assert second == first
+    assert len(requests) == calls_at_latch
+
+    # After Desktop invalidates the session (re-login), resolution resumes cleanly.
+    discovery_fail = False
+    provider.invalidate()
+    recovered = await provider.resolve(target)
+    assert isinstance(recovered, PlatformCredentialSnapshot)
+    assert recovered.revision == "rev-4"
+
+
+@pytest.mark.asyncio
+async def test_desktop_broker_unauthorized_after_refresh_recovers_without_invalidate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When Desktop itself cleanly returns ``unauthorized_after_refresh``
+    (which does not emit ``platformCredentials/invalidated``), the app server
+    must NOT permanently wedge the session: a later ``resolve()`` still asks
+    Desktop and succeeds once Desktop recovers with a new revision ``R3``,
+    while stale ``reject(R1)`` still short-circuits via per-revision withholding.
+    """
+    monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
+    monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID", raising=False)
+    requests: list[PlatformCredentialsResolveParams] = []
+    phase = ["initial"]
+    token_r1 = _id_token("alice-1")
+    token_r2 = _id_token("alice-2")
+    token_r3 = _id_token("alice-3")
+
+    async def desktop_broker(
+        params: PlatformCredentialsResolveParams,
+    ) -> PlatformCredentialsSnapshot | PlatformCredentialsUnavailable:
+        requests.append(params)
+        if phase[0] == "recovered":
+            return PlatformCredentialsSnapshot(
+                status="ready",
+                kind="oidc_id_token",
+                token=token_r3,
+                audience=params.audience,
+                expires_at=2_000_000_000_000,
+                revision="rev-3",
+                organization_id="5dd1788a-dd1b-43f5-b95c-aeb48676a276",
+            )
+        if params.rejected_revision == "rev-2":
+            phase[0] = "cooldown"
+            return PlatformCredentialsUnavailable(
+                status="unavailable", reason="unauthorized_after_refresh"
+            )
+        if params.rejected_revision == "rev-1":
+            return PlatformCredentialsSnapshot(
+                status="ready",
+                kind="oidc_id_token",
+                token=token_r2,
+                audience=params.audience,
+                expires_at=2_000_000_000_000,
+                revision="rev-2",
+                organization_id="5dd1788a-dd1b-43f5-b95c-aeb48676a276",
+            )
+        if phase[0] == "cooldown":
+            return PlatformCredentialsUnavailable(
+                status="unavailable", reason="unauthorized_after_refresh"
+            )
+        return PlatformCredentialsSnapshot(
+            status="ready",
+            kind="oidc_id_token",
+            token=token_r1,
+            audience=params.audience,
+            expires_at=2_000_000_000_000,
+            revision="rev-1",
+            organization_id="5dd1788a-dd1b-43f5-b95c-aeb48676a276",
+        )
+
+    provider = ConnectionPlatformCredentialProvider(
+        desktop_broker,
+        kind="oidc_id_token",
+        tenants=OidcTenantResolver(AsyncMock(side_effect=AssertionError)),
+    )
+    target = PlatformCredentialTarget("https://api.mistral.ai/v1")
+
+    r1 = await provider.resolve(target)
+    assert isinstance(r1, PlatformCredentialSnapshot)
+    assert r1.revision == "rev-1"
+
+    r2 = await provider.reject(target, observed=r1.identity, reason="http_unauthorized")
+    assert isinstance(r2, PlatformCredentialSnapshot)
+    assert r2.revision == "rev-2"
+
+    # Refreshed token R2 is rejected: Desktop cleanly reports unauthorized_after_refresh.
+    refused = await provider.reject(
+        target, observed=r2.identity, reason="http_unauthorized"
+    )
+    assert refused == PlatformCredentialRequired(reason="unauthorized_after_refresh")
+
+    # During Desktop's cooldown, resolve() asks Desktop and surfaces its answer.
+    during_cooldown = await provider.resolve(target)
+    assert during_cooldown == PlatformCredentialRequired(
+        reason="unauthorized_after_refresh"
+    )
+
+    # A delayed 401 for the older R1 while R2 is withheld must never return
+    # the withheld R2 snapshot as a valid replacement.
+    calls_before_stale_r1 = len(requests)
+    assert await provider.reject(
+        target, observed=r1.identity, reason="http_unauthorized"
+    ) == PlatformCredentialRequired(
+        reason="unauthorized_after_refresh", observed_revision="rev-2"
+    )
+    assert len(requests) == calls_before_stale_r1
+
+    # Once Desktop's cooldown elapses / routine refresh mints R3 (no invalidate()),
+    # resolve() recovers cleanly instead of staying permanently wedged.
+    phase[0] = "recovered"
+    recovered = await provider.resolve(target)
+    assert isinstance(recovered, PlatformCredentialSnapshot)
+    assert recovered.revision == "rev-3"
+
+    # A stale reject for R2 (which was withheld) still short-circuits locally.
+    calls_before = len(requests)
+    assert await provider.reject(
+        target, observed=r2.identity, reason="http_unauthorized"
+    ) == PlatformCredentialRequired(
+        reason="unauthorized_after_refresh", observed_revision="rev-2"
+    )
+    assert len(requests) == calls_before
+
+
+@pytest.mark.asyncio
+async def test_desktop_multi_audience_reject_reaches_broker_for_secondary_audience() -> (
+    None
+):
+    """Resolving a primary audience after a secondary audience must not mask a
+    genuine 401 for the secondary audience's still-current revision as stale.
+    """
+    requests: list[PlatformCredentialsResolveParams] = []
+    revisions_by_audience = {
+        "https://api.mistral.ai": "aud-primary-rev-1",
+        "https://codestral.mistral.ai": "aud-secondary-rev-1",
+    }
+
+    async def broker(
+        params: PlatformCredentialsResolveParams,
+    ) -> PlatformCredentialsSnapshot:
+        requests.append(params)
+        if params.rejected_revision == revisions_by_audience[params.audience]:
+            revisions_by_audience[params.audience] = (
+                f"{revisions_by_audience[params.audience]}-refreshed"
+            )
+        revision = revisions_by_audience[params.audience]
+        return PlatformCredentialsSnapshot(
+            status="ready",
+            kind="oauth_access_token",
+            token=f"token-{revision}",
+            audience=params.audience,
+            expires_at=2_000_000_000_000,
+            revision=revision,
+        )
+
+    provider = ConnectionPlatformCredentialProvider(
+        broker, tenants=OidcTenantResolver()
+    )
+    secondary_target = PlatformCredentialTarget("https://codestral.mistral.ai/v1")
+    primary_target = PlatformCredentialTarget("https://api.mistral.ai/v1")
+
+    secondary_initial = await provider.resolve(secondary_target)
+    primary_initial = await provider.resolve(primary_target)
+    assert isinstance(secondary_initial, PlatformCredentialSnapshot)
+    assert isinstance(primary_initial, PlatformCredentialSnapshot)
+    assert secondary_initial.revision == "aud-secondary-rev-1"
+    assert primary_initial.revision == "aud-primary-rev-1"
+
+    # Secondary audience gets a genuine 401 while primary is the most recently
+    # resolved audience overall. Desktop must receive rejected_revision for the
+    # secondary audience and rotate it instead of returning the old snapshot.
+    rotated = await provider.reject(
+        secondary_target,
+        observed=secondary_initial.identity,
+        reason="http_unauthorized",
+    )
+    assert isinstance(rotated, PlatformCredentialSnapshot)
+    assert rotated.revision == "aud-secondary-rev-1-refreshed"
+    assert requests[-1].audience == "https://codestral.mistral.ai"
+    assert requests[-1].rejected_revision == "aud-secondary-rev-1"
+
+    # Primary audience's own revision is untouched and a subsequent delayed 401
+    # for secondary's superseded revision is answered from the cached snapshot.
+    calls_before_stale = len(requests)
+    stale = await provider.reject(
+        secondary_target,
+        observed=secondary_initial.identity,
+        reason="http_unauthorized",
+    )
+    assert stale == rotated
+    assert len(requests) == calls_before_stale
+
+
+@pytest.mark.asyncio
+async def test_desktop_slow_in_flight_resolve_cannot_clobber_newer_revision_on_reject() -> (
+    None
+):
+    """A slower in-flight ``resolve()`` completing with an older revision must
+    never overwrite ``_latest_snapshots_by_audience`` after a newer revision
+    was minted, so a subsequent 401 for the newer revision still reaches
+    Desktop and triggers a refresh.
+    """
+    requests: list[PlatformCredentialsResolveParams] = []
+    slow_started = asyncio.Event()
+    release_slow = asyncio.Event()
+    current_revision = ["rev-1"]
+    resolve_calls = 0
+
+    async def broker(
+        params: PlatformCredentialsResolveParams,
+    ) -> PlatformCredentialsSnapshot:
+        nonlocal resolve_calls
+        requests.append(params)
+        if params.rejected_revision == "rev-1":
+            current_revision[0] = "rev-2"
+        elif params.rejected_revision == "rev-2":
+            current_revision[0] = "rev-3"
+        elif params.rejected_revision is None:
+            resolve_calls += 1
+            if resolve_calls == 2:
+                # Stale in-flight resolve that observed rev-1 before rotation.
+                slow_started.set()
+                await release_slow.wait()
+                return PlatformCredentialsSnapshot(
+                    status="ready",
+                    kind="oauth_access_token",
+                    token="token-rev-1",
+                    audience=params.audience,
+                    expires_at=2_000_000_000_000,
+                    revision="rev-1",
+                )
+        revision = current_revision[0]
+        return PlatformCredentialsSnapshot(
+            status="ready",
+            kind="oauth_access_token",
+            token=f"token-{revision}",
+            audience=params.audience,
+            expires_at=2_000_000_000_000,
+            revision=revision,
+        )
+
+    provider = ConnectionPlatformCredentialProvider(
+        broker, tenants=OidcTenantResolver()
+    )
+    target = PlatformCredentialTarget("https://api.mistral.ai/v1")
+
+    r1 = await provider.resolve(target)
+    assert isinstance(r1, PlatformCredentialSnapshot)
+    assert r1.revision == "rev-1"
+
+    # Start a slow resolve that will eventually finish with rev-1.
+    slow_resolve = asyncio.create_task(provider.resolve(target))
+    await asyncio.wait_for(slow_started.wait(), 2)
+
+    # Rotate rev-1 -> rev-2 while slow_resolve is still in flight.
+    r2 = await provider.reject(target, observed=r1.identity, reason="http_unauthorized")
+    assert isinstance(r2, PlatformCredentialSnapshot)
+    assert r2.revision == "rev-2"
+
+    # Now let the slow resolve complete with the older rev-1.
+    release_slow.set()
+    slow_result = await asyncio.wait_for(slow_resolve, 2)
+    assert isinstance(slow_result, PlatformCredentialSnapshot)
+    assert slow_result.revision == "rev-1"
+
+    # A genuine 401 on rev-2 must reach Desktop and rotate rev-2 -> rev-3
+    # instead of being misclassified as stale against the older rev-1.
+    r3 = await provider.reject(target, observed=r2.identity, reason="http_unauthorized")
+    assert isinstance(r3, PlatformCredentialSnapshot)
+    assert r3.revision == "rev-3"
+    assert [r.rejected_revision for r in requests if r.rejected_revision] == [
+        "rev-1",
+        "rev-2",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_desktop_fast_concurrent_resolve_during_reject_does_not_drop_new_revision() -> (
+    None
+):
+    """If a plain ``resolve()`` starts while ``reject(rev-1)`` is refreshing
+    and finishes first with ``rev-1``, the refresh completing with ``rev-2``
+    must still record ``rev-2`` as latest so a subsequent 401 on ``rev-2``
+    reaches Desktop and rotates to ``rev-3``.
+    """
+    requests: list[PlatformCredentialsResolveParams] = []
+    refresh_started = asyncio.Event()
+    release_refresh = asyncio.Event()
+    current_revision = ["rev-1"]
+
+    async def broker(
+        params: PlatformCredentialsResolveParams,
+    ) -> PlatformCredentialsSnapshot:
+        requests.append(params)
+        if params.rejected_revision == "rev-1":
+            refresh_started.set()
+            await release_refresh.wait()
+            current_revision[0] = "rev-2"
+        elif params.rejected_revision == "rev-2":
+            current_revision[0] = "rev-3"
+        revision = current_revision[0]
+        return PlatformCredentialsSnapshot(
+            status="ready",
+            kind="oauth_access_token",
+            token=f"token-{revision}",
+            audience=params.audience,
+            expires_at=2_000_000_000_000,
+            revision=revision,
+        )
+
+    provider = ConnectionPlatformCredentialProvider(
+        broker, tenants=OidcTenantResolver()
+    )
+    target = PlatformCredentialTarget("https://api.mistral.ai/v1")
+
+    r1 = await provider.resolve(target)
+    assert isinstance(r1, PlatformCredentialSnapshot)
+    assert r1.revision == "rev-1"
+
+    # Start reject(rev-1) refresh, then complete a plain resolve() returning rev-1
+    # while the refresh is still in flight.
+    refresh_task = asyncio.create_task(
+        provider.reject(target, observed=r1.identity, reason="http_unauthorized")
+    )
+    await asyncio.wait_for(refresh_started.wait(), 2)
+    concurrent_r1 = await provider.resolve(target)
+    assert isinstance(concurrent_r1, PlatformCredentialSnapshot)
+    assert concurrent_r1.revision == "rev-1"
+
+    release_refresh.set()
+    r2 = await asyncio.wait_for(refresh_task, 2)
+    assert isinstance(r2, PlatformCredentialSnapshot)
+    assert r2.revision == "rev-2"
+
+    # A 401 on rev-2 must reach Desktop and rotate to rev-3, while a delayed
+    # 401 on superseded rev-1 returns the cached rev-2/rev-3 without hitting Desktop.
+    r3 = await provider.reject(target, observed=r2.identity, reason="http_unauthorized")
+    assert isinstance(r3, PlatformCredentialSnapshot)
+    assert r3.revision == "rev-3"
+    calls_before_stale = len(requests)
+    stale = await provider.reject(
+        target, observed=r1.identity, reason="http_unauthorized"
+    )
+    assert stale == r3
+    assert len(requests) == calls_before_stale

@@ -42,6 +42,23 @@ class TestSkillManagerDiscovery:
         assert "test-skill" in manager.available_skills
         assert manager.available_skills["test-skill"].description == "A test skill"
 
+    def test_a_repointed_skill_link_loads_from_its_new_target(
+        self, skills_dir: Path, tmp_path: Path
+    ) -> None:
+        first = create_skill(tmp_path / "first", "linked", "Linked skill")
+        second = create_skill(tmp_path / "second", "linked", "Linked skill")
+        link = skills_dir / "linked"
+        link.symlink_to(first, target_is_directory=True)
+        config = build_test_vibe_config(skill_paths=[skills_dir])
+        before = SkillManager(lambda: config).available_skills["linked"]
+
+        link.unlink()
+        link.symlink_to(second, target_is_directory=True)
+        after = SkillManager(lambda: config).available_skills["linked"]
+
+        assert before.skill_dir == first.resolve()
+        assert after.skill_dir == second.resolve()
+
     def test_discovers_multiple_skills(self, skills_dir: Path) -> None:
         create_skill(skills_dir, "skill-one", "First skill")
         create_skill(skills_dir, "skill-two", "Second skill")

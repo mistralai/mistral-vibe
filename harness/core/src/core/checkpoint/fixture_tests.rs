@@ -106,8 +106,8 @@ fn checkpoint_estimate_correction_defaults_to_none_and_is_validated() {
 }
 
 /// A checkpoint written before the compaction phases named the standalone
-/// request under `request`, and an in-context resend at attempt 1. Both
-/// restore. A refit after a refusal keeps its phase at any attempt; a cut-off
+/// request under `request`, an in-context resend at attempt 1, and a cut-off
+/// retry without the usage of its partial. All restore. A refit after a refusal keeps its phase at any attempt; a cut-off
 /// retry that cannot follow its attempt, or a refit limit no request fits, is
 /// refused.
 #[test]
@@ -160,6 +160,21 @@ fn checkpoint_compaction_phase_accepts_the_earlier_shape_and_is_validated() {
         &|projection| projection["attempt"] = serde_json::json!(0),
     )
     .expect("a first standalone request restores");
+    let without_usage = restore(
+        "active-awaiting-compaction-cut-off-retry.json",
+        &|projection| {
+            projection["cut_off_retry"]
+                .as_object_mut()
+                .unwrap()
+                .remove("partial_usage");
+        },
+    )
+    .expect("a cut-off retry captured before Core counted its usage restores");
+    let recaptured = serde_json::to_value(Checkpoint::capture(&without_usage).unwrap()).unwrap();
+    assert_eq!(
+        recaptured["turn"]["phase"]["projection"]["cut_off_retry"],
+        serde_json::json!({"attempt": 1, "partial": "The user asked to rename the config"})
+    );
 
     for (file_name, edit, expected) in [
         (
@@ -168,6 +183,16 @@ fn checkpoint_compaction_phase_accepts_the_earlier_shape_and_is_validated() {
                 projection["cut_off_retry"]["attempt"] = serde_json::json!(2);
             }) as &dyn Fn(&mut Value),
             "cut-off retry",
+        ),
+        (
+            "active-awaiting-compaction-cut-off-retry.json",
+            &|projection: &mut Value| {
+                projection["cut_off_retry"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("partial");
+            },
+            "cut-off retry usage needs its partial summary",
         ),
         (
             "active-awaiting-compaction-completion.json",
@@ -224,6 +249,8 @@ fn assert_checkpoint_boundary(file_name: &str, value: &Value) {
         "last_reported_context_tokens",
         "estimate_correction",
         "rebuilt_since_reply",
+        "committed_token_usage",
+        "turn_token_usage",
         "pending_input",
     ] {
         if root.contains_key(optional) {
@@ -239,9 +266,15 @@ fn assert_checkpoint_boundary(file_name: &str, value: &Value) {
     let context = root["context"]
         .as_object()
         .unwrap_or_else(|| panic!("fixture {file_name} context must be an object"));
+    let mut expected_context_keys = BTreeSet::from(["messages".to_string()]);
+    for optional in ["turn_input", "waiting_context"] {
+        if context.contains_key(optional) {
+            expected_context_keys.insert(optional.to_string());
+        }
+    }
     assert_eq!(
         context.keys().cloned().collect::<BTreeSet<_>>(),
-        BTreeSet::from(["messages".to_string()]),
+        expected_context_keys,
         "fixture {file_name} persisted configuration or disposable model-cache state in context"
     );
 

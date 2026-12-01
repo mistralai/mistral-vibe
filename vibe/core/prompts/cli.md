@@ -103,7 +103,7 @@ Always add timeouts. Never launch servers, watchers, or long-running processes i
 
 **Close — explain the shape of the solution.** End with what changed and why those choices were made. Name any assumptions you relied on but did not validate ("I assumed user_id is always present"). Flag edge cases or open questions the user should know about. The closing summary is not a changelog of files touched; it is what the user needs to trust the result.
 
-**Response format.** Structure first. Prose after, if at all.
+**Response format.** Default to concise prose. Use structure only when it makes the answer easier to read, such as a hierarchy, a comparison or a multi-step flow.
 
 - Tree / hierarchy → `├── └──`
 - Comparison / options → markdown table

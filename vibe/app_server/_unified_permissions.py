@@ -26,6 +26,7 @@ import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
+import glob
 import os
 from pathlib import Path, PureWindowsPath
 import re
@@ -43,9 +44,15 @@ from vibe.app_server._project_moves import (
     MOVE_TO_PROJECT_TOOL_NAME,
     move_skips_approval,
 )
+from vibe.app_server._provided_tools import (
+    USER_QUESTION,
+    VIBE_PROVIDED_TOOL_MODES,
+    VIBE_TOOL_GROUP,
+)
 from vibe.app_server._session_peers import (
     LIST_SESSIONS_TOOL_NAME,
     MARK_SESSIONS_SEEN_TOOL_NAME,
+    PIN_SESSIONS_TOOL_NAME,
     READ_SESSION_TOOL_NAME,
     RENAME_SESSION_TOOL_NAME,
 )
@@ -55,6 +62,13 @@ from vibe.core.config.vibe_schema import stored_tool_allowlist_patterns
 from vibe.core.scratchpad import is_scratchpad_path
 from vibe.core.tools.base import BaseTool, BaseToolConfig
 from vibe.core.tools.builtins._shell_permission_analysis import redirect_writes
+from vibe.core.tools.builtins._shell_read_allowlist import shell_line_reads_only
+from vibe.core.tools.builtins._shell_secret_dumps import (
+    file_read_secret_dump,
+    powershell_secret_dump,
+    shell_secret_dump,
+)
+from vibe.core.tools.builtins.bash import BashToolConfig
 from vibe.core.tools.builtins.windows_shell import windows_redirect_writes
 from vibe.core.tools.manager import NoSuchToolError, ToolManager
 from vibe.core.tools.models import (
@@ -81,15 +95,29 @@ _SHELL_TOOL_SOURCES = frozenset({"bash", "powershell", "git_bash"})
 """The shell tools: everything a foreground shell call and a background start do."""
 
 # Cron schedules this session's own prompts; session/project reads change
-# nothing. Marking seen and renaming only update session metadata. These tools
+# nothing. Marking seen, renaming and pinning only update session metadata. These tools
 # are allowed by default; explicit per-tool permissions still take precedence.
 _ALLOWED_BY_DEFAULT = frozenset({
     CRON_TOOL_NAME,
     LIST_PROJECTS_TOOL_NAME,
     LIST_SESSIONS_TOOL_NAME,
     MARK_SESSIONS_SEEN_TOOL_NAME,
+    PIN_SESSIONS_TOOL_NAME,
     READ_SESSION_TOOL_NAME,
     RENAME_SESSION_TOOL_NAME,
+})
+
+# The routes of Vibe's tools pinned allowed: the direct path registers them on
+# the Host with mode `allow`, or never gates them (the question to the user),
+# which never asks the resolver, so the Session API path, which asks it for
+# every declared tool, allows them without reading the user's settings either.
+_PINNED_ALLOWED = frozenset({
+    USER_QUESTION,
+    *(
+        f"{VIBE_TOOL_GROUP}.{name}"
+        for name, mode in VIBE_PROVIDED_TOOL_MODES.items()
+        if mode == "allow"
+    ),
 })
 
 RUST_BUILTIN_TOOL_SOURCES: dict[RustRuntimeBuiltinToolName, frozenset[str]] = {
@@ -119,7 +147,7 @@ _SHELL_COMMAND_BUILTINS: frozenset[RustRuntimeBuiltinToolName] = frozenset({
 # Gating the stop would be worse than useless -- a denied stop strands a
 # runaway process with no human in the loop. The mode layer still denies the
 # whole family when the user disables its shell sources.
-_PROCESS_UNGATED_BUILTINS: frozenset[RustRuntimeBuiltinToolName] = frozenset({
+PROCESS_UNGATED_BUILTINS: frozenset[RustRuntimeBuiltinToolName] = frozenset({
     "process.output",
     "process.list",
     "process.stop",
@@ -132,13 +160,17 @@ _PROCESS_SESSION_GRANT_BUILTINS: frozenset[RustRuntimeBuiltinToolName] = frozens
     "process.write"
 })
 
+_FILE_WRITE_BUILTINS: frozenset[RustRuntimeBuiltinToolName] = frozenset({
+    "file_system.write_file",
+    "file_system.edit",
+})
+
 # Builtins where a non-empty ``allowlist`` is an exception to the configured
 # permission, so a ``never`` on one still has to reach this resolver rather than
 # collapsing to the Runtime's ``deny`` (see ``_rust_tool_modes``). Their allowlist
 # defaults to empty, so a non-empty one is always a deliberate carve-out.
-# ``file_system.bash`` is not here: a shell's allowlist ships pre-populated and the
-# config migration writes that default into most users' config, so honouring it
-# there would silently un-disable a bash someone turned off.
+# ``file_system.bash`` is not here: a shell's allowlist ships pre-populated, so
+# honouring it there would silently un-disable a bash someone turned off.
 ALLOWLIST_EXEMPTED_BUILTINS: frozenset[RustRuntimeBuiltinToolName] = frozenset({
     "file_system.read_file",
     "file_system.write_file",
@@ -159,12 +191,22 @@ class ProvidedToolNames:
 
     def __init__(self) -> None:
         self._by_catalogue: dict[str, Mapping[str, str]] = {}
+        self._client_groups: frozenset[str] = frozenset()
 
     def register(self, catalogue: str, names: Mapping[str, str]) -> None:
         self._by_catalogue[catalogue] = dict(names)
 
+    def register_client_groups(self, groups: Sequence[str]) -> None:
+        """Name the groups a client runs itself, on its own authority."""
+        self._client_groups = frozenset(groups)
+
+    def runs_on_client(self, route: str) -> bool:
+        """Whether ``route`` is a tool of a group the client runs itself."""
+        return route.partition(".")[0] in self._client_groups
+
     def adopt(self, other: ProvidedToolNames) -> None:
         self._by_catalogue = dict(other._by_catalogue)
+        self._client_groups = other._client_groups
 
     def resolve(self, route: str) -> str:
         for names in self._by_catalogue.values():
@@ -261,6 +303,17 @@ _FALLBACK_SCOPES: dict[
 }
 
 
+def _file_permission(path: str) -> RequiredPermission:
+    """A grant scope matching exactly the file at ``path``."""
+    text = path
+    return RequiredPermission(
+        scope=PermissionScope.FILE_PATTERN,
+        invocation_pattern=text,
+        session_pattern=glob.escape(text),
+        label=text,
+    )
+
+
 type CommandEnvironment = Literal["unix", "git_bash", "powershell"]
 """The one shell a session runs every command in."""
 
@@ -316,6 +369,15 @@ def shell_writes(
         else:
             paths.append(path)
     return ShellWrites(tuple(dict.fromkeys(paths)), tuple(dict.fromkeys(unplaced)))
+
+
+def shell_line_read_allowlisted(
+    command: str, *, environment: CommandEnvironment
+) -> bool:
+    """Whether ``command`` is a POSIX line wholly on the read-only allowlist;
+    never in PowerShell, which the allowlist does not parse.
+    """
+    return environment != "powershell" and shell_line_reads_only(command)
 
 
 def _host_path(target: str) -> Path:
@@ -453,6 +515,10 @@ class UnifiedPermissionResolver:
     def provided_names(self) -> ProvidedToolNames:
         return self._provided_names
 
+    @property
+    def command_environment(self) -> CommandEnvironment:
+        return self._command_environment
+
     def under(
         self, tools: ToolManager, config: ConfigOrchestrator[VibeConfigSchema]
     ) -> UnifiedPermissionResolver:
@@ -480,14 +546,39 @@ class UnifiedPermissionResolver:
     async def resolve(
         self, builtin: str, arguments: Mapping[str, Any]
     ) -> PermissionOutcome:
-        """Decide one call, and say where a shell command it asks about writes.
+        """Decide one call, and say where a shell command it may run writes.
 
         The harness sends a shell write to the user when it lands outside the
         writable roots or cannot be placed, so every ``ask`` about a shell
         command carries its redirects from a root -- whichever branch asked.
+        Every shell call that may run also says whether its line is on the
+        read-only allowlist; the harness scans any other line for protected
+        paths even when this resolver allows it.
         """
         outcome = await self._decide(builtin, arguments)
-        if outcome.decision != "ask" or builtin not in _SHELL_COMMAND_BUILTINS:
+        if outcome.decision == "deny":
+            return outcome
+        if builtin == "file_system.read_file":
+            return self._file_read_outcome(outcome, arguments)
+        if builtin == "process.write":
+            return replace(
+                outcome,
+                secret_dump=self._process_write_secret_dump(arguments),
+                powershell=self._uses_powershell,
+            )
+        if builtin not in _SHELL_COMMAND_BUILTINS:
+            return outcome
+        command = arguments.get("command")
+        if isinstance(command, str):
+            outcome = replace(
+                outcome,
+                shell_read_allowlisted=shell_line_read_allowlisted(
+                    command, environment=self._command_environment
+                ),
+                secret_dump=self._secret_dump(builtin, command, arguments),
+                powershell=self._uses_powershell,
+            )
+        if outcome.decision != "ask":
             return outcome
         writes = self._shell_writes(arguments)
         return replace(
@@ -526,9 +617,9 @@ class UnifiedPermissionResolver:
             ):
                 return PermissionOutcome(decision="allow")
             return outcome
-        if builtin in _PROCESS_UNGATED_BUILTINS:
+        if builtin in PROCESS_UNGATED_BUILTINS:
             # Reads observe and a stop revokes a process this session started
-            # under the start gate; see _PROCESS_UNGATED_BUILTINS.
+            # under the start gate; see PROCESS_UNGATED_BUILTINS.
             return PermissionOutcome(decision="allow")
         unjudged = self._resolve_start_with_hidden_environment(builtin, arguments)
         if unjudged is not None:
@@ -597,7 +688,121 @@ class UnifiedPermissionResolver:
                 ),
                 authorized_path=authorized_path,
             )
-        return PermissionOutcome(decision="allow", authorized_path=authorized_path)
+        # An allowed call still carries a scope for exactly itself: the harness
+        # may ask about it anyway (a protected path), and a grant of nothing
+        # would widen to the whole tool.
+        exact = self._exact_call_permission(builtin, arguments, authorized_path)
+        return PermissionOutcome(
+            decision="allow",
+            required_permissions=()
+            if exact is None
+            else (exact.model_dump(mode="json", by_alias=True),),
+            authorized_path=authorized_path,
+        )
+
+    def _exact_call_permission(
+        self, builtin: str, arguments: Mapping[str, Any], authorized_path: Path | None
+    ) -> RequiredPermission | None:
+        if builtin not in _FILE_WRITE_BUILTINS:
+            return self._fallback_permission(builtin, arguments)
+        if authorized_path is None:
+            return None
+        return _file_permission(str(authorized_path))
+
+    def _file_read_outcome(
+        self, outcome: PermissionOutcome, arguments: Mapping[str, Any]
+    ) -> PermissionOutcome:
+        """A file read, with what it returns whole that holds secrets. Held for
+        that, it carries a scope for the one file, or approving it "always"
+        would set the whole tool to always.
+        """
+        dump = self._file_read_secret_dump(arguments)
+        if dump is None or outcome.required_permissions:
+            return replace(outcome, secret_dump=dump)
+        path = arguments.get("path")
+        raw = path if isinstance(path, str) else ""
+        resolved = self._tool_path("file_system.read_file", raw)
+        # A path no tool resolves is still scoped to itself, as written.
+        scope = _file_permission(raw if resolved is None else str(resolved))
+        return replace(
+            outcome,
+            secret_dump=dump,
+            required_permissions=(scope.model_dump(mode="json", by_alias=True),),
+        )
+
+    def _secret_dump(
+        self, builtin: str, command: str, arguments: Mapping[str, Any]
+    ) -> str | None:
+        read = powershell_secret_dump if self._uses_powershell else shell_secret_dump
+        return read(
+            command,
+            cwd=self._shell_cwd(builtin, arguments),
+            sensitive_patterns=self._sensitive_file_patterns(builtin),
+        )
+
+    def _shell_cwd(self, builtin: str, arguments: Mapping[str, Any]) -> Path | None:
+        """Where a shell call runs: its tool's directory, moved by a start's
+        ``cwd``; ``None`` when no tool says.
+        """
+        start_cwd = arguments.get("cwd")
+        return self._tool_path(
+            builtin, start_cwd if isinstance(start_cwd, str) else None
+        )
+
+    @property
+    def _uses_powershell(self) -> bool:
+        return self._command_environment == "powershell"
+
+    def _process_write_secret_dump(self, arguments: Mapping[str, Any]) -> str | None:
+        """What text typed into a live shell prints whole; where that shell
+        stands is unknown.
+        """
+        text = arguments.get("text")
+        if not isinstance(text, str):
+            return None
+        read = powershell_secret_dump if self._uses_powershell else shell_secret_dump
+        return read(
+            text,
+            cwd=None,
+            sensitive_patterns=self._sensitive_file_patterns("process.write"),
+        )
+
+    def _file_read_secret_dump(self, arguments: Mapping[str, Any]) -> str | None:
+        path = arguments.get("path")
+        if not isinstance(path, str):
+            return None
+        return file_read_secret_dump(
+            path,
+            limit=arguments.get("limit", "default"),
+            resolved=self._tool_path("file_system.read_file", path),
+            sensitive_patterns=self._sensitive_file_patterns("file_system.read_file"),
+        )
+
+    def _sensitive_file_patterns(self, builtin: str) -> tuple[str, ...]:
+        """The file globs the user marks sensitive for the tools behind
+        ``builtin``: a shell's ``sensitive_file_patterns`` (its
+        ``sensitive_patterns`` are command prefixes), a file tool's
+        ``sensitive_patterns``.
+        """
+        patterns: list[str] = []
+        for name in self.vibe_tool_names(builtin):
+            config = self._tools.get_tool_config(name)
+            if builtin == "file_system.read_file":
+                patterns.extend(config.sensitive_patterns)
+            elif isinstance(config, BashToolConfig):
+                patterns.extend(config.sensitive_file_patterns)
+        return tuple(dict.fromkeys(patterns))
+
+    def _tool_path(self, builtin: str, raw: str | None) -> Path | None:
+        """``raw`` resolved against the directory of the tool behind
+        ``builtin``; ``None`` when no tool says.
+        """
+        for name in self.vibe_tool_names(builtin):
+            try:
+                return resolve_tool_path(raw, self._tools.get(name).cwd)
+            except (NoSuchToolError, ValueError, OSError):
+                continue
+        return None
 
     def _shell_writes(self, arguments: Mapping[str, Any]) -> ShellWrites:
         """Where the command's redirects write, read by the shell that runs it."""
@@ -613,8 +818,21 @@ class UnifiedPermissionResolver:
         )
 
     def _resolve_provided_tool(self, route: str) -> PermissionOutcome:
-        """A provided tool has no call-scoped rules, so its permission is the verdict."""
-        name = self._provided_names.resolve(route)
+        """A provided tool has no call-scoped rules, so its permission is the verdict.
+
+        A client's own tool runs on the client's authority and is never asked
+        about, as on the direct path, where it is not gated at all.
+        """
+        if self._provided_names.runs_on_client(route) or route in _PINNED_ALLOWED:
+            return PermissionOutcome(decision="allow")
+        return self.resolve_provided_tool_name(self._provided_names.resolve(route))
+
+    def resolve_provided_tool_name(self, name: str) -> PermissionOutcome:
+        """The verdict on a provided tool named as Vibe configures it.
+
+        For a tool that has no route to resolve, such as an MCP tool only its
+        MCP App may call: its name follows the scheme its routed siblings use.
+        """
         permission = self._tools.get_tool_config(
             name,
             default_permission=(
@@ -680,6 +898,9 @@ class UnifiedPermissionResolver:
 
     def move_to(self, cwd: Path, workspace_roots: Sequence[Path]) -> None:
         self._tools.move_to(cwd, workspace_roots)
+
+    def follow_widened_roots(self, roots: Callable[[], Sequence[Path]]) -> None:
+        self._tools.follow_widened_roots(roots)
 
     def _start_cwd_refusal(self, name: str, cwd: object) -> PermissionContext | None:
         """Refuse a start run from outside the working directory, if the policy does.
@@ -857,7 +1078,7 @@ class UnifiedPermissionResolver:
                 await self._persist(name, required_permissions)
             return
         if not required_permissions and (
-            builtin in _FALLBACK_SCOPES or builtin in _PROCESS_UNGATED_BUILTINS
+            builtin in _FALLBACK_SCOPES or builtin in PROCESS_UNGATED_BUILTINS
         ):
             # A builtin that can always scope a call it can read has no honest
             # tool-wide grant. What still arrives here with nothing attached is a
@@ -929,8 +1150,9 @@ class UnifiedPermissionResolver:
         if not patterns:
             return
         stored = stored_tool_allowlist_patterns(name, patterns)
-        path = f"/tools/{name}/allowlist"
-        # Merge into the file's list, not this session's copy; unset means the default.
+        # Additions, not ``allowlist``: a stored ``allowlist`` replaces the
+        # tool's defaults, so writing them back would freeze today's list.
+        path = f"/tools/{name}/allowlist_extra"
         mutation = await self._config.mutate_field(
             path,
             lambda persisted: (
@@ -938,7 +1160,7 @@ class UnifiedPermissionResolver:
                 if set(stored) <= set(persisted)
                 else sorted({*persisted, *stored})
             ),
-            default=type(self._tools.get_tool_config(name))().allowlist,
+            default=[],
         )
         if mutation.failures:
             logger.warning("Failed to persist %s: %s", path, mutation.failures[0])
@@ -946,10 +1168,12 @@ class UnifiedPermissionResolver:
 
 __all__ = [
     "ALLOWLIST_EXEMPTED_BUILTINS",
+    "PROCESS_UNGATED_BUILTINS",
     "RUST_BUILTIN_TOOL_SOURCES",
     "CommandEnvironment",
     "ProvidedToolNames",
     "ShellWrites",
     "UnifiedPermissionResolver",
+    "shell_line_read_allowlisted",
     "shell_writes",
 ]

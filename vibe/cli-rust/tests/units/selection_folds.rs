@@ -45,21 +45,41 @@ fn gaps_give_up_on_rows_the_source_does_not_hold() {
 }
 
 #[test]
-fn extract_rejoins_folded_rows_without_their_hang() {
-    let buf = buffer(&["• one two", "  three", "next"]);
-    let folds = Folds {
-        x: 0,
-        rows: vec![(
-            1,
-            Fold {
-                gap: 1,
-                hang: 2,
-                breaks: false,
-            },
-        )],
-    };
-    let spans = [(0, 0, 11), (1, 0, 11), (2, 0, 11)];
-    assert_eq!(fold::extract(&buf, &spans, &folds), "• one two three\nnext");
+fn extract_rejoins_a_fold_only_across_its_selected_rows() {
+    for (case, rows, (row, hang), spans, want) in [
+        (
+            "rejoins folded rows without their hang",
+            &["• one two", "  three", "next"][..],
+            (1, 2),
+            &[(0, 0, 11), (1, 0, 11), (2, 0, 11)][..],
+            "• one two three\nnext",
+        ),
+        (
+            "breaks a fold whose row above is not selected",
+            &["one two", "", "three"],
+            (2, 0),
+            &[(0, 0, 11), (2, 0, 11)],
+            "one two\nthree",
+        ),
+        (
+            "adds no gap for a selection ending inside the hang",
+            &["• one two", "  three"],
+            (1, 2),
+            &[(0, 0, 11), (1, 0, 1)],
+            "• one two",
+        ),
+    ] {
+        let folded = Fold {
+            gap: 1,
+            hang,
+            breaks: false,
+        };
+        let folds = Folds {
+            x: 0,
+            rows: vec![(row, folded)],
+        };
+        assert_eq!(fold::extract(&buffer(rows), spans, &folds), want, "{case}");
+    }
 }
 
 #[test]
@@ -73,26 +93,6 @@ fn extract_drops_the_hang_of_an_indented_row_but_keeps_its_line_break() {
     assert_eq!(
         fold::extract(&buf, &spans, &folds),
         "$ for f; do\n  echo $f\ndone"
-    );
-}
-
-#[test]
-fn extract_breaks_a_fold_whose_row_above_is_not_selected() {
-    let buf = buffer(&["one two", "", "three"]);
-    let folds = Folds {
-        x: 0,
-        rows: vec![(
-            2,
-            Fold {
-                gap: 1,
-                hang: 0,
-                breaks: false,
-            },
-        )],
-    };
-    assert_eq!(
-        fold::extract(&buf, &[(0, 0, 11), (2, 0, 11)], &folds),
-        "one two\nthree"
     );
 }
 
@@ -132,24 +132,4 @@ fn wrapped_list_items_copy_as_one_line_each() {
 fn gaps_open_lines_for_a_source_that_starts_with_newlines() {
     let gaps = fold::gaps("\n\nb", &["", "", "b"]);
     assert_eq!(gaps, vec![None, None, None]);
-}
-
-#[test]
-fn extract_adds_no_gap_for_a_selection_ending_inside_the_hang() {
-    let buf = buffer(&["• one two", "  three"]);
-    let folds = Folds {
-        x: 0,
-        rows: vec![(
-            1,
-            Fold {
-                gap: 1,
-                hang: 2,
-                breaks: false,
-            },
-        )],
-    };
-    assert_eq!(
-        fold::extract(&buf, &[(0, 0, 11), (1, 0, 1)], &folds),
-        "• one two"
-    );
 }

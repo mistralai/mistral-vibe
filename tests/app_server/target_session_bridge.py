@@ -47,7 +47,10 @@ from mistralai.vibe.harness.app_server.session.local_manager import (
     LocalSessionManager,
     LocalSessionWorkspace,
 )
-from mistralai.vibe.harness.app_server.session.models import events as target_events
+from mistralai.vibe.harness.app_server.session.models import (
+    PageRequest,
+    events as target_events,
+)
 from mistralai.vibe.harness.runtime.hosts.local.tools import LocalWorkspaceTools
 from mistralai.vibe.harness.runtime.session.definition import SessionDefinition
 import respx
@@ -119,7 +122,18 @@ def target_model_facts() -> Iterator[None]:
         yield
 
 
-def target_agent_config(workspace: Path) -> AgentConfig:
+WRITES_ASK = PermissionPolicy(
+    default="allow",
+    rules=(
+        PermissionRule(tools=(f"file_system.{TARGET_WRITE_TOOL}",), decision="ask"),
+    ),
+)
+"""A policy where only the write tool asks for approval."""
+
+
+def target_agent_config(
+    workspace: Path, permission_policy: PermissionPolicy = WRITES_ASK
+) -> AgentConfig:
     """A target Session that writes files in ``workspace`` only after approval."""
     return AgentConfig(
         completion={
@@ -129,14 +143,7 @@ def target_agent_config(workspace: Path) -> AgentConfig:
         },
         sandbox_access="files",
         workdir=str(workspace),
-        permission_policy=PermissionPolicy(
-            default="allow",
-            rules=(
-                PermissionRule(
-                    tools=(f"file_system.{TARGET_WRITE_TOOL}",), decision="ask"
-                ),
-            ),
-        ),
+        permission_policy=permission_policy,
     )
 
 
@@ -166,6 +173,18 @@ class TargetSession:
             target_procedures.SessionReadResponse,
         )
         return read.model_dump(mode="json", by_alias=True)
+
+    async def history(self) -> Json:
+        """Every history entry of the Session, oldest first."""
+        listed = await self.attachment.request(
+            "app_server/session/history/list",
+            target_procedures.SessionHistoryListParams(
+                session_id=self.session_id,
+                page=PageRequest(limit=1000, direction="forward"),
+            ),
+            target_procedures.SessionHistoryListResponse,
+        )
+        return listed.model_dump(mode="json", by_alias=True)
 
     async def active_callback_ids(self) -> list[str]:
         return [
@@ -253,6 +272,7 @@ class TargetRuntime:
 
     root: Path
     callback_timeout: timedelta = timedelta(minutes=5)
+    permission_policy: PermissionPolicy = WRITES_ASK
     _manager: LocalSessionManager | None = None
     _attachments: list[LocalManagerAttachment] = field(default_factory=list)
 
@@ -266,7 +286,7 @@ class TargetRuntime:
         started = await attachment.request(
             "app_server/session/start",
             target_procedures.SessionStartParams(
-                agent_config=target_agent_config(self.workspace)
+                agent_config=target_agent_config(self.workspace, self.permission_policy)
             ),
             target_procedures.SessionStartResponse,
         )
@@ -377,6 +397,7 @@ __all__ = [
     "TARGET_COMMANDS",
     "TARGET_MODEL",
     "TARGET_WRITE_TOOL",
+    "WRITES_ASK",
     "TargetCommandsTransport",
     "TargetRuntime",
     "TargetSession",

@@ -119,7 +119,7 @@ pub(crate) fn restored_bash_call(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::features::file_system::ToolName;
+    use crate::core::features::file_system::{BashDescriptions, ToolName};
     use crate::core::tools::command_environment::CommandEnvironment;
     use serde_json::json;
 
@@ -140,10 +140,20 @@ mod tests {
         // Prepare
         let timeout = BashTimeout::from_settings(Some(&HOST_TIMEOUT));
         let bash = ToolName::Bash
-            .spec(CommandEnvironment::Unix, timeout, true)
+            .spec(
+                CommandEnvironment::Unix,
+                timeout,
+                BashDescriptions::Disabled,
+                true,
+            )
             .expect("Unix exposes Bash");
         let foreground = ToolName::Bash
-            .spec(CommandEnvironment::Unix, timeout, false)
+            .spec(
+                CommandEnvironment::Unix,
+                timeout,
+                BashDescriptions::Disabled,
+                false,
+            )
             .expect("Unix exposes Bash");
 
         // Do
@@ -177,7 +187,12 @@ mod tests {
                 .ends_with("`timed_out` set.")
         );
         let in_memory = ToolName::Bash
-            .spec(CommandEnvironment::InMemoryBash, timeout, true)
+            .spec(
+                CommandEnvironment::InMemoryBash,
+                timeout,
+                BashDescriptions::Disabled,
+                true,
+            )
             .expect("the in-memory shell exposes Bash");
         assert!(
             in_memory.input_schema["properties"]["timeout_seconds"]["description"]
@@ -212,7 +227,7 @@ mod tests {
 
                 // Do
                 let bash = ToolName::Bash
-                    .spec(environment, timeout, background)
+                    .spec(environment, timeout, BashDescriptions::Disabled, background)
                     .expect("the shell exposes Bash");
                 let timeout_description =
                     bash.input_schema["properties"]["timeout_seconds"]["description"]
@@ -276,7 +291,12 @@ mod tests {
         // Do
         let schema = |timeout| {
             ToolName::Bash
-                .spec(CommandEnvironment::Unix, timeout, false)
+                .spec(
+                    CommandEnvironment::Unix,
+                    timeout,
+                    BashDescriptions::Disabled,
+                    false,
+                )
                 .expect("Unix exposes Bash")
                 .input_schema["properties"]["timeout_seconds"]
                 .clone()

@@ -18,6 +18,7 @@ from vibe.setup.auth._oidc_credentials import (
     OidcStorageError,
     OidcTenant,
     OidcTokens,
+    oidc_session_generation,
 )
 from vibe.setup.auth._oidc_service import OidcService
 from vibe.utils.http import VibeAsyncHTTPClient, build_ssl_context
@@ -38,6 +39,29 @@ class _Workspaces(BaseModel):
     workspaces: list[_Workspace]
 
 
+def _runtime_oidc_config() -> OidcConfig:
+    """OIDC configuration for an already-selected OIDC runtime path.
+
+    Does not re-gate on ``VIBE_CLI_OIDC_ENABLED``: once a connection or setup
+    has selected OIDC, rollout flag changes must not break token resolution or
+    refresh.
+    """
+    return OidcConfig.from_env(require_flag=False)
+
+
+def _runtime_oidc_service() -> OidcService:
+    """Build ``OidcService`` for runtime token resolution/refresh.
+
+    Calls ``OidcService.from_env`` with ``require_flag=False`` when supported,
+    falling back to zero-argument ``OidcService.from_env()`` for test doubles
+    that patch ``from_env`` with a zero-arg factory.
+    """
+    try:
+        return OidcService.from_env(require_flag=False)
+    except TypeError:
+        return OidcService.from_env()
+
+
 def read_stored_oidc_credential() -> str | None:
     """The marker when a matching session is stored, else None.
 
@@ -45,7 +69,7 @@ def read_stored_oidc_credential() -> str | None:
     ``OidcError`` when the configuration is invalid, so a caller that reports
     on the sign-in (``/status``) can tell "cannot tell" from "signed out".
     """
-    config = OidcConfig.from_env()
+    config = _runtime_oidc_config()
     tokens = OidcCredentialStore()._load()
     if tokens is None or (tokens.issuer, tokens.client_id, tokens.audience) != (
         config.issuer,
@@ -76,8 +100,12 @@ def stored_oidc_cache_key() -> str | None:
     explicit overrides or the tenant stored with the session identify it. The
     stored tenant survives token refresh and restarts, so the key does too.
     """
+    from vibe.utils.api_keys import uses_cli_oidc_credential
+
+    if not uses_cli_oidc_credential("MISTRAL_API_KEY"):
+        return None
     try:
-        config = OidcConfig.from_env()
+        config = _runtime_oidc_config()
         tokens = OidcCredentialStore()._load()
     except (OidcError, OidcStorageError):
         return None
@@ -122,7 +150,7 @@ def _stored_tenant(tokens: OidcTokens, selection: str) -> OidcTenant | None:
 
 
 async def oidc_headers(url: str) -> dict[str, str]:
-    config = OidcConfig.from_env()
+    config = _runtime_oidc_config()
     destination = httpx2.URL(url)
     audience = httpx2.URL(config.audience)
     origins = {(audience.scheme, audience.host, audience.port)}
@@ -133,12 +161,18 @@ async def oidc_headers(url: str) -> dict[str, str]:
         raise OidcError(
             "OIDC destination does not match the configured issuer/audience"
         )
-    token = await asyncio.to_thread(_resolve_id_token)
+    token, generation = await asyncio.to_thread(_resolve_id_token_with_generation)
     headers = {"Authorization": f"Bearer {token}"}
     # Albe IdTokenGrant._resolve_membership requires an explicit organization;
     # workspace is optional (albe/services/auth/grants/oidc_id_token.py).
     if not os.environ.get("VIBE_CLI_OIDC_ORGANIZATION_ID"):
-        headers.update(await asyncio.to_thread(_tenant_headers, config, token))
+        headers.update(
+            await asyncio.to_thread(
+                _tenant_headers, config, token, expected_generation=generation
+            )
+        )
+    if generation is not None and oidc_session_generation() != generation:
+        raise OidcError("OIDC credentials changed during refresh; retry or re-login")
     for suffix, header in (
         ("ORGANIZATION_ID", "x-external-organization-id"),
         ("WORKSPACE_ID", "x-external-workspace-id"),
@@ -148,15 +182,25 @@ async def oidc_headers(url: str) -> dict[str, str]:
     return headers
 
 
-def _tenant_headers(config: OidcConfig, token: str) -> dict[str, str]:
+def _tenant_headers(
+    config: OidcConfig, token: str, *, expected_generation: int | None = None
+) -> dict[str, str]:
     workspace = os.environ.get("VIBE_CLI_OIDC_WORKSPACE_ID", "")
     store = OidcCredentialStore()
-    session = _session_for(store, token)
+    session, generation = _session_for(store, token)
+    if expected_generation is not None and generation != expected_generation:
+        raise OidcError(
+            "OIDC credentials changed during workspace discovery; retry or re-login"
+        )
     if session is not None and (tenant := _stored_tenant(session, workspace)):
         return _tenant_header_values(tenant)
     with _tenant_lock:
         # Another request may have discovered it while this one waited.
-        session = _session_for(store, token)
+        session, generation = _session_for(store, token)
+        if expected_generation is not None and generation != expected_generation:
+            raise OidcError(
+                "OIDC credentials changed during workspace discovery; retry or re-login"
+            )
         if session is not None and (tenant := _stored_tenant(session, workspace)):
             return _tenant_header_values(tenant)
         try:
@@ -167,6 +211,10 @@ def _tenant_headers(config: OidcConfig, token: str) -> dict[str, str]:
             raise OidcError(
                 "OIDC workspace discovery failed; retry or set VIBE_CLI_OIDC_ORGANIZATION_ID"
             ) from None
+        if oidc_session_generation() != generation:
+            raise OidcError(
+                "OIDC credentials changed during workspace discovery; retry or re-login"
+            )
         tenant = OidcTenant(
             selection=workspace,
             organization_id=selected.organization_id,
@@ -174,7 +222,7 @@ def _tenant_headers(config: OidcConfig, token: str) -> dict[str, str]:
         )
         if session is not None:
             try:
-                store.save_tenant(session, tenant)
+                store.save_tenant(session, tenant, expected_generation=generation)
             except OidcStorageError:
                 # Requests still carry the tenant; persistent caches stay
                 # bypassed until a later discovery saves it.
@@ -182,17 +230,20 @@ def _tenant_headers(config: OidcConfig, token: str) -> dict[str, str]:
         return _tenant_header_values(tenant)
 
 
-def _session_for(store: OidcCredentialStore, token: str) -> OidcTokens | None:
-    """The stored session ``token`` belongs to, or ``None`` when the slot holds
-    another one (a sign-in or sign-out since the token was read).
+def _session_for(
+    store: OidcCredentialStore, token: str
+) -> tuple[OidcTokens | None, int]:
+    """The stored session ``token`` belongs to (and its session-invalidation
+    generation), or ``None`` when the slot holds another one (a sign-in or
+    sign-out since the token was read).
     """
     try:
-        tokens = store._load()
+        tokens, _slot_generation, session_generation = store._load_with_generations()
     except OidcStorageError:
-        return None
+        return None, oidc_session_generation()
     if tokens is None or tokens.id_token.get_secret_value() != token:
-        return None
-    return tokens
+        return None, session_generation
+    return tokens, session_generation
 
 
 def _tenant_header_values(tenant: OidcTenant) -> dict[str, str]:
@@ -230,23 +281,43 @@ async def _discover_workspace(
 
 
 def _resolve_id_token() -> str:
+    token, _generation = _resolve_id_token_impl()
+    return token
+
+
+def _resolve_id_token_with_generation() -> tuple[str, int | None]:
+    if _resolve_id_token is _DEFAULT_RESOLVE_ID_TOKEN:
+        return _resolve_id_token_impl()
+    return _resolve_id_token(), None
+
+
+def _resolve_id_token_impl() -> tuple[str, int]:
     # Sync credential callers and HTTP hooks share refresh-token rotation.
     with _refresh_lock:
         try:
-            service = OidcService.from_env()
-            tokens = run_sync(service.access_tokens())
+            service = _runtime_oidc_service()
+            tokens, committed_generation = _load_access_tokens(service)
             if not _id_token_is_fresh(tokens.id_token_expires_at):
-                tokens = run_sync(service.access_tokens(force_refresh=True))
+                tokens, committed_generation = _load_access_tokens(
+                    service, force_refresh=True
+                )
             token = tokens.id_token.get_secret_value()
             if not token or not _id_token_is_fresh(tokens.id_token_expires_at):
                 raise OidcError("OIDC re-login required: ID token was not renewed")
-            return token
+            if oidc_session_generation() != committed_generation:
+                raise OidcError(
+                    "OIDC credentials changed during refresh; retry or re-login"
+                )
+            return token, committed_generation
         except OidcError:
             raise
         except Exception:
             raise OidcError(
                 "OIDC credential resolution failed; explicitly re-login"
             ) from None
+
+
+_DEFAULT_RESOLVE_ID_TOKEN = _resolve_id_token
 
 
 def _refresh_id_token(rejected_revision: str) -> str:
@@ -259,12 +330,14 @@ def _refresh_id_token(rejected_revision: str) -> str:
     """
     with _refresh_lock:
         try:
-            service = OidcService.from_env()
-            tokens = run_sync(service.access_tokens())
+            service = _runtime_oidc_service()
+            tokens, committed_generation = _load_access_tokens(service)
             if _revision(tokens) == rejected_revision or not (
                 _id_token_is_fresh(tokens.id_token_expires_at)
             ):
-                tokens = run_sync(service.access_tokens(force_refresh=True))
+                tokens, committed_generation = _load_access_tokens(
+                    service, force_refresh=True
+                )
             token = tokens.id_token.get_secret_value()
             if (
                 not token
@@ -272,6 +345,10 @@ def _refresh_id_token(rejected_revision: str) -> str:
                 or not _id_token_is_fresh(tokens.id_token_expires_at)
             ):
                 raise OidcError("OIDC re-login required: ID token was not renewed")
+            if oidc_session_generation() != committed_generation:
+                raise OidcError(
+                    "OIDC credentials changed during refresh; retry or re-login"
+                )
             return token
         except OidcError:
             raise
@@ -279,6 +356,29 @@ def _refresh_id_token(rejected_revision: str) -> str:
             raise OidcError(
                 "OIDC credential resolution failed; explicitly re-login"
             ) from None
+
+
+_DEFAULT_ACCESS_TOKENS = OidcService.access_tokens
+
+
+def _load_access_tokens(
+    service: OidcService, *, force_refresh: bool = False
+) -> tuple[OidcTokens, int]:
+    """Fetch ``OidcTokens`` together with the session-invalidation generation
+    observed at load/commit time.
+
+    Falls back to ``service.access_tokens`` when a test monkeypatches the
+    public method directly.
+    """
+    if type(service).access_tokens is _DEFAULT_ACCESS_TOKENS:
+        return run_sync(
+            service._access_tokens_with_generation(force_refresh=force_refresh)
+        )
+    if force_refresh:
+        tokens = run_sync(service.access_tokens(force_refresh=True))
+    else:
+        tokens = run_sync(service.access_tokens())
+    return tokens, oidc_session_generation()
 
 
 def _revision(tokens: OidcTokens) -> str:

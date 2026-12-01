@@ -2,6 +2,7 @@
 
 use ratatui::text::{Line, Span};
 
+use super::bordered::{body_width, prefix, BORDER_WIDTH};
 use super::expand_marker;
 use crate::selection::{fold, Fold};
 use crate::ui::markdown::LinkedLines;
@@ -32,12 +33,17 @@ pub(super) fn push_reasoning(
     if !expanded {
         return;
     }
-    // `.reasoning-message-content` pads two cells on each side.
-    let body_width = width.saturating_sub(4) as usize;
-    for line in text.lines() {
-        for (row, gap) in fold::wrap_hard(line, body_width) {
-            let row = Line::from(Span::styled(format!("  {row}"), style));
-            lines.push_folded(row, Fold::hung(gap, 2));
-        }
+    // The text sits in the border a tool result sits in, `└` closing it.
+    let rows: Vec<_> = text
+        .lines()
+        .flat_map(|line| fold::wrap_hard(line, body_width(width) as usize))
+        .collect();
+    let last = rows.len().saturating_sub(1);
+    for (index, (row, gap)) in rows.into_iter().enumerate() {
+        let row = Line::from(vec![
+            prefix(index == last, style),
+            Span::styled(row.to_string(), style),
+        ]);
+        lines.push_folded(row, Fold::hung(gap, BORDER_WIDTH));
     }
 }

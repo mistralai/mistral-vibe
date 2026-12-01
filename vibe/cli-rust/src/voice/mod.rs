@@ -77,7 +77,10 @@ pub fn start(
     peak: Arc<AtomicU32>,
     events: Sender<VoiceEvent>,
 ) -> Result<Recording, String> {
-    let Some(api_key) = crate::credentials::resolve_api_key(&cfg.api_key_env_var) else {
+    let Some(api_key) = crate::credentials::resolve_api_key_for_client(
+        &cfg.api_key_env_var,
+        credential_client.as_deref(),
+    ) else {
         tracing::warn!(env_var = %cfg.api_key_env_var, "no transcription API key");
         return Err(format!(
             "Voice transcription needs an API key: set {}",
@@ -141,10 +144,6 @@ pub fn start(
 }
 
 /// Stub used when the `voice` feature is disabled: capture is unavailable.
-///
-/// The full pipeline pulls in `cpal`, whose Linux backend needs the ALSA
-/// system library via pkg-config (absent from the CI image). Builds without
-/// the feature skip audio capture entirely.
 #[cfg(not(feature = "voice"))]
 pub fn start(
     _cfg: &TranscriptionConfig,

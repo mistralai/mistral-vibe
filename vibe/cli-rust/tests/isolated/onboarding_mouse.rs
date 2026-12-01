@@ -7,9 +7,18 @@ use vibe_rs::mouse::MouseTarget;
 use vibe_rs::setup::wizard::mouse::handle_mouse;
 use vibe_rs::setup::wizard::{InputCard, OnboardingInput, OnboardingState, Screen};
 
-fn click(col: u16, row: u16) -> MouseEvent {
+fn down(col: u16, row: u16) -> MouseEvent {
     MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
+        column: col,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+fn up(col: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
         column: col,
         row,
         modifiers: KeyModifiers::NONE,
@@ -26,7 +35,13 @@ fn clicking_a_theme_row_selects_that_theme() {
     handle_mouse(
         &mut app,
         &mut wizard,
-        click(60, 8),
+        down(60, 8),
+        MouseTarget::OnboardingThemeList,
+    );
+    handle_mouse(
+        &mut app,
+        &mut wizard,
+        up(60, 8),
         MouseTarget::OnboardingThemeList,
     );
     assert_eq!(wizard.theme_index, 7);
@@ -43,7 +58,13 @@ fn clicking_between_theme_rows_selects_nothing() {
     handle_mouse(
         &mut app,
         &mut wizard,
-        click(60, 6),
+        down(60, 6),
+        MouseTarget::OnboardingThemeList,
+    );
+    handle_mouse(
+        &mut app,
+        &mut wizard,
+        up(60, 6),
         MouseTarget::OnboardingThemeList,
     );
     assert_eq!(wizard.theme_index, before);
@@ -75,7 +96,7 @@ fn clicking_an_input_card_focuses_it_and_places_the_caret() {
     handle_mouse(
         &mut app,
         &mut wizard,
-        click(25, 21),
+        down(25, 21),
         MouseTarget::OnboardingInputs,
     );
     assert_eq!(wizard.custom_domain_focus, 0);
@@ -87,7 +108,7 @@ fn clicking_an_input_card_focuses_it_and_places_the_caret() {
     handle_mouse(
         &mut app,
         &mut wizard,
-        click(90, 25),
+        down(90, 25),
         MouseTarget::OnboardingInputs,
     );
     assert_eq!(wizard.custom_domain_focus, 1);
@@ -110,7 +131,7 @@ fn clicking_the_api_key_card_moves_its_caret() {
     handle_mouse(
         &mut app,
         &mut wizard,
-        click(29, 21),
+        down(29, 21),
         MouseTarget::OnboardingInputs,
     );
     assert_eq!(wizard.api_key_input.cursor, 4);

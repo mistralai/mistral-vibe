@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import re
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
@@ -22,6 +22,7 @@ from vibe.app_server.protocol import (
     SessionSpawnResponse,
 )
 from vibe.config_values import THINKING_LEVELS, ThinkingLevel
+from vibe.observability.logging import logger
 
 if TYPE_CHECKING:
     from vibe.core.agents.manager import AgentManager
@@ -37,10 +38,9 @@ MAX_SESSION_HOPS: Final = 32
 
 START_SESSION_TOOL_DESCRIPTION = f"""\
 Start a separate coding session that works on a task on its own, next to this \
-one. Use it when the user asks for something to be done in another session, or \
-for a side task that should not interrupt the current work. Never use it to \
-hand off the whole task you were asked to do: do that yourself, and start an \
-attached session only for a piece of it. The new session \
+one. Use it when the user asks for something to be done in another session, \
+for a side task that should not interrupt the current work, or for each \
+independent part of a larger task (see Orchestration). The new session \
 starts with `prompt` as its first message and knows nothing else, so the \
 prompt must carry everything it needs: the goal, the \
 relevant files, and what done looks like. Write it as the task itself, addressed \
@@ -60,6 +60,16 @@ tell the user, link the new session as in the result's `message`; do not \
 quote its id. A session attached to another session cannot start sessions \
 itself, and one turn starts at most {MAX_TURN_STARTED_SESSIONS} sessions: past \
 that, do the work here."""
+
+ORCHESTRATION_INSTRUCTIONS = """\
+## Orchestration
+
+When a task, or a plan agreed with the user, splits into independent parts \
+that each need their own branch, pull request or testing, start one attached \
+session per part with `start_session` and coordinate them from here rather \
+than doing the parts yourself; a session attached to another session does its \
+part itself. A single coherent change, small edits, questions, searches and \
+reviews stay in this session, with `tools.agents` children when you have them."""
 
 SPAWN_TIMEOUT_SECONDS = 120.0
 
@@ -95,8 +105,8 @@ class StartSessionArgs(BaseModel):
             "'attached' for a sub-task of this session's own work: it nests "
             "under this session, is archived with it and reports back here when "
             "done. 'detached' for separate work that lives on its own: a "
-            "top-level session with no tie to this one, which does not report "
-            "back."
+            "top-level session, not archived with this one, whose final "
+            "message does not come back here."
         )
     )
     # Their descriptions list the host's models: see `start_session_input_schema`.
@@ -200,6 +210,9 @@ class SessionSpawnOrigin:
     # Sessions the running turn started; `count_turn_start` adds to it.
     turn_starts: int = 0
     count_turn_start: Callable[[int], None] = lambda _delta: None
+    # Saves a started session's client id with the caller, so it lists the
+    # session before the process running it saves anything.
+    remember_started: Callable[[str], Awaitable[None]] | None = None
 
 
 class StartSessionResult(BaseModel):
@@ -301,9 +314,16 @@ async def run_start_session(
         origin.count_turn_start(-1)
         raise
     title = spawned.title or args.title
+    # The server's id is the one its peer tools take.
+    session_id = spawned.session_id
+    if origin.remember_started is not None:
+        try:
+            await origin.remember_started(session_id)
+        except Exception:
+            # It started: a refusal now would make the model start it again.
+            logger.warning("Could not save a started session", exc_info=True)
     return StartSessionResult(
-        # The client's id is the one its peer tools take.
-        session_id=spawned.client_session_id or spawned.session_id,
+        session_id=session_id,
         title=title,
         url=spawned.url,
         message=_started_message(title, spawned.url, attached=params.attached),
@@ -344,7 +364,10 @@ def _started_message(title: str | None, url: str | None, *, attached: bool) -> s
     started = _started_label(title, url)
     if attached:
         return started
-    return f"{started}. It is a session of its own and will not report back here."
+    return (
+        f"{started}. It is a session of its own: its final message will not "
+        "come back here."
+    )
 
 
 def _started_label(title: str | None, url: str | None) -> str:
@@ -362,6 +385,7 @@ def _escape_link_label(label: str) -> str:
 __all__ = [
     "MAX_SESSION_HOPS",
     "MAX_TURN_STARTED_SESSIONS",
+    "ORCHESTRATION_INSTRUCTIONS",
     "SPAWN_TIMEOUT_SECONDS",
     "START_SESSION_TOOL_DESCRIPTION",
     "START_SESSION_TOOL_NAME",

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io;
 
 use serde::Serialize as _;
@@ -6,7 +7,7 @@ use serde_json::{
     ser::{Formatter, Serializer},
 };
 
-use crate::core::tools::external::{ExternalTool, ExternalToolCall};
+use crate::core::tools::external::{ExternalTool, ExternalToolCall, RuntimeBuiltinToolName};
 
 /// Tool arguments as exposed to permission rules.
 ///
@@ -15,22 +16,37 @@ use crate::core::tools::external::{ExternalTool, ExternalToolCall};
 /// that JSON: one with a space after each `:` and `,`, and one with no spaces.
 /// A pattern therefore does not depend on which of the two spellings its
 /// author used.
+///
+/// A bash call's `description` is left out: the model writes it for the user,
+/// so it must not change what a rule matches or what a grant covers. The local
+/// Runtime's smart-approve classifier applies the same rule.
 pub(crate) struct PublicArguments<'call> {
-    value: &'call Value,
+    value: Cow<'call, Value>,
 }
 
 impl<'call> PublicArguments<'call> {
     pub(crate) fn from_call(call: &'call ExternalToolCall) -> Self {
         let value = match &call.call {
+            ExternalTool::RuntimeBuiltin {
+                name: RuntimeBuiltinToolName::FileSystemBash,
+                arguments,
+                ..
+            } if arguments.get("description").is_some() => {
+                let mut arguments = arguments.clone();
+                if let Value::Object(fields) = &mut arguments {
+                    fields.remove("description");
+                }
+                Cow::Owned(arguments)
+            }
             ExternalTool::RuntimeBuiltin { arguments, .. }
-            | ExternalTool::Provided { arguments, .. } => arguments,
+            | ExternalTool::Provided { arguments, .. } => Cow::Borrowed(arguments),
         };
 
         Self { value }
     }
 
     pub(super) fn to_filter_texts(&self) -> FilterTexts {
-        let mut value = self.value.to_owned();
+        let mut value = self.value.clone().into_owned();
         value.sort_all_objects();
 
         let mut spaced = Vec::new();
@@ -50,13 +66,13 @@ impl<'call> PublicArguments<'call> {
     }
 
     pub(super) fn to_canonical_json(&self) -> Vec<u8> {
-        let mut value = self.value.to_owned();
+        let mut value = self.value.clone().into_owned();
         value.sort_all_objects();
         serde_json::to_vec(&value).expect("serializing JSON arguments cannot fail")
     }
 
     pub(crate) fn to_value(&self) -> Value {
-        self.value.clone()
+        self.value.clone().into_owned()
     }
 }
 
@@ -264,7 +280,10 @@ mod tests {
     #[test]
     fn to_filter_texts_sorts_object_keys_and_uses_both_separator_spellings() {
         let value = json!({"z": 1, "a": {"d": 2, "c": 3}});
-        let texts = PublicArguments { value: &value }.to_filter_texts();
+        let texts = PublicArguments {
+            value: Cow::Borrowed(&value),
+        }
+        .to_filter_texts();
 
         assert_eq!(texts.spaced, r#"{"a": {"c": 3, "d": 2}, "z": 1}"#);
         assert_eq!(texts.compact, r#"{"a":{"c":3,"d":2},"z":1}"#);
@@ -273,7 +292,10 @@ mod tests {
     #[test]
     fn to_filter_texts_serializes_arrays_and_scalar_values() {
         let value = json!([null, true, false, "line\n\"quoted\", a: b", [2, 1]]);
-        let texts = PublicArguments { value: &value }.to_filter_texts();
+        let texts = PublicArguments {
+            value: Cow::Borrowed(&value),
+        }
+        .to_filter_texts();
 
         assert_eq!(
             texts.spaced,
@@ -344,7 +366,10 @@ mod tests {
         sample_arguments()
             .iter()
             .flat_map(|value| {
-                let texts = PublicArguments { value }.to_filter_texts();
+                let texts = PublicArguments {
+                    value: Cow::Borrowed(value),
+                }
+                .to_filter_texts();
                 [texts.spaced, texts.compact]
             })
             .collect()

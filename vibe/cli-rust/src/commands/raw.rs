@@ -34,6 +34,7 @@ fn set(app: &mut App, raw: bool) {
     crate::telemetry::raw_mode_toggled(app, raw);
     // Heights and table cells change, so a held selection would cover other text.
     app.selection.region = None;
+    // Main's rows only: `/raw` runs from the composer, hidden in a child view, and leaving a child drops its rows.
     app.view.markdown_cache = ui::markdown::MarkdownCache::default();
     app.view.scroll_anchor = crate::utils::scroll::bulk_toggle_anchor(
         app.view.scroll_target,

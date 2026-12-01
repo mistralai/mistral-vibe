@@ -9,7 +9,6 @@ import pytest
 from mistralai_vibe_local_harness.vibe import _storage
 from mistralai_vibe_local_harness.vibe._storage import SessionLease
 from tests.app_server.storage_usage._tree import NOW_MS
-from vibe.app_server._storage_usage import live
 from vibe.app_server._storage_usage.live import (
     archive_suggestion,
     delete_bytes,
@@ -18,10 +17,12 @@ from vibe.app_server._storage_usage.live import (
     open_sessions,
 )
 from vibe.app_server.protocol import (
+    StorageSessionSuggestion,
     StorageSessionUsage,
     StorageUsageSnapshot,
     StorageWorktreeUsage,
 )
+from vibe.core.session import session_lease
 from vibe.core.utils.file_lock import acquire_file_lock
 
 _GB = 10**9
@@ -248,7 +249,7 @@ def test_an_acquire_during_a_probe_waits_for_it_and_never_fails(
                 settled.set()
         acquire_file_lock(file, blocking=blocking)
 
-    monkeypatch.setattr(live, "acquire_file_lock", pause_probe)
+    monkeypatch.setattr(session_lease, "acquire_file_lock", pause_probe)
     monkeypatch.setattr(_storage, "_acquire_file_lock", report_wait)
     lease = SessionLease(tmp_path, "s1")
 
@@ -318,7 +319,7 @@ def test_a_store_whose_lease_directory_cannot_be_locked_counts_every_lease_held(
     def refuse(_file: object, *, blocking: bool = False) -> None:
         raise error
 
-    monkeypatch.setattr(live, "acquire_file_lock", refuse)
+    monkeypatch.setattr(session_lease, "acquire_file_lock", refuse)
 
     # Do
     found = open_sessions([tmp_path])
@@ -338,3 +339,70 @@ def test_a_store_without_a_lease_directory_has_no_open_session(tmp_path: Path) -
     # Assert
     assert found == set()
     assert not (tmp_path / "active").exists()
+
+
+def test_a_lease_that_cannot_be_probed_counts_as_open(tmp_path: Path) -> None:
+    """*Prepare*: A lease path that is a folder, so it cannot be opened.
+    *Do*: Read the open sessions.
+    *Assert*: Open: a session whose lease cannot be probed is never
+    suggested or deleted as closed.
+    """
+    # Prepare
+    (tmp_path / "active" / "odd.lock").mkdir(parents=True)
+
+    # Do
+    found = open_sessions([tmp_path])
+
+    # Assert
+    assert found == {"odd"}
+
+
+def test_both_suggestions_keep_their_wire_keys() -> None:
+    # One model serves both suggestions; its Python name is not on the wire.
+    fields = StorageUsageSnapshot.model_fields
+    assert fields["archive_suggestion"].annotation is StorageSessionSuggestion
+    assert fields["delete_suggestion"].annotation is StorageSessionSuggestion
+    assert fields["archive_suggestion"].serialization_alias == "archiveSuggestion"
+    assert fields["delete_suggestion"].serialization_alias == "deleteSuggestion"
+    assert StorageSessionSuggestion(session_ids=["s"]).model_dump(by_alias=True) == {
+        "inactiveDays": 30,
+        "sessionIds": ["s"],
+        "reclaimableBytes": 0,
+        "reclaimableAtLeast": False,
+    }
+
+
+def test_a_worktree_shared_with_an_archived_session_counts_as_freed_by_a_delete() -> (
+    None
+):
+    """*Prepare*: A session sharing one worktree with an archived session and
+    another with an active one.
+    *Do*: Compute what deleting it frees, alone and as a delete suggestion.
+    *Assert*: The worktree shared with the archived session counts, as the
+    delete removes it; the one shared with the active session does not.
+    """
+    # Prepare
+    snapshot = StorageUsageSnapshot(
+        scan_started_at=NOW_MS,
+        measured_at=NOW_MS,
+        sessions=[
+            _row("old", idle_days=40, archived=True).model_copy(
+                update={"history_bytes": 100}
+            ),
+            _row("archived-peer", idle_days=1, archived=True),
+            _row("active-peer", idle_days=1),
+        ],
+        worktrees=[
+            _worktree("with-archived", 1000, "old", "archived-peer"),
+            _worktree("with-active", 2000, "old", "active-peer"),
+        ],
+    )
+
+    # Do
+    alone = delete_bytes(snapshot, "old")
+    suggested = delete_suggestion(snapshot, set(), set(), NOW_MS)
+
+    # Assert
+    assert alone == (100 + 1000, False)
+    assert suggested.session_ids == ["old"]
+    assert suggested.reclaimable_bytes == 100 + 1000

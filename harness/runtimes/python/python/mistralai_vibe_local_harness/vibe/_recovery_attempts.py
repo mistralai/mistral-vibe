@@ -42,6 +42,11 @@ def recovery_attempts(session_root: Path, turn_id: str) -> int:
     return attempts if isinstance(attempts, int) and attempts > 0 else 0
 
 
+def recovery_exhausted(session_root: Path, turn_id: str) -> bool:
+    """Whether the Turn's recovery was started too often to offer it again."""
+    return recovery_attempts(session_root, turn_id) >= MAX_RECOVERY_ATTEMPTS
+
+
 def record_recovery_attempt(session_root: Path, turn_id: str) -> None:
     """Durably, since the recovery that follows may kill the process."""
     attempts = recovery_attempts(session_root, turn_id) + 1

@@ -226,7 +226,7 @@ fn a_bare_or_cramped_fence_drops_the_language_label() {
 #[test]
 fn a_narrow_fence_renders_bare() {
     // Below five content columns the box cannot fit its rails and text.
-    let rows: Vec<String> = markdown::render("```rust\nlet x = 1;\n```", 8)
+    let rows: Vec<String> = markdown::render("```rust\nlet x = 1;\n```", 6)
         .iter()
         .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
         .collect();

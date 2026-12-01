@@ -14,9 +14,9 @@ from unittest.mock import AsyncMock
 import pytest
 
 from tests.stubs.process_services import fake_process_services
-from vibe.app_server import stdio
+from vibe.app_server import _serving, stdio
 from vibe.app_server._agent_socket import AgentSocketMount
-from vibe.app_server._process_services import ProcessServices
+from vibe.app_server._process_services import ProcessServices, StartupTiming
 from vibe.app_server._runtime import HarnessProcess, HarnessServer
 from vibe.app_server.transport import (
     InvalidJsonRpcMessage,
@@ -73,6 +73,7 @@ def _stub_stdio_main(monkeypatch: pytest.MonkeyPatch) -> list[object]:
             legacy_harness=False,
             multiplex=False,
             additional_builtin_plugin_roots=[],
+            cli_plugins=False,
             agent_socket=None,
         ),
     )
@@ -143,17 +144,68 @@ async def test_serving_finishes_worktree_reaps_an_earlier_process_left(
     services = fake_process_services()
     sweeps: list[object] = []
     monkeypatch.setattr(services.worktrees, "sweep", lambda **kw: sweeps.append(kw))
-    monkeypatch.setattr(ProcessServices, "create", classmethod(lambda _cls: services))
-    monkeypatch.setattr(stdio, "_serve_with", AsyncMock())
+    timing_handoffs: list[StartupTiming | None] = []
+
+    def create(
+        _cls: type[ProcessServices], *, startup_timing: StartupTiming | None = None
+    ) -> ProcessServices:
+        timing_handoffs.append(startup_timing)
+        return services
+
+    monkeypatch.setattr(ProcessServices, "create", classmethod(create))
+    monkeypatch.setattr(
+        "vibe.app_server._worktree_housekeeping.STARTUP_SWEEP_DELAY_S", 0.0
+    )
+
+    async def serve_briefly(*_args: object, **_kwargs: object) -> None:
+        pending = services.worktrees._startup_sweep
+        assert pending is not None
+        await asyncio.wait_for(pending[1], 2.0)
+
+    monkeypatch.setattr(_serving, "serve_with", serve_briefly)
 
     await stdio._serve(
         cast(Any, None),
         multiplex=True,
         additional_builtin_plugin_roots=(),
         agent_socket=None,
+        tune_gc=False,
+        startup_started_at=1.0,
     )
 
+    assert timing_handoffs == [StartupTiming(1.0, "multiplex")]
     assert len(sweeps) == (1 if left_behind else 0)
+
+
+@pytest.mark.asyncio
+async def test_serving_cancels_deferred_worktree_sweep_on_early_exit(
+    monkeypatch: pytest.MonkeyPatch, config_dir: Path
+) -> None:
+    trash = config_dir / "worktrees" / ".trash" / "interrupted"
+    trash.mkdir(parents=True)
+    services = fake_process_services()
+    sweeps: list[object] = []
+    monkeypatch.setattr(services.worktrees, "sweep", lambda **kw: sweeps.append(kw))
+    monkeypatch.setattr(
+        ProcessServices, "create", classmethod(lambda _cls, **_kw: services)
+    )
+    monkeypatch.setattr(
+        "vibe.app_server._worktree_housekeeping.STARTUP_SWEEP_DELAY_S", 60.0
+    )
+    monkeypatch.setattr(_serving, "serve_with", AsyncMock())
+
+    await asyncio.wait_for(
+        stdio._serve(
+            cast(Any, None),
+            multiplex=True,
+            additional_builtin_plugin_roots=(),
+            agent_socket=None,
+            tune_gc=False,
+        ),
+        2.0,
+    )
+
+    assert sweeps == []
 
 
 @pytest.mark.parametrize("plugin_mcp", [False, True])
@@ -180,6 +232,7 @@ def test_stdio_main_neutralizes_stdout_after_serving(
             plugin_mcp=plugin_mcp,
             multiplex=False,
             additional_builtin_plugin_roots=[],
+            cli_plugins=False,
             agent_socket=None,
         ),
     )
@@ -210,7 +263,7 @@ async def test_stdio_server_creates_the_harness_behind_its_transport(
 ) -> None:
     harness = AsyncMock(spec=HarnessServer)
     factory = AsyncMock(return_value=harness)
-    monkeypatch.setattr("vibe.app_server._runtime.create_harness_server", factory)
+    monkeypatch.setattr("vibe.app_server._serving.create_harness_server", factory)
     warmed: list[HarnessProcess] = []
     monkeypatch.setattr(
         HarnessProcess, "start_connector_warm_up", lambda self: warmed.append(self)
@@ -246,10 +299,10 @@ async def test_stdio_server_with_an_agent_socket_mounts_it_in_its_process(
 ) -> None:
     harness = AsyncMock(spec=HarnessServer)
     factory = AsyncMock(return_value=harness)
-    monkeypatch.setattr("vibe.app_server._runtime.create_harness_server", factory)
+    monkeypatch.setattr("vibe.app_server._serving.create_harness_server", factory)
     built: list[dict[str, Any]] = []
     monkeypatch.setattr(
-        "vibe.app_server._runtime.HarnessProcess", lambda **kwargs: built.append(kwargs)
+        "vibe.app_server._serving.HarnessProcess", lambda **kwargs: built.append(kwargs)
     )
     mount = AgentSocketMount(Path("/tmp/agent.sock"))
 
@@ -283,6 +336,24 @@ def test_stdio_arguments_collect_every_builtin_plugin_root(
         Path("/bundle/plugins"),
         Path("/bundle/more-plugins"),
     ]
+
+
+def test_stdio_arguments_add_the_cli_plugin_root_only_when_asked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vibe.app_server._plugins import packaged_cli_plugin_root
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["vibe-app-server", "--cli-plugins", "--additional-builtin-plugin-root", "/b"],
+    )
+    asked = stdio._builtin_plugin_roots(stdio.parse_arguments())
+    monkeypatch.setattr(sys, "argv", ["vibe-app-server"])
+    default = stdio._builtin_plugin_roots(stdio.parse_arguments())
+
+    assert asked == [packaged_cli_plugin_root(), Path("/b")]
+    assert default == []
 
 
 @pytest.mark.asyncio
@@ -352,6 +423,104 @@ async def test_stdio_transport_uses_one_ordered_writer() -> None:
 
 
 @pytest.mark.asyncio
+async def test_stdio_healthy_send_avoids_admission_lock_and_pressure_counters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = BytesIO()
+    transport = StdioJsonRpcTransport(BytesIO(), output)
+    acquire = AsyncMock(wraps=transport._send_lock.acquire)
+    monkeypatch.setattr(transport._send_lock, "acquire", acquire)
+
+    for index in range(16):
+        await transport.send({"id": index})
+    await transport.close()
+
+    acquire.assert_not_awaited()
+    assert transport._high_water_senders == 0
+    assert transport._pressure_report is None
+    assert transport._max_encoded_line_bytes == len(b'{"id":10}\n')
+    assert [json.loads(line)["id"] for line in output.getvalue().splitlines()] == list(
+        range(16)
+    )
+
+
+async def _until_set_or_done(signal: asyncio.Event, task: asyncio.Task[Any]) -> None:
+    """Return once *signal* is set or *task* has ended, whichever comes first."""
+    probe = asyncio.create_task(signal.wait())
+    try:
+        await asyncio.wait((probe, task), return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        probe.cancel()
+        await asyncio.gather(probe, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_stdio_fast_path_cannot_overtake_a_waiting_sender(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    writer = BlockingWriter()
+    transport = StdioJsonRpcTransport(BytesIO(), writer, outbox_size=1)
+    waiting = asyncio.Event()
+    release = asyncio.Event()
+    enqueue = transport._enqueue
+
+    async def pause(
+        item: bytes | None, task: asyncio.Task[None], **kwargs: Any
+    ) -> None:
+        if item == b'{"id":2}\n':
+            waiting.set()
+            await release.wait()
+        await enqueue(item, task, **kwargs)
+
+    monkeypatch.setattr(transport, "_enqueue", pause)
+    # The writer has taken message 1 out of the outbox, which then has room.
+    outbox_get = transport._outbox.get
+    drained = asyncio.Event()
+
+    async def take() -> bytes | None:
+        item = await outbox_get()
+        if item == b'{"id":1}\n':
+            drained.set()
+        return item
+
+    monkeypatch.setattr(transport._outbox, "get", take)
+    # A sender is waiting for the admission lock its predecessor holds.
+    lock_acquire = transport._send_lock.acquire
+    queued = asyncio.Event()
+
+    async def acquire() -> bool:
+        if transport._send_lock.locked():
+            queued.set()
+        return await lock_acquire()
+
+    monkeypatch.setattr(transport._send_lock, "acquire", acquire)
+    pending: list[asyncio.Task[None]] = []
+    try:
+        await transport.send({"id": 0})
+        assert await asyncio.to_thread(writer.started.wait, 1)
+        await transport.send({"id": 1})
+        pending.append(asyncio.create_task(transport.send({"id": 2})))
+        await asyncio.wait_for(waiting.wait(), 1)
+        writer.release.set()
+        await drained.wait()
+        assert transport._outbox.empty()
+        pending.append(asyncio.create_task(transport.send({"id": 3})))
+        await _until_set_or_done(queued, pending[1])
+        assert queued.is_set()
+        assert not pending[1].done()
+        release.set()
+        await asyncio.gather(*pending)
+    finally:
+        writer.release.set()
+        release.set()
+        await asyncio.gather(*pending, return_exceptions=True)
+        await transport.close()
+    assert [
+        json.loads(line)["id"] for line in writer.output.getvalue().splitlines()
+    ] == [0, 1, 2, 3]
+
+
+@pytest.mark.asyncio
 async def test_stdio_transport_bounds_pending_output() -> None:
     writer = BlockingWriter()
     transport = StdioJsonRpcTransport(BytesIO(), writer, outbox_size=1)
@@ -371,6 +540,45 @@ async def test_stdio_transport_bounds_pending_output() -> None:
 
     messages = [json.loads(line) for line in writer.output.getvalue().splitlines()]
     assert messages == [{"id": 1}, {"id": 2}, {"id": 3}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repeat", range(3))
+async def test_stdio_transport_bounds_encoding_behind_a_blocked_writer(
+    monkeypatch: pytest.MonkeyPatch, repeat: int
+) -> None:
+    writer = BlockingWriter()
+    transport = StdioJsonRpcTransport(BytesIO(), writer, outbox_size=2)
+    payload = {"result": "x" * 65536}
+    dumps = json.dumps
+    encoded = 0
+
+    def record(message: Any, **kwargs: Any) -> str:
+        nonlocal encoded
+        if message is payload:
+            encoded += 1
+        return dumps(message, **kwargs)
+
+    monkeypatch.setattr(json, "dumps", record)
+    pending: list[asyncio.Task[None]] = []
+    try:
+        await transport.send(payload)
+        assert await asyncio.to_thread(writer.started.wait, 1)
+        await transport.send(payload)
+        await transport.send(payload)
+        pending = [asyncio.create_task(transport.send(payload)) for _ in range(128)]
+        # All senders run up to their first suspension before this barrier.
+        barrier = asyncio.get_running_loop().create_future()
+        asyncio.get_running_loop().call_soon(barrier.set_result, None)
+        await barrier
+        print(f"repeat={repeat} encoded_lines={encoded} blocked_senders={len(pending)}")
+        assert encoded <= 4
+    finally:
+        writer.release.set()
+        await asyncio.gather(*pending)
+        await transport.close()
+    messages = [json.loads(line) for line in writer.output.getvalue().splitlines()]
+    assert messages == [payload] * 131
 
 
 @pytest.mark.asyncio
@@ -438,6 +646,326 @@ async def test_stdio_close_propagates_flush_failure_from_full_outbox() -> None:
     writer.release.set()
     with pytest.raises(OSError, match="flush failed"):
         await asyncio.wait_for(closing, timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_blocked_output_keeps_real_dispatch_and_peer_control_progress(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    from vibe.app_server._dispatch import DispatchResult
+    from vibe.app_server._runtime import create_harness_server
+    from vibe.app_server.multiplex import serve_multiplexed
+    from vibe.app_server.protocol import EmptyResponse
+    from vibe.app_server.server import AppServer, _ClientRequest
+    from vibe.app_server.transport import memory_transport_pair
+
+    peer, incoming = memory_transport_pair()
+    writer = BlockingWriter()
+    writer.release.set()
+    output = StdioJsonRpcTransport(BytesIO(), writer, outbox_size=2)
+    servers: list[AppServer] = []
+    interrupted = asyncio.Event()
+    dispatched = 0
+
+    class DuplexTransport:
+        send = output.send
+        messages = incoming.messages
+        close = output.close
+
+    async def factory(channel: Any, _options: Any) -> Any:
+        harness = await create_harness_server(
+            channel,
+            transport_kind="stdio",
+            process=HarnessProcess(services=process_services),
+        )
+        servers.append(harness._server)
+        return harness
+
+    async def dispatch(self: AppServer, method: str, _params: Any) -> DispatchResult:
+        nonlocal dispatched
+        if method == "turn/interrupt":
+            interrupted.set()
+        dispatched += 1
+        return DispatchResult(EmptyResponse())
+
+    monkeypatch.setattr(AppServer, "_dispatch_request", dispatch)
+    serving = asyncio.create_task(serve_multiplexed(DuplexTransport(), factory))
+
+    async def send(channel: str, message: dict[str, Any]) -> None:
+        await peer.send({"channelId": channel, "message": message})
+
+    try:
+        async with asyncio.timeout(2):
+            for channel in ("1", "2"):
+                await send(
+                    channel,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": "initialize",
+                        "method": "initialize",
+                        "params": {
+                            "clientInfo": {"name": "pressure-test", "version": "1"}
+                        },
+                    },
+                )
+                while len(writer.output.getvalue().splitlines()) < int(channel):
+                    await asyncio.sleep(0.001)
+                await send(
+                    channel, {"jsonrpc": "2.0", "method": "initialized", "params": {}}
+                )
+            writer.started.clear()
+            writer.release.clear()
+            for index in range(64):
+                await send(
+                    "1",
+                    {
+                        "jsonrpc": "2.0",
+                        "id": index,
+                        "method": "projects/list",
+                        "params": {},
+                    },
+                )
+            assert await asyncio.to_thread(writer.started.wait, 1)
+            while dispatched < 64:
+                await asyncio.sleep(0)
+            response = asyncio.get_running_loop().create_future()
+            servers[1]._client_requests[7] = _ClientRequest(
+                method="tools/call", answer=response
+            )
+            await send("2", {"jsonrpc": "2.0", "id": 7, "result": {"output": "done"}})
+            await send(
+                "2",
+                {
+                    "jsonrpc": "2.0",
+                    "id": "interrupt",
+                    "method": "turn/interrupt",
+                    "params": {},
+                },
+            )
+            await asyncio.wait_for(response, 0.5)
+            await asyncio.wait_for(interrupted.wait(), 0.5)
+            await peer.send({"channelId": "2", "message": None})
+            while not servers[1]._shutdown_complete:
+                await asyncio.sleep(0)
+            assert not writer.release.is_set()
+            writer.release.set()
+            while output._pending_senders:
+                await asyncio.sleep(0)
+        await peer.close()
+        await asyncio.wait_for(serving, 2)
+    finally:
+        writer.release.set()
+        await peer.close()
+        await asyncio.wait_for(serving, 2)
+    frames = [json.loads(line) for line in writer.output.getvalue().splitlines()]
+    assert [
+        frame["message"]["id"]
+        for frame in frames
+        if frame["channelId"] == "1" and frame["message"] is not None
+    ][1:] == list(range(64))
+    assert {"channelId": "2", "message": None} in frames
+    assert {"channelId": "1", "message": None} in frames
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_active", [True, False])
+async def test_stdio_cancel_releases_encoding_admission(cancel_active: bool) -> None:
+    writer = BlockingWriter()
+    transport = StdioJsonRpcTransport(BytesIO(), writer, outbox_size=1)
+    pending: list[asyncio.Task[None]] = []
+    try:
+        await transport.send({"id": 0})
+        assert await asyncio.to_thread(writer.started.wait, 1)
+        await transport.send({"id": 1})
+        pending = [asyncio.create_task(transport.send({"id": i})) for i in (2, 3, 4)]
+        await asyncio.sleep(0)
+        cancelled = pending[0 if cancel_active else 1]
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        writer.release.set()
+        await asyncio.wait_for(
+            asyncio.gather(*(task for task in pending if task is not cancelled)), 1
+        )
+    finally:
+        writer.release.set()
+        await asyncio.gather(*pending, return_exceptions=True)
+        await transport.close()
+    assert [
+        json.loads(line)["id"] for line in writer.output.getvalue().splitlines()
+    ] == ([0, 1, 3, 4] if cancel_active else [0, 1, 2, 4])
+    assert transport._pending_senders == 0
+    assert not transport._send_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_stdio_close_racing_encoding_waiters_flushes_admitted_output() -> None:
+    writer = BlockingWriter()
+    transport = StdioJsonRpcTransport(BytesIO(), writer, outbox_size=1)
+    await transport.send({"id": 0})
+    assert await asyncio.to_thread(writer.started.wait, 1)
+    await transport.send({"id": 1})
+    pending = [asyncio.create_task(transport.send({"id": i})) for i in (2, 3, 4)]
+    await asyncio.sleep(0)
+    closing = asyncio.create_task(transport.close())
+    await asyncio.sleep(0)
+    writer.release.set()
+    results = await asyncio.wait_for(
+        asyncio.gather(*pending, return_exceptions=True), 1
+    )
+    await asyncio.wait_for(closing, 1)
+    assert results[0] is None
+    assert all(isinstance(result, RuntimeError) for result in results[1:])
+    assert [
+        json.loads(line)["id"] for line in writer.output.getvalue().splitlines()
+    ] == [0, 1, 2]
+    assert transport._pending_senders == 0
+    assert transport._pressure_report is None
+
+
+@pytest.mark.asyncio
+async def test_stdio_writer_failure_reaches_all_encoding_waiters() -> None:
+    writer = BlockingWriter(failure="write")
+    transport = StdioJsonRpcTransport(BytesIO(), writer, outbox_size=1)
+    await transport.send({"id": 0})
+    assert await asyncio.to_thread(writer.started.wait, 1)
+    await transport.send({"id": 1})
+    pending = [asyncio.create_task(transport.send({"id": i})) for i in range(2, 66)]
+    await asyncio.sleep(0)
+    writer.release.set()
+    results = await asyncio.wait_for(
+        asyncio.gather(*pending, return_exceptions=True), 1
+    )
+    assert all(isinstance(result, OSError) for result in results)
+    with pytest.raises(OSError, match="write failed"):
+        await transport.close()
+    assert transport._pending_senders == 0
+    assert transport._pressure_report is None
+    assert not transport._send_lock.locked()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("level", ["WARNING", "ERROR"])
+async def test_stdio_pressure_warning_reaches_configured_rotating_sink_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level: str
+) -> None:
+    import logging
+
+    from vibe.observability import logging as vibe_logging
+
+    test_logger = logging.Logger("pressure-test")
+    harness_logger = logging.getLogger("mistralai_vibe_local_harness")
+    initial_harness_level = harness_logger.level
+    monkeypatch.setenv("LOG_LEVEL", level)
+    monkeypatch.setattr(vibe_logging, "logger", test_logger)
+    monkeypatch.setattr("vibe.app_server.transport._PRESSURE_WARNING_DELAY_SECONDS", 0)
+    log_file = tmp_path / "vibe.log"
+    try:
+        vibe_logging.init_file_logging(log_file, target_logger=test_logger)
+        writer = BlockingWriter()
+        transport = StdioJsonRpcTransport(BytesIO(), writer, outbox_size=1)
+        pending: list[asyncio.Task[None]] = []
+        try:
+            await transport.send({"result": "private payload"})
+            assert await asyncio.to_thread(writer.started.wait, 1)
+            await transport.send({"id": 1})
+            pending = [
+                asyncio.create_task(transport.send({"id": i})) for i in range(64)
+            ]
+            await asyncio.sleep(0)
+            assert transport._pressure_report is not None
+            async with asyncio.timeout(1.5):
+                while not transport._pressure_reported:
+                    await asyncio.sleep(0.01)
+            contents = log_file.read_text()
+            assert contents.count("App-server output backpressure") == (
+                1 if level == "WARNING" else 0
+            )
+            assert "private payload" not in contents
+            writer.release.set()
+            await asyncio.gather(*pending)
+            assert log_file.read_text() == contents
+        finally:
+            writer.release.set()
+            await asyncio.gather(*pending, return_exceptions=True)
+            await transport.close()
+    finally:
+        for target in (test_logger, harness_logger):
+            for handler in tuple(target.handlers):
+                if getattr(handler, "baseFilename", None) == str(log_file):
+                    target.removeHandler(handler)
+                    handler.close()
+        harness_logger.setLevel(initial_harness_level)
+    assert harness_logger.level == initial_harness_level
+    assert transport._pending_senders == 0
+    assert transport._pressure_report is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["setup", "close", "cancel"])
+async def test_pressure_sink_failure_restores_shared_logger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    import logging
+
+    from vibe.observability import logging as vibe_logging
+
+    harness_logger = logging.getLogger("mistralai_vibe_local_harness")
+    initial_level = harness_logger.level
+    initial_handlers = tuple(harness_logger.handlers)
+    initialize = vibe_logging.init_file_logging
+    close = StdioJsonRpcTransport.close
+
+    def failed_setup(*args: Any, **kwargs: Any) -> None:
+        initialize(*args, **kwargs)
+        raise RuntimeError("setup failed")
+
+    async def failed_close(self: StdioJsonRpcTransport) -> None:
+        await close(self)
+        if failure == "cancel":
+            raise asyncio.CancelledError
+        raise RuntimeError("close failed")
+
+    if failure == "setup":
+        monkeypatch.setattr(vibe_logging, "init_file_logging", failed_setup)
+    else:
+        monkeypatch.setattr(StdioJsonRpcTransport, "close", failed_close)
+    with pytest.raises(asyncio.CancelledError if failure == "cancel" else RuntimeError):
+        await test_stdio_pressure_warning_reaches_configured_rotating_sink_once(
+            tmp_path, monkeypatch, "WARNING"
+        )
+    assert harness_logger.level == initial_level
+    assert tuple(harness_logger.handlers) == initial_handlers
+
+
+@pytest.mark.asyncio
+async def test_stdio_healthy_and_transient_output_pressure_are_quiet(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    writer = BlockingWriter()
+    transport = StdioJsonRpcTransport(BytesIO(), writer, outbox_size=1)
+    await transport.send({"id": 0})
+    assert await asyncio.to_thread(writer.started.wait, 1)
+    await transport.send({"id": 1})
+    pending = [asyncio.create_task(transport.send({"id": i})) for i in range(64)]
+    await asyncio.sleep(0)
+    assert transport._pressure_report is not None
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
+    assert transport._pressure_report is None
+    assert transport._pending_senders == 0
+    pending = [asyncio.create_task(transport.send({"id": i})) for i in range(64)]
+    await asyncio.sleep(0)
+    assert transport._pressure_report is not None
+    closing = asyncio.create_task(transport.close())
+    await asyncio.sleep(0)
+    assert transport._pressure_report is None
+    writer.release.set()
+    await asyncio.gather(*pending, return_exceptions=True)
+    await closing
+    assert not transport._pressure_reported
+    assert "App-server output backpressure" not in caplog.text
 
 
 @pytest.mark.asyncio

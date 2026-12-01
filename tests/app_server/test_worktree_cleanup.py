@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-import json
 from pathlib import Path
 from threading import Event
 
@@ -10,14 +9,10 @@ from git import Repo
 import pytest
 
 from tests.stubs.background_worker import in_process_worktree_housekeeping
-from vibe.app_server._worktree_cleanup import WorktreeCleanup, session_finished
+from tests.stubs.worktree_snapshots import snapshot_ref
+from vibe.app_server._worktree_cleanup import WorktreeCleanup
 from vibe.app_server._worktree_session import SessionWorktrees
-from vibe.core.git.worktree import (
-    SNAPSHOT_REF_PREFIX,
-    ManagedWorktree,
-    PreparedWorktree,
-    WorktreeRepository,
-)
+from vibe.core.git.worktree import ManagedWorktree, PreparedWorktree, WorktreeRepository
 from vibe.core.git.worktree.record import WorktreeClaim
 from vibe.core.trusted_folders import TrustedFoldersManager
 
@@ -94,7 +89,7 @@ def test_an_archived_sessions_worktree_is_removed_in_the_background(
     # Assert
     assert cleanup.wait_idle(timeout=30)
     assert not worktree.root.exists()
-    assert repo.commit(f"{SNAPSHOT_REF_PREFIX}/{worktree.name}")
+    assert repo.commit(snapshot_ref(repo, worktree.name))
 
 
 def test_scheduling_does_not_wait_for_the_removal(
@@ -337,42 +332,6 @@ def test_retries_stop_after_the_last_delay(
     assert worktree.root.is_dir()
 
 
-@pytest.mark.parametrize(
-    ("archived_at", "expected"), [("2026-10-12T10:00:00+00:00", True), (None, False)]
-)
-def test_session_finished_reads_the_session_metadata(
-    tmp_path: Path, archived_at: str | None, expected: bool
-) -> None:
-    session_dir = tmp_path / "session-a"
-    session_dir.mkdir()
-    (session_dir / "meta.json").write_text(
-        json.dumps({
-            "session_id": "session-a",
-            "start_time": "2026-10-12T09:00:00+00:00",
-            "end_time": None,
-            "git_commit": None,
-            "git_branch": None,
-            "environment": {},
-            "username": "tester",
-            "archived_at": archived_at,
-        })
-    )
-
-    assert session_finished(session_dir) is expected
-
-
-def test_a_deleted_session_is_finished(tmp_path: Path) -> None:
-    assert session_finished(tmp_path / "deleted-session") is True
-
-
-def test_a_session_with_unreadable_metadata_keeps_its_worktree(tmp_path: Path) -> None:
-    session_dir = tmp_path / "session-a"
-    session_dir.mkdir()
-    (session_dir / "meta.json").write_text("{not json")
-
-    assert session_finished(session_dir) is False
-
-
 @pytest.mark.parametrize("trust", ["untrusted", "session", "persisted"])
 def test_background_worker_uses_injected_persisted_source_policy(
     tmp_path: Path, trust: str
@@ -394,6 +353,8 @@ def test_background_worker_uses_injected_persisted_source_policy(
         store.trust_for_session(root)
     # The global singleton's temporary grant must never authorize this worker.
     trusted_folders_manager.trust_for_session(root)
+    # Archived, still on disk: the reap keeps a recovery record for it.
+    (root / "sessions" / "background-filter").mkdir(parents=True)
     worktree, managed = _managed_worktree(root, "background-filter")
     (worktree.root / "file.txt").write_text("S:changed\n")
     marker.unlink(missing_ok=True)
@@ -423,23 +384,26 @@ def test_a_broken_checkout_is_reported_once_then_skipped(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """*Prepare*: A finished worktree whose checkout lost its `.git`.
-    *Do*: Reap it, sweep, and prune it, again and again.
+    *Do*: Reap it, sweep, and prune it, again and again, each time from a
+    restarted worker.
     *Assert*: One warning, no retry scheduled, and the directory is kept.
     """
     # Prepare
     _init_repo(tmp_path)
     worktree, _ = _managed_worktree(tmp_path, "lost-git")
     _break_checkout(worktree.root)
-    cleanup = WorktreeCleanup(session_finished=_archived, retry_delays=(0.01,) * 3)
 
     # Do
     with caplog.at_level("WARNING", logger="vibe"):
         for _ in range(3):
+            cleanup = WorktreeCleanup(
+                session_finished=_archived, retry_delays=(0.01,) * 3
+            )
             cleanup.schedule(worktree.root)
             assert cleanup.wait_idle(timeout=30)
             cleanup.sweep()
             assert cleanup.wait_idle(timeout=30)
-        cleanup.prune(0)
+            cleanup.prune(0)
 
     # Assert
     warnings = [r for r in caplog.records if r.levelname == "WARNING"]
@@ -497,3 +461,225 @@ def test_prune_skips_a_broken_checkout_and_removes_the_next_oldest(
     assert broken.root.is_dir()
     assert not oldest_whole.root.exists()
     assert newest.root.is_dir()
+
+
+_UNTRUSTED_REFUSALS = {
+    "filters": "untrusted Git filters",
+    "submodules": "untrusted submodule contents",
+}
+
+
+def _untrusted_repo(root: Path, kind: str) -> tuple[Repo, TrustedFoldersManager]:
+    from vibe.core.trusted_folders import trusted_folders_manager
+
+    repo = _init_repo(root)
+    if kind == "filters":
+        repo.git.config("filter.probe.clean", "cat")
+    else:
+        repo.git.update_index(
+            "--add", "--cacheinfo", f"160000,{repo.head.commit.hexsha},sub"
+        )
+        repo.index.commit("submodule")
+    store = trusted_folders_manager.for_session()
+    store.add_untrusted(root)
+    return repo, store
+
+
+def _count_snapshots(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    snapshot = PreparedWorktree.snapshot
+    attempts: list[Path] = []
+
+    def counted(prepared: PreparedWorktree) -> str:
+        attempts.append(prepared.root)
+        return snapshot(prepared)
+
+    monkeypatch.setattr(PreparedWorktree, "snapshot", counted)
+    return attempts
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+
+
+@pytest.mark.parametrize("kind", ["filters", "submodules"])
+def test_work_kept_for_an_untrusted_repository_is_retried_once_it_is_trusted(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, kind: str
+) -> None:
+    """*Prepare*: A finished worktree with unsaved work, in a repository whose
+    untrusted Git filters or submodules stop the snapshot.
+    *Do*: Reap, sweep and prune it again and again, then trust the repository.
+    *Assert*: One warning that says what to trust, and no retries while
+    untrusted; then it is removed.
+    """
+    # Prepare
+    root = tmp_path / "source"
+    repo, store = _untrusted_repo(root, kind)
+    worktree, _ = _managed_worktree(root, "untrusted")
+    (worktree.root / "file.txt").write_text("unsaved\n")
+    cleanup = WorktreeCleanup(
+        session_finished=_archived, retry_delays=(0.01,) * 3, trust_store=store
+    )
+
+    # Do
+    with caplog.at_level("WARNING", logger="vibe"):
+        for _ in range(3):
+            cleanup.schedule(worktree.root)
+            assert cleanup.wait_idle(timeout=30)
+            cleanup.sweep()
+            assert cleanup.wait_idle(timeout=30)
+            cleanup.prune(0)
+
+    # Assert
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1, warnings
+    assert _UNTRUSTED_REFUSALS[kind] in warnings[0]
+    assert f"Trust {root} to let Vibe clean it up." in warnings[0]
+    assert worktree.root.is_dir()
+
+    store.add_trusted(root)
+    cleanup.sweep()
+    assert cleanup.wait_idle(timeout=30)
+    assert not worktree.root.exists()
+    repo.close()
+
+
+@pytest.mark.parametrize("kind", ["filters", "submodules"])
+def test_a_restarted_worker_does_not_retry_work_an_untrusted_repository_keeps(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    """*Prepare*: A finished worktree an untrusted repository kept once.
+    *Do*: Reap, sweep and prune it from new workers, as after each idle exit
+    and in each app-server process.
+    *Assert*: No other snapshot attempt and no other warning.
+    """
+    # Prepare
+    root = tmp_path / "source"
+    repo, store = _untrusted_repo(root, kind)
+    worktree, _ = _managed_worktree(root, "untrusted")
+    (worktree.root / "file.txt").write_text("unsaved\n")
+    attempts = _count_snapshots(monkeypatch)
+    with caplog.at_level("WARNING", logger="vibe"):
+        first = WorktreeCleanup(
+            session_finished=_archived, retry_delays=(0.01,), trust_store=store
+        )
+        first.schedule(worktree.root)
+        assert first.wait_idle(timeout=30)
+
+        # Do
+        for _ in range(3):
+            restarted = WorktreeCleanup(
+                session_finished=_archived, retry_delays=(0.01,), trust_store=store
+            )
+            restarted.schedule(worktree.root)
+            restarted.sweep()
+            assert restarted.wait_idle(timeout=30)
+            restarted.prune(0)
+
+    # Assert
+    assert attempts == [worktree.root]
+    assert len(_warnings(caplog)) == 1, _warnings(caplog)
+    assert worktree.root.is_dir()
+    repo.close()
+
+
+def test_a_kept_worktree_is_retried_once_its_repository_drops_the_untrusted_filter(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A finished worktree an untrusted repository's Git filter kept.
+    *Do*: Remove the filter from the repository config, without trusting it,
+    then sweep from a new worker.
+    *Assert*: The snapshot now runs and the worktree is removed.
+    """
+    # Prepare
+    root = tmp_path / "source"
+    repo, store = _untrusted_repo(root, "filters")
+    worktree, _ = _managed_worktree(root, "untrusted")
+    (worktree.root / "file.txt").write_text("unsaved\n")
+    first = WorktreeCleanup(
+        session_finished=_archived, retry_delays=(), trust_store=store
+    )
+    first.schedule(worktree.root)
+    assert first.wait_idle(timeout=30)
+    assert worktree.root.is_dir()
+
+    # Do
+    repo.git.config("--unset", "filter.probe.clean")
+    restarted = WorktreeCleanup(
+        session_finished=_archived, retry_delays=(), trust_store=store
+    )
+    restarted.sweep()
+
+    # Assert
+    assert restarted.wait_idle(timeout=30)
+    assert not worktree.root.exists()
+    repo.close()
+
+
+@pytest.mark.parametrize("kind", ["filters", "submodules"])
+def test_prune_keeps_an_active_worktree_an_untrusted_repository_keeps_until_trusted(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    """*Prepare*: A worktree whose session is not finished, over the retention
+    limit, in a repository whose untrusted Git filters or submodules stop the
+    snapshot.
+    *Do*: Prune it again and again from new workers, then trust the repository
+    and prune once more.
+    *Assert*: One snapshot attempt and one warning while untrusted; then the
+    prune removes it.
+    """
+    # Prepare
+    root = tmp_path / "source"
+    repo, store = _untrusted_repo(root, kind)
+    worktree, _ = _managed_worktree(root, "active")
+    (worktree.root / "file.txt").write_text("unsaved\n")
+    attempts = _count_snapshots(monkeypatch)
+
+    # Do
+    with caplog.at_level("WARNING", logger="vibe"):
+        removed = [
+            WorktreeCleanup(
+                session_finished=lambda _dir: False, trust_store=store
+            ).prune(0)
+            for _ in range(3)
+        ]
+
+    # Assert
+    assert removed == [0, 0, 0]
+    assert attempts == [worktree.root]
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1, warnings
+    assert _UNTRUSTED_REFUSALS[kind] in warnings[0]
+    assert worktree.root.is_dir()
+
+    store.add_trusted(root)
+    cleanup = WorktreeCleanup(session_finished=lambda _dir: False, trust_store=store)
+    assert cleanup.prune(0) == 1
+    assert not worktree.root.exists()
+    repo.close()
+
+
+def test_a_mark_written_after_its_claim_is_deleted_leaves_nothing(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A worktree claim another process just deleted.
+    *Do*: Write the unremovable mark a slower cleanup computed before.
+    *Assert*: The claim directory is gone, not kept alive by the mark.
+    """
+    # Prepare
+    from vibe.core.git.worktree.record import UnremovableMark
+
+    _init_repo(tmp_path)
+    _, managed = _managed_worktree(tmp_path, "deleted")
+    managed.claim.delete()
+
+    # Do
+    managed.claim.write_unremovable(UnremovableMark(signature=(None,)))
+
+    # Assert
+    assert not managed.claim.directory.exists()

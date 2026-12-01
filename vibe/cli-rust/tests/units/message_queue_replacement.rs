@@ -48,7 +48,7 @@ fn replacement_before_enqueue_answer_updates_in_place() {
     message_queue::replace_selected(&mut app, &stub(), "edited".to_string());
 
     assert_eq!(app.queue.items.len(), 1);
-    assert_eq!(app.queue.items[0].text, "edited");
+    assert_eq!(app.queue.items[0].prompt.text, "edited");
     assert!(!app.queue.items[0].sent);
 }
 
@@ -142,7 +142,7 @@ fn consumed_replacement_copies_the_edit_without_overwriting_a_survivor() {
         .queue
         .items
         .iter()
-        .map(|item| item.text.as_str())
+        .map(|item| item.prompt.text.as_str())
         .collect();
     assert_eq!(texts, ["survivor", "edited"]);
 }
@@ -191,7 +191,7 @@ fn failed_replacement_keeps_the_prompt_and_surfaces_the_error() {
         ),
     );
 
-    assert_eq!(app.queue.items[0].text, "edited");
+    assert_eq!(app.queue.items[0].prompt.text, "edited");
     assert!(!app.queue.items[0].sent);
     assert!(!app.queue.items[0].replacing);
     assert_eq!(
@@ -241,7 +241,7 @@ fn consumed_group_requeues_more_than_the_event_history_limit() {
         .queue
         .items
         .iter()
-        .map(|item| item.text.as_str())
+        .map(|item| item.prompt.text.as_str())
         .collect();
     let expected: Vec<_> = (0..10).map(|index| format!("text-{index}")).collect();
     assert_eq!(texts, expected);
@@ -273,7 +273,7 @@ fn an_edit_during_a_replace_is_requeued_once_with_its_latest_text() {
         .queue
         .items
         .iter()
-        .map(|item| item.text.as_str())
+        .map(|item| item.prompt.text.as_str())
         .collect();
     assert_eq!(texts, ["latest"]);
 }
@@ -291,7 +291,7 @@ fn turn_started_requeues_an_unsent_prompt_without_an_in_flight_replace() {
     assert!(message_queue::turn_started(&mut app, &stub(), "queue-1"));
 
     assert_eq!(app.queue.items.len(), 1);
-    assert_eq!(app.queue.items[0].text, "late");
+    assert_eq!(app.queue.items[0].prompt.text, "late");
     assert_eq!(
         app.queue.items[0].server_message_id,
         app.queue.items[0].message_id

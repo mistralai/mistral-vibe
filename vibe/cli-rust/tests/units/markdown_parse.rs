@@ -251,7 +251,7 @@ fn rules_accept_all_three_marker_forms() {
 
 #[test]
 fn rules_render_as_a_blank_padded_thematic_row() {
-    let lines = render("a\n\n---\n\nb", 12);
+    let lines = render("a\n\n---\n\nb", 10);
     let rendered: Vec<String> = lines
         .iter()
         .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())

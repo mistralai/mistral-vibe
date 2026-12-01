@@ -62,7 +62,7 @@ pub(super) fn build<'a>(
             if entry.pending && queue_top.is_none() {
                 queue_top = Some(top);
             }
-            let entry_expanded = expanded.contains(entry.id);
+            let entry_expanded = entry.is_open(expanded);
             let group_expanded = entry
                 .group
                 .as_ref()

@@ -11,15 +11,12 @@ from typing import Any, cast
 import pytest
 
 from mistralai_vibe_local_harness.protocol import (
-    RustCompletionFinishReason,
-    RustCompletionResult,
     RustCompletionResultToolCallPart,
     RustCompletionSucceededEvent,
     RustTextContentBlock,
-    RustTokenUsage,
 )
 from mistralai_vibe_local_harness.vibe import _local_actions
-from tests.app_server._session_api_harness import api_host
+from tests.app_server._session_api_harness import api_host, model_answer
 from tests.stubs.subagent_programs import spawn_only
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._unified_harness_backend_adapter import (
@@ -37,7 +34,6 @@ from vibe.app_server.protocol import (
     TurnStartParams,
 )
 
-USAGE = RustTokenUsage(input_tokens=10, output_tokens=5, total_tokens=15)
 SUBAGENT = "researcher"
 AGENT_TYPE = "reviewer"
 REVIEWER = """\
@@ -72,11 +68,11 @@ class _Model:
         ):
             await hold.wait()
         if action.turn_id is not None and action.turn_id.startswith("child-"):
-            return _answer(action, [RustTextContentBlock(text="reviewed")])
+            return model_answer(action, [RustTextContentBlock(text="reviewed")])
         last = messages[-1]
         if last.role == "tool":
             self.spawned.append(json.dumps(last.model_dump(mode="json")))
-            return _answer(action, [RustTextContentBlock(text="done")])
+            return model_answer(action, [RustTextContentBlock(text="done")])
         # A named agent type brings its own instructions, so the spawn gives none.
         typed = spawn_only(SUBAGENT, "Look").replace(
             'instructions: "Follow the message.", message:',
@@ -88,18 +84,7 @@ class _Model:
             name="run_typescript",
             arguments_json=json.dumps({"code": typed}),
         )
-        return _answer(action, [spawn], finish_reason="tool_call")
-
-
-def _answer(
-    action: Any, parts: list[Any], *, finish_reason: RustCompletionFinishReason = "stop"
-) -> RustCompletionSucceededEvent:
-    return RustCompletionSucceededEvent(
-        action_id=action.action_id,
-        result=RustCompletionResult(
-            parts=parts, finish_reason=finish_reason, usage=USAGE
-        ),
-    )
+        return model_answer(action, [spawn], finish_reason="tool_call")
 
 
 @pytest.fixture(autouse=True)

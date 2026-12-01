@@ -47,7 +47,7 @@ fn prompt_added_while_a_promoted_replace_settles_keeps_fifo_order() {
         app.queue
             .items
             .iter()
-            .map(|item| item.text.as_str())
+            .map(|item| item.prompt.text.as_str())
             .collect::<Vec<_>>(),
         ["second", "third"]
     );

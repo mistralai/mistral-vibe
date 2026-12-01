@@ -7,11 +7,13 @@ and parses provider chunks back into :class:`LLMChunk` values.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import aclosing
+from datetime import datetime
 import json
 from typing import Any, ClassVar, NamedTuple
 
+from mistralai_vibe_local_harness.vibe._credentials import ProviderCredentialSnapshot
 from mistralai_vibe_local_harness.vibe.adapters.generic._model import (
     AvailableTool,
     LLMChunk,
@@ -129,6 +131,26 @@ class APIAdapter(ABC):
     def parse_response(
         self, data: dict[str, Any], provider: ProviderView
     ) -> LLMChunk: ...
+
+    def sign(
+        self,
+        *,
+        url: str,
+        headers: Mapping[str, str],
+        body: bytes,
+        credential: ProviderCredentialSnapshot,
+        provider: ProviderView,
+        now: datetime,
+    ) -> dict[str, str]:
+        """The headers to send for one attempt of a prepared request.
+
+        Called just before each attempt, retries included, with the final URL
+        and headers. Override for a provider whose authorization depends on
+        the request and the time it is sent, such as an AWS signature; the
+        default sends the headers unchanged.
+        """
+        del url, body, credential, provider, now
+        return dict(headers)
 
     def finish_message(self, message: LLMMessage) -> LLMMessage:
         """Settle a fully streamed message before it becomes the completion result.

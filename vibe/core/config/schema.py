@@ -28,9 +28,32 @@ class ConfigSchema(BaseModel):
     _defined_entries: dict[str, dict[str, tuple[str, ...]]] = PrivateAttr(
         default_factory=dict
     )
+    _entry_origins: dict[str, dict[str, tuple[str, ...]]] = PrivateAttr(
+        default_factory=dict
+    )
+    _layer_order: tuple[str, ...] = PrivateAttr(default=())
 
     def origin_of(self, key: str) -> str | None:
         return self._origins.get(key)
+
+    def entry_origins(self, key: str) -> Mapping[str, tuple[str, ...]]:
+        """For a concatenated list field, the layers that listed each entry.
+
+        ``origin_of`` names only the last layer that touched the field; this
+        names every layer behind each entry, in stack order, once per time it
+        lists it. Recorded beside the values, never used to merge them.
+        """
+        return self._entry_origins.get(key, {})
+
+    def layer_rank(self, layer: str) -> int:
+        """The layer's place in the stack this config was built from, lowest
+        first, counting the layers the build skipped as empty or untrusted;
+        -1 for a layer not in that stack.
+        """
+        try:
+            return self._layer_order.index(layer)
+        except ValueError:
+            return -1
 
     def defined_entries_by_layer(self, key: str) -> Mapping[str, tuple[str, ...]]:
         """The entries each layer defines in a deep-merged field, in stack order.

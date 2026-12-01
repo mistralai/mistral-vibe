@@ -1,7 +1,7 @@
 //! The `/release-notes` screen: search row, release notes, full-changelog link, hints.
 
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear};
 use ratatui::Frame;
@@ -41,7 +41,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     crate::mouse::register_region(app, area, MouseTarget::Blocked);
 
     f.render_widget(Clear, box_area);
-    let surface = Style::default().bg(theme::background());
+    let surface = theme::on_bg::plain();
     f.buffer_mut().set_style(box_area, surface);
     let primary = surface.fg(theme::primary());
     let title = Line::from(vec![
@@ -67,7 +67,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
 
 /// The full-changelog link under the notes; the URL stays readable to copy without a click.
 fn draw_link(app: &mut App, f: &mut Frame, row: Rect) {
-    let muted = theme::muted_style().bg(theme::background());
+    let muted = theme::on_bg::muted();
     let link = muted.add_modifier(Modifier::UNDERLINED);
     let (x, _) = f
         .buffer_mut()
@@ -105,7 +105,7 @@ fn draw_body(app: &mut App, f: &mut Frame, body: Rect) {
     state.scroll = state.scroll.min(total.saturating_sub(state.page));
     let scroll = state.scroll;
     if total == 0 {
-        let muted = theme::muted_style().bg(theme::background());
+        let muted = theme::on_bg::muted();
         f.buffer_mut()
             .set_stringn(body.x + 2, body.y, NO_MATCH, body.width as usize, muted);
         return;
@@ -128,16 +128,6 @@ fn draw_body(app: &mut App, f: &mut Frame, body: Rect) {
         }
     }
     app.release_notes.links = links;
-    if total > body.height as usize {
-        let bar = Rect::new(body.right(), body.y, 1, body.height);
-        scrollbar::draw_large(
-            app,
-            f,
-            MouseTarget::ReleaseNotes,
-            bar,
-            total,
-            body.height as usize,
-            scroll,
-        );
-    }
+    let target = MouseTarget::ReleaseNotes;
+    scrollbar::column(app, f, target, body.right(), body, total, scroll);
 }

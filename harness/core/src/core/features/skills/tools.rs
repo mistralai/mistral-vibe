@@ -6,18 +6,30 @@
 use schemars::JsonSchema;
 use serde_json::Value;
 
+use crate::core::features::catalogs::CatalogPlacement;
 use crate::core::tools::external::RuntimeBuiltinToolName;
 use crate::core::tools::schema::ToolSchema;
 
 use super::SkillDefinition;
 
-const DESCRIPTION: &str = concat!(
-    "Load a specialized skill that provides domain-specific instructions and workflows. ",
-    "When a task matches one of the available skills listed in your system prompt, ",
-    "call this tool with the exact skill name to load the full skill instructions. ",
-    "Only listed names are valid. Call exactly with {\"name\":\"<exact name>\"}; ",
-    "no other argument keys are accepted."
-);
+/// The `skill` tool description, naming where the skills catalog is.
+macro_rules! description {
+    ($catalog:literal) => {
+        concat!(
+            "Load a specialized skill that provides domain-specific instructions and workflows. ",
+            "When a task matches one of the available skills listed in ",
+            $catalog,
+            ", call this tool with the exact skill name to load the full skill instructions. ",
+            "Only listed names are valid. Call exactly with {\"name\":\"<exact name>\"}; ",
+            "no other argument keys are accepted."
+        )
+    };
+}
+
+const DESCRIPTION: &str = description!("your system prompt");
+
+/// [`DESCRIPTION`] for a Session whose catalogs are instructions.
+const INSTRUCTIONS_CATALOG_DESCRIPTION: &str = description!("`<available-skills>`");
 
 #[derive(JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -78,16 +90,21 @@ pub(crate) fn tool() -> ToolSpec {
     }
 }
 
+/// The model-facing `skill` tool, whose description says where the catalog is.
 pub(crate) fn direct_tool<'a>(
     mode: super::Mode,
     skills: impl IntoIterator<Item = &'a SkillDefinition>,
+    catalogs: CatalogPlacement,
 ) -> Option<DirectToolSpec> {
     if !mode.exposes(skills) {
         return None;
     }
     Some(DirectToolSpec {
         name: ToolName::Read,
-        description: DESCRIPTION,
+        description: match catalogs {
+            CatalogPlacement::SystemPrompt => DESCRIPTION,
+            CatalogPlacement::Instructions => INSTRUCTIONS_CATALOG_DESCRIPTION,
+        },
         input_schema: SkillReadArguments::tool_schema(),
     })
 }

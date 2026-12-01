@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pytest
 
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+    AgentResultContextMessageHistoryEntry,
     CheckpointHistoryEntry,
     HistoryEntry,
     HistoryEntryAddedEvent,
@@ -25,13 +26,19 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     UnknownHistoryEntry,
 )
 from vibe.app_server import _session_api_projection
-from vibe.app_server._session_api_projection import ApiHistoryProjection, EntryChange
+from vibe.app_server._session_api_projection import (
+    ApiHistoryProjection,
+    EntryChange,
+    ReadProjections,
+)
 from vibe.app_server._unified_history_projection import project_raw_history_entry
 from vibe.app_server.models import (
     AnsweredCallbackState,
+    PublicAgentResultEntry,
     PublicCallbackEntry,
     PublicEntryGenerationStatus,
     PublicHistoryEntry,
+    PublicMessageEntry,
     UserAnswer,
     UserInputCallbackOutput,
     UserQuestionResult,
@@ -246,7 +253,11 @@ def _has_call_without_result(entries: Sequence[HistoryEntry]) -> bool:
 def _projected_at_once(
     entries: Sequence[HistoryEntry], display_roots: Sequence[Path] = (ROOT,)
 ) -> list[PublicHistoryEntry]:
-    """Each entry's runtime-format record projected as the adapter does, at once."""
+    """Each entry's runtime-format record projected as the adapter does, at once.
+
+    Messages come without a source: ``test_message_source.py`` covers it, so
+    compare them with ``_without_sources``.
+    """
     ordered = sorted(entries, key=lambda entry: entry.index)
     results = {
         entry.tool_call_id: entry
@@ -265,10 +276,19 @@ def _projected_at_once(
             if isinstance(entry, ToolCallHistoryEntry)
             else None
         )
-        raw = _session_api_projection._raw_entry(entry, SESSION_ID, result)
+        raw = _session_api_projection._raw_entry(entry, SESSION_ID, result, None)
         if raw is not None:
             history.extend(project_raw_history_entry(raw, tuple(display_roots)))
-    return history
+    return _without_sources(history)
+
+
+def _without_sources(history: Sequence[PublicHistoryEntry]) -> list[PublicHistoryEntry]:
+    return [
+        entry.model_copy(update={"source": None})
+        if isinstance(entry, PublicMessageEntry)
+        else entry
+        for entry in history
+    ]
 
 
 def _projection(entries: Sequence[HistoryEntry] = ()) -> ApiHistoryProjection:
@@ -300,7 +320,7 @@ def test_reset_gives_the_history_a_read_projects() -> None:
     history = ApiHistoryProjection(SESSION_ID, [ROOT]).reset(entries)
 
     # Assert
-    assert history == _projected_at_once(entries)
+    assert _without_sources(history) == _projected_at_once(entries)
     assert [entry.id for entry in history] == [
         "user-1",
         "user-1:invoked-skill:lint",
@@ -331,7 +351,7 @@ def test_events_applied_one_by_one_give_the_same_history_as_a_reset() -> None:
         entries = _entries(steps[:count])
         assert projection.history == _projection(entries).history
         if not _has_call_without_result(entries):
-            assert projection.history == _projected_at_once(entries)
+            assert _without_sources(projection.history) == _projected_at_once(entries)
 
 
 def test_a_tool_call_shows_once_its_result_arrives() -> None:
@@ -421,8 +441,8 @@ def test_a_tool_result_with_a_status_a_newer_host_added_shows_completed() -> Non
     })
 
     # Do
-    effect = _session_api_projection._raw_entry(_tool_call(), SESSION_ID, result)
-    shown = _session_api_projection._raw_entry(message, SESSION_ID, None)
+    effect = _session_api_projection._raw_entry(_tool_call(), SESSION_ID, result, None)
+    shown = _session_api_projection._raw_entry(message, SESSION_ID, None, None)
 
     # Assert
     assert str(result.generation_status) == "archived"
@@ -485,46 +505,317 @@ def test_a_patch_for_an_entry_outside_the_page_changes_nothing() -> None:
     assert projection.history == before
 
 
+_QUESTION_REQUEST: Any = {
+    "questions": [
+        {"question": "Ship it?", "options": [{"label": "Yes"}, {"label": "No"}]}
+    ]
+}
+_QUESTION_ANSWER = UserInputCallbackOutput(
+    result=UserQuestionResult(answers=[UserAnswer(question="Ship it?", answer="Yes")])
+)
+
+
+def _question_call() -> ToolCallHistoryEntry:
+    return ToolCallHistoryEntry(
+        **_base("effect-question:call", 0),
+        tool_call_id="question-1",
+        tool_kind="client",
+        name="ui.ask_user_question",
+        arguments=_QUESTION_REQUEST,
+    )
+
+
+def _question_result() -> ToolResultHistoryEntry:
+    return ToolResultHistoryEntry(
+        **_base("effect-question:result", 1),
+        tool_call_id="question-1",
+        name="ui.ask_user_question",
+        result={
+            "structured_content": _QUESTION_ANSWER.result.model_dump(
+                mode="json", by_alias=True
+            )
+        },
+        annotations={
+            "vibe.effect": cast(
+                Any,
+                {
+                    "detail": {
+                        "kind": "tool",
+                        "toolName": "ui.ask_user_question",
+                        "input": _QUESTION_REQUEST,
+                        "display": {"summary": "Asking", "statusText": "Asking"},
+                    },
+                    "state": {
+                        "status": "completed",
+                        "display": {"success": True, "message": "Answered"},
+                    },
+                    "title": "Asking",
+                },
+            )
+        },
+    )
+
+
 def test_a_settled_question_in_history_shows_as_its_callback() -> None:
-    """*Prepare*: A settled question as the Session API carries it: an entry
-        of an unknown type, ``callback``.
-    *Do*: Reset a projection from it.
-    *Assert*: The public history holds the answered callback, with its request
-        and answer, as a resumed Session shows it.
+    """*Prepare*: A question to the user as history keeps it: the
+        ``ui.ask_user_question`` call and its result.
+    *Do*: Reset a projection from them.
+    *Assert*: After the call's effect, the public history holds the answered
+        callback under the ID the client was asked by, with its request and
+        answer, as a resumed Session shows it.
     """
     # Prepare
-    request = {
-        "questions": [
-            {"question": "Ship it?", "options": [{"label": "Yes"}, {"label": "No"}]}
-        ]
-    }
-    output = UserInputCallbackOutput(
-        result=UserQuestionResult(
-            answers=[UserAnswer(question="Ship it?", answer="Yes")]
-        )
-    )
-    entry = UnknownHistoryEntry.model_validate({
-        **_base("user-input-1", 0),
-        "annotations": {"vibe.relatedEntryId": "question-1"},
+    entries: list[HistoryEntry] = [_question_call(), _question_result()]
+
+    # Do
+    history = _projection(entries).history
+
+    # Assert
+    callback = history[-1]
+    assert [entry.id for entry in history] == [
+        "effect-question",
+        "user-input-turn-1-question-1",
+    ]
+    assert isinstance(callback, PublicCallbackEntry)
+    assert callback.callback_id == "user-input-turn-1-question-1"
+    assert callback.related_entry_id == "effect-question"
+    assert callback.generation_status is PublicEntryGenerationStatus.COMPLETED
+    assert callback.state == AnsweredCallbackState(output=_QUESTION_ANSWER)
+
+
+def test_questions_of_two_turns_under_one_reused_call_id_keep_their_own_ids() -> None:
+    """*Prepare*: Two Turns whose provider named both questions' calls
+        ``question-1``, as one that restarts its tool call IDs every reply
+        does, each with its answer.
+    *Do*: Reset a projection from them.
+    *Assert*: Each question shows as its own settled callback, under an ID
+        that names its Turn.
+    """
+    # Prepare
+    second = {"turn_id": "turn-2"}
+    entries: list[HistoryEntry] = [
+        _question_call(),
+        _question_result(),
+        _question_call().model_copy(
+            update={**second, "id": "effect-question-2:call", "index": 2}
+        ),
+        _question_result().model_copy(
+            update={**second, "id": "effect-question-2:result", "index": 3}
+        ),
+    ]
+
+    # Do
+    history = _projection(entries).history
+
+    # Assert
+    assert [
+        (entry.id, entry.turn_id, entry.related_entry_id)
+        for entry in history
+        if isinstance(entry, PublicCallbackEntry)
+    ] == [
+        ("user-input-turn-1-question-1", "turn-1", "effect-question"),
+        ("user-input-turn-2-question-1", "turn-2", "effect-question-2"),
+    ]
+
+
+def test_a_question_an_earlier_build_kept_in_history_is_shown_once() -> None:
+    """*Prepare*: A question's call and result, and the callback entry an
+        earlier build kept for it, an entry of the unknown type ``callback``.
+    *Do*: Reset a projection from them.
+    *Assert*: Only the callback the call gives shows.
+    """
+    # Prepare
+    kept = UnknownHistoryEntry.model_validate({
+        **_base("user-input-1", 2),
         "type": "callback",
         "callbackId": "user-input-1",
         "title": "User input required",
-        "detail": {"kind": "user_input", "request": request},
+        "detail": {"kind": "user_input", "request": _QUESTION_REQUEST},
         "state": {
             "status": "answered",
-            "output": output.model_dump(mode="json", by_alias=True),
+            "output": _QUESTION_ANSWER.model_dump(mode="json", by_alias=True),
         },
     })
 
     # Do
-    [callback] = _projection([entry]).history
+    history = _projection([_question_call(), _question_result(), kept]).history
 
     # Assert
+    assert [
+        entry.id for entry in history if isinstance(entry, PublicCallbackEntry)
+    ] == ["user-input-turn-1-question-1"]
+
+
+def test_a_resolved_question_shows_before_its_result() -> None:
+    """*Prepare*: A projection holding a question's call, without its result.
+    *Do*: Settle the question with the callback its resolution gave.
+    *Assert*: The settled callback shows at once, as the resolution gave it.
+    """
+    # Prepare
+    projection = _projection([_question_call()])
+    settled = {
+        "type": "callback",
+        "id": "user-input-turn-1-question-1",
+        "callbackId": "user-input-turn-1-question-1",
+        "sessionId": SESSION_ID,
+        "turnId": "turn-1",
+        "createdAt": 10,
+        "updatedAt": 20,
+        "generationStatus": "completed",
+        "relatedEntryId": "effect-question",
+        "inputEntryId": None,
+        "title": "User input required",
+        "detail": {"kind": "user_input", "request": _QUESTION_REQUEST},
+        "state": {
+            "status": "answered",
+            "output": _QUESTION_ANSWER.model_dump(mode="json", by_alias=True),
+        },
+    }
+
+    # Do
+    changes = projection.settle_question("turn-1", "question-1", settled)
+
+    # Assert
+    [callback] = projection.history
+    assert [change.entry.id for change in changes] == ["user-input-turn-1-question-1"]
     assert isinstance(callback, PublicCallbackEntry)
-    assert callback.callback_id == "user-input-1"
-    assert callback.related_entry_id == "question-1"
-    assert callback.generation_status is PublicEntryGenerationStatus.COMPLETED
-    assert callback.state == AnsweredCallbackState(output=output)
+    assert callback.updated_at == 20
+    assert callback.state == AnsweredCallbackState(output=_QUESTION_ANSWER)
+
+
+CHILD_UUID = "0193f1a2-0000-7000-8000-000000000001"
+
+
+def _target_result(termination: dict[str, Any]) -> HistoryEntry:
+    return AgentResultContextMessageHistoryEntry.model_validate({
+        **_base("result-1", 0),
+        "type": "message",
+        "role": "context",
+        "kind": "result",
+        "message_id": "0193f1a2-0000-7000-8000-000000000002",
+        "source": {"type": "agent", "session_id": CHILD_UUID, "agent_path": "/root/qa"},
+        "recipient": {
+            "session_id": "0193f1a2-0000-7000-8000-000000000003",
+            "agent_path": "/root",
+        },
+        "source_turn_id": "child-turn-2",
+        "termination": termination,
+    })
+
+
+@pytest.mark.parametrize(
+    ("termination", "outcome", "message", "output"),
+    [
+        (
+            {
+                "outcome": "failed",
+                "error": {"message": "Timed out (ReadTimeout).", "retryable": True},
+            },
+            "failed",
+            "Timed out (ReadTimeout).",
+            None,
+        ),
+        (
+            {"outcome": "cancelled", "reason": "interrupt requested"},
+            "cancelled",
+            "interrupt requested",
+            None,
+        ),
+        (
+            {"outcome": "completed", "output": [{"type": "text", "text": "Done."}]},
+            "completed",
+            None,
+            "Done.",
+        ),
+    ],
+)
+def test_a_subagent_result_of_the_target_runtime_shows_as_an_agent_result(
+    termination: dict[str, Any], outcome: str, message: str | None, output: str | None
+) -> None:
+    """*Prepare*: A subagent's result as the target runtime records it in its
+        parent's history: a context message of kind ``result``.
+    *Do*: Reset a projection from it.
+    *Assert*: The public history holds one agent result naming the subagent,
+        its Session, the outcome, and the error, reason or answer.
+    """
+    # Prepare
+    entry = _target_result(termination)
+
+    # Do
+    [result] = _projection([entry]).history
+
+    # Assert
+    assert result == PublicAgentResultEntry(
+        id="result-1",
+        session_id=SESSION_ID,
+        turn_id="turn-1",
+        created_at=10,
+        updated_at=10,
+        generation_status=PublicEntryGenerationStatus.COMPLETED,
+        agent_path="/root/qa",
+        child_session_id=CHILD_UUID,
+        outcome=outcome,  # type: ignore[arg-type]
+        message=message,
+        output=output,
+    )
+
+
+def test_a_subagent_result_with_an_outcome_added_later_shows_nothing() -> None:
+    """*Prepare*: A target runtime result whose outcome this build does not know.
+    *Do*: Reset a projection from it.
+    *Assert*: The public history is empty.
+    """
+    entry = _target_result({"outcome": "paused"})
+
+    assert _projection([entry]).history == []
+
+
+def test_a_local_subagent_result_shows_as_an_agent_result() -> None:
+    """*Prepare*: A subagent's failure as the local runtime's Session API
+        carries it: an entry of an unknown type, ``agent_result``.
+    *Do*: Reset a projection from it.
+    *Assert*: The public history holds the same agent result.
+    """
+    # Prepare
+    entry = UnknownHistoryEntry.model_validate({
+        **_base("agent-result-1", 0),
+        "type": "agent_result",
+        "agentPath": "/root/qa",
+        "childSessionId": "child-0123",
+        "outcome": "failed",
+        "message": "boom",
+        "output": None,
+    })
+
+    # Do
+    [result] = _projection([entry]).history
+
+    # Assert
+    assert isinstance(result, PublicAgentResultEntry)
+    assert (
+        result.agent_path,
+        result.child_session_id,
+        result.outcome,
+        result.message,
+    ) == ("/root/qa", "child-0123", "failed", "boom")
+
+
+def test_a_local_subagent_result_with_an_outcome_added_later_shows_nothing() -> None:
+    """*Prepare*: A local runtime result whose outcome this build does not know.
+    *Do*: Reset a projection from it.
+    *Assert*: The public history is empty instead of the read failing.
+    """
+    entry = UnknownHistoryEntry.model_validate({
+        **_base("agent-result-1", 0),
+        "type": "agent_result",
+        "agentPath": "/root/qa",
+        "childSessionId": "child-0123",
+        "outcome": "paused",
+        "message": None,
+        "output": None,
+    })
+
+    assert _projection([entry]).history == []
 
 
 def test_moved_display_roots_reproject_the_paths_they_show() -> None:
@@ -543,7 +834,52 @@ def test_moved_display_roots_reproject_the_paths_they_show() -> None:
 
     # Assert
     assert _raw_ids(changes) == ["effect-read"]
-    assert projection.history == _projected_at_once(entries, moved)
+    assert _without_sources(projection.history) == _projected_at_once(entries, moved)
+
+
+@pytest.mark.parametrize("answered", [False, True])
+def test_moved_display_roots_keep_a_settled_question(answered: bool) -> None:
+    """*Prepare*: A projection holding a settled question, from its resolution
+        alone or from its result.
+    *Do*: Move the display roots.
+    *Assert*: The settled callback still shows.
+    """
+    # Prepare
+    entries = [_question_call(), _question_result()] if answered else [_question_call()]
+    projection = _projection(entries)
+    if not answered:
+        projection.settle_question(
+            "turn-1",
+            "question-1",
+            {
+                "type": "callback",
+                "id": "user-input-turn-1-question-1",
+                "callbackId": "user-input-turn-1-question-1",
+                "sessionId": SESSION_ID,
+                "turnId": "turn-1",
+                "createdAt": 10,
+                "updatedAt": 20,
+                "generationStatus": "completed",
+                "relatedEntryId": "effect-question",
+                "inputEntryId": None,
+                "title": "User input required",
+                "detail": {"kind": "user_input", "request": _QUESTION_REQUEST},
+                "state": {
+                    "status": "answered",
+                    "output": _QUESTION_ANSWER.model_dump(mode="json", by_alias=True),
+                },
+            },
+        )
+
+    # Do
+    projection.set_display_roots([ROOT / "src"])
+
+    # Assert
+    assert [
+        entry.id
+        for entry in projection.history
+        if isinstance(entry, PublicCallbackEntry)
+    ] == ["user-input-turn-1-question-1"]
 
 
 def test_a_change_mid_history_splices_it_and_reports_the_unchanged_prefix() -> None:
@@ -570,7 +906,10 @@ def test_a_change_mid_history_splices_it_and_reports_the_unchanged_prefix() -> N
 
     # Assert
     assert unchanged_before == 0
-    assert after == _projected_at_once([*entries, _completed_result()])
+    assert _without_sources(after) == _projected_at_once([
+        *entries,
+        _completed_result(),
+    ])
     position = [entry.id for entry in after].index("effect-read")
     assert unchanged == position
     assert all(old is new for old, new in zip(before[:position], after, strict=False))
@@ -609,7 +948,10 @@ def test_a_live_update_links_only_the_entries_that_changed() -> None:
     )
 
     apps = _RecordingApps()
-    path = SessionApiPath(cast(Any, SimpleNamespace(_mcp_apps=apps)), cast(Any, None))
+    path = SessionApiPath(
+        cast(Any, SimpleNamespace(_mcp_apps=apps, _plugin_owners=_RecordingApps())),
+        cast(Any, SimpleNamespace(approvals=None)),
+    )
     entries = [
         entry
         for entry in _entries(_steps())
@@ -670,36 +1012,20 @@ def _settled_question_path() -> tuple[
     from vibe.app_server._session_api_path import SessionApiPath
     from vibe.app_server._session_api_session import ApiSessionState
 
-    output = UserInputCallbackOutput(
-        result=UserQuestionResult(answers=[UserAnswer(question="Ship?", answer="Yes")])
-    )
-    question = UnknownHistoryEntry.model_validate({
-        **_base("user-input-1", 0),
-        "type": "callback",
-        "callbackId": "user-input-1",
-        "title": "User input required",
-        "detail": {
-            "kind": "user_input",
-            "request": {
-                "questions": [
-                    {
-                        "question": "Ship?",
-                        "options": [{"label": "Yes"}, {"label": "No"}],
-                    }
-                ]
-            },
-        },
-        "state": {
-            "status": "answered",
-            "output": output.model_dump(mode="json", by_alias=True),
-        },
-    })
     state = ApiSessionState(SESSION_ID, [ROOT])
-    [projected] = state.history_projection.reset([question])
+    projected = state.history_projection.reset([_question_call(), _question_result()])[
+        -1
+    ]
     assert isinstance(projected, PublicCallbackEntry)
     kept = projected.model_copy(update={"created_at": 1})
     path = SessionApiPath(
-        cast(Any, SimpleNamespace(_mcp_apps=_RecordingApps())), cast(Any, None)
+        cast(
+            Any,
+            SimpleNamespace(
+                _mcp_apps=_RecordingApps(), _plugin_owners=_RecordingApps()
+            ),
+        ),
+        cast(Any, SimpleNamespace(approvals=None)),
     )
     return path, state, projected, kept
 
@@ -720,8 +1046,8 @@ def test_a_live_update_keeps_the_client_copy_of_a_settled_callback() -> None:
     second = path._linked_history(state, client)
 
     # Assert
-    assert first[0] is kept
-    assert second[0] is kept
+    assert first[-1] is kept
+    assert second[-1] is kept
 
 
 def test_a_resolution_after_its_entry_links_the_client_copy_next_time() -> None:
@@ -746,6 +1072,105 @@ def test_a_resolution_after_its_entry_links_the_client_copy_next_time() -> None:
     second = path._linked_history(state, _client_state([kept]))
 
     # Assert
-    assert first[0] == projected
-    assert first[0] is not kept
-    assert second[0] is kept
+    assert first[-1] == projected
+    assert first[-1] is not kept
+    assert second[-1] is kept
+
+
+@pytest.mark.parametrize(
+    ("role", "marked", "shown"),
+    [
+        pytest.param("user", True, False, id="user, marked"),
+        pytest.param("user", False, True, id="user, marked false"),
+        pytest.param("assistant", True, True, id="assistant, marked"),
+    ],
+)
+def test_only_a_user_message_the_host_sent_is_hidden(
+    role: Literal["user", "assistant"], marked: bool, shown: bool
+) -> None:
+    # Prepare
+    message = MessageHistoryEntry(
+        **_base("message-1", 0),
+        role=role,
+        content=[TextContentBlock(text="retry", meta={"vibe.injected": marked})],
+    )
+
+    # Do
+    raw = _session_api_projection._raw_entry(message, SESSION_ID, None, None)
+
+    # Assert
+    assert (raw is not None) is shown
+
+
+def _reset(
+    entries: Sequence[HistoryEntry],
+    *,
+    roots: Sequence[Path] = (ROOT,),
+    kept: ReadProjections | None = None,
+) -> list[PublicHistoryEntry]:
+    projection = ApiHistoryProjection(SESSION_ID, roots, read_projections=kept)
+    return projection.reset(entries)
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "roots_after"),
+    [
+        pytest.param(
+            [_tool_call()],
+            [_tool_call(), _completed_result()],
+            (ROOT,),
+            id="result-lands",
+        ),
+        pytest.param(
+            [_tool_call(), _running_result("partial", 20)],
+            [_tool_call(), _completed_result()],
+            (ROOT,),
+            id="result-completes",
+        ),
+        pytest.param(
+            [_assistant("draft", generating=True, updated_at=11)],
+            [_assistant("draft and more", generating=False, updated_at=12)],
+            (ROOT,),
+            id="entry-changes",
+        ),
+        pytest.param(
+            [_tool_call(), _completed_result()],
+            [_tool_call(), _completed_result()],
+            (Path("/work/src"),),
+            id="roots-move",
+        ),
+    ],
+)
+def test_a_reset_projects_again_what_changed_since_the_last_one(
+    before: list[HistoryEntry], after: list[HistoryEntry], roots_after: tuple[Path, ...]
+) -> None:
+    """*Prepare*: Kept projections from a reset of ``before``.
+    *Do*: Reset ``after`` with them.
+    *Assert*: The history equals a reset of ``after`` that keeps nothing.
+    """
+    # Prepare
+    kept = ReadProjections()
+    _reset(before, kept=kept)
+
+    # Do
+    history = _reset(after, roots=roots_after, kept=kept)
+
+    # Assert
+    assert history == _reset(after, roots=roots_after)
+
+
+def test_a_reset_reuses_the_entries_of_unchanged_records() -> None:
+    """*Prepare*: Kept projections from a reset of a settled tool call.
+    *Do*: Reset the same entries again with them.
+    *Assert*: The second reset returns the same public entry objects.
+    """
+    # Prepare
+    kept = ReadProjections()
+    entries = [_skill_message(), _tool_call(), _completed_result()]
+    first = _reset(entries, kept=kept)
+
+    # Do
+    second = _reset(entries, kept=kept)
+
+    # Assert
+    assert [id(entry) for entry in second] == [id(entry) for entry in first]

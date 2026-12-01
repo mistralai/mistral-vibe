@@ -4,8 +4,8 @@
 use std::fs::{File, OpenOptions};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
-use std::process::Command;
 
+use crate::common::self_exec::self_command;
 use vibe_rs::terminal::{capture_mouse, release_mouse};
 use windows_sys::Win32::System::Console::{GetConsoleMode, SetConsoleMode, ENABLE_MOUSE_INPUT};
 use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
@@ -26,13 +26,7 @@ fn contains(output: &[u8], sequence: &[u8]) -> bool {
 
 #[test]
 fn mouse_capture_requests_sgr_reports_and_restores_the_console() {
-    let output = Command::new(std::env::current_exe().expect("test executable"))
-        .args([
-            "--ignored",
-            "--exact",
-            &test_name!("helper_capture_in_new_console"),
-            "--nocapture",
-        ])
+    let output = self_command(&test_name!("helper_capture_in_new_console"))
         .creation_flags(CREATE_NEW_CONSOLE)
         .output()
         .expect("run helper in its own console");

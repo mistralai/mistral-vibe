@@ -3,6 +3,7 @@
 use serde_json::{json, Value};
 use vibe_rs::transcript::{Transcript, TurnDetails};
 
+use crate::common::entries::{reasoning, user};
 use crate::support::{message, session_state};
 
 fn bash(id: &str) -> Value {
@@ -143,23 +144,19 @@ fn without_timestamps_the_label_leaves_out_the_duration() {
 }
 
 #[test]
-fn a_turn_with_nothing_before_its_answer_has_no_details() {
-    let history = vec![
+fn a_turn_without_steps_before_its_answer_or_still_open_has_no_details() {
+    let (prompt, answer) = (
         message("u1", "user", "hi"),
         message("a1", "assistant", "Hello."),
-    ];
-    assert_eq!(single(&transcript(history), 0, false), None);
-}
-
-#[test]
-fn a_turn_without_an_answer_has_no_details() {
-    let history = vec![message("u1", "user", "hi"), bash("t1")];
-    assert_eq!(single(&transcript(history), 0, false), None);
-}
-
-#[test]
-fn only_a_prompt_returns_the_turns_groups() {
-    assert_eq!(single(&transcript(worked("u1")), 1, false), None);
+    );
+    for (case, history, index, running) in [
+        ("only an answer", vec![prompt.clone(), answer], 0, false),
+        ("no answer", vec![prompt, bash("t1")], 0, false),
+        ("not a prompt index", worked("u1"), 1, false),
+        ("running turn without a new prompt", worked("u1"), 0, true),
+    ] {
+        assert_eq!(single(&transcript(history), index, running), None, "{case}");
+    }
 }
 
 #[test]
@@ -227,18 +224,12 @@ fn prompts_sent_together_form_one_turn() {
 #[test]
 fn a_queued_prompt_does_not_settle_the_running_turn() {
     let mut history = worked("u1");
-    let mut queued = message("u2", "user", "next");
-    queued["pending"] = json!(true);
+    let queued = user("u2", "next").completed().set("pending", true).json();
     history.push(queued);
     let transcript = transcript(history);
     assert_eq!(single(&transcript, 0, true), None);
     assert!(single(&transcript, 0, false).is_some());
     assert_eq!(single(&transcript, 5, false), None);
-}
-
-#[test]
-fn a_running_turn_without_a_new_prompt_keeps_the_last_turn_open() {
-    assert_eq!(single(&transcript(worked("u1")), 0, true), None);
 }
 
 #[test]
@@ -331,7 +322,7 @@ fn a_step_after_the_last_reply_means_no_final_answer() {
 fn reasoning_alone_folds_under_a_bare_label() {
     let history = vec![
         message("u1", "user", "hi"),
-        json!({"id": "r1", "type": "reasoning", "text": "thinking", "generationStatus": "completed"}),
+        reasoning("r1", "thinking").completed().json(),
         message("a1", "assistant", "Hello."),
     ];
     let mut transcript = transcript(history);
@@ -386,9 +377,7 @@ fn a_bang_command_splits_the_steps_and_one_after_the_answer_keeps_them() {
 #[test]
 fn a_server_step_after_the_answer_means_no_group() {
     let mut history = worked("u1");
-    history.push(
-        json!({"id": "r9", "type": "reasoning", "text": "more", "generationStatus": "completed"}),
-    );
+    history.push(reasoning("r9", "more").completed().json());
     let mut transcript = transcript(history);
     transcript.set_show_reasoning(true);
     assert_eq!(single(&transcript, 0, false), None);
@@ -404,4 +393,38 @@ fn an_agent_shell_call_after_the_answer_means_no_group() {
         "detail": {"kind": "shell", "toolName": "bash", "display": {"verb": "Ran"}}}),
     );
     assert_eq!(single(&transcript(history), 0, false), None);
+}
+
+#[test]
+fn answered_questions_split_the_steps_like_a_steer_and_unanswered_ones_do_not() {
+    let question = |answers: Value, cancelled: bool| {
+        json!({
+            "id": "q1", "type": "effect", "generationStatus": "completed",
+            "detail": {"kind": "user_question", "input": {"questions": []}},
+            "state": {"status": "completed",
+                "output": {"answers": answers, "cancelled": cancelled}},
+        })
+    };
+    let skipped = json!({
+        "id": "q1", "type": "effect", "generationStatus": "completed",
+        "detail": {"kind": "user_question", "input": {"questions": []}},
+        "state": {"status": "skipped", "reason": "user"},
+    });
+    let with = |question: Value| {
+        let mut history = worked("u1");
+        history.insert(2, question);
+        transcript(history).turn_details(0, false)
+    };
+    let answered = with(question(
+        json!([{"question": "Which?", "answer": "a"}]),
+        false,
+    ));
+    let spans: Vec<_> = answered.iter().map(span).collect();
+    assert_eq!(spans, [(1, 1, 1, 0), (3, 4, 0, 2)]);
+    assert_eq!(answered[1].key, "turn-details:q1");
+
+    for unanswered in [question(json!([]), true), skipped] {
+        let spans: Vec<_> = with(unanswered).iter().map(span).collect();
+        assert_eq!(spans, [(1, 4, 1, 3)]);
+    }
 }

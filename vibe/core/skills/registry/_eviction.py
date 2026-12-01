@@ -42,6 +42,14 @@ def claim_cleanup() -> bool:
     return True
 
 
+def cleanup_ran_lately() -> bool:
+    """Unsynchronized check used to skip spawning the worker on startup."""
+    try:
+        return _ran_lately(last_cleanup())
+    except OSError:
+        return False
+
+
 def _ran_lately(marker: Path) -> bool:
     try:
         last = marker.stat().st_mtime

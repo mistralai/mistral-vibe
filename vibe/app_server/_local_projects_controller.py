@@ -19,7 +19,6 @@ from vibe.app_server._local_projects import (
     LocalProjectStoreUnreadable,
 )
 from vibe.app_server._model import ProtocolModel, validate_wire
-from vibe.app_server._project_links import folder_has_commits
 from vibe.app_server.protocol import (
     EmptyResponse,
     LocalProjectCloudOwner,
@@ -37,11 +36,11 @@ from vibe.app_server.protocol import (
     ProjectsSetRootsParams,
     ProtocolErrorCode,
 )
-from vibe.core.vibe_code_project import VibeProjectsStore
-from vibe.observability.logging import logger
-from vibe.observability.sentry import capture_sentry_exception
+from vibe.core.git.errors import GitError
+from vibe.core.git.repo import GitRepo
+from vibe.core.utils import AsyncExecutor
 
-__all__ = ["LOCAL_PROJECT_METHODS", "LocalProjectsController", "list_local_projects"]
+__all__ = ["LOCAL_PROJECT_METHODS", "LocalProjectsController"]
 
 LOCAL_PROJECT_METHODS = frozenset({
     "projects/create",
@@ -53,6 +52,11 @@ LOCAL_PROJECT_METHODS = frozenset({
     "projects/setCloud",
     "projects/setRoots",
 })
+
+# One per process, for every channel's controller, ended by the process's exit:
+# a list never waits behind the work other sessions queue on the default
+# executor.
+_THREADS = AsyncExecutor(max_workers=8, timeout=None, name="local-projects")
 
 
 class LocalProjectsController:
@@ -66,15 +70,15 @@ class LocalProjectsController:
             match method:
                 case "projects/list":
                     validate_wire(ProjectsListParams, raw_params)
-                    projects = await asyncio.to_thread(list_local_projects, store)
+                    projects = await _THREADS.run(store.list_projects)
                     views = await asyncio.gather(
-                        *(asyncio.to_thread(_view, project) for project in projects)
+                        *(_THREADS.run(_view, project) for project in projects)
                     )
                     return ProjectsListResponse(projects=list(views))
                 case "projects/create":
                     params = validate_wire(ProjectsCreateParams, raw_params)
                     root = _root_path(params.root_path)
-                    project = await asyncio.to_thread(
+                    project = await _THREADS.run(
                         lambda: store.create(
                             name=params.name if params.name is not None else root.name,
                             root_path=root,
@@ -83,36 +87,32 @@ class LocalProjectsController:
                 case "projects/link":
                     params = validate_wire(ProjectsLinkParams, raw_params)
                     root = _root_path(params.root_path)
-                    project = await asyncio.to_thread(
-                        link_local_project,
-                        store,
-                        root,
-                        params.cloud_project_id,
-                        params.name,
-                        _cloud_owner(params.owner),
+                    project = await _THREADS.run(
+                        lambda: store.link_cloud(
+                            root_path=root,
+                            cloud_project_id=params.cloud_project_id,
+                            name=params.name,
+                            owner=_cloud_owner(params.owner),
+                        )
                     )
                 case "projects/rename":
                     params = validate_wire(ProjectsRenameParams, raw_params)
-                    project = await asyncio.to_thread(
-                        store.rename, params.id, params.name
-                    )
+                    project = await _THREADS.run(store.rename, params.id, params.name)
                 case "projects/setRoots":
                     params = validate_wire(ProjectsSetRootsParams, raw_params)
                     roots = [_project_path(root) for root in params.root_paths]
-                    project = await asyncio.to_thread(
-                        _set_local_project_roots, store, params.id, roots
-                    )
+                    project = await _THREADS.run(store.set_roots, params.id, roots)
                 case "projects/remove":
                     params = validate_wire(ProjectsRemoveParams, raw_params)
-                    await asyncio.to_thread(_remove_local_project, store, params.id)
+                    await _THREADS.run(_remove_local_project, store, params.id)
                     return EmptyResponse()
                 case "projects/retireCloud":
                     params = validate_wire(ProjectsRetireCloudParams, raw_params)
-                    await asyncio.to_thread(store.retire_cloud, params.cloud_project_id)
+                    await _THREADS.run(store.retire_cloud, params.cloud_project_id)
                     return EmptyResponse()
                 case "projects/setCloud":
                     params = validate_wire(ProjectsSetCloudParams, raw_params)
-                    project = await asyncio.to_thread(
+                    project = await _THREADS.run(
                         store.set_cloud,
                         params.id,
                         CloudBacking(
@@ -123,9 +123,7 @@ class LocalProjectsController:
                     )
                 case _:
                     raise method_not_found(method)
-            return ProjectMutationResponse(
-                project=await asyncio.to_thread(_view, project)
-            )
+            return ProjectMutationResponse(project=await _THREADS.run(_view, project))
         except LocalProjectNotFound as exc:
             raise RequestFailure(ProtocolErrorCode.NOT_FOUND, str(exc)) from exc
         except LocalProjectConflict as exc:
@@ -136,76 +134,19 @@ class LocalProjectsController:
             raise RequestFailure(ProtocolErrorCode.INTERNAL_ERROR, str(exc)) from exc
 
 
-def list_local_projects(store: LocalProjectStore) -> list[LocalProject]:
-    _import_project_links(store)
-    return store.list_projects()
-
-
-def link_local_project(
-    store: LocalProjectStore,
-    root: Path,
-    cloud_project_id: str,
-    name: str,
-    owner: CloudOwner | None,
-) -> LocalProject:
-    # Imported first: a folder linked before local projects but not listed since must still refuse another project.
-    _import_project_links(store)
-    return store.link_cloud(
-        root_path=root, cloud_project_id=cloud_project_id, name=name, owner=owner
-    )
-
-
 def _cloud_owner(owner: LocalProjectCloudOwner | None) -> CloudOwner | None:
     return CloudOwner(**owner.model_dump(by_alias=False)) if owner is not None else None
 
 
-def _set_local_project_roots(
-    store: LocalProjectStore, project_id: str, roots: list[Path]
-) -> LocalProject:
-    # Imported first: a folder linked since the last listing must count as linked.
-    _import_project_links(store)
-    return store.set_roots(project_id, roots, VibeProjectsStore())
-
-
 def _remove_local_project(store: LocalProjectStore, project_id: str) -> None:
-    # Imported first: a folder linked to its cloud project since the last listing joins it, so its link goes too.
-    _import_project_links(store)
     try:
-        store.remove(project_id, VibeProjectsStore())
+        store.remove(project_id)
     except LocalProjectNotFound:
-        # The import merged it into the project its folder is now linked to: it is gone already.
+        # Merged into the project backed by its cloud project: it is gone already.
         if not any(
             project_id in project.merged_ids for project in store.list_projects()
         ):
             raise
-
-
-def _import_project_links(store: LocalProjectStore) -> None:
-    # Runs on every list and link so links saved before local projects count too.
-    # Best effort: a failed purge or import must not hide the projects already stored.
-    links_store = VibeProjectsStore()
-    try:
-        # Purged first, so the import below no longer reads the links of a project an older server hid.
-        store.purge_removed(links_store)
-    except LocalProjectStoreUnreadable:
-        raise
-    except Exception as exc:
-        _report_failure(exc, "Could not purge removed local projects")
-    try:
-        store.import_links(links_store)
-    except LocalProjectStoreUnreadable:
-        raise
-    except Exception as exc:
-        _report_failure(exc, "Could not import project links")
-
-
-def _report_failure(exc: Exception, message: str) -> None:
-    logger.warning(message, exc_info=True)
-    capture_sentry_exception(
-        exc,
-        fatal=False,
-        tags={"vibe_boundary": "local_projects", "error_type": type(exc).__name__},
-    )
 
 
 def _root_path(value: str) -> Path:
@@ -225,13 +166,27 @@ def _project_path(value: str) -> Path:
     return resolved
 
 
+def _folder_has_commits(folder: Path) -> bool:
+    try:
+        with GitRepo.open(folder) as repository:
+            # From the ref files: Desktop keeps a list in flight, and asking
+            # git each time forked the whole app server once per project. The
+            # files do not show what git refuses, a repository of another
+            # owner: git answers for those.
+            if repository.owned_by_this_user():
+                return repository.has_commits_on_disk()
+            return repository.has_commits()
+    except GitError:
+        return False
+
+
 def _view(project: LocalProject) -> LocalProjectView:
     cloud = project.cloud
     return LocalProjectView(
         id=project.id,
         name=project.name,
         root_paths=[str(root) for root in project.root_paths],
-        has_commits=folder_has_commits(project.root_paths[0]),
+        has_commits=_folder_has_commits(project.root_paths[0]),
         created_at=project.created_at,
         updated_at=project.updated_at,
         cloud=(
@@ -247,4 +202,5 @@ def _view(project: LocalProject) -> LocalProjectView:
             if cloud is not None
             else None
         ),
+        merged_ids=list(project.merged_ids),
     )

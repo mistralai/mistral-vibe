@@ -6,6 +6,8 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_millis(500);
+/// A reply later than this reaches the shell; only a terminal that never answers waits it out.
+const EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RESPONSE_BYTES: usize = 512;
 
 /// Multiplexers may not forward terminal queries or their replies.
@@ -30,7 +32,17 @@ pub fn query(tty: &mut File, query: &[u8], complete: fn(&[u8]) -> bool) -> Optio
     }
     tty.write_all(query).ok()?;
     tty.flush().ok()?;
-    read_response(tty, complete).ok()
+    read_until(tty, complete, TIMEOUT, false).ok()
+}
+
+/// Discard input up to the reply to `barrier`, when given, then flush what is left.
+pub fn drain(tty: &mut File, barrier: Option<&[u8]>, complete: fn(&[u8]) -> bool) {
+    if let Some(barrier) = barrier {
+        if tty.write_all(barrier).and_then(|()| tty.flush()).is_ok() {
+            let _ = read_until(tty, complete, EXIT_TIMEOUT, true);
+        }
+    }
+    unsafe { libc::tcflush(tty.as_raw_fd(), libc::TCIFLUSH) };
 }
 
 struct TermiosGuard {
@@ -59,10 +71,16 @@ impl Drop for TermiosGuard {
     }
 }
 
-fn read_response(tty: &mut File, complete: fn(&[u8]) -> bool) -> io::Result<Vec<u8>> {
-    let deadline = crate::clock::real_now() + TIMEOUT;
-    let mut response = Vec::new();
-    while response.len() < MAX_RESPONSE_BYTES && !complete(&response) {
+/// Read until `complete` matches the kept bytes: the whole reply, or with `tail` only those since the last escape.
+fn read_until(
+    tty: &mut File,
+    complete: fn(&[u8]) -> bool,
+    timeout: Duration,
+    tail: bool,
+) -> io::Result<Vec<u8>> {
+    let deadline = crate::clock::real_now() + timeout;
+    let mut kept = Vec::new();
+    while (tail || kept.len() < MAX_RESPONSE_BYTES) && !complete(&kept) {
         let remaining = deadline.saturating_duration_since(crate::clock::real_now());
         if remaining.is_zero() || !readable(tty.as_raw_fd(), remaining)? {
             break;
@@ -71,9 +89,14 @@ fn read_response(tty: &mut File, complete: fn(&[u8]) -> bool) -> io::Result<Vec<
         if tty.read(&mut byte)? == 0 {
             break;
         }
-        response.push(byte[0]);
+        if tail && byte[0] == 0x1b {
+            kept.clear();
+        }
+        if kept.len() < MAX_RESPONSE_BYTES {
+            kept.push(byte[0]);
+        }
     }
-    Ok(response)
+    Ok(kept)
 }
 
 fn readable(fd: RawFd, timeout: Duration) -> io::Result<bool> {

@@ -150,6 +150,11 @@ pub fn style(severity: Severity) -> ratatui::style::Style {
     }
 }
 
+/// When the active timed notice expires, if any.
+pub fn expiry(app: &App) -> Option<UiInstant> {
+    app.overlays.notice.as_ref().and_then(|notice| notice.until)
+}
+
 fn expired(notice: &Notice) -> bool {
     notice
         .until

@@ -10,7 +10,6 @@ pub(crate) fn enter() -> KeyEvent {
 }
 
 /// Esc.
-#[allow(dead_code)]
 pub(crate) fn esc() -> KeyEvent {
     KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
 }

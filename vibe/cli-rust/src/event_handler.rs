@@ -225,6 +225,15 @@ fn apply_ready(
         .set_show_reasoning(startup::read_show_thinking_nodes(&runtime));
     message_queue::reconcile_snapshot(app, client, &state);
     app.set_session_id(state.session.id.clone());
+    sync_session_log(app, &runtime);
+    if matches!(attach, startup::Attach::Resumed(_))
+        || state
+            .history
+            .as_ref()
+            .is_some_and(|history| !history.is_empty())
+    {
+        app.session.session_persisted |= app.session.session_log_enabled;
+    }
     crate::background_work::adopt_state(app, &state);
     crate::loops::adopt_state(app, &state);
     app.subagents.seed_snapshot(state.child_sessions.clone());
@@ -293,8 +302,11 @@ fn apply_ready(
     record_startup(app, &attach, is_cold_start);
     attach_notice(app, attach);
     crate::commands::shell::flush_pending(app, client);
-    message_queue::flush_pending(app, client);
+    // The startup page owns the startup: held prompts wait for the session the
+    // user opens or keeps, and the positional one is dropped when they leave.
+    app.session.held_for_picker = page;
     if !page {
+        message_queue::flush_pending(app, client);
         process_initial_prompt(app, client);
     }
     // Prompts flush before deferred slash commands; a prompt-then-command typed
@@ -388,9 +400,29 @@ pub fn apply_runtime_value(app: &mut App, runtime: &Value) {
     crate::thinking_picker::apply_runtime(app, runtime);
     agents::apply_runtime(app, runtime);
     app.session.runtime = runtime.clone();
+    sync_session_log(app, runtime);
     app.session.stats = crate::utils::json::read(&runtime["runtime"]["stats"]);
     completion_manager::refresh(app);
     mcp::apply_runtime(app, runtime);
+}
+
+/// Sync session-logging state from a `runtime` snapshot (`sessionLog.{enabled,persisted}`).
+fn sync_session_log(app: &mut App, runtime: &Value) {
+    if let Some(enabled) = runtime
+        .pointer("/sessionLog/enabled")
+        .and_then(Value::as_bool)
+    {
+        app.session.session_log_enabled = enabled;
+        if !enabled {
+            app.session.session_persisted = false;
+        }
+    }
+    if let Some(persisted) = runtime
+        .pointer("/sessionLog/persisted")
+        .and_then(Value::as_bool)
+    {
+        app.session.session_persisted = app.session.session_log_enabled && persisted;
+    }
 }
 
 /// Apply a mutation response's `runtime` when it carries one.
@@ -742,6 +774,9 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
         }
         notification::TURN_STARTED => {
             notices::close_startup(app);
+            if app.session.session_log_enabled {
+                app.session.session_persisted = true;
+            }
             let turn = PublicTurn::read(&event.params);
             crate::goal::turn_started(app, turn.id.clone(), turn.queue_item_id.is_some());
             app.session.active_turn_id = turn.id;
@@ -889,6 +924,7 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             {
                 let session = params.child_session.clone();
                 app.subagents.replace_child_session(params.child_session);
+                question_app::on_child_updated(app, &session);
                 let announced = app
                     .subagents
                     .transcripts

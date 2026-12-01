@@ -11,6 +11,10 @@ use super::{EXPORT_FILENAME, JOURNAL_DIRNAME, METADATA_FILENAME, SUBAGENTS_DIRNA
 /// Partial-write files the session writer can leave behind. They hold
 /// unredacted config, so they never enter the export.
 const PARTIAL_WRITE_SUFFIXES: [&str; 2] = [".json.tmp", ".jsonl.tmp"];
+const ATOMIC_WRITE_PREFIX: &str = ".vibe-";
+const ATOMIC_WRITE_SUFFIX: &str = ".tmp";
+const ATOMIC_WRITE_HEX_LEN: usize = 16;
+const UNREADABLE_METADATA_PREFIX: &str = "meta.json.unreadable-";
 
 /// Write the export atomically: stage then rename.
 pub fn write_run_export(output_dir: &Path, export: &RunExport) -> std::io::Result<PathBuf> {
@@ -155,8 +159,8 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
-        // A partial write holds unredacted config; it stays out of the copy.
-        if is_partial_write(&entry.file_name()) {
+        // Partial writes and set-aside unreadable metadata hold unredacted config.
+        if is_skipped_journal_entry(&entry.file_name()) {
             continue;
         }
         let ty = entry.file_type()?;
@@ -173,12 +177,28 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Whether a file name is a partial write (`*.json.tmp`, `*.jsonl.tmp`).
-fn is_partial_write(name: &OsStr) -> bool {
+/// Whether a file name is a partial write (`*.json.tmp`, `*.jsonl.tmp`,
+/// `.vibe-<16 hex>.tmp`) or a set-aside unreadable `meta.json`.
+fn is_skipped_journal_entry(name: &OsStr) -> bool {
     let name = name.to_string_lossy();
     PARTIAL_WRITE_SUFFIXES
         .iter()
         .any(|suffix| name.ends_with(suffix))
+        || is_atomic_write_temp(&name)
+        || name.starts_with(UNREADABLE_METADATA_PREFIX)
+}
+
+fn is_atomic_write_temp(name: &str) -> bool {
+    let Some(hex) = name
+        .strip_prefix(ATOMIC_WRITE_PREFIX)
+        .and_then(|rest| rest.strip_suffix(ATOMIC_WRITE_SUFFIX))
+    else {
+        return false;
+    };
+    hex.len() == ATOMIC_WRITE_HEX_LEN
+        && hex
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Recreate a symlink in the copy as a link, not as the file it points at.
@@ -195,97 +215,4 @@ fn copy_symlink(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn dir_with_file(root: &Path, name: &str, file: &str, content: &str) -> PathBuf {
-        let dir = root.join(name);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(file), content).unwrap();
-        dir
-    }
-
-    #[test]
-    fn swap_in_renames_the_copy_in_without_a_target() {
-        let root = tempfile::tempdir().unwrap();
-        let staged = dir_with_file(root.path(), "staged", "journal.jsonl", "new");
-        let target = root.path().join("session");
-        let previous = root.path().join(".session.old");
-
-        swap_in(&staged, &target, &previous).unwrap();
-
-        assert_eq!(
-            std::fs::read_to_string(target.join("journal.jsonl")).unwrap(),
-            "new"
-        );
-        assert!(!staged.exists());
-        assert!(!previous.exists());
-    }
-
-    #[test]
-    fn swap_in_replaces_the_previous_journal_on_success() {
-        let root = tempfile::tempdir().unwrap();
-        let staged = dir_with_file(root.path(), "staged", "journal.jsonl", "new");
-        let target = dir_with_file(root.path(), "session", "journal.jsonl", "old");
-        let previous = root.path().join(".session.old");
-
-        swap_in(&staged, &target, &previous).unwrap();
-
-        assert_eq!(
-            std::fs::read_to_string(target.join("journal.jsonl")).unwrap(),
-            "new"
-        );
-        assert!(!staged.exists());
-        assert!(!previous.exists());
-    }
-
-    #[test]
-    fn swap_in_restores_the_previous_journal_when_the_copy_fails() {
-        let root = tempfile::tempdir().unwrap();
-        // A staged path that does not exist fails its rename after the
-        // previous journal was set aside.
-        let staged = root.path().join("staged");
-        let target = dir_with_file(root.path(), "session", "journal.jsonl", "old");
-        let previous = root.path().join(".session.old");
-
-        let error = swap_in(&staged, &target, &previous).unwrap_err();
-
-        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-        // The previous journal is back in place, and nothing is left aside.
-        assert_eq!(
-            std::fs::read_to_string(target.join("journal.jsonl")).unwrap(),
-            "old"
-        );
-        assert!(!previous.exists());
-    }
-
-    #[test]
-    fn recover_discards_a_set_aside_journal_older_than_the_target() {
-        let root = tempfile::tempdir().unwrap();
-        let target = dir_with_file(root.path(), "session", "journal.jsonl", "current");
-        let previous = dir_with_file(root.path(), ".session.old", "journal.jsonl", "older");
-
-        recover_previous_journal(&previous, &target).unwrap();
-
-        assert!(!previous.exists());
-        assert_eq!(
-            std::fs::read_to_string(target.join("journal.jsonl")).unwrap(),
-            "current"
-        );
-    }
-
-    #[test]
-    fn recover_restores_a_set_aside_journal_without_a_target() {
-        let root = tempfile::tempdir().unwrap();
-        let target = root.path().join("session");
-        let previous = dir_with_file(root.path(), ".session.old", "journal.jsonl", "latest");
-
-        recover_previous_journal(&previous, &target).unwrap();
-
-        assert!(!previous.exists());
-        assert_eq!(
-            std::fs::read_to_string(target.join("journal.jsonl")).unwrap(),
-            "latest"
-        );
-    }
-}
+mod tests;

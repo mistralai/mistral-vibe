@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::error::CoreError;
 use crate::core::model_input_budget::estimate_model_input_tokens;
 use crate::core::step_protocol::ToolDefinition;
+use crate::core::wire::completion::TokenUsage;
 use crate::core::wire::content::ContentBlock;
 use crate::core::wire::message::{
     AssistantPart, Message, StoredMessage, ToolOutcome, tool_calls_from_parts,
@@ -53,7 +54,7 @@ pub(crate) const SUMMARY_CUT_OFF_RETRIES: u32 = 1;
 /// complete summary from any phase goes on to replace the history. Truncate
 /// keeps the longest cut-off text, cut at a line end to the room and noted,
 /// in place of a summary.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum CompactionPhase {
     /// The last accepted agent request, its reply, a placeholder result per
     /// tool call of the reply, then the compaction prompt. The provider can
@@ -66,8 +67,36 @@ pub(crate) enum CompactionPhase {
     /// so far; an empty one is `None`.
     CutOffRetry {
         attempt: u32,
-        partial: Option<String>,
+        partial: Option<PartialSummary>,
     },
+}
+
+/// The text of a cut-off summary and the usage of the call that wrote it, so
+/// the compaction that keeps the text counts that call.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PartialSummary {
+    pub(crate) text: String,
+    // Boxed: a pending compaction carries its phase, and most phases have no partial.
+    usage: Option<Box<TokenUsage>>,
+}
+
+impl PartialSummary {
+    /// `None` when `text` is empty or only whitespace.
+    pub(crate) fn new(text: Option<String>, usage: Option<TokenUsage>) -> Option<Self> {
+        text.filter(|text| !text.trim().is_empty())
+            .map(|text| Self {
+                text,
+                usage: usage.map(Box::new),
+            })
+    }
+
+    pub(crate) fn usage(&self) -> Option<&TokenUsage> {
+        self.usage.as_deref()
+    }
+
+    pub(crate) fn into_usage(self) -> Option<TokenUsage> {
+        self.usage.map(|usage| *usage)
+    }
 }
 
 impl CompactionPhase {
@@ -212,12 +241,11 @@ impl CompactionProjection {
     /// keeps the longer partial (see [`Self::kept_partial`]).
     pub(crate) fn after_cut_off(
         &self,
-        partial: Option<String>,
+        partial: Option<PartialSummary>,
         tools: &[ToolDefinition],
         budget: CompactionBudget,
         prompts: &Prompts,
     ) -> Result<Option<Self>, CoreError> {
-        let partial = partial.filter(|partial| !partial.trim().is_empty());
         let (attempt, partial) = match &self.phase {
             CompactionPhase::InContext | CompactionPhase::Standalone => (1, partial),
             CompactionPhase::CutOffRetry {
@@ -242,8 +270,7 @@ impl CompactionProjection {
     /// The cut-off text kept when nothing follows this attempt: the longer
     /// of the partial saved by a cut-off retry and `partial`, the text of
     /// this attempt's own cut-off response. `None` when both are empty.
-    pub(crate) fn kept_partial(&self, partial: Option<String>) -> Option<String> {
-        let partial = partial.filter(|partial| !partial.trim().is_empty());
+    pub(crate) fn kept_partial(&self, partial: Option<PartialSummary>) -> Option<PartialSummary> {
         match &self.phase {
             CompactionPhase::CutOffRetry { partial: saved, .. } => longer(saved.clone(), partial),
             CompactionPhase::InContext | CompactionPhase::Standalone => partial,
@@ -525,9 +552,12 @@ fn remove_oldest_history(
 }
 
 /// The longer of two partial summaries.
-fn longer(saved: Option<String>, partial: Option<String>) -> Option<String> {
+fn longer(
+    saved: Option<PartialSummary>,
+    partial: Option<PartialSummary>,
+) -> Option<PartialSummary> {
     match (saved, partial) {
-        (Some(saved), Some(partial)) if partial.len() > saved.len() => Some(partial),
+        (Some(saved), Some(partial)) if partial.text.len() > saved.text.len() => Some(partial),
         (Some(saved), _) => Some(saved),
         (None, partial) => partial,
     }

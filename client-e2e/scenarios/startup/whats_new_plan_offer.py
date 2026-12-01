@@ -41,8 +41,8 @@ handshake = {
 screen_contains = ("Unlock more with Vibe - Upgrade to Vibe Pro",)
 expected_actions = [Action("open_url", _URL)]
 
-# The offer's `Upgrade to Vibe Pro` link starts at one-based column 27 on row 18.
-_CLICK = "\x1b[<0;30;18M\x1b[<0;30;18m"
+# The offer's `Upgrade to Vibe Pro` link starts at one-based column 27 on row 19.
+_CLICK = "\x1b[<0;30;19M\x1b[<0;30;19m"
 
 # The banner mounts after startup; typing settles it before the snapshot.
 timeline: Timeline = ["x", take_snapshot(), _CLICK]

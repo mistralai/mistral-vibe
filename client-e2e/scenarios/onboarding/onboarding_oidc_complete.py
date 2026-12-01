@@ -17,9 +17,14 @@ request_methods = {
 
 _AUTHORIZATION_URL = "https://auth.mistral.ai/authorize?state=replay"
 handshake = {
-    "setup/status": {"oidcEnabled": True},
+    "initialize": {"cliAuthMechanism": "oidc"},
+    "setup/status": {"oidcEnabled": True, "allowMistralApiKeySetup": False},
     "setup/oidc-start": {"attemptId": "oidc-replay"},
-    "setup/oidc-poll": {"status": "completed", "authorizationUrl": _AUTHORIZATION_URL},
+    "setup/oidc-poll": {
+        "status": "completed",
+        "authorizationUrl": _AUTHORIZATION_URL,
+        "cliAuthMechanism": "oidc",
+    },
 }
 expected_actions = [Action("open_url", _AUTHORIZATION_URL)]
 

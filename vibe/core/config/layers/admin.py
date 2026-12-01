@@ -67,3 +67,19 @@ def enforced_keys(orchestrator: ConfigOrchestrator[Any]) -> list[str]:
     """The keys the org config currently enforces; empty without an admin layer."""
     layer = admin_layer(orchestrator)
     return layer.enforced_keys if layer is not None else []
+
+
+def defines_provider(orchestrator: ConfigOrchestrator[Any], name: str) -> bool:
+    """Whether the org config defines provider ``name``, which then replaces any
+    other layer's provider of that name.
+    """
+    layer = admin_layer(orchestrator)
+    if layer is None:
+        return False
+    providers = layer.snapshot().get("providers")
+    if not isinstance(providers, list):
+        return False
+    return any(
+        isinstance(provider, dict) and provider.get("name") == name
+        for provider in providers
+    )

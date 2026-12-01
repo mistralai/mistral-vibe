@@ -1,6 +1,6 @@
 //! A turn's details: the steps between its prompt and its final answer, one `Worked for` group per segment between the user's rows.
 
-use super::{StoredEntry, Transcript};
+use super::{goal_notice, StoredEntry, Transcript};
 use crate::server::{is_discarded_draft, is_steer, HistoryEntry};
 
 /// Key prefix of a `Worked for` group in the expanded set, followed by the id of the row it follows.
@@ -55,15 +55,7 @@ impl TurnDetails {
 
 /// `Worked for <1s`, `Worked for 12s`, `Worked for 1m 12s`, `Worked for 1h 2m 3s`.
 fn worked_for(elapsed_ms: u64) -> String {
-    let seconds = elapsed_ms / 1_000;
-    let (hours, minutes, seconds) = (seconds / 3_600, seconds % 3_600 / 60, seconds % 60);
-    let elapsed = match (hours, minutes, seconds) {
-        (0, 0, 0) => "<1s".to_owned(),
-        (0, 0, _) => format!("{seconds}s"),
-        (0, _, _) => format!("{minutes}m {seconds}s"),
-        _ => format!("{hours}h {minutes}m {seconds}s"),
-    };
-    format!("Worked for {elapsed}")
+    format!("Worked for {}", crate::utils::datetime::elapsed(elapsed_ms))
 }
 
 impl Transcript {
@@ -141,9 +133,11 @@ impl Transcript {
         self.opens_steps(index).then(|| format!("{KEY_PREFIX}{id}"))
     }
 
-    /// A shown row of the user's own (a prompt, a steer, a `!` command): the steps after it form a new group.
+    /// A shown row of the user's own (a prompt, a steer, a `!` command, answers) or a goal notice: the steps after it form a new group.
     fn opens_steps(&self, index: usize) -> bool {
-        self.is_users(index) && !self.is_hidden(index)
+        let stands_apart =
+            self.is_users(index) || goal_notice::is_server_goal(&self.entries[index]);
+        stands_apart && !self.is_hidden(index)
     }
 
     /// The last step of `details` that paints a row: a folded tool group paints only its first call.
@@ -172,10 +166,11 @@ impl Transcript {
             || stored.raw["outcome"]["cause"] == "interrupt"
     }
 
-    /// Whether the entry at `index` folds into its turn's group: a painted row not of the user's own.
+    /// Whether the entry at `index` folds into its turn's group: a painted row not of the user's own nor a goal notice.
     fn in_details(&self, index: usize) -> bool {
         let stored = &self.entries[index];
         !self.is_users(index)
+            && !goal_notice::is_server_goal(stored)
             && !self.is_hidden(index)
             && !super::grouping::renders_nothing(&stored.typed, stored.local)
     }
@@ -204,12 +199,12 @@ impl Transcript {
         shown && !self.is_users(index) && (step || self.is_shown_reply(index))
     }
 
-    /// The user's own row: a message, or a `!` command, which stays shown like a steer.
+    /// The user's own row: a message, a `!` command or answered questions, which stay shown like a steer.
     fn is_users(&self, index: usize) -> bool {
         let stored = &self.entries[index];
         let manual = !super::grouping::groups_with_tools(&stored.typed)
             && super::grouping::effect_kind(&stored.typed) == Some("shell");
-        is_user(stored) || manual
+        is_user(stored) || manual || super::grouping::is_answered_question(&stored.typed)
     }
 
     fn is_answer(&self, index: usize) -> bool {

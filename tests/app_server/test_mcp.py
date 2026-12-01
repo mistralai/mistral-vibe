@@ -226,3 +226,49 @@ async def test_resolve_catalog_keeps_enabled_servers_when_mcp_is_enabled() -> No
     assert [(server.name, server.disabled) for server in catalog.servers] == [
         ("local", False)
     ]
+
+
+@pytest.mark.asyncio
+async def test_resolve_catalog_names_the_project_that_declares_a_server(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A trusted project whose config declares ``project-charts``,
+      and a session config holding it and the user's ``user-charts``.
+    *Do*: Resolve the catalog.
+    *Assert*: Only the project's server carries the project root: the same
+      command there runs that project's files.
+    """
+    from vibe.core.config.layers.project import ProjectConfigLayer
+    from vibe.core.trusted_folders import trusted_folders_manager
+
+    # Prepare
+    config_file = tmp_path / ".vibe" / "config.toml"
+    config_file.parent.mkdir()
+    config_file.write_text(
+        '[[mcp_servers]]\nname = "project-charts"\ntransport = "stdio"\n'
+        'command = "./serve"\n',
+        encoding="utf-8",
+    )
+    trusted_folders_manager.add_trusted(tmp_path)
+    layer = ProjectConfigLayer(path=tmp_path)
+    await layer.load()
+    orchestrator = FakeConfigOrchestrator(
+        build_test_vibe_config(
+            mcp_servers=[
+                MCPStdio(name="project-charts", transport="stdio", command="./serve"),
+                MCPStdio(name="user-charts", transport="stdio", command="srv"),
+            ]
+        )
+    )
+    orchestrator.insert_layer(layer, 0)
+
+    # Do
+    catalog = await MCPCatalogService(MCPAuthenticationService()).resolve_catalog(
+        orchestrator
+    )
+
+    # Assert
+    assert {server.name: server.project_root for server in catalog.servers} == {
+        "project-charts": tmp_path.resolve(),
+        "user-charts": None,
+    }

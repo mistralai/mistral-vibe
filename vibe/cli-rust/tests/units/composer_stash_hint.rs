@@ -28,18 +28,13 @@ fn a_stash_shows_the_restore_hint() {
 }
 
 #[test]
-fn a_selected_queued_prompt_hides_the_hint() {
-    let mut app = stashed();
-    app.queue.selected = Some("message-1".to_string());
-    assert!(!shows_hint(&mut app));
-}
-
-#[test]
-fn editing_a_queued_prompt_hides_the_hint() {
-    let mut app = stashed();
-    app.queue.selected = Some("message-1".to_string());
-    app.queue.editing = true;
-    assert!(!shows_hint(&mut app));
+fn a_selected_or_edited_queued_prompt_hides_the_hint() {
+    for (case, editing) in [("selected", false), ("editing", true)] {
+        let mut app = stashed();
+        app.queue.selected = Some("message-1".to_string());
+        app.queue.editing = editing;
+        assert!(!shows_hint(&mut app), "{case}");
+    }
 }
 
 #[test]

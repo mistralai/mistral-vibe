@@ -121,6 +121,9 @@ _MAX_PLUGIN_COMPONENT_PATH_LENGTH = 1024
 _MAX_NODE_LIBRARY_ALIAS_LENGTH = 214
 _MAX_PYTHON_LIBRARY_ALIAS_LENGTH = 128
 _MAX_CONNECTOR_TOOL_NAME_LENGTH = 256
+# A managed connector's MCP server URL, as connectors.schema.json allows it:
+# http(s), without credentials, a query or a fragment.
+_CONNECTOR_SERVER_PATTERN = r"^https?://[^/?#@\s]+(/[^?#\s]*)?$"
 _PLUGIN_COMPONENT_NAME_PATTERN = r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$"
 # What Core accepts before the `:` of a qualified skill name.
 _SKILL_QUALIFIER_PATTERN = re.compile(r"[A-Za-z0-9._$-]+")
@@ -209,6 +212,74 @@ class _StarterPrompt(BaseModel):
         return self
 
 
+_GLOB_CHARACTER = r"[^/\\\[\]{}*\x00-\x1f]"
+_GLOB_FIRST_CHARACTER = r"[^/\\\[\]{}*.\x00-\x1f]"
+_GLOB_SEGMENT = (
+    rf"(?:\*\*|\*(?:{_GLOB_CHARACTER}+\*?)*"
+    rf"|{_GLOB_FIRST_CHARACTER}{_GLOB_CHARACTER}*(?:\*{_GLOB_CHARACTER}+)*\*?)"
+)
+# The extension schema's `$defs.glob.pattern`.
+_OPENER_GLOB_PATTERN = rf"^{_GLOB_SEGMENT}(?:/{_GLOB_SEGMENT})*$"
+# The extension schema's `$defs.glob.not`: a bounded cost for every host.
+_MAX_GLOB_DOUBLE_STARS = 4
+
+
+class _OpenerEntrypoint(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    server: str = Field(min_length=1, max_length=128)
+    tool: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.-]+$")
+    arguments: (
+        dict[
+            str,
+            Annotated[str, Field(max_length=1024, pattern=r"^(?:[^{}]|\{path\})*$")],
+        ]
+        | None
+    ) = Field(default=None, max_length=16)
+
+
+class _Opener(BaseModel):
+    """A file type the plugin opens. The Vibe CLI opens no file: it only
+    validates openers, so that it keeps the extensions other readers keep.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    match: list[
+        Annotated[
+            str, Field(min_length=1, max_length=256, pattern=_OPENER_GLOB_PATTERN)
+        ]
+    ] = Field(min_length=1, max_length=16)
+    title: str | None = Field(default=None, min_length=1, max_length=60)
+    view: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        pattern=_PLUGIN_COMPONENT_NAME_PATTERN,
+    )
+    entrypoint: _OpenerEntrypoint | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _rejects_null(cls, data: object) -> object:
+        # `None` above means absent: the schema refuses an explicit null.
+        if isinstance(data, dict) and any(
+            key in data and data[key] is None for key in ("title", "view", "entrypoint")
+        ):
+            raise ValueError("an opener's title, view and entrypoint cannot be null")
+        return data
+
+    @model_validator(mode="after")
+    def _opens_with_one_thing(self) -> _Opener:
+        if len(set(self.match)) != len(self.match):
+            raise ValueError("an opener's globs must be unique")
+        if any(glob.count("**") > _MAX_GLOB_DOUBLE_STARS for glob in self.match):
+            raise ValueError(f"a glob holds at most {_MAX_GLOB_DOUBLE_STARS} '**'")
+        if (self.view is None) == (self.entrypoint is None):
+            raise ValueError("an opener has either a view or an entrypoint")
+        return self
+
+
 class _PluginVolume(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -247,6 +318,9 @@ class _VibePluginExtension(BaseModel):
         default_factory=list, max_length=_MAX_PLUGIN_VOLUMES
     )
     default_enabled: bool = Field(default=True, alias="defaultEnabled")
+    # Read by hosts that open files; the CLI only validates it, so that it
+    # keeps the extensions other readers keep.
+    opens: list[_Opener] = Field(default_factory=list, max_length=16)
 
     @field_validator("starter_prompt", mode="before")
     @classmethod
@@ -355,7 +429,18 @@ class _PluginConnectorRequirement(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     id: str = Field(min_length=1, max_length=256)
+    server: str | None = Field(
+        default=None, max_length=2048, pattern=_CONNECTOR_SERVER_PATTERN
+    )
     tools: list[str] = Field(min_length=1, max_length=256)
+
+    @field_validator("server", mode="before")
+    @classmethod
+    def validate_server(cls, value: object) -> object:
+        # Absent is fine; `null` is not, as in connectors.schema.json.
+        if value is None:
+            raise ValueError("connector server must be a string when given")
+        return value
 
     @field_validator("tools")
     @classmethod
@@ -503,7 +588,13 @@ class PluginDescriptor:
     description: str
     root: Path
     manifest_path: Path
+    # ``${PLUGIN_DATA}``: the plugin's own, one folder per installed plugin.
     data_root: Path
+    # Where the host stages what it builds from the plugin (knowledge copies,
+    # generated skills, libraries). ``data_root`` unless the resolver was given
+    # a staging root: a session stages its own, so that sessions pinned to other
+    # content never read each other's copies (DSK-2399).
+    staging_root: Path
     namespace: str
     scope: SkillScope
     source_format: DetectedPluginFormat
@@ -543,6 +634,9 @@ class PluginMCPServerDefinition:
     private_alias: str
     server: MCPServer
     config_file: Path
+    # Where the plugin comes from. A project plugin ships in the repository and
+    # is never installed, so nothing the user did vouches for its servers.
+    scope: SkillScope = SkillScope.GLOBAL
 
 
 @dataclass(frozen=True, slots=True)
@@ -584,6 +678,9 @@ class PluginConnectorDefinition:
     source_id: str
     tools: tuple[str, ...]
     config_file: Path
+    # The connector's MCP server URL, when connectors.json gives it. Connectors
+    # still resolve by `source_id` alone here.
+    server: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -600,6 +697,9 @@ class ResolvedPluginSet:
     unsupported_components: tuple[PluginUnsupportedComponent, ...] = ()
     # Every plugin found, loaded or not, each with only its own components.
     installed: tuple[InstalledPlugin, ...] = ()
+    # Where the host keeps the files it stages for the set as a whole (the
+    # Node loader's ``.runtime``); None: next to the first plugin's staging.
+    staging_root_base: Path | None = None
 
     @classmethod
     def empty(cls) -> ResolvedPluginSet:
@@ -649,7 +749,7 @@ class InstalledPlugin:
 
 
 class PluginResolver:
-    def __init__(
+    def __init__(  # noqa: PLR0913 - keyword-only, one per root or switch
         self,
         *,
         project_roots: Sequence[Path] = (),
@@ -660,11 +760,28 @@ class PluginResolver:
         remote_names: Iterable[str] = (),
         plugin_scopes: Mapping[Path, SkillScope] | None = None,
         data_root_base: Path | None = None,
+        staging_root_base: Path | None = None,
+        remote_data_root: Path | None = None,
+        install_keys: Mapping[Path, str] | None = None,
         config_orchestrator: ConfigOrchestrator[VibeConfigSchema] | None = None,
         apply_switches: bool = True,
     ) -> None:
         """``apply_switches=False`` keeps every plugin on: a pinned set was already
         filtered when it was pinned, and the lock is what the session runs.
+
+        ``staging_root_base`` moves what the host stages out of the plugins'
+        data roots, laid out the same way under it. Without it the host stages
+        into ``${PLUGIN_DATA}`` itself.
+
+        ``remote_data_root`` is where library plugins keep their data, one
+        folder per plugin under it (``remote.library_plugin_data_root``, one
+        per account). Without it, ``<data_root_base>/.library/unknown``.
+
+        ``install_keys`` turns on one data folder per install path for local
+        plugins, ``<data_root_base>/<install key>/<name>``. It maps a directory
+        given here (a session's checkout) to the key of where that plugin is
+        installed (``plugin_install_key``); a directory it does not name is its
+        own install root. Without it, local plugins keep ``<data_root_base>/<name>``.
         """
         self._project_roots = tuple(project_roots)
         self._user_roots = tuple(user_roots)
@@ -681,6 +798,13 @@ class PluginResolver:
         self._plugin_dirs = tuple(plugin_dirs)
         self._plugin_scopes = dict(plugin_scopes) if plugin_scopes is not None else {}
         self._data_root_base = data_root_base
+        self._staging_root_base = staging_root_base
+        self._remote_data_root = remote_data_root
+        self._key_by_install = install_keys is not None
+        self._install_keys = {
+            given.resolve(strict=False): key
+            for given, key in (install_keys or {}).items()
+        }
         self._config_orchestrator = config_orchestrator
         self._apply_switches = apply_switches
         self._issues: list[PluginConfigIssue] = []
@@ -716,6 +840,9 @@ class PluginResolver:
         *,
         builtin_roots: Sequence[Path] = (),
         data_root_base: Path | None = None,
+        staging_root_base: Path | None = None,
+        remote_data_root: Path | None = None,
+        install_keys: Mapping[Path, str] | None = None,
         config_orchestrator: ConfigOrchestrator[VibeConfigSchema] | None = None,
         credentials: PlatformCredentialFactory | None = None,
     ) -> PluginResolver:
@@ -730,6 +857,9 @@ class PluginResolver:
             remote_dirs=remote_plugin_dirs(config, credentials),
             remote_names=remote_plugin_names(config, credentials),
             data_root_base=data_root_base,
+            staging_root_base=staging_root_base,
+            remote_data_root=remote_data_root,
+            install_keys=install_keys,
             config_orchestrator=config_orchestrator,
         )
 
@@ -855,6 +985,7 @@ class PluginResolver:
             connectors=connectors,
             issues=tuple(self._issues),
             unsupported_components=tuple(self._unsupported_components),
+            staging_root_base=self._staging_root_base,
         )
 
     def _child_dirs(self, roots: Sequence[Path]) -> list[Path]:
@@ -951,9 +1082,7 @@ class PluginResolver:
             self._record_format_selection(detection)
             result = adapter.adapt(
                 root=root,
-                data_root_base=self._plugin_data_root_base(root)
-                if scope is not SkillScope.REMOTE
-                else self._scope_data_root(scope, root),
+                data_root_base=self._scope_data_root(scope, root),
                 scope=scope,
             )
             self._record_adapter_result(detection.source_format, result.diagnostics)
@@ -1058,6 +1187,11 @@ class PluginResolver:
             root=root,
             manifest_path=resolved_manifest,
             data_root=self._scope_data_root(scope, root) / manifest.name,
+            staging_root=self._staging_root(
+                self._scope_data_root(scope, root) / manifest.name,
+                scope,
+                content_digest,
+            ),
             namespace=namespace,
             scope=scope,
             source_format=DetectedPluginFormat.AGENT_PLUGINS_1_0,
@@ -1144,6 +1278,9 @@ class PluginResolver:
             root=root,
             manifest_path=package.manifest_path,
             data_root=package.data_root,
+            staging_root=self._staging_root(
+                package.data_root, package.scope, content_digest
+            ),
             namespace=package.namespace,
             scope=package.scope,
             source_format=package.source_format,
@@ -1215,7 +1352,7 @@ class PluginResolver:
             runtime_path = definition.source_path
             if definition.translation == "synthetic_skill":
                 runtime_path = (
-                    plugin.data_root
+                    plugin.staging_root
                     / "generated-skills"
                     / definition.source_name
                     / "SKILL.md"
@@ -1342,10 +1479,43 @@ class PluginResolver:
     def _plugin_data_root_base(self, root: Path) -> Path:
         return self._data_root_base or root.parent.parent / "plugin-data"
 
+    def _staging_root(
+        self, data_root: Path, scope: SkillScope, content_digest: str
+    ) -> Path:
+        """Where the host stages this plugin's files under ``staging_root_base``.
+
+        One folder per content: what is staged once (knowledge copies,
+        libraries) is never an older version's, with no digest deeper down to
+        keep paths short (Windows' 260 characters). Library plugins stage under ``.library`` and their
+        account's folder name, apart from local plugins of the same name, whose
+        names cannot start with a dot, and from another account's.
+        """
+        if self._staging_root_base is None:
+            return data_root
+        content = content_digest.removeprefix("sha256:")[:16]
+        if scope is SkillScope.REMOTE:
+            account = (
+                self._remote_data_root.name
+                if self._remote_data_root is not None
+                else "unknown"
+            )
+            return (
+                self._staging_root_base
+                / ".library"
+                / account
+                / data_root.name
+                / content
+            )
+        return self._staging_root_base / data_root.name / content
+
     def _scope_data_root(self, scope: SkillScope, root: Path) -> Path:
         if scope is SkillScope.REMOTE:
             # Apart from the user's own plugins, whose data the user owns.
-            return self._plugin_data_root_base(root) / "remote"
+            if self._remote_data_root is not None:
+                return self._remote_data_root
+            # No account to keep it under: apart from a local plugin's folder
+            # (the dot) and from every account's.
+            return self._plugin_data_root_base(root) / ".library" / "unknown"
         if scope is SkillScope.BUILTIN:
             if self._data_root_base is None:
                 self._issues.append(
@@ -1356,7 +1526,16 @@ class PluginResolver:
                 )
                 return root.parent.parent / "plugin-data"
             return self._data_root_base
-        return self._plugin_data_root_base(root)
+        # One folder per install path (the patron, 2026-11-24, DSK-2399 F1): a
+        # plugin of the same name in another project, or installed elsewhere,
+        # is another installed instance (Agent Plugins 1.0 §9.1). Moving the
+        # plugin's folder starts it afresh; reinstalling at the same path finds
+        # its data again. A manifest carries no stable id to key it by instead.
+        if not self._key_by_install:
+            return self._plugin_data_root_base(root)
+        resolved = root.resolve(strict=False)
+        key = self._install_keys.get(resolved) or plugin_install_key(resolved)
+        return self._plugin_data_root_base(root) / key
 
     @staticmethod
     def _adapt_mcp_servers(
@@ -1373,6 +1552,7 @@ class PluginResolver:
                     private_alias=private_alias,
                     server=adapted.server.model_copy(update={"name": private_alias}),
                     config_file=adapted.config_file,
+                    scope=plugin.scope,
                 )
             )
         return tuple(definitions)
@@ -1569,7 +1749,7 @@ class PluginResolver:
                     )
                 )
                 continue
-            runtime_root = plugin.data_root / "knowledge" / metadata.name
+            runtime_root = plugin.staging_root / "knowledge" / metadata.name
             definitions.append(
                 PluginKnowledgeDefinition(
                     plugin_name=plugin.name,
@@ -1756,9 +1936,8 @@ class PluginResolver:
                     alias=alias,
                     source_path=source_path,
                     runtime_path=(
-                        plugin.data_root
+                        plugin.staging_root
                         / "libraries"
-                        / plugin.content_digest
                         / "node"
                         / "node_modules"
                         / Path(*alias.split("/"))
@@ -1805,11 +1984,7 @@ class PluginResolver:
                     alias=alias,
                     source_path=source_path,
                     runtime_path=(
-                        plugin.data_root
-                        / "libraries"
-                        / plugin.content_digest
-                        / "python"
-                        / runtime_name
+                        plugin.staging_root / "libraries" / "python" / runtime_name
                     ),
                     config_file=resolved_config,
                 )
@@ -1846,6 +2021,7 @@ class PluginResolver:
                 source_id=requirement.id,
                 tools=tuple(requirement.tools),
                 config_file=resolved_config,
+                server=requirement.server,
             )
             for requirement in document.connectors
         )
@@ -1979,6 +2155,7 @@ class PluginResolver:
                     private_alias=private_alias,
                     server=server.model_copy(update={"name": private_alias}),
                     config_file=resolved_config,
+                    scope=plugin.scope,
                 )
             )
         return tuple(servers)
@@ -2395,6 +2572,20 @@ def _resolve_plugin_command(plugin_root: Path, command: str) -> str:
     if "/" in command or "\\" in command or command in {".", ".."}:
         raise ValueError("stdio command must be a bare executable or start with './'")
     return command
+
+
+_INSTALL_KEY_PATTERN = re.compile(r"[0-9a-f]{12}")
+
+
+def plugin_install_key(installed: Path) -> str:
+    """A short name for where a local plugin is installed: keys its data folder."""
+    path = str(installed.resolve(strict=False))
+    return hashlib.sha256(path.encode("utf-8")).hexdigest()[:12]
+
+
+def is_plugin_install_key(value: str) -> bool:
+    """Whether ``value`` is what ``plugin_install_key`` returns."""
+    return _INSTALL_KEY_PATTERN.fullmatch(value) is not None
 
 
 def _expand_plugin_variables(value: str, plugin_root: Path, data_root: Path) -> str:

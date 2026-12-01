@@ -24,7 +24,7 @@ timeline: Timeline = [
     "draft text",
     _SHIFT_LEFT * 4,
     "\x1b[<0;112;34M\x1b[<0;112;34m",  # click the rail's subagents item: the list takes focus on Main
-    "\x1b[A",  # Up on Main: focus returns to the input
+    "\x1b",  # Esc: the list closes and focus returns to the input
     "X",
 ]
 

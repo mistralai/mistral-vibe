@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Callable
+import json
 import os
-from typing import BinaryIO, cast
+from typing import Any, BinaryIO, cast
 
 import httpx
 import pytest
@@ -48,6 +49,7 @@ from vibe.app_server.protocol import (
     ClientCapabilities,
     ClientInfo,
     Notification,
+    ProtocolError,
     ProtocolErrorCode,
     ServerRequest,
     SessionOptions,
@@ -59,6 +61,7 @@ from vibe.app_server.protocol import (
     SessionStartResponse,
     SessionStopParams,
     TurnCompletedParams,
+    TurnInterruptParams,
     TurnStartParams,
 )
 from vibe.app_server.server import AppServer
@@ -116,6 +119,7 @@ async def test_user_input_callback_round_trips_through_the_backend(
     backend_contract_mistral_api: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
     backend_contract_session: AppServerSession,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     backend_contract_mistral_api.mock(
         side_effect=[
@@ -149,6 +153,73 @@ async def test_user_input_callback_round_trips_through_the_backend(
     )
     assert isinstance(effect.state, CompletedEffectState)
     assert backend_contract_session.state.active_callbacks == []
+    # The model reads the answer as the question's tool result.
+    body = json.loads(backend_contract_mistral_api.calls[-1].request.content)
+    [tool_message] = [m for m in body["messages"] if m["role"] == "tool"]
+    assert json.loads(tool_message["content"]) == _user_answer("Yes").result.model_dump(
+        mode="json", by_alias=True
+    )
+    # Every reader of the Session applies the answer's batch.
+    assert "could not apply a batch" not in caplog.text
+
+
+@pytest.mark.one_path
+@pytest.mark.asyncio
+async def test_an_answer_the_runtime_did_not_take_leaves_the_question_open(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_session: AppServerSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A Session API path whose first answer to a question does not
+        reach the runtime.
+    *Do*: Answer "No", which fails, then answer "Yes".
+    *Assert*: The second answer is taken, not refused as a conflict, and the
+        question settles with it.
+    """
+    # Prepare
+    from vibe.app_server._session_api_commands import SessionApiCommands
+
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            _user_question_response(backend_contract_mistral_response),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+    answer_question = SessionApiCommands.answer_question
+    sent = 0
+
+    async def failing_once(
+        self: SessionApiCommands, params: CallbackResultParams, callback_id: str
+    ) -> Any:
+        nonlocal sent
+        sent += 1
+        if sent == 1:
+            raise RuntimeError("The runtime did not answer")
+        return await answer_question(self, params, callback_id)
+
+    monkeypatch.setattr(SessionApiCommands, "answer_question", failing_once)
+    callback_id: str | None = None
+
+    # Do
+    async for event in backend_contract_session.act("ask me"):
+        if isinstance(event, CallbackRequested):
+            callback_id = event.callback.callback_id
+            with pytest.raises(AppServerResponseError):
+                await backend_contract_session.respond_to_callback(
+                    callback_id, _user_answer("No")
+                )
+            await backend_contract_session.respond_to_callback(
+                callback_id, _user_answer("Yes")
+            )
+
+    # Assert
+    question = next(
+        entry
+        for entry in backend_contract_session.history
+        if isinstance(entry, PublicCallbackEntry) and entry.callback_id == callback_id
+    )
+    assert question.state == AnsweredCallbackState(output=_user_answer("Yes"))
 
 
 @pytest.mark.asyncio
@@ -356,6 +427,8 @@ async def test_interrupt_closes_an_open_callback(
     assert isinstance(callback.state, CancelledCallbackState)
     assert callback.generation_status == "completed"
     assert backend_contract_session.state.active_callbacks == []
+    turns = backend_contract_session.state.turns or []
+    assert turns[-1].status is PublicTurnStatus.INTERRUPTED
 
 
 @pytest.mark.asyncio
@@ -487,6 +560,7 @@ async def test_reconnect_without_its_capability_check_rejects_a_callback_it_cann
     backend_contract_mistral_response: Callable[..., httpx.Response],
     backend_contract_session: AppServerSession,
     monkeypatch: pytest.MonkeyPatch,
+    session_api_path: bool,
 ) -> None:
     backend_contract_mistral_api.mock(
         side_effect=[
@@ -514,14 +588,6 @@ async def test_reconnect_without_its_capability_check_rejects_a_callback_it_cann
         monkeypatch.setattr(
             UnifiedHarnessBackendAdapter, "read_open_callbacks", check_read_fails
         )
-        delivered: list[str] = []
-        deliver = AppServer._deliver_callback
-
-        async def recording(server: AppServer, callback: PublicCallbackEntry) -> None:
-            delivered.append(callback.callback_id)
-            await deliver(server, callback)
-
-        monkeypatch.setattr(AppServer, "_deliver_callback", recording)
         connection = backend_contract_session._connection
         connection._capabilities = ClientCapabilities(callback_kinds=[])
         disconnected_client = connection.current
@@ -533,14 +599,36 @@ async def test_reconnect_without_its_capability_check_rejects_a_callback_it_cann
                 await asyncio.sleep(0.01)
         reconnected_client = connection.current
 
-        # The rejection fails the Turn, without an answer from the client.
-        with pytest.raises(AppServerTurnError) as failed:
-            _ = [event async for event in stream]
+        after_reconnect: list[AppServerEvent] = []
+
+        async def read_the_turn_out() -> None:
+            async for event in stream:
+                after_reconnect.append(event)
+
+        # The rejection ends the question without an answer from the client.
+        # The direct path fails the Turn; on the Session API path the question's
+        # call fails, and the model goes on.
+        if session_api_path:
+            await read_the_turn_out()
+            failure = None
+        else:
+            with pytest.raises(AppServerTurnError) as failed:
+                await read_the_turn_out()
+            failure = str(failed.value)
     finally:
         await stream.aclose()
 
-    assert delivered == []
-    assert str(failed.value) == "The client does not support user_input callbacks"
+    rejection = "The client does not support user_input callbacks"
+    assert not any(isinstance(event, CallbackRequested) for event in after_reconnect)
+    if session_api_path:
+        [question] = [
+            entry
+            for entry in backend_contract_session.history
+            if isinstance(entry, PublicCallbackEntry)
+        ]
+        assert question.state == CancelledCallbackState(reason=rejection)
+    else:
+        assert failure == rejection
     assert reconnected_client is not disconnected_client
     assert connection.current is reconnected_client
     assert backend_contract_session.state.active_callbacks == []
@@ -698,13 +786,22 @@ async def test_reconnect_announces_the_running_turn_before_its_open_callback(
 
 
 @pytest.mark.asyncio
-async def test_rejected_callback_delivery_fails_the_turn_and_closes_the_callback(
+async def test_rejected_callback_delivery_closes_the_callback(
     backend_contract_mistral_api: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
     process_services: ProcessServices,
+    session_api_path: bool,
 ) -> None:
+    """*Prepare*: A client that refuses the question its Turn asks.
+    *Do*: Run the Turn.
+    *Assert*: The question closes. The direct path fails the Turn; on the
+        Session API path the question's call fails and the Turn completes.
+    """
     backend_contract_mistral_api.mock(
-        return_value=_user_question_response(backend_contract_mistral_response)
+        side_effect=[
+            _user_question_response(backend_contract_mistral_response),
+            backend_contract_mistral_response("Done"),
+        ]
     )
     client = await connect_backend_contract_client(
         session_options=SessionOptions(enabled_tools=["ask_user_question"]),
@@ -751,9 +848,423 @@ async def test_rejected_callback_delivery_fails_the_turn_and_closes_the_callback
         await client.close()
 
     assert callback_id is not None
-    assert completed.turn.status is PublicTurnStatus.FAILED
-    assert completed.turn.error is not None
+    if session_api_path:
+        assert completed.turn.status is PublicTurnStatus.COMPLETED
+    else:
+        assert completed.turn.status is PublicTurnStatus.FAILED
+        assert completed.turn.error is not None
     assert state.active_callbacks == []
+
+
+async def _start_question_turn(
+    capabilities: ClientCapabilities, process_services: ProcessServices
+) -> tuple[AppServerClient, str]:
+    client = await connect_backend_contract_client(
+        session_options=SessionOptions(enabled_tools=["ask_user_question"]),
+        capabilities=capabilities,
+        process_services=process_services,
+    )
+    try:
+        started = SessionStartResponse.model_validate(
+            await client.request("session/start", SessionStartParams())
+        )
+        session_id = started.state.session.id
+        await client.request(
+            "turn/start",
+            TurnStartParams(
+                session_id=session_id, message=[TextContentBlock(text="ask me")]
+            ),
+        )
+    except BaseException:
+        await client.close()
+        raise
+    return client, session_id
+
+
+async def _turn_completed(
+    incoming: AsyncGenerator[Notification | ServerRequest],
+    on_callback: Callable[[ServerRequest, PublicCallbackEntry], Any] | None = None,
+) -> TurnCompletedParams:
+    while True:
+        message = await asyncio.wait_for(anext(incoming), timeout=5)
+        if isinstance(message, ServerRequest) and message.method == "callback/call":
+            assert on_callback is not None, "the client was sent a callback"
+            await on_callback(
+                message, CallbackCallParams.model_validate(message.params).callback
+            )
+            continue
+        if isinstance(message, Notification) and message.method == "turn/completed":
+            return TurnCompletedParams.model_validate(message.params)
+
+
+async def _next_turn_completes(
+    client: AppServerClient,
+    incoming: AsyncGenerator[Notification | ServerRequest],
+    session_id: str,
+) -> TurnCompletedParams:
+    await client.request(
+        "turn/start",
+        TurnStartParams(
+            session_id=session_id, message=[TextContentBlock(text="go on")]
+        ),
+    )
+    return await _turn_completed(incoming)
+
+
+@pytest.mark.asyncio
+async def test_a_client_that_cannot_show_a_question_keeps_its_connection(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+    session_api_path: bool,
+) -> None:
+    """*Prepare*: A client without the `user_input` callback kind.
+    *Do*: The model asks it a question, then the client starts another Turn.
+    *Assert*: The client gets no `callback/call` and keeps its connection; the
+        question is rejected as a refused delivery is (the model goes on on the
+        Session API path, the Turn fails on the direct path), and the next
+        Turn completes.
+    """
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            _user_question_response(backend_contract_mistral_response),
+            backend_contract_mistral_response("Done"),
+            backend_contract_mistral_response("Again"),
+        ]
+    )
+    client, session_id = await _start_question_turn(
+        ClientCapabilities(callback_kinds=[]), process_services
+    )
+    incoming = client.incoming()
+    try:
+        completed = await _turn_completed(incoming)
+        next_turn = await _next_turn_completes(client, incoming, session_id)
+    finally:
+        await incoming.aclose()
+        await client.close()
+
+    if session_api_path:
+        assert completed.turn.status is PublicTurnStatus.COMPLETED
+    else:
+        assert completed.turn.status is PublicTurnStatus.FAILED
+        assert completed.turn.error is not None
+        assert (
+            completed.turn.error.message
+            == "The client does not support user_input callbacks"
+        )
+    assert next_turn.turn.status is PublicTurnStatus.COMPLETED
+
+
+@pytest.mark.parametrize(
+    "acknowledgement",
+    [{"accepted": "maybe"}, {"callbackId": "another-callback", "accepted": True}],
+    ids=["malformed", "another_callback"],
+)
+@pytest.mark.asyncio
+async def test_a_malformed_acknowledgement_refuses_the_question_not_the_connection(
+    acknowledgement: dict[str, Any],
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+    session_api_path: bool,
+) -> None:
+    """*Prepare*: A client that acknowledges `callback/call` with a malformed
+        result, or one for another callback.
+    *Do*: The model asks it a question, then the client starts another Turn.
+    *Assert*: The question is rejected as a refused delivery is, the client
+        keeps its connection, and the next Turn completes.
+    """
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            _user_question_response(backend_contract_mistral_response),
+            backend_contract_mistral_response("Done"),
+            backend_contract_mistral_response("Again"),
+        ]
+    )
+    client, session_id = await _start_question_turn(
+        ClientCapabilities(callback_kinds=["user_input"]), process_services
+    )
+    incoming = client.incoming()
+
+    async def acknowledge_badly(
+        message: ServerRequest, callback: PublicCallbackEntry
+    ) -> None:
+        await client.respond(message.id, acknowledgement)
+
+    try:
+        completed = await _turn_completed(incoming, acknowledge_badly)
+        next_turn = await _next_turn_completes(client, incoming, session_id)
+    finally:
+        await incoming.aclose()
+        await client.close()
+
+    if session_api_path:
+        assert completed.turn.status is PublicTurnStatus.COMPLETED
+    else:
+        assert completed.turn.status is PublicTurnStatus.FAILED
+        assert completed.turn.error is not None
+        assert completed.turn.error.message == "Client did not accept callback delivery"
+    assert next_turn.turn.status is PublicTurnStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_acknowledgement_after_the_answer_keeps_the_answer(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A client that answers a question, then acknowledges its
+        `callback/call` with a malformed result.
+    *Do*: Run the Turn.
+    *Assert*: The Turn completes and the model reads the answer.
+    """
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            _user_question_response(backend_contract_mistral_response),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+    client, session_id = await _start_question_turn(
+        ClientCapabilities(callback_kinds=["user_input"]), process_services
+    )
+    incoming = client.incoming()
+
+    async def answer_then_acknowledge_badly(
+        message: ServerRequest, callback: PublicCallbackEntry
+    ) -> None:
+        await client.request(
+            "callback/result", _answer_params(session_id, callback.callback_id)
+        )
+        await client.respond(message.id, {"accepted": "maybe"})
+
+    try:
+        completed = await _turn_completed(incoming, answer_then_acknowledge_badly)
+    finally:
+        await incoming.aclose()
+        await client.close()
+
+    assert completed.turn.status is PublicTurnStatus.COMPLETED
+    _assert_the_model_read_yes(backend_contract_mistral_api)
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        {"result": {"accepted": "maybe"}},
+        {"result": {"callbackId": "", "accepted": False}},
+        {"error": {"code": "internal_error", "message": "Cannot show it"}},
+    ],
+    ids=["malformed", "not_accepted", "error"],
+)
+@pytest.mark.asyncio
+async def test_a_refusal_after_the_question_closed_keeps_the_connection(
+    refusal: dict[str, Any],
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A Turn waiting on a question, interrupted before the client
+        acknowledges its `callback/call`.
+    *Do*: Refuse the delivery once the Turn has ended, then start another Turn.
+    *Assert*: The client keeps its connection and the next Turn completes.
+    """
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            _user_question_response(backend_contract_mistral_response),
+            backend_contract_mistral_response("Again"),
+        ]
+    )
+    client, session_id = await _start_question_turn(
+        ClientCapabilities(callback_kinds=["user_input"]), process_services
+    )
+    incoming = client.incoming()
+    try:
+        while True:
+            message = await asyncio.wait_for(anext(incoming), timeout=5)
+            if isinstance(message, ServerRequest) and message.method == "callback/call":
+                asked = message
+                break
+        callback = CallbackCallParams.model_validate(asked.params).callback
+        assert callback.turn_id is not None
+        await client.request(
+            "turn/interrupt",
+            TurnInterruptParams(
+                session_id=session_id, expected_turn_id=callback.turn_id
+            ),
+        )
+        interrupted = await _turn_completed(incoming)
+        if "result" in refusal and "callbackId" in refusal["result"]:
+            refusal["result"]["callbackId"] = callback.callback_id
+        await client.respond(
+            asked.id,
+            refusal.get("result"),
+            error=ProtocolError.model_validate(refusal["error"])
+            if "error" in refusal
+            else None,
+        )
+        next_turn = await _next_turn_completes(client, incoming, session_id)
+    finally:
+        await incoming.aclose()
+        await client.close()
+
+    assert interrupted.turn.status is PublicTurnStatus.INTERRUPTED
+    assert next_turn.turn.status is PublicTurnStatus.COMPLETED
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        {"type": "user_input", "result": {"answers": "Yes"}},
+        {"type": "approval", "decision": {"type": "approve"}},
+        "Yes",
+        None,
+    ],
+    ids=["malformed", "another_kind", "not_an_object", "missing"],
+)
+@pytest.mark.asyncio
+async def test_a_malformed_answer_is_refused_and_the_question_stays_open(
+    output: Any,
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A Turn waiting on a question to the user.
+    *Do*: Answer it with an output that is not a `user_input` answer, then
+        with a valid one.
+    *Assert*: The bad answer gets an `invalid_params` error and the client
+        keeps its connection; the question stays open, the valid answer
+        completes the Turn, and the model reads it.
+    """
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            _user_question_response(backend_contract_mistral_response),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+    client, session_id = await _start_question_turn(
+        ClientCapabilities(callback_kinds=["user_input"]), process_services
+    )
+    incoming = client.incoming()
+    refusals: list[AppServerResponseError] = []
+
+    async def answer_badly_then_well(
+        message: ServerRequest, callback: PublicCallbackEntry
+    ) -> None:
+        await client.respond(
+            message.id, CallbackCallResponse(callback_id=callback.callback_id)
+        )
+        refusals.append(
+            await _answer_badly_then_well(
+                client, session_id, callback.callback_id, output
+            )
+        )
+
+    try:
+        completed = await _turn_completed(incoming, answer_badly_then_well)
+    finally:
+        await incoming.aclose()
+        await client.close()
+
+    [refusal] = refusals
+    assert refusal.error.code is ProtocolErrorCode.INVALID_PARAMS
+    assert completed.turn.status is PublicTurnStatus.COMPLETED
+    _assert_the_model_read_yes(backend_contract_mistral_api)
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_answer_to_a_question_asked_again_after_resume_is_refused(
+    backend_contract_persistent_config: None,
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A session stopped while its Turn waits on a question, then
+        resumed from a new app server, which asks the question again.
+    *Do*: Answer it with an output that is not a `user_input` answer, then
+        with a valid one.
+    *Assert*: The bad answer gets an `invalid_params` error and the client
+        keeps its connection; the valid answer completes the Turn.
+    """
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            _user_question_response(backend_contract_mistral_response),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+    client, session_id = await _start_question_turn(
+        ClientCapabilities(callback_kinds=["user_input"]), process_services
+    )
+    incoming = client.incoming()
+    try:
+        await _next_callback_call(incoming)
+        await client.request("session/stop", SessionStopParams(session_id=session_id))
+    finally:
+        await incoming.aclose()
+        await client.close()
+    resumed = await _connect_over(
+        "memory", ClientCapabilities(callback_kinds=["user_input"]), process_services
+    )
+    incoming = resumed.incoming()
+    refusals: list[AppServerResponseError] = []
+
+    async def answer_badly_then_well(
+        message: ServerRequest, callback: PublicCallbackEntry
+    ) -> None:
+        await resumed.respond(
+            message.id, CallbackCallResponse(callback_id=callback.callback_id)
+        )
+        refusals.append(
+            await _answer_badly_then_well(
+                resumed, session_id, callback.callback_id, "Yes"
+            )
+        )
+
+    try:
+        await resumed.request(
+            "session/resume", SessionResumeParams(session_id=session_id)
+        )
+        completed = await _turn_completed(incoming, answer_badly_then_well)
+    finally:
+        await incoming.aclose()
+        await resumed.close()
+
+    [refusal] = refusals
+    assert refusal.error.code is ProtocolErrorCode.INVALID_PARAMS
+    assert completed.turn.status is PublicTurnStatus.COMPLETED
+    _assert_the_model_read_yes(backend_contract_mistral_api)
+
+
+def _answer_params(session_id: str, callback_id: str) -> CallbackResultParams:
+    return CallbackResultParams(
+        session_id=session_id,
+        result=CallbackResult(
+            callback_id=callback_id,
+            output=_user_answer("Yes").model_dump(mode="json", by_alias=True),
+        ),
+    )
+
+
+async def _answer_badly_then_well(
+    client: AppServerClient, session_id: str, callback_id: str, output: Any
+) -> AppServerResponseError:
+    with pytest.raises(AppServerResponseError) as refused:
+        await client.request(
+            "callback/result",
+            {
+                "sessionId": session_id,
+                "result": {"callbackId": callback_id, "output": output},
+            },
+        )
+    await client.request("callback/result", _answer_params(session_id, callback_id))
+    return refused.value
+
+
+def _assert_the_model_read_yes(mistral_api: respx.Route) -> None:
+    body = json.loads(mistral_api.calls[-1].request.content)
+    [tool_message] = [m for m in body["messages"] if m["role"] == "tool"]
+    assert json.loads(tool_message["content"]) == _user_answer("Yes").result.model_dump(
+        mode="json", by_alias=True
+    )
 
 
 @pytest.mark.parametrize("transport", ["memory", "stdio"])

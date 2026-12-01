@@ -15,10 +15,10 @@ from git import Git, Repo
 from git.exc import GitCommandError
 import pytest
 
+from tests.stubs.worktree_snapshots import snapshot_ref
 from vibe.core.git.errors import GitError
 import vibe.core.git.repo as git_repo_module
 from vibe.core.git.worktree import (
-    SNAPSHOT_REF_PREFIX,
     LinkedWorktree,
     ManagedWorktree,
     PreparedWorktree,
@@ -2141,7 +2141,7 @@ def test_a_worktree_is_reaped_once_every_session_that_worked_in_it_is_finished(
     # Assert
     assert release is not None
     assert release.outcome is WorktreeReleaseOutcome.REMOVED
-    assert release.snapshot_ref == f"{SNAPSHOT_REF_PREFIX}/{worktree.name}"
+    assert release.snapshot_ref == snapshot_ref(repo, worktree.name)
     saved = repo.commit(release.snapshot_ref)
     assert saved.tree["file.txt"].data_stream.read() == b"hello\n"
     assert not worktree.root.exists()
@@ -2364,7 +2364,7 @@ def test_a_removal_interrupted_after_the_move_keeps_its_first_snapshot(
     monkeypatch.setattr(worktree_module, "_forget_checkout", die_after_the_move)
     with pytest.raises(RuntimeError):
         managed.reap_if_finished(lambda _dir: True)
-    saved = repo.commit(f"{SNAPSHOT_REF_PREFIX}/{worktree.name}").hexsha
+    saved = repo.commit(snapshot_ref(repo, worktree.name)).hexsha
     monkeypatch.setattr(worktree_module, "_forget_checkout", forget)
     snapshots: list[str] = []
     snapshot = PreparedWorktree.snapshot
@@ -2382,7 +2382,7 @@ def test_a_removal_interrupted_after_the_move_keeps_its_first_snapshot(
     assert release is not None
     assert release.outcome is WorktreeReleaseOutcome.NOT_FOUND
     assert snapshots == []
-    assert repo.commit(f"{SNAPSHOT_REF_PREFIX}/{worktree.name}").hexsha == saved
+    assert repo.commit(snapshot_ref(repo, worktree.name)).hexsha == saved
     assert managed.claim.read() is None
     ManagedWorktree.empty_trash()
     assert _trash_entries() == []
@@ -2513,6 +2513,8 @@ def test_a_worktree_being_removed_is_in_use_for_a_second_removal(
     # Prepare
     _init_repo(tmp_path)
     worktree = _prepare_auto(tmp_path, suggested_name="archived-session")
+    # Still on disk, archived: a session that can come back to restore it.
+    (tmp_path / "session-a").mkdir()
     _join(worktree.root, tmp_path / "session-a")
     managed = ManagedWorktree.at(worktree.root)
     assert managed is not None
@@ -3876,6 +3878,8 @@ def test_public_cleanup_preserves_session_filtered_content(
         assert recovery is not None
         ref = recovery.snapshot_ref
     else:
+        # Archived, still on disk: the session that restores it below.
+        (tmp_path / "finished-session").mkdir()
         managed.hold("finished", session_dir=tmp_path / "finished-session")
         managed.release_holder("finished")
         result = managed.reap_if_finished(lambda _: True, trust_store=store)
@@ -3957,3 +3961,33 @@ def test_public_ref_cleanup_uses_selected_store(tmp_path: Path, operation: str) 
             recovery.snapshot_ref
             not in repo.git.for_each_ref("--format=%(refname)").splitlines()
         )
+
+
+def test_releasing_two_dirty_worktrees_of_one_name_keeps_both_snapshots(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A dirty worktree, released; then another of the same name,
+    dirty with other content.
+    *Do*: Release the second.
+    *Assert*: Each release returned its own ref, and both still hold their
+    worktree's content.
+    """
+    # Prepare
+    repo = _init_repo(tmp_path / "repo")
+    first = _prepare_auto(Path(repo.working_dir), suggested_name="fix-tests")
+    _finish_starts(first)
+    (first.root / "notes.txt").write_text("first\n")
+    earlier = _release(first.root, "test-session")
+    second = _prepare_auto(Path(repo.working_dir), suggested_name="fix-tests")
+    _finish_starts(second)
+    assert second.name == first.name
+    (second.root / "notes.txt").write_text("second\n")
+
+    # Do
+    later = _release(second.root, "test-session")
+
+    # Assert
+    assert earlier.snapshot_ref is not None and later.snapshot_ref is not None
+    assert earlier.snapshot_ref != later.snapshot_ref
+    assert repo.git.show(f"{earlier.snapshot_ref}:notes.txt") == "first"
+    assert repo.git.show(f"{later.snapshot_ref}:notes.txt") == "second"

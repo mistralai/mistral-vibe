@@ -12,8 +12,10 @@ use crate::focus::Focus;
 use crate::server::Client;
 use crate::{config, input};
 
+use super::QuitReason;
+
 pub(crate) enum InputOutcome {
-    Exit,
+    Exit(QuitReason),
     Ignore,
     Redraw { reset_blink: bool },
 }
@@ -39,7 +41,7 @@ impl LoopState {
     pub(crate) fn apply_input(&mut self, outcome: InputOutcome) -> bool {
         match outcome {
             // Exit is handled by the caller before folding.
-            InputOutcome::Exit | InputOutcome::Ignore => false,
+            InputOutcome::Exit(_) | InputOutcome::Ignore => false,
             InputOutcome::Redraw { reset_blink } => {
                 self.redraw_pending = true;
                 reset_blink
@@ -62,7 +64,7 @@ pub(super) async fn next_input(
     }
 }
 
-/// Handle `event` and the pointer reports queued behind it in one frame; `None` exits, else the blink reset.
+/// Handle `event` and the pointer reports queued behind it in one frame; `Err(reason)` exits, `Ok(reset_blink)` continues.
 pub(super) fn handle_input_batch(
     app: &mut App,
     client: &Arc<Client>,
@@ -70,7 +72,7 @@ pub(super) fn handle_input_batch(
     input: &mut mpsc::Receiver<Event>,
     mut event: Option<Event>,
     state: &mut LoopState,
-) -> Option<bool> {
+) -> Result<bool, QuitReason> {
     let mut reset_blink = false;
     let mut handled = 0;
     loop {
@@ -79,15 +81,15 @@ pub(super) fn handle_input_batch(
         // Any input can start or end a gesture: cell reports are held exactly while one is captured.
         crate::terminal::hold_cell_reports(app.view.mouse.holds_target());
         match outcome {
-            InputOutcome::Exit => return None,
+            InputOutcome::Exit(reason) => return Err(reason),
             outcome => reset_blink |= state.apply_input(outcome),
         }
         handled += 1;
         if !burst || handled == MAX_POINTER_BATCH {
-            return Some(reset_blink);
+            return Ok(reset_blink);
         }
         let Some(next) = burst_next(input, &mut state.deferred_input) else {
-            return Some(reset_blink);
+            return Ok(reset_blink);
         };
         event = Some(next);
     }
@@ -127,6 +129,12 @@ fn handle_input_event(
     if event.as_ref().is_some_and(crate::replay_fence::observe) {
         return InputOutcome::Redraw { reset_blink: false };
     }
+    if event
+        .as_ref()
+        .is_some_and(|event| crate::startup_input::drops(app, event))
+    {
+        return InputOutcome::Ignore;
+    }
     // A vim operator survives only a key the composer reads.
     let vim_pending = event
         .as_ref()
@@ -151,7 +159,7 @@ fn handle_input_event(
             // Recorded after the key acts, so a copy key's copy counts toward the preview.
             crate::code_preview::telemetry::closed(app, close);
             if exit {
-                return InputOutcome::Exit;
+                return InputOutcome::Exit(QuitReason::User);
             }
             app.set_app_focus_from_terminal(true);
             InputOutcome::Redraw { reset_blink: true }
@@ -180,6 +188,7 @@ fn handle_input_event(
                 | Focus::ThemePicker
                 | Focus::LogLevelPicker
                 | Focus::ThinkingPicker
+                | Focus::ModePicker
                 | Focus::ContextApp => {}
                 Focus::RailWindow => {
                     crate::tasks_panel::paste(app, &text);
@@ -195,6 +204,7 @@ fn handle_input_event(
                 Focus::ModelPicker => crate::model_picker::paste_search(app, &text),
                 Focus::Plugins => crate::plugins::paste(app, &text),
                 Focus::TrustedFolders => crate::trusted_folders::paste(app, client, &text),
+                Focus::Hooks => crate::hooks::paste(app, &text),
                 Focus::Skills => crate::skills_browser::paste(app, client, &text),
                 Focus::Rail => {
                     crate::rail::back(app);
@@ -224,7 +234,7 @@ fn handle_input_event(
             InputOutcome::Redraw { reset_blink: false }
         }
         Some(_) => InputOutcome::Ignore,
-        None => InputOutcome::Exit,
+        None => InputOutcome::Exit(QuitReason::TerminalLost),
     }
 }
 
@@ -287,6 +297,7 @@ pub(crate) fn dispatch_key(
         Focus::Mcp => input::handle_mcp_key(app, client, key),
         Focus::Plugins => crate::plugins::handle_key(app, client, key),
         Focus::TrustedFolders => crate::trusted_folders::handle_key(app, client, key),
+        Focus::Hooks => crate::hooks::handle_key(app, client, key),
         Focus::Skills => crate::skills_browser::handle_key(app, client, key),
         Focus::ContextApp => crate::context_app::handle_key(app, key),
         Focus::McpOAuth => input::handle_mcp_oauth_key(app, client, key),
@@ -296,12 +307,13 @@ pub(crate) fn dispatch_key(
         Focus::ModelPicker => input::handle_model_key(app, client, key),
         Focus::LogLevelPicker => input::handle_log_level_key(app, client, key),
         Focus::ThinkingPicker => input::handle_thinking_key(app, client, key),
+        Focus::ModePicker => crate::mode_picker::handle_key(app, client, key),
         Focus::Loops => crate::loops::handle_key(app, client, key),
         Focus::Goal => crate::goal::handle_key(app, client, key),
         Focus::RailWindow => crate::rail::handle_window_key(app, client, key),
         // The rail owns its keys; any other key leaves it and reaches the prompt.
         Focus::Rail if crate::rail::handle_key(app, client, &key) => {}
-        Focus::Composer if crate::sessions_page::left_opens(app, &key) => {
+        Focus::Composer if crate::sessions_page::left_opens(app, &key, vim_pending) => {
             crate::sessions_page::open(app, client, crate::sessions_page::Trigger::Left)
         }
         Focus::Rail | Focus::SubagentList | Focus::Composer => {

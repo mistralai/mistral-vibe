@@ -3,6 +3,7 @@
 use serde_json::{json, Value};
 use vibe_rs::transcript::Transcript;
 
+use crate::common::entries::{self, assistant, user};
 use crate::support::live;
 
 fn effect(id: &str, state: &str) -> Value {
@@ -13,28 +14,15 @@ fn effect_of_kind(id: &str, state: &str, kind: Option<&str>) -> Value {
     json!({"id": id, "type": "effect", "detail": {"kind": kind}, "state": {"status": state}})
 }
 
-fn user_message(id: &str) -> Value {
-    json!({"id": id, "type": "message", "role": "user", "content": [{"type": "text", "text": "hi"}]})
-}
-
-fn assistant_text(id: &str, text: &str) -> Value {
-    json!({
-        "id": id,
-        "type": "message",
-        "role": "assistant",
-        "content": [{"type": "text", "text": text}],
-    })
-}
-
 fn reasoning(id: &str) -> Value {
-    json!({"id": id, "type": "reasoning", "text": "thinking"})
+    entries::reasoning(id, "thinking").json()
 }
 
 #[test]
 fn a_single_call_stays_ungrouped() {
     let transcript = live(&[
         effect("e1", "completed"),
-        user_message("m1"),
+        user("m1", "hi").json(),
         effect("e2", "completed"),
         effect("e3", "completed"),
     ]);
@@ -73,7 +61,7 @@ fn hiding_reasoning_removes_reasoning_only_runs_and_keeps_calls() {
     let mut transcript = live(&[
         reasoning("r1"),
         reasoning("r2"),
-        assistant_text("m1", "separator"),
+        assistant("m1", "separator").json(),
         reasoning("r3"),
         effect("e1", "completed"),
     ]);
@@ -143,19 +131,46 @@ fn kinds_sharing_a_verb_merge_into_one_segment() {
     );
 }
 
-/// A live group counts its running calls apart from the ones already settled.
+/// Once a kind has a settled call, its new calls only tick the count, so the header never flips wording.
 #[test]
-fn a_live_group_counts_running_and_settled_calls_apart() {
+fn a_live_group_folds_running_calls_into_a_settled_kind() {
     let mut transcript = live(&[effect_of_kind("e1", "running", Some("tool"))]);
     transcript.add(&json!({"entry": effect_of_kind("e2", "running", Some("tool"))}));
     let label = |transcript: &Transcript| transcript.group_of("e1").expect("groups").label();
     assert_eq!(label(&transcript), "Calling 2 tools");
 
     transcript.add(&json!({"entry": effect_of_kind("e1", "completed", Some("tool"))}));
-    assert_eq!(label(&transcript), "Calling 1 tool, called 1 tool");
+    assert_eq!(label(&transcript), "Called 2 tools");
+
+    transcript.add(&json!({"entry": effect_of_kind("e3", "running", Some("tool"))}));
+    transcript.add(&json!({"entry": effect_of_kind("e4", "running", Some("shell"))}));
+    assert_eq!(label(&transcript), "Running 1 command, called 3 tools");
 
     transcript.add(&json!({"entry": effect_of_kind("e2", "completed", Some("tool"))}));
-    assert_eq!(label(&transcript), "Called 2 tools");
+    transcript.add(&json!({"entry": effect_of_kind("e3", "completed", Some("tool"))}));
+    assert_eq!(label(&transcript), "Running 1 command, called 3 tools");
+}
+
+/// A running call folds into a settled kind sharing its verb, as the header merges them.
+#[test]
+fn a_live_group_folds_running_calls_into_a_settled_verb() {
+    let transcript = live(&[
+        effect_of_kind("e1", "completed", Some("shell")),
+        effect_of_kind("e2", "running", Some("file_search")),
+    ]);
+    let label = transcript.group_of("e1").expect("groups").label();
+    assert_eq!(label, "Ran 1 command and 1 search");
+}
+
+/// A running subagent keeps its wording next to settled commands: it can run for minutes.
+#[test]
+fn a_running_subagent_does_not_fold_into_settled_commands() {
+    let transcript = live(&[
+        effect_of_kind("e1", "completed", Some("shell")),
+        effect_of_kind("e2", "running", Some("subagent")),
+    ]);
+    let label = transcript.group_of("e1").expect("groups").label();
+    assert_eq!(label, "Running 1 subagent, ran 1 command");
 }
 
 /// A finalized group reads as settled even when a call never reported its verdict.
@@ -281,7 +296,7 @@ fn assistant_text_still_splits_call_rounds() {
     let transcript = live(&[
         effect("e1", "completed"),
         effect("e2", "completed"),
-        assistant_text("m1", "Working on it."),
+        assistant("m1", "Working on it.").json(),
         effect("e3", "completed"),
         effect("e4", "completed"),
     ]);

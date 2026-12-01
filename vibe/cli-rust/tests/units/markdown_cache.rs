@@ -11,19 +11,13 @@ use vibe_rs::ui::markdown::{
 };
 use vibe_rs::utils::transcript_cache::{EntryGeometry, TranscriptCache};
 
+use crate::common::entries::assistant;
+
 const TABLE: &str = "| Feature | Description |\n|---|---|\n| Cache | Reuses wrapped table layout |";
 
 fn assistant_transcript(text: &str) -> Transcript {
     let mut transcript = Transcript::default();
-    transcript.add(&json!({
-        "entry": {
-            "id": "assistant",
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "text", "text": text}],
-            "generationStatus": "in_progress",
-        }
-    }));
+    transcript.add(&assistant("assistant", text).status("in_progress").wrapped());
     transcript
 }
 

@@ -101,3 +101,27 @@ def test_setup_app_server_flag_serves_the_app_server_with_the_rest_of_argv(
     entrypoint.main()
 
     assert served_with == [["--multiplex"]]
+
+
+def test_posix_pty_helper_flag_runs_the_harness_pty_helper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    helper_argv: list[list[str]] = []
+
+    def _helper(argv: list[str]) -> int:
+        helper_argv.append(argv)
+        return 127
+
+    monkeypatch.setattr(
+        "mistralai_vibe_local_harness.vibe._processes._posix_helper.main", _helper
+    )
+    monkeypatch.setattr(entrypoint, "bootstrap_vibe_home", _forbid)
+    monkeypatch.setattr(
+        "sys.argv", ["vibe-acp", "--internal-posix-pty-helper", "3", "4", "5"]
+    )
+
+    with pytest.raises(SystemExit) as exit_info:
+        entrypoint.main()
+
+    assert helper_argv == [["3", "4", "5"]]
+    assert exit_info.value.code == 127

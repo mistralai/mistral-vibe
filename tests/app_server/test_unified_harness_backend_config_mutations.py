@@ -14,6 +14,7 @@ from typing import Any, cast
 
 import pytest
 
+from tests.app_server._runtime_hosts import LOCAL_RUNTIME
 from tests.app_server.test_unified_harness_backend_adapter import (
     _RecordingSession,
     _stub_unified_context,
@@ -22,6 +23,7 @@ from tests.conftest import build_test_vibe_config
 from tests.stubs.fake_config_orchestrator import FakeConfigOrchestrator
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._session_backend_port import SessionBackendError
+from vibe.app_server._session_hosts import NO_SESSION_HOSTS
 from vibe.app_server.protocol import AppServerResponseError, ProtocolErrorCode
 from vibe.core.config import VibeConfigSchema
 
@@ -52,7 +54,13 @@ async def test_unified_config_reload_reports_a_refused_config_as_a_configuration
     orchestrator = RefusingOrchestrator(build_test_vibe_config())
     context, derivation = _stub_unified_context(tmp_path, orchestrator)
     session = _RecordingSession()
-    adapter = UnifiedHarnessBackendAdapter(cast(Any, session), context, derivation)
+    adapter = UnifiedHarnessBackendAdapter(
+        cast(Any, session),
+        context,
+        derivation,
+        runtime_host=LOCAL_RUNTIME,
+        session_hosts=NO_SESSION_HOSTS,
+    )
 
     with pytest.raises(SessionBackendError) as caught:
         await adapter.reload_config(
@@ -91,7 +99,13 @@ async def test_a_config_write_the_running_agent_refuses_returns_the_refusal(
     orchestrator = RefusingOrchestrator(build_test_vibe_config())
     context, derivation = _stub_unified_context(tmp_path, orchestrator)
     session = _RecordingSession()
-    adapter = UnifiedHarnessBackendAdapter(cast(Any, session), context, derivation)
+    adapter = UnifiedHarnessBackendAdapter(
+        cast(Any, session),
+        context,
+        derivation,
+        runtime_host=LOCAL_RUNTIME,
+        session_hosts=NO_SESSION_HOSTS,
+    )
 
     with caplog.at_level(logging.WARNING):
         result = await adapter.write_config(
@@ -168,7 +182,11 @@ async def test_a_config_reload_of_a_config_toml_the_schema_refuses_is_a_configur
     )
     session = _RecordingSession()
     adapter = UnifiedHarnessBackendAdapter(
-        cast(Any, session), context, context.derive(UnifiedSessionSettings())
+        cast(Any, session),
+        context,
+        context.derive(UnifiedSessionSettings()),
+        runtime_host=LOCAL_RUNTIME,
+        session_hosts=NO_SESSION_HOSTS,
     )
     config_file = config_dir / "config.toml"
     config_file.write_text(

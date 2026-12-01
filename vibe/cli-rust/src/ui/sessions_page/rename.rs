@@ -41,7 +41,7 @@ pub(super) fn draw(app: &mut App, f: &mut Frame, page: Rect) {
     rename.area = field;
     let layout = rename.layout();
     let top = layout.viewport_top(rename.scroll, field.height.into());
-    let text = theme::text(theme::foreground()).bg(theme::background());
+    let text = theme::on_bg::text();
     let caret = theme::fixed::input_caret(text);
     let bar = theme::text(theme::primary());
     for (index, row) in layout

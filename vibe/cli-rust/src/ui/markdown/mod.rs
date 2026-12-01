@@ -8,6 +8,7 @@ mod heading;
 mod links;
 mod parse;
 mod parse_table;
+mod plain;
 mod render;
 mod table;
 mod table_layout;
@@ -26,26 +27,35 @@ pub use cache::{MarkdownCache, MAX_MARKDOWN_CACHE_BYTES, MAX_MARKDOWN_CACHE_ENTR
 pub use fence::{lang as fence_lang, lines as fence_lines};
 pub use links::{screen_links, Link, LinkKind, LinkedLines};
 pub use parse::parse;
+pub use plain::plain;
 pub(crate) use text::{cell_width, is_blank_line, wrap_chars, wrap_chars_folded};
 
-const PAD: usize = 2;
+/// Columns a padded Markdown body keeps blank on its left, and a standalone one on its right.
+pub(crate) const PAD: usize = 2;
 
-/// How a markdown body is framed. The assistant widget pads its Markdown two
-/// columns either side and centers top-level headings; the guttered startup
-/// banners (what's-new and friends) pad none and left-align them.
+/// What the parser paints before an image's alt text.
+const IMAGE_PREFIX: &str = "🖼  ";
+
+/// How a markdown body is framed. The assistant body pads its Markdown two
+/// columns on the left and centers top-level headings, its host keeping the
+/// right margin; the guttered startup banners (what's-new and friends) pad
+/// none and left-align them.
 #[derive(Clone, Copy)]
 pub(crate) struct Frame {
     pad: usize,
+    right_pad: usize,
     center_h1: bool,
     profile: Profile,
 }
 pub(crate) const ASSISTANT: Frame = Frame {
     pad: PAD,
+    right_pad: 0,
     center_h1: true,
     profile: Profile::Assistant,
 };
 pub(crate) const BANNER: Frame = Frame {
     pad: 0,
+    right_pad: 0,
     center_h1: false,
     profile: Profile::Assistant,
 };
@@ -53,9 +63,17 @@ pub(crate) const BANNER: Frame = Frame {
 /// without the chat overrides.
 pub(crate) const WIDGET: Frame = Frame {
     pad: PAD,
+    right_pad: PAD,
     center_h1: true,
     profile: Profile::Widget,
 };
+
+impl Frame {
+    /// The columns left for content in a `width`-wide body.
+    fn body(self, width: u16) -> usize {
+        usize::from(width).saturating_sub(self.pad + self.right_pad)
+    }
+}
 
 /// The style set a body renders with.
 #[derive(Clone, Copy, PartialEq, Eq)]

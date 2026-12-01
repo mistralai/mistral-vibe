@@ -41,15 +41,26 @@ fn refresh_lists_active_children() {
 }
 
 #[test]
-fn focusing_the_list_and_up_at_main_returns_to_the_input() {
+fn up_and_down_wrap_at_both_ends_and_keep_the_list_focused() {
     let mut app = App::default();
     upsert(&mut app, running("a"));
+    upsert(&mut app, running("b"));
     assert!(subagents::focus_first(&mut app));
     assert!(app.subagents.list.focused);
-    assert_eq!(app.subagents.list.options.selected(), 0);
-    // Up on the Main row hands focus back (nothing is viewed).
+    assert_eq!(app.subagents.list.options.selected(), 0, "opens on Main");
     assert!(subagents::handle_list_key(&mut app, key(KeyCode::Up)));
-    assert!(!app.subagents.list.focused);
+    assert!(app.subagents.list.focused, "Up on Main stays in the list");
+    assert_eq!(
+        app.subagents.list.options.selected(),
+        2,
+        "Up on Main wraps to the last child"
+    );
+    assert!(subagents::handle_list_key(&mut app, key(KeyCode::Down)));
+    assert_eq!(
+        app.subagents.list.options.selected(),
+        0,
+        "Down on the last child wraps to Main"
+    );
 }
 
 #[test]

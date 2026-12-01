@@ -54,6 +54,14 @@ TOOL_RESULT_SUFFIX = ":result"
 """Suffix of the Session API entry a tool record's result becomes."""
 CALLBACK_ENTRY_FIELDS = ("callbackId", "title", "detail", "state")
 """The fields of a callback entry kept beside the shared ones when it is converted."""
+AGENT_RESULT_ENTRY_FIELDS = (
+    "agentPath",
+    "childSessionId",
+    "outcome",
+    "message",
+    "output",
+)
+"""The fields of a subagent result entry kept beside the shared ones when it is converted."""
 
 
 def _content_blocks(raw_content: object) -> list[ContentBlock]:
@@ -158,12 +166,23 @@ def _callback_entry(raw: JsonObject, base: dict[str, Any]) -> HistoryEntry:
     })
 
 
+def _agent_result_entry(raw: JsonObject, base: dict[str, Any]) -> HistoryEntry:
+    # The API's agent result names Sessions by UUID, which this Runtime's
+    # children do not have, so the entry travels as one of an unknown type.
+    return UnknownHistoryEntry.model_validate({
+        **base,
+        "type": "agent_result",
+        **{key: raw.get(key) for key in AGENT_RESULT_ENTRY_FIELDS},
+    })
+
+
 ENTRY_BUILDERS: dict[str, Callable[[JsonObject, dict[str, Any]], HistoryEntry]] = {
     "message": _message_entry,
     "reasoning": _reasoning_entry,
     "checkpoint": _checkpoint_entry,
     "notice": _notice_entry,
     "callback": _callback_entry,
+    "agent_result": _agent_result_entry,
 }
 """The builder of each public entry type that becomes one Session API entry."""
 
@@ -175,9 +194,19 @@ def history_position_ids(raw: JsonObject) -> tuple[str, ...]:
     of a type the API does not show takes none.
     """
     entry_id = raw.get("id")
-    if not isinstance(entry_id, str):
-        return ()
     entry_type = raw.get("type")
+    return skeleton_position_ids(
+        entry_id if isinstance(entry_id, str) else None,
+        entry_type if isinstance(entry_type, str) else None,
+    )
+
+
+def skeleton_position_ids(
+    entry_id: str | None, entry_type: str | None
+) -> tuple[str, ...]:
+    """``history_position_ids`` of an entry known only by its id and type."""
+    if entry_id is None:
+        return ()
     if entry_type == "effect":
         return (entry_id + TOOL_CALL_SUFFIX, entry_id + TOOL_RESULT_SUFFIX)
     return (entry_id,) if entry_type in ENTRY_BUILDERS else ()
@@ -376,6 +405,7 @@ def _int(value: object, *, default: int = 0) -> int:
 
 
 __all__ = [
+    "AGENT_RESULT_ENTRY_FIELDS",
     "CALLBACK_ENTRY_FIELDS",
     "ENTRY_BUILDERS",
     "TOOL_CALL_SUFFIX",

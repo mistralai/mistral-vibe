@@ -256,9 +256,12 @@ async def test_a_401_from_the_mcp_server_reads_as_an_authorization_rejection() -
         return httpx2.Response(401, request=request)
 
     def build_client(
-        headers: dict[str, str] | None, *, auth: httpx2.Auth | None = None
+        headers: dict[str, str] | None,
+        *,
+        auth: httpx2.Auth | None = None,
+        user_agent: str | None = None,
     ) -> httpx2.AsyncClient:
-        client = original(headers, auth=auth)
+        client = original(headers, auth=auth, user_agent=user_agent)
         client._transport = httpx2.MockTransport(respond)
         return client
 

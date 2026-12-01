@@ -6,7 +6,8 @@
       "serverInfo": {
         "name": "vibe-app-server",
         "version": "0.0.0-eval"
-      }
+      },
+      "cliAuthMechanism": "api_key"
     },
     "setup/status": {
       "provider": {
@@ -25,7 +26,8 @@
       "hasApiKey": true
     },
     "setup/store-credential": {
-      "outcome": "completed"
+      "outcome": "completed",
+      "cliAuthMechanism": "api_key"
     },
     "setup/submit-choices": {
       "outcome": "completed",

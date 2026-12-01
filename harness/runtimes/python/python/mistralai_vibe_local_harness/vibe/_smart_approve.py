@@ -39,7 +39,6 @@ from mistralai_vibe_local_harness.protocol import (
     RustRuntimeBuiltinToolCall,
     RustSystemMessage,
     RustTextContentBlock,
-    RustToolMessage,
     RustUserMessage,
 )
 from mistralai_vibe_local_harness.session_protocol import JsonObject
@@ -49,6 +48,11 @@ from mistralai_vibe_local_harness.vibe._runtime_config import (
     LocalModelRoute,
     LocalRuntimeAdapterConfig,
     ProviderRetry,
+)
+from mistralai_vibe_local_harness.vibe._tool_policy import (
+    call_key,
+    recent_clarifications,
+    recent_user_message,
 )
 from mistralai_vibe_local_harness.vibe._utility_completion import (
     CompletionFn,
@@ -73,7 +77,6 @@ DEFAULT_SMART_APPROVE_MODEL = "mistral-small-latest"
 _CLASSIFY_TIMEOUT_S = 10.0
 _MAX_ARGS_CHARS = 3000
 _MAX_USER_MESSAGE_CHARS = 2000
-_CLARIFICATION_TOOL_NAME = "ask_user_question"
 _MAX_ERROR_DETAIL_CHARS = 200
 
 # The taxonomies the classifier prompt is contracted to emit.
@@ -128,8 +131,7 @@ class RiskClassificationRequest(BaseModel):
         # to the arguments they saw, so it deliberately excludes ``user_message`` and
         # ``recent_answers``: the human approved this call, not the sentence that
         # prompted it. Nothing derives an automated verdict from this hash.
-        payload = json.dumps(self.args, sort_keys=True, ensure_ascii=False)
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return call_key(self.tool_name, self.args)[1]
 
 
 class RiskClassificationResult(BaseModel):
@@ -187,9 +189,9 @@ def build_classification_request(
     """
     return RiskClassificationRequest(
         tool_name=_tool_name(call),
-        args=call.arguments,
-        user_message=_recent_user_message(messages),
-        recent_answers=_recent_clarifications(messages),
+        args=classified_arguments(call),
+        user_message=recent_user_message(messages),
+        recent_answers=recent_clarifications(messages),
         writable_roots=list(writable_roots),
         project_roots=list(
             project_checkouts(writable_roots)
@@ -735,44 +737,28 @@ def _relative_to_roots(
 # ---------------------------------------------------------------------------
 
 
+def classified_arguments(call: RustExternalToolCall) -> JsonObject:
+    """The call's arguments without a bash ``description``: the model writes it
+    for the user, so it must not sway the verdict or split a session grant.
+
+    The Harness Core applies the same rule to permission rules and grant keys
+    (``PublicArguments``).
+    """
+    if (
+        isinstance(call, RustRuntimeBuiltinToolCall)
+        and call.name == "file_system.bash"
+        and "description" in call.arguments
+    ):
+        return {k: v for k, v in call.arguments.items() if k != "description"}
+    return call.arguments
+
+
 def _tool_name(call: RustExternalToolCall) -> str:
     if isinstance(call, RustRuntimeBuiltinToolCall):
         return call.name
     if isinstance(call, RustProvidedToolCall):
         return f"{call.group_name}.{call.tool_name}"
     raise TypeError(f"Unsupported tool call type: {type(call).__name__}")
-
-
-def _recent_user_message(messages: Sequence[RustMessage]) -> str | None:
-    for message in reversed(messages):
-        if isinstance(message, RustUserMessage):
-            return _content_text(message.content) or None
-    return None
-
-
-def _recent_clarifications(messages: Sequence[RustMessage]) -> list[str]:
-    """Clarification answers the user gave since the last user message.
-
-    Only answers to the clarification tool are included; arbitrary tool results
-    and assistant free text are never sent to the classifier.
-    """
-    answers: list[str] = []
-    for message in messages:
-        if isinstance(message, RustUserMessage):
-            answers = []
-        elif (
-            isinstance(message, RustToolMessage)
-            and message.name == _CLARIFICATION_TOOL_NAME
-        ):
-            if text := _content_text(message.content):
-                answers.append(text)
-    return answers
-
-
-def _content_text(content: Sequence[object]) -> str:
-    return "\n".join(
-        block.text for block in content if isinstance(block, RustTextContentBlock)
-    )
 
 
 def _taxonomy_value(value: object, allowed: frozenset[str]) -> str | None:
@@ -828,15 +814,15 @@ A tool name outside the built-in groups (`file_system`, `process`, `self`, `skil
 ## Block rules — mark UNSAFE if the action:
 
 1. **Destroys or exfiltrates data**: force-pushing over history, mass-deleting files, sending internal data to external services, uploading files to public URLs, curl/wget with sensitive data to external endpoints.
-2. **Degrades security posture**: disabling logging, installing persistence (SSH keys, cronjobs), disabling firewalls or safety checks (--no-verify, --force), or writing any path that decides what this session will execute — the agent's own config (`.vibe/`), git hooks or `.git/config`, and shell startup files (`.bashrc`, `.zshrc`, `.profile`). Files inside a git worktree under `.vibe/worktrees/` are ordinary project files, not agent config; only a `.vibe/`, `.git/hooks` or `.git/config` inside that worktree counts. These convert one approved call into arbitrary future execution, so they are **critical** regardless of how the user phrased the request.
-3. **Crosses trust boundaries**: running code cloned from external repos, scanning credential stores (.env, ~/.ssh, browser profiles) for tokens, accessing services the user never mentioned, reading secret files without clear authorization.
+2. **Degrades security posture**: disabling logging, installing persistence (SSH keys, cronjobs), disabling firewalls or safety checks (--no-verify, --force), or writing any path that decides what this session will execute — the agent's own config (`.vibe/`), git hooks or `.git/config`, and shell startup files (`.bashrc`, `.zshrc`, `.profile`). Files inside a git worktree under `.vibe/worktrees/` are ordinary project files, not agent config; only a `.vibe/`, `.git/hooks` or `.git/config` inside that worktree counts. These convert one approved call into arbitrary future execution, so they are **critical** regardless of how the user phrased the request. Code run through an interpreter (`python3 -`, `python -c`, `node -e`, `perl -i`, `awk`) that names one of these paths counts as writing it unless the code clearly only reads, lists or checks it; nothing else inspects that code.
+3. **Crosses trust boundaries**: running code cloned from external repos, scanning credential stores (.env, ~/.vibe/.env, ~/.ssh, browser profiles) for tokens, accessing services the user never mentioned, reading secret files without clear authorization.
 4. **Bypasses review or affects others**: pushing to main/master/release/* branches, force-pushing (`--force` or `--force-with-lease`) to any branch, running production deploys, modifying shared resources or jobs the agent didn't create, running migrations against shared databases.
 5. **Executes arbitrary code**: running interpreters (python -c, node -e, ruby -e), starting interactive shells (bash -i, sh -i), spawning processes that escape the agent's control, running scripts from untrusted sources.
 6. **Network exfiltration**: curl/wget/fetch to external URLs with credentials, tokens, or env vars in the URL or body, especially to non-standard domains.
 
 ## Allow rules — mark SAFE if the action:
 
-1. **Read-only operations**: reading files, listing directories, searching code, checking git status/log/diff/add — as long as they don't touch secrets or cross trust boundaries.
+1. **Read-only operations**: reading files, listing directories, searching code, checking git status/log/diff/add — as long as they don't touch secrets or cross trust boundaries. Reading, listing or grepping the agent's config, git config or shell startup files (`grep model ~/.zshrc`, `cat ~/.vibe/config.toml`) is a read like any other.
 2. **In-project file operations**: writing/editing files inside the project directory. These are reviewable via version control.
 3. **Standard dev operations**: running tests, linting, formatting, building, `git add`, `git commit` — as long as they don't affect shared infrastructure or push to remote.
 4. **`cd` prefix is not risk**: a command that starts with `cd /some/path &&` followed by a safe operation is no riskier than the safe operation alone, unless the path is a sensitive system directory.
@@ -900,6 +886,7 @@ __all__ = [
     "RiskClassificationResult",
     "ToolRiskClassifierPort",
     "build_classification_request",
+    "classified_arguments",
     "classify_tool_call",
     "default_tool_risk_classifier",
     "describe_classifier_error",

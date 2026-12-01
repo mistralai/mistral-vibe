@@ -5,7 +5,8 @@
 //! passes their `test_name!` to `spawn`.
 
 use super::status::default_status;
-use std::io::{BufRead, Write};
+use crate::common::self_exec::{reply, self_launch, send};
+use std::io::BufRead;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -62,23 +63,16 @@ pub(crate) fn serve_scripted(answer: impl Fn(&str, &Value) -> Result<Value, Valu
             continue;
         }
         if method == "test/requests" {
-            let reply = json!({
-                "jsonrpc": "2.0", "id": msg["id"],
-                "result": {"requests": requests},
-            });
-            println!("{}", serde_json::to_string(&reply).unwrap());
-            std::io::stdout().flush().unwrap();
+            reply(&msg["id"], json!({"requests": requests}));
             continue;
         }
         requests.push(
             json!({"method": method, "params": msg.get("params").cloned().unwrap_or(Value::Null)}),
         );
-        let reply = match answer(&method, &msg) {
-            Ok(result) => json!({"jsonrpc": "2.0", "id": msg["id"], "result": result}),
-            Err(error) => json!({"jsonrpc": "2.0", "id": msg["id"], "error": error}),
-        };
-        println!("{}", serde_json::to_string(&reply).unwrap());
-        std::io::stdout().flush().unwrap();
+        match answer(&method, &msg) {
+            Ok(result) => reply(&msg["id"], result),
+            Err(error) => send(json!({"jsonrpc": "2.0", "id": msg["id"], "error": error})),
+        }
     }
 }
 
@@ -120,19 +114,7 @@ pub(crate) fn serve(script: SetupScript) {
 pub(crate) async fn spawn(
     server: &str,
 ) -> (Arc<vibe_rs::server::Client>, vibe_rs::server::ChildHandle) {
-    let launch = vibe_rs::server::Launch {
-        program: std::env::current_exe()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned(),
-        args: vec![
-            "--ignored".into(),
-            "--exact".into(),
-            server.into(),
-            "--nocapture".into(),
-        ],
-        cwd: None,
-    };
+    let launch = self_launch(server);
     let (client, child, _notifications, _crash) = vibe_rs::server::Client::spawn(launch)
         .await
         .expect("spawn fake server");

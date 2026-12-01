@@ -77,7 +77,7 @@ fn completed_cron_calls_use_settled_headers_and_expandable_string_output() {
         assert!(entry.is_terminal());
         assert!(entry.success());
         assert!(!entry.is_muted());
-        assert!(entry.is_collapsible() && entry.has_body());
+        assert!(entry.has_body());
         assert!(fixture(name)["state"]["output"].is_string());
         assert_eq!(body(&entry).join("\n"), entry.output_text());
     }

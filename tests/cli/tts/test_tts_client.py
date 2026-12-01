@@ -136,7 +136,9 @@ class TestMistralTTSClient:
 class _UserToken:
     """A signed-in user's ID token, as Desktop or the CLI session resolves it."""
 
-    async def resolve(self, target: PlatformCredentialTarget) -> object:
+    async def resolve(
+        self, target: PlatformCredentialTarget
+    ) -> PlatformCredentialSnapshot:
         del target
         return PlatformCredentialSnapshot(
             kind="oidc_id_token",
@@ -145,7 +147,10 @@ class _UserToken:
             revision="revision",
         )
 
-    async def reject(self, target: object, **_: object) -> object:
+    async def reject(
+        self, target: PlatformCredentialTarget, **_: object
+    ) -> PlatformCredentialSnapshot:
+        del target
         raise AssertionError("no request was refused")
 
 
@@ -190,3 +195,24 @@ class TestRedirects:
         # Assert
         assert elsewhere.called is follows
         assert (result == TTSResult(audio_data=b"audio")) is follows
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_tts_401_does_not_replay_speech_request(self) -> None:
+        """An HTTP 401 on a TTS synthesis call must not automatically replay
+        the audio operation.
+        """
+        from mistralai.client.errors import SDKError
+
+        route = respx.post("https://api.mistral.ai/v1/audio/speech").respond(401)
+        client = MistralTTSClient(
+            _make_provider(), _make_model(), credentials=_UserToken()
+        )
+
+        try:
+            with pytest.raises(SDKError):
+                await client.speak("Hello")
+        finally:
+            await client.close()
+
+        assert route.call_count == 1

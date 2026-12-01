@@ -22,11 +22,16 @@ pub(crate) fn reduce(
     validate_correlation(state, &command)?;
 
     match command {
-        HarnessCommand::ApprovalCompleted { action_id, outcome } => dispatch(
+        HarnessCommand::ApprovalCompleted {
+            action_id,
+            outcome,
+            reason,
+        } => dispatch(
             state,
             TurnEvent::Approval {
                 action_id,
                 resolution: Ok(outcome),
+                reason,
             },
             determinism,
         ),
@@ -35,6 +40,7 @@ pub(crate) fn reduce(
             TurnEvent::Approval {
                 action_id,
                 resolution: Err(reason),
+                reason: None,
             },
             determinism,
         ),
@@ -79,6 +85,19 @@ pub(crate) fn reduce(
         HarnessCommand::ContextMessage { content } => {
             dispatch(state, TurnEvent::ContextMessage { content }, determinism)
         }
+        HarnessCommand::ContextInput {
+            turn_id,
+            mode,
+            content,
+        } => dispatch(
+            state,
+            TurnEvent::ContextInput {
+                turn_id,
+                mode,
+                content,
+            },
+            determinism,
+        ),
         HarnessCommand::InstructionsUpsert { key, content } => dispatch(
             state,
             TurnEvent::InstructionsUpsert { key, content },

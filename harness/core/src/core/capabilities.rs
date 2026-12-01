@@ -320,16 +320,12 @@ fn validate_hook_bindings(config: &HarnessConfig) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn render_sections(config: &HarnessConfig) -> Vec<String> {
-    let mut sections = Vec::new();
+pub(crate) fn render_knowledge_section(config: &HarnessConfig) -> Option<String> {
     let knowledge = knowledge_folders(config);
-    if !knowledge.is_empty() {
-        sections.push(render_knowledge(knowledge));
+    if knowledge.is_empty() {
+        return None;
     }
-    if let Some(section) = render_plugins(&config.plugins) {
-        sections.push(section);
-    }
-    sections
+    Some(render_knowledge(knowledge))
 }
 
 #[derive(Clone, Copy)]
@@ -407,7 +403,7 @@ Use the descriptions below to identify relevant knowledge folders. Before answer
     )
 }
 
-fn render_plugins(plugins: &[PluginContextDefinition]) -> Option<String> {
+pub(crate) fn render_plugins(plugins: &[PluginContextDefinition]) -> Option<String> {
     if plugins.is_empty() {
         return None;
     }
@@ -495,11 +491,11 @@ mod tests {
     fn renders_and_escapes_capabilities_in_deterministic_sections() {
         let mut config = crate::core::testing::config();
         config.plugins = vec![plugin()];
-        let sections = render_sections(&config);
-        assert_eq!(sections.len(), 2);
-        assert!(sections[0].contains("Policy &lt;index&gt;"));
-        assert!(sections[0].contains("<plugin-name>finance</plugin-name>"));
-        assert!(sections[1].contains("Finance &lt;tools&gt;"));
+        let knowledge = render_knowledge_section(&config).unwrap();
+        let plugins = render_plugins(&config.plugins).unwrap();
+        assert!(knowledge.contains("Policy &lt;index&gt;"));
+        assert!(knowledge.contains("<plugin-name>finance</plugin-name>"));
+        assert!(plugins.contains("Finance &lt;tools&gt;"));
     }
 
     #[test]

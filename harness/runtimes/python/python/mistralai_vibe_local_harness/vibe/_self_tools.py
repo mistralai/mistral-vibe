@@ -40,16 +40,14 @@ async def execute_model_wait(
     input_signal: ModelInputSignal,
     *,
     max_wait_ms: int,
-    recovering: bool,
 ) -> RustToolSucceededEvent | RustToolFailedEvent:
     """Wait for committed Session input or the action's absolute deadline.
 
     The wait is read-only: it neither consumes nor copies input. Core commits
     the pending input into model context once this result is applied.
 
-    A wait recovered after a restart never blocks: it answers from the Session's
-    current state at once (``input_available`` or ``timeout``), so resuming the
-    Session is not held until the old deadline. The model can call ``wait`` again.
+    A wait recovered after a restart waits on to the same deadline, so the
+    subagent or process it waits on, carried on by the restart, still ends it.
 
     Core already caps ``timeout_ms`` in the tool schema. The local clamp to
     ``max_wait_ms`` keeps a malformed journal entry from blocking past it.
@@ -66,7 +64,7 @@ async def execute_model_wait(
         if committed is None:
             return _waited(action, "input_available")
         remaining_ms = deadline_unix_ms - _now_unix_ms()
-        if recovering or remaining_ms <= 0:
+        if remaining_ms <= 0:
             return _waited(action, "timeout")
         try:
             await asyncio.wait_for(committed.wait(), timeout=remaining_ms / 1000)
@@ -76,15 +74,6 @@ async def execute_model_wait(
 
 def _now_unix_ms() -> int:
     return time.time_ns() // 1_000_000
-
-
-def interrupted_model_wait(
-    action: RustRuntimeBuiltinToolCallAction,
-) -> RustToolSucceededEvent:
-    """A wait cut short by the Session closing answers ``timeout``, as one
-    recovered after a restart does: the model calls ``wait`` again.
-    """
-    return _waited(action, "timeout")
 
 
 def _waited(
@@ -140,9 +129,4 @@ async def execute_self_tool(
         return _failed(action, str(exc))
 
 
-__all__ = [
-    "ModelInputSignal",
-    "execute_model_wait",
-    "execute_self_tool",
-    "interrupted_model_wait",
-]
+__all__ = ["ModelInputSignal", "execute_model_wait", "execute_self_tool"]

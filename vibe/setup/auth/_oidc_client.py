@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import math
+import secrets
 import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -14,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, SecretStr
 
 from vibe.setup.auth._oidc_config import OidcConfig, OidcError, validate_oidc_url
 from vibe.setup.auth._oidc_credentials import OidcTokens
-from vibe.utils.http import build_ssl_context
+from vibe.utils.http import build_proxy_aware_transport, build_ssl_context
 
 
 class OidcMetadata(BaseModel):
@@ -46,6 +47,18 @@ class OidcClient:
         self.config = config
 
     def session(self) -> AsyncOAuth2Client:
+        ssl_context = build_ssl_context()
+        # ``build_proxy_aware_transport`` returns an ``httpx2.AsyncBaseTransport``
+        # subclass; Authlib's ``AsyncOAuth2Client`` inherits from ``httpx2.AsyncClient``
+        # via ``authlib.integrations.httpx_client._compat`` (falling back to ``httpx``
+        # only if ``httpx2`` is absent). Guarded by the transport-contract canary test
+        # in ``tests/setup/auth/test_oidc_proxy.py``.
+        transport = build_proxy_aware_transport(verify=ssl_context)
+        transport_kwargs: dict[str, Any] = (
+            {"transport": transport}
+            if transport is not None
+            else {"verify": ssl_context}
+        )
         return AsyncOAuth2Client(
             client_id=self.config.client_id,
             token_endpoint_auth_method="none",
@@ -53,10 +66,10 @@ class OidcClient:
             redirect_uri=self.config.redirect_uri,
             scope=self.config.scope,
             code_challenge_method="S256",
-            verify=build_ssl_context(),
             follow_redirects=False,
             timeout=20,
             trust_env=False,
+            **transport_kwargs,
         )
 
     async def discover(self, session: AsyncOAuth2Client) -> OidcMetadata:
@@ -189,6 +202,9 @@ class OidcClient:
         refresh_token = token.refresh_token
         if refresh_token is None and previous is not None:
             refresh_token = previous.refresh_token
+        session_id = (
+            previous.session_id if previous is not None else secrets.token_urlsafe(16)
+        )
         return OidcTokens(
             issuer=self.config.issuer,
             client_id=self.config.client_id,
@@ -200,4 +216,5 @@ class OidcClient:
             expires_at=time.time() + token.expires_in,
             nonce=previous.nonce if previous is not None else nonce,
             id_token_expires_at=id_token_expires_at,
+            session_id=session_id,
         )

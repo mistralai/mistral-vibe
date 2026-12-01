@@ -152,7 +152,7 @@ pub fn notice_parts(
             let mut parts = head("Goal complete");
             parts.extend(spent(tokens_used, None));
             parts.push(duration(detail.time_used_seconds.unwrap_or(0)));
-            // Last, so a narrow terminal cuts the objective, not the counts.
+            // Last, so the counts stay on the first row and the objective wraps.
             parts.extend(objective);
             ("✓", NoticeTone::Success, parts)
         }

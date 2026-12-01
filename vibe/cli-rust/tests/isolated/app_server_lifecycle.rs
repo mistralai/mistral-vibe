@@ -1,24 +1,13 @@
 //! App-server exit classification.
 
-use std::io::{BufRead, Write};
+use std::io::BufRead;
 use std::time::Duration;
 
+use crate::common::self_exec::{notify, reply, self_launch};
 use vibe_rs::server::{method, Client, Launch};
 
 fn helper_launch(test: &str) -> Launch {
-    Launch {
-        program: std::env::current_exe()
-            .expect("test executable")
-            .to_string_lossy()
-            .into_owned(),
-        args: vec![
-            "--ignored".into(),
-            "--exact".into(),
-            test_name!(test),
-            "--nocapture".into(),
-        ],
-        cwd: None,
-    }
+    self_launch(&test_name!(test))
 }
 
 #[test]
@@ -48,12 +37,7 @@ fn helper_exits_after_one_frame() {
         .read_line(&mut frame)
         .expect("read frame");
     let request: serde_json::Value = serde_json::from_str(&frame).expect("request frame");
-    writeln!(
-        std::io::stdout(),
-        "{}",
-        serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": {}})
-    )
-    .expect("response frame");
+    reply(&request["id"], serde_json::json!({}));
 }
 
 #[test]
@@ -74,14 +58,7 @@ fn helper_answers_then_waits_for_eof() {
         .read_line(&mut frame)
         .expect("read frame");
     let request: serde_json::Value = serde_json::from_str(&frame).expect("request frame");
-    let mut out = std::io::stdout();
-    writeln!(
-        out,
-        "{}",
-        serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": {}})
-    )
-    .expect("response frame");
-    out.flush().expect("flush response");
+    reply(&request["id"], serde_json::json!({}));
     let mut rest = String::new();
     while std::io::stdin().lock().read_line(&mut rest).unwrap_or(0) > 0 {
         rest.clear();
@@ -91,20 +68,9 @@ fn helper_answers_then_waits_for_eof() {
 #[test]
 #[ignore]
 fn helper_floods_notifications() {
-    let mut out = std::io::stdout();
     for index in 0..5000 {
-        writeln!(
-            out,
-            "{}",
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {"index": index}
-            })
-        )
-        .expect("notification frame");
+        notify("session/update", serde_json::json!({"index": index}));
     }
-    out.flush().expect("flush notifications");
     loop {
         std::thread::sleep(Duration::from_secs(3600));
     }
@@ -267,33 +233,16 @@ async fn close_stdin_is_bounded_when_the_child_never_reads() {
 #[test]
 #[ignore]
 fn helper_floods_then_answers() {
-    let mut out = std::io::stdout();
     for index in 0..5000 {
-        writeln!(
-            out,
-            "{}",
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {"index": index}
-            })
-        )
-        .expect("notification frame");
+        notify("session/update", serde_json::json!({"index": index}));
     }
-    out.flush().expect("flush notifications");
     let mut frame = String::new();
     std::io::stdin()
         .lock()
         .read_line(&mut frame)
         .expect("read frame");
     let request: serde_json::Value = serde_json::from_str(&frame).expect("request frame");
-    writeln!(
-        out,
-        "{}",
-        serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": {}})
-    )
-    .expect("response frame");
-    out.flush().expect("flush response");
+    reply(&request["id"], serde_json::json!({}));
     loop {
         std::thread::sleep(Duration::from_secs(3600));
     }
@@ -324,34 +273,13 @@ async fn responses_route_while_notifications_backpressure() {
 #[test]
 #[ignore]
 fn helper_floods_past_the_backlog_cap() {
-    let mut out = std::io::stdout();
     for index in 0..512 {
-        writeln!(
-            out,
-            "{}",
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {"index": index}
-            })
-        )
-        .expect("notification frame");
+        notify("session/update", serde_json::json!({"index": index}));
     }
-    out.flush().expect("flush notifications");
     let blob = "x".repeat(64 * 1024);
     for _ in 0..400 {
-        writeln!(
-            out,
-            "{}",
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {"blob": blob}
-            })
-        )
-        .expect("notification frame");
+        notify("session/update", serde_json::json!({"blob": blob}));
     }
-    out.flush().expect("flush notifications");
     loop {
         std::thread::sleep(Duration::from_secs(3600));
     }

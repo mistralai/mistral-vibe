@@ -1,13 +1,15 @@
 //! The animated braille cat: one round per start or click, or looped as a spinner.
 
-mod frames;
+#[cfg(test)]
+mod tests;
 
 use std::collections::HashSet;
+use std::sync::OnceLock;
 use std::time::Duration;
 
-use frames::{LECHONK_STARTING_DOTS, LECHONK_TRANSITIONS, STARTING_DOTS, TRANSITIONS};
-
 use crate::ui::braille_renderer;
+
+const FRAMES: &str = include_str!("petit_chat/frames.data");
 
 const WIDTH: i16 = 22;
 const HEIGHT: i16 = 12;
@@ -47,18 +49,19 @@ impl CatVariant {
         }
     }
 
-    fn starting_dots(&self) -> &'static [&'static [i16]] {
-        match self {
-            CatVariant::LeChat => &STARTING_DOTS,
-            CatVariant::LeChonk => &LECHONK_STARTING_DOTS,
-        }
-    }
-
-    fn transitions(&self) -> &'static [frames::Transition] {
-        match self {
-            CatVariant::LeChat => TRANSITIONS,
-            CatVariant::LeChonk => LECHONK_TRANSITIONS,
-        }
+    /// This variant's `frames.data` block, parsed on first use and found by header name.
+    fn frames(self) -> &'static Frames {
+        static ALL: OnceLock<Vec<(&str, Frames)>> = OnceLock::new();
+        let name = match self {
+            CatVariant::LeChat => "LeChat",
+            CatVariant::LeChonk => "LeChonk",
+        };
+        let all = ALL.get_or_init(|| parse(FRAMES));
+        let (_, frames) = all
+            .iter()
+            .find(|(header, _)| *header == name)
+            .expect("block");
+        frames
     }
 
     fn width(&self) -> i16 {
@@ -110,13 +113,13 @@ impl PetitChat {
         if !self.animating {
             return false;
         }
-        let transitions = self.variant.transitions();
+        let transitions = &self.variant.frames().transitions;
         let transition = &transitions[self.transition_index];
         let mut changed = false;
-        for dot in transition.remove {
+        for dot in &transition.remove {
             changed |= self.dots.remove(dot);
         }
-        for &dot in transition.add {
+        for &dot in &transition.add {
             changed |= self.dots.insert(dot);
         }
         self.transition_index = (self.transition_index + 1) % transitions.len();
@@ -138,8 +141,8 @@ impl PetitChat {
     /// The cat set to `variant`'s starting pose, with its round ready to play.
     fn at_start(variant: CatVariant) -> Self {
         let mut dots = HashSet::new();
-        for (y, row) in variant.starting_dots().iter().enumerate() {
-            for &x in *row {
+        for (y, row) in variant.frames().rows.iter().enumerate() {
+            for &x in row {
                 dots.insert((x, y as i16));
             }
         }
@@ -150,4 +153,50 @@ impl PetitChat {
             variant,
         }
     }
+}
+
+/// One animation step: the dots to clear, then the dots to set.
+struct Transition {
+    remove: Vec<(i16, i16)>,
+    add: Vec<(i16, i16)>,
+}
+
+/// A variant's starting pose (x values per row y) and its round of steps.
+#[derive(Default)]
+struct Frames {
+    rows: Vec<Vec<i16>>,
+    transitions: Vec<Transition>,
+}
+
+/// `# Name` blocks: x per row (blank = empty row), then `remove | add # label` steps (lone `|` = empty).
+fn parse(data: &str) -> Vec<(&str, Frames)> {
+    let mut all: Vec<(&str, Frames)> = Vec::new();
+    for line in data.lines() {
+        if let Some(name) = line.strip_prefix('#') {
+            all.push((name.trim(), Frames::default()));
+            continue;
+        }
+        let (_, frames) = all.last_mut().expect("frames.data starts with a # header");
+        match line.split_once('|') {
+            Some((remove, add)) => frames.transitions.push(Transition {
+                remove: dots(remove),
+                add: dots(add.split_once('#').map_or(add, |(add, _label)| add)),
+            }),
+            None => frames
+                .rows
+                .push(line.split_whitespace().map(number).collect()),
+        }
+    }
+    all
+}
+
+fn dots(list: &str) -> Vec<(i16, i16)> {
+    let dot = |d: &str| d.split_once(',').map(|(x, y)| (number(x), number(y)));
+    list.split_whitespace()
+        .map(|d| dot(d).expect("x,y dot"))
+        .collect()
+}
+
+fn number(text: &str) -> i16 {
+    text.parse().expect("frames.data number")
 }

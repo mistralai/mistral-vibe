@@ -15,8 +15,15 @@ pub(crate) struct Prompts {
     pub config_catalog: String,
     /// Ends that list when it leaves agent types out.
     pub config_catalog_more: String,
-    /// Closes the agents section for an agent that can create children.
+    /// Follows the intro for an agent that can create children: how spawn and results work.
     pub guidance: String,
+    /// Follows `guidance` when a child's result waits for its parent's next Turn.
+    pub wait_guidance: String,
+    /// Follows `guidance` instead of `wait_guidance` when a child's result starts a Turn in
+    /// its idle parent.
+    pub results_wake_guidance: String,
+    /// Closes the agents section for an agent that can create children.
+    pub closing_guidance: String,
     /// The agents section for an agent that cannot create children.
     pub messaging_guidance: String,
     /// Describes `tools.agents` in tool search for an agent that can create children.
@@ -39,6 +46,9 @@ impl Prompts {
             &self.config_catalog,
             &self.config_catalog_more,
             &self.guidance,
+            &self.wait_guidance,
+            &self.results_wake_guidance,
+            &self.closing_guidance,
             &self.messaging_guidance,
             &self.search_description,
             &self.messaging_search_description,

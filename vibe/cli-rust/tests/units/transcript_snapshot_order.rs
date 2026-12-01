@@ -4,24 +4,16 @@ use serde_json::{json, Value};
 use vibe_rs::server::PublicSessionState;
 use vibe_rs::transcript::Transcript;
 
+use crate::common::entries::msg;
+use crate::support::session_state;
+
 fn entry(id: &str, local: bool) -> Value {
-    json!({
-        "id": id,
-        "type": "message",
-        "role": if local { "command_status" } else { "assistant" },
-        "content": [{"type": "text", "text": id}],
-        "generationStatus": "completed",
-        "local": local,
-    })
+    let role = if local { "command_status" } else { "assistant" };
+    msg(id, role, id).completed().set("local", local).json()
 }
 
 fn state(history: Vec<Value>) -> PublicSessionState {
-    serde_json::from_value(json!({
-        "eventId": 1,
-        "session": {"id": "session-1"},
-        "history": history,
-    }))
-    .unwrap()
+    session_state("session-1", history)
 }
 
 fn transcript() -> Transcript {

@@ -242,9 +242,9 @@ fn tab_on_the_typed_folder_closes_even_with_backslashes() {
 #[test]
 fn an_at_sign_inside_a_closed_quoted_mention_starts_no_completion() {
     let app = typed("@'/nm/@types/'");
-    assert!(!completion_manager::active_is_file(&app));
+    assert!(!completion_manager::active_is_at_mention(&app));
     let app = typed("@'/nm/@types/' @/o");
-    assert!(completion_manager::active_is_file(&app));
+    assert!(completion_manager::active_is_at_mention(&app));
 }
 
 #[test]

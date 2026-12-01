@@ -353,7 +353,9 @@ fn compact(runtime: &mut SynchronousRuntime, summary: &str) {
 /// *Prepare*: Two finished Turns, compacted into retained user messages and a summary.
 /// *Do*: Select the latest Turn, import everything into a child that compacts again, and
 /// run one more parent Turn.
-/// *Assert*: The compacted history is one Turn, and later Turns are counted after it.
+/// *Assert*: The compacted history is one Turn, labelled with the last ended Turn, also in the
+/// child that compacts it again before its first Turn; later Turns are counted after it and
+/// carry their own label.
 #[test]
 fn conversation_compaction_forms_one_turn_that_later_turns_follow() {
     // Prepare
@@ -407,6 +409,23 @@ fn conversation_compaction_forms_one_turn_that_later_turns_follow() {
         messages(&parent.export_conversation(forked(json!(2)))),
         messages(&parent.export_conversation(forked(json!("all"))))
     );
+    assert!(turn_ids(&all).iter().all(|id| id == "recent"));
+    assert!(
+        turn_ids(&parent.export_conversation(forked(json!(1))))
+            .iter()
+            .all(|id| id == "next")
+    );
+    assert!(turn_ids(&child_seed).iter().all(|id| id == "recent"));
+}
+
+/// The Turn ID label of each exported message, in order.
+fn turn_ids(seed: &Value) -> Vec<Value> {
+    seed["messages"]
+        .as_array()
+        .expect("a conversation seed holds messages")
+        .iter()
+        .map(|item| item["turn_id"].clone())
+        .collect()
 }
 
 /// *Prepare*: A child imports exchanges without Turn indexes, around one exchange whose

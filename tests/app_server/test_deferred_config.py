@@ -74,6 +74,37 @@ async def test_a_turn_that_wins_the_push_leaves_the_write_parked() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_session_api_turn_conflict_leaves_the_write_parked() -> None:
+    """*Prepare*: A session whose Session API refuses the push with
+        ``SessionTurnConflictError`` because a turn is running.
+    *Do*: Apply.
+    *Assert*: Parked rather than raised, as for the runtime's refusal.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from mistralai_vibe_local_harness.session_api.app_server.session.transport import (
+        SessionTurnConflictError,
+    )
+    from vibe.app_server._deferred_config import DeferredConfiguration
+
+    async def derive() -> str:
+        return "picked"
+
+    async def push(value: str) -> None:
+        raise SessionTurnConflictError("A turn is already running: turn-1")
+
+    deferred = DeferredConfiguration(
+        derive=derive,
+        push=push,
+        adopt=lambda value: pytest.fail("A refused push must not be adopted"),
+        turn_running=lambda: False,
+    )
+
+    await deferred.apply()
+
+    assert deferred.parked is True
+
+
+@pytest.mark.asyncio
 async def test_apply_through_reports_its_own_push_not_later_parked_state() -> None:
     """*Prepare*: A derivation that can be pushed through a reserved turn.
     *Do*: Apply it successfully, then park a later configuration.

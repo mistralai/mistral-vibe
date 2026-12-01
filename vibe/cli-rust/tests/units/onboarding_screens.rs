@@ -1,6 +1,5 @@
 //! Onboarding screen routing and input caret semantics.
 
-#[allow(dead_code)]
 #[path = "../onboarding_common/keys.rs"]
 pub(crate) mod keys;
 
@@ -101,25 +100,30 @@ fn backspace_after_a_multibyte_paste_deletes_the_whole_character() {
 }
 
 #[test]
-fn esc_on_theme_goes_back_to_welcome() {
-    let mut state = OnboardingState {
-        screen: Screen::ThemeSelection,
-        ..OnboardingState::default()
-    };
-    let action = screens::handle_key(&mut state, esc());
-    assert!(action.is_none());
-    assert_eq!(state.screen, Screen::Welcome);
-}
-
-#[test]
-fn esc_on_auth_method_goes_back_to_theme() {
-    let mut state = OnboardingState {
-        screen: Screen::AuthMethod,
-        ..OnboardingState::default()
-    };
-    let action = screens::handle_key(&mut state, esc());
-    assert!(action.is_none());
-    assert_eq!(state.screen, Screen::ThemeSelection);
+fn esc_goes_back_to_the_previous_screen() {
+    use Screen::*;
+    for (case, from, browser_sign_in, want) in [
+        ("theme", ThemeSelection, true, Welcome),
+        ("auth method", AuthMethod, true, ThemeSelection),
+        ("sign-in target", SignInTarget, true, AuthMethod),
+        ("custom domain", CustomDomain, true, SignInTarget),
+        ("api key with browser sign-in", ApiKey, true, AuthMethod),
+        (
+            "api key without browser sign-in",
+            ApiKey,
+            false,
+            ThemeSelection,
+        ),
+    ] {
+        let mut state = OnboardingState {
+            screen: from,
+            ..OnboardingState::default()
+        };
+        state.context.supports_browser_sign_in = browser_sign_in;
+        let action = screens::handle_key(&mut state, esc());
+        assert!(action.is_none(), "{case}");
+        assert_eq!(state.screen, want, "{case}");
+    }
 }
 
 #[test]
@@ -152,51 +156,6 @@ fn esc_on_welcome_cancels() {
     };
     let action = screens::handle_key(&mut state, esc());
     assert!(matches!(action, Some(Action::Cancel)));
-}
-
-#[test]
-fn esc_on_sign_in_target_goes_back_to_auth_method() {
-    let mut state = OnboardingState {
-        screen: Screen::SignInTarget,
-        ..OnboardingState::default()
-    };
-    let action = screens::handle_key(&mut state, esc());
-    assert!(action.is_none());
-    assert_eq!(state.screen, Screen::AuthMethod);
-}
-
-#[test]
-fn esc_on_custom_domain_goes_back_to_sign_in_target() {
-    let mut state = OnboardingState {
-        screen: Screen::CustomDomain,
-        ..OnboardingState::default()
-    };
-    let action = screens::handle_key(&mut state, esc());
-    assert!(action.is_none());
-    assert_eq!(state.screen, Screen::SignInTarget);
-}
-
-#[test]
-fn esc_on_api_key_goes_back_to_auth_method_with_browser_sign_in() {
-    let mut state = OnboardingState {
-        screen: Screen::ApiKey,
-        ..OnboardingState::default()
-    };
-    let action = screens::handle_key(&mut state, esc());
-    assert!(action.is_none());
-    assert_eq!(state.screen, Screen::AuthMethod);
-}
-
-#[test]
-fn esc_on_api_key_goes_back_to_theme_selection_without_browser_sign_in() {
-    let mut state = OnboardingState {
-        screen: Screen::ApiKey,
-        ..OnboardingState::default()
-    };
-    state.context.supports_browser_sign_in = false;
-    let action = screens::handle_key(&mut state, esc());
-    assert!(action.is_none());
-    assert_eq!(state.screen, Screen::ThemeSelection);
 }
 
 #[test]

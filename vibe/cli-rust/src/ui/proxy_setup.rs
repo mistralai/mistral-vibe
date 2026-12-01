@@ -83,19 +83,8 @@ fn draw_rows(app: &mut App, f: &mut Frame, rows: Rect, heading: Style) {
         draw_input(f, rows.x, text, input, index == state.focused, cursor_on);
         state.input_areas.push((index, text));
     }
-    if total > visible && visible > 0 {
-        let bar = Rect::new(rows.right(), rows.y, 1, rows.height);
-        let target = crate::mouse::MouseTarget::ProxySetup;
-        scrollbar::draw(
-            app,
-            f,
-            target,
-            bar,
-            total as u16,
-            rows.height,
-            offset as u16,
-        );
-    }
+    let target = crate::mouse::MouseTarget::ProxySetup;
+    scrollbar::column(app, f, target, rows.right(), rows, total, offset);
 }
 
 /// A proxy input: a `wide` left border, one cell of padding, the text.
@@ -107,7 +96,7 @@ fn draw_input(
     focused: bool,
     cursor_on: bool,
 ) {
-    let bar = theme::border_style().bg(theme::background());
+    let bar = theme::on_bg::border();
     f.buffer_mut().set_string(x, text.y, "▎", bar);
     let description = &input.description;
     draw_field_or_placeholder(f, text, &mut input.field, description, focused, cursor_on);
@@ -125,7 +114,7 @@ pub(crate) fn draw_field_or_placeholder(
     if !field.text.is_empty() {
         return draw_field(f, area, field, focused, cursor_on);
     }
-    let muted = theme::muted_style().bg(theme::background());
+    let muted = theme::on_bg::muted();
     f.buffer_mut()
         .set_stringn(area.x, area.y, placeholder, area.width as usize, muted);
     if focused && cursor_on && area.width > 0 {
@@ -143,7 +132,7 @@ pub(crate) fn draw_field(
     focused: bool,
     cursor_on: bool,
 ) {
-    let base = theme::text(theme::foreground()).bg(theme::background());
+    let base = theme::on_bg::text();
     let selected = crate::chat_input::selection_range(&field.text, field.cursor, field.anchor);
     let caret = theme::fixed::input_caret(base);
     field.scroll_to_cursor(area.width as usize);

@@ -22,6 +22,7 @@ from mistralai_vibe_local_harness.vibe._connector_models import (
     ResolvedConnectorTool,
 )
 from mistralai_vibe_local_harness.vibe._credentials import (
+    AwsCredentials,
     ProviderAuthReason,
     ProviderAuthRequired,
     ProviderCredentialProvider,
@@ -47,6 +48,7 @@ from mistralai_vibe_local_harness.vibe._deferred_turn import (
     TurnStartRequest,
 )
 from mistralai_vibe_local_harness.vibe._errors import (
+    HarnessBackgroundProcessesRunningError,
     HarnessCallbackClosedError,
     HarnessCallbackConflictError,
     HarnessCallbackNotFoundError,
@@ -132,7 +134,10 @@ from mistralai_vibe_local_harness.vibe._mcp_models import (
     ResolvedMCPServerConfig,
 )
 from mistralai_vibe_local_harness.vibe._mcp_runtime import MCPDiscoveryFlights
-from mistralai_vibe_local_harness.vibe._protected_paths import protected_target
+from mistralai_vibe_local_harness.vibe._protected_paths import (
+    protected_target,
+    writes_protected_file,
+)
 from mistralai_vibe_local_harness.vibe._route_profile import (
     adapter_capabilities,
     compile_route_profile,
@@ -148,6 +153,8 @@ from mistralai_vibe_local_harness.vibe._runtime_config import (
     MalformedToolCallsTelemetry,
     ModelRequest,
     PathSpace,
+    ProviderRetry,
+    ProviderRetryObserver,
     RequestSentTelemetry,
     SessionConfig,
     SessionWorkspace,
@@ -184,9 +191,25 @@ from mistralai_vibe_local_harness.vibe._smart_approve import (
     classify_tool_call,
     default_tool_risk_classifier,
 )
+from mistralai_vibe_local_harness.vibe._ssl import ClientCertificate
+from mistralai_vibe_local_harness.vibe._storage import (
+    HistoryLoadPolicy,
+    store_read_caller,
+)
 from mistralai_vibe_local_harness.vibe._system_instructions import (
     build_vibe_code_system_instructions,
     with_shell_guidance,
+)
+from mistralai_vibe_local_harness.vibe._tool_policy import (
+    ToolPolicy,
+    ToolPolicyAllow,
+    ToolPolicyAskUser,
+    ToolPolicyCall,
+    ToolPolicyDecision,
+    ToolPolicyDeny,
+    ToolPolicyFacts,
+    ToolPolicyRules,
+    ToolPolicySettlement,
 )
 from mistralai_vibe_local_harness.vibe._utility_completion import (
     UtilityCompletionError,
@@ -206,9 +229,11 @@ __all__ = [
     "AcceptOrRetryPostAgentHandler",
     "AcceptOrRetryPostLlmHandler",
     "ApprovalGrant",
+    "AwsCredentials",
     "ClassificationTier",
     "ClassificationVerdict",
     "ClassifierFactory",
+    "ClientCertificate",
     "CompiledHooks",
     "CompletedWorktreeHistoryEntry",
     "CompletionPricing",
@@ -225,6 +250,7 @@ __all__ = [
     "ExternalCommittedHistory",
     "FailedWorktreeHistoryEntry",
     "ForeignHookDefinition",
+    "HarnessBackgroundProcessesRunningError",
     "HarnessCallbackClosedError",
     "HarnessCallbackConflictError",
     "HarnessCallbackNotFoundError",
@@ -257,6 +283,7 @@ __all__ = [
     "HarnessTurnQueuePendingError",
     "HarnessUnfinishedMigrationError",
     "HelperCrashCount",
+    "HistoryLoadPolicy",
     "HookAgentIdentity",
     "HookApprovalCallback",
     "HookContext",
@@ -301,6 +328,8 @@ __all__ = [
     "ProviderCredentialResult",
     "ProviderCredentialSnapshot",
     "ProviderRejectionReason",
+    "ProviderRetry",
+    "ProviderRetryObserver",
     "PublicHistoryEntry",
     "RequestSentTelemetry",
     "ResolvedConnector",
@@ -323,6 +352,15 @@ __all__ = [
     "SharedCompletionBudget",
     "StaticProviderCredentials",
     "ToolApprovalMode",
+    "ToolPolicy",
+    "ToolPolicyAllow",
+    "ToolPolicyAskUser",
+    "ToolPolicyCall",
+    "ToolPolicyDecision",
+    "ToolPolicyDeny",
+    "ToolPolicyFacts",
+    "ToolPolicyRules",
+    "ToolPolicySettlement",
     "ToolRiskClassifierPort",
     "TurnMentionStats",
     "TurnStartRequest",
@@ -349,6 +387,8 @@ __all__ = [
     "rust_model_facts",
     "sandbox_path",
     "sent_reasoning",
+    "store_read_caller",
     "tool_catalog_for_config",
     "with_shell_guidance",
+    "writes_protected_file",
 ]

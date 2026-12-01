@@ -1,9 +1,6 @@
 //! App-server JSON-RPC transport: wire types + concrete process client.
-// The wire types are a `pub` surface in the library build, but the `vibe-rs`
-// bin declares `mod server;` privately and only uses a subset of the fields.
-// Suppress dead-code linting for this subtree so the bin compiles clean.
-#![allow(dead_code)]
 
+mod answered_questions;
 pub mod callback;
 pub mod child;
 pub mod connect;
@@ -17,6 +14,7 @@ pub mod lines;
 pub mod multiplex;
 mod pending;
 pub mod process;
+pub mod proto_agent_result;
 pub mod proto_agents;
 pub mod proto_approval;
 pub mod proto_artifacts;
@@ -27,6 +25,7 @@ pub mod proto_context;
 pub mod proto_entry;
 pub mod proto_fork;
 pub mod proto_goal;
+pub mod proto_hooks;
 pub mod proto_mcp;
 pub mod proto_plugins;
 pub mod proto_proxy;
@@ -54,9 +53,10 @@ pub use effect_output::*;
 pub use images::*;
 pub use multiplex::{ChannelCloser, ChannelGuard, MuxClient};
 pub use process::{
-    ActiveSession, Client, Launch, Notification, Pending, RequestFailure, DEFAULT_APP_SERVER_ARGS,
-    UV_PYTHON_REQUEST,
+    ActiveSession, CliAuthMechanism, Client, Launch, Notification, Pending, RequestFailure,
+    DEFAULT_APP_SERVER_ARGS, UV_PYTHON_REQUEST,
 };
+pub use proto_agent_result::*;
 pub use proto_agents::*;
 pub use proto_approval::*;
 pub use proto_artifacts::*;
@@ -67,6 +67,7 @@ pub use proto_context::*;
 pub use proto_entry::*;
 pub use proto_fork::*;
 pub use proto_goal::*;
+pub use proto_hooks::*;
 pub use proto_mcp::*;
 pub use proto_plugins::*;
 pub use proto_questions::*;
