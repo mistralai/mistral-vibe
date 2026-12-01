@@ -24,6 +24,7 @@ class HarnessSession:
         config_json: str,
         checkpoint_json: str,
         resume_input_id: int = 0,
+        # The `settings.context` of the configuration the checkpoint was taken under.
         moved_from_json: str | None = None,
     ) -> HarnessSession: ...
     def apply(self, input_json: str) -> str: ...

@@ -38,7 +38,7 @@ class LeftTurnsClaim:
         self, owner: Owner, storage_root: Callable[[], Awaitable[Path]]
     ) -> None:
         self._storage_root = storage_root
-        self._name = hashlib.sha256(json.dumps(list(owner)).encode()).hexdigest()
+        self._name = owner_name(owner)
         self._root: Path | None = None
         self._file: IO[bytes] | None = None
 
@@ -48,7 +48,7 @@ class LeftTurnsClaim:
             return True
         if self._root is None:
             self._root = await self._storage_root()
-        self._file = await asyncio.to_thread(_lock, self._lock_path(self._root))
+        self._file = await asyncio.to_thread(take_lock, self._lock_path(self._root))
         if self._file is None:
             return False
         try:
@@ -101,7 +101,14 @@ class LeftTurnsClaim:
         return root / _CLAIMS / f"{self._name}.lock.json"
 
 
-def _lock(path: Path) -> IO[bytes] | None:
+def owner_name(owner: Owner) -> str:
+    return hashlib.sha256(json.dumps(list(owner)).encode()).hexdigest()
+
+
+def take_lock(path: Path) -> IO[bytes] | None:
+    """The file at ``path``, locked until it is closed; None when another
+    holds it.
+    """
     path.parent.mkdir(mode=PRIVATE_DIRECTORY_MODE, parents=True, exist_ok=True)
     file = path.open("a+b")
     try:
@@ -117,12 +124,12 @@ def _lock(path: Path) -> IO[bytes] | None:
 
 def _held(root: Path, lock_path: Path, diagnostic_path: Path) -> set[str]:
     session_ids = _published(diagnostic_path)
-    if not session_ids or not _claimed(lock_path):
+    if not session_ids or not is_locked(lock_path):
         return set()
     return set(session_ids) & set(_leases(root))
 
 
-def _claimed(lock_path: Path) -> bool:
+def is_locked(lock_path: Path) -> bool:
     # Errors count as held, as for a session lease.
     try:
         file = lock_path.open("r+b")
@@ -157,4 +164,4 @@ def _published(path: Path) -> list[str]:
     return [item for item in session_ids if isinstance(item, str)]
 
 
-__all__ = ["LeftTurnsClaim"]
+__all__ = ["LeftTurnsClaim", "is_locked", "owner_name", "take_lock"]

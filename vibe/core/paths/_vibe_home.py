@@ -15,8 +15,15 @@ from vibe.utils.vibe_home import get_vibe_home
 
 VIBE_HOME = GlobalPath(get_vibe_home)
 GLOBAL_ENV_FILE = GlobalPath(lambda: VIBE_HOME.path / ".env")
+AUTH_MECHANISM_FILE = GlobalPath(lambda: VIBE_HOME.path / "auth_mechanism.json")
 SESSION_LOG_DIR = GlobalPath(lambda: VIBE_HOME.path / "logs" / "session")
 WORKTREES_DIR = GlobalPath(lambda: VIBE_HOME.path / "worktrees")
+# Every plugin's ``${PLUGIN_DATA}``: one folder per installed plugin, kept
+# between sessions and across updates (Agent Plugins 1.0 §9.1, DSK-2399).
+PLUGIN_DATA_DIR = GlobalPath(lambda: VIBE_HOME.path / "plugin-data")
+# What the host stages from a plugin outside a session (knowledge copies,
+# libraries): never in ``${PLUGIN_DATA}``, which is the plugin's own.
+PLUGIN_STAGING_DIR = GlobalPath(lambda: VIBE_HOME.path / "plugin-staging")
 # The working folders of projectless sessions, never trusted.
 SCRATCH_DIR = GlobalPath(lambda: VIBE_HOME.path / "scratch")
 TRUSTED_FOLDERS_FILE = GlobalPath(lambda: VIBE_HOME.path / "trusted_folders.toml")

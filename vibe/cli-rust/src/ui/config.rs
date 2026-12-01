@@ -110,8 +110,7 @@ fn draw_options(app: &mut App, f: &mut Frame, bx: u16, top: u16, w: u16, help_y:
     let visible = help_y.saturating_sub(top + 1);
     let region = Rect::new(opt_x, top, opt_width, visible);
     crate::mouse::register_region(app, region, crate::mouse::MouseTarget::Config);
-    f.buffer_mut()
-        .set_style(region, Style::default().bg(theme::background()));
+    f.buffer_mut().set_style(region, theme::on_bg::plain());
     let bg = theme::background();
     let fields: Vec<ConfigField> = config::filtered(app).into_iter().cloned().collect();
     let lines = config_options::build_lines(
@@ -180,18 +179,9 @@ fn draw_options(app: &mut App, f: &mut Frame, bx: u16, top: u16, w: u16, help_y:
     }
 
     // Scrollbar in the stable gutter (last column) when the list overflows.
-    if total > visible {
-        let bar = Rect::new(opt_x + opt_width - 1, top, 1, visible);
-        scrollbar::draw(
-            app,
-            f,
-            crate::mouse::MouseTarget::Config,
-            bar,
-            total,
-            visible,
-            offset as u16,
-        );
-    }
+    let target = crate::mouse::MouseTarget::Config;
+    let x = opt_x + opt_width - 1;
+    scrollbar::column(app, f, target, x, region, total.into(), offset);
 }
 
 /// A failure or refusal in place of the key hints, in the inline notice's color.

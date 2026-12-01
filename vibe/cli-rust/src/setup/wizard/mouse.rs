@@ -1,18 +1,17 @@
-//! Mouse interactions for the onboarding screens: click-to-select on the
-//! theme list, and clickable links and input cards. Wheel navigation stays
-//! with the arrow keys.
+//! Onboarding mouse handling: text selection, theme clicks, links, and input cards.
 
 use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
 use crate::app::App;
 use crate::mouse::MouseTarget;
+use crate::selection::{self, RegionId, Release};
 
 use super::screens;
 use super::{InputCard, OnboardingState};
 
 /// End a gesture whose release was dropped: motion without a button, a key or a focus loss.
-pub fn end_dropped_gesture(app: &mut App, event: &Event) {
+pub fn end_dropped_gesture(app: &mut App, event: &Event) -> bool {
     let dropped = match event {
         Event::Mouse(mouse) => mouse.kind == MouseEventKind::Moved,
         Event::Key(_) | Event::FocusLost => true,
@@ -20,11 +19,12 @@ pub fn end_dropped_gesture(app: &mut App, event: &Event) {
     };
     if dropped && app.view.mouse.holds_target() {
         crate::mouse::cancel_capture(app, true);
+        return true;
     }
+    false
 }
 
-/// Dispatch one routed mouse event for a wizard region. Client-free: the
-/// wizard runs before the app-server exists.
+/// Dispatch one routed mouse event for a wizard region.
 pub fn handle_mouse(
     app: &mut App,
     wizard: &mut OnboardingState,
@@ -32,43 +32,48 @@ pub fn handle_mouse(
     target: MouseTarget,
 ) {
     let at = (event.column, event.row);
-    match target {
-        MouseTarget::OnboardingThemeList => {
-            if let MouseEventKind::Down(MouseButton::Left) = event.kind {
-                if let Some(index) = row_index(wizard, at) {
-                    screens::select_theme(wizard, index);
-                }
-            }
-        }
-        // Like the transcript's links: a plain click (press and release on the
-        // same link) opens the shared hitmap entry. A wheel over the pane or
-        // its scrollbar has no click behavior.
-        MouseTarget::OnboardingLinks => {
-            if let MouseEventKind::Up(MouseButton::Left) = event.kind {
-                if let Some(link) = app.view.link_hitmap.iter().find(|link| link.contains(at)) {
-                    crate::external_url::open(link.target());
-                }
-            }
-        }
-        MouseTarget::OnboardingPreview => {}
-        // Click-to-focus: clicking a card focuses its
-        // input and places the caret at the clicked column, clamped to the
-        // value. The feedback row stays change-driven, so a click between the
-        // custom-domain cards never repaints it.
-        MouseTarget::OnboardingInputs => {
-            if let MouseEventKind::Down(MouseButton::Left) = event.kind {
-                if let Some((rect, card)) = wizard
-                    .input_rows
-                    .iter()
-                    .find(|(rect, _)| rect.contains(at.into()))
-                    .copied()
-                {
+    match event.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            if target == MouseTarget::OnboardingInputs {
+                if let Some((rect, card)) = input_card_at(wizard, at) {
                     focus_input(wizard, card, at.0, rect);
                 }
+            }
+            selection::press_owned_including_padding(app, at, RegionId::BottomApp);
+        }
+        MouseEventKind::Drag(MouseButton::Left) => selection::drag(app, at),
+        MouseEventKind::Up(MouseButton::Left) => {
+            let same_cell = app.selection.press.is_none_or(|press| press == at);
+            let selected = matches!(selection::release(app), Release::Selected);
+            if !same_cell || selected {
+                return;
+            }
+            match target {
+                MouseTarget::OnboardingThemeList => {
+                    if let Some(index) = row_index(wizard, at) {
+                        screens::select_theme(wizard, index);
+                        selection::clear_region(app, RegionId::BottomApp);
+                    }
+                }
+                MouseTarget::OnboardingLinks => {
+                    if let Some(link) = app.view.link_hitmap.iter().find(|link| link.contains(at)) {
+                        crate::external_url::open(link.target());
+                    }
+                }
+                _ => {}
             }
         }
         _ => {}
     }
+}
+
+/// The input card under `at`, by paint-time hit target.
+fn input_card_at(wizard: &OnboardingState, at: (u16, u16)) -> Option<(Rect, InputCard)> {
+    wizard
+        .input_rows
+        .iter()
+        .find(|(rect, _)| rect.contains(at.into()))
+        .copied()
 }
 
 /// Focus the clicked input and move its caret to the clicked column.
@@ -97,4 +102,40 @@ fn row_index(wizard: &OnboardingState, at: (u16, u16)) -> Option<usize> {
         .iter()
         .find(|(rect, _)| rect.contains(at.into()))
         .map(|(_, index)| *index)
+}
+
+/// Whether pointer movement entered, left, or switched between hover-styled wizard targets.
+pub fn hover_changed(
+    app: &App,
+    wizard: &OnboardingState,
+    prev: Option<(u16, u16)>,
+    next: Option<(u16, u16)>,
+) -> bool {
+    let hit = |at: Option<(u16, u16)>| {
+        let at = at?;
+        let theme = (wizard.screen == super::Screen::ThemeSelection)
+            .then(|| {
+                wizard
+                    .theme_rows
+                    .iter()
+                    .position(|(rect, _)| rect.contains(at.into()))
+            })
+            .flatten();
+        let link = app
+            .view
+            .link_hitmap
+            .iter()
+            .position(|link| link.contains(at));
+        (theme.is_some() || link.is_some()).then_some((theme, link))
+    };
+    hit(prev) != hit(next)
+}
+
+/// Clear transient onboarding selection, chrome, and notice state before leaving the wizard.
+pub fn cleanup_overlay(app: &mut App) {
+    selection::clear_region(app, RegionId::BottomApp);
+    app.view.bottom_app_selection_chrome.clear();
+    app.view.bottom_app_selection_folds = selection::Folds::default();
+    app.view.copy_light.stop();
+    crate::ui::notice::clear(app);
 }

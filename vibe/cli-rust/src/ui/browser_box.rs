@@ -1,9 +1,7 @@
 //! The box `/plugins` and `/skills` share: frame, option list, lines.
 
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
-use ratatui::widgets::{Block, Borders, Clear};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
@@ -65,18 +63,8 @@ pub(crate) fn fit<L>(width: u16, visible: usize, lay_out: impl Fn(usize) -> Vec<
 
 /// Clear the box, fill its background, and draw its border and title.
 pub(crate) fn draw_frame(f: &mut Frame, area: Rect, title: &str) {
-    f.render_widget(Clear, area);
-    let background = Style::default().bg(theme::background());
-    f.buffer_mut().set_style(area, background);
-    let border = theme::border_style().bg(theme::background());
-    f.render_widget(
-        Block::default().borders(Borders::ALL).border_style(border),
-        area,
-    );
-    let style = background.fg(theme::primary()).add_modifier(Modifier::BOLD);
-    let width = area.width.saturating_sub(4) as usize;
-    f.buffer_mut()
-        .set_stringn(area.x + 2, area.y + 1, title, width, style);
+    super::popup_box::frame(f, area, theme::on_bg::border());
+    super::popup_box::title(f, area, title);
 }
 
 /// Columns between the title and the first tab, and between tabs.
@@ -115,8 +103,8 @@ fn draw_tab(f: &mut Frame, x: u16, y: u16, label: &Label, open: bool) {
     let (name, count) = match open {
         true => list_cursor::styles(true),
         false => {
-            let plain = theme::text(theme::foreground()).bg(theme::background());
-            (plain, theme::muted_style().bg(theme::background()))
+            let plain = theme::on_bg::text();
+            (plain, theme::on_bg::muted())
         }
     };
     let buffer = f.buffer_mut();
@@ -187,11 +175,8 @@ pub(crate) fn draw_lines(
         let y = pane.y + row as u16;
         draw_line(f, area, y, line.highlighted, &line.spans, overflows);
     }
-    if overflows {
-        let bar = Rect::new(area.right().saturating_sub(4), pane.y, 1, pane.height);
-        let total = lines.len() as u16;
-        scrollbar::draw(app, f, target, bar, total, pane.height, offset as u16);
-    }
+    let x = area.right().saturating_sub(4);
+    scrollbar::column(app, f, target, x, pane, lines.len(), offset);
 }
 
 #[cfg(test)]

@@ -219,7 +219,7 @@ pub async fn run_rounds(
     let mut guard = OnboardingGuard::default();
     if let Some(startup) = replay {
         match run.replay_startup(startup, timings)? {
-            Some(LoopExit::Quit) => return Ok(RoundsOutcome::ExitSuccess),
+            Some(LoopExit::Quit(_)) => return Ok(RoundsOutcome::ExitSuccess),
             Some(LoopExit::NeedsOnboarding { provider, env_key }) => {
                 if guard.repeats(&provider) {
                     return Ok(guard_exit(run, &provider, env_key, history_flush, timings));

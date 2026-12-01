@@ -14,7 +14,7 @@ Before architecture-affecting changes, read [0002 Ownership Boundaries](docs/adr
 | Core/Runtime/app-server ownership, session hosting, adapters, delivery clients, or a client deciding from shared state | [0002 Ownership Boundaries](docs/adr/0002-core-engine-and-delivery-surfaces.md) |
 | Tool contracts, permissions, tool output, UI metadata, or tool adapters | [0004 Typed Permissioned Tools](docs/adr/0004-typed-permissioned-tools.md) |
 | Config models, layering, defaults, migrations, reloads, or runtime overrides | [0005 Layered Configuration](docs/adr/0005-layered-configuration.md) |
-| Session logging, resume, rewind, transcript metadata, or migrations | [0006 Local Sessions](docs/adr/0006-local-sessions.md) |
+| Session logging, resume, rewind, transcript metadata, migrations, or the app server's per-Session files (`meta.json`, `tool-calls.jsonl`) | [0006 Local Sessions](docs/adr/0006-local-sessions.md) |
 | Skills, agents, subagents, hooks, MCP, connectors, custom tools, or discovery | [0007 Extension Mechanisms](docs/adr/0007-extension-mechanisms.md) |
 | Adding or changing analytics instrumentation, telemetry events, or event properties | [0008 Feature Instrumentation](docs/adr/0008-feature-instrumentation.md) |
 | Client protocol, streaming, cancellation, projections, ordering, callbacks, or transports | [0009 App Server Client Boundary](docs/adr/0009-app-server-boundary.md) |
@@ -66,6 +66,9 @@ Never stop processes by name or pattern (`pkill`, `killall`, `pgrep | xargs kill
 ## Autoimprovement
 
 - When a change request can be generalized as a rule, prefer adding it to the relevant `.agents/skills/` SKILL.md rather than appending to AGENTS.md. AGENTS.md should stay small and universal; domain-specific conventions belong in skills so they load only when needed. Create a new skill when no existing one fits.
-- Keep `README.md` a short landing page: install, getting started, highlights and links. Document feature details on docs.mistral.ai (`mistralai/platform-docs`) or in `docs/`, never in the README.
-- Keep the builtin Vibe Skill (`vibe/plugins/builtins/vibe/skills/vibe/SKILL.md`) up-to-date. It documents the CLI's features, such as args, flags, config options and persistence, commands, built-in agents, file discovery logic.
+- Keep `README.md` a short landing page: install, getting started, highlights and links. Document feature details on docs.mistral.ai (`mistralai/websites`) or in `docs/`, never in the README.
+- Keep the built-in skills that describe Vibe up-to-date in the PR that changes the behavior they describe:
+  - `vibe:vibe` (`vibe/plugins/builtins/vibe/skills/vibe/SKILL.md`): what every Vibe app shares, such as config options and persistence, sessions, built-in agents, skills, hooks, MCP, plugins, file discovery logic.
+  - `vibe-cli:cli` (`vibe/plugins/cli/vibe-cli/skills/cli/SKILL.md`): what only the CLI has, such as args, flags, slash commands, keybindings and the terminal UI. A unit test fails when a slash command is missing from it.
+  - `desktop:desktop` (`../ts/apps/le-chat-desktop/plugins/desktop/skills/desktop/`): what Vibe Desktop supports and does not. Update it when an app-server change adds, removes or changes something Desktop users can do.
 - When adding or changing Vibe config fields, check whether Settings Manager's Vibe Code managed-config UI and Le Chat Web's backend allowlist/schema must be updated. If no update is needed, say so explicitly in the change notes.

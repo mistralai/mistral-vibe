@@ -2,14 +2,12 @@
 
 use serde_json::{json, Map, Value};
 
+use super::effect::Header;
 use crate::utils::clean::clean_output;
 use crate::utils::text::{single_line, thousands};
 
 const WEB_SEARCH: &str = "connector_web_search.web_search";
 const OPEN_URL: &str = "connector_web_search.open_url";
-
-/// A header in the built-in tool's wording: verb, message, suffix.
-pub type Header = (&'static str, String, &'static str);
 
 /// The call facts the header and body derive from.
 pub struct Call<'a> {

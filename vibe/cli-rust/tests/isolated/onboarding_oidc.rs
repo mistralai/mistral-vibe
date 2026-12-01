@@ -6,7 +6,7 @@ use std::time::Duration;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{json, Value};
 use tokio::time::timeout;
-use vibe_rs::server::Client;
+use vibe_rs::server::{CliAuthMechanism, Client};
 use vibe_rs::setup::auth::browser_sign_in::SignInHandle;
 use vibe_rs::setup::auth::oidc;
 use vibe_rs::setup::auth::sign_in_flow::{SignInEvent, SignInStatus};
@@ -57,8 +57,15 @@ fn server_completed() {
             }
             "setup/oidc-poll" => {
                 polls.set(polls.get() + 1);
-                json!({"status": if polls.get() == 1 { "exchanging" } else { "completed" },
-                    "authorizationUrl": "https://auth.mistral.ai/authorize"})
+                if polls.get() == 1 {
+                    json!({"status": "exchanging", "authorizationUrl": "https://auth.mistral.ai/authorize"})
+                } else {
+                    json!({
+                        "status": "completed",
+                        "authorizationUrl": "https://auth.mistral.ai/authorize",
+                        "cliAuthMechanism": "oidc",
+                    })
+                }
             }
             _ => json!({}),
         })
@@ -156,7 +163,9 @@ async fn completed_status_emits_credential_free_completion() {
         timeout(Duration::from_secs(1), handle.recv())
             .await
             .unwrap(),
-        Some(SignInEvent::OidcCompleted)
+        Some(SignInEvent::OidcCompleted {
+            cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
+        })
     ));
     drop(handle);
     let requests = fake_server::requests(&client).await;
@@ -197,9 +206,13 @@ async fn complete_oidc_submits_choices_without_changing_the_gateway() {
         Some(Action::StartBrowserSignIn)
     ));
     assert_eq!(wizard.context, wizard.config);
-    let close =
-        actions::handle_onboarding_action(&mut wizard, &mut None, &client, Action::CompleteOidc)
-            .await;
+    let close = actions::handle_onboarding_action(
+        &mut wizard,
+        &mut None,
+        &client,
+        Action::CompleteOidc(Some(CliAuthMechanism::Oidc)),
+    )
+    .await;
     assert!(matches!(close, Some(actions::Close::Completed { .. })));
     let requests = fake_server::requests(&client).await;
     assert_eq!(requests.len(), 1);

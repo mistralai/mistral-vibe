@@ -611,6 +611,75 @@ fn rejects_direct_tool_approval_without_running_post_tool_hook() {
     );
 }
 
+const DENY_REASON: &str = "The path is outside the working folder.";
+
+/// *Prepare*: A direct call waits for approval.
+/// *Do*: Reject it with a reason.
+/// *Assert*: The reason is the call's result and error message; the code stays
+/// `permission_denied`.
+#[test]
+fn rejected_direct_tool_approval_shows_the_approver_reason() {
+    let turn_id = "turn-rejected-approval-with-reason";
+    let mut config_value = serde_json::to_value(config()).unwrap();
+    config_value["capabilities"]["hook_bindings"] = json!([{
+        "id": "observe-read-result",
+        "point": "post_tool_call",
+        "order": 0,
+        "selector": {"type": "always"},
+    }]);
+    config_value["settings"]["tools"]["permissions"] = json!({
+        "rules": [{
+            "tools": ["file_system.read_file"],
+            "decision": "ask",
+            "allowlist": [],
+            "denylist": [],
+            "sensitive": [],
+        }],
+        "default": "allow",
+    });
+    let harness_config = serde_json::from_value(config_value).expect("permission policy is valid");
+    let mut runtime = SynchronousRuntime::new(harness_config);
+    let first_completion = runtime.start_turn(turn_id, "Read this text file if permitted.");
+    let calls = vec![tool_call(
+        "rejected-read",
+        "read_file",
+        json!({"path": "secrets.txt"}),
+    )];
+    let approval_action = runtime
+        .complete_with_tool_calls(
+            turn_id,
+            &first_completion,
+            &calls,
+            [expected_approval("rejected-read")],
+        )
+        .only_action();
+    let failure = permission_failure(DENY_REASON);
+
+    let retry = runtime
+        .apply(
+            reject_with_reason(&approval_action, DENY_REASON),
+            running(turn_id)
+                .dispatch(llm_call(1))
+                .observe(direct_permission_result_committed(
+                    turn_id,
+                    "rejected-read",
+                    json!({"path": "secrets.txt"}),
+                    failure.clone(),
+                ))
+                .observe(tool_execution_finished(turn_id, "rejected-read", failure)),
+        )
+        .only_action();
+
+    runtime.assert_last_model_message_update(
+        &retry,
+        "append",
+        &[
+            model_assistant_tool_calls(&calls),
+            model_permission_failure("rejected-read", "read_file", DENY_REASON),
+        ],
+    );
+}
+
 #[test]
 fn times_out_direct_tool_approval_without_running_post_tool_hook() {
     let turn_id = "turn-timed-out-approval-direct-tool";

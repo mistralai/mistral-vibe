@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Callable, Iterable
-from contextlib import suppress
+from contextlib import aclosing, suppress
+import contextvars
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -19,6 +20,96 @@ _LEASE_POLL_S = 2.0
 @dataclass(frozen=True, slots=True)
 class LeaseHolder:
     process_id: int | None
+
+
+type LeaseChanges = dict[str, LeaseHolder | None]
+# None ends a subscription: the poll was closed.
+type _FeedItem = LeaseChanges | Exception | None
+
+
+class SharedSessionLeases:
+    """One lease poll per storage root: each sweep holds the lock session opens wait on."""
+
+    def __init__(self) -> None:
+        self._feeds: dict[Path, _LeaseFeed] = {}
+
+    async def watch(self, storage_root: Path) -> AsyncGenerator[LeaseChanges]:
+        feed = self._feeds.get(storage_root)
+        # A failed poll still listed while its subscribers unwind starts over.
+        if feed is None or feed.failed:
+            feed = self._feeds[storage_root] = _LeaseFeed(storage_root)
+        queue = feed.subscribe()
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    return
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        finally:
+            if feed.unsubscribe(queue) and self._feeds.get(storage_root) is feed:
+                del self._feeds[storage_root]
+                await feed.close()
+
+    async def close(self) -> None:
+        feeds = list(self._feeds.values())
+        self._feeds.clear()
+        for feed in feeds:
+            await feed.close()
+
+
+class _LeaseFeed:
+    def __init__(self, storage_root: Path) -> None:
+        self._held: dict[str, LeaseHolder] | None = None
+        self._failure: Exception | None = None
+        self._queues: list[asyncio.Queue[_FeedItem]] = []
+        # Detached from the channel that happened to start it, which may close first.
+        self._task = asyncio.create_task(
+            self._run(storage_root), context=contextvars.Context()
+        )
+
+    @property
+    def failed(self) -> bool:
+        return self._failure is not None
+
+    def subscribe(self) -> asyncio.Queue[_FeedItem]:
+        queue: asyncio.Queue[_FeedItem] = asyncio.Queue()
+        if self._failure is not None:
+            queue.put_nowait(self._failure)
+        elif self._held is not None:
+            queue.put_nowait(dict[str, LeaseHolder | None](self._held))
+        self._queues.append(queue)
+        return queue
+
+    def unsubscribe(self, queue: asyncio.Queue[_FeedItem]) -> bool:
+        self._queues.remove(queue)
+        return not self._queues
+
+    async def close(self) -> None:
+        self._task.cancel()
+        with suppress(asyncio.CancelledError):
+            await self._task
+        for queue in self._queues:
+            queue.put_nowait(None)
+
+    async def _run(self, storage_root: Path) -> None:
+        try:
+            async with aclosing(watch_session_leases(storage_root)) as leases:
+                async for changes in leases:
+                    held = {} if self._held is None else self._held
+                    for session_id, holder in changes.items():
+                        if holder is None:
+                            held.pop(session_id, None)
+                        else:
+                            held[session_id] = holder
+                    self._held = held
+                    for queue in self._queues:
+                        queue.put_nowait(changes)
+        except Exception as exc:
+            self._failure = exc
+            for queue in self._queues:
+                queue.put_nowait(exc)
 
 
 async def watch_session_leases(

@@ -18,8 +18,12 @@ pub fn height(app: &App) -> u16 {
     if !open(app) {
         return 0;
     }
-    let rows = app.subagents.list.rows.len();
-    (rows + 1).min(MAX_ROWS) as u16
+    let rows = app.subagents.list.rows.len() + 1;
+    let rows = match crate::rail::expanded(app) {
+        true => rows,
+        false => rows.min(MAX_ROWS),
+    };
+    u16::try_from(rows).unwrap_or(u16::MAX)
 }
 
 /// The list opens from the rail's agents item and stays while a child is viewed.
@@ -78,7 +82,10 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     app.subagents.list.area = area;
     let marker = rows.marker_id();
     let total = rows.children.len() + 1;
-    let viewport = (area.height as usize).min(MAX_ROWS);
+    let viewport = match crate::rail::expanded(app) {
+        true => area.height as usize,
+        false => (area.height as usize).min(MAX_ROWS),
+    };
     let list_area = Rect {
         height: viewport as u16,
         ..area
@@ -107,14 +114,9 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         };
         f.render_widget(ratatui::widgets::Paragraph::new(line), padded);
     }
-    if overflows && area.width > 0 {
-        let bar = Rect {
-            x: area.right() - 1,
-            width: 1,
-            ..list_area
-        };
+    if area.width > 0 {
         let target = mouse::MouseTarget::SubagentList;
-        scrollbar::draw_large(app, f, target, bar, total, viewport, scroll);
+        scrollbar::column(app, f, target, area.right() - 1, list_area, total, scroll);
     }
 }
 

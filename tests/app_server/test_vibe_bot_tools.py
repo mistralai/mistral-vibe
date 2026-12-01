@@ -73,6 +73,19 @@ def test_a_local_tool_runs_the_strictest_of_its_entry_and_the_ceiling(
     assert local_tool_mode(entry, ceiling, read_only=read_only) == expected
 
 
+@pytest.mark.parametrize(
+    ("entry", "read_only", "expected"),
+    [("allow", True, "allow"), ("allow", False, "ask"), ("ask", True, "ask")],
+)
+def test_under_the_default_ceiling_only_a_read_only_allowed_tool_runs_without_asking(
+    entry: Any, read_only: bool, expected: str
+) -> None:
+    """The user never set `vibe_bot_max_approval_policy`: smart approve (VIB2-432)."""
+    ceiling = _config().vibe_bot_max_approval_policy
+
+    assert local_tool_mode(entry, ceiling, read_only=read_only) == expected
+
+
 class _FakeMCP(LocalMCP):
     def __init__(
         self,

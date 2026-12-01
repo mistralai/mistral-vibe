@@ -26,7 +26,7 @@ from e2e.app_server.config import (
 )
 from e2e.app_server.replay import replay_fixture
 from e2e.app_server.scenario import Action, AppServerEvent, Request, Scenario
-from e2e.pty.capture import CaptureSpec, Launcher, capture, exec_launch
+from e2e.pty.capture import CaptureSpec, Launcher, ResumeReport, capture, exec_launch
 from e2e.pty.screen import Snapshot
 
 # The client probes the terminal background (OSC 11) and falls back to the OS
@@ -94,6 +94,7 @@ class Capture:
     final: Snapshot
     """The last settled frame, which screen and clipboard expectations check."""
     titles: tuple[str, ...] = ()
+    resume_reports: tuple[ResumeReport, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -159,6 +160,7 @@ def capture_scenario(scenario: Scenario, launch: Launcher = exec_launch) -> Capt
                 _read_requests(request_log, scenario.request_methods),
                 frames.final,
                 frames.titles,
+                frames.resume_reports,
             )
         finally:
             if step_fd is not None:
@@ -285,6 +287,9 @@ def _environment(
     environment = os.environ.copy()
     # The pin is server-owned (clients learn it via setup/status); a host-set value would leak into goldens.
     environment.pop("VIBE_CUSTOM_CONSOLE_URL", None)
+    # A host terminal's OSC 7577 token must never leak into unrelated scenarios.
+    environment.pop("OSC7577_TOKEN", None)
+    environment.pop("VIBE_INVOCATION_BIN", None)
     # A host tmux would receive copies through `tmux load-buffer` instead of the PTY.
     environment.pop("TMUX", None)
     environment.pop("TMUX_PANE", None)
@@ -310,6 +315,7 @@ def _environment(
         "VIBE_REPLAY_REQUEST_LOG": os.fspath(request_log),
         # Replay types at machine speed, so the trust gate answers at once.
         "VIBE_TEST_TRUST_GRACE_MS": "0",
+        "VIBE_TEST_RESUME_PICKER_GRACE_MS": "0",
         # Pin the terminal key so the PTY's device name never reaches a golden.
         "VIBE_TERMINAL_KEY": "e2e-terminal",
         **overrides,

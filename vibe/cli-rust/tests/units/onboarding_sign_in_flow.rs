@@ -17,25 +17,59 @@ fn same_origin_url_passes_through_unchanged() {
 }
 
 #[test]
-fn default_port_matches_portless_base() {
-    assert!(validate_url(
-        "https://console.example.com:443/auth",
+fn urls_must_stay_under_the_configured_origin_and_path() {
+    let (root, vibe) = (
         "https://console.example.com",
-        false,
-        start_failed()
-    )
-    .is_ok());
-}
-
-#[test]
-fn foreign_origin_is_rejected_without_rewrite() {
-    assert!(validate_url(
-        "https://evil.example.com/auth",
-        "https://console.example.com",
-        false,
-        start_failed()
-    )
-    .is_err());
+        "https://console.example.com/vibe",
+    );
+    for (case, url, base, rewrite, ok) in [
+        (
+            "default port matches portless base",
+            "https://console.example.com:443/auth",
+            root,
+            false,
+            true,
+        ),
+        (
+            "foreign origin without rewrite",
+            "https://evil.example.com/auth",
+            root,
+            false,
+            false,
+        ),
+        (
+            "path outside the base even with rewrite",
+            "https://connector.example.com/other/poll",
+            vibe,
+            true,
+            false,
+        ),
+        (
+            "dot-dot traversal",
+            "https://console.example.com/vibe/../../etc/poll",
+            vibe,
+            false,
+            false,
+        ),
+        // A traversal that normalizes back under the base is allowed: the comparison runs after normalization.
+        (
+            "traversal normalizing back under the base",
+            "https://console.example.com/vibe/sub/../poll",
+            vibe,
+            false,
+            true,
+        ),
+        (
+            "encoded traversal",
+            "https://console.example.com/%2e%2e/etc",
+            vibe,
+            false,
+            false,
+        ),
+    ] {
+        let result = validate_url(url, base, rewrite, start_failed());
+        assert_eq!(result.is_ok(), ok, "{case}");
+    }
 }
 
 #[test]
@@ -67,48 +101,6 @@ fn rewrite_drops_gateway_userinfo() {
             "{url}"
         );
     }
-}
-
-#[test]
-fn path_outside_the_base_path_is_rejected_even_with_rewrite() {
-    assert!(validate_url(
-        "https://connector.example.com/other/poll",
-        "https://console.example.com/vibe",
-        true,
-        start_failed()
-    )
-    .is_err());
-}
-
-#[test]
-fn dot_dot_traversal_is_rejected() {
-    assert!(validate_url(
-        "https://console.example.com/vibe/../../etc/poll",
-        "https://console.example.com/vibe",
-        false,
-        start_failed()
-    )
-    .is_err());
-    // A traversal that normalizes back under the base is allowed: the
-    // comparison runs after normalization.
-    assert!(validate_url(
-        "https://console.example.com/vibe/sub/../poll",
-        "https://console.example.com/vibe",
-        false,
-        start_failed()
-    )
-    .is_ok());
-}
-
-#[test]
-fn encoded_traversal_is_rejected() {
-    assert!(validate_url(
-        "https://console.example.com/%2e%2e/etc",
-        "https://console.example.com/vibe",
-        false,
-        start_failed()
-    )
-    .is_err());
 }
 
 #[test]

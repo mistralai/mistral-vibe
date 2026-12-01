@@ -112,6 +112,12 @@ fn reject(approval_action: &Value) -> Value {
     approval_completed(approval_action, "reject")
 }
 
+fn reject_with_reason(approval_action: &Value, reason: &str) -> Value {
+    let mut command = reject(approval_action);
+    command["reason"] = json!(reason);
+    command
+}
+
 #[test]
 fn rejects_permission_policy_replacement_removal_and_addition() {
     let without_policy = config().settings;

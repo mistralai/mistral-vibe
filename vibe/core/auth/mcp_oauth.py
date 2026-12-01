@@ -23,6 +23,7 @@ from vibe.observability.logging import logger
 from vibe.utils.http import VibeAsyncHTTPClient, build_ssl_context
 from vibe.utils.keyring import (
     delete_api_key_from_keyring,
+    forget_api_key_in_keyring_cache,
     get_api_key_from_keyring,
     set_api_key_in_keyring,
 )
@@ -47,6 +48,7 @@ _LOGIN_TIMEOUT_SECONDS: Final = 300.0
 _CALLBACK_TIMEOUT_SECONDS: Final = 600.0
 # What a streamable HTTP endpoint accepts: a POST that says both, per the spec.
 _MCP_ACCEPT: Final = "application/json, text/event-stream"
+_MCP_SESSION_ID_HEADER: Final = "mcp-session-id"
 _MIN_REQUEST_LINE_PARTS: Final = 2
 _HEADER_TERMINATORS: Final = frozenset({b"\r\n", b"\n", b""})
 _EXPIRED_TOKEN_TIME: Final = -1.0
@@ -278,6 +280,8 @@ class KeyringTokenStorage:
         alias: str,
         *,
         fallback_client_info: OAuthClientInformationFull | None = None,
+        fresh_reads: bool = False,
+        can_register: bool = True,
     ) -> None:
         try:
             backend = keyring.get_keyring()
@@ -287,10 +291,24 @@ class KeyringTokenStorage:
             raise MCPOAuthHeadlessError(server_alias=alias)
         self._alias = alias
         self._fallback_client_info = fallback_client_info
+        # Another Vibe process may have rotated what this process's keyring cache holds.
+        self._fresh_reads = fresh_reads
+        self._can_register = can_register
         self.token_expiry_time: float | None = None
 
+    async def _load[M: BaseModel](self, kind: str, model: type[M]) -> M | None:
+        username = _kr_username(self._alias, kind)
+        if not self._fresh_reads:
+            return await _kr_load(username, model)
+        forget_api_key_in_keyring_cache(username)
+        loaded = await _kr_load(username, model)
+        if loaded is None:
+            # A miss may be another process mid-write: keep it out of the cache.
+            forget_api_key_in_keyring_cache(username)
+        return loaded
+
     async def get_tokens(self) -> OAuthToken | None:
-        stored = await _kr_load(_kr_username(self._alias, "tokens"), StoredOAuthTokens)
+        stored = await self._load("tokens", StoredOAuthTokens)
         if stored is None:
             self.token_expiry_time = None
             return None
@@ -311,12 +329,15 @@ class KeyringTokenStorage:
     async def get_client_info(self) -> OAuthClientInformationFull | None:
         from mcp.shared.auth import OAuthClientInformationFull
 
-        info = await _kr_load(
-            _kr_username(self._alias, "client_info"), OAuthClientInformationFull
-        )
+        info = await self._load("client_info", OAuthClientInformationFull)
         return self._fallback_client_info if info is None else info
 
     async def set_client_info(self, client_info: OAuthClientInformationFull) -> None:
+        if not self._can_register:
+            from mcp.client.auth import OAuthFlowError
+
+            # Would overwrite the client registration other Vibe processes share.
+            raise OAuthFlowError("Interactive MCP OAuth login is required")
         await _kr_set(
             _kr_username(self._alias, "client_info"), client_info.model_dump_json()
         )
@@ -620,6 +641,7 @@ def build_oauth_provider(
     *,
     redirect_handler: Callable[[str], Awaitable[None]],
     callback_handler: Callable[[], Awaitable[AuthorizationCodeResult]],
+    interactive: bool = True,
 ) -> RefreshAwareOAuthClientProvider:
     auth = server.auth
     if not isinstance(auth, MCPOAuth):
@@ -659,7 +681,10 @@ def build_oauth_provider(
         server_url=server.url,
         client_metadata=metadata,
         storage=KeyringTokenStorage(
-            alias=server.name, fallback_client_info=fallback_client_info
+            alias=server.name,
+            fallback_client_info=fallback_client_info,
+            fresh_reads=True,
+            can_register=interactive,
         ),
         server_alias=server.name,
         redirect_handler=redirect_handler,
@@ -687,7 +712,7 @@ async def perform_oauth_login(
         try:
             await _attempt_oauth_login(server, auth, on_url, declared)
         except MCPOAuthInvalidGrant:
-            # invalid_grant already cleared the stored creds; retry runs fresh.
+            # invalid_grant already cleared the stored tokens; retry reauthorizes.
             await _attempt_oauth_login(server, auth, on_url, declared)
         except MCPOAuthTransientRefreshError:
             # A non-invalid_grant refresh failure (e.g. pruned DCR client -> 5xx)
@@ -740,6 +765,10 @@ def _initialize_message() -> dict[str, object]:
     }
 
 
+def _tools_list_message() -> dict[str, object]:
+    return {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+
+
 async def _request_oauth_login(
     server: MCPHttp | MCPStreamableHttp,
     provider: OAuthClientProvider,
@@ -758,10 +787,22 @@ async def _request_oauth_login(
         # request every other one to this url is, or a server that routes on
         # them need not answer with the challenge at all. ``Accept`` stays
         # ours -- the transport depends on it.
+        stored = await KeyringTokenStorage(alias=server.name).get_tokens()
+        headers = {**declared_headers, "Accept": _MCP_ACCEPT}
         async with client.stream(
-            "POST",
-            server.url,
-            json=_initialize_message(),
-            headers={**declared_headers, "Accept": _MCP_ACCEPT},
+            "POST", server.url, json=_initialize_message(), headers=headers
+        ) as response:
+            session_id = response.headers.get(_MCP_SESSION_ID_HEADER)
+        tokens = provider.context.current_tokens
+        if tokens is not None and (
+            stored is None or tokens.access_token != stored.access_token
+        ):
+            return
+        # A server may keep ``initialize`` open and challenge only the methods
+        # behind it, so a stale stored token is only rejected here.
+        if session_id:
+            headers[_MCP_SESSION_ID_HEADER] = session_id
+        async with client.stream(
+            "POST", server.url, json=_tools_list_message(), headers=headers
         ):
             pass

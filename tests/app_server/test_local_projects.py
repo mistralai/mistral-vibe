@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
 import os
 from pathlib import Path
 import stat
+import subprocess
+import threading
 import tomllib
 from typing import Any, cast
 from unittest.mock import MagicMock
@@ -15,10 +18,7 @@ import pytest
 import tomli_w
 
 from tests.stubs.process_services import fake_process_services
-from vibe.app_server import (
-    _local_projects as local_projects_module,
-    _local_projects_controller as local_projects_controller_module,
-)
+from vibe.app_server import _local_projects as local_projects_module
 from vibe.app_server._connection_protocol import ClientInfo
 from vibe.app_server._dispatch import RequestFailure
 from vibe.app_server._host import HostRequestHandler
@@ -29,9 +29,11 @@ from vibe.app_server._local_projects import (
     LocalProjectError,
     LocalProjectNotFound,
     LocalProjectStore,
-    session_project,
+    stamped_project,
 )
+from vibe.app_server._project_links import ProjectLinksController
 from vibe.app_server._session_backend_port import SessionBackendHost
+from vibe.app_server._session_hosts import NO_SESSION_HOSTS
 from vibe.app_server._unified_harness_backend_adapter import _folder_stamps
 from vibe.app_server.models import PublicSession, PublicSessionProject
 from vibe.app_server.protocol import (
@@ -49,11 +51,10 @@ from vibe.core.config.harness_files import HarnessFilesManager
 from vibe.core.paths import WORKTREES_DIR
 from vibe.core.types import SessionProject
 from vibe.core.vibe_code_project import (
+    LegacyProjectLinks,
     LocalProjectLink,
     ProjectLink,
     RemoteProjectLink,
-    VibeProjectsStore,
-    project_link_path,
 )
 
 _CLIENT = ClientInfo(name="test-client", version="0.0.0")
@@ -110,18 +111,22 @@ def _entry(project_id: str, root: Path, **extra: Any) -> dict[str, Any]:
     }
 
 
-def _hidden(project_id: str, root: Path, **extra: Any) -> dict[str, Any]:
-    """A project an older server removed by only stamping it."""
-    return _entry(project_id, root, deleted_at=1, **extra)
+def _links_file(config_dir: Path) -> Path:
+    return config_dir / "projects.toml"
 
 
 def _link(config_dir: Path, link: ProjectLink) -> None:
-    VibeProjectsStore(config_dir / "projects.toml").upsert_project_link(link)
-
-
-def _linked_folders(config_dir: Path) -> set[Path]:
-    links = VibeProjectsStore(config_dir / "projects.toml").list_project_links()
-    return {project_link_path(link) for link in links}
+    """Saves a folder link the way older servers did, in ``projects.toml``."""
+    links_file = _links_file(config_dir)
+    data = tomllib.loads(links_file.read_text("utf-8")) if links_file.exists() else {}
+    if isinstance(link, RemoteProjectLink):
+        entry = {"kind": "remote", "repo_root": str(link.repo_root)}
+        entry["repo_url"] = link.repo_url
+    else:
+        entry = {"kind": "local", "directory_path": str(link.directory_path)}
+    entry |= {"project_id": link.project_id, "project_name": link.project_name}
+    data.setdefault("projects", []).append(entry)
+    links_file.write_text(tomli_w.dumps(data), encoding="utf-8")
 
 
 def _local_link(
@@ -148,11 +153,15 @@ def test_project_methods_are_advertised() -> None:
 
 
 @pytest.mark.asyncio
-async def test_list_without_a_store_file_is_empty_and_writes_nothing(
+async def test_list_without_a_store_file_is_empty_and_only_marks_the_import_done(
     config_dir: Path,
 ) -> None:
     assert await _list() == []
-    assert not _store_file(config_dir).exists()
+    assert _read_store(config_dir) == {
+        "version": 1,
+        "projects": [],
+        "links_imported": True,
+    }
 
 
 @pytest.mark.asyncio
@@ -183,6 +192,7 @@ async def test_create_writes_the_project_and_lists_it(
                 "updated_at": created.updated_at,
             }
         ],
+        "links_imported": True,
     }
 
 
@@ -226,6 +236,98 @@ async def test_projects_report_whether_their_folder_has_commits(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
+async def test_listing_projects_again_starts_no_git_and_sees_a_first_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty, committed = tmp_path / "empty", tmp_path / "repo"
+    Repo.init(empty).close()
+    repo = Repo.init(committed)
+    tester = Actor("Tester", "t@example.com")
+    repo.index.commit("initial", author=tester, committer=tester)
+    repo.close()
+    for root in (empty, committed):
+        await _mutate("projects/create", {"rootPath": str(root)})
+    await _list()
+    started: list[object] = []
+    execute_child = subprocess.Popen._execute_child  # type: ignore[attr-defined]
+
+    def counting(self: subprocess.Popen[bytes], args: object, *rest: Any) -> None:
+        started.append(args)
+        execute_child(self, args, *rest)
+
+    monkeypatch.setattr(subprocess.Popen, "_execute_child", counting)
+
+    assert [(p.name, p.has_commits) for p in await _list()] == [
+        ("empty", False),
+        ("repo", True),
+    ]
+    assert started == []
+
+    repo = Repo(empty)
+    repo.index.commit("initial", author=tester, committer=tester)
+    repo.close()
+
+    assert [(p.name, p.has_commits) for p in await _list()] == [
+        ("empty", True),
+        ("repo", True),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not hasattr(os, "geteuid"), reason="POSIX owners")
+async def test_a_repository_of_another_owner_is_listed_as_git_sees_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = Repo.init(tmp_path / "repo")
+    tester = Actor("Tester", "t@example.com")
+    repo.index.commit("initial", author=tester, committer=tester)
+    repo.close()
+    await _mutate("projects/create", {"rootPath": str(tmp_path / "repo")})
+    asked: list[object] = []
+    execute_child = subprocess.Popen._execute_child  # type: ignore[attr-defined]
+
+    def counting(self: subprocess.Popen[bytes], args: object, *rest: Any) -> None:
+        asked.append(args)
+        execute_child(self, args, *rest)
+
+    monkeypatch.setattr(subprocess.Popen, "_execute_child", counting)
+    checkout = os.path.realpath(tmp_path / "repo")
+    stat = Path.stat
+
+    def checkout_of_another_owner(path: Path, **kwargs: Any) -> os.stat_result:
+        info = stat(path, **kwargs)
+        if os.path.realpath(path) != checkout:
+            return info
+        return os.stat_result((*info[:4], info.st_uid + 1, *info[5:]))
+
+    # Only the checkout, not its .git, belongs to someone else.
+    monkeypatch.setattr(Path, "stat", checkout_of_another_owner)
+
+    [listed] = await _list()
+
+    assert any("rev-parse" in cast(list[str], args) for args in asked)
+    # This user is the owner after all, so git reads it.
+    assert listed.has_commits
+
+
+@pytest.mark.asyncio
+async def test_list_answers_while_the_default_executor_is_busy(tmp_path: Path) -> None:
+    await _mutate("projects/create", {"rootPath": str(tmp_path)})
+    loop = asyncio.get_running_loop()
+    release = threading.Event()
+    # More than the default executor ever runs at once.
+    busy = [loop.run_in_executor(None, release.wait) for _ in range(64)]
+    try:
+        async with asyncio.timeout(5):
+            listed = await _list()
+    finally:
+        release.set()
+        await asyncio.gather(*busy)
+
+    assert [project.root_paths for project in listed] == [[str(tmp_path.resolve())]]
+
+
+@pytest.mark.asyncio
 async def test_a_folder_can_belong_to_several_projects(tmp_path: Path) -> None:
     first = await _mutate("projects/create", {"rootPath": str(tmp_path)})
     second = await _mutate("projects/create", {"rootPath": str(tmp_path)})
@@ -242,7 +344,7 @@ async def test_create_rejects_a_path_that_is_not_an_absolute_folder(
     code = await _failure("projects/create", {"rootPath": root_path})
 
     assert code is ProtocolErrorCode.INVALID_PARAMS
-    assert not _store_file(config_dir).exists()
+    assert await _list() == []
 
 
 @pytest.mark.asyncio
@@ -259,7 +361,7 @@ async def test_create_rejects_a_disk_root(
 
     assert caught.value.code is ProtocolErrorCode.INVALID_PARAMS
     assert "disk root" in str(caught.value)
-    assert not _store_file(config_dir).exists()
+    assert await _list() == []
 
 
 @pytest.mark.asyncio
@@ -338,34 +440,18 @@ async def test_a_removed_project_is_not_found(
 
 
 @pytest.mark.asyncio
-async def test_remove_unlinks_a_backed_projects_folder_so_it_is_not_imported_back(
+async def test_a_removed_project_imported_from_a_link_is_not_imported_back(
     config_dir: Path, tmp_path: Path
 ) -> None:
     _link(config_dir, _local_link(tmp_path.resolve()))
     [imported] = await _list()
+    links = _links_file(config_dir).read_bytes()
+
     await _handler().dispatch("projects/remove", {"id": imported.id})
 
     assert await _list() == []
     assert _read_store(config_dir)["projects"] == []
-    assert _linked_folders(config_dir) == set()
-
-
-@pytest.mark.asyncio
-async def test_remove_unlinks_a_folder_linked_to_its_cloud_project_since_the_last_listing(
-    config_dir: Path, tmp_path: Path
-) -> None:
-    root = tmp_path.resolve()
-    first, later = root / "first", root / "later"
-    first.mkdir()
-    later.mkdir()
-    _link(config_dir, _local_link(first))
-    [imported] = await _list()
-    _link(config_dir, _local_link(later))
-
-    await _handler().dispatch("projects/remove", {"id": imported.id})
-
-    assert await _list() == []
-    assert _linked_folders(config_dir) == set()
+    assert _links_file(config_dir).read_bytes() == links
 
 
 @pytest.mark.asyncio
@@ -376,65 +462,26 @@ async def test_remove_succeeds_when_the_import_merges_the_project_away(
     backed, unbacked = root / "backed", root / "unbacked"
     backed.mkdir()
     unbacked.mkdir()
-    _link(config_dir, _local_link(backed))
-    [backing] = await _list()
-    gone = await _mutate("projects/create", {"rootPath": str(unbacked)})
-    _link(config_dir, _local_link(unbacked))
-
-    await _handler().dispatch("projects/remove", {"id": gone.id})
-
-    [project] = await _list()
-    assert project.id == backing.id
-
-
-@pytest.mark.asyncio
-async def test_a_listing_racing_a_removal_does_not_import_the_project_back(
-    config_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _link(config_dir, _local_link(tmp_path.resolve()))
-    [imported] = await _list()
-    store = LocalProjectStore(_store_file(config_dir))
-    removed: list[str] = []
-
-    class RemovedAfterReading(VibeProjectsStore):
-        def read_project_links(self) -> tuple[list[ProjectLink], bool]:
-            links = super().read_project_links()
-            if not removed:
-                removed.append(imported.id)
-                store.remove(imported.id, VibeProjectsStore())
-            return links
-
-    monkeypatch.setattr(
-        local_projects_controller_module, "VibeProjectsStore", RemovedAfterReading
-    )
-
-    assert await _list() == []
-    assert removed == [imported.id]
-    assert _read_store(config_dir)["projects"] == []
-
-
-@pytest.mark.asyncio
-async def test_remove_keeps_a_link_another_project_on_the_folder_uses(
-    config_dir: Path, tmp_path: Path
-) -> None:
-    root = tmp_path.resolve()
-    backed = {"project_id": "cloud-1", "state": "backed"}
-    _link(config_dir, _local_link(root))
+    cloud = {"project_id": "cloud-1", "state": "backed"}
     _write_store(
         config_dir,
         {
             "version": 1,
             "projects": [
-                _entry("lp_gone", root, cloud={**backed, "state": "retired"}),
-                _entry("lp_kept", root, cloud=backed),
+                _entry("lp_backed", backed, cloud=cloud),
+                _entry("lp_gone", unbacked),
             ],
         },
     )
+    _link(config_dir, _local_link(unbacked))
 
     await _handler().dispatch("projects/remove", {"id": "lp_gone"})
 
-    assert [entry["id"] for entry in _read_store(config_dir)["projects"]] == ["lp_kept"]
-    assert _linked_folders(config_dir) == {root}
+    [project] = await _list()
+    assert (project.id, project.root_paths) == (
+        "lp_backed",
+        [str(backed), str(unbacked)],
+    )
 
 
 @pytest.mark.asyncio
@@ -489,26 +536,7 @@ async def test_set_roots_of_a_removed_project_is_not_found(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
-async def test_set_roots_refuses_a_folder_linked_to_another_cloud_project(
-    config_dir: Path, tmp_path: Path
-) -> None:
-    root = tmp_path.resolve()
-    own, linked = root / "own", root / "linked"
-    own.mkdir()
-    linked.mkdir()
-    created = await _mutate("projects/create", {"rootPath": str(own)})
-    _link(config_dir, _local_link(linked, cloud_id="cloud-other"))
-    await _list()
-
-    code = await _failure(
-        "projects/setRoots", {"id": created.id, "rootPaths": [str(own), str(linked)]}
-    )
-
-    assert code is ProtocolErrorCode.CONFLICT
-
-
-@pytest.mark.asyncio
-async def test_set_roots_unlinks_a_removed_folder_so_the_import_does_not_add_it_back(
+async def test_a_folder_set_roots_drops_is_not_imported_back(
     config_dir: Path, tmp_path: Path
 ) -> None:
     root = tmp_path.resolve()
@@ -519,16 +547,17 @@ async def test_set_roots_unlinks_a_removed_folder_so_the_import_does_not_add_it_
     _link(config_dir, _local_link(later))
     [backed] = await _list()
     assert backed.root_paths == [str(first), str(later)]
+    links = _links_file(config_dir).read_bytes()
 
     await _mutate("projects/setRoots", {"id": backed.id, "rootPaths": [str(first)]})
 
     [project] = await _list()
     assert (project.root_paths, project.cloud) == ([str(first)], _backed("cloud-1"))
-    assert _linked_folders(config_dir) == {first}
+    assert _links_file(config_dir).read_bytes() == links
 
 
 @pytest.mark.asyncio
-async def test_set_roots_refuses_to_drop_the_folder_linking_its_cloud_project(
+async def test_set_roots_can_drop_the_folder_imported_from_a_link(
     config_dir: Path, tmp_path: Path
 ) -> None:
     root = tmp_path.resolve()
@@ -538,38 +567,12 @@ async def test_set_roots_refuses_to_drop_the_folder_linking_its_cloud_project(
     _link(config_dir, _local_link(linked))
     [backed] = await _list()
 
-    code = await _failure(
+    updated = await _mutate(
         "projects/setRoots", {"id": backed.id, "rootPaths": [str(other)]}
     )
 
-    assert code is ProtocolErrorCode.INVALID_PARAMS
-    assert _linked_folders(config_dir) == {linked}
-    [project] = await _list()
-    assert project.root_paths == [str(linked)]
-
-
-@pytest.mark.asyncio
-async def test_set_roots_unlinks_a_removed_folder_of_a_retired_backing(
-    config_dir: Path, tmp_path: Path
-) -> None:
-    root = tmp_path.resolve()
-    first, later = root / "first", root / "later"
-    first.mkdir()
-    later.mkdir()
-    _link(config_dir, _local_link(first))
-    _link(config_dir, _local_link(later))
-    [backed] = await _list()
-    await _handler().dispatch("projects/retireCloud", {"cloudProjectId": "cloud-1"})
-
-    await _mutate("projects/setRoots", {"id": backed.id, "rootPaths": [str(first)]})
-    await _mutate(
-        "projects/link",
-        {"rootPath": str(first), "cloudProjectId": "cloud-1", "name": "Linked"},
-    )
-
-    [project] = await _list()
-    assert project.root_paths == [str(first)]
-    assert _linked_folders(config_dir) == {first}
+    assert (updated.root_paths, updated.cloud) == ([str(other)], _backed("cloud-1"))
+    assert await _list() == [updated]
 
 
 @pytest.mark.asyncio
@@ -663,33 +666,13 @@ async def test_set_roots_lets_a_backed_project_take_an_unlinked_folder_first(
     )
 
 
-@pytest.mark.asyncio
-async def test_a_folder_linked_to_a_removed_projects_cloud_project_gets_its_own_project(
-    config_dir: Path, tmp_path: Path
-) -> None:
-    root = tmp_path.resolve()
-    first = root / "first"
-    later = root / "later"
-    first.mkdir()
-    later.mkdir()
-    _link(config_dir, _local_link(first))
-    [removed] = await _list()
-    await _handler().dispatch("projects/remove", {"id": removed.id})
-    _link(config_dir, _local_link(later))
-
-    [project] = await _list()
-
-    assert project.id != removed.id
-    assert (project.root_paths, project.cloud) == ([str(later)], _backed("cloud-1"))
-
-
 def test_a_removed_projects_sessions_join_the_project_on_their_folder(
     config_dir: Path, tmp_path: Path
 ) -> None:
     root = tmp_path.resolve()
     store = LocalProjectStore(_store_file(config_dir))
     removed = store.create(name="Removed", root_path=root)
-    store.remove(removed.id, VibeProjectsStore(config_dir / "projects.toml"))
+    store.remove(removed.id)
     live = store.create(name="Live", root_path=root)
     stamped = PublicSession.model_construct(
         id="stamped",
@@ -697,131 +680,43 @@ def test_a_removed_projects_sessions_join_the_project_on_their_folder(
         project=PublicSessionProject(kind="local", id=removed.id),
     )
 
-    stamps = _folder_stamps(store.list_projects(), store.project_ids(), [], [stamped])
+    stamps = _folder_stamps(store.list_projects(), store.project_ids(), [stamped])
 
     assert stamps == {"stamped": SessionProject(kind="local", id=live.id)}
 
 
+def test_a_direct_store_read_imports_the_links_first(
+    config_dir: Path, tmp_path: Path
+) -> None:
+    _link(config_dir, _local_link(tmp_path.resolve(), "cloud-1"))
+
+    [project] = LocalProjectStore(_store_file(config_dir)).list_projects()
+
+    assert project.cloud == CloudBacking(project_id="cloud-1", state="backed")
+
+
 @pytest.mark.asyncio
-async def test_list_purges_the_projects_an_older_server_hid_and_their_links(
+async def test_an_unlink_before_the_import_is_not_undone_by_it(
     config_dir: Path, tmp_path: Path
 ) -> None:
     root = tmp_path.resolve()
-    first, second, other = root / "first", root / "second", root / "other"
-    for folder in (first, second, other):
-        folder.mkdir()
-    _link(config_dir, _local_link(first))
-    _link(config_dir, _local_link(second, "cloud-2"))
-    # Linked to the purged project's cloud project, but from another folder.
-    _link(config_dir, _local_link(other))
-    _write_store(
-        config_dir,
-        {
-            "version": 1,
-            "projects": [
-                _hidden(
-                    "lp_first",
-                    first,
-                    cloud={"project_id": "cloud-1", "state": "backed"},
-                ),
-                _hidden("lp_local", root / "local"),
-                _hidden(
-                    "lp_second",
-                    second,
-                    cloud={"project_id": "cloud-2", "state": "backed"},
-                ),
-            ],
-        },
+    _link(config_dir, _local_link(root, "cloud-1"))
+
+    await ProjectLinksController(LocalProjectStore(_store_file(config_dir))).unlink(
+        str(root)
     )
 
-    projects = await _list()
-
-    assert [(p.root_paths, p.cloud) for p in projects] == [
-        ([str(other)], _backed("cloud-1"))
-    ]
-    assert [entry["id"] for entry in _read_store(config_dir)["projects"]] == [
-        projects[0].id
-    ]
-    assert _linked_folders(config_dir) == {other}
+    [project] = await _list()
+    assert (project.root_paths, project.cloud) == ([str(root)], None)
 
 
 @pytest.mark.asyncio
-async def test_purging_keeps_a_link_a_kept_project_on_the_same_folder_uses(
-    config_dir: Path, tmp_path: Path
-) -> None:
-    root = tmp_path.resolve()
-    backed = {"project_id": "cloud-1", "state": "backed"}
-    _link(config_dir, _local_link(root))
-    _write_store(
-        config_dir,
-        {
-            "version": 1,
-            "projects": [
-                _hidden("lp_old", root, cloud=backed),
-                _entry("lp_kept", root, cloud=backed),
-            ],
-        },
-    )
-
-    await _list()
-
-    assert [entry["id"] for entry in _read_store(config_dir)["projects"]] == ["lp_kept"]
-    assert _linked_folders(config_dir) == {root}
-
-
-@pytest.mark.asyncio
-async def test_purging_a_retired_project_unlinks_its_folder(
-    config_dir: Path, tmp_path: Path
-) -> None:
-    root = tmp_path.resolve()
-    retired = {"project_id": "cloud-gone", "state": "retired"}
-    _link(config_dir, _local_link(root, "cloud-gone"))
-    _write_store(
-        config_dir, {"version": 1, "projects": [_hidden("lp_1", root, cloud=retired)]}
-    )
-
-    assert await _list() == []
-    assert _read_store(config_dir)["projects"] == []
-    assert _linked_folders(config_dir) == set()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("removed_by", ["remove", "older server"])
-async def test_a_partly_read_links_file_still_drops_the_project_and_its_readable_links(
-    config_dir: Path, tmp_path: Path, removed_by: str
-) -> None:
-    root = tmp_path.resolve()
-    backed = {"project_id": "cloud-1", "state": "backed"}
-    _link(config_dir, _local_link(root))
-    links_file = config_dir / "projects.toml"
-    with links_file.open("a", encoding="utf-8") as file:
-        file.write('\n[[projects]]\nkind = "future"\n')
-    entry = (
-        _entry("lp_1", root, cloud=backed)
-        if removed_by == "remove"
-        else _hidden("lp_1", root, cloud=backed)
-    )
-    _write_store(config_dir, {"version": 1, "projects": [entry]})
-
-    if removed_by == "remove":
-        await _handler().dispatch("projects/remove", {"id": "lp_1"})
-
-    assert await _list() == []
-    assert _read_store(config_dir)["projects"] == []
-    assert _linked_folders(config_dir) == set()
-    assert 'kind = "future"' in links_file.read_text(encoding="utf-8")
-
-
-@pytest.mark.asyncio
-async def test_set_cloud_backs_the_project_and_the_folder_link_keeps_it(
-    config_dir: Path, tmp_path: Path
-) -> None:
+async def test_set_cloud_backs_the_project(tmp_path: Path) -> None:
     created = await _mutate("projects/create", {"rootPath": str(tmp_path)})
 
     backed = await _mutate(
         "projects/setCloud", {"id": created.id, "cloudProjectId": "cloud-1"}
     )
-    _link(config_dir, _local_link(tmp_path, "cloud-1"))
 
     assert backed.id == created.id
     assert backed.cloud == _backed("cloud-1")
@@ -843,39 +738,6 @@ async def test_unknown_project_is_not_found(
     method: str, params: dict[str, Any]
 ) -> None:
     assert await _failure(method, params) is ProtocolErrorCode.NOT_FOUND
-
-
-@pytest.mark.asyncio
-async def test_a_project_an_older_server_hid_is_gone_even_when_the_purge_fails(
-    config_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root = tmp_path.resolve()
-    _write_store(
-        config_dir,
-        {
-            "version": 1,
-            "projects": [_hidden("lp_hidden", root), _entry("lp_live", root)],
-        },
-    )
-
-    def fail(*_: object) -> None:
-        raise OSError("links unreadable")
-
-    monkeypatch.setattr(LocalProjectStore, "purge_removed", fail)
-    store = LocalProjectStore(_store_file(config_dir))
-    stamped = PublicSession.model_construct(
-        id="stamped",
-        cwd=str(root),
-        project=PublicSessionProject(kind="local", id="lp_hidden"),
-    )
-
-    assert [project.id for project in await _list()] == ["lp_live"]
-    assert await _failure("projects/rename", {"id": "lp_hidden", "name": "x"}) is (
-        ProtocolErrorCode.NOT_FOUND
-    )
-    assert _folder_stamps(
-        store.list_projects(), store.project_ids(), [], [stamped]
-    ) == {"stamped": SessionProject(kind="local", id="lp_live")}
 
 
 @pytest.mark.asyncio
@@ -943,6 +805,7 @@ async def test_the_server_routes_project_calls_while_a_session_is_attached(
         platform_credential_lenders=fake_process_services().platform_credential_lenders,
         session_backend_host_factory=lambda _: cast(SessionBackendHost, object()),
         host_handler=_handler(),
+        session_hosts=NO_SESSION_HOSTS,
     )
     server._client_info = _CLIENT
     server._root = cast(Any, MagicMock(session_id="attached-session"))
@@ -1001,10 +864,11 @@ async def test_each_link_is_imported_once(config_dir: Path, tmp_path: Path) -> N
 
     assert await _list() == first
     assert _store_file(config_dir).read_bytes() == before
+    assert _read_store(config_dir)["links_imported"] is True
 
 
 @pytest.mark.asyncio
-async def test_links_made_later_are_imported_on_the_next_list(
+async def test_a_link_saved_after_the_import_is_never_imported(
     config_dir: Path, tmp_path: Path
 ) -> None:
     first = tmp_path / "first"
@@ -1013,14 +877,11 @@ async def test_links_made_later_are_imported_on_the_next_list(
     later.mkdir()
     _link(config_dir, _local_link(first, "cloud-1"))
     [existing] = await _list()
+    assert _read_store(config_dir)["links_imported"] is True
 
     _link(config_dir, _local_link(later, "cloud-2"))
-    projects = await _list()
 
-    assert projects[0] == existing
-    assert [(p.root_paths, p.cloud) for p in projects[1:]] == [
-        ([str(later.resolve())], _backed("cloud-2"))
-    ]
+    assert await _list() == [existing]
 
 
 @pytest.mark.asyncio
@@ -1113,123 +974,108 @@ async def test_an_imported_folder_is_left_alone(
     entry = _entry("lp_1", root, cloud=cloud)
     entry["root_paths"] = [str(root / name) if name else str(root) for name in roots]
     _write_store(config_dir, {"version": 1, "projects": [entry]})
-    before = _store_file(config_dir).read_bytes()
     _link(config_dir, _local_link(root))
 
     await _list()
 
-    assert _store_file(config_dir).read_bytes() == before
-    assert not config_dir.joinpath(".local_projects.toml.lock").exists()
+    assert _read_store(config_dir)["projects"] == [entry]
 
 
-@pytest.mark.asyncio
-async def test_unlinking_a_folder_keeps_its_project_without_the_backing(
+def test_unlink_cloud_drops_the_backing_of_the_projects_holding_the_folder(
     config_dir: Path, tmp_path: Path
 ) -> None:
     root = tmp_path.resolve()
-    _link(config_dir, _local_link(root))
-    [imported] = await _list()
-
-    VibeProjectsStore(config_dir / "projects.toml").delete_project_link(repo_root=root)
-    [unlinked] = await _list()
-    _link(config_dir, _local_link(root))
-    [relinked] = await _list()
-
-    assert (unlinked.id, unlinked.cloud) == (imported.id, None)
-    assert (relinked.id, relinked.cloud) == (imported.id, _backed("cloud-1"))
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "content",
-    [
-        pytest.param("not = [valid", id="corrupt"),
-        pytest.param("", id="mid-write"),
-        pytest.param(
-            'version = 1\n[[projects]]\nkind = "future"\n', id="unknown-entry"
-        ),
-    ],
-)
-async def test_a_partly_read_links_file_unlinks_nothing(
-    config_dir: Path, tmp_path: Path, content: str
-) -> None:
-    root = tmp_path.resolve()
-    _link(config_dir, _local_link(root))
-    [imported] = await _list()
-
-    (config_dir / "projects.toml").write_text(content, encoding="utf-8")
-
-    assert await _list() == [imported]
-
-
-@pytest.mark.asyncio
-async def test_relinking_a_folder_moves_its_backing(
-    config_dir: Path, tmp_path: Path
-) -> None:
-    root = tmp_path.resolve()
-    _link(config_dir, _local_link(root, "cloud-old"))
-    [imported] = await _list()
-
-    _link(config_dir, _local_link(root, "cloud-new"))
-
-    assert [(p.id, p.cloud) for p in await _list()] == [
-        (imported.id, _backed("cloud-new"))
-    ]
-
-
-@pytest.mark.asyncio
-async def test_relinking_a_folder_takes_the_new_cloud_projects_name(
-    config_dir: Path, tmp_path: Path
-) -> None:
-    root = tmp_path.resolve()
-    _link(config_dir, _local_link(root, "cloud-old", "Old project"))
-    [imported] = await _list()
-    await _mutate("projects/rename", {"id": imported.id, "name": "Renamed"})
-
-    _link(config_dir, _local_link(root, "cloud-new", "New project"))
-
-    assert [(p.name, p.cloud) for p in await _list()] == [
-        ("New project", _backed("cloud-new"))
-    ]
-
-
-@pytest.mark.asyncio
-async def test_a_folder_linked_to_a_renamed_cloud_project_takes_its_local_name(
-    config_dir: Path, tmp_path: Path
-) -> None:
-    first = tmp_path / "first"
-    second = tmp_path / "second"
-    first.mkdir()
-    second.mkdir()
-    _link(config_dir, _local_link(first, name="Cloud name"))
-    [imported] = await _list()
-    await _mutate("projects/rename", {"id": imported.id, "name": "Renamed"})
-
-    _link(config_dir, _local_link(second, name="Cloud name"))
-    VibeProjectsStore(config_dir / "projects.toml").delete_project_link(
-        repo_root=first.resolve()
+    context = _entry(
+        "lp_context", root / "app", cloud={"project_id": "cloud-2", "state": "backed"}
     )
-
-    assert [(p.name, p.root_paths, p.cloud) for p in await _list()] == [
-        ("Renamed", [str(first.resolve())], None),
-        ("Renamed", [str(second.resolve())], _backed("cloud-1")),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_a_backing_is_never_dropped_from_a_project_in_another_state(
-    config_dir: Path, tmp_path: Path
-) -> None:
-    root = tmp_path.resolve()
-    cloud = {"project_id": "cloud-1", "state": "creating"}
+    context["root_paths"].append(str(root))
+    other_cloud = {"project_id": "cloud-3", "state": "backed"}
     _write_store(
-        config_dir, {"version": 1, "projects": [_entry("lp_1", root, cloud=cloud)]}
+        config_dir,
+        {
+            "version": 1,
+            "projects": [
+                _entry(
+                    "lp_1",
+                    root,
+                    cloud={"project_id": "cloud-1", "state": "backed"},
+                    future="kept",
+                ),
+                context,
+                _entry("lp_other", root / "other", cloud=other_cloud),
+            ],
+        },
     )
-    before = _store_file(config_dir).read_bytes()
+    store = LocalProjectStore(_store_file(config_dir))
 
-    await _list()
+    store.unlink_cloud(root)
 
-    assert _store_file(config_dir).read_bytes() == before
+    assert [(p.id, p.root_paths, p.cloud) for p in store.list_projects()] == [
+        ("lp_1", (root,), None),
+        ("lp_context", (root / "app", root), None),
+        (
+            "lp_other",
+            (root / "other",),
+            CloudBacking(project_id="cloud-3", state="backed"),
+        ),
+    ]
+    stored = _read_store(config_dir)["projects"][0]
+    assert (stored["future"], stored["updated_at"] > 1) == ("kept", True)
+
+
+@pytest.mark.asyncio
+async def test_an_unparsable_links_file_is_imported_once_fixed(
+    config_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _links_file(config_dir).write_text("not = [valid", encoding="utf-8")
+    captured: list[str] = []
+    monkeypatch.setattr(local_projects_module, "_reported_unparsable_links", set())
+    monkeypatch.setattr(
+        local_projects_module,
+        "capture_sentry_exception",
+        lambda exc, **_: captured.append(type(exc).__name__),
+    )
+
+    assert await _list() == []
+    assert await _list() == []
+    assert not _store_file(config_dir).exists()
+    # Reported once, not on every read until the file is fixed.
+    assert captured == ["LegacyProjectLinksUnparsable"]
+
+    _links_file(config_dir).unlink()
+    _link(config_dir, _local_link(tmp_path.resolve()))
+    [project] = await _list()
+    assert project.cloud == _backed("cloud-1")
+    assert _read_store(config_dir)["links_imported"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_links_file_that_cannot_be_read_is_imported_on_the_next_list(
+    config_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _link(config_dir, _local_link(tmp_path.resolve()))
+    read = LegacyProjectLinks.read
+
+    def unreadable(_: LegacyProjectLinks) -> list[ProjectLink]:
+        raise OSError("Permission denied")
+
+    captured: list[str] = []
+    monkeypatch.setattr(LegacyProjectLinks, "read", unreadable)
+    monkeypatch.setattr(
+        local_projects_module,
+        "capture_sentry_exception",
+        lambda exc, **_: captured.append(str(exc)),
+    )
+
+    assert await _list() == []
+    assert not _store_file(config_dir).exists()
+    # Not reported: it would be on every call until the file can be read.
+    assert captured == []
+
+    monkeypatch.setattr(LegacyProjectLinks, "read", read)
+    [project] = await _list()
+    assert project.cloud == _backed("cloud-1")
+    assert _read_store(config_dir)["links_imported"] is True
 
 
 @pytest.mark.asyncio
@@ -1251,90 +1097,39 @@ async def test_a_cloud_project_linked_to_two_folders_backs_one_project(
 
 
 @pytest.mark.asyncio
-async def test_a_folder_linked_later_joins_the_backed_project_as_a_context_folder(
+async def test_a_link_to_a_backed_cloud_project_joins_its_project_as_a_context_folder(
     config_dir: Path, tmp_path: Path
 ) -> None:
-    first = (tmp_path / "first").resolve()
-    second = (tmp_path / "second").resolve()
+    root = tmp_path.resolve()
+    first, second = root / "first", root / "second"
     first.mkdir()
     second.mkdir()
-    _link(config_dir, _local_link(first))
-    [imported] = await _list()
-    local = await _mutate("projects/create", {"rootPath": str(second)})
-
+    cloud = {"project_id": "cloud-1", "state": "backed"}
+    _write_store(
+        config_dir,
+        {
+            "version": 1,
+            "projects": [
+                _entry("lp_backed", first, cloud=cloud),
+                _entry("lp_local", second),
+            ],
+        },
+    )
     _link(config_dir, _local_link(second))
+
     projects = await _list()
 
     # The folder's own local project joins it too.
     assert [(p.id, p.name, p.root_paths, p.cloud) for p in projects] == [
-        (imported.id, "Linked", [str(first), str(second)], _backed("cloud-1"))
+        ("lp_backed", "first", [str(first), str(second)], _backed("cloud-1"))
     ]
-    assert local.id not in {
-        entry["id"] for entry in _read_store(config_dir)["projects"]
-    }
+    # Listed too: the runner moves the merged project's open sessions to it.
+    assert projects[0].merged_ids == ["lp_local"]
+    [stored] = _read_store(config_dir)["projects"]
+    assert stored["merged_ids"] == ["lp_local"]
 
 
-@pytest.mark.asyncio
-async def test_relinking_a_context_folder_moves_it_to_its_new_cloud_project(
-    config_dir: Path, tmp_path: Path
-) -> None:
-    first = (tmp_path / "first").resolve()
-    second = (tmp_path / "second").resolve()
-    first.mkdir()
-    second.mkdir()
-    _link(config_dir, _local_link(first, "cloud-1"))
-    _link(config_dir, _local_link(second, "cloud-1"))
-    await _list()
-
-    _link(config_dir, _local_link(second, "cloud-2", "Two"))
-
-    assert [(p.root_paths, p.cloud) for p in await _list()] == [
-        ([str(first)], _backed("cloud-1")),
-        ([str(second)], _backed("cloud-2")),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_a_relinked_context_folder_leaves_a_retired_project(
-    config_dir: Path, tmp_path: Path
-) -> None:
-    first = (tmp_path / "first").resolve()
-    second = (tmp_path / "second").resolve()
-    first.mkdir()
-    second.mkdir()
-    retired = _entry("lp_1", first, cloud={"project_id": "cloud-1", "state": "retired"})
-    retired["root_paths"].append(str(second))
-    _write_store(config_dir, {"version": 1, "projects": [retired]})
-    _link(config_dir, _local_link(first, "cloud-1"))
-    _link(config_dir, _local_link(second, "cloud-2", "Two"))
-
-    assert [(p.root_paths, p.cloud) for p in await _list()] == [
-        ([str(first)], LocalProjectCloudView(project_id="cloud-1", state="retired")),
-        ([str(second)], _backed("cloud-2")),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_relinking_a_folder_to_a_backed_cloud_project_merges_its_project(
-    config_dir: Path, tmp_path: Path
-) -> None:
-    first = (tmp_path / "first").resolve()
-    second = (tmp_path / "second").resolve()
-    first.mkdir()
-    second.mkdir()
-    _link(config_dir, _local_link(first, "cloud-1"))
-    _link(config_dir, _local_link(second, "cloud-2"))
-    [kept, _] = await _list()
-
-    _link(config_dir, _local_link(second, "cloud-1"))
-
-    assert [(p.id, p.root_paths, p.cloud) for p in await _list()] == [
-        (kept.id, [str(first), str(second)], _backed("cloud-1"))
-    ]
-
-
-@pytest.mark.asyncio
-async def test_a_store_backing_a_cloud_project_twice_is_merged_into_its_first_project(
+def test_a_store_backing_a_cloud_project_twice_is_merged_into_its_first_project(
     config_dir: Path, tmp_path: Path
 ) -> None:
     root = tmp_path.resolve()
@@ -1352,7 +1147,6 @@ async def test_a_store_backing_a_cloud_project_twice_is_merged_into_its_first_pr
             ],
         },
     )
-    before = _store_file(config_dir).read_bytes()
 
     listed = LocalProjectStore(_store_file(config_dir)).list_projects()
 
@@ -1360,8 +1154,7 @@ async def test_a_store_backing_a_cloud_project_twice_is_merged_into_its_first_pr
         ("lp_first", (root / "a", root / "b")),
         ("lp_local", (root / "c",)),
     ]
-    assert _store_file(config_dir).read_bytes() == before
-    await _list()
+    # Saved by the one-time import.
     assert [entry["id"] for entry in _read_store(config_dir)["projects"]] == [
         "lp_first",
         "lp_local",
@@ -1391,7 +1184,7 @@ def test_a_worktree_session_of_a_merged_project_follows_it(
         project=PublicSessionProject(kind="local", id="lp_second"),
     )
 
-    stamps = _folder_stamps(store.list_projects(), store.project_ids(), [], [session])
+    stamps = _folder_stamps(store.list_projects(), store.project_ids(), [session])
 
     assert stamps == {"session-1": SessionProject(kind="local", id="lp_first")}
 
@@ -1413,7 +1206,6 @@ async def test_an_imported_link_without_a_name_is_named_after_its_folder(
 @pytest.mark.parametrize(
     ("folder", "cloud_id"),
     [
-        pytest.param("missing", "cloud-1", id="missing-folder"),
         pytest.param("", "cloud-1", id="disk-root"),
         pytest.param(".", " ", id="blank-cloud-id"),
     ],
@@ -1425,31 +1217,33 @@ async def test_unusable_links_are_not_imported(
     _link(config_dir, _local_link(root, cloud_id))
 
     assert await _list() == []
-    assert not _store_file(config_dir).exists()
+    assert _read_store(config_dir)["projects"] == []
 
 
-@pytest.mark.skipif(
-    os.name == "nt" or os.geteuid() == 0, reason="POSIX permissions, not as root"
-)
 @pytest.mark.asyncio
-async def test_an_unreadable_link_folder_does_not_block_the_other_links(
+async def test_a_link_to_a_missing_folder_makes_no_project(
     config_dir: Path, tmp_path: Path
 ) -> None:
-    locked = tmp_path / "locked"
-    (locked / "inner").mkdir(parents=True)
-    folder = tmp_path / "folder"
-    folder.mkdir()
-    _link(config_dir, _local_link(locked / "inner", "cloud-locked"))
-    _link(config_dir, _local_link(folder, "cloud-folder"))
-    locked.chmod(0)
-    try:
-        projects = await _list()
-    finally:
-        locked.chmod(0o700)
+    _link(config_dir, _local_link(tmp_path.resolve() / "deleted", "cloud-1"))
 
-    assert [(p.root_paths, p.cloud) for p in projects] == [
-        ([str(folder.resolve())], _backed("cloud-folder"))
-    ]
+    assert await _list() == []
+
+
+@pytest.mark.asyncio
+async def test_a_link_to_a_missing_folder_joins_its_cloud_projects_project(
+    config_dir: Path, tmp_path: Path
+) -> None:
+    root = tmp_path.resolve()
+    unmounted = root / "unmounted"
+    _link(config_dir, _local_link(unmounted, "cloud-1"))
+    _link(config_dir, _local_link(root, "cloud-1"))
+
+    [project] = await _list()
+
+    assert (project.root_paths, project.cloud) == (
+        [str(root), str(unmounted)],
+        _backed("cloud-1"),
+    )
 
 
 @pytest.mark.asyncio
@@ -1461,7 +1255,7 @@ async def test_links_never_overwrite_an_unreadable_store(
     _link(config_dir, _local_link(tmp_path))
     captured: list[str] = []
     monkeypatch.setattr(
-        local_projects_controller_module,
+        local_projects_module,
         "capture_sentry_exception",
         lambda exc, **_: captured.append(str(exc)),
     )
@@ -1492,11 +1286,12 @@ async def test_a_link_another_server_imported_first_is_not_imported_again(
     theirs = _entry(
         "lp_theirs", root, cloud={"project_id": "cloud-1", "state": "backed"}
     )
+    imported = {"version": 1, "projects": [theirs], "links_imported": True}
     real_lock = local_projects_module.exclusive_file_lock
 
     @contextmanager
     def lock_after_their_import(path: Path) -> Iterator[None]:
-        _write_store(config_dir, {"version": 1, "projects": [theirs]})
+        _write_store(config_dir, imported)
         with real_lock(path):
             yield
 
@@ -1505,27 +1300,27 @@ async def test_a_link_another_server_imported_first_is_not_imported_again(
     )
 
     assert [p.id for p in await _list()] == ["lp_theirs"]
-    assert _read_store(config_dir)["projects"] == [theirs]
+    assert _read_store(config_dir) == imported
 
 
 @pytest.mark.asyncio
 async def test_list_still_answers_when_links_cannot_be_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    config_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    created = await _mutate("projects/create", {"rootPath": str(tmp_path)})
+    _write_store(config_dir, {"version": 1, "projects": [_entry("lp_1", tmp_path)]})
 
-    def symlink_loop(_: VibeProjectsStore) -> tuple[list[ProjectLink], bool]:
+    def symlink_loop(_: LegacyProjectLinks) -> list[ProjectLink]:
         raise RuntimeError("Symlink loop")
 
     captured: list[str] = []
-    monkeypatch.setattr(VibeProjectsStore, "read_project_links", symlink_loop)
+    monkeypatch.setattr(LegacyProjectLinks, "read", symlink_loop)
     monkeypatch.setattr(
-        local_projects_controller_module,
+        local_projects_module,
         "capture_sentry_exception",
         lambda exc, **_: captured.append(str(exc)),
     )
 
-    assert await _list() == [created]
+    assert [project.id for project in await _list()] == ["lp_1"]
     assert captured == ["Symlink loop"]
 
 
@@ -1560,6 +1355,7 @@ def test_set_cloud_never_backs_a_cloud_project_twice(
                 _entry("lp_1", tmp_path / "a", cloud=backed),
                 _entry("lp_2", tmp_path / "b"),
             ],
+            "links_imported": True,
         },
     )
     before = _store_file(config_dir).read_bytes()
@@ -1592,7 +1388,6 @@ async def test_set_cloud_keeps_the_account_that_made_the_backing(
         "projects/setCloud",
         {"id": created.id, "cloudProjectId": "cloud-1", "owner": owner},
     )
-    _link(config_dir, _local_link(tmp_path, "cloud-1"))
 
     expected = LocalProjectCloudView(
         project_id="cloud-1",
@@ -1659,7 +1454,12 @@ def test_set_cloud_never_takes_a_backed_project_from_its_cloud_project(
 ) -> None:
     backed = {"project_id": "cloud-1", "state": "backed", "owner": _STORED_OWNER}
     _write_store(
-        config_dir, {"version": 1, "projects": [_entry("lp_1", tmp_path, cloud=backed)]}
+        config_dir,
+        {
+            "version": 1,
+            "projects": [_entry("lp_1", tmp_path, cloud=backed)],
+            "links_imported": True,
+        },
     )
     before = _store_file(config_dir).read_bytes()
     store = LocalProjectStore(_store_file(config_dir))
@@ -1691,7 +1491,7 @@ def test_set_cloud_on_an_unknown_project_is_not_found(config_dir: Path) -> None:
 
     with pytest.raises(LocalProjectNotFound):
         store.set_cloud("lp_missing", CloudBacking(project_id="c", state="backed"))
-    assert not _store_file(config_dir).exists()
+    assert store.list_projects() == []
 
 
 def _link_params(root: Path, cloud_id: str = "cloud-1") -> dict[str, Any]:
@@ -1716,28 +1516,6 @@ async def test_link_keeps_the_account_that_links_the_folder(
         ),
     )
     assert _read_store(config_dir)["projects"][0]["cloud"]["owner"] == _STORED_OWNER
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("cloud_id", [None, "cloud-1", "cloud-other"])
-async def test_link_purges_a_project_an_older_server_hid_on_the_folder(
-    config_dir: Path, tmp_path: Path, cloud_id: str | None
-) -> None:
-    root = tmp_path.resolve()
-    cloud = (
-        {}
-        if cloud_id is None
-        else {"cloud": {"project_id": cloud_id, "state": "backed"}}
-    )
-    _write_store(
-        config_dir, {"version": 1, "projects": [_hidden("lp_removed", root, **cloud)]}
-    )
-
-    linked = await _mutate("projects/link", _link_params(root))
-
-    assert linked.id != "lp_removed"
-    assert (linked.root_paths, linked.cloud) == ([str(root)], _backed("cloud-1"))
-    assert [project.id for project in await _list()] == [linked.id]
 
 
 @pytest.mark.asyncio
@@ -1819,9 +1597,13 @@ async def test_link_keeps_a_folder_already_backed_by_the_cloud_project(
     root = tmp_path.resolve()
     cloud = {"project_id": "cloud-1", "state": "backed"}
     _write_store(
-        config_dir, {"version": 1, "projects": [_entry("lp_1", root, cloud=cloud)]}
+        config_dir,
+        {
+            "version": 1,
+            "links_imported": True,
+            "projects": [_entry("lp_1", root, cloud=cloud)],
+        },
     )
-    _link(config_dir, _local_link(root, "cloud-1"))
     before = _store_file(config_dir).read_bytes()
 
     linked = await _mutate("projects/link", _link_params(root))
@@ -1841,9 +1623,13 @@ async def test_link_refuses_a_folder_another_cloud_project_backs(
     root = tmp_path.resolve()
     cloud = {"project_id": "cloud-other", "state": "backed"}
     _write_store(
-        config_dir, {"version": 1, "projects": [_entry("lp_1", root, cloud=cloud)]}
+        config_dir,
+        {
+            "version": 1,
+            "links_imported": True,
+            "projects": [_entry("lp_1", root, cloud=cloud)],
+        },
     )
-    _link(config_dir, _local_link(root, "cloud-other"))
     before = _store_file(config_dir).read_bytes()
 
     code = await _failure("projects/link", _link_params(root))
@@ -1877,7 +1663,6 @@ async def test_link_adds_a_second_folder_to_the_cloud_projects_local_project(
     second.mkdir()
     _write_store(config_dir, {"version": 1, "projects": [_entry("lp_2", second)]})
     existing = await _mutate("projects/link", _link_params(first))
-    _link(config_dir, _local_link(first, "cloud-1", "Team project"))
     await _mutate("projects/rename", {"id": existing.id, "name": "Renamed"})
 
     linked = await _mutate("projects/link", _link_params(second))
@@ -1894,23 +1679,11 @@ async def test_link_adds_a_second_folder_to_the_cloud_projects_local_project(
 
 
 @pytest.mark.asyncio
-async def test_a_linked_project_is_kept_once_its_folder_link_is_saved(
-    config_dir: Path, tmp_path: Path
-) -> None:
-    root = tmp_path.resolve()
-    linked = await _mutate("projects/link", _link_params(root))
-
-    _link(config_dir, _local_link(root, "cloud-1", "Team project"))
-
-    assert await _list() == [linked]
-
-
-@pytest.mark.asyncio
 async def test_link_rejects_a_path_that_is_not_a_folder(config_dir: Path) -> None:
     code = await _failure("projects/link", _link_params(Path("/no/such/folder")))
 
     assert code is ProtocolErrorCode.INVALID_PARAMS
-    assert not _store_file(config_dir).exists()
+    assert await _list() == []
 
 
 @pytest.mark.asyncio
@@ -1959,7 +1732,11 @@ async def test_retiring_a_cloud_project_nothing_backs_writes_nothing(
     retired = {"project_id": "cloud-gone", "state": "retired"}
     _write_store(
         config_dir,
-        {"version": 1, "projects": [_entry("lp_1", tmp_path, cloud=retired)]},
+        {
+            "version": 1,
+            "links_imported": True,
+            "projects": [_entry("lp_1", tmp_path, cloud=retired)],
+        },
     )
     before = _store_file(config_dir).read_bytes()
 
@@ -1969,43 +1746,30 @@ async def test_retiring_a_cloud_project_nothing_backs_writes_nothing(
 
 
 @pytest.mark.asyncio
-async def test_a_retired_backing_is_not_imported_again_from_its_link(
-    config_dir: Path, tmp_path: Path
-) -> None:
-    _link(config_dir, _local_link(tmp_path, "cloud-gone"))
-    [imported] = await _list()
-
-    await _handler().dispatch("projects/retireCloud", {"cloudProjectId": "cloud-gone"})
-
-    assert [(p.id, p.cloud) for p in await _list()] == [
-        (imported.id, LocalProjectCloudView(project_id="cloud-gone", state="retired"))
-    ]
-
-
-@pytest.mark.asyncio
 async def test_a_folder_linked_to_a_retired_cloud_project_is_not_imported(
     config_dir: Path, tmp_path: Path
 ) -> None:
-    first = tmp_path / "first"
-    later = tmp_path / "later"
+    first = tmp_path.resolve() / "first"
+    later = tmp_path.resolve() / "later"
     first.mkdir()
+    later.mkdir()
+    retired = {"project_id": "cloud-gone", "state": "retired"}
+    _write_store(
+        config_dir, {"version": 1, "projects": [_entry("lp_1", first, cloud=retired)]}
+    )
     _link(config_dir, _local_link(first, "cloud-gone"))
     _link(config_dir, _local_link(later, "cloud-gone"))
-    await _list()
-    await _handler().dispatch("projects/retireCloud", {"cloudProjectId": "cloud-gone"})
-    later.mkdir()
 
-    projects = await _list()
-
-    assert [(p.root_paths, p.cloud) for p in projects] == [
+    assert [(p.id, p.root_paths, p.cloud) for p in await _list()] == [
         (
-            [str(first.resolve())],
+            "lp_1",
+            [str(first)],
             LocalProjectCloudView(project_id="cloud-gone", state="retired"),
         )
     ]
 
 
-def test_session_project_resolves_ids_like_the_runner(tmp_path: Path) -> None:
+def test_stamped_project_resolves_stamps_like_the_runner(tmp_path: Path) -> None:
     def project(project_id: str, cloud: CloudBacking | None) -> LocalProject:
         return LocalProject(
             id=project_id,
@@ -2016,21 +1780,16 @@ def test_session_project_resolves_ids_like_the_runner(tmp_path: Path) -> None:
             cloud=cloud,
         )
 
-    projects = [
-        project("lp_backed", CloudBacking(project_id="cloud-1", state="backed")),
-        project("lp_requested", CloudBacking(project_id="cloud-2", state="requested")),
-    ]
+    backed = project("lp_backed", CloudBacking(project_id="cloud-1", state="backed"))
+    requested = project(
+        "lp_requested", CloudBacking(project_id="cloud-2", state="requested")
+    )
+    projects = [backed, requested]
 
-    assert session_project(projects, "cloud-1") == SessionProject(
-        kind="local", id="lp_backed"
-    )
-    assert session_project(projects, "lp_backed") == SessionProject(
-        kind="local", id="lp_backed"
-    )
-    assert session_project(projects, "lp_requested") == SessionProject(
-        kind="local", id="lp_requested"
-    )
-    # Not backed yet, the project does not go by its cloud id.
-    assert session_project(projects, "cloud-2") == SessionProject(
-        kind="cloud", id="cloud-2"
-    )
+    assert stamped_project(projects, "local", "lp_backed") == backed
+    assert stamped_project(projects, "local", "lp_requested") == requested
+    # A local stamp holds a store id, never a cloud one.
+    assert stamped_project(projects, "local", "cloud-1") is None
+    assert stamped_project(projects, "cloud", "cloud-1") == backed
+    # Not backed yet, the project does not claim its cloud project's sessions.
+    assert stamped_project(projects, "cloud", "cloud-2") is None

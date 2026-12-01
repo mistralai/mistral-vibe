@@ -36,7 +36,7 @@ impl<'a> ExpansionView<'a> {
     ) -> Self {
         let group = entry.group.as_ref();
         Self {
-            entry: expanded.contains(entry.id),
+            entry: entry.is_open(expanded),
             group: group.is_some_and(|group| expanded.contains(&group.key)),
             raw,
             details: details.map(|details| DetailsView {

@@ -66,6 +66,10 @@ class LocalChildSessionBinding(ResolvedChildSessionBinding):
     core_config: RustHarnessConfig
     adapter_config: LocalRuntimeAdapterConfig
     integrations_enabled: bool
+    # Whether the child takes its parent's tool groups, and so the tools a
+    # Session API client declared on its root. A declared agent type has its
+    # own tools only.
+    inherits_tool_groups: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -303,6 +307,7 @@ def _declared_binding(
         core_config=child_config,
         adapter_config=child_adapter,
         integrations_enabled=False,
+        inherits_tool_groups=False,
     )
 
 
@@ -379,7 +384,6 @@ class _CompletionOverlay(TypedDict, total=False):
     extra_headers: dict[str, str]
     project_id: str
     region: str
-    title_provider: LocalProviderRoute | None
     classifier_provider: LocalProviderRoute | None
 
 
@@ -403,8 +407,8 @@ def _completion_overlay(
     if _compacts_on_route(adapter, completion):
         overlay["compaction_model"] = completion.model
     if (provider := completion.provider) is not None:
-        # Titles and the classify gate run on models the session's provider
-        # serves, so one without its own route stays on that destination.
+        # The classify gate runs on a model the session's provider serves, so
+        # without its own route it stays on that destination.
         session = _destination(adapter)
         overlay.update({
             "provider": provider.provider,
@@ -418,7 +422,6 @@ def _completion_overlay(
             "extra_headers": dict(provider.extra_headers),
             "project_id": provider.project_id,
             "region": provider.region,
-            "title_provider": adapter.title_provider or session,
             "classifier_provider": adapter.classifier_provider or session,
         })
     return overlay
@@ -762,17 +765,16 @@ def _integration_authority(
         })
 
     allowed_connector_ids: list[str] = []
-    if connector_catalog is None and connector_selection is None:
+    require_comparable_connector_authority(
+        connector_catalog, connector_selection, connector_gateway_authority_digest
+    )
+    if (
+        connector_catalog is None
+        or connector_selection is None
+        or connector_gateway_authority_digest is None
+    ):
         connector_policy_digest = None
     else:
-        if (
-            connector_catalog is None
-            or connector_selection is None
-            or connector_gateway_authority_digest is None
-        ):
-            raise ValueError(
-                "connector authority is not comparable for subagent policy resolution"
-            )
         settings = {item.alias: item for item in connector_selection.connector_settings}
         if connector_selection.enable_connectors:
             allowed_connector_ids = sorted(
@@ -797,6 +799,24 @@ def _integration_authority(
         "allowed_connector_ids": cast(JsonValue, allowed_connector_ids),
         "connector_policy_digest": connector_policy_digest,
     }
+
+
+def require_comparable_connector_authority(
+    connector_catalog: ResolvedConnectorCatalog | None,
+    connector_selection: ResolvedConnectorSelection | None,
+    connector_gateway_authority_digest: str | None,
+) -> None:
+    """Connectors are compared under a subagent ceiling only with a catalog, a selection and a digest."""
+    if connector_catalog is None and connector_selection is None:
+        return
+    if (
+        connector_catalog is None
+        or connector_selection is None
+        or connector_gateway_authority_digest is None
+    ):
+        raise ValueError(
+            "connector authority is not comparable for subagent policy resolution"
+        )
 
 
 def connector_policy_digest_of(
@@ -875,6 +895,7 @@ __all__ = [
     "ResolvedSubagentConfiguration",
     "child_config",
     "connector_policy_digest_of",
+    "require_comparable_connector_authority",
     "resolve_declared_agent_types",
     "resolve_subagent_configuration",
 ]

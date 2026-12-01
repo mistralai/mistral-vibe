@@ -15,13 +15,13 @@ static CLIENT_TERMTYPE: Mutex<Option<String>> = Mutex::new(None);
 
 /// Stdout of `tmux <args>`; `None` when tmux is missing or fails.
 pub fn run(args: &[&str]) -> Option<String> {
-    let child = crate::job_control::spawn(
-        Command::new("tmux")
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null()),
-    );
+    let mut cmd = Command::new("tmux");
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    crate::child_env::strip_std_command(&mut cmd);
+    let child = crate::job_control::spawn(&mut cmd);
     let output = child.ok()?.wait_with_output().ok()?;
     output
         .status

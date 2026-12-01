@@ -3,11 +3,10 @@
 
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
-use ratatui::widgets::{Block, Borders, Clear};
 use ratatui::Frame;
 
-use super::hint_line;
-use super::{list_cursor, theme};
+use super::theme::on_bg;
+use super::{hint_line, list_cursor, popup_box};
 use crate::app::App;
 use crate::hints::{self, action, key, Hint};
 use crate::log_level_picker::{draft_chain, options, BADGE_CONFIG, BADGE_SESSION};
@@ -28,33 +27,12 @@ fn draw_box(app: &mut App, f: &mut Frame, area: Rect) {
     if area.height < box_height() + hint_line::extra(HINTS, area.width) {
         return;
     }
-    f.render_widget(Clear, area);
-    f.buffer_mut()
-        .set_style(area, Style::default().bg(theme::background()));
-    let border = theme::border_style().bg(theme::background());
-    f.render_widget(
-        Block::default().borders(Borders::ALL).border_style(border),
-        area,
-    );
-
+    popup_box::frame(f, area, on_bg::border());
+    popup_box::title(f, area, "Log Level");
     let (bx, by) = (area.x, area.y);
-    f.buffer_mut().set_string(
-        bx + 2,
-        by + 1,
-        "Log Level",
-        Style::default()
-            .fg(theme::primary())
-            .bg(theme::background())
-            .add_modifier(Modifier::BOLD),
-    );
-
     let chain = draft_chain(app);
-    f.buffer_mut().set_string(
-        bx + 2,
-        by + 2,
-        subtitle(&chain),
-        theme::muted_style().bg(theme::background()),
-    );
+    f.buffer_mut()
+        .set_string(bx + 2, by + 2, subtitle(&chain), on_bg::muted());
 
     let rows = options().len() as u16;
     let list_area = Rect::new(bx + 1, by + 4, area.width.saturating_sub(2), rows);
@@ -94,14 +72,9 @@ fn draw_row(
     let mut badges = Vec::new();
     let x = area.x + 3;
     let highlighted = crate::log_level_picker::selected_level(app) == level;
-    if highlighted {
-        list_cursor::paint(f, Rect::new(x, y, area.width.saturating_sub(6), 1));
-    }
-    let (base, _) = list_cursor::styles(highlighted);
+    let row = Rect::new(x, y, area.width.saturating_sub(6), 1);
     let current = chain.effective == level;
-    let marker_style = list_cursor::marker_style(base, current);
-    f.buffer_mut()
-        .set_string(x, y, list_cursor::marker(current), marker_style);
+    let (base, _, _) = list_cursor::marked_row(f, row, highlighted, current);
     f.buffer_mut()
         .set_string(x + 2, y, format!("{level:<10}"), base);
 

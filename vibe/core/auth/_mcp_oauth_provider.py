@@ -201,9 +201,22 @@ class RefreshAwareOAuthClientProvider(OAuthClientProvider):
             return await super()._handle_refresh_response(response)
         reason, is_invalid_grant = await _classify_refresh_error(response)
         if is_invalid_grant:
+            failed = self.context.current_tokens
+            stored = await self._storage.get_tokens()
+            if (
+                stored is not None
+                and failed is not None
+                and stored.refresh_token != failed.refresh_token
+            ):
+                # Another Vibe process rotated the refresh token first.
+                self.context.current_tokens = stored
+                self.context.token_expiry_time = self._storage.token_expiry_time
+                return True
             self.context.clear_tokens()
-            await self._storage.delete_tokens()
-            await self._storage.delete_client_info()
+            # An empty read may be another process mid-write (macOS deletes then adds).
+            # client_info is the client registration every Vibe process shares.
+            if stored is not None:
+                await self._storage.delete_tokens()
             raise MCPOAuthInvalidGrant(server_alias=self._server_alias, reason=reason)
         raise MCPOAuthTransientRefreshError(
             server_alias=self._server_alias, reason=reason

@@ -26,7 +26,7 @@ pub(super) fn lines(
         ),
         ReviewKind::Delete => (
             "Delete archived sessions",
-            "Deleting removes each session's history for good. Worktrees no other session uses are removed; uncommitted work is saved to a git ref.",
+            "Deleting removes each session's history for good. Worktrees no active session uses are removed; uncommitted work is saved to a git ref.",
         ),
         ReviewKind::Cleanup => (
             "Clean up leftovers",
@@ -67,6 +67,9 @@ fn session_lines(app: &App, all: &[Row], now: u64, title_width: usize) -> Vec<Li
         })
         .collect()
 }
+
+/// The tag of a folder the server could not check: offered unchecked, out of the suggestion.
+const UNVERIFIED: &str = "too large to check";
 
 /// The leftover worktrees, then the other folders, each under its own heading.
 fn leftover_lines(app: &App, snapshot: &StorageSnapshot, width: usize) -> Vec<Line> {
@@ -122,6 +125,13 @@ fn leftover(item: &leftovers::Item, selected: bool, highlighted: bool, width: us
         let name = crate::utils::text::ellipsize(&name, 34);
         runs.push((format!("{}  ", padded(&name, 34)), base));
         room = room.saturating_sub(36);
+    }
+    if item.unverified {
+        runs.push((
+            format!("{UNVERIFIED}  "),
+            base.fg(super::theme::text_warning()),
+        ));
+        room = room.saturating_sub(UNVERIFIED.len() + 2);
     }
     runs.push((tail(&item.path, room), dim));
     runs

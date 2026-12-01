@@ -4,16 +4,20 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::pty::{openpty, pipe, pipe_blocking, tail, Exit};
 use super::supervisor::{Event, CLI_BIN_ENV, CONTROL_FD_ENV, EVENT_FD_ENV};
+use crate::common::self_exec::self_command;
 
 pub const CTRL_D: &[u8] = b"\x04";
 pub const CTRL_Z: &[u8] = b"\x1a";
+pub const CTRL_G: &[u8] = b"\x07";
 pub const SUSPEND_HINT: &[u8] = b"Mistral Vibe has been suspended";
+const DA1: &[u8] = b"\x1b[c";
+const DA1_REPLY: &[u8] = b"\x1b[?62;22c";
 /// The e2e harness's frozen `now` (config.py REPLAY_NOW_MS).
 const REPLAY_NOW_MS: &str = "1_789_030_845_000";
 
@@ -22,6 +26,9 @@ pub struct Session {
     cli_pid: i32,
     backend: i32,
     master: Option<File>,
+    /// DA1 queries answered so far; held ones wait for the test.
+    da1_answered: usize,
+    hold_da1: bool,
     events: File,
     unread: Vec<u8>,
     control: std::os::fd::OwnedFd,
@@ -43,7 +50,7 @@ impl Session {
         let (events, event_w) = pipe();
         let (control_r, control) = pipe_blocking();
         let (master, slave) = openpty();
-        let mut command = Command::new(std::env::current_exe().expect("test executable"));
+        let mut command = self_command("suspend_lifecycle::helper_session_supervisor");
         command
             .current_dir(home.path())
             .env("VIBE_HOME", home.path())
@@ -57,6 +64,7 @@ impl Session {
             .env("VIBE_REPLAY_FIXTURE", &fixture)
             .env("VIBE_REPLAY_BIN", &wrapper)
             .env("VIBE_REPLAY_REQUEST_LOG", &requests_path)
+            .env("VISUAL", &home_paths.editor)
             .env(CLI_BIN_ENV, env!("CARGO_BIN_EXE_vibe-rs"))
             .env(EVENT_FD_ENV, event_w.as_raw_fd().to_string())
             .env(CONTROL_FD_ENV, control_r.as_raw_fd().to_string())
@@ -65,12 +73,9 @@ impl Session {
             .env_remove("VIBE_APP_SERVER_CWD")
             .env_remove("NO_COLOR")
             .env_remove("SENTRY_DSN")
-            .args([
-                "--ignored",
-                "--exact",
-                "suspend_lifecycle::helper_session_supervisor",
-                "--nocapture",
-            ])
+            .env_remove("TMUX")
+            .env_remove("STY")
+            .env_remove("ZELLIJ")
             .stdin(Stdio::from(slave.try_clone().expect("clone stdin")))
             .stdout(Stdio::from(slave.try_clone().expect("clone stdout")))
             .stderr(Stdio::from(slave));
@@ -92,6 +97,8 @@ impl Session {
             cli_pid: 0,
             backend: 0,
             master: Some(master),
+            da1_answered: 0,
+            hold_da1: false,
             events,
             unread: Vec::new(),
             control,
@@ -117,15 +124,15 @@ impl Session {
         session
     }
 
-    /// Wait until the handshake completed and a session exists, so a quit
-    /// actually sends `session/stop`.
+    /// Wait for `vibe.startup`, sent only once the loop holds the session id, so a quit sends `session/stop`.
     pub fn wait_session_started(&mut self) {
+        let needle = format!("\"{}\"", vibe_rs::telemetry::event::STARTUP);
         let deadline = Instant::now() + Duration::from_secs(30);
-        while !self.requests().contains("session/start") {
+        while !self.requests().contains(&needle) {
             self.drain();
             assert!(
                 Instant::now() < deadline,
-                "handshake never completed; output tail: {:?}",
+                "vibe.startup never sent (session id not held); output tail: {:?}",
                 tail(&self.output)
             );
             thread::sleep(Duration::from_millis(10));
@@ -155,6 +162,50 @@ impl Session {
             );
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Stop answering DA1 queries; returns where the output stands.
+    pub fn hold_da1(&mut self) -> usize {
+        let start = self.mark();
+        self.hold_da1 = true;
+        start
+    }
+
+    /// Where the output stands.
+    pub fn mark(&mut self) -> usize {
+        self.drain();
+        self.output.len()
+    }
+
+    /// Wait for `needle` printed after `start`.
+    pub fn wait_output_since(&mut self, start: usize, needle: &[u8]) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self.output[start..]
+            .windows(needle.len())
+            .any(|w| w == needle)
+        {
+            self.drain();
+            assert!(
+                Instant::now() < deadline,
+                "never saw {:?}; output tail: {:?}",
+                String::from_utf8_lossy(needle),
+                tail(&self.output)
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub fn answer_da1(&mut self) {
+        self.send(DA1_REPLY);
+    }
+
+    /// Where `needle` first appears after `start`, panicking when it never did.
+    pub fn position_since(&mut self, start: usize, needle: &[u8]) -> usize {
+        self.drain();
+        self.output[start..]
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .unwrap_or_else(|| panic!("never saw {:?}", String::from_utf8_lossy(needle)))
     }
 
     /// Wait for the supervisor's report that the CLI actually stopped.
@@ -202,8 +253,9 @@ impl Session {
     pub fn quit_and_exit(&mut self, what: &str) -> Exit {
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
+            let start = self.mark();
             self.send(CTRL_D);
-            self.wait_output(b"to quit");
+            self.wait_output_since(start, b"Ctrl+D");
             self.send(CTRL_D);
             let window = Instant::now() + Duration::from_secs(3);
             while let Some(event) =
@@ -221,6 +273,7 @@ impl Session {
     fn peek_event(&mut self, timeout: Duration) -> Option<Event> {
         let deadline = Instant::now() + timeout;
         loop {
+            self.drain();
             if let Some(event) = Event::decode(&mut self.unread) {
                 return Some(event);
             }
@@ -307,6 +360,16 @@ impl Session {
                 "unexpected terminal output flood"
             );
         }
+        // Answer DA1 like a real terminal, so the CLI's startup probe succeeds.
+        let queries = self.output.windows(DA1.len()).filter(|w| *w == DA1).count();
+        if self.hold_da1 || queries == self.da1_answered {
+            return;
+        }
+        let master = self.master.as_mut().expect("pty master");
+        for _ in self.da1_answered..queries {
+            master.write_all(DA1_REPLY).expect("answer DA1");
+        }
+        self.da1_answered = queries;
     }
 }
 

@@ -53,53 +53,22 @@ fn at(position: u16) -> Option<Pin> {
 }
 
 #[test]
-fn nothing_pins_while_the_prompt_text_is_still_in_view() {
-    assert_eq!(at(0), None);
-    assert_eq!(at(TOP + 2), None);
-}
-
-#[test]
-fn the_prompt_pins_once_its_text_scrolls_above_the_viewport() {
-    assert_eq!(
-        at(TOP + 3),
-        Some(Pin {
-            index: 0,
+fn the_prompt_pins_once_its_text_scrolls_above_the_viewport_until_the_next_section() {
+    for (case, position, want) in [
+        ("top of the transcript", 0, None),
+        ("text still in view", TOP + 2, None),
+        ("text scrolled above", TOP + 3, Some((0, None))),
+        ("next prompt entering", TOP + 30, Some((0, Some(10)))),
+        ("next prompt nearly in", TOP + 39, Some((0, Some(1)))),
+        ("next section at the top", TOP + 43, Some((2, None))),
+    ] {
+        let want = want.map(|(index, next)| Pin {
+            index,
             steer: None,
-            next: None
-        })
-    );
-}
-
-#[test]
-fn the_next_prompt_entering_the_viewport_pushes_the_pinned_one() {
-    assert_eq!(
-        at(TOP + 30),
-        Some(Pin {
-            index: 0,
-            steer: None,
-            next: Some(10)
-        })
-    );
-    assert_eq!(
-        at(TOP + 39),
-        Some(Pin {
-            index: 0,
-            steer: None,
-            next: Some(1)
-        })
-    );
-}
-
-#[test]
-fn the_pin_switches_to_the_section_at_the_viewport_top() {
-    assert_eq!(
-        at(TOP + 43),
-        Some(Pin {
-            index: 2,
-            steer: None,
-            next: None
-        })
-    );
+            next,
+        });
+        assert_eq!(at(position), want, "{case}");
+    }
 }
 
 #[test]

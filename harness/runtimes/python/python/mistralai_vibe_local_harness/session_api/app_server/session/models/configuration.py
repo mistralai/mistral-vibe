@@ -9,6 +9,7 @@ from urllib.parse import quote
 from uuid import UUID
 
 from pydantic import (
+    AfterValidator,
     ConfigDict,
     Field,
     JsonValue,
@@ -26,6 +27,7 @@ from ....session_values import (
     INSTRUCTIONS_CONTENT_PATTERN,
     INSTRUCTIONS_KEY_MAX_LENGTH,
     INSTRUCTIONS_KEY_PATTERN,
+    reject_core_instructions_key,
 )
 from .base import JsonSchema, SessionModel
 from .common import AbsolutePath
@@ -36,8 +38,12 @@ type InstructionsKey = Annotated[
         min_length=1,
         max_length=INSTRUCTIONS_KEY_MAX_LENGTH,
         pattern=INSTRUCTIONS_KEY_PATTERN,
-        description="1 to 128 letters, digits, `.`, `_`, `:` or `-`.",
+        description=(
+            "1 to 128 letters, digits, `.`, `_`, `:` or `-`, not starting with `core.` or "
+            "`core:` in any letter case."
+        ),
     ),
+    AfterValidator(reject_core_instructions_key),
 ]
 type InstructionsContent = Annotated[
     str, Field(pattern=INSTRUCTIONS_CONTENT_PATTERN, description="Text that is not blank.")
@@ -130,6 +136,18 @@ class BuiltinsConfig(SessionModel):
             "Session start when the Host cannot honor it."
         ),
     )
+    # Experimental; omitted while off, so such a configuration reads the same to a Runtime
+    # that predates it.
+    wake_idle_on_commands: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        json_schema_extra=EXPERIMENTAL,
+        description=(
+            "Experimental: input from work the agent started, a direct subagent's message "
+            "or result or a background process's end, starts a Turn in the idle agent. "
+            "Off, the input waits for the agent's next Turn."
+        ),
+    )
 
     @property
     def programmatic_enabled(self) -> bool:
@@ -169,6 +187,7 @@ class SubagentBuiltinsConfig(SessionModel):
     subagents: bool | None = None
     programmatic_tool_calling: bool | ProgrammaticToolCallingConfig | None = None
     background_processes: bool | None = None
+    wake_idle_on_commands: bool | None = Field(default=None, json_schema_extra=EXPERIMENTAL)
 
     @model_validator(mode="after")
     def validate_layer(self) -> Self:
@@ -418,7 +437,12 @@ class McpHostSourceConfiguration(SessionModel):
 
 
 class McpStdioSourceConfiguration(SessionModel):
-    """Stdio MCP source that runs as a retained background process in the Session sandbox."""
+    """Stdio MCP source that runs as a retained background process in the Session sandbox.
+
+    The server starts from a clean environment (the system `PATH`, `LANG`, `HOME` and
+    `TMPDIR`), then `env`: set anything else it needs in `env`. A durable Session keeps `env`
+    in its history, so it must hold no secret.
+    """
 
     transport: Literal["stdio"] = "stdio"
     id: Annotated[str | None, Field(min_length=1)] = None
@@ -427,6 +451,7 @@ class McpStdioSourceConfiguration(SessionModel):
     command: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     args: list[str] = Field(default_factory=list)
     cwd: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] | None = None
+    env: dict[str, str] = Field(default_factory=dict, exclude_if=lambda env: not env)
     model_access: ToolModelAccess = "programmatic"
     disabled_tools: list[str] = Field(default_factory=list)
     startup_timeout_seconds: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 30.0
@@ -568,6 +593,21 @@ def calculate_skill_catalog_fingerprint(skills: Sequence[MaterializedSkillDefini
     return digest.hexdigest()
 
 
+class ExperimentalIdleStarts(SessionModel):
+    """Experimental: whether a stop holds the Turns the agents of the tree start on their own,
+    at any depth. Which inputs start such a Turn is each agent's
+    `builtins.wake_idle_on_commands`.
+
+    This model is experimental: a minor release can change it without a compatibility path.
+    """
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
+
+    # After a stop by its controller, an agent and every agent below it, idle or running,
+    # start no Turn on their own until their own controller's next input.
+    hold_after_stop: bool = False
+
+
 class SubagentPolicy(SessionModel):
     """Delegation limits for one Session tree, read from the root configuration only."""
 
@@ -575,6 +615,13 @@ class SubagentPolicy(SessionModel):
     # The deepest level that may exist below the root (depth 0); agents at it cannot spawn.
     max_depth: Annotated[int, Field(ge=1)] = DEFAULT_MAX_SUBAGENT_DEPTH
     idle_message_starts: Literal["direct_children", "none"] = "direct_children"
+    # Experimental; the Agents SDK sets it with `experimental.with_idle_starts`. Omitted while
+    # every flag is off, so such a configuration reads the same to a Runtime that predates it.
+    experimental_idle_starts: ExperimentalIdleStarts = Field(
+        default_factory=ExperimentalIdleStarts,
+        exclude_if=lambda value: value == ExperimentalIdleStarts(),
+        json_schema_extra=EXPERIMENTAL,
+    )
 
 
 class SubagentConfig(SessionModel):

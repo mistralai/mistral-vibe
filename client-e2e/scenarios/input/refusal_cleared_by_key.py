@@ -6,7 +6,7 @@ from e2e.app_server.events import assistant_msg, turn_started, user_msg
 from e2e.app_server.scenario import Timeline
 
 settle_per_key = True
-screen_contains = ("! xecho not queued",)
+screen_contains = ("! echo not queuedx",)
 screen_excludes = ("Shell commands cannot be queued",)
 timeline: Timeline = [
     "first\r",

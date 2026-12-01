@@ -373,6 +373,8 @@ class AnthropicAdapter(APIAdapter):
         "prompt-caching-2024-07-31,"
         "context-1m-2025-08-07"
     )
+    # Whether the provider takes ``thinking.block_binding`` and its beta.
+    BINDS_THINKING_BLOCKS: ClassVar[bool] = True
 
     def __init__(self) -> None:
         self._mapper = AnthropicMapper()
@@ -505,7 +507,11 @@ class AnthropicAdapter(APIAdapter):
         )
 
         beta_features = self.BETA_FEATURES
-        if _thinks(payload) and binds_thinking_blocks(model_name):
+        if (
+            self.BINDS_THINKING_BLOCKS
+            and _thinks(payload)
+            and binds_thinking_blocks(model_name)
+        ):
             payload["thinking"]["block_binding"] = dict(THINKING_BLOCK_BINDING)
             beta_features = f"{beta_features},{THINKING_BINDING_BETA}"
 

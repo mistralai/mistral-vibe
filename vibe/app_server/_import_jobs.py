@@ -10,7 +10,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from vibe.app_server._time import now_ms
-from vibe.app_server.models import ImportJob, ImportJobStatus
+from vibe.app_server.models import ImportHarnessResult, ImportJob, ImportJobStatus
 
 logger = logging.getLogger(__name__)
 
@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 class ImportJobRunner(Protocol):
     """The business importer plugged into the app-server job plumbing."""
 
-    async def run(self) -> None: ...
+    async def run(self) -> list[ImportHarnessResult]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,7 +101,7 @@ class ImportJobService:
             await self._set_status(job_id, ImportJobStatus.RUNNING, None)
         )
         try:
-            await self._runner.run()
+            results = await self._runner.run()
         except asyncio.CancelledError:
             logger.info("import_job_cancelled job_id=%s", job_id)
             raise
@@ -113,7 +113,9 @@ class ImportJobService:
         else:
             logger.info("import_job_completed job_id=%s", job_id)
             await self._report(
-                await self._set_status(job_id, ImportJobStatus.COMPLETED, None)
+                await self._set_status(
+                    job_id, ImportJobStatus.COMPLETED, None, results=results
+                )
             )
 
     async def _abandon(self, job_id: str) -> None:
@@ -127,14 +129,24 @@ class ImportJobService:
             self._publish_locked()
 
     async def _set_status(
-        self, job_id: str, status: ImportJobStatus, message: str | None
+        self,
+        job_id: str,
+        status: ImportJobStatus,
+        message: str | None,
+        *,
+        results: list[ImportHarnessResult] | None = None,
     ) -> ImportJobSnapshot | None:
         async with self._condition:
             job = self._job
             if job is None or job.id != job_id:
                 return None
             self._job = job.model_copy(
-                update={"status": status, "message": message, "updated_at": now_ms()}
+                update={
+                    "status": status,
+                    "message": message,
+                    "results": results,
+                    "updated_at": now_ms(),
+                }
             )
             self._publish_locked()
             return ImportJobSnapshot(event_id=self._event_id, job=self._job)

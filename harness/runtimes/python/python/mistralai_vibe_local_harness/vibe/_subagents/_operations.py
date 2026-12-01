@@ -17,6 +17,7 @@ from mistralai_vibe_local_harness.vibe._subagents._models import (
     DeletingIdleChild,
     DeletingRunningChild,
     IdleChild,
+    ReservedChild,
     RunningChild,
     SubagentFailure,
     SubagentModel,
@@ -116,6 +117,15 @@ def running_child_count(state: SubagentRuntimeState) -> int:
         isinstance(child.state, RunningChild | DeletingRunningChild)
         for child in state.children.values()
     )
+
+
+def is_unsettled(child: ChildSessionRecord) -> bool:
+    """Its turn is being started, runs, or runs while it is being deleted."""
+    return isinstance(child.state, ReservedChild | RunningChild | DeletingRunningChild)
+
+
+def has_unsettled_child(state: SubagentRuntimeState) -> bool:
+    return any(is_unsettled(child) for child in state.children.values())
 
 
 def child_unavailable_failure(child: ChildSessionRecord) -> SubagentFailure:

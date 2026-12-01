@@ -25,6 +25,17 @@ from mistralai_vibe_local_harness.vibe import (
 )
 
 
+def _is_turn_conflict(exc: BaseException) -> bool:
+    if isinstance(exc, HarnessTurnConflictError):
+        return True
+    # Imported on a refusal only: the Session API stays out of startup.
+    from mistralai_vibe_local_harness.session_api.app_server.session.transport import (
+        SessionTurnConflictError,
+    )
+
+    return isinstance(exc, SessionTurnConflictError)
+
+
 class DeferredConfiguration[DerivationT]:
     """Holds the one derivation a running turn is keeping the session from."""
 
@@ -92,16 +103,16 @@ class DeferredConfiguration[DerivationT]:
                 self._parked = True
                 return False
             await (push or self._push)(derivation)
-        except HarnessTurnConflictError:
-            self._parked = True
-            return False
         except HarnessConfigurationRejectedError:
             # Dropped, not parked: Core refuses the same configuration until
             # the context changes, so a parked one fails every boundary after
             # this and no queued turn ever starts. Core keeps what it runs, and
             # the caller hears why.
             raise
-        except BaseException:
+        except BaseException as exc:
+            if _is_turn_conflict(exc):
+                self._parked = True
+                return False
             # Parked until it is actually running. One caller is the event pump,
             # whose task is cancelled when the session's stream ends, and a
             # cancellation between clearing the flag and pushing would otherwise
@@ -137,8 +148,10 @@ class DeferredConfiguration[DerivationT]:
                 return False
             try:
                 await (push or self._push)(derivation)
-            except HarnessTurnConflictError:
-                return False
+            except Exception as exc:
+                if _is_turn_conflict(exc):
+                    return False
+                raise
             # Core runs it either way; a config not installed stays parked so
             # the next boundary pushes what the session's config holds.
             try:

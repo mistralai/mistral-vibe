@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
-use vibe_rs::cli::{HeadlessOptions, HeadlessSession, OutputFormat};
+use vibe_rs::cli::{HeadlessOptions, OutputFormat};
 use vibe_rs::headless::{agent_config, build_disabled_tools, open_failure, turn_id_from};
 use vibe_rs::headless_output::{denied_tool_warning, last_assistant_text, turn_entries, Output};
 use vibe_rs::headless_prompt::{parse_piped_prompt, PipedPrompt, MAX_STDIN_PROMPT_BYTES};
@@ -11,6 +11,8 @@ use vibe_rs::headless_trust::warning_from;
 use vibe_rs::run_export::{RunOutcome, RunWarning};
 use vibe_rs::server::{AgentConfig, PublicTurn, RpcError};
 use vibe_rs::utils::paths::user_home_from;
+
+use crate::common::self_exec::headless_options;
 
 #[test]
 fn disabled_tools_appends_ask_user_question_and_cron() {
@@ -303,15 +305,22 @@ fn last_assistant_text_keeps_an_interrupted_partial_answer() {
 }
 
 #[test]
-fn last_assistant_text_skips_user_messages() {
-    let history = serde_json::json!([
-        {
-            "type": "message",
-            "role": "user",
-            "content": [{"type": "text", "text": "hello"}]
-        }
-    ]);
-    assert!(last_assistant_text(&history).is_none());
+fn last_assistant_text_is_none_without_a_non_empty_assistant_message() {
+    let message = |role: &str, text: &str| {
+        serde_json::json!([
+            {"type": "message", "role": role, "content": [{"type": "text", "text": text}]}
+        ])
+    };
+    for (case, history) in [
+        ("user message", message("user", "hello")),
+        ("empty assistant text", message("assistant", "")),
+        (
+            "non-message entry",
+            serde_json::json!([{"type": "effect", "generationStatus": "completed"}]),
+        ),
+    ] {
+        assert!(last_assistant_text(&history).is_none(), "{case}");
+    }
 }
 
 #[test]
@@ -348,26 +357,6 @@ fn a_resumed_run_answers_only_with_its_own_turn() {
         last_assistant_text(&turn_entries(&history, Some("earlier"))).as_deref(),
         Some("Looked it up.")
     );
-}
-
-#[test]
-fn last_assistant_text_empty_string_is_none() {
-    let history = serde_json::json!([
-        {
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "text", "text": ""}]
-        }
-    ]);
-    assert!(last_assistant_text(&history).is_none());
-}
-
-#[test]
-fn last_assistant_text_skips_non_message_entries() {
-    let history = serde_json::json!([
-        {"type": "effect", "generationStatus": "completed"}
-    ]);
-    assert!(last_assistant_text(&history).is_none());
 }
 
 #[test]
@@ -478,25 +467,11 @@ fn piped_prompt_empty_or_whitespace_is_no_prompt() {
 fn headless_options_with_budgets() -> HeadlessOptions {
     HeadlessOptions {
         prompt: "hi".into(),
-        session: HeadlessSession::New,
         output: OutputFormat::Text,
         max_turns: Some(5),
         max_price: Some(1.5),
         max_tokens: Some(10000),
-        time_limit: None,
-        output_dir: None,
-        system_prompt: None,
-        model: None,
-        thinking: None,
-        agent: None,
-        approval_policy: None,
-        auto_approve: false,
-        enabled_tools: vec![],
-        disabled_tools: vec![],
-        trust: false,
-        add_dir: vec![],
-        worktree: None,
-        agent_socket: None,
+        ..headless_options()
     }
 }
 

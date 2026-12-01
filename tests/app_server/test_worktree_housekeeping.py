@@ -176,3 +176,107 @@ async def test_a_cancelled_prune_leaves_the_others_waiting_with_it_answered() ->
     assert await asyncio.wait_for(kept, 10) == 2
     assert runs == [1, 3]
     worker.close_now()
+
+
+@pytest.mark.asyncio
+async def test_startup_sweep_is_deferred_and_runs_after_delay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sweeps: list[dict[str, Any]] = []
+    worker = FakeBackgroundWorker(**{
+        _JOBS: {"worktrees.sweep": Job(sweeps.append, inline=True)}
+    })
+    monkeypatch.setattr(
+        "vibe.app_server._worktree_housekeeping.has_managed_worktrees", lambda: True
+    )
+    housekeeping = WorktreeHousekeeping(worker)
+
+    housekeeping.schedule_startup_sweep(delay_s=0.06)
+    await asyncio.sleep(0.02)
+    assert sweeps == []
+
+    async with asyncio.timeout(2.0):
+        while not sweeps:
+            await asyncio.sleep(0.01)
+
+    assert len(sweeps) == 1
+    await housekeeping.close()
+    worker.close_now()
+
+
+@pytest.mark.asyncio
+async def test_startup_sweep_is_cancelled_cleanly_on_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sweeps: list[dict[str, Any]] = []
+    worker = FakeBackgroundWorker(**{
+        _JOBS: {"worktrees.sweep": Job(sweeps.append, inline=True)}
+    })
+    monkeypatch.setattr(
+        "vibe.app_server._worktree_housekeeping.has_managed_worktrees", lambda: True
+    )
+    housekeeping = WorktreeHousekeeping(worker)
+
+    housekeeping.schedule_startup_sweep(delay_s=60.0)
+    await asyncio.wait_for(housekeeping.close(), 2.0)
+
+    assert sweeps == []
+    worker.close_now()
+
+
+@pytest.mark.asyncio
+async def test_explicit_sweep_and_prune_run_immediately_and_cancel_pending_startup_sweep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sweeps: list[dict[str, Any]] = []
+    prunes: list[int] = []
+
+    def prune(args: dict[str, Any]) -> int:
+        prunes.append(args["limit"])
+        return 1
+
+    worker = FakeBackgroundWorker(**{
+        _JOBS: {
+            "worktrees.sweep": Job(sweeps.append, inline=True),
+            "worktrees.prune": Job(prune),
+        }
+    })
+    monkeypatch.setattr(
+        "vibe.app_server._worktree_housekeeping.has_managed_worktrees", lambda: True
+    )
+    housekeeping = WorktreeHousekeeping(worker)
+
+    housekeeping.schedule_startup_sweep(delay_s=0.06)
+    housekeeping.sweep()
+    removed = await asyncio.wait_for(housekeeping.prune(5), 2.0)
+    await asyncio.sleep(0.1)
+
+    assert removed == 1
+    assert prunes == [5]
+    assert len(sweeps) == 1
+    await housekeeping.close()
+    worker.close_now()
+
+
+@pytest.mark.asyncio
+async def test_close_awaits_startup_sweep_task_cancelled_by_explicit_sweep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sweeps: list[dict[str, Any]] = []
+    worker = FakeBackgroundWorker(**{
+        _JOBS: {"worktrees.sweep": Job(sweeps.append, inline=True)}
+    })
+    monkeypatch.setattr(
+        "vibe.app_server._worktree_housekeeping.has_managed_worktrees", lambda: True
+    )
+    housekeeping = WorktreeHousekeeping(worker)
+
+    housekeeping.schedule_startup_sweep(delay_s=60.0)
+    assert housekeeping._startup_sweep is not None
+    task = housekeeping._startup_sweep[1]
+    housekeeping.sweep()
+    await asyncio.wait_for(housekeeping.close(), 2.0)
+
+    assert task.done()
+    assert len(sweeps) == 1
+    worker.close_now()

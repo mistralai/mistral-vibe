@@ -1,6 +1,6 @@
 //! Wiring a `Client` over any line transport: a child's pipes or a multiplexed channel.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8};
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -48,6 +48,7 @@ impl Client {
             active_session,
             replay_drained: AtomicU64::new(0),
             server_pid: AtomicU32::new(0),
+            cli_auth_mechanism: AtomicU8::new(0),
         };
         (client, notif_rx, crash_rx)
     }

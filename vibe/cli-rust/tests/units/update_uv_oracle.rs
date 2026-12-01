@@ -156,21 +156,19 @@ fn a_registry_requirement_has_no_git_source() {
 }
 
 #[test]
-fn an_exact_pin_on_another_version_blocks_the_latest() {
-    let receipt =
-        "[tool]\nrequirements = [{ name = \"mistral-vibe\", specifier = \"==2.25.4\" }]\n";
-    assert_eq!(
-        blocking_pin_from_receipt(receipt, "2.25.7"),
-        Some("==2.25.4".to_owned())
-    );
-}
-
-#[test]
-fn an_exact_pin_naming_the_latest_does_not_block() {
-    // uv tool upgrade delivers exactly the pinned version.
-    let receipt =
-        "[tool]\nrequirements = [{ name = \"mistral-vibe\", specifier = \"==2.25.7\" }]\n";
-    assert_eq!(blocking_pin_from_receipt(receipt, "2.25.7"), None);
+fn an_exact_pin_blocks_the_latest_unless_it_names_it() {
+    for (case, specifier, want) in [
+        ("another version", "==2.25.4", Some("==2.25.4")),
+        // uv tool upgrade delivers exactly the pinned version.
+        ("the latest is delivered as pinned", "==2.25.7", None),
+        ("arbitrary equality", "===2.25.4", Some("===2.25.4")),
+    ] {
+        let receipt = format!(
+            "[tool]\nrequirements = [{{ name = \"mistral-vibe\", specifier = \"{specifier}\" }}]\n"
+        );
+        let pin = blocking_pin_from_receipt(&receipt, "2.25.7");
+        assert_eq!(pin.as_deref(), want, "{case}");
+    }
 }
 
 #[test]
@@ -185,16 +183,6 @@ fn the_first_blocking_clause_of_a_compound_requirement_wins() {
     let satisfied =
         "[tool]\nrequirements = [{ name = \"mistral-vibe\", specifier = \"==2.25.7, >=2.25\" }]\n";
     assert_eq!(blocking_pin_from_receipt(satisfied, "2.25.7"), None);
-}
-
-#[test]
-fn arbitrary_equality_pins_like_exact_equality() {
-    let receipt =
-        "[tool]\nrequirements = [{ name = \"mistral-vibe\", specifier = \"===2.25.4\" }]\n";
-    assert_eq!(
-        blocking_pin_from_receipt(receipt, "2.25.7"),
-        Some("===2.25.4".to_owned())
-    );
 }
 
 #[test]

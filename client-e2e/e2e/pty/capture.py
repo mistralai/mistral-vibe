@@ -7,6 +7,7 @@ import binascii
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 import fcntl
+import hashlib
 import os
 import pty
 import select
@@ -54,6 +55,66 @@ _COMMIT_KEYS = frozenset({"\r", "\n", "\t", "\x1b"})
 # A raw Escape read together with the fence key parses as `ESC ESC`, eating the fence, so a lone Escape uses its CSI u form.
 _CSI_U_ESCAPE = "\x1b[27u"
 _OSC52 = b"\x1b]52;c;"
+_OSC7577 = b"\x1b]7577;"
+_ST = b"\x1b\\"
+
+
+@dataclass(frozen=True)
+class ResumeReport:
+    """One decoded and MAC-verified OSC 7577 report emitted by the client."""
+
+    argv: tuple[str, ...] | None
+    cwd: str | None
+    clear: bool
+    mac_valid: bool
+
+
+class _ResumeCapture:
+    def __init__(self, token: str | None) -> None:
+        self.token = token
+        self.buffer = b""
+        self.reports: list[ResumeReport] = []
+
+    def feed(self, data: bytes) -> None:
+        self.buffer += data
+        while (start := self.buffer.find(_OSC7577)) >= 0:
+            end = self.buffer.find(_ST, start + len(_OSC7577))
+            if end < 0:
+                self.buffer = self.buffer[start:]
+                return
+            raw_body = self.buffer[start + len(_OSC7577) : end].decode(
+                "utf-8", errors="replace"
+            )
+            self.reports.append(_parse_resume_report(raw_body, self.token))
+            self.buffer = self.buffer[end + len(_ST) :]
+        self.buffer = self.buffer[-(len(_OSC7577) - 1) :]
+
+
+def _parse_resume_report(body: str, token: str | None) -> ResumeReport:
+    before_mac, sep, mac = body.rpartition(":mac=")
+    mac_valid = False
+    if sep and token:
+        expected = hashlib.sha256(f"{before_mac}:{token}".encode()).hexdigest()
+        mac_valid = mac == expected
+    fields: dict[str, str] = {}
+    for pair in before_mac.split(":"):
+        key, eq, value = pair.partition("=")
+        if eq:
+            fields[key] = value
+    argv: tuple[str, ...] | None = None
+    if "argv" in fields:
+        argv = tuple(
+            base64.b64decode(item, validate=True).decode()
+            for item in fields["argv"].split(",")
+        )
+    cwd = (
+        base64.b64decode(fields["cwd"], validate=True).decode()
+        if "cwd" in fields
+        else None
+    )
+    return ResumeReport(
+        argv=argv, cwd=cwd, clear=fields.get("clear") == "1", mac_valid=mac_valid
+    )
 
 
 class _ClipboardCapture:
@@ -99,6 +160,8 @@ class Frames:
     """The last settled frame, captured whether or not it was labeled."""
     titles: tuple[str, ...]
     """The terminal title once startup and each settled step finished."""
+    resume_reports: tuple[ResumeReport, ...] = ()
+    """Decoded OSC 7577 program-resume reports emitted during the run."""
 
 
 def capture(
@@ -115,7 +178,11 @@ def capture(
     pid, fd = launch(spec)
     _write_all(fd, spec.typeahead.encode())
     client = _Client(
-        fd, spec, Terminal(spec.rows, spec.columns), (spec.rows, spec.columns)
+        fd,
+        spec,
+        Terminal(spec.rows, spec.columns),
+        (spec.rows, spec.columns),
+        resume=_ResumeCapture(spec.env.get("OSC7577_TOKEN")),
     )
     try:
         client.settle()
@@ -125,7 +192,8 @@ def capture(
             client.release(step_fd, releases[index] if index < len(releases) else 0)
             if spec.exit_after_last_step and index == len(spec.steps) - 1:
                 _write_all(fd, step.encode())
-                _wait_for_exit(pid, fd, spec.failsafe, spec.exit_responses)
+                drained = _wait_for_exit(pid, fd, spec.failsafe, spec.exit_responses)
+                client.resume.feed(drained)
                 continue
             resize = spec.resizes[index] if index < len(spec.resizes) else None
             if resize is None:
@@ -138,7 +206,12 @@ def capture(
             label = step_labels[index] if index < len(step_labels) else None
             if label is not None:
                 snapshots.append(client.snapshot(label))
-        return Frames(snapshots, client.snapshot("final"), tuple(titles))
+        return Frames(
+            snapshots,
+            client.snapshot("final"),
+            tuple(titles),
+            tuple(client.resume.reports),
+        )
     finally:
         _terminate(pid, fd)
 
@@ -152,6 +225,7 @@ class _Client:
     terminal: Terminal
     size: tuple[int, int]
     clipboard: _ClipboardCapture = field(default_factory=_ClipboardCapture)
+    resume: _ResumeCapture = field(default_factory=lambda: _ResumeCapture(None))
     buffered: bytearray = field(default_factory=bytearray)
     fences: int = 0
     """Fences sent so far; startup is fence 0."""
@@ -193,6 +267,7 @@ class _Client:
         while (ack := self._take_ack()) is None:
             data = _read(self.fd, self.spec.failsafe)
             self.clipboard.feed(data)
+            self.resume.feed(data)
             self.buffered += data
         if ack != self.fences:
             raise RuntimeError(f"client acked fence {ack}, expected {self.fences}")
@@ -276,7 +351,7 @@ def _wait_for_exit(
     fd: int,
     failsafe: float,
     exit_responses: tuple[tuple[bytes, bytes], ...] = (),
-) -> None:
+) -> bytes:
     """Drain terminal cleanup until the client exits, then verify the exit."""
     deadline = time.monotonic() + failsafe
     drained = bytearray()
@@ -312,12 +387,12 @@ def _wait_for_exit(
         try:
             reaped, status = os.waitpid(pid, os.WNOHANG)
         except ChildProcessError:
-            return
+            return bytes(drained)
         if reaped == pid:
             assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, (
                 f"client exited uncleanly: status {status}"
             )
-            return
+            return bytes(drained)
         if time.monotonic() >= deadline:
             raise TimeoutError(
                 "client hit PTY EOF but was not reaped in the failsafe window"

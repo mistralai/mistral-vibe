@@ -15,7 +15,6 @@ from pathlib import Path
 import time
 from typing import Literal
 
-from mistralai_vibe_local_harness.vibe._mcp_apps import require_mcp_app_consent
 from mistralai_vibe_local_harness.vibe._mcp_cache import MCPDescriptorCache
 from mistralai_vibe_local_harness.vibe._mcp_models import (
     MCP_DESCRIPTOR_CACHE_FORMAT_VERSION,
@@ -26,11 +25,13 @@ from mistralai_vibe_local_harness.vibe._mcp_models import (
     MCPAuthorizationRequired,
     MCPAuthorizationRequiredSignal,
     MCPAuthorizationSnapshot,
+    MCPCallAdmit,
     MCPDescriptorCacheKey,
     MCPDescriptorCachePolicy,
     MCPDescriptorCacheRecordV1,
     MCPHTTPTransportPolicy,
     MCPNormalizedResult,
+    MCPReadAdmit,
     MCPRemoteToolDescriptor,
     MCPRouteSnapshot,
     MCPRuntimeEventSink,
@@ -143,16 +144,31 @@ class MCPDiscoveryFlights:
         # Dropped once their backoff has long ended, so rotated credentials
         # leave none behind.
         self._failures: dict[_FlightKey, _Failure] = {}
+        # The credential each cache key's latest attempt failed under; a
+        # success under any credential removes it.
+        self._failed_last: dict[MCPDescriptorCacheKey, str] = {}
 
     @property
     def backing_off(self) -> int:
         self._drop_ended_backoffs()
         return len(self._failures)
 
+    def failed_last(self, key: MCPDescriptorCacheKey) -> bool:
+        """Whether the latest discovery under ``key`` failed, whatever
+        credential it sent.
+
+        A failure counts until a discovery under its key succeeds, under any
+        credential, or long after its backoff ended; with no backoff, until
+        such a discovery.
+        """
+        self._drop_ended_backoffs()
+        return key in self._failed_last
+
     async def aclose(self) -> None:
         tasks = [flight.task for flight in self._flights.values()]
         self._flights.clear()
         self._failures.clear()
+        self._failed_last.clear()
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -208,9 +224,11 @@ class MCPDiscoveryFlights:
             raise
         except Exception as error:
             if not closed():
+                self._failed_last[key[0]] = key[1]
                 self._back_off(key, error)
             raise
         self._failures.pop(key, None)
+        self._failed_last.pop(key[0], None)
         return descriptors
 
     def _raise_backing_off(self, key: _FlightKey) -> None:
@@ -252,6 +270,8 @@ class MCPDiscoveryFlights:
             if now >= failure.retry_at + self._max_retry_after_s
         ]:
             del self._failures[key]
+            if self._failed_last.get(key[0]) == key[1]:
+                del self._failed_last[key[0]]
 
     @staticmethod
     def _lost_for_its_starter(flight: _Flight, closed: Callable[[], bool]) -> bool:
@@ -293,6 +313,7 @@ class MCPRuntime:
         claimed_groups: frozenset[str] = frozenset(),
         discovery_concurrency: int = 4,
         discovery_flights: MCPDiscoveryFlights | None = None,
+        session_id: str | None = None,
     ) -> None:
         if discovery_concurrency < 1:
             raise ValueError("MCP discovery concurrency must be positive")
@@ -309,6 +330,7 @@ class MCPRuntime:
         self._claimed_groups = claimed_groups
         self._discovery_concurrency = discovery_concurrency
         self._discovery_flights = discovery_flights
+        self._session_id = session_id
         self._memory_cache: dict[MCPDescriptorCacheKey, MCPDescriptorCacheRecordV1] = {}
         self._configuration = ResolvedMCPCatalog(revision="empty", servers=())
         self._accepted_descriptors: dict[str, tuple[MCPRemoteToolDescriptor, ...]] = {}
@@ -334,6 +356,25 @@ class MCPRuntime:
     @property
     def snapshot(self) -> MCPRouteSnapshot:
         return self._snapshot
+
+    @property
+    def failing_servers(self) -> frozenset[str]:
+        """The configured servers whose latest discovery in the process
+        failed, among the runtimes sharing this one's flights: a caller waiting
+        for servers to be found need not wait for those.
+
+        Whatever credential that discovery sent: a server fixed by a new token
+        or environment still counts until a discovery under it succeeds, which
+        is not held back by the old one's backoff.
+        """
+        flights = self._discovery_flights
+        if flights is None:
+            return frozenset()
+        return frozenset(
+            server.name
+            for server in self._configuration.servers
+            if flights.failed_last(_cache_key(server))
+        )
 
     @property
     def discovery_due(self) -> bool:
@@ -551,12 +592,15 @@ class MCPRuntime:
             self._snapshot_deferred = False
 
     async def publish_deferred_snapshot(self) -> None:
-        """Hand Core the routes an MCP call withdrew while Core was running.
+        """Hand Core the routes that changed while it could not take them.
 
         An authorization failure during a call arrives while its provided-tool
         Action is still pending, and Core rejects a capability reconfigure until
-        no Action is. The withdrawn routes apply to dispatch at once; call this
-        once Core is idle so the advertised capabilities catch up.
+        no Action is. Servers ``discover_pending`` routes without pushing to
+        Core wait here too, each as it is found: a turn starting before the
+        slowest server is done gets the others. The routes apply to dispatch at
+        once; call this once Core is idle so the advertised capabilities catch
+        up.
         """
         async with self._lock:
             if self._closed or not self._snapshot_deferred:
@@ -672,40 +716,37 @@ class MCPRuntime:
         server_name: str,
         remote_name: str,
         arguments: JsonObject,
-        expected_fingerprint: str | None = None,
+        admit: MCPCallAdmit,
     ) -> MCPNormalizedResult:
         """Call a listed tool by its server's name for it, without a model route.
 
         An MCP App calls its server's tools this way, including those it hides
-        from the model. ``expected_fingerprint`` is the one the user consented
-        to: a config server refuses any other, or none
-        (``require_mcp_app_consent``); a plugin's server ignores it.
+        from the model. ``admit`` judges the call when contact starts, after
+        the awaits a config reload can land in (``MCPCallAdmit``).
         """
         self._guard_open()
         server = await self._listed_server(server_name)
-        # No await from here to the call: the server checked is the one called.
-        require_mcp_app_consent(server, expected_fingerprint)
-        if not any(
-            tool.server_name == server_name and tool.remote_name == remote_name
-            for tool in self._snapshot.tools
-        ):
-            raise MCPRuntimeFailure(
-                "mcp_unknown_tool", "The MCP server does not list this tool"
-            )
-        return await self._call_tool(server, remote_name, arguments)
+        self._listed_tool(server_name, remote_name)
+        return await self._call_tool(
+            server,
+            remote_name,
+            arguments,
+            before_contact=lambda: admit(
+                server, self._listed_tool(server_name, remote_name)
+            ),
+        )
 
     async def read_resource(
-        self, *, server_name: str, uri: str, expected_fingerprint: str | None = None
+        self, *, server_name: str, uri: str, admit: MCPReadAdmit
     ) -> JsonObject:
         """Send ``resources/read`` to ``server_name``; return its result as JSON.
 
-        ``expected_fingerprint`` as for ``call_server_tool``.
+        ``admit`` judges the read when contact starts (``MCPReadAdmit``).
         """
         self._guard_open()
         server = await self._listed_server(server_name)
-        # No await from here to the read: the server checked is the one read.
-        require_mcp_app_consent(server, expected_fingerprint)
         if server.transport == "stdio":
+            admit(server)
             return await self._stdio_lease().read_resource(server, uri=uri)
         sampling_callback = self._sampling_callback(server)
 
@@ -714,6 +755,9 @@ class MCPRuntime:
                 read_resource_http,
             )
 
+            # After the credential resolves, which may refresh it over the
+            # network while a reload lands.
+            admit(server)
             return await read_resource_http(
                 server,
                 authorization,
@@ -746,16 +790,40 @@ class MCPRuntime:
             raise MCPRuntimeFailure("mcp_unknown_server", "MCP server is disabled")
         return server
 
+    def _listed_tool(self, server_name: str, remote_name: str) -> MCPToolDescriptor:
+        tool = next(
+            (
+                tool
+                for tool in self._snapshot.tools
+                if tool.server_name == server_name and tool.remote_name == remote_name
+            ),
+            None,
+        )
+        if tool is None:
+            raise MCPRuntimeFailure(
+                "mcp_unknown_tool", "The MCP server does not list this tool"
+            )
+        return tool
+
     async def _call_tool(
-        self, server: ResolvedMCPServerConfig, remote_name: str, arguments: JsonObject
+        self,
+        server: ResolvedMCPServerConfig,
+        remote_name: str,
+        arguments: JsonObject,
+        *,
+        before_contact: Callable[[], None] | None = None,
     ) -> MCPNormalizedResult:
         if server.transport == "stdio":
+            if before_contact is not None:
+                before_contact()
             return await self._stdio_lease().call_tool(
                 server, name=remote_name, arguments=arguments
             )
         sampling_callback = self._sampling_callback(server)
 
         async def call(authorization: MCPAuthorizationSnapshot) -> MCPNormalizedResult:
+            if before_contact is not None:
+                before_contact()
             return await self._call_http(
                 server, authorization, remote_name, arguments, sampling_callback
             )
@@ -1255,7 +1323,7 @@ class MCPRuntime:
                 server, authorization, key, take_fresh=take_fresh
             )
         return await flights.join(
-            (key, _credential_fingerprint(authorization)),
+            (key, _credential_fingerprint(server, authorization.headers)),
             lambda: self._discover_and_keep(
                 server, authorization, key, take_fresh=take_fresh
             ),
@@ -1316,7 +1384,10 @@ class MCPRuntime:
         arguments: JsonObject,
         sampling_callback: MCPSamplingCallback | None,
     ) -> MCPNormalizedResult:
-        from mistralai_vibe_local_harness.vibe._mcp_transport import call_http
+        from mistralai_vibe_local_harness.vibe._mcp_transport import (
+            call_http,
+            session_request_meta,
+        )
 
         return await call_http(
             server,
@@ -1325,6 +1396,7 @@ class MCPRuntime:
             tool_name=tool_name,
             arguments=arguments,
             sampling_callback=sampling_callback,
+            meta=session_request_meta(self._session_id, server.url),
         )
 
     def _stdio_lease(self) -> MCPStdioPoolLease:
@@ -1593,14 +1665,25 @@ def _available_status(
     return "connected" if server.authorization.kind == "oauth" else "enabled"
 
 
-def _credential_fingerprint(authorization: MCPAuthorizationSnapshot) -> str:
-    """A digest of the headers a discovery sends, so none is kept in clear."""
+def _credential_fingerprint(
+    server: ResolvedMCPServerConfig, headers: Mapping[str, str]
+) -> str:
+    """A digest of what a discovery sends, so none is kept in clear: its
+    headers, and a stdio server's environment.
+    """
     digest = hashlib.sha256()
-    for name, value in sorted(authorization.headers.items()):
+    for name, value in sorted(headers.items()):
         digest.update(name.lower().encode())
         digest.update(b"\0")
         digest.update(value.encode())
         digest.update(b"\0")
+    if server.transport == "stdio":
+        digest.update(b"env\0")
+        for name, value in sorted(server.env.items()):
+            digest.update(name.encode())
+            digest.update(b"\0")
+            digest.update(value.encode())
+            digest.update(b"\0")
     return digest.hexdigest()
 
 

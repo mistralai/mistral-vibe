@@ -2,6 +2,7 @@
 
 mod agent_message;
 mod escape_xml;
+mod normalize_image;
 mod prompt_template;
 mod schema_errors;
 mod strings;
@@ -11,6 +12,9 @@ pub(crate) use agent_message::{
     render_agent_message,
 };
 pub(crate) use escape_xml::escape_xml;
+pub(crate) use normalize_image::{
+    MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_SIDE_PX, NormalizedImage, normalize_image,
+};
 pub(crate) use prompt_template::{render_template, validate_template};
 pub(crate) use schema_errors::{
     allowed_fields, schema_error_detail, schema_error_detail_with_fields,

@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import asyncio
 from contextvars import ContextVar
+import time
 
 import pytest
 
-from vibe.core.utils.concurrency import cancel_pending, run_sync
+from vibe.core.utils.concurrency import AsyncExecutor, cancel_pending, run_sync
 
 _MARK: ContextVar[str] = ContextVar("mark", default="unset")
 
@@ -55,3 +56,25 @@ async def test_cancel_pending_leaves_a_finished_task_and_no_task_alone() -> None
 
     assert returned == (None, None)
     assert finished.result() == "done"
+
+
+@pytest.mark.asyncio
+async def test_async_executor_runs_a_call_in_the_callers_context() -> None:
+    executor = AsyncExecutor(max_workers=1)
+    token = _MARK.set("caller")
+    try:
+        seen = await executor.run(_MARK.get)
+    finally:
+        _MARK.reset(token)
+        executor.shutdown()
+
+    assert seen == "caller"
+
+
+@pytest.mark.asyncio
+async def test_async_executor_without_a_timeout_waits_for_the_call() -> None:
+    executor = AsyncExecutor(max_workers=1, timeout=None)
+    try:
+        assert await executor.run(lambda: time.sleep(0.05) or "done") == "done"
+    finally:
+        executor.shutdown()

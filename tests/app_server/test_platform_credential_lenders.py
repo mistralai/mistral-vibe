@@ -897,3 +897,56 @@ async def test_a_channel_the_server_opens_for_a_left_turn_borrows_but_never_lend
         assert isinstance(resolved, PlatformCredentialSnapshot)
         assert resolved.headers == {"Authorization": "Bearer alice-token"}
         assert await server_side.asked_nothing()
+
+
+@pytest.mark.asyncio
+async def test_delayed_rejection_correlates_with_exact_lender_after_rotation(
+    process_services: ProcessServices,
+) -> None:
+    """When lender A issued revision 1 and lender B later issued revision 2,
+    a delayed 401 for revision 1 still routes to lender A (its original issuer)
+    rather than lender B.
+    """
+    async with _desktop_channels(process_services) as channels:
+        parked = await _open(channels, process_services, _ALICE)
+        lender_a = await _open(channels, process_services, _ALICE)
+        await _closed(parked)
+
+        # Revision 1 issued by lender_a.
+        res1 = asyncio.create_task(parked.credentials().resolve(_TARGET))
+        await lender_a.lend("token-a")
+        snap1 = await res1
+        assert isinstance(snap1, PlatformCredentialSnapshot)
+
+        # Newer lender_b opens and becomes preferred; issues revision 2.
+        lender_b = await _open(channels, process_services, _ALICE)
+        res2 = asyncio.create_task(parked.credentials().resolve(_TARGET))
+        await lender_b.lend("token-b")
+        snap2 = await res2
+        assert isinstance(snap2, PlatformCredentialSnapshot)
+        assert snap2.revision != snap1.revision
+
+        # Delayed 401 for snap1 must route to lender_a (the exact owner).
+        rej = asyncio.create_task(
+            parked.credentials().reject(
+                _TARGET, observed=snap1.identity, reason="http_unauthorized"
+            )
+        )
+        req = await lender_a.next_resolve()
+        assert req.params is not None
+        assert req.params["rejectedRevision"] == "token-a-revision"
+        await lender_a.client.respond(
+            req.id,
+            {
+                "status": "ready",
+                "kind": "oauth_access_token",
+                "token": "token-a-refreshed",
+                "audience": "https://api.mistral.ai",
+                "expiresAt": 2_000_000_000_000,
+                "revision": "token-a-refreshed-revision",
+            },
+        )
+        replaced = await rej
+        assert isinstance(replaced, PlatformCredentialSnapshot)
+        assert replaced.headers == {"Authorization": "Bearer token-a-refreshed"}
+        assert await lender_b.asked_nothing()

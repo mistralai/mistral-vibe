@@ -4,16 +4,11 @@ use serde_json::json;
 use vibe_rs::transcript::split_loop_prompt;
 use vibe_rs::utils::datetime::format_utc;
 
+use crate::common::entries::user;
 use crate::support::live;
 
 fn user_message(id: &str, turn: &str, text: &str) -> serde_json::Value {
-    json!({
-        "id": id,
-        "type": "message",
-        "role": "user",
-        "turnId": turn,
-        "content": [{"type": "text", "text": text}],
-    })
+    user(id, text).turn(turn).json()
 }
 
 fn fired(id: &str, turn: &str) -> serde_json::Value {

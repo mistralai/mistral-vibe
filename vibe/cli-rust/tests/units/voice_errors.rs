@@ -38,6 +38,18 @@ fn silent_recordings_show_platform_specific_mic_access_instructions() {
 }
 
 #[test]
+fn a_microphone_that_stops_mid_recording_is_an_error_even_with_text() {
+    let signal = RecordingSignal::default();
+    signal.observe(0.5);
+    signal.lose_device();
+    signal.stop(Duration::from_secs(5));
+
+    assert!(
+        matches!(signal.completion(true, "linux"), Some(VoiceEvent::Error(text)) if text == "The microphone stopped recording.")
+    );
+}
+
+#[test]
 fn short_recordings_do_not_claim_microphone_access_is_denied() {
     let signal = RecordingSignal::default();
     signal.stop(Duration::from_millis(499));
@@ -104,36 +116,26 @@ fn transcription_errors_have_the_failure_prefix_and_settle_recording() {
 }
 
 #[tokio::test]
-async fn empty_text_deltas_are_not_a_transcript() {
-    let (tx, mut rx) = mpsc::channel(4);
-    let mut messages = stream::iter([
-        Ok(Message::Text(
-            json!({"type": "transcription.text.delta", "text": ""}).to_string(),
-        )),
-        Ok(Message::Text(
-            json!({"type": "transcription.done"}).to_string(),
-        )),
-    ]);
+async fn text_deltas_are_forwarded_and_only_nonempty_ones_mark_a_transcript() {
+    for (case, delta, transcript) in [("empty", "", false), ("nonempty", "hello", true)] {
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut messages = stream::iter([
+            Ok(Message::Text(
+                json!({"type": "transcription.text.delta", "text": delta}).to_string(),
+            )),
+            Ok(Message::Text(
+                json!({"type": "transcription.done"}).to_string(),
+            )),
+        ]);
 
-    assert!(!read_events(&mut messages, &tx).await.unwrap());
-    assert!(matches!(rx.try_recv().unwrap(), VoiceEvent::TextDelta(text) if text.is_empty()));
-    assert!(rx.try_recv().is_err());
-}
-
-#[tokio::test]
-async fn text_is_forwarded_and_marks_a_nonempty_transcript() {
-    let (tx, mut rx) = mpsc::channel(4);
-    let mut messages = stream::iter([
-        Ok(Message::Text(
-            json!({"type": "transcription.text.delta", "text": "hello"}).to_string(),
-        )),
-        Ok(Message::Text(
-            json!({"type": "transcription.done"}).to_string(),
-        )),
-    ]);
-
-    assert!(read_events(&mut messages, &tx).await.unwrap());
-    assert!(matches!(rx.try_recv().unwrap(), VoiceEvent::TextDelta(text) if text == "hello"));
+        let got = read_events(&mut messages, &tx).await.unwrap();
+        assert_eq!(got, transcript, "{case}");
+        assert!(
+            matches!(rx.try_recv().unwrap(), VoiceEvent::TextDelta(text) if text == delta),
+            "{case}"
+        );
+        assert!(rx.try_recv().is_err(), "{case}");
+    }
 }
 
 #[tokio::test]

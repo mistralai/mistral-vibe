@@ -1,4 +1,4 @@
-//! Shared slash-command and file-path completion popup.
+//! Shared slash-command, file-path and plugin completion popup.
 
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -12,7 +12,7 @@ use crate::utils::text::wrap_hard;
 
 /// Popup viewport height in content rows (a 12-row popup minus borders).
 const MAX_VISIBLE: usize = 10;
-/// Between a skill's origin and its description.
+/// Between a row's origin and its description.
 const ORIGIN_SEP: &str = " · ";
 
 /// One rendered terminal row: label fragment, entry flags, description fragment.
@@ -20,7 +20,7 @@ struct VisualLine {
     label: Option<String>,
     selected: bool,
     desc: String,
-    /// Leading characters of `desc` that spell the skill origin (first row only).
+    /// Leading characters of `desc` that spell the row's origin (first row only).
     origin_chars: usize,
 }
 
@@ -116,7 +116,7 @@ fn entry_heights(app: &App, width: u16) -> Vec<usize> {
         .collect()
 }
 
-/// A skill's description led by its origin (`project · Deploy the app`); others as is.
+/// A skill's or plugin's description led by its origin (`project · Deploy the app`); others as is.
 fn description(entry: &CompletionEntry) -> String {
     match (entry.origin, entry.description.is_empty()) {
         (None, _) => entry.description.clone(),
@@ -166,11 +166,11 @@ fn display_label(label: &str) -> &str {
 
 /// `(label, origin, description)` styles of a row.
 fn row_styles(selected: bool) -> (Style, Style, Style) {
-    let bg = Style::default().bg(theme::background());
+    let bg = theme::on_bg::plain();
     let label = bg.fg(theme::foreground()).add_modifier(Modifier::BOLD);
     let origin = bg.fg(theme::primary());
     if !selected {
-        return (label, origin, theme::muted_style().bg(theme::background()));
+        return (label, origin, theme::on_bg::muted());
     }
     // The selected command is `bold reverse`, its whole description italic;
     // a manual color swap would be a no-op under terminal-default ansi colors.
@@ -193,7 +193,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(theme::border_style().bg(theme::background()));
+        .border_style(theme::on_bg::border());
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -230,21 +230,6 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     }
 
     // Scrollbar in the last content column when the list overflows the viewport.
-    if total > inner.height as usize {
-        let bar = Rect {
-            x: scrollbar_x,
-            y: inner.y,
-            width: 1,
-            height: inner.height,
-        };
-        scrollbar::draw(
-            app,
-            f,
-            crate::mouse::MouseTarget::Completion,
-            bar,
-            total as u16,
-            inner.height,
-            offset as u16,
-        );
-    }
+    let target = crate::mouse::MouseTarget::Completion;
+    scrollbar::column(app, f, target, scrollbar_x, inner, total, offset);
 }

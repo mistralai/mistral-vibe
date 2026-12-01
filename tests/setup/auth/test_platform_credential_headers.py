@@ -86,8 +86,13 @@ async def test_refuses_api_key_mode(monkeypatch, process_services) -> None:
 async def test_signed_out_reports_reauthentication_without_a_fallback(
     monkeypatch, tokens, process_services
 ) -> None:
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        write_persisted_auth_mechanism,
+    )
     from vibe.setup.auth._oidc_credentials import OidcCredentialStore
 
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
     monkeypatch.setattr(OidcCredentialStore, "_load", lambda self: None)
     monkeypatch.setenv("MISTRAL_API_KEY", "api-key")
     client, client_transport, server_transport = await setup_client(

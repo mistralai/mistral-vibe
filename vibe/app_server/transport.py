@@ -36,6 +36,10 @@ class BinaryLineWriter(Protocol):
     def flush(self, /) -> None: ...
 
 
+_PRESSURE_SENDER_THRESHOLD = 32
+_PRESSURE_WARNING_DELAY_SECONDS = 1.0
+
+
 class StdioJsonRpcTransport:
     def __init__(
         self,
@@ -52,6 +56,12 @@ class StdioJsonRpcTransport:
         self._writer_task: asyncio.Task[None] | None = None
         self._close_task: asyncio.Task[None] | None = None
         self._closed = False
+        self._send_lock = asyncio.Lock()
+        self._pending_senders = 0
+        self._high_water_senders = 0
+        self._max_encoded_line_bytes = 0
+        self._pressure_report: asyncio.TimerHandle | None = None
+        self._pressure_reported = False
 
     @classmethod
     def from_standard_streams(cls) -> StdioJsonRpcTransport:
@@ -61,8 +71,54 @@ class StdioJsonRpcTransport:
         if self._closed:
             raise RuntimeError("JSON-RPC transport is closed")
         writer_task = self._ensure_writer()
+        if not self._pending_senders and not self._outbox.full():
+            self._outbox.put_nowait(self._encode(message))
+            return
+        self._pending_senders += 1
+        self._high_water_senders = max(self._high_water_senders, self._pending_senders)
+        if (
+            self._pending_senders >= _PRESSURE_SENDER_THRESHOLD
+            and self._pressure_report is None
+            and not self._pressure_reported
+        ):
+            self._pressure_report = asyncio.get_running_loop().call_later(
+                _PRESSURE_WARNING_DELAY_SECONDS, self._report_pressure
+            )
+        try:
+            # One sender may encode outside the bounded outbox; lock waiters retain
+            # their original message, not another encoded copy of it.
+            async with self._send_lock:
+                if self._closed:
+                    raise RuntimeError("JSON-RPC transport is closed")
+                line = self._encode(message)
+                await self._enqueue(line, writer_task)
+        finally:
+            self._pending_senders -= 1
+            if self._pending_senders < _PRESSURE_SENDER_THRESHOLD:
+                self._cancel_pressure_report()
+
+    def _encode(self, message: dict[str, Any]) -> bytes:
         line = json.dumps(message, separators=(",", ":")).encode() + b"\n"
-        await self._enqueue(line, writer_task)
+        self._max_encoded_line_bytes = max(self._max_encoded_line_bytes, len(line))
+        return line
+
+    def _cancel_pressure_report(self) -> None:
+        if self._pressure_report is not None:
+            self._pressure_report.cancel()
+            self._pressure_report = None
+
+    def _report_pressure(self) -> None:
+        self._pressure_report = None
+        self._pressure_reported = True
+        from vibe.observability.logging import logger
+
+        logger.warning(
+            "App-server output backpressure pending_senders=%d high_water_senders=%d max_encoded_line_bytes=%d outbox_capacity=%d",
+            self._pending_senders,
+            self._high_water_senders,
+            self._max_encoded_line_bytes,
+            self._outbox.maxsize,
+        )
 
     async def messages(self) -> AsyncIterator[dict[str, Any]]:
         while raw := await asyncio.to_thread(self._reader.readline):
@@ -71,6 +127,7 @@ class StdioJsonRpcTransport:
     async def close(self) -> None:
         if self._close_task is None:
             self._closed = True
+            self._cancel_pressure_report()
             self._close_task = asyncio.create_task(self._finish_close())
         await asyncio.shield(self._close_task)
 

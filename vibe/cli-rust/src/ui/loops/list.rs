@@ -61,19 +61,8 @@ pub(super) fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         let line = Line::from(spans(&cells[index], widths, highlighted));
         f.buffer_mut().set_line(options.x, y, &line, options.width);
     }
-    if has_scrollbar {
-        let bar = Rect::new(area.right() - 1, area.y, 1, area.height);
-        let target = MouseTarget::Loops;
-        scrollbar::draw(
-            app,
-            f,
-            target,
-            bar,
-            total as u16,
-            area.height,
-            offset as u16,
-        );
-    }
+    let x = area.right().saturating_sub(1);
+    scrollbar::column(app, f, MouseTarget::Loops, x, area, total, offset);
 }
 
 /// `title  recurrence  next`, the title in the row's text style and the rest dimmed.

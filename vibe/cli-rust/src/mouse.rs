@@ -49,6 +49,7 @@ pub enum MouseTarget {
     ThemePicker,
     ModelPicker,
     ThinkingPicker,
+    ModePicker,
     TasksPanel,
     RailWindow,
     LogLevelPicker,
@@ -67,6 +68,9 @@ pub enum MouseTarget {
     Mcp,
     Plugins,
     TrustedFolders,
+    Hooks,
+    /// The `/hooks` add or edit form: a click focuses a field and moves its caret.
+    HooksForm,
     Skills,
     /// The body under the `/skills` rows, scrolled on its own.
     SkillsBody,
@@ -80,6 +84,7 @@ pub enum MouseTarget {
     BottomBar,
     Rail,
     TodoSidebar,
+    Onboarding,
     OnboardingThemeList,
     OnboardingPreview,
     OnboardingLinks,
@@ -255,11 +260,20 @@ fn handle_wheel(app: &mut App, event: MouseEvent) -> bool {
     let Some(target) = target_at(app, (event.column, event.row)) else {
         return true;
     };
-    // Scrolling a bottom-app box moves its text under a screen-anchored selection.
-    if app
-        .view
-        .bottom_app_selection_region
-        .contains((event.column, event.row))
+    // Scrolling a bottom-app box moves its text under a screen-anchored selection; onboarding does not scroll on wheel.
+    let onboarding = matches!(
+        target,
+        MouseTarget::Onboarding
+            | MouseTarget::OnboardingThemeList
+            | MouseTarget::OnboardingPreview
+            | MouseTarget::OnboardingLinks
+            | MouseTarget::OnboardingInputs
+    );
+    if !onboarding
+        && app
+            .view
+            .bottom_app_selection_region
+            .contains((event.column, event.row))
     {
         selection::clear_region(app, selection::RegionId::BottomApp);
     }
@@ -275,6 +289,7 @@ fn handle_wheel(app: &mut App, event: MouseEvent) -> bool {
         MouseTarget::ThemePicker => theme_picker::navigate(app, !up),
         MouseTarget::ModelPicker => model_picker::navigate(app, !up),
         MouseTarget::ThinkingPicker => thinking_picker::navigate(app, !up),
+        MouseTarget::ModePicker => crate::mode_picker::navigate(app, !up),
         MouseTarget::LogLevelPicker => log_level_picker::navigate(app, !up),
         MouseTarget::ArtifactsModal => crate::artifacts_modal::navigate(app, !up),
         MouseTarget::Loops => crate::loops::navigate(app, !up),
@@ -295,6 +310,7 @@ fn handle_wheel(app: &mut App, event: MouseEvent) -> bool {
         }
         MouseTarget::Plugins => crate::plugins::wheel(app, !up),
         MouseTarget::TrustedFolders => crate::trusted_folders::wheel(app, !up),
+        MouseTarget::Hooks => crate::hooks::wheel(app, !up),
         MouseTarget::SkillsBody => {
             crate::skills_browser::wheel_body(app, !up, MOUSE_SCROLL_STEP as usize)
         }
@@ -320,9 +336,11 @@ fn handle_wheel(app: &mut App, event: MouseEvent) -> bool {
         | MouseTarget::GoalRow
         | MouseTarget::BottomApp
         | MouseTarget::LoopsForm
+        | MouseTarget::HooksForm
         | MouseTarget::McpOAuth
         | MouseTarget::ConnectorAuth
         | MouseTarget::BottomBar
+        | MouseTarget::Onboarding
         | MouseTarget::OnboardingThemeList
         | MouseTarget::OnboardingPreview
         | MouseTarget::OnboardingLinks

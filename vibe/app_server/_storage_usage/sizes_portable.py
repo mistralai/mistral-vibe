@@ -67,8 +67,10 @@ def _add_entry(
     if is_dir:
         pending.append(Path(entry.path))
         return
-    if stat.st_nlink > 1 and stat.st_ino and not seen.first(stat.st_dev, stat.st_ino):
-        return
+    if stat.st_nlink > 1:
+        result.hard_links = True
+        if stat.st_ino and not seen.first(stat.st_dev, stat.st_ino):
+            return
     result.private = False
     blocks = getattr(stat, "st_blocks", None)
     result.bytes += stat.st_size if blocks is None else blocks * _BLOCK_BYTES

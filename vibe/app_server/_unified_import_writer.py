@@ -13,17 +13,12 @@ from mistralai_vibe_local_harness.vibe import (
     UnifiedHarnessSessionBackendHost,
 )
 from vibe._experimental_harness import create_experimental_harness_host
-from vibe.app_server._local_projects import (
-    LocalProject,
-    LocalProjectStore,
-    session_project,
-)
-from vibe.app_server._local_projects_controller import list_local_projects
+from vibe.app_server._session_data_store import read_session_metadata
 from vibe.app_server._unified_harness_backend_adapter import (
+    _UNCHANGED,
     _persist_unified_session_metadata,
-    _read_unified_session_metadata,
-    _unified_session_dir,
 )
+from vibe.app_server._unified_scheduled_loops import unified_session_dir
 from vibe.core.config import SessionLoggingConfig
 from vibe.core.imports._session import VibeSessionPayload
 from vibe.core.session.session_interop import export_messages_to_interop_history
@@ -35,12 +30,8 @@ logger = logging.getLogger(__name__)
 class UnifiedSessionImportWriter:
     """Creates native Unified sessions without attaching or resuming them."""
 
-    def __init__(
-        self, session_config: SessionLoggingConfig, local_projects: LocalProjectStore
-    ) -> None:
+    def __init__(self, session_config: SessionLoggingConfig) -> None:
         self._session_config = session_config
-        self._local_project_store = local_projects
-        self._local_projects: list[LocalProject] | None = None
 
     async def write(self, session: VibeSessionPayload) -> None:
         if not self._session_config.enabled:
@@ -68,37 +59,53 @@ class UnifiedSessionImportWriter:
                     created_at=_milliseconds(session.started_at),
                 )
             )
-            if session.project_id is not None:
+            if session.project_id is not None or session.title is not None:
                 try:
-                    await self._stamp(host, session_id, session.project_id)
+                    await self._write_metadata(
+                        host, session_id, session.project_id, titled=session.title
+                    )
                 except Exception:
                     # An unstamped session falls back to folder matching.
-                    logger.warning("Could not stamp an imported session", exc_info=True)
+                    logger.warning(
+                        "Could not write an imported session's metadata", exc_info=True
+                    )
         finally:
             await host.shutdown()
 
-    async def _stamp(
-        self, host: UnifiedHarnessSessionBackendHost, session_id: str, project_id: str
+    async def _write_metadata(
+        self,
+        host: UnifiedHarnessSessionBackendHost,
+        session_id: str,
+        project_id: str | None,
+        *,
+        titled: str | None,
     ) -> None:
-        session_dir = _unified_session_dir(self._session_config.save_dir, session_id)
+        """Stamp the project, and record an imported title as the user's own.
+
+        Its source app chose that title, so the titler leaves it alone and it
+        reads as ``manual``.
+        """
+        session_dir = unified_session_dir(self._session_config.save_dir, session_id)
         # Only a fresh import has no metadata: a re-run leaves an opened session alone.
-        previous = await asyncio.to_thread(_read_unified_session_metadata, session_dir)
+        previous = await asyncio.to_thread(read_session_metadata, session_dir)
         if previous is not None:
             return
-        project = await self._session_project(project_id)
+        # The id is the store id of the folder's local project.
+        project = (
+            SessionProject(kind="local", id=project_id)
+            if project_id is not None
+            else None
+        )
         read = await host.read(
             SessionReadParams(session_id=session_id, history_limit=1)
         )
         await _persist_unified_session_metadata(
-            session_dir, read.snapshot.state.session, read.cwd, project=project
+            session_dir,
+            read.snapshot.state.session,
+            read.cwd,
+            project=project,
+            title_source="manual" if titled is not None else _UNCHANGED,
         )
-
-    async def _session_project(self, project_id: str) -> SessionProject:
-        if self._local_projects is None:
-            self._local_projects = await asyncio.to_thread(
-                list_local_projects, self._local_project_store
-            )
-        return session_project(self._local_projects, project_id)
 
 
 def _milliseconds(timestamp: datetime | None) -> int | None:

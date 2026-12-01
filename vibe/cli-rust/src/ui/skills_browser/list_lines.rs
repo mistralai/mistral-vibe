@@ -12,17 +12,15 @@ use crate::skills_browser::pins::{listed, update};
 use crate::skills_browser::State;
 use crate::ui::list_cursor;
 use crate::ui::theme;
-use crate::ui::visual_lines::{merge, text, wrap_indented, Sc, VisualLine};
+use crate::ui::visual_lines::{option_lines, text, wrap_indented, Sc, VisualLine};
 
 /// Every row as lines `width` wide: rows clip at the edge, notes wrap.
 pub(super) fn lay_out(state: &State, width: usize) -> Vec<VisualLine> {
     let columns = Columns::fit(state, state.rows(), width);
-    let selected = state.list.selected();
-    let mut out = Vec::new();
-    for (index, row) in state.rows().iter().enumerate() {
-        let highlighted = index == selected && row.selectable();
+    let (rows, selected) = (state.rows(), state.list.selected());
+    option_lines(rows, selected, Row::selectable, |row, highlighted| {
         let (base, dim) = list_cursor::styles(highlighted);
-        let wrapped = match row {
+        match row {
             Row::Note(note) => note_lines(note, base.fg(theme::muted()), width),
             Row::Broken(index) => broken_lines(state, *index, width),
             Row::BrokenHeading => vec![
@@ -30,15 +28,8 @@ pub(super) fn lay_out(state: &State, width: usize) -> Vec<VisualLine> {
                 text(&format!("  {}", labels::FAILED_TO_LOAD), dim),
             ],
             _ => vec![chars(state, row, &columns, base, dim)],
-        };
-        let option = row.selectable().then_some(index);
-        out.extend(wrapped.into_iter().map(|chars| VisualLine {
-            option,
-            highlighted,
-            spans: merge(&chars),
-        }));
-    }
-    out
+        }
+    })
 }
 
 fn note_lines(note: &str, style: Style, width: usize) -> Vec<Vec<Sc>> {

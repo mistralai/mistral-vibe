@@ -1,18 +1,16 @@
 //! What's-new and VS Code promo mounts and the cache stamps they leave; separate binary for env isolation.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
+use crate::common::entries::assistant;
 use serde_json::json;
 use vibe_rs::app::App;
 use vibe_rs::commands::shell;
-use vibe_rs::message_queue::QueueItem;
+use vibe_rs::message_queue::{Prompt, QueueItem};
 use vibe_rs::server::Client;
 use vibe_rs::startup::banners;
 use vibe_rs::utils::whats_new_cache;
-
-/// Guards VIBE_HOME, VIBE_WHATS_NEW_DIR and TERM_PROGRAM, which are process-global.
-static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PROMO_LINK: &str = "[VS Code extension](vscode:extension/mistralai.mistral-vibe-code)";
@@ -21,15 +19,11 @@ const UNSEEN: &str =
 
 struct Launch {
     home: tempfile::TempDir,
-    _guard: MutexGuard<'static, ()>,
 }
 
 impl Launch {
     /// A launch whose cache holds `cache_toml` and whose history holds `notes`, one `(version, body)` per file.
     fn new(cache_toml: &str, notes: &[(&str, &str)], vscode: bool) -> Self {
-        let guard = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let home = tempfile::tempdir().unwrap();
         std::env::set_var("VIBE_HOME", home.path());
         std::fs::write(home.path().join("cache.toml"), cache_toml).unwrap();
@@ -45,10 +39,7 @@ impl Launch {
         } else {
             std::env::set_var("TERM_PROGRAM", "Apple_Terminal");
         }
-        Self {
-            home,
-            _guard: guard,
-        }
+        Self { home }
     }
 
     fn mount(&self) -> App {
@@ -133,15 +124,10 @@ fn no_new_release_notes_show_nothing_but_still_mark_the_version_seen() {
 fn a_resumed_session_waits_for_a_fresh_one_before_showing_what_s_new() {
     let launch = Launch::new(UNSEEN, &[("0.1.0", "- Faster startup")], false);
     let mut resumed = App::default();
-    resumed.view.transcript.add(&json!({
-        "entry": {
-            "id": "saved",
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "text", "text": "Saved reply"}],
-            "generationStatus": "completed",
-        }
-    }));
+    resumed
+        .view
+        .transcript
+        .add(&assistant("saved", "Saved reply").completed().wrapped());
     let app = launch.mount_on(resumed);
 
     assert_eq!(whats_new(&app), None);
@@ -177,8 +163,7 @@ async fn a_submission_waiting_at_startup_defers_what_s_new_to_a_fresh_session() 
         queue_item_id: None,
         message_id: "m".to_owned(),
         server_message_id: "m".to_owned(),
-        text: "say hi".to_owned(),
-        images: Vec::new(),
+        prompt: Prompt::from("say hi".to_owned()),
         mentions: None,
         sent: false,
         ever_sent: false,

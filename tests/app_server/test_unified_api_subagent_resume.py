@@ -13,22 +13,20 @@ from typing import Any, cast
 import pytest
 
 from mistralai_vibe_local_harness.protocol import (
-    RustCompletionFinishReason,
-    RustCompletionResult,
     RustCompletionResultToolCallPart,
     RustCompletionSucceededEvent,
     RustTextContentBlock,
-    RustTokenUsage,
 )
 from mistralai_vibe_local_harness.vibe import _local_actions
-from tests.app_server._session_api_harness import api_host
+from tests.app_server._session_api_harness import api_host, model_answer
 from tests.stubs.subagent_programs import spawn_only
+from vibe.app_server._event_id_ceilings import CEILING_FILENAME
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._unified_harness_backend_adapter import (
     UnifiedHarnessBackendAdapter,
     UnifiedHarnessBackendHostAdapter,
 )
-from vibe.app_server.events import TurnCompleted
+from vibe.app_server.events import HistoryEntryUpdated, TurnCompleted
 from vibe.app_server.models import PublicChildSession, TextContentBlock
 from vibe.app_server.protocol import (
     PageRequest,
@@ -39,7 +37,6 @@ from vibe.app_server.protocol import (
     TurnStartParams,
 )
 
-USAGE = RustTokenUsage(input_tokens=10, output_tokens=5, total_tokens=15)
 SUBAGENT = "researcher"
 AGENT_TYPE = "reviewer"
 REVIEWER = """\
@@ -57,15 +54,22 @@ class _Model:
     def __init__(self) -> None:
         self.root_completions = 0
         self.never = asyncio.Event()
+        self.child_blocked = asyncio.Event()
+        # The subagent's tool calls before it waits on its model.
+        self.child_tools = 0
 
     async def __call__(
         self, action: Any, _messages: Any, _tools: Any, _config: Any, **_kwargs: Any
     ) -> RustCompletionSucceededEvent:
         if action.turn_id is not None and action.turn_id.startswith("child-"):
+            child = await self.child_call(action)
+            if child is not None:
+                return child
+            self.child_blocked.set()
             await self.never.wait()
         self.root_completions += 1
         if self.root_completions > 1:
-            return _answer(action, [RustTextContentBlock(text="done")])
+            return model_answer(action, [RustTextContentBlock(text="done")])
         # The program helper has no agent type argument, and a named agent type
         # brings its own instructions, so the spawn gives none.
         typed = spawn_only(SUBAGENT, "Look").replace(
@@ -78,18 +82,11 @@ class _Model:
             name="run_typescript",
             arguments_json=json.dumps({"code": typed}),
         )
-        return _answer(action, [spawn], finish_reason="tool_call")
+        return model_answer(action, [spawn], finish_reason="tool_call")
 
-
-def _answer(
-    action: Any, parts: list[Any], *, finish_reason: RustCompletionFinishReason = "stop"
-) -> RustCompletionSucceededEvent:
-    return RustCompletionSucceededEvent(
-        action_id=action.action_id,
-        result=RustCompletionResult(
-            parts=parts, finish_reason=finish_reason, usage=USAGE
-        ),
-    )
+    async def child_call(self, action: Any) -> RustCompletionSucceededEvent | None:
+        """The subagent's answer before it waits on its model; None waits."""
+        return None
 
 
 def _options(tmp_path: Path) -> SessionOptions:
@@ -116,15 +113,23 @@ class _Stored:
     root_id: str
     child_id: str
     child_state: str
+    # The highest event IDs the root's subscriber saw, of the root and of the
+    # subagent.
+    root_event_id: int
+    child_event_id: int
 
 
 async def _store_root_with_subagent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    model: _Model | None = None,
 ) -> _Stored:
-    """Run a root Turn that spawns the subagent until the root's Turn ends, then
-    shut the Host down.
+    """Run a root Turn that spawns the subagent until the root's Turn ends and
+    the subagent waits on its model, then shut the Host down.
     """
-    monkeypatch.setattr(_local_actions, "execute_completion", _Model())
+    model = model or _Model()
+    monkeypatch.setattr(_local_actions, "execute_completion", model)
     host = await _host(tmp_path, process_services)
     try:
         started = await host.start(SessionStartParams(agent_config=_options(tmp_path)))
@@ -139,13 +144,43 @@ async def _store_root_with_subagent(
             )
         )
         events = cast(AsyncIterator[Any], subscription.events)
-        async with asyncio.timeout(15):
+        root_event_ids = [0]
+        child_event_ids = [0]
+        root_done = asyncio.Event()
+        child_seen = asyncio.Event()
+        tools_done = 0
+
+        async def follow() -> None:
+            nonlocal tools_done
             async for backend_event in events:
+                if backend_event.child_session:
+                    child_event_ids.append(backend_event.event_id)
+                    if isinstance(backend_event.event, HistoryEntryUpdated):
+                        tools_done += 1
+                    if tools_done >= model.child_tools:
+                        child_seen.set()
+                    continue
+                if backend_event.event_id is not None:
+                    root_event_ids.append(backend_event.event_id)
                 if isinstance(backend_event.event, TurnCompleted):
-                    break
-        await cast(Any, events).aclose()
+                    root_done.set()
+
+        following = asyncio.create_task(follow())
+        async with asyncio.timeout(15):
+            await root_done.wait()
+            await model.child_blocked.wait()
+            await child_seen.wait()
+        following.cancel()
+        await asyncio.gather(following, return_exceptions=True)
+        child_event_id = max(child_event_ids)
         [record] = host._host.child_session_records(root_id)
-        return _Stored(root_id, record.child_session_id, record.state.type)
+        return _Stored(
+            root_id,
+            record.child_session_id,
+            record.state.type,
+            max(root_event_ids),
+            child_event_id,
+        )
     finally:
         await host.shutdown()
 
@@ -224,3 +259,191 @@ async def test_a_resumed_root_lists_a_subagent_it_left_running(
                 for child in listed
             ] == [(stored.child_id, SUBAGENT, AGENT_TYPE, "running")]
         assert adapter.references_child(stored.child_id)
+
+
+class _ChildFinishes:
+    """The resumed subagent answers once ``release`` is set."""
+
+    def __init__(self) -> None:
+        self.release = asyncio.Event()
+
+    async def __call__(
+        self, action: Any, _messages: Any, _tools: Any, _config: Any, **_kwargs: Any
+    ) -> RustCompletionSucceededEvent:
+        if action.turn_id is not None and action.turn_id.startswith("child-"):
+            await self.release.wait()
+            return model_answer(action, [RustTextContentBlock(text="found it")])
+        return model_answer(action, [RustTextContentBlock(text="done")])
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_subagent_numbers_its_events_after_those_a_client_saw(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """*Prepare*: A client that followed a root and its subagent, mid-turn,
+        before the Host shut down.
+    *Do*: Resume the root on a new Host, follow it, and let the subagent's
+        carried-on Turn complete.
+    *Assert*: The subagent's turn end reaches the client with a higher event
+        ID than any it saw before the restart, so a client holding the
+        subagent's stored state applies it instead of keeping the older one.
+    """
+    # Prepare
+    stored = await _store_root_with_subagent(tmp_path, monkeypatch, process_services)
+    model = _ChildFinishes()
+    monkeypatch.setattr(_local_actions, "execute_completion", model)
+
+    async with _resumed(tmp_path, stored.root_id, process_services) as adapter:
+        # Do
+        subscription = await adapter.subscribe(_root_read(adapter))
+        model.release.set()
+        events = cast(AsyncIterator[Any], subscription.events)
+        ended = None
+        async with asyncio.timeout(10):
+            async for backend_event in events:
+                if backend_event.child_session and isinstance(
+                    backend_event.event, TurnCompleted
+                ):
+                    ended = backend_event
+                    break
+        await cast(Any, events).aclose()
+
+    # Assert
+    assert stored.child_event_id > 0
+    assert ended is not None
+    assert ended.session_id == stored.child_id
+    assert ended.event_id > stored.child_event_id
+
+
+@pytest.mark.asyncio
+async def test_a_root_whose_subagent_cannot_be_read_directly_still_subscribes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """*Prepare*: A stored root whose subagent was mid-turn, and a Host whose
+        direct read of that subagent fails.
+    *Do*: Resume the root on a new Host and subscribe to it.
+    *Assert*: The subscription opens and lists the subagent.
+    """
+    # Prepare
+    stored = await _store_root_with_subagent(tmp_path, monkeypatch, process_services)
+    monkeypatch.setattr(_local_actions, "execute_completion", _ChildFinishes())
+
+    async with _resumed(tmp_path, stored.root_id, process_services) as adapter:
+        host = adapter._host
+        assert host is not None
+        read = host.read
+
+        async def failing_read(params: Any) -> Any:
+            if params.session_id == stored.child_id:
+                raise RuntimeError("unreadable child store")
+            return await read(params)
+
+        monkeypatch.setattr(host, "read", failing_read)
+
+        # Do
+        subscription = await asyncio.wait_for(
+            adapter.subscribe(_root_read(adapter)), timeout=10
+        )
+        await cast(Any, subscription.events).aclose()
+
+    # Assert
+    assert [child.id for child in subscription.snapshot.state.child_sessions] == [
+        stored.child_id
+    ]
+
+
+class _BusyChildModel(_Model):
+    """The subagent runs several tools before it waits on its model, so its
+    client events outnumber its Runtime updates.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.child_calls = 0
+        self.child_tools = 4
+
+    async def child_call(self, action: Any) -> RustCompletionSucceededEvent | None:
+        self.child_calls += 1
+        if self.child_calls > self.child_tools:
+            return None
+        call = RustCompletionResultToolCallPart(
+            id=f"read-{self.child_calls}",
+            name="read_file",
+            arguments_json=json.dumps({"path": f"missing-{self.child_calls}.txt"}),
+        )
+        return model_answer(action, [call], finish_reason="tool_call")
+
+
+@pytest.mark.asyncio
+async def test_a_busy_resumed_subagent_numbers_its_events_after_those_a_client_saw(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """*Prepare*: A client that followed a root and its subagent through several
+        of the subagent's tool calls, mid-turn, before the Host shut down.
+    *Do*: Resume the root on a new Host, follow it, and let the subagent's
+        carried-on Turn complete.
+    *Assert*: The root's reads and the subagent's turn end carry event IDs
+        at or above any the client saw before the restart.
+    """
+    # Prepare
+    stored = await _store_root_with_subagent(
+        tmp_path, monkeypatch, process_services, _BusyChildModel()
+    )
+    model = _ChildFinishes()
+    monkeypatch.setattr(_local_actions, "execute_completion", model)
+
+    async with _resumed(tmp_path, stored.root_id, process_services) as adapter:
+        # Do
+        read = await adapter.read(_root_read(adapter))
+        subscription = await adapter.subscribe(_root_read(adapter))
+        model.release.set()
+        events = cast(AsyncIterator[Any], subscription.events)
+        ended = None
+        async with asyncio.timeout(10):
+            async for backend_event in events:
+                if backend_event.child_session and isinstance(
+                    backend_event.event, TurnCompleted
+                ):
+                    ended = backend_event
+                    break
+        await cast(Any, events).aclose()
+
+    # Assert
+    assert stored.root_event_id > 0
+    assert read.last_event_id >= stored.root_event_id
+    assert subscription.snapshot.last_event_id >= stored.root_event_id
+    assert ended is not None
+    assert ended.event_id > stored.child_event_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("direct", [False, True], ids=["session_api", "direct"])
+async def test_a_resumed_root_numbers_its_events_from_the_recorded_ceiling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    direct: bool,
+) -> None:
+    """*Prepare*: A stored root whose recorded client event ID ceiling is
+        above its Runtime watermark, as after a busy earlier attachment.
+    *Do*: Resume it on a new Host, read it, then subscribe to it.
+    *Assert*: The read and the subscription carry event IDs at or above the
+        ceiling, on both the Session API and the direct path.
+    """
+    # Prepare
+    stored = await _store_root_with_subagent(tmp_path, monkeypatch, process_services)
+    session_dir = tmp_path / "sessions" / "unified" / stored.root_id
+    (session_dir / CEILING_FILENAME).write_text(json.dumps({"ceiling": 5000}))
+    if direct:
+        monkeypatch.setenv("VIBE_EXPERIMENTAL_LOCAL_RUNTIME_SESSION_API", "false")
+
+    async with _resumed(tmp_path, stored.root_id, process_services) as adapter:
+        assert (adapter._api_path is None) == direct
+        # Do
+        read = await adapter.read(_root_read(adapter))
+        subscription = await adapter.subscribe(_root_read(adapter))
+        await cast(Any, subscription.events).aclose()
+
+    # Assert
+    assert read.last_event_id >= 5000
+    assert subscription.snapshot.last_event_id >= 5000

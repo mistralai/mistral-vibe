@@ -19,6 +19,7 @@ from typing import Any, Protocol, cast, runtime_checkable
 
 from vibe.app_server._dispatch import DispatchResult, RequestFailure, method_not_found
 from vibe.app_server._model import validate_wire
+from vibe.app_server._plugin_mention import mentionable_plugin_names
 from vibe.app_server._plugins import (
     SessionPlugins,
     plugin_components_by_owner,
@@ -96,6 +97,7 @@ def catalog(
     owners = {group.name: group.plugin_name for group in plugins.snapshot.tool_groups}
     drift = _drift_by_plugin(plugins.routes, owners)
     components = plugin_components_by_owner(plugins)
+    mentionable = mentionable_plugin_names(plugins)
     return PluginCatalogState(
         plugins=[
             _entry(
@@ -104,6 +106,7 @@ def catalog(
                 installed.get(entry.name),
                 components.get(entry.name, ()),
                 drift.get(entry.name, {}),
+                mentionable=entry.name in mentionable,
             )
             for entry in plugins.snapshot.plugins
         ],
@@ -148,6 +151,8 @@ def _entry(
     installed: Path | None,
     components: tuple[PluginComponent, ...],
     statuses: RouteStatuses,
+    *,
+    mentionable: bool,
 ) -> PluginCatalogEntry:
     return PluginCatalogEntry(
         name=entry.name,
@@ -155,6 +160,7 @@ def _entry(
         source_format=entry.source_format,
         manifest_digest=entry.manifest_digest,
         description="" if descriptor is None else descriptor.description,
+        display_name=None if descriptor is None else descriptor.display_name,
         author=None if descriptor is None else descriptor.author,
         # `SkillScope` spells the same three values the wire literal admits.
         scope=None if descriptor is None else cast(PluginScope, descriptor.scope.value),
@@ -165,6 +171,7 @@ def _entry(
         installed_root=None if installed is None else str(installed),
         components=[_component(component, statuses) for component in components],
         drifted=len(statuses),
+        mentionable=mentionable,
     )
 
 

@@ -34,8 +34,9 @@ fn url_help_visible(state: &BrowserSignInState) -> bool {
 }
 
 /// The revealed URL text: the fallback prefix, the raw
-/// URL, and the native-copy hint, wrapped to the URL widget's content width.
-fn reveal_lines(state: &BrowserSignInState) -> Vec<String> {
+/// URL, and the native-copy hint, wrapped to the URL widget's content width,
+/// paired with soft-wrap fold gaps so selecting across wrapped lines rejoins them.
+fn reveal_lines(state: &BrowserSignInState) -> Vec<(String, Option<u16>)> {
     let Some(url) = state.sign_in_url.as_deref() else {
         return Vec::new();
     };
@@ -43,7 +44,7 @@ fn reveal_lines(state: &BrowserSignInState) -> Vec<String> {
     if let Some(first) = hint.get_mut(..1) {
         first.make_ascii_uppercase();
     }
-    crate::utils::text::wrap_hard(&format!("{URL_FALLBACK_PREFIX} {url}. {hint}."), 68)
+    crate::selection::fold::wrap_hard(&format!("{URL_FALLBACK_PREFIX} {url}. {hint}."), 68)
 }
 
 /// Draw the browser sign-in step tracker screen.
@@ -98,6 +99,7 @@ pub(super) fn draw(
 /// the active card grows by its wrapped detail lines, clamped so the cards
 /// fit the `budget` rows the panel gave the stack.
 pub(super) fn draw_step_cards(
+    app: &mut App,
     f: &mut Frame,
     area: Rect,
     panel_x: u16,
@@ -111,6 +113,7 @@ pub(super) fn draw_step_cards(
         let lines = step_detail_lines(state, step_idx, index, area.width, max_lines);
         let height = lines.len() as u16 + 3;
         draw_step_card(
+            app,
             f,
             Rect::new(area.x, card_y, area.width, height),
             panel_x,
@@ -125,7 +128,9 @@ pub(super) fn draw_step_cards(
 
 /// One step card: a boxed card whose title and detail restate the step,
 /// recolored by its done/active/idle class.
+#[allow(clippy::too_many_arguments)]
 fn draw_step_card(
+    app: &mut App,
     f: &mut Frame,
     card: Rect,
     panel_x: u16,
@@ -159,6 +164,9 @@ fn draw_step_card(
     } else if index == step_idx {
         f.buffer_mut()
             .set_string(panel_x, card.y + 1, ">", Style::default().fg(theme::ORANGE));
+        app.view
+            .bottom_app_selection_chrome
+            .push((card.y + 1, panel_x, panel_x));
         f.buffer_mut()
             .set_string(text_x, card.y + 1, STEP_TITLES[index], title);
         draw_active_detail(

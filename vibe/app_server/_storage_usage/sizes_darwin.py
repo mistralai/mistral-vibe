@@ -212,8 +212,10 @@ def _add(entry: _Entry, folder: str, walk: _Walk) -> None:
     if entry.is_dir:
         walk.pending.append(os.path.join(folder, os.fsdecode(entry.name)))
         return
-    if entry.links > 1 and not walk.seen.first(entry.device, entry.inode):
-        return
+    if entry.links > 1:
+        result.hard_links = True
+        if not walk.seen.first(entry.device, entry.inode):
+            return
     if entry.private is None:
         result.private = False
         result.bytes += entry.allocated

@@ -24,9 +24,11 @@ pub(crate) use crate::core::config::{
 };
 pub(crate) use crate::core::error::CoreError;
 pub(crate) use crate::core::features::background_processes::Mode as BackgroundProcessMode;
+pub(crate) use crate::core::features::catalogs::CatalogPlacement;
 pub(crate) use crate::core::features::compaction::{
     CompactionBudget, CompactionPolicy, CompactionTrigger,
 };
+pub(crate) use crate::core::features::file_system::BashDescriptions;
 pub(crate) use crate::core::features::file_system::BashTimeoutSettings;
 pub(crate) use crate::core::features::large_output::Policy as LargeOutputPolicy;
 pub(crate) use crate::core::features::notifications::{
@@ -295,6 +297,7 @@ pub(crate) fn config() -> HarnessConfig {
                 compaction_model_input_modalities: None,
                 compaction_model_window: None,
                 instructions: Default::default(),
+                catalogs: Default::default(),
             },
             tools: ToolSettings {
                 max_wait_ms: 3_600_000,
@@ -318,6 +321,7 @@ pub(crate) fn config() -> HarnessConfig {
                     default_seconds: 120,
                     max_seconds: 300,
                 }),
+                bash: Default::default(),
                 permissions: None,
             },
             prompts: Default::default(),

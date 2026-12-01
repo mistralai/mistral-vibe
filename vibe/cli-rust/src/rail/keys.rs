@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::{back, enter, leave, open, painted, selected, switch, window_open};
+use super::{back, enter, leave, painted, selected, switch, window_open};
 use crate::app::App;
 use crate::focus::Focus;
 use crate::server::Client;
@@ -19,26 +19,43 @@ pub fn direction(key: &KeyEvent) -> Option<bool> {
     }
 }
 
+/// Ctrl+F grows the open window to the terminal's height, or shrinks it back.
+fn is_expand_key(key: &KeyEvent) -> bool {
+    key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('f')
+}
+
 /// Ctrl+X always shows the rail's jump letters, wherever the rail's focus is.
 pub fn is_toggle_key(key: &KeyEvent) -> bool {
     key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('x')
 }
 
-/// Ctrl+X and ←→, Tab or Shift+Tab over an open window, the subagent list or the loop list, not a child view: letter the rail, or switch windows.
+/// Ctrl+X, Ctrl+F and ←→, Tab or Shift+Tab over an open window, the subagent list or the loop list, not a child view: letter the rail, expand the window, or switch windows.
 pub fn nav_key(app: &mut App, client: &Arc<Client>, key: &KeyEvent) -> bool {
     // A child view is no rail surface: only Esc leaves it.
     let child_view = app.subagents.viewed_subagent_id.is_some();
     let surface =
         matches!(app.focus(), Focus::RailWindow | Focus::SubagentList) || super::loop_list(app);
-    if !surface || child_view {
+    // The loop list toggles its size even when `/loop` opened it without a rail chip.
+    let loops = app.focus() == Focus::Loops && app.loops.form.is_none();
+    if child_view || !(surface || loops) {
         return false;
     }
-    if is_toggle_key(key) {
+    if surface && is_toggle_key(key) {
         enter(app);
         return true;
     }
-    // A focused search field keeps ←→ and Tab for its caret.
+    // A focused search field keeps Ctrl+F, ←→ and Tab for its caret.
     if crate::tasks_panel::typing(app) {
+        return false;
+    }
+    if is_expand_key(key) {
+        app.rail.expanded = !app.rail.expanded;
+        // A `/loop` manager opened without its chip has no open item, but is the loop window.
+        let window = super::open_item(app).unwrap_or(super::Item::Loops);
+        crate::telemetry::rail_window_toggled(app, app.rail.expanded, window);
+        return true;
+    }
+    if !surface {
         return false;
     }
     let Some(right) = direction(key) else {
@@ -58,41 +75,61 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: &KeyEvent) -> bool {
         }
         return true;
     }
+    let window_open = window_open(app);
+    // On the conversation its item keys come first; the rail's jump letters, which none of them use, still open their chips.
+    if !window_open && crate::session_nav::active(app) {
+        if crate::session_nav::handle_key(app, client, key) {
+            return true;
+        }
+        if let KeyCode::Char(letter) = key.code {
+            if key.modifiers.is_empty() && jump(app, client, letter) {
+                return true;
+            }
+        }
+        leave(app);
+        return false;
+    }
     // Its last item left before the frame pruned it: Esc only leaves, any other key reaches the prompt.
-    if super::items(app).is_empty() {
+    if super::items(app).is_empty() && app.rail.chrome.is_none() {
         leave(app);
         return key.code == KeyCode::Esc;
     }
-    let window_open = window_open(app);
+    if !window_open {
+        if super::nav::handle_key(app, client, key) {
+            return true;
+        }
+        let plain = key.modifiers.is_empty();
+        if let KeyCode::Char(letter) = key.code {
+            if plain && jump(app, client, letter) {
+                return true;
+            }
+        }
+        leave(app);
+        return false;
+    }
     let vim = match key.code {
         KeyCode::Char('h') if key.modifiers.is_empty() => Some(false),
         KeyCode::Char('l') if key.modifiers.is_empty() => Some(true),
         _ => None,
     };
-    // ←→, Tab and Shift+Tab, or h/l walk the items; over an open window they switch windows, as they do inside it.
+    // Over an open window, ←→, Tab and Shift+Tab, or h/l switch windows, as they do inside it.
     if let Some(right) = direction(key).or(vim) {
-        match window_open {
-            true => switch(app, client, right),
-            false => step(app, right),
-        }
+        switch(app, client, right);
         return true;
     }
     if !key.modifiers.is_empty() || painted(app).is_empty() {
         back(app);
-        return window_open;
+        return true;
     }
     match key.code {
         KeyCode::Enter | KeyCode::Char(' ') => {
             if let Some(item) = selected(app) {
-                open(app, client, item);
+                super::open_recorded(app, client, item, "navigation");
             }
         }
         KeyCode::Esc | KeyCode::Down => back(app),
         KeyCode::Char(letter) if jump(app, client, letter) => {}
-        _ => {
-            back(app);
-            return window_open;
-        }
+        _ => back(app),
     }
     true
 }
@@ -105,19 +142,6 @@ fn jump(app: &mut App, client: &Arc<Client>, letter: char) -> bool {
     else {
         return false;
     };
-    open(app, client, item);
+    super::open_recorded(app, client, item, "navigation");
     true
-}
-
-/// Move the highlight one item, wrapping at both ends.
-fn step(app: &mut App, right: bool) {
-    let items = painted(app);
-    let Some(current) = selected(app).and_then(|item| items.iter().position(|i| *i == item)) else {
-        return;
-    };
-    let next = match right {
-        true => (current + 1) % items.len(),
-        false => (current + items.len() - 1) % items.len(),
-    };
-    app.rail.selected = Some(items[next]);
 }

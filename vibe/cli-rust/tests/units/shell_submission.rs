@@ -19,7 +19,7 @@ async fn a_second_shell_command_during_startup_is_rejected_and_preserved() {
 
     assert!(app.session.pending_shell.is_some());
     assert_eq!(app.chat_input.full_text(), "!second");
-    assert_eq!(app.chat_input.cursor, 0);
+    assert_eq!(app.chat_input.cursor, "second".len());
     assert!(notice_text(&app).is_some_and(|text| text.contains("pending or running")));
 }
 

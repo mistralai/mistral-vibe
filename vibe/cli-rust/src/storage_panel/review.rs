@@ -71,15 +71,35 @@ pub fn suggested_estimate(snapshot: &StorageSnapshot, kind: ReviewKind) -> Estim
             at_least: suggestion.reclaimable_at_least,
         },
         None => {
-            let offered = review_order(snapshot, kind, None, false)
-                .into_iter()
-                .collect();
+            let offered =
+                default_selection(snapshot, kind, &review_order(snapshot, kind, None, false));
             Estimate {
                 bytes: snapshot.leftover_cleanup.reclaimable_bytes,
                 at_least: leftovers::estimate(snapshot, &offered).at_least,
             }
         }
     }
+}
+
+/// What a review checks when it opens and on `a`: every offered id but the folders too large to check.
+pub fn default_selection(
+    snapshot: &StorageSnapshot,
+    kind: ReviewKind,
+    order: &[String],
+) -> HashSet<String> {
+    let unverified: HashSet<String> = match kind {
+        ReviewKind::Cleanup => leftovers::items(snapshot)
+            .into_iter()
+            .filter(|i| i.unverified)
+            .map(|i| i.id)
+            .collect(),
+        _ => HashSet::new(),
+    };
+    order
+        .iter()
+        .filter(|id| !unverified.contains(*id))
+        .cloned()
+        .collect()
 }
 
 /// The ids a new snapshot still offers the open review, in the review's order.

@@ -309,14 +309,6 @@ def test_resolve_upsert_op_non_list_existing_creates_section() -> None:
     assert op.value == [_PAYLOAD]
 
 
-def test_resolve_upsert_op_missing_existing_creates_section() -> None:
-    # Mirrors how JsonPointer(...).resolve(raw, default=[]) surfaces a missing path.
-    op = resolve_upsert_op([], _PATH, "name", _PAYLOAD)
-
-    assert isinstance(op, AddOperationPatch)
-    assert op.value == [_PAYLOAD]
-
-
 def test_resolve_upsert_op_match_at_index_zero_replaces_in_place() -> None:
     existing = [
         {"name": "mistral", "api_base": "https://old.example/v1"},

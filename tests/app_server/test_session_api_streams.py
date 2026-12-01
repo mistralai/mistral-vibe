@@ -412,3 +412,59 @@ async def test_a_failed_subagent_stream_does_not_end_the_root_sequence(
         and child_id in record.getMessage()
         for record in caplog.records
     )
+
+
+@pytest.mark.asyncio
+async def test_a_strict_sequence_raises_a_failed_subagent_stream(root: _Root) -> None:
+    """*Prepare*: A running subagent whose stream fails as soon as it opens,
+        and strict streams started at the root's bookmark.
+    *Do*: Read the sequence.
+    *Assert*: The subagent's failure is raised, so the caller reads the
+        Session again instead of losing the subagent's events.
+    """
+    # Prepare
+    child_id = await root.spawn_child()
+    read_stream = root.transport.read_stream
+    streams = SessionApiStreams(root.transport, strict=True)
+
+    async def failing(params: EventsReadParams) -> AsyncIterator[StreamBatch]:
+        if params.session_id == child_id:
+            raise RuntimeError("child stream broke")
+        async for batch in read_stream(params):
+            yield batch
+
+    with patch.object(root.transport, "read_stream", failing):
+        await streams.start(await root.bookmark())
+
+        # Do
+        async def drain() -> None:
+            async for _batch in streams:
+                pass
+
+        # Assert
+        with pytest.raises(RuntimeError, match="child stream broke"):
+            await asyncio.wait_for(drain(), timeout=5)
+    await streams.close()
+
+
+@pytest.mark.asyncio
+async def test_a_strict_start_raises_when_the_subagents_cannot_be_listed(
+    root: _Root,
+) -> None:
+    """*Prepare*: A root whose subagents cannot be listed, and strict streams.
+    *Do*: Start the streams.
+    *Assert*: The listing's failure is raised rather than logged.
+    """
+    # Prepare
+    streams = SessionApiStreams(root.transport, strict=True)
+
+    async def refused(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("cannot list")
+
+    # Do / Assert
+    with (
+        patch.object(root.transport, "request", refused),
+        pytest.raises(RuntimeError, match="cannot list"),
+    ):
+        await streams.start(await root.bookmark())
+    await streams.close()

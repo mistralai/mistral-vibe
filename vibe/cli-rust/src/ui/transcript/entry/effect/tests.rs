@@ -23,7 +23,6 @@ fn rows(message: &str, suffix: &str, expanded: bool) -> Vec<String> {
         in_progress: false,
         local: false,
         expanded,
-        grouped: false,
         stream_delta: None,
     };
     let mut lines = LinkedLines::default();
@@ -91,7 +90,6 @@ fn running(message: &str, suffix: &str) -> LinkedLines {
         in_progress: true,
         local: false,
         expanded: false,
-        grouped: false,
         stream_delta: None,
     };
     let mut lines = LinkedLines::default();

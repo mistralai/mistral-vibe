@@ -11,7 +11,7 @@ is priced at its own model's rates.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 import sys
@@ -151,6 +151,7 @@ async def read_subagent_runs(
     storage_root: str,
     pricing: SubagentPricing,
     deadline: float,
+    statuses: Mapping[str, SubagentRunStatus] | None = None,
 ) -> list[SubagentRun]:
     """The subagents ``root_session_id`` spawned, in spawn order.
 
@@ -164,6 +165,10 @@ async def read_subagent_runs(
     ``deadline``, an event-loop time, is given up: the root's for every
     child's spawn call ID, a child's for its usage and cost. Each child is
     still listed.
+
+    ``statuses`` replaces the status a child's record gives, except for a
+    closed child: the Session API path reads it from each child's Session, the
+    same source its wait follows.
     """
     records = host.child_session_records(root_session_id)
     if not records:
@@ -184,6 +189,7 @@ async def read_subagent_runs(
             pricing,
             storage_root=storage_root,
             spawn_call_id=call_ids.get(record.child_session_id),
+            status=(statuses or {}).get(record.child_session_id),
         )
         for record, usage in zip(records, usages, strict=True)
     ]
@@ -198,8 +204,12 @@ def _run(
     *,
     storage_root: str,
     spawn_call_id: str | None,
+    status: SubagentRunStatus | None,
 ) -> SubagentRun:
     called = steps.models_of(record.child_session_id)
+    recorded = _status(record)
+    if status is None or recorded is SubagentRunStatus.CLOSED:
+        status = recorded
     price = pricing.price(called)
     return SubagentRun(
         session_id=record.child_session_id,
@@ -209,7 +219,7 @@ def _run(
         agent_type=record.agent_type,
         spawn_action_id=record.spawn_action_id,
         spawn_call_id=spawn_call_id,
-        status=_status(record),
+        status=status,
         session_dir=_session_dir(storage_root, record.child_session_id),
         model=called[0] if len(called) == 1 else None,
         usage=usage,
@@ -254,12 +264,15 @@ async def _read_spawn_call_ids(
     from mistralai_vibe_local_harness.session_protocol import (  # pyright: ignore[reportMissingImports]
         SessionReadParams,
     )
+    from mistralai_vibe_local_harness.vibe._history import (  # pyright: ignore[reportMissingImports]
+        history_scan,
+    )
 
     # Every entry: the spawns may be anywhere in the root's history.
     root = await host.read(
         SessionReadParams(session_id=root_session_id, history_limit=sys.maxsize)
     )
-    return _spawn_call_ids(root.snapshot.state.history.entries)
+    return _spawn_call_ids(history_scan(root.snapshot.state.history.entries))
 
 
 def _status(record: ChildSessionRecord) -> SubagentRunStatus:
@@ -307,7 +320,7 @@ async def _usage(
     )
 
 
-def _spawn_call_ids(entries: Sequence[object]) -> dict[str, str]:
+def _spawn_call_ids(entries: Iterable[object]) -> dict[str, str]:
     """Each child's spawning tool call, from the spawn effects' annotations."""
     found: dict[str, str] = {}
     for entry in entries:

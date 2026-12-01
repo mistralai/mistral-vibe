@@ -54,4 +54,6 @@ PNGs = "PNGs"
 extend-exclude = [
   "__snapshots__/**/*.svg",
   "client-e2e/goldens/**/*.svg",
+  # Third-party sources, kept byte-identical to upstream.
+  "vibe/cli-rust/vendor/**",
 ]

@@ -1,14 +1,21 @@
 ---
 name: "vibe"
-description: "Authoritative reference for Mistral Vibe \u2014 the CLI agent you (the model) are running inside.\n\nLOAD when the user:\n- asks anything about Vibe itself, even by indirect name (\"this CLI\", \"this tool\", \"you\");\n- wants to change, inspect, or reset their setup;\n- asks why the agent did or did not act;\n- asks how to make the CLI do X, where X lives, or what a flag/command/setting does;\n- asks any meta question about your own behavior;\n- is unsure whether a command, flag, env var, or file is in scope \u2014 this skill is the source of truth.\n\nSCOPE: config under `~/.vibe/` and project-local `.vibe/`; `VIBE_*` and `LOG_*` env vars; models and providers; agents and subagents; skills; tools and their permission model; every slash command and CLI flag; hooks; MCP servers; connectors; plugins; trusted folders; `@`-file mentions; logs; themes; voice."
+description: "Authoritative reference for Mistral Vibe \u2014 the agent you (the model) are running inside, on every surface: the Vibe CLI, Vibe Desktop, and editors through ACP.\n\nLOAD when the user:\n- asks anything about Vibe itself, even by indirect name (\"this tool\", \"you\");\n- wants to change, inspect, or reset their setup;\n- asks why the agent did or did not act;\n- asks how to make Vibe do X, where X lives, or what a setting does;\n- asks any meta question about your own behavior;\n- is unsure whether a setting, env var, or file is in scope \u2014 this skill is the source of truth.\n\nSCOPE: config under `~/.vibe/` and project-local `.vibe/`; `VIBE_*` and `LOG_*` env vars; sessions; models and providers; agents and subagents; skills; tools and their permission model; hooks; MCP servers; connectors; plugins; trusted folders; logs; voice. What each app adds or leaves out lives in its own skill: `vibe-cli:cli` in the CLI (flags, slash commands, keys), `desktop:desktop` in Vibe Desktop."
 user-invocable: false
 ---
 
-# Vibe CLI Self-Awareness
+# Vibe Self-Awareness
 
-You are running inside **Mistral Vibe**, a CLI coding agent built by Mistral AI.
-This skill gives you full knowledge of the application internals so you can help
-the user understand, configure, and troubleshoot their Vibe installation.
+You are running inside **Mistral Vibe**, a coding agent built by Mistral AI. The
+same agent and app server run behind the Vibe CLI (a terminal app), Vibe Desktop
+(Local Code in the desktop app) and editors connected through ACP. This skill
+covers what they share, so you can help the user understand, configure, and
+troubleshoot their Vibe installation.
+
+The app you run in has its own skill for what it adds or leaves out: load
+`vibe-cli:cli` in the CLI, `desktop:desktop` in Vibe Desktop. Slash commands
+this skill names, such as `/config` or `/reload`, are the CLI's; check the app's
+skill before telling the user to run one elsewhere.
 
 ## Going Deeper
 
@@ -73,146 +80,33 @@ lazily: when `read_file` reads a file below the project root, any `AGENTS.md`
 between the file's parent and the project root is injected into
 context.
 
-## Lifecycle: Exit, Update, Version, Resume
+## Sessions
 
-### Exit
-
-Chat input (case-insensitive): `/exit`, `exit`, `quit`, `:q`, `:quit`.
-Keyboard: `Ctrl+C` / `Ctrl+D` — press twice within ~1s to quit. For `Ctrl+C`,
-the first press instead interrupts the running job or clears the input if either
-is present. Set `ask_confirmation_on_exit = false` to make `Ctrl+D` quit on the
-first press (also toggleable in `/config`); `Ctrl+C` always requires a second
-press. `Ctrl+Z` suspends on POSIX (resume with `fg`).
-
-### Interrupting a Turn
-
-`Esc` or `Ctrl+C` interrupts the running turn. If the model has not answered yet
-(no reply text and no tool call, thinking aside), the prompt is taken back: the
-turn is rewound in the current session, without restoring files, and the prompt
-returns to the input to edit and resend. This needs an empty input and no other
-queued prompt; otherwise, or once an answer has started, the turn stays in the
-conversation with an `Interrupted` row and `/retry` can re-run it.
-
-### Prompt History
-
-`Up`/`Down` recall previous prompts (stored in `~/.vibe/vibehistory`, newest 100
-kept). `Ctrl+R` opens a `reverse-i-search:` field in the bottom bar: the input
-previews the newest prompt containing the query (case-insensitive), `Up`/`Ctrl+R`
-move to older matches and `Down`/`Ctrl+S` to newer ones, `Enter` keeps the match
-in the input without sending it (`Ctrl+Z` undoes), `Esc`/`Ctrl+C` restore the draft.
-
-`Ctrl+S` stashes the draft (with its undo history) and empties the input; the
-bottom border shows `Ctrl+S restore stash` while one is held. The next message
-you send brings the stash back, and `Ctrl+S` swaps the input with the stash
-at any time. The stash lives in memory only and holds one draft.
-
-### Prompt Input Keybindings
-
-The prompt input follows emacs/readline conventions. With `vim_keybindings`,
-these keys work in Insert mode, and the `Ctrl` ones in Normal mode too, except
-`Ctrl+R` (redo) and `Ctrl+H` (left) there. `Ctrl+P` / `Ctrl+N` act as `Up` /
-`Down` wherever the prompt owns the keys: they also step through the completion
-popup, reverse-search matches and the queued prompts.
-
-| Keys | Action |
-| --- | --- |
-| `Ctrl+B` / `Left`, `Ctrl+F` / `Right` | Caret one character left / right |
-| `Alt+B`, `Ctrl+Left`, `Alt+Left` / `Alt+F`, `Ctrl+Right`, `Alt+Right` | Caret one word left / right |
-| `Ctrl+A` / `Home` / `Cmd+Left`, `Ctrl+E` / `End` / `Cmd+Right` | Caret to line start / end |
-| `Ctrl+P` / `Up`, `Ctrl+N` / `Down` | Previous / next line; on the first or last line, recall prompt history (see Prompt History) |
-| `PgUp` / `PgDn` | Caret one page up / down |
-| `Backspace`, `Ctrl+H` / `Delete`, `Ctrl+D` | Delete one character left / right (`Ctrl+D` on an empty prompt quits) |
-| `Ctrl+W`, `Ctrl+Backspace`, `Alt+Backspace`, `Ctrl+Alt+H` | Delete the word left |
-| `Alt+D`, `Ctrl+Delete`, `Alt+Delete` | Delete the word right |
-| `Ctrl+U` / `Ctrl+K` | Delete to line start / end |
-| `Ctrl+Shift+K` | Delete the whole line |
-| `Ctrl+Y` | Copy the selection, else yank the last deleted text (macOS and Linux) |
-| `Shift+Left/Right`, with `Ctrl`/`Alt` | Extend the selection by character, or by word |
-| `Shift+Home/End`, `Cmd+Shift+Left/Right` | Extend the selection to line start / end |
-| `F7` / `F6` | Select all / select the line |
-| `Ctrl+Shift+C`, `Cmd+C`, `Ctrl+C` | Copy the selection (`Ctrl+C` without a selection interrupts or quits) |
-| `Cmd+Z` / `Cmd+Y` | Undo / redo (`Ctrl+Z` / `Ctrl+Y` on Windows) |
-| `Enter` | Send |
-| `Ctrl+J`, `Shift+Enter`, `Alt+Enter`, `Ctrl+M` | Insert a newline (`Shift+Enter` and `Ctrl+M` only where the terminal reports them) |
-| `Tab` | Complete `/` commands and `@` file mentions |
-| `Ctrl+R` / `Ctrl+S` | Search prompt history / stash the draft |
-| `Ctrl+G` | Edit the draft in `$VISUAL`, `$EDITOR` or `nano` |
-| `Ctrl+V` | Paste a clipboard image (macOS) |
-
-Other keys in the main view:
-
-| Keys | Action |
-| --- | --- |
-| `Esc` | Interrupt the turn; twice on an empty prompt opens rewind, twice on a draft clears it |
-| `Ctrl+C` / `Ctrl+D` / `Ctrl+Z` | Interrupt or quit / quit on an empty prompt / suspend (see Exit) |
-| `Shift+Tab` | Cycle the approval policy |
-| `Shift+Up/Down` | Scroll the transcript |
-| `Ctrl+O` | Expand or collapse every tool group and result |
-| `Ctrl+X` | Focus the status rail (see the rail under Built-in Slash Commands) |
-| `Ctrl+T` | Start or stop voice recording (with voice mode on) |
-| `Cmd+\`, `Alt+\` | Dock the todo list on the right |
-| `Ctrl+\` | Toggle the debug console |
-
-### Update
-
-Vibe never updates silently. With `enable_update_checks = true` (default), it
-checks for a newer `mistral-vibe` daily and prompts on the next launch when
-one exists. uv tool installs ask `uv tool list --outdated`, so uv settings such
-as `exclude-newer` apply; other installs, and uv older than 0.10.10, poll PyPI. Accepting runs
-`uv tool upgrade mistral-vibe`, then `brew upgrade mistral-vibe` as a fallback. On
-Windows, accepting prints the upgrade command to run after closing every Vibe
-session instead, since a running Vibe locks its own files. With
-`enable_system_trust_store = true`, the check and the upgrade run uv with
-`UV_SYSTEM_CERTS=true` (uv 0.11+), and printed uv commands carry
-`--system-certs`, unless `UV_SYSTEM_CERTS` or `UV_NATIVE_TLS` is already set;
-the install script defaults to it. Disable via `enable_update_checks
-= false`. Run `vibe update` (equivalent to `vibe --check-upgrade`) to check
-immediately, prompt to install a newer version if one exists, and exit. Initial
-install: `uv tool install --python 3.14 mistral-vibe` (`--python 3.14` keeps uv off
-Python versions the dependencies ship no wheels for yet, such as 3.15).
-
-### Version
-
-`vibe --version` (or `-v`) prints it and exits. Not shown anywhere in-session.
-
-### Resume
-
-- `vibe -c` / `--continue`: the last session used in this terminal in the
-  current folder (it moves on a new session's first message, or when a saved
-  session is reopened); otherwise the folder's most recent session. Works with
-  `-p` too. The terminal is the tty device on macOS/Linux, the console window
-  or `WT_SESSION` on Windows; `VIBE_TERMINAL_KEY` overrides it, and an empty
-  value means "no terminal" (folder rule only).
-- `vibe --resume [SESSION_ID]`: specific session; without an id, opens the
-  Sessions page once the session is ready.
-- In-session: `←` on an empty prompt, `/sessions`, or `/resume` (alias
-  `/continue`) open the Sessions page.
-
-#### Session titles
+### Session titles
 
 Each session has a `title` stored in `meta.json` (with `title_source`: `auto` or
 `manual`). A session stays untitled until a background LLM call generates a
 concise descriptive title (the Sessions page shows a message preview until
-then). Automatic generation runs only for the interactive CLI; other clients
-(ACP, app server, programmatic) keep their own session management and fall back
-to the message preview. Title generation runs on a small fast Mistral model when the
-deployment is known to serve one — Vibe asks it once, with a one-token request
-at session open, and remembers the answer in `~/.vibe/utility_model_cache.json`
-— and on the session's active model otherwise. `utility_models.title` pins a
-specific model instead. The first title waits for the opening turn to finish (or a few
-model steps) so it isn't generated off a thin tool-call preamble. On that cheap
-fast model it also refreshes periodically and
-after each compaction; when it falls back to the (possibly expensive) active
-model it stays bounded — one title at the start plus one after a compaction, a
-couple at most — so a large model isn't re-invoked every few turns. The refresh
-keeps the opening intent and the latest exchange in view and feeds the previous
-title back so it refines rather than restarts. `/rename <title>` sets a `manual`
-title that auto-generation never overwrites. Set `session_logging.generate_titles
-= false` to turn automatic titles off (the Sessions page and tab then use the
-message preview). The current title also drives the terminal tab/window title
-(OSC), updated on rename, auto-title changes, and resume; it never blocks a turn.
+then). The app server generates titles for the sessions of interactive clients:
+the CLI, Vibe Desktop and ACP clients such as the VS Code extension. Headless
+runs (`vibe -p`, the `programmatic` entrypoint) and subagents get none. The
+title call runs on the model `utility_models.title` names, or else on the
+session's active model, with thinking turned off when the model allows it. The
+first title comes when the opening turn ends, after 3 model steps, or after a
+compaction, whichever is first. One confirmation call follows 6 model steps
+later and keeps or sharpens the title, with the previous title fed back; then
+the title is final. A failed call still counts, so a session makes 2 title
+calls at most. When a user `pre_agent` hook is set, the title model reads the
+assistant's replies and tool calls but not the user's messages, which the hook
+may have rewritten for the model. `/rename <title>` sets a `manual` title that
+generation never overwrites, even a title call already in progress. A session
+reopened with a title is never retitled. `title_prompt_id` swaps the title prompt. Set
+`session_logging.generate_titles = false` to turn automatic titles off (the
+Sessions page and tab then use the message preview). The current title also
+drives the terminal tab/window title (OSC), updated on rename, auto-title
+changes, and resume; it never blocks a turn.
 
-#### Session storage & folder scoping
+### Session storage & folder scoping
 
 Local sessions are written under `~/.vibe/logs/session/` (override with
 `session_logging.save_dir`). Each session records the `cwd` it ran in.
@@ -288,61 +182,12 @@ show_dangerous_directory_warning = true  # Warn at startup when launched from a 
 log_level = "WARNING"  # Optional. DEBUG | INFO | WARNING | ERROR | CRITICAL — log level for ~/.vibe/logs/vibe.log
 ```
 
-`cursor_blink` controls the main input cursor. Change it through `/config`, or
-edit `config.toml` and run `/reload`; no restart is needed.
-
-`enable_sticky_prompt` pins the prompt of the conversation section at the top of
-the transcript once it scrolls off; the next section's prompt pushes it out. It
-shows at most three rows, the last one cut with `…`, and turns off below 15
-transcript rows. A prompt a scheduled loop sent pins as its folded title
-(`⏵ title`), without its instructions or `loop` line. Clicking it
-scrolls the transcript back to that prompt. Set it to `false` through `/config`,
-or edit `config.toml` and run `/reload`; no restart is needed.
-
-`collapse_turn_details = true` collapses a turn once its final answer arrives:
-the intermediate assistant messages, reasoning and tool calls move into one
-group above the answer, headed `⏵ Worked for 1m 12s · 2 messages · 3 tool calls`.
-While the turn runs, its steps show as usual. A click on the header, or
-`Ctrl+O` with the tool groups, expands the group: the steps show indented by two
-columns behind a rail like a tool group's border, the header and rail turn to
-the primary color, and a blank row sets the steps apart from the answer. The
-user's own messages, such as a message steered into the running turn, stay
-outside the group. A turn collapses only when an assistant message ends it after
-at least one step, and the turn was not interrupted. A subagent's view keeps
-every step shown. Changing the setting regroups every turn of the session.
-Change it through `/config`, or edit `config.toml` and run `/reload`; no restart
-is needed.
-
-`vim_keybindings` adds a subset of vim to the prompt input. It starts in Insert
-mode, labelled `INSERT` on its bottom border with a bar caret; `Esc` enters Normal
-mode, unlabelled with a block caret.
-In Normal mode `Esc` interrupts a running turn and `Esc Esc` on an empty prompt
-opens rewind; it never clears the draft. Normal mode supports
-`h l w b e 0 ^ $ gg G j k`, `i a I A o O`, `x X D C dd cc`, `d`/`c` with
-`w e b 0 ^ $` (`Esc` or `Enter` cancels a pending `d`/`c`), `u` and `Ctrl+R` (redo, not history search); `/` or `!` on an empty prompt opens that mode.
-In Insert mode `Esc` enters Normal mode, so `Ctrl+C` interrupts a running turn.
-Other shortcuts (`Ctrl+A`, `Ctrl+G`, ...) work in both modes. There is no visual
-mode, yank/paste, count or `:` command.
-
-### Copy and Text Selection
-
-- **Copy shortcuts**: `Ctrl+Y` and `Ctrl+Shift+C` both copy the current selection to the clipboard. On macOS and Linux, with nothing selected, `Ctrl+Y` yanks (pastes back) the text the last `Ctrl+K`, `Ctrl+Shift+K`, `Ctrl+U`, `Ctrl+W`, `Alt+D` or word delete removed from the input box. Each kill replaces the previous one. When autocopy is enabled (default), releasing the mouse over a selection also copies automatically, as does a drag that ends without a release (the terminal losing focus, or a key other than `Esc`, which aborts the drag without copying). Each successful copy flashes a brief inline "Copied to clipboard" notice, on the row above the status rail while the rail shows.
-- **Multi-click selection**: Double-click selects a word, triple-click selects the current paragraph; dragging extends the selection at the same granularity. Clicking a collapsible transcript entry (tool group, tool call, reasoning) toggles it on every click; drag to select its text.
-- **Code link preview**: Resting the pointer on a transcript link to a local file (a path, `file://` or editor link such as `vscode://file/...:12`) for 300 ms opens a popup with the file's code around the linked lines, as it is on disk. The wheel and scrollbar scroll it, its code can be selected and copied without line numbers, and moving off the link, `Esc`, any other key or a click outside it closes it.
-- **Terminal-native selection**: `enable_mouse_capture = false` (or `VIBE_ENABLE_MOUSE_CAPTURE=false`) turns mouse capture off, so the terminal's own selection and copy work instead of in-app selection; depending on the terminal, some other mouse interactions such as clicks are disabled too. It applies live from `/config` or `/reload`. Inside a tmux session whose `mouse` option is off (the default before tmux 3.8), Vibe behaves as if this setting were `false`, re-reading the option at startup and when resuming from suspend or an external editor. At startup it also shows a warning explaining that the wheel then scrolls the terminal instead of the conversation (fix with `set -g mouse on` in `~/.tmux.conf`, or scroll with `Shift+Up/Down`); `Ctrl+X` then `h` removes it and stores the dismissal in `cache.toml` (`[tmux_mouse_hint]`), so it never shows again. The warning also goes away when tmux's `mouse` is found on after a suspend or the external editor, or when `enable_mouse_capture` is turned off. Native selection only covers the visible screen; `Shift+Up/Down` always scrolls the transcript. In some terminals the mouse wheel then sends Up/Down keys, which recall prompt history in the input box.
-- **Warnings**: Config issues, config validation warnings, and the warnings the
-  app server reports before the first turn (an MCP server or connector that
-  failed to load, a model whose context window is unknown) are listed together in one
-  `Warnings` box at the top of a new conversation (below the history of a
-  resumed one). Once a turn has started, each new warning appears as its own
-  `⚠` line in the conversation. Errors always appear as their own `✗` line.
-- **Clipboard tools**: Copies use `pbcopy` on macOS and `clip` on Windows; on Linux they try `wl-copy`, then `xclip`, then `xsel`. Vibe always also sends the text through OSC 52, and over SSH it relies on OSC 52 alone. Inside tmux, it instead runs `tmux load-buffer -w` to fill a tmux paste buffer and forward the text to the attached terminal's clipboard. If tmux's `set-clipboard` is `off`, or the terminal lacks the `Ms` capability, it falls back to OSC 52 passthrough. When no native copy succeeds, the notice reads `Copied · <hint>` instead (auth URL copies read `Auth URL copied · <hint>`). On local Linux the hint is `if paste fails, Shift+select or install xclip`; elsewhere, including over SSH, it is `if paste fails, Shift+select (Option in iTerm2, Fn in Terminal.app)`. Shift+select uses the terminal's native selection.
 
 ```toml
 # Behavior
 bypass_tool_permissions = false    # Skip tool approval prompts
 outside_workdir = "ask"            # Outside-workdir file/shell access: "ask" prompts, "deny" refuses with a tool error
-worktree_copy_on_write = true      # macOS: clone new worktrees of a trusted repo from a template checkout; sets extensions.worktreeConfig in the repo
+worktree_copy_on_write = true      # macOS/Linux: clone new worktrees of a trusted repo from a template checkout (APFS, Btrfs, XFS reflink); sets extensions.worktreeConfig in the repo
 enable_model_catalog = true        # List the models of Mistral's model catalog (needs a Mistral API key or sign-in); false keeps the built-in models
 enable_builtin_models = true       # Offer Mistral Large 4 and Mistral Medium 3.5 when the model catalog lists none; false (e.g. a self-hosted deployment that does not serve them) leaves only your [[models]] entries, and a config left with no model fails with "No models are configured"
 enable_pr_monitoring = true        # Track the session's PRs/MRs (gh/glab): detect created ones, find existing ones for the branch, keep their status fresh
@@ -352,6 +197,9 @@ enable_update_checks = true       # Daily update check (uv or PyPI); prompts on 
 enable_notifications = true
 keep_awake = false                # Prevent idle sleep while a turn runs or waits for an approval/question (caffeinate, systemd-inhibit idle lock, SetThreadExecutionState); display sleep and lid close still apply; applies at once, mid-turn too; Vibe Desktop sessions follow Desktop's own setting
 enable_system_trust_store = true   # Trust OS and bundled certificates for outbound HTTPS and update-time uv; false uses bundled only
+# client_cert = "~/certs/vibe.pem"     # mTLS: PEM client certificate presented to servers that require one (model providers, MCP servers, Mistral services); may also hold the key; env VIBE_CLIENT_CERT
+# client_key = "~/certs/vibe.key"      # PEM private key of client_cert, when client_cert does not hold it; env VIBE_CLIENT_KEY
+# client_key_passphrase = "..."        # Passphrase of an encrypted client_key; prefer env VIBE_CLIENT_KEY_PASSPHRASE; redacted from /config views
 api_timeout = 720.0               # API request timeout in seconds
 api_retry_max_elapsed_time = 300.0  # Retry budget for retryable API failures in seconds
 api_stream_idle_timeout = 300.0   # Silence after the model starts answering that counts as a stall, in seconds; 0 allows api_timeout
@@ -417,6 +265,35 @@ emits_finish_reason = false  # set false for OpenAI-compatible endpoints that en
 tool_result_images = true  # set true for OpenAI-compatible endpoints that take
                            # images in a tool message; off, tool results send
                            # `[Image]` instead of each image (default false)
+
+[[providers]]
+name = "gateway"
+api_base = "https://llm-gateway.example.com/v1"
+# Replaces api_key_env_var: an argument list (no shell) that prints the bearer
+# token alone on stdout. Run at the first model call, cached for the process,
+# and run again when the provider answers 401, so a short-lived token
+# refreshes without a restart. A non-zero exit or a timeout (30s) makes the
+# turn wait and retry, then shows the command's stderr; a missing program or
+# output that is not one token is a configuration error. Shown redacted
+# (program only) in the effective config and run exports.
+credential_command = ["my-token-helper", "--profile", "work"]
+
+[[providers]]
+name = "bedrock"
+# Claude on Amazon Bedrock, through bedrock-runtime's Anthropic Messages API.
+# A regional bedrock-runtime api_base must end in /anthropic (refused
+# otherwise); a VPC endpoint or proxy URL is used as given.
+api_base = "https://bedrock-runtime.eu-west-3.amazonaws.com/anthropic"
+api_style = "bedrock-anthropic"
+region = "eu-west-3"             # signing region; optional for a regional api_base
+# Credentials, first that applies: credential_command printing AWS
+# credential_process JSON (refreshed 5 min before Expiration and on 401/403),
+# or a Bedrock API key (sent as x-api-key) from the command or api_key_env_var,
+# else AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN.
+credential_command = ["aws", "configure", "export-credentials", "--profile", "ca", "--format", "process"]
+# No anthropic-beta header is sent by default; name Bedrock-supported betas here.
+# extra_headers = { "anthropic-beta" = "context-1m-2025-08-07" }
+# The model name is the Bedrock inference profile, e.g. "eu.anthropic.claude-sonnet-5-5".
 ```
 
 ### Models
@@ -461,15 +338,18 @@ provider = "mistral"
 alias = "vision"
 supports_images = true            # required
 
-# Optional: the model behind each background helper -- session titles and the
-# smart-approve classifier. A value is an alias from [[models]], or "active" for
-# the session's own model (unless a model is aliased "active"). Unset, a helper
-# uses a small fast Mistral model when the deployment serves one (checked when
-# a session opens with the feature on, then cached) and the session's model
-# otherwise, which costs more per call.
+# Optional: the model behind each background helper -- session titles, the
+# smart-approve classifier and Vibe Desktop's next-prompt suggestion. A value
+# is an alias from [[models]], or "active" for the session's own model (unless
+# a model is aliased "active"). Unset, a helper uses a small fast Mistral model
+# when the deployment serves one (checked when a session opens with the feature
+# on, or on the first suggestion, then cached) and the session's model
+# otherwise, which costs more per call. The next-prompt suggestion runs after
+# every turn, so it is skipped instead of falling back to the session's model.
 [utility_models]
 title = "local"
 smart_approve = "active"
+prompt_suggestion = "local"
 ```
 
 ### Tool Configuration
@@ -482,9 +362,12 @@ enabled_tools = ["bash", "read_file"]
 # come from the web_search connector, so its tools are connector_web_search_*.
 disabled_tools = ["connector_web_search_open_url"]
 
-# Per-tool configuration
+# Per-tool configuration. `allowlist` replaces the tool's defaults;
+# `allowlist_extra` adds to them (or to `allowlist`), and is where
+# "Always allow" saves a command. A file that sets `allowlist` drops the
+# `allowlist_extra` of the files below it.
 [tools.bash]
-allowlist = ["git", "npm", "python"]
+allowlist_extra = ["npm test", "uv run"]
 
 [tools.git_bash]
 permission = "ask"
@@ -826,6 +709,28 @@ api_base = "https://connector.internal.example:443/v1"
 preserve_api_base = true
 ```
 
+An AI gateway that admits only known clients can require mutual TLS (mTLS).
+Point `client_cert` (and `client_key`, when the key is a separate file) at
+PEM files by absolute path (`~` allowed); an encrypted key takes
+`client_key_passphrase`. Every config layer takes them, and the
+`VIBE_CLIENT_CERT`, `VIBE_CLIENT_KEY` and `VIBE_CLIENT_KEY_PASSPHRASE`
+environment variables too. Vibe presents the certificate when a server asks
+for one, to model providers, MCP servers, the connector gateway and Mistral's
+own HTTPS services. A certificate renewed in place is used, without a restart, by
+model requests and newly opened MCP and connector connections; Vibe's other
+long-lived clients (telemetry, model catalog, speech) keep the old one until
+Vibe restarts. PKCS#12 bundles and OS keychain identities are
+not supported; convert them to PEM first. A certificate that fails to load is
+logged (`Failed to load the client certificate`) and connections go on
+without one. These connections never present it: voice transcription's
+realtime websocket, crash reports, the uv commands of updates, and the
+terminal UI's own speech and update-check requests.
+
+```toml
+client_cert = "~/certs/vibe.pem"
+client_key = "~/certs/vibe.key"
+```
+
 Self-hosted deployments can point Vibe CLI upgrade and API-key links to their
 Le Chat web deployment, where the Vibe API key is managed. The same URL serves
 the admin-managed config:
@@ -875,6 +780,9 @@ For one event, hooks run in this order: project `hooks.toml`, project plugins,
 read-only copy of its plugin with `PLUGIN_ROOT` and `PLUGIN_DATA` set, like the
 plugin's MCP servers; its payload's `cwd` is still the session folder. Hooks imported from Claude Code or Kimi plugins do
 not run yet: Vibe reports them as a config issue.
+
+In the CLI, `/hooks` lists these files and the plugin hooks, and adds, edits
+or deletes the hooks of the two `hooks.toml` files (see `vibe-cli:cli`).
 
 A duplicate `name` across the two files is reported as a config issue and the
 project entry wins. Config-load errors (invalid TOML, missing required
@@ -1199,45 +1107,6 @@ Tool, skill, and agent names support three matching modes:
 - **Glob**: `"bash*"`, `"mcp_*"`
 - **Regex**: `"re:^serena_.*$"` (full match, case-insensitive)
 
-## CLI Parameters
-
-```
-vibe [PROMPT]                       # Start interactive session with optional prompt
-vibe -p TEXT / --prompt TEXT         # Programmatic mode using `default_agent` and `default_approval_policy`, one-shot, exit. Calls needing approval are denied, so an agent's `[tools.bash] allowlist` limits the shell to those commands
-vibe -p TEXT --auto-approve          # Programmatic mode with all tool calls approved
-vibe -p TEXT --agent lean --yolo      # Lean agent with all tool calls approved
-vibe --agent NAME                   # Select the agent (falls back to `default_agent` config). A policy name still selects that approval policy
-vibe --approval-policy NAME         # Select the approval policy: ask, accept-edits, smart-approve, auto-approve (falls back to `default_approval_policy`, whatever the agent)
-vibe --smart-approve                # Same as --approval-policy smart-approve
-vibe --auto-approve / --yolo         # Approve all tool calls: a new session starts in the auto-approve policy, whatever its agent; a resumed session keeps its policy, every call approved
-vibe --workdir DIR                  # Change working directory
-vibe --worktree NAME                # Create/reuse a git worktree under $VIBE_HOME/worktrees on branch NAME and run inside it. Auto-cleanup only for worktrees Vibe created this run and only after a session started; reused worktrees and attached (pre-existing) branches are kept unless confirmed. -p sessions keep worktrees. Ignored with --setup/--check-upgrade.
-vibe --worktree                     # Same, but Vibe picks an unused name from the prompt (a random slug when there is no prompt) on a vibe/<name> branch, and never reuses an existing worktree. The prompt must precede the flag or follow a `--`, since --worktree otherwise reads it as NAME.
-vibe --add-dir DIR                  # Extra working dir loaded for context (repeatable). Implicitly trusted.
-vibe --trust                        # Trust cwd for this invocation only (not persisted). Skips the trust prompt.
-vibe -c / --continue                # Continue this terminal's last session in cwd, else the latest in cwd
-vibe --resume [SESSION_ID]          # Resume a specific session
-vibe -v / --version                 # Show version
-vibe --setup                        # Run onboarding/setup
-vibe update / vibe --check-upgrade  # Check for a Vibe update now, prompt to install it, and exit
-vibe --max-turns N                  # Max assistant turns (programmatic mode)
-vibe --max-price DOLLARS            # Max cumulative run cost, root + subagents; models priced 0 are free (programmatic mode)
-vibe --max-tokens N                 # Max cumulative run tokens, root + subagents (programmatic mode)
-vibe --system-prompt-file PATH      # Replace Vibe's own system prompt instructions with PATH's text (programmatic mode)
-vibe --model ALIAS                  # Model alias for this new session, not saved
-vibe --thinking LEVEL               # Thinking level of the session's model, not saved
-vibe --enabled-tools TOOL           # Enable specific tools (repeatable)
-vibe --disabled-tools TOOL          # Disable specific tools (repeatable)
-vibe --output text|json|streaming   # Output format (programmatic mode)
-```
-
-Programmatic mode never prompts for approval: a tool call that needs it is
-denied unless the run approves calls without a prompt. `--auto-approve` (or
-`--approval-policy auto-approve`) approves them, and `--smart-approve` lets a classifier
-approve the ones it judges safe. Each denied call is printed on stderr as
-`Tool call denied: <tool> (<reason>)` and listed in the export's `warnings`.
-A text run whose agent finishes without an answer says so on stderr.
-
 ## Approval Policies and Built-in Agents
 
 Every session runs one agent and one approval policy, chosen independently:
@@ -1326,470 +1195,6 @@ by `allowed_models`, or served by a provider the session does not define
 rejects the agent file like the cases above; Vibe never falls back to the
 session's model.
 
-## Built-in Slash Commands
-
-- `/help` - Show help message
-- `/config` - Full-screen settings browser. Fields show their value and origin layer (default / TOML / env / override). Type to filter, arrows to move, Enter to edit; booleans toggle, closed-set fields (theme, models) pick from a list, scalars edit inline, complex fields open a JSON editor. The edit modal shows an inspector of the layers setting the field; edits persist to the user config (`~/.vibe/config.toml`) by default, `Tab` cycles the save target through the project config (`.vibe/config.toml`, when the project layer is active) and the ephemeral session override (until restart), and `Ctrl+R` clears the field one writable layer at a time toward the default. The `tools` field opens a grouped tool list with a per-tool config editor (permission, allow/deny lists, `Ctrl+E` for raw JSON). Enabling/disabling whole MCP servers or connectors stays in `/mcp`.
-- `/model` - Select active model. The picker's `/` focuses a fuzzy search that filters the list live; arrows move, Enter saves to config, `s` keeps the pick for this session only, Esc leaves search, clears the filter, then closes. When your plan locks a model, opening the picker checks for models a plan upgrade unlocked ("· Checking for new models…" next to the title) and adds them to the open list. The footer shows the active model and its thinking level (`Name[level]`) before the context gauge; clicking it opens `/model` and keeps the prompt being typed (only while idle, like the typed command).
-- `/thinking` - Select thinking level; `/thinking <level>` (e.g. `/thinking high`) saves a level the model offers without opening the picker
-- `/theme` - Select UI theme; `auto` follows terminal/OS appearance, `mistral-dark` and `mistral-light` use the Mistral brand palette (persisted in config)
-- `/reload` - Reload configuration, agent instructions, agent and subagent profiles, and skills from disk (skills added or edited on disk are also picked up on their own while `file_watcher_for_autocomplete` is on, except in sandboxed sessions)
-- `/clear`, `/new` - Start a new conversation. Optionally pass a prompt to seed it
-- `/cd [path]` - Move the current session to another folder, keeping the conversation. The path works like a shell `cd`: relative to the session folder, `~` for home, no path for home, `-` for the folder the last `/cd` left. Tab completes folder names. An untrusted folder asks for trust first (Esc cancels and saves nothing). Only while idle. Leaving a Vibe-managed worktree releases it; it is cleaned up if it has no changes.
-- `/log` - Show path to current interaction log file
-- `/log-level` - Show or set the log level. `/log-level` prints the full chain
-  (session, env, config, effective); `/log-level set <LEVEL>` sets a
-  process-lifetime override; `/log-level set-global <LEVEL>` also persists to
-  config.toml; `/log-level unset` clears the session override. LEVEL is one of
-  DEBUG, INFO, WARNING, ERROR, CRITICAL.
-- `/debug` - Toggle debug console
-- `/compact` - Compact model context by summarizing. The session ID and visible
-  conversation stay intact; the auto title is refreshed to reflect the
-  compacted conversation (unless renamed manually).
-- `/rename <title>` - Set a manual session title. Persists to `meta.json`
-  (`title_source=manual`), updates the terminal tab title, and is never
-  overwritten by automatic title generation.
-- `/retry [additional instructions]` - Run again a model response that failed
-  with a backend error or was interrupted with Esc. The new reply replaces the
-  unfinished one and its error or interrupt row. Optional instructions are
-  passed to the model for the retry. Relevant error messages also hint at this
-  command; with nothing to retry, it says so.
-- `/pr` - List the session's pull requests and merge requests (needs
-  `enable_pr_monitoring`, on by default) in the rail's PR window, like
-  `Ctrl+X` then `p`. Opening it refreshes their status.
-  Enter opens the highlighted one, `c` its first failing CI check, `f` drafts a
-  prompt asking the agent to fix what blocks it (shown only when it needs action).
-- `/status` - Display agent statistics
-- `/context` - Show what fills the context window: a full-width gauge of the
-  window split by category (system prompt, tool definitions including MCP and
-  connector tools, skills, conversation), then free space and the
-  auto-compaction buffer (marked where compaction triggers), with a legend of
-  each category's share and estimated tokens.
-  The total comes from the model API's last call; the repartition is estimated
-  from each category's share of the characters that call actually sent. The
-  footer's token counter opens the same view when clicked (also while a turn
-  runs); a subagent shows its own window. Estimates appear only once the
-  conversation has started (at least one model call); a resumed session shows
-  its total alone until its next model call.
-- `/whoami` - Display the Mistral signed-in user, workspace, and plan
-- `/copy` - Copy the last agent message to the clipboard
-- `/raw [on|off]` - Show agent messages as their raw Markdown source, without
-  padding, bullets, boxed code blocks or tables, so a selection copies the
-  source text (wrapped lines rejoin). Without an argument it toggles. Lasts
-  for the current session only; also works while a turn runs.
-- `/paste-image` - Paste an image from the OS clipboard into the prompt.
-  **macOS only** — the command is not registered on Linux or Windows.
-- `/voice` - Configure voice settings. With voice mode on, `Ctrl+T` starts or stops recording
-- `/mcp` (or `/connectors`) - Display MCP servers and connector status. The
-  browser opens on the first item; press Up or Left to move into the fuzzy-search
-  bar, and Up again to wrap to the last item. Pass a server or connector name to
-  list its tools or open its auth panel when authentication is required
-- `/mcp add <url>` - Add a hosted OAuth MCP server. Supports `--name <alias>`,
-  repeatable `--scope <scope>`, `--transport <http|streamable-http>`,
-  `--no-login`, and `--allow-insecure-http` (permit a plaintext `http://` URL on
-  a non-localhost host such as a LAN server). Starts OAuth login by default.
-  OAuth-only; use `vibe mcp add <name> --url <url> --api-key-env <var>` for
-  API-key/static auth.
-- `vibe mcp remove <name>` - Remove an MCP server from the user configuration
-  and delete its stored OAuth credentials when available.
-- `/mcp status` - Display MCP auth state (`ok`, `needs_auth`, `static`, `stdio`)
-- `/mcp login <alias>` - Start OAuth login for an MCP server
-- `/mcp logout <alias>` - Log out from an MCP server and delete stored OAuth
-  secrets
-- `/sessions` - Open the Sessions page (also `←` on an empty prompt, or
-  `/resume`): every saved session in three columns. Left, the folders: `All`
-  with the total, then one row per project (the Desktop project when there is
-  one, else the git repository, worktrees together), the current project first,
-  each with the most urgent marker of its sessions and its count. Middle, the
-  sessions of the selected folder (all of them under `All`), latest activity
-  first; each row shows a state marker (open in another Vibe process, working,
-  waiting for you, failed, unread), the title, the branch and the last activity,
-  and sessions an agent started sit under their starter (`Space` folds them).
-  Right, the highlighted session's title, state and the end of its
-  conversation, drawn like the conversation view, with its folder and token
-  usage at the bottom. Below 110 columns the folders column goes (the list then
-  groups by project and `c` keeps the current folder), below 80 the preview
-  goes too. Sessions whose folder is gone from disk are hidden, from search
-  too, until `g` shows them (marked `(deleted)`). Keys: `↑↓/jk` move, `←`/`h`
-  go to the folders (there `↑↓/jk` pick a folder and `→`/`l`/`Enter` come
-  back), `→`/`Enter` open (Vibe moves to the session's folder, asking for trust
-  first when it is new), `n` new session in the highlighted folder, `f` fork,
-  `r` rename, `a` archive (or restore; `.` then shows archived sessions), `/`
-  search, `c` this folder only, `s` sort by activity or creation date, `.`
-  archived sessions, `g` gone folders, `?` all keys, `Esc` back to the current
-  session. A click picks a folder or a session; a click on the highlighted
-  session opens it. The page reopens where it was left (folder, highlight,
-  search, sort and toggles), on the session just opened after `→`, and shows
-  its last listing at once while it refreshes; the first listing is read as soon
-  as Vibe starts. The preview keeps the last 20 conversations it read and reads
-  the rows around the highlight ahead, so moving back and forth is instant and
-  an opened session shows its conversation while it loads. Deleting a session
-  is in `/storage`. It opens while a turn runs too; then it refuses to switch
-  sessions until the turn ends.
-- `/resume` (or `/continue`) - Open the Sessions page, like `/sessions`, but
-  only while idle.
-- `/storage` - (Behind the `experimental_enable_storage_usage` setting, off by
-  default; Mistral turns it on remotely.) Show how much disk Vibe uses: the total, active and archived
-  sessions, leftover worktrees, other Vibe data, and free disk space, then every
-  session by size. `Enter` shows a session's history and worktree; `a` archives
-  (or unarchives) and `d` deletes it after `y` (not while a process has it open).
-  `Enter` on "Archive N sessions inactive for 30+ days" opens a review: `Space`
-  toggles, `a` selects all or none, `s` sorts by size or date, `Enter` archives.
-  `r` re-measures everything. A startup warning appears once when the disk is
-  almost full (below the lower of 10% and 20 GB free).
-- `/rewind` - Rewind to a previous message. Also triggered by pressing `Esc`
-  twice on an empty input; if the input has content, the first double-`Esc`
-  clears it instead. In the rewind panel: `↑/↓` pick option, `Shift+↑/↓`
-  scroll, `←`/`Esc` edit previous message, `→` edit next message, `Enter`
-  accept, `q` quit.
-- `/branch` (alias `/fork`) - Fork the current conversation into a new resumable
-  session, leaving this session unchanged. A panel in place of the input shows
-  the `vibe --resume <id>` command that resumes the copy; `Esc` or `Enter`
-  closes it. While the agent is working, the copy stops before the running
-  turn, so during the first turn it is empty. After an automatic compaction
-  during the turn, `/branch` is refused until the turn ends.
-- `/loop [schedule] [prompt]` - With the Unified Harness, ask the model to
-  schedule a recurring prompt, e.g. `/loop every two minutes check the build`
-  or `/loop weekdays at 9am review CI`.
-  - With arguments, the full message is sent unchanged to the model, which uses
-    the `cron` tool to schedule, list, cancel, or clear prompts. Busy
-    submissions queue.
-  - Bare `/loop` opens the loop manager in place of the input, even while the
-    agent works: one row per loop (its title, recurrence such as `every 20m` or
-    `weekdays 09:00`, and next run), soonest first. The highlighted loop's full
-    instructions show in a pane under the rows, or beside them on a terminal at
-    least 140 columns wide; `PageUp`/`PageDown` or the wheel scroll it. The rows
-    keep their order while the manager is open (new loops join at the bottom)
-    and are sorted again when it reopens. `r` runs the highlighted loop now
-    (it fires as soon as the session is idle, then keeps its schedule), `d`
-    deletes the highlighted loop at once, `n` opens a form (title, schedule as an interval like `10m` or a
-    five-field cron, and multi-line instructions where `Ctrl+J` or
-    `Shift+Enter` breaks the line; `Tab`/`Shift+Tab`, `↑↓` or a click move
-    between fields, a click on a field's text also places the caret, `Enter`
-    creates, `Esc` goes back), `Enter`, `e` or a click on the
-    highlighted row opens the same form filled from that loop, where `Enter`
-    saves it in place (same loop, same next run unless the schedule changed),
-    `Esc` closes.
-  - The status rail above the input shows a loops chip while the session has
-    loops: `◷ loop in 5m`, the soonest loop's next run, rounded to the minute
-    under an hour, then to the hour or day. Clicking it, or `Ctrl+X` then `o`,
-    opens the manager like bare `/loop`; the loop list is a rail window, so
-    `←→` (or `Tab`/`Shift+Tab`) move to the next item's window. The chip is the
-    rail's leftmost: on a narrow terminal it is the first to shrink (`◷ 5m`)
-    and the first to drop.
-  - Fixed intervals have a 30-second minimum; calendar schedules use five-field
-    cron in the machine's local timezone. Maximum 50 schedules per session.
-  - Prompts run only while the session is live and idle, without catch-up bursts.
-    Schedules persist in `scheduled-loops.json` beside the Unified session and
-    are restored on resume. They do not run while Vibe is closed. `/clear`
-    starts a conversation with no schedules; the cleared session keeps its own
-    and runs them again when resumed. `/branch` copies them.
-  - Each agent has its own schedules: a subagent calling `cron` schedules,
-    lists, cancels, and clears only its own prompts, never its parent's or a
-    sibling's. A subagent's prompt fires as a message to that subagent once it
-    is idle, and its result reaches the parent like any other subagent result,
-    without starting a parent turn. Its schedules persist beside the subagent's
-    session and stop with it. `/loop` and the `loops/*` client methods still
-    show and manage only the main session's schedules.
-- `/goal [<objective>|edit|pause|resume|clear]` - Give the session a durable
-  goal that Vibe keeps working on, turn after turn, until it is done, e.g.
-  `/goal make every test in tests/api pass`. Unified Harness only; not
-  available in programmatic mode (`vibe -p`) or `vibe-acp`.
-  - `/goal <objective>` sets the goal (4,000 characters at most; point to a
-    file for a longer specification). Bare `/goal` opens a detail panel.
-    `/goal edit` edits the objective and the token budget (e.g. `200k`, or
-    empty for no budget). `/goal pause`, `/goal resume` and `/goal clear` do
-    what they say. Replacing or clearing an unfinished goal asks for
-    confirmation. All of them work while a turn runs.
-  - The status rail on the loading line shows one chip per item, each a count
-    then a muted noun, separated by `·`: `◷ loop in 5m · ◐ 1 agent · ▪ 2 tasks
-    · ● 2 PRs · ▶ goal 4m · ≡ 2/5`. The goal chip shows the time spent while it runs,
-    `✓ goal` once complete, else its status (tokens used against the budget
-    are in its window); the todo chip shows done over total. On a narrow
-    terminal the leftmost chips shrink first (`◐ 1`, `▪ 2`, `▶ 4m`), and only
-    then drop; the rail never squeezes the loading line's own text. A dimmed
-    `Ctrl+X to navigate` leads the rail until it takes focus, and is the first
-    thing to go on a narrow row. Once you use the rail (`Ctrl+X` or a chip
-    click), the hint stays hidden for 7 days, across sessions
-    (`~/.vibe/cache.toml`).
-    `Ctrl+X` focuses the rail and letters its items (`o` loops, `s` subagents, `b`
-    background tasks, `p` PRs/MRs, `g` goal, `t` todo): a letter opens that item's window
-    in place of the input box, `←→` (or `Tab`/`Shift+Tab`) and `Enter` do the same step by step, `Esc` goes
-    back. The letters show only until the next key: any key, even an arrow or
-    `Ctrl+X` again, hides them; `Ctrl+X` once they are gone shows them again. With a window open its button stays lit, `←→` (or `Tab`/`Shift+Tab`) move to
-    the previous or next item's window, and `Ctrl+X` with a letter jumps to one.
-    Clicking an item opens its window; clicking it again closes it. A click,
-    like `Ctrl+X`, works even while a picker such as `/model` or `/context`
-    fills the box, which it closes first; a form or flow in progress (a goal
-    edit, a tool approval, a question, a sign-in) keeps the box.
-    The windows list the scheduled loops (the `/loop` manager), the subagents (`Enter` views one), the running
-    background commands (`s` stops one; `Enter`, or a click on the highlighted one, shows its live
-    output with a draggable scrollbar, where `/` jumps to a search's latest match (`n`/`N` move between matches), `s` stops it
-    and `Esc` goes back to the list; stdout and stderr arrive merged, as the task runs in a terminal),
-    the PRs/MRs (as in `/pr`), the goal (`p` pause/resume, `e`
-    edit, `c` clear) and the todo list; `↑↓`/`jk` or the wheel scroll the goal,
-    todo and output windows, and `Esc` closes them. `Cmd/Alt+\` in the prompt docks
-    the whole todo list on the right instead. The
-    transcript marks each step: the goal set or changed, each goal turn, and
-    why it stopped.
-  - While the goal is active and the session is idle, Vibe starts the next
-    goal turn by itself, after any queued prompts and due `/loop` prompts.
-    These turns show no user message.
-  - The model creates a goal only when the user asks for one. It can mark the
-    goal complete (after checking each requirement), blocked, or paused (only
-    when the user asked); everything else is the user's.
-  - The goal stops when it is complete, and is then cleared: only the
-    transcript keeps its summary. It also stops when it is blocked (the model says so,
-    3 goal turns in a row make no tool call, 3 in a row have only failed tool
-    calls, or a goal turn fails); when its token budget is reached (soft: the
-    running turn finishes, and no new goal turn starts); when the account runs out of
-    credit (HTTP 402); or when the user presses `Esc`, which pauses it.
-    `/goal resume` restarts a paused, blocked or credit-limited goal; raise or
-    remove the budget with `/goal edit` to restart a budget-limited one.
-  - Tokens count the session's billable tokens (input minus cached, plus
-    output), subagents included; time excludes waiting on approvals and
-    questions.
-  - The goal persists in `goal.json` beside the Unified session. Reopening the
-    session brings an active goal back paused, and Vibe offers to resume it.
-    `/clear` and `/branch` start without a goal; `/rewind` keeps it.
-  - `max_goal_token_budget` in `config.toml` caps the budget a goal may set,
-    and a goal set without a budget gets that one.
-- `/proxy-setup` - Configure proxy and SSL certificate settings
-- `/agent` - List the agents; `/agent <name>` switches the session to one
-- `/leanstall` - Install the Lean 4 agent (leanstral)
-- `/unleanstall` - Uninstall the Lean 4 agent
-- `/plugins` - Display the plugins this session is running (Unified Harness only). Shows each plugin's name, scope, source format, content digest, and
-  components (skills, MCP servers, agents, hooks, knowledge, connectors, tools).
-  `Enter` opens a plugin's page: its description, then Author, Version, Scope,
-  Location, Format and Pinned in a label column, then its components by kind.
-  Press `r` inside the view to reload.
-- `/reload-plugins` - Re-pin this session's plugins and report what changed
-  (Unified Harness only). Re-discovers plugins from disk, re-pins the
-  snapshot, and prints a diff of added, removed, and updated plugins.
-- `/trusted-folders` - Browse the folders stored in `trusted_folders.toml`, in
-  a Trusted and an Untrusted section. `/` searches paths, `Enter` moves the
-  highlighted folder to the other section, and `f` forgets its decision, so it
-  follows the closest parent folder's decision, or Vibe asks again when it
-  opens there. `a` trusts a new folder: the path field opens on the current
-  folder, relative paths and `~` are accepted, the folders completing the
-  typed path are listed (`↑↓` to pick, `Tab` to complete), and
-  the view says why a path cannot be trusted (missing, a file, the home folder
-  or a filesystem root). Trusting a folder trusts every folder inside it,
-  except those explicitly untrusted, which the view lists. Changes apply the
-  next time Vibe starts; running sessions keep the project config they loaded.
-- `/skills` - Browse and manage skills. My Skills shows one row per installed
-  skill, sorted by name, the one its name resolves to: enabled (`●`) or disabled (`○`), Scope,
-  Source (Local, Shared or Plugin) and, for shared skills, the pinned version,
-  with `● New vN` when a number-pinned shared skill has a newer version. A
-  locked skill (from a plugin, or fixed by `enabled_skills` or a
-  `disabled_skills` pattern) shows its marker in the warning color and cannot be
-  toggled. Narrow terminals drop the Version, Source and Scope columns, in that
-  order. Skills that failed to load (a bad frontmatter, a description over 1024
-  characters, an unreadable `skills.toml`) are listed under a `Failed to load`
-  heading with their file and the reason. `/` searches names and descriptions;
-  the highlighted skill's description shows above the rows, cut to two lines.
-  `Enter` opens the skill's page: its description, then Status, Source, Scope
-  and File in a label column, then its `SKILL.md` rendered as markdown under a
-  rule. The arrows scroll that body on a page with no row to move to, and
-  PageUp/PageDown scroll it on every page; `Shift+↑↓` keeps scrolling the
-  conversation. The same keys act on the
-  highlighted row and on the page, and the footer lists them in this order:
-  `Space` turns the skill on or off for every scope (written to
-  `disabled_skills`) when its name loads that skill; on a local skill `e` opens
-  its `SKILL.md` in `$VISUAL`/`$EDITOR` (the session picks up the saved file)
-  and `x` deletes its folder after a confirmation that names the folder, with
-  Cancel focused first (a linked folder loses only its link); a sandboxed
-  session offers neither `e` nor `x`. `n` closes the browser and puts the
-  `vibe:skill-creator` skill, with "Create a new skill: ", in the input; with a
-  draft already in the input it keeps the draft and asks you to send or clear it. `/skills` also opens while
-  a turn runs: a change made then is saved at once and applies when the turn
-  ends (`Saved; it applies when the current turn ends.`); the running turn keeps
-  the skills it started with. With `experimental_enable_registry_skills`, My
-  Skills and Shared are tabs, each labelled with its count and switched with
-  `Tab`, `Shift+Tab`, `←` or `→`. Shared lists the shared skills you can still
-  add, without the Sharing column when they all share the same way: `a` adds the
-  highlighted one, tracking latest, and `Enter` opens its page to choose where
-  and at which version first. `r` removes a shared skill from every scope at
-  once, with no confirmation since adding it back from Shared restores it. A
-  shared skill's page has a row per scope (Global, and Project inside a
-  project): `vN pinned`, `alias → vN tracking`, or `not pinned`, marked
-  `(shadowed)` when the name loads another pin. Enter on a scope opens its
-  picker of aliases and versions on the choice in effect, else on the other
-  scope's, previewing the highlighted version's body: picking one pins that
-  scope at once, and `Unpin from <scope>` drops just that pin (not the last one,
-  which is what `r` is for). A shared skill not added yet starts out tracking
-  latest in Global, or in Project when another shared skill of its name holds Global,
-  since a scope pins one skill per name and pinning over another is refused;
-  each scope takes its own choice, `Don't pin here` drops one, and nothing is
-  written until Add to My Skills. Each new version of a pinned skill is
-  announced once, when a session starts. A session fetches the pinned skill
-  bodies missing from this machine and moves alias pins to their current version
-  when it starts, and again when its project changes. A sandboxed session copies
-  the versions it loads into its sandbox, and keeps its older copy of a skill
-  that tracks an alias when it cannot copy the new one. When the session's fetch
-  succeeds, at most once a day per machine, it deletes stored versions no
-  session has used for 30 days, if the registry still serves them, so a later
-  sync can fetch them again. It keeps each skill's newest stored version, every
-  version pinned globally, in this project or in another project a session read,
-  the version each alias pin last resolved to, and every version a running
-  session loads. The 30 days count from when a session last stored or used the
-  version, or else from the first cleanup that saw it. Vibe releases from before
-  this cleanup do not record what they load, so a version only they load through
-  a project pin on its number can still be deleted. The command shadows a user
-  skill named `skills`.
-- `/data-retention` - Show data retention information
-- `/release-notes` (alias `/whatsnew`) - Browse the release notes of every Vibe
-  version, newest first, in a full-screen, searchable pager. When a new
-  session starts after an upgrade (not on resume), Vibe shows the notes of
-  every release since the last one seen
-  (the newest five, then a pointer to `/release-notes`); the last seen version is
-  `seen_whats_new_version` in `~/.vibe/cache.toml`.
-- `/exit` - Exit the application
-
-## File Mentions (`@`)
-
-Type `@` in the chat input to autocomplete files and folders. A bare `@`
-lists non-hidden immediate children directly from the filesystem for fast
-browsing. Once you type a path character, Git workspaces use tracked and
-non-ignored untracked paths, including nested `.gitignore` rules; outside Git
-the picker falls back to the project tree. A path starting with `/`, `~/`,
-`./` or `../` lists that one directory instead, like a shell's Tab
-completion: typing filters its entries, hidden ones only after a `.`.
-Enter inserts the chosen path and closes the picker; Tab on a folder inserts
-it and keeps the picker open on its entries. A query ending in a folder's `/`
-lists that folder itself first, preselected, so Enter keeps it; typing a name
-drops that row. Paths with spaces are inserted
-quoted (`@'~/My Folder/'`). Your message text is sent as-is (the `@path` stays in the prompt);
-behavior then depends on the mention kind:
-
-- **Text files** trigger a synthetic `read_file` tool call injected right
-  after your message, so the file content arrives as a fresh tool result
-  every turn (no caching/dedup). The same limits as the `read_file` tool
-  apply (~2000 lines / 64 KB per call; larger files are truncated or
-  reported as an error result). Re-mentioning a file always re-reads it.
-- **Folders** are not read automatically — the path stays in your message
-  text and the agent can `read_file`/`grep` it on demand.
-- **Image files** (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`) become image
-  attachments — sent alongside the prompt as native multimodal content for
-  vision-capable models.
-
-Image attachments:
-
-- Require `supports_images = true` on the active model in `config.toml`.
-  The legacy loop rejects an image its model cannot read; under
-  the Unified Harness the agent is shown a description of the image
-  instead, and with no describer reachable the CLI refuses a pasted image.
-- The describer is picked automatically: any `supports_images` model on
-  the active model's **own** provider, no config needed. Same provider
-  means same key and same endpoint, so no image goes anywhere the session
-  was not already talking. A `vision_model` in `config.toml` overrides
-  that choice and is the only way to reach another provider.
-- Each image is then described once as the turn's input is prepared, and
-  the agent receives the text inside an `<image alias="...">` block in
-  place of the pixels. The user's prompt steers what the describer looks
-  for, and the description is reused for the rest of the session. The
-  describer never reasons, whatever its `thinking` says: the trace is
-  charged against the description budget and buys nothing on a
-  transcription. Claude models that can't turn thinking off (Opus 5.5,
-  Sonnet 5.5, Fable 5) reason at their lowest level instead.
-- A describe that fails does not fail the turn. The agent gets a
-  placeholder saying the image could not be read, and a warning names the
-  image and the provider's reason.
-- With no describer reachable the image is left alone, and a model that
-  cannot read images gets `[Image]` and, for an image from a file, a
-  `file://` link to it.
-- Snapshotted into `<session_dir>/attachments/<sha1>.<ext>` so that
-  resumed sessions stay reproducible even if the source file is moved.
-- Capped at 10 MiB per image and 8 images per message.
-- Out-of-project paths work via `@/abs/path/to.png` or `@~/path/to.png`;
-  the picker completes them one directory at a time.
-  Drag-and-drop from Finder into Terminal, iTerm2, or Ghostty is
-  intercepted at paste time: if the pasted content is a standalone existing
-  absolute or home-relative file or folder (or a newline-delimited list of
-  them), the input automatically prepends `@` and quotes paths containing
-  spaces. This applies to text files and folders (images become
-  `[Image #N]` placeholders, see below); pasted prose, relative paths, and
-  missing paths are left unchanged. Pasting the same text again before any
-  other edit undoes the conversion and keeps the paths as plain text. Only
-  a paste or drop converts paths: typed text, text pasted around a path,
-  and prompts recalled from history or the queue are never rewritten.
-- **Image copy/paste from the clipboard** (**macOS only** for now):
-  writes the image to a persistent temporary PNG, inserts a numbered
-  `[Image #N]` placeholder at the cursor, then snapshots it under the
-  session attachments on submit. A pasted standalone image path becomes a
-  placeholder too. In a `!` shell command the raw path is inserted instead.
-  Two entry points:
-  1. `Ctrl+V` keybinding inside the prompt.
-  2. `/paste-image` slash command.
-
-  Uses `osascript` with a TIFF→PNG fallback via `sips`. On Linux and
-  Windows the binding and the slash command are not registered at all,
-  so the feature is invisible to users on those platforms.
-- Rendered in the chat bubble as one dim `attached image:` footer line
-  per image, linking each attachment to its snapshot. Clicking opens the
-  file with the OS default image viewer.
-
-## Footer
-
-The bottom row of the CLI reads, left to right:
-
-- The working directory, elided from the start (`…/vibe/cli-rust`) so the project name stays visible. Once shortened, it is followed by `⧉`: clicking it copies the whole path.
-- On the right, with a Vibe key (chat plan) and a Mistral model, the monthly Vibe Code usage gauge `usage ██▍    40%`: the organization's spend against its allowance, re-read after each turn (at most once a minute), right after a rate limit and when the model changes. Without pay-as-you-go its fill turns yellow from 75% and red from 90% (Vibe Code stops at 100%); with pay-as-you-go it keeps its color and reads `· PAYG`, since usage past the allowance is billed. It is absent for API and Codestral keys, non-Mistral models, members without permission to see the organization's usage, and platforms without the billing API.
-- Then the context gauge `ctx ▍      23k/600k`.
-
-The session's PRs/MRs live on the status rail above the input box, with `enable_pr_monitoring` (on by default): `● PR #123`. The dot's color gives its state (green mergeable, red action needed or closed, purple merged, grey draft or waiting). Several PRs/MRs show their count, `● 2 PRs`, whatever their state, like the list it opens. A bold label means a new PR/MR or a status change not seen yet. Clicking it, or `Ctrl+X` then `p`, opens the `/pr` list and refreshes the statuses, which name the cause when known (`CI failing`, `changes requested`, `conflicts`). PRs/MRs are found when the session starts, after turns (at most once a minute), and when a `gh pr create`/`glab mr create` runs; statuses refresh about every minute.
-
-On narrow terminals the footer first turns the context then usage gauges into one-cell levels (`ctx ▁ 4%`), then shortens the working directory to its last folder (`…/cli-rust ⧉`), then drops the gauges' numbers. The working directory, its copy icon and the gauges stay.
-
-The input box's top border names the active model with its thinking level (`mistral-medium-3.5[medium]`, the level muted) before the mode label, which is colored by the agent's safety; the borders themselves are neutral. Clicking the model opens `/model` while the session is idle. On narrow terminals the border drops the thinking level, then elides and hides the model; the mode stays whole.
-
-## Input Queue
-
-Prompts submitted while the agent is running are accepted by the app server
-and merged into a single follow-up turn, so everything queued during one
-generation is delivered to the agent together (not one turn per prompt) once
-it finishes. Each queued prompt keeps its own message so it stays individually
-editable and removable. This includes plain prompts, `/skill ...`
-prompts, and prompts with `@` mentions. `!bash` and non-side-channel slash
-commands require an idle session and are rejected while busy
-with a notice above the input that stays until the next key. **Ctrl+C** removes the newest queued prompt (LIFO); **Esc**
-interrupts the active turn and pauses the remaining queue; pressing Enter
-(empty or not) on a paused queue resumes it. The queue's keys (`Enter steer`,
-`Ctrl+C cancel last queued message`) show on its `» Queued` header, which
-leaves the loading line to the interrupt hint and the status rail.
-
-Allowlisted slash commands (`side_channel=True`) run immediately via a
-side channel while the agent or bash is busy, or while prompts are queued.
-Only one side-channel command runs at a time. Besides read-only commands
-(`/help`, `/status`, `/copy`, ...), this includes settings a running turn
-never reads (`/theme`, `/log-level`, `/voice`, `/proxy-setup`,
-`/trusted-folders`), whose changes
-are saved at once, `/branch`, which forks the conversation as it was before
-the running turn, and `/sessions`, whose page lists and edits other sessions
-but refuses to switch sessions until the turn ends. These still wait for a compaction or agent install to finish.
-`/goal` and its subcommands also work while a turn runs: the app server tells
-the model about the change before its next turn.
-
-Commands that change what a turn reads (e.g. `/config`, `/model`,
-`/thinking`, `/clear`, `/compact`, `/rewind`, `/resume`,
-`/reload`, `/leanstall`, `/unleanstall`, `/retry`, `/mcp`,
-`/connectors`, `/plugins`, `/reload-plugins`, `/skills`) are rejected while
-busy and can be retried when the session is idle. A paused queue does not count
-as busy: these commands run, and `/retry` re-runs the interrupted or failed
-turn first; the queued prompts are sent once the retry completes, and stay
-held if it fails or is interrupted. Only `/clear`, `/compact`, `/rewind`
-(also reached with Esc twice) and `/resume`, which would drop the queue, wait
-until it is resumed or emptied.
-
-While the queue is non-empty and the agent is busy, pressing **Up**
-enters queue selection mode: the last queued item is highlighted and
-the input is locked (no cursor, no typing). **Up/Down** navigate
-between queued prompts, **Enter** loads the selected prompt into the input
-for editing (press Enter again to update it in-place), **Backspace** (or
-**Ctrl+C**) removes the selected item and moves selection to the next, and
-**Esc** exits selection mode and
-restores the original input text.
-
 ## Plugins
 
 Plugins are bundled extension packages that can contribute skills, MCP servers,
@@ -1805,9 +1210,14 @@ Each subdirectory inside a plugins directory is a single plugin root.
 To turn a plugin off without uninstalling it, list its manifest `name` in
 `disabled_plugins` in `config.toml` (e.g. `disabled_plugins = ["my-plugin"]`).
 A plugin whose `ai.mistral.vibe` extension sets `"defaultEnabled": false` is
-off until its name is in `enabled_plugins`. Both lists add up across config
-layers, `disabled_plugins` wins, and an off plugin contributes nothing to
-sessions.
+off until its name is in `enabled_plugins`. The highest config layer that
+lists a plugin in either list decides it (admin, then `VIBE_*` environment,
+then the project's `.vibe/config.toml`, then the user's), and within one layer
+`disabled_plugins` wins: a project can turn on a plugin its user turned off.
+A plugin no layer lists keeps its default. An off plugin contributes nothing
+to sessions.
+Vibe's own plugins stay on whatever these lists say: `vibe`, and the app's
+own `vibe-cli` (in the CLI) or `desktop` (in Vibe Desktop).
 
 ### Plugin Manifest (`plugin.json`)
 
@@ -1868,7 +1278,12 @@ A plugin tree may contain any combination of:
 
 Environment variables `PLUGIN_ROOT` and `PLUGIN_DATA` are injected
 automatically into MCP server and hook processes and are reserved. Plugin
-hooks run in the plugin directory.
+hooks run in the plugin directory. `PLUGIN_DATA` is the plugin's own data
+folder under `~/.vibe/plugin-data`: one per install path for a local plugin
+(another project's plugin of the same name has its own, and a plugin moved
+elsewhere starts afresh), one per account for a library plugin. It is kept
+between sessions, restarts and updates, and when the plugin is turned off or
+removed or the user signs out. Sessions running at the same time share it.
 
 ### Foreign Plugin Formats
 

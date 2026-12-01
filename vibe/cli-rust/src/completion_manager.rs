@@ -1,4 +1,4 @@
-//! Shared slash-command, file-path, and skill-mention completion state.
+//! Shared slash-command, file-path, plugin and skill-mention completion state.
 
 use crate::app::App;
 use crate::commands;
@@ -8,13 +8,31 @@ use crate::skill::SkillOrigin;
 use crate::utils::fuzzy;
 
 mod file_entries;
+pub mod plugin_entries;
+mod skill_entries;
 
 #[derive(Clone, PartialEq)]
 pub struct CompletionEntry {
     pub label: String,
     pub description: String,
-    /// Where a skill row comes from; `None` for built-in commands and files.
-    pub origin: Option<SkillOrigin>,
+    /// Where a skill or plugin row comes from; `None` for built-in commands and files.
+    pub origin: Option<Origin>,
+}
+
+/// The tag leading a row's description: a skill's origin, or `plugin`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Skill(SkillOrigin),
+    Plugin,
+}
+
+impl Origin {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Skill(origin) => origin.label(),
+            Self::Plugin => "plugin",
+        }
+    }
 }
 
 enum ActiveCompletion {
@@ -61,8 +79,15 @@ pub fn refresh(app: &mut App) {
     }
     let entries = match active {
         Some(ActiveCompletion::Slash) => slash_entries(app),
-        Some(ActiveCompletion::File { start, end }) => file_entries::entries(app, start, end),
-        Some(ActiveCompletion::Skill { start, end }) => skill_entries(app, start, end),
+        Some(ActiveCompletion::File { start, end }) => {
+            app.completion.plugins.wanted = true;
+            let mut entries = plugin_entries::entries(app, start, end);
+            if app.session.startup_config.enable_file_autocomplete {
+                entries.extend(file_entries::entries(app, start, end));
+            }
+            entries
+        }
+        Some(ActiveCompletion::Skill { start, end }) => skill_entries::entries(app, start, end),
         Some(ActiveCompletion::Dir { start, end }) => dir_completion::entries(app, start, end),
         None => Vec::new(),
     };
@@ -134,6 +159,7 @@ fn accept_with(app: &mut App, descend: bool) -> bool {
         return false;
     };
     let mut replacement = entry.label.clone();
+    let plugin = entry.origin == Some(Origin::Plugin);
     app.chat_input.sync_mentions();
     match active(app) {
         Some(ActiveCompletion::Slash) => {
@@ -142,6 +168,9 @@ fn accept_with(app: &mut App, descend: bool) -> bool {
                 .unwrap_or(&replacement)
                 .to_owned();
             app.chat_input.cursor = app.chat_input.input.len();
+        }
+        Some(ActiveCompletion::File { start, end }) if plugin => {
+            plugin_entries::insert(app, &replacement, start, end)
         }
         Some(ActiveCompletion::File { start, end }) => {
             if file_entries::insert(app, &replacement, start, end, descend) {
@@ -196,8 +225,8 @@ pub fn tab(app: &mut App) {
     }
 }
 
-/// True when the active completion is a file (`@`) completion.
-pub fn active_is_file(app: &App) -> bool {
+/// True when an `@` token is open: it completes files and plugins.
+pub fn active_is_at_mention(app: &App) -> bool {
     matches!(active(app), Some(ActiveCompletion::File { .. }))
 }
 
@@ -227,7 +256,7 @@ fn active(app: &App) -> Option<ActiveCompletion> {
     if let Some((start, end)) = dir_completion::span(app, caret) {
         return Some(ActiveCompletion::Dir { start, end });
     }
-    if let Some(start) = skill_mention_start(app) {
+    if let Some(start) = skill_entries::mention_start(app) {
         return Some(ActiveCompletion::Skill { start, end: caret });
     }
     if app.chat_input.mode == InputMode::Slash {
@@ -235,31 +264,8 @@ fn active(app: &App) -> Option<ActiveCompletion> {
         return (!input.contains(char::is_whitespace)).then_some(ActiveCompletion::Slash);
     }
     let start = file_entries::mention_start(&input[..caret])?;
-    if !file_entries::is_open(&input[start + 1..caret]) {
-        return None;
-    }
-    app.session
-        .startup_config
-        .enable_file_autocomplete
+    file_entries::is_open(&input[start + 1..caret])
         .then_some(ActiveCompletion::File { start, end: caret })
-}
-
-/// Start of a `/skill` token ending at the caret: the whitespace-delimited
-/// word must begin with `/` past the start of the input, like the app
-/// server's mention parsing. Shell mode keeps paths literal, and the command
-/// word a leading `/` opens stays a slash command.
-fn skill_mention_start(app: &App) -> Option<usize> {
-    let input = &app.chat_input.input;
-    let end = crate::chat_input::clamp_offset(input, app.chat_input.cursor);
-    let start = input[..end]
-        .char_indices()
-        .rev()
-        .find(|(_, character)| character.is_whitespace())
-        .map_or(0, |(index, character)| index + character.len_utf8());
-    let command_word = start == 0 && app.chat_input.mode == InputMode::Slash;
-    let mentionable = matches!(app.chat_input.mode, InputMode::Prompt | InputMode::Slash);
-    let mention = start > 0 && input[start..end].starts_with('/');
-    (mentionable && !command_word && mention).then_some(start)
 }
 
 /// `/help` and `/config` outrank equal matches, on the `fuzzy::score` scale.
@@ -285,30 +291,6 @@ fn slash_entries(app: &App) -> Vec<CompletionEntry> {
             let score =
                 fuzzy::score(&query, &entry.label[1..].to_lowercase())? + boost(&entry.label);
             Some((score, entry))
-        })
-        .collect();
-    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    scored.into_iter().map(|(_, entry)| entry).collect()
-}
-
-/// User-invocable skills matching the `/` query, best score first; ties keep
-/// the discovery order.
-fn skill_entries(app: &App, start: usize, end: usize) -> Vec<CompletionEntry> {
-    let query = app.chat_input.input[start + 1..end].to_lowercase();
-    let mut scored: Vec<(i64, CompletionEntry)> = app
-        .completion
-        .skills
-        .iter()
-        .filter_map(|skill| {
-            let score = fuzzy::score(&query, &skill.name.to_lowercase())?;
-            Some((
-                score,
-                CompletionEntry {
-                    label: format!("/{}", skill.name),
-                    description: skill.description.clone(),
-                    origin: Some(skill.origin),
-                },
-            ))
         })
         .collect();
     scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));

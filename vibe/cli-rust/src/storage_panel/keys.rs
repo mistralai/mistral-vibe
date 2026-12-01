@@ -28,10 +28,15 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
     }
 }
 
-/// While a bulk archive waits for its scan, Esc stops waiting and writes the result.
+/// While an action runs, Esc closes the panel and the action keeps running; while a bulk archive
+/// waits for its scan, Esc stops waiting and writes the result.
 fn busy_key(app: &mut App, key: KeyEvent) {
-    if key.code == KeyCode::Esc {
-        bulk::stop_waiting(app);
+    if key.code != KeyCode::Esc {
+        return;
+    }
+    match bulk::waiting_for_scan(app) {
+        true => bulk::stop_waiting(app),
+        false => super::close(app),
     }
 }
 
@@ -102,8 +107,7 @@ fn review_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
                 review.selected.insert(id);
             }
         }
-        KeyCode::Char('a') if review.selected.len() == len => review.selected.clear(),
-        KeyCode::Char('a') => review.selected = review.order.iter().cloned().collect(),
+        KeyCode::Char('a') => select_all(app),
         KeyCode::Char('s') if review.kind != ReviewKind::Cleanup => sort(app),
         KeyCode::Enter => bulk::start_bulk(app, client),
         _ => {}
@@ -127,11 +131,24 @@ fn open_review(app: &mut App, kind: ReviewKind) {
     let order = review::review_order(snapshot, kind, current, false);
     let review = &mut app.storage.review;
     review.kind = kind;
-    review.selected = order.iter().cloned().collect();
+    review.selected = review::default_selection(snapshot, kind, &order);
     review.order = order;
     review.by_date = false;
     review.list.reset();
     app.storage.view = View::Review;
+}
+
+/// `a`: check every offered item but the folders too large to check, or clear once they all are.
+fn select_all(app: &mut App) {
+    let Some(snapshot) = app.storage.usage.snapshot.as_ref() else {
+        return;
+    };
+    let review = &mut app.storage.review;
+    let all = review::default_selection(snapshot, review.kind, &review.order);
+    review.selected = match all.is_subset(&review.selected) {
+        true => Default::default(),
+        false => all,
+    };
 }
 
 /// `s`: switch between size and date, keeping the highlighted session.

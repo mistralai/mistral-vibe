@@ -4,7 +4,6 @@ import asyncio
 import base64
 from collections.abc import AsyncIterator, Callable
 import contextlib
-import importlib
 import json
 from pathlib import Path
 import tomllib
@@ -15,7 +14,10 @@ import pytest
 import respx
 import tomli_w
 
-from tests.app_server.backend_contract.conftest import connect_backend_contract_host
+from tests.app_server.backend_contract.conftest import (
+    add_alternate_model,
+    connect_backend_contract_host,
+)
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._unified_harness_backend_adapter import saved_selection
 from vibe.app_server.events import ServerWarning, TurnCompleted
@@ -545,7 +547,7 @@ async def test_a_turn_ends_while_a_move_holds_the_configuration(
     the configuration is free, the pick lands once and the next turn runs on it.
     """
     config_writes = _record_config_writes(monkeypatch)
-    _add_alternate_model(config_dir)
+    add_alternate_model(config_dir)
     started = asyncio.Event()
     release = asyncio.Event()
     models: list[str] = []
@@ -601,24 +603,11 @@ async def test_a_turn_ends_while_a_move_holds_the_configuration(
     assert len(config_writes) == (1 if session_api_path else 0)
 
 
-def _add_alternate_model(config_dir: Path) -> None:
-    """Add a model with the alias ``alternate`` to the user config."""
-    # GitPython's first import puts its executable in the environment for a
-    # moment; a derivation taken then differs by more than the model, which
-    # sends the switch past ``config/write``. Imported first, so it cannot.
-    importlib.import_module("vibe.core.git.repository")
-    config_file = config_dir / "config.toml"
-    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
-    config["models"].append({
-        "name": "alternate-model",
-        "provider": "mistral",
-        "alias": "alternate",
-    })
-    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
-
-
 def _record_config_writes(monkeypatch: pytest.MonkeyPatch) -> list[object]:
-    """The ``config/write`` requests the Session API accepted."""
+    """The ``config/write`` requests the Session API accepted that switch to the
+    alternate model. The app server also writes its tools when the session
+    opens, which are not counted.
+    """
     from mistralai_vibe_local_harness.vibe._session_api_transport import (
         LocalSessionApiTransport,
     )
@@ -630,7 +619,10 @@ def _record_config_writes(monkeypatch: pytest.MonkeyPatch) -> list[object]:
         self: LocalSessionApiTransport, method: str, params: Any, result_type: Any
     ) -> Any:
         response = await request(self, method, params, result_type)
-        if method == "app_server/session/config/write":
+        if (
+            method == "app_server/session/config/write"
+            and params.config.completion.get("model") == "alternate-model"
+        ):
             writes.append(params)
         return response
 
@@ -650,7 +642,7 @@ async def _pick_a_model_mid_turn(
 
     Fails unless ``runtime/updated`` announces the pick once the turn ends.
     """
-    _add_alternate_model(config_dir)
+    add_alternate_model(config_dir)
     started = asyncio.Event()
     release = asyncio.Event()
     models: list[str] = []

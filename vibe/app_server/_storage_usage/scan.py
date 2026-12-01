@@ -1,21 +1,26 @@
 """The storage scan, a job of the background worker process.
 
-It walks every session history, then the data no session owns, then the
-worktrees, re-measuring only those a change signal says may have changed
-(``signals.py``), all of them on the daily full scan and on Refresh. Past the
-time limit a worktree keeps its last size, or none ("not measured yet").
+It measures the session histories, then the data no session owns, then the
+worktrees. A history is re-measured only when its file times moved
+(``histories.py``), a worktree only when a change signal says it may have
+changed (``signals.py``); the daily full scan and Refresh re-measure every one.
+Past the time limit a worktree keeps its last size, or none ("not measured
+yet").
 
-Read only, and pure: the app server passes what it remembered from the last
-scan and gets the next cache document back, which it writes itself.
+Read only: the app server passes what it remembered from the last scan and
+gets the next cache document back, which it writes itself. Besides the request
+and the disk, it reads the wall clock once: a history signature compares file
+times with it to tell a time that has settled from one a write in this very
+tick may not have moved yet (``histories.py``).
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 import time
-from typing import Any
+from typing import Any, TypeGuard
 
 from vibe.app_server._background_worker_process import Job, JobSet
 from vibe.app_server._storage_usage.attribution import (
@@ -24,7 +29,10 @@ from vibe.app_server._storage_usage.attribution import (
     WorktreeFolder,
     read_sessions,
     read_worktrees,
+    session_places,
 )
+from vibe.app_server._storage_usage.histories import history_signature
+from vibe.app_server._storage_usage.rules import points_into
 from vibe.app_server._storage_usage.signals import (
     Signals,
     git_admin_dir,
@@ -91,12 +99,37 @@ class WorktreeMeasure:
 
 
 @dataclass(frozen=True, slots=True)
+class HistoryMeasure:
+    bytes: int
+    newest_mtime_ms: int
+    signature: str
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "bytes": self.bytes,
+            "newestMtime": self.newest_mtime_ms,
+            "signature": self.signature,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> HistoryMeasure | None:
+        if not isinstance(value, dict):
+            return None
+        size, newest = value.get("bytes"), value.get("newestMtime")
+        signature = value.get("signature")
+        if not (_is_int(size) and _is_int(newest) and isinstance(signature, str)):
+            return None
+        return cls(size, newest, signature)
+
+
+@dataclass(frozen=True, slots=True)
 class Previous:
     """What the last scan left in the cache."""
 
     worktrees: dict[str, WorktreeMeasure] = field(default_factory=dict)
     child_roots: dict[str, str] = field(default_factory=dict)
     last_full_scan_at: int | None = None
+    histories: dict[str, HistoryMeasure] = field(default_factory=dict)
 
     @classmethod
     def from_cache(cls, document: dict[str, Any] | None) -> Previous:
@@ -123,8 +156,21 @@ class Previous:
             if isinstance(raw_roots, dict)
             else {}
         )
+        raw_histories = document.get("histories")
+        histories = (
+            {
+                key: measured
+                for key, value in raw_histories.items()
+                if isinstance(key, str)
+                and (measured := HistoryMeasure.from_json(value)) is not None
+            }
+            if isinstance(raw_histories, dict)
+            else {}
+        )
         last_full = document.get("lastFullScanAt")
-        return cls(worktrees, child_roots, last_full if _is_int(last_full) else None)
+        return cls(
+            worktrees, child_roots, last_full if _is_int(last_full) else None, histories
+        )
 
     def to_args(self) -> dict[str, Any]:
         return {
@@ -133,6 +179,9 @@ class Previous:
             },
             "childRoots": self.child_roots,
             "lastFullScanAt": self.last_full_scan_at,
+            "histories": {
+                key: value.to_json() for key, value in self.histories.items()
+            },
         }
 
 
@@ -143,7 +192,7 @@ class ScanRequest:
     session_roots: tuple[Path, ...]
     now_ms: int
     time_limit_s: float
-    # The Refresh button: re-measure every worktree.
+    # The Refresh button: re-measure every history and worktree.
     full: bool = False
     # False for a scan after an archive: it never becomes the daily full one.
     allow_daily_full: bool = True
@@ -198,10 +247,14 @@ class ScanRequest:
 @dataclass(slots=True)
 class _Progress:
     budget: Budget
+    # The wall clock when the scan started, in nanoseconds.
+    now_ns: int
     seen: SeenFiles = field(default_factory=SeenFiles)
     skipped: int = 0
     cut: bool = False
     remeasured: int = 0
+    # The history sizes the next scan may reuse.
+    histories: dict[str, HistoryMeasure] = field(default_factory=dict)
 
     def take(self, measured: Measured) -> Measured:
         self.skipped += measured.skipped
@@ -209,19 +262,20 @@ class _Progress:
         return measured
 
 
-def scan(request: ScanRequest, budget: Budget | None = None) -> dict[str, Any]:
+def scan(
+    request: ScanRequest,
+    budget: Budget | None = None,
+    wall_clock: Callable[[], int] = time.time_ns,
+) -> dict[str, Any]:
     """The next cache document."""
     started = time.monotonic()
     budget = budget or Budget(deadline=started + request.remaining_s())
-    progress = _Progress(budget)
+    progress = _Progress(budget, wall_clock())
     full = request.is_full()
     layout = Layout()
     read_sessions(list(request.session_roots), request.previous.child_roots, layout)
     read_worktrees(request.worktrees_root, layout)
-    histories = {
-        session_id: _measure_history(session, progress)
-        for session_id, session in layout.sessions.items()
-    }
+    histories = _measure_histories(request, layout, full, progress)
     unknown_folders: list[StorageLeftoverFolder] = []
     other = _measure_other(request, layout, progress, unknown_folders)
     worktree_rows, measures, all_measured = _measure_worktrees(
@@ -257,6 +311,9 @@ def scan(request: ScanRequest, budget: Budget | None = None) -> dict[str, Any]:
         ),
         "worktrees": {key: value.to_json() for key, value in measures.items()},
         "childRoots": layout.child_roots,
+        "histories": {
+            key: value.to_json() for key, value in progress.histories.items()
+        },
         "neverSuggested": sorted(
             session_id
             for session_id, session in layout.sessions.items()
@@ -278,11 +335,57 @@ def storage_jobs() -> JobSet:
     return {SCAN_JOB: Job(run)}
 
 
-def _measure_history(session: SessionFolder, progress: _Progress) -> Measured:
+def _measure_histories(
+    request: ScanRequest, layout: Layout, full: bool, progress: _Progress
+) -> dict[str, Measured]:
+    histories: dict[str, Measured] = {}
+    for session_id, session in layout.sessions.items():
+        previous = request.previous.histories.get(session_id)
+        histories[session_id], measured = _measure_history(
+            session, previous, full, progress
+        )
+        if measured is not None:
+            progress.histories[session_id] = measured
+    return histories
+
+
+def _measure_history(
+    session: SessionFolder,
+    previous: HistoryMeasure | None,
+    full: bool,
+    progress: _Progress,
+) -> tuple[Measured, HistoryMeasure | None]:
+    """The history's size, reused from ``previous`` when its signature still
+    holds and the scan is not full, and what to keep of it for the next scan.
+
+    Kept only when no file had several hard links: such a file counts once
+    per scan, in whichever folder ``progress.seen`` meets it first.
+    """
+    signature = history_signature(
+        [session.path, *sorted(session.children)], progress.now_ns, progress.budget
+    )
+    if not full and previous is not None and signature == previous.signature:
+        reused = Measured(previous.bytes, newest_mtime_ms=previous.newest_mtime_ms)
+        return reused, previous
     measured = progress.take(measure(session.path, progress.budget, progress.seen))
     for child in session.children:
         measured.add(progress.take(measure(child, progress.budget, progress.seen)))
-    return measured
+    if not measured.complete:
+        # Cut by the time limit. A signature of None (budget spent or a folder
+        # unreadable) is not evidence of a change, so keep previous: shown, as
+        # a worktree keeps its size past the limit, and for the next scan,
+        # which checks its signature before reusing it.
+        if previous is not None and signature in {None, previous.signature}:
+            kept = Measured(
+                previous.bytes, newest_mtime_ms=previous.newest_mtime_ms, complete=False
+            )
+            return kept, previous
+        return measured, None
+    # No signature: a folder could not be read whole, or a write is too recent
+    # to rule out one in the same tick. Either way, nothing to keep.
+    if signature is None or measured.skipped or measured.hard_links:
+        return measured, None
+    return measured, HistoryMeasure(measured.bytes, measured.newest_mtime_ms, signature)
 
 
 def _measure_other(
@@ -292,7 +395,9 @@ def _measure_other(
     folders: list[StorageLeftoverFolder],
 ) -> list[StorageOtherUsage]:
     """Other Vibe data by kind; each unknown bucket folder measured whole is
-    added to ``folders``.
+    added to ``folders``, unless a saved session, active or archived, works
+    in it (its cwd or a worktree its metadata lists): such a folder is that
+    session's, never offered for cleanup.
     """
     sizes: dict[StorageOtherKind, int] = {}
     paths: dict[StorageOtherKind, Path] = {}
@@ -303,6 +408,15 @@ def _measure_other(
 
     budget, seen = progress.budget, progress.seen
     unknown = {path: item for item, path in layout.unknown_folders.items()}
+    places = (
+        [
+            place
+            for session in layout.sessions.values()
+            for place in session_places(session)
+        ]
+        if unknown
+        else []
+    )
     for child in layout.orphan_children:
         add("orphan_history", child.parent, measure(child, budget, seen))
     scratchpad = request.home / _SCRATCHPAD
@@ -310,7 +424,11 @@ def _measure_other(
     for kind, path in layout.worktree_other:
         allocated = kind == "worktree_template"
         measured = measure(path, budget, seen, allocated=allocated)
-        if path in unknown and measured.complete:
+        if (
+            path in unknown
+            and measured.complete
+            and not points_into(path.resolve(), places)
+        ):
             folders.append(
                 StorageLeftoverFolder(
                     id=unknown[path], path=str(path), bytes=measured.bytes
@@ -525,7 +643,7 @@ def _leftover_cleanup(
     )
 
 
-def _is_int(value: object) -> bool:
+def _is_int(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
@@ -533,6 +651,7 @@ __all__ = [
     "CACHE_VERSION",
     "DAILY_FULL_SCAN_MS",
     "SCAN_JOB",
+    "HistoryMeasure",
     "Previous",
     "ScanRequest",
     "WorktreeMeasure",

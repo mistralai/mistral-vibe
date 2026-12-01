@@ -12,6 +12,7 @@ import respx
 
 from tests.conftest import build_test_vibe_config
 from tests.skills.registry.conftest import make_item
+from tests.stubs.fake_platform_credentials import FakePlatformCredentials
 from vibe.core.platform_auth import ApiKeyPlatformCredentialProvider
 from vibe.core.skills.models import ManifestEntry
 from vibe.core.skills.registry import (
@@ -685,3 +686,78 @@ def test_remove_skill_skips_a_symlinked_project_manifest(
 
     assert _service.remove_skill("sk", _service.SkillScope.PROJECT) is False
     assert not escaped.exists()
+
+
+@pytest.mark.asyncio
+async def test_shared_catalog_lists_once_for_a_burst_until_it_goes_stale(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(_service, "_resolve_endpoint", _endpoint)
+    listing = respx_mock.get(_URL).mock(
+        return_value=httpx.Response(200, json=_catalog_page("xyz", "al"))
+    )
+    now = 0.0
+    shared = _service.SharedSkillCatalog(reuse_seconds=30, clock=lambda: now)
+    config = _config(experimental_enable_registry_skills=True)
+
+    burst = await asyncio.gather(*(shared.list(config) for _ in range(5)))
+    now = 29.0
+    await shared.list(config)
+    now = 31.0
+    stale = await shared.list(config)
+
+    assert [[item.name for item in catalog] for catalog in burst] == [["al"]] * 5
+    assert [item.name for item in stale] == ["al"]
+    assert listing.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_shared_catalogs_of_two_organizations_with_one_id_token_are_apart(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    def endpoint(_config: Any, credentials: Any = None) -> _service._Endpoint:
+        return _service._Endpoint("https://api.mistral.ai/v1", credentials)
+
+    monkeypatch.setattr(_service, "_resolve_endpoint", endpoint)
+    respx_mock.get(_URL).mock(
+        side_effect=[
+            httpx.Response(200, json=_catalog_page("xyz", "first-org")),
+            httpx.Response(200, json=_catalog_page("abc", "second-org")),
+        ]
+    )
+    shared = _service.SharedSkillCatalog(clock=lambda: 0.0)
+    config = _config(experimental_enable_registry_skills=True)
+
+    first = await shared.list(
+        config, credentials=FakePlatformCredentials("oidc:v1:user-a:org-1")
+    )
+    second = await shared.list(
+        config, credentials=FakePlatformCredentials("oidc:v1:user-a:org-2")
+    )
+
+    assert [item.name for item in first] == ["first-org"]
+    assert [item.name for item in second] == ["second-org"]
+
+
+@pytest.mark.asyncio
+async def test_a_shared_catalog_listing_sends_the_credential_it_is_kept_under(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    def endpoint(_config: Any, credentials: Any = None) -> _service._Endpoint:
+        return _service._Endpoint("https://api.mistral.ai/v1", credentials)
+
+    monkeypatch.setattr(_service, "_resolve_endpoint", endpoint)
+    route = respx_mock.get(_URL).mock(
+        return_value=httpx.Response(200, json=_catalog_page("xyz", "al"))
+    )
+    shared = _service.SharedSkillCatalog(clock=lambda: 0.0)
+
+    # Account B signs in between the listing's keying resolve and its request.
+    await shared.list(
+        _config(experimental_enable_registry_skills=True),
+        credentials=FakePlatformCredentials("oidc:v1:a", switch_to="oidc:v1:b"),
+    )
+
+    assert [call.request.headers["Authorization"] for call in route.calls] == [
+        "Bearer fake-id-token:oidc:v1:a"
+    ]

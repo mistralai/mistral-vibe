@@ -16,6 +16,7 @@ use crate::core::tools::result::model_visible_content_block;
 use crate::core::wire::completion::{AgentCompletionAcceptance, CompletionCandidate};
 use crate::core::wire::content::{ContentBlock, text_content, validate_non_empty_content};
 use crate::core::wire::tool::{ProtocolError, StructuredContent, ToolResult};
+use crate::core::wire::user_message::TurnInputKind;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -75,7 +76,15 @@ pub(crate) enum PreToolCallOutput {
 #[serde(tag = "hook", content = "input", rename_all = "snake_case")]
 pub(crate) enum HookCall {
     PreAgentTurn {
+        /// The user's message; empty for a Turn that starts without one, on context.
         user_content: Vec<ContentBlock>,
+        /// Omitted for a user's message.
+        #[serde(default, skip_serializing_if = "TurnInputKind::is_user")]
+        input_kind: TurnInputKind,
+        /// Read-only: the context that reaches the model at the Turn's start, as the model
+        /// reads it, in order. Omitted when empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        context_messages: Vec<HookContextMessage>,
     },
     PreLlmCall,
     PostLlmCall {
@@ -94,6 +103,13 @@ pub(crate) enum HookCall {
         /// step that applied its result; 0 when Host time went backwards.
         duration_ms: u64,
     },
+}
+
+/// One message of context a `pre_agent_turn` hook reads, as the model reads it.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HookContextMessage {
+    pub(crate) content: Vec<ContentBlock>,
 }
 
 impl HookCall {

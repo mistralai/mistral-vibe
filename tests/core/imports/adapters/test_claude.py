@@ -8,7 +8,6 @@ import pytest
 
 from mistralai_vibe_local_harness.vibe._host import UnifiedHarnessSessionBackendHost
 from mistralai_vibe_local_harness.vibe._storage import UnifiedSessionStore
-from vibe.app_server._local_projects import LocalProjectStore
 from vibe.app_server._unified_import_writer import UnifiedSessionImportWriter
 from vibe.core.config import SessionLoggingConfig
 from vibe.core.imports.adapters.claude_session import (
@@ -80,14 +79,15 @@ async def test_imports_a_claude_transcript_into_a_native_unified_session(
     source_path.write_text("".join(f"{json.dumps(row)}\n" for row in rows))
 
     source = ClaudeSessionSource(source_path.parent)
-    transcript = source.read(ClaudeSessionSummary(id=source_id, path=source_path))
+    transcript = source.read(
+        ClaudeSessionSummary(id=source_id, path=source_path, cwd=Path("/workspace"))
+    )
     translated = source.translate(transcript)
     assert translated.source_harness == "claude"
     assert translated.source_session_id == str(source_id)
     assert translated.source_cwd is None
     writer = UnifiedSessionImportWriter(
-        SessionLoggingConfig(enabled=True, save_dir=str(tmp_path / "vibe")),
-        LocalProjectStore(),
+        SessionLoggingConfig(enabled=True, save_dir=str(tmp_path / "vibe"))
     )
 
     # Do
@@ -175,7 +175,9 @@ def test_translates_claude_content_without_exposing_thinking(tmp_path: Path) -> 
     # Do
     source = ClaudeSessionSource(source_path.parent)
     translated = source.translate(
-        source.read(ClaudeSessionSummary(id=source_id, path=source_path))
+        source.read(
+            ClaudeSessionSummary(id=source_id, path=source_path, cwd=Path("/workspace"))
+        )
     )
 
     # Assert

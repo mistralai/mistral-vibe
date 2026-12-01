@@ -741,3 +741,26 @@ def test_builtin_discovery_lists_every_tool_file() -> None:
         for path in DEFAULT_TOOL_DIR.path.glob("*.py")
         if not path.name.startswith("_")
     }
+
+
+def test_allowlist_extra_adds_to_the_default_allowlist():
+    vibe_config = build_test_vibe_config(
+        tools={"bash": {"allowlist_extra": ["make", "npm test"]}}
+    )
+    manager = ToolManager(lambda: vibe_config)
+    defaults = ToolManager(lambda: build_test_vibe_config()).get_tool_config("bash")
+
+    config = manager.get_tool_config("bash")
+
+    assert config.allowlist == [*defaults.allowlist, "make", "npm test"]
+
+
+def test_allowlist_extra_adds_to_a_configured_allowlist_once():
+    vibe_config = build_test_vibe_config(
+        tools={"bash": {"allowlist": ["ls", "make"], "allowlist_extra": ["make", "uv"]}}
+    )
+    manager = ToolManager(lambda: vibe_config)
+
+    config = manager.get_tool_config("bash")
+
+    assert config.allowlist == ["ls", "make", "uv"]

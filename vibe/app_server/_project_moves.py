@@ -11,7 +11,7 @@ from vibe.app_server._local_projects import (
     LocalProject,
     LocalProjectStore,
     LocalProjectStoreUnreadable,
-    session_project,
+    stamped_project,
 )
 from vibe.core.trusted_folders import TrustedFoldersManager
 from vibe.core.types import SessionProject
@@ -98,8 +98,8 @@ def current_project_id(
 ) -> str | None:
     if stamp is None or stamp.kind == "none" or stamp.id is None:
         return None
-    resolved = session_project(projects, stamp.id)
-    return resolved.id if resolved.kind == "local" else None
+    project = stamped_project(projects, stamp.kind, stamp.id)
+    return project.id if project is not None else None
 
 
 def list_projects(

@@ -470,6 +470,46 @@ class SessionHistoryClearResponse(SessionModel):
     last_event_id: EventId
 
 
+class BranchingRewindParams(SessionModel):
+    """Rewind a Session in place to just before one of its user messages.
+
+    `before_message_entry_id` names a user-message entry: one that started a Turn or steered
+    one. The rewind removes that message and every history entry after it, from the model's
+    context and from the public history, and keeps the Session ID. Rewinding at a steering
+    message keeps the part of its Turn before it. Nothing else goes back: the model last
+    selected stays selected, usage already spent stays counted, and files are not restored.
+    The removed events stay in the event log, but a rewind cannot be undone.
+
+    A Session with work in progress (a running Turn, an open callback, queued messages, a
+    running background process) refuses the rewind with `SessionBusyError` and changes nothing:
+    that error only ever means the rewind did not happen. A rewind to before the latest
+    compaction, or one whose history the model context does not line up with, is rejected with
+    `SessionRewindRejectedError` and changes nothing. The model context keeps what came before
+    the message: messages and system messages a Session started with, and the instructions set
+    before it. A rewind to a message a `pre_agent_turn` Hook skipped or rewrote works. A rewind
+    the Session saved but cannot answer yet, because it has not published its updates, fails
+    with `SessionRewindPendingError`: it has happened. A subagent's Session is refused. Reusing
+    `idempotency_key` returns the first answer without rewinding again."""
+
+    idempotency_key: Annotated[str, Field(min_length=1)] | None = None
+    session_id: SessionId
+    before_message_entry_id: HistoryEntryId
+
+
+class BranchingRewindResponse(SessionModel):
+    """The rewound Session, and the user message the rewind removed.
+
+    `rewound_message_entry` is the removed entry as it was, with its text and attachments, so
+    a client can put it back in its composer. It is typed as any history entry so that a host
+    whose entries are encrypted can return its sealed form: narrow on its `type` (`message`,
+    or `encrypted` to decrypt as for any history read).
+    """
+
+    state: SessionState
+    last_event_id: EventId
+    rewound_message_entry: HistoryEntry
+
+
 class SessionReadParams(SessionModel):
     session_id: SessionId
     history: PageRequest | None = None
@@ -541,6 +581,33 @@ class CatalogArchiveResponse(SessionModel):
     session: Session
 
 
+class CatalogDeleteParams(SessionModel):
+    """Delete a root Session and all its subagent Sessions.
+
+    A running Session is stopped first, as `app_server/session/cancel` does. The Python
+    runtime's Host refuses a subagent's Session with `ChildSessionProcedureRefusedError`,
+    an unknown Session with the code `session_not_found`, a tree whose root or subagent
+    another process holds with the code `session_in_use`, and a tree with a saved Session
+    it cannot read with the code `session_unreadable`; these refusals change nothing. The
+    Vibe session Runtime's Host keeps its own errors, as the Session API spec README says.
+    A delete that fails partway leaves the root stopped, and another delete of it finishes
+    the deletion.
+    """
+
+    session_id: SessionId
+
+
+class CatalogDeleteResponse(SessionModel):
+    """The deleted root Session, and every Session the delete removed.
+
+    `treeSessionIds` lists every deleted Session, the root last; the subagent IDs before it
+    are sorted only so the list is stable.
+    """
+
+    session_id: SessionId
+    tree_session_ids: Annotated[list[SessionId], Field(min_length=1)]
+
+
 class SessionReadResponse(SessionModel):
     state: SessionState
     last_event_id: EventId
@@ -568,9 +635,9 @@ class SessionTurnsListResponse(SessionModel):
 class MessageSendInput(SessionModel):
     """What `message/send` sends: a user message, model-only context, or both.
 
-    Context sent without a message starts no Turn and extends none: the running
-    Turn's model reads it at its next call, or the next Turn's first call reads
-    it when no Turn runs.
+    Context sent without a message starts a Turn when none runs, and steers
+    (extends) the running Turn otherwise. Public history shows it only for a
+    Turn it starts, as that Turn's first entries.
     """
 
     message: Annotated[list[ContentBlock], Field(min_length=1)] | None = Field(
@@ -595,9 +662,9 @@ class MessageSendInput(SessionModel):
     @model_validator(mode="after")
     def _require_input(self) -> Self:
         if self.message is None and not self.context_messages:
-            raise ValueError("A message/send needs a message or a context message")
+            raise ValueError("A send needs a message or a context message")
         if self.message is None and self.message_entry_id is not None:
-            raise ValueError("A message/send without a message has no message entry ID")
+            raise ValueError("A send without a message has no message entry ID")
         return self
 
 
@@ -605,7 +672,7 @@ class MessageSendParams(MessageSendInput):
     """Send one user message; the Session starts a Turn or steers the active one.
 
     It needs a `message`, `context_messages`, or both. Context messages alone
-    start no Turn, and take no `message_entry_id`.
+    start or steer a Turn as a message does, and take no `message_entry_id`.
 
     A repeat of `idempotency_key` returns the original receipt, whatever its
     message, entry ID, or context messages: a host does not compare them with
@@ -632,7 +699,8 @@ class MessageSendResponse(SessionModel):
 
     `steered` is true when the message joined the running Turn and false when it
     started that Turn. A host that does not report it leaves it out. A send of
-    context only names no entry and no Turn, so it leaves all three out.
+    context only names no entry. It names the Turn it started or steered. While
+    the Session stops, it starts and steers no Turn, so it leaves all three out.
     """
 
     message_entry_id: HistoryEntryId | None = Field(
@@ -650,7 +718,8 @@ class InstructionsUpsertParams(SessionModel):
     an `<Instructions key="...">` note, so it sees the key, and a note replacing live text says
     the earlier text no longer applies. When the Session compacts its history, the model keeps
     each live key once, with its newest text, right after the system prompt. The Session refuses
-    instructions that would not fit the room it gives them, and applies nothing.
+    instructions that would not fit the room it gives them, and applies nothing. An in-place
+    rewind keeps the instructions set before the message it rewinds to and undoes later changes.
 
     Reusing `idempotency_key` returns the first answer without applying the change again.
 
@@ -701,11 +770,18 @@ class TurnStartResponse(SessionModel):
     last_event_id: EventId
 
 
-class TurnSteerParams(UserMessageInput):
+class TurnSteerParams(MessageSendInput):
+    """Steer the running Turn `expected_turn_id` with a user message, context, or both.
+
+    A steer of context only, without `message`, never starts or extends a Turn:
+    while that Turn runs, its model reads the context at its next call, or the
+    next Turn's first call when it ends first. When that Turn does not run, the
+    context waits for the next Turn's start instead of being refused as stale.
+    """
+
     idempotency_key: str | None = None
     session_id: SessionId
     expected_turn_id: TurnId
-    message_entry_id: HistoryEntryId | None = None
 
 
 class TurnSteerResponse(SessionModel):

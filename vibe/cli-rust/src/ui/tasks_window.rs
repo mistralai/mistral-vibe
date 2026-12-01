@@ -52,6 +52,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect, content: Rect) {
         ("s", action::STOP),
         hints::CLOSE,
     ];
+    let list_hints = hints::with_expand(list_hints.to_vec(), app.rail.expanded);
     super::rail_window::frame(f, area, title(app, area.width), &list_hints);
     list(app, f, content);
 }
@@ -88,13 +89,6 @@ fn list(app: &mut App, f: &mut Frame, content: Rect) {
         f.buffer_mut()
             .set_line(line_area.x, line_area.y, &line, line_area.width);
     }
-    if scrolls {
-        let bar = Rect {
-            x: content.right() - 1,
-            width: 1,
-            ..content
-        };
-        let (total, visible) = (rows as u16, options.height);
-        super::scrollbar::draw(app, f, target, bar, total, visible, offset as u16);
-    }
+    let x = content.right().saturating_sub(1);
+    super::scrollbar::column(app, f, target, x, content, rows, offset);
 }

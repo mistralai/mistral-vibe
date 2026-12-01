@@ -33,10 +33,10 @@ pub(super) fn replace_group(app: &mut App, client: &Arc<Client>, server_message_
         .map(|item| {
             (
                 item.message_id.clone(),
-                item.text.clone(),
+                item.prompt.text.clone(),
                 app.chat_input
                     .pasted_images
-                    .attach(&item.text, item.images.clone()),
+                    .attach(&item.prompt.text, item.prompt.images.clone()),
                 item.sent,
             )
         })
@@ -48,6 +48,16 @@ pub(super) fn replace_group(app: &mut App, client: &Arc<Client>, server_message_
         .filter(|item| item.server_message_id == server_message_id)
         .map(|item| (item.message_id.clone(), item.ever_sent))
         .collect::<Vec<_>>();
+    let mut plugins: Vec<Arc<str>> = Vec::new();
+    for item in &app.queue.items {
+        if item.server_message_id == server_message_id {
+            for name in &item.prompt.plugins {
+                if !plugins.contains(name) {
+                    plugins.push(name.clone());
+                }
+            }
+        }
+    }
     let server_message_id = server_message_id.to_owned();
     let client = client.clone();
     let pastes = app.chat_input.collapsed_pastes.clone();
@@ -86,7 +96,13 @@ pub(super) fn replace_group(app: &mut App, client: &Arc<Client>, server_message_
                     idempotency_key: new_message_id(),
                     session_id,
                     queue_item_id,
-                    entries: vec![entry(server_message_id.clone(), &prepared, &text, &pastes)],
+                    entries: vec![entry(
+                        server_message_id.clone(),
+                        &prepared,
+                        &text,
+                        &pastes,
+                        &plugins,
+                    )],
                 };
                 (covered, replace_request(&client, params).await)
             }

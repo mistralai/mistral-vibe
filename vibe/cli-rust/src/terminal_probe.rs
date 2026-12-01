@@ -20,6 +20,21 @@ pub fn run() {
     }
 }
 
+/// Discard input left at exit; the DA1 reply comes after every report the terminal sent before capture ended.
+#[cfg_attr(not(unix), allow(unused_variables))]
+pub fn drain(await_reply: bool) {
+    #[cfg(unix)]
+    {
+        let Some(mut tty) = crate::tty_query::open() else {
+            return;
+        };
+        // A panic already left raw mode, where the reply cannot be read.
+        let answered = crate::terminal_capabilities::probed().answered();
+        let barrier = (await_reply && answered && !std::thread::panicking()).then_some(DA1);
+        crate::tty_query::drain(&mut tty, barrier, is_answered);
+    }
+}
+
 /// The terminal's reply to the palette and pixel-report queries, read until DA1.
 #[cfg(unix)]
 pub fn query(tty: &mut std::fs::File) -> Option<Vec<u8>> {

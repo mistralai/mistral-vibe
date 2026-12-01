@@ -15,4 +15,4 @@ screen_contains = (
     "10/10",
     "Enter keep  Esc leave search",
 )
-screen_excludes = ("progress 100%",)
+screen_excludes = ("progress 100%", "Ctrl+F")

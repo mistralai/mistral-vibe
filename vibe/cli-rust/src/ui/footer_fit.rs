@@ -52,6 +52,8 @@ const BEFORE_CWD: usize = 2;
 pub struct Inputs<'a> {
     pub width: usize,
     pub cwd: &'a str,
+    /// Width of a leading hint before the cwd (e.g. `← sessions · `); dropped first when narrow.
+    pub lead: usize,
     /// Whether the copy icon may follow the cwd once it is shortened.
     pub copy_icon: bool,
     /// The quit hint's width; it replaces the cwd and never shrinks.
@@ -63,6 +65,8 @@ pub struct Inputs<'a> {
 /// The chosen forms; an empty form or string is hidden.
 #[derive(Debug, Default)]
 pub struct Fitted {
+    /// Paint the leading hint before the cwd.
+    pub lead: bool,
     pub cwd: String,
     /// Paint the copy icon after the shortened cwd.
     pub copy_icon: bool,
@@ -120,12 +124,24 @@ pub fn fit(inputs: Inputs) -> Fitted {
         let Some(slot) = ladder.next() else { break };
         segments[slot.index()].at += 1;
     }
+    // The leading hint never shrinks a gauge, drops when there is no cwd, and never pushes the cwd past its floor.
+    let min_cwd = cwd(floor).min(cwd(cwd_full));
+    let lead = if !quit
+        && cwd_full > 0
+        && inputs.lead > 0
+        && total(&segments, inputs.lead + min_cwd) <= inputs.width
+    {
+        inputs.lead
+    } else {
+        0
+    };
     let cwd_width = (1..=cwd_full)
         .rev()
-        .find(|&cells| total(&segments, cwd(cells)) <= inputs.width)
+        .find(|&cells| total(&segments, lead + cwd(cells)) <= inputs.width)
         .unwrap_or(0);
     let [usage, context] = segments.map(|segment| segment.current());
     Fitted {
+        lead: lead > 0,
         cwd: if quit {
             String::new()
         } else {

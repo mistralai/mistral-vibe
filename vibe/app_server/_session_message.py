@@ -6,13 +6,15 @@ of it; clients read the same from a ``vibe.session_message`` display marker,
 and public history drops the block. A task one session hands another carries a
 ``<started_by_session>`` block telling the model its final reply goes back to
 the session that started it; public history and the session preview drop it.
+The adapter marks a handed task as a message from the session that started it,
+unless a session host started it or the task has display content of its own.
 """
 
 from __future__ import annotations
 
 from html import escape
 import re
-from typing import Final
+from typing import Final, Literal
 
 from pydantic import JsonValue
 
@@ -24,13 +26,17 @@ from vibe.app_server.models import (
     SessionTextContentBlock,
     TextContentBlock,
 )
-from vibe.app_server.protocol import SessionMessageSender
+from vibe.app_server.protocol import SessionMessageSender, SessionWaitingForUser
 from vibe.user_content import UserDisplayContent
 
 SESSION_MESSAGE_DISPLAY_BLOCK: Final = "vibe.session_message"
+SESSION_REPLY_DROPPED_DISPLAY_BLOCK: Final = "vibe.session_reply_dropped"
+
+type ReplyDropReason = Literal["archived", "gone", "refused"]
 
 _SESSION_MESSAGE_HEADER = re.compile(
-    r'<session_message from_session_id="[^"]*"(?: from_title="[^"]*")?/>'
+    r'<session_message from_session_id="[^"]*"(?: from_title="[^"]*")?'
+    r'(?: awaiting_answer="true")?(?: report="true")?/>'
 )
 _HANDED_TASK = re.compile(
     r'<started_by_session session_id="[^"]*">\n.*\n</started_by_session>', re.DOTALL
@@ -41,13 +47,20 @@ _SESSION_MESSAGE_HEADER_START: Final = "<session_message from_session_id="
 _MAX_HEADER_TITLE_CHARS: Final = 80
 
 
-def session_message_header(sender: SessionMessageSender) -> str:
+def session_message_header(
+    sender: SessionMessageSender, *, awaiting_answer: bool = False, report: bool = False
+) -> str:
     title = (
         f' from_title="{escape(_shortened(sender.title))}"'
         if sender.title is not None
         else ""
     )
-    return f'<session_message from_session_id="{escape(sender.session_id)}"{title}/>'
+    question = ' awaiting_answer="true"' if awaiting_answer else ""
+    reported = ' report="true"' if report else ""
+    return (
+        f'<session_message from_session_id="{escape(sender.session_id)}"'
+        f"{title}{question}{reported}/>"
+    )
 
 
 def _shortened(title: str) -> str:
@@ -56,22 +69,64 @@ def _shortened(title: str) -> str:
     return title[: _MAX_HEADER_TITLE_CHARS - 1].rstrip() + "…"
 
 
-def session_message_display(sender: SessionMessageSender) -> UserDisplayContent:
+type SessionMessageKind = Literal["reply", "question", "report"]
+
+
+def session_message_display(
+    sender: SessionMessageSender, *, kind: SessionMessageKind | None = None
+) -> UserDisplayContent:
     marker: dict[str, JsonValue] = {
         "type": SESSION_MESSAGE_DISPLAY_BLOCK,
         "sessionId": sender.session_id,
     }
     if sender.title is not None:
         marker["title"] = sender.title
+    if kind is not None:
+        marker["kind"] = kind
     return UserDisplayContent(version="1", host="vibe", content=[marker])
 
 
-def handed_task_text(started_by_session_id: str, *, can_message: bool) -> str:
-    """``can_message``: the session has `send_to_session`."""
+def session_reply_dropped_text(
+    to_session_id: str, title: str | None, reason: ReplyDropReason
+) -> str:
+    match reason:
+        case "archived":
+            why = "that session is archived"
+        case "gone":
+            why = "that session no longer exists"
+        case "refused":
+            why = "it was refused for good"
+    named = f'"{_shortened(title)}" ' if title else ""
+    return (
+        "Your reply to the session that started your turn, "
+        f"{named}({to_session_id}), was not sent and will not be: {why}."
+    )
+
+
+def session_reply_dropped_display(
+    to_session_id: str, reason: ReplyDropReason
+) -> UserDisplayContent:
+    return UserDisplayContent(
+        version="1",
+        host="vibe",
+        content=[
+            {
+                "type": SESSION_REPLY_DROPPED_DISPLAY_BLOCK,
+                "sessionId": to_session_id,
+                "reason": reason,
+            }
+        ],
+    )
+
+
+def handed_task_text(
+    started_by_session_id: str, *, asks_with_request_answer: bool
+) -> str:
     ask = (
-        " Use `send_to_session`, leaving `session_id` out, only for a question "
-        "that session alone can answer before you can finish."
-        if can_message
+        " Do not message it with `send_to_session` while this turn runs. To "
+        "ask it something you need answered before you can go on, call "
+        "`request_answer`, then end your turn: its answer starts your next one."
+        if asks_with_request_answer
         else ""
     )
     return (
@@ -140,3 +195,13 @@ def project_session_message_preview(preview: str) -> str:
         return ""
     start = preview.find(_HANDED_TASK_PREVIEW_START)
     return preview if start == -1 else preview[:start].rstrip()
+
+
+def waiting_text(waiting: SessionWaitingForUser) -> str:
+    """What a session reads when a turn it is owed a reply for waits on the user."""
+    what = "a question" if waiting.kind == "question" else "an approval"
+    return (
+        f"This session's turn waits for the user to answer {what}: "
+        f"{waiting.summary}\n\nOnly the user can answer it, in this session. Its "
+        "reply comes once its turn ends; this message needs no answer."
+    )

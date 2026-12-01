@@ -1,0 +1,1296 @@
+"""``session/pendingCallbacks/*`` and ``session/pendingCallback/answer``: the
+open asks of the owner's root sessions, listed and answered from one place,
+on the production multiplexed entry point.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Callable
+import json
+from pathlib import Path
+import tomllib
+from typing import Any
+
+import httpx
+import pytest
+import pytest_asyncio
+import respx
+import tomli_w
+
+from mistralai_vibe_local_harness.vibe import _local_actions
+from tests.app_server.test_parked_sessions import _Multiplex, _sse
+from tests.app_server.test_turns_in_flight import _register_peer
+from tests.app_server.test_unified_api_callbacks import _RootSpawnsAskingChild
+from tests.constants import (
+    CHAT_COMPLETIONS_PATH,
+    CONNECTORS_BOOTSTRAP_PATH,
+    MISTRAL_BASE_URL,
+)
+from vibe.app_server._dispatch import RequestFailure
+from vibe.app_server._pending_callbacks import listed_session, merged_answer
+from vibe.app_server._session_follower import FollowedSessionState
+from vibe.app_server._session_states import FollowedBackend
+from vibe.app_server._vibe_bot import VibeBotLocalSessions, vibe_bot_session_hosts
+from vibe.app_server.models import IdleSessionStatus, PublicSession
+from vibe.app_server.protocol import PendingCallbackAnswerResponse, UnansweredProcess
+from vibe.app_server.server import AppServer
+from vibe.app_server.stdio import serve_stdio
+from vibe.app_server.transport import StdioJsonRpcTransport, memory_transport_pair
+
+_COMMAND = "vibe-test-tool --check"
+"""A command no allowlist covers, so it asks; it does not exist, so it is harmless."""
+
+_BOT_THREAD = "vibebot:vibe-bot--u1--default:local_c:1"
+_CHANGED = "session/states/changed"
+_ALICE = "u-1"
+
+_BASH_CALL = {
+    "id": "bash-1",
+    "index": 0,
+    "function": {"name": "bash", "arguments": json.dumps({"command": _COMMAND})},
+}
+_LONG_REPLY = " ".join(f"Line {n} of a long answer." for n in range(200))
+_SECOND_BASH_CALL = {**_BASH_CALL, "id": "bash-2", "index": 1}
+_QUESTION_CALL = {
+    "id": "question-1",
+    "index": 0,
+    "function": {
+        "name": "ask_user_question",
+        "arguments": json.dumps({
+            "questions": [
+                {
+                    "question": "Ship it?",
+                    "options": [
+                        {"label": "Yes", "description": "Ship now"},
+                        {"label": "No", "description": "Wait"},
+                    ],
+                }
+            ]
+        }),
+    },
+}
+
+
+@pytest.fixture(autouse=True, params=["direct", "session_api"])
+def _runtime_path(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(
+        "VIBE_EXPERIMENTAL_LOCAL_RUNTIME_SESSION_API",
+        "true" if request.param == "session_api" else "false",
+    )
+
+
+def _last_user_text(body: dict[str, Any]) -> str | None:
+    """The user's text, unless the model is answering a tool's result."""
+    last = body["messages"][-1]
+    if last["role"] != "user":
+        return None
+    content = last["content"]
+    if isinstance(content, str):
+        return content
+    return " ".join(part.get("text", "") for part in content)
+
+
+@pytest.fixture
+def model(respx_mock: respx.MockRouter) -> list[dict[str, Any]]:
+    """Asks a question on "ask me", runs two unlisted commands at once on
+    "run two", answers with text alone on "say hi", runs one unlisted command
+    on anything else a user says, and answers "Done" once a tool answered.
+    Returns the requests it got.
+    """
+    respx_mock.get(f"{MISTRAL_BASE_URL}{CONNECTORS_BOOTSTRAP_PATH}").mock(
+        return_value=httpx.Response(200, json={"connectors": []})
+    )
+    respx_mock.get(f"{MISTRAL_BASE_URL}/v1/users/me").mock(
+        return_value=httpx.Response(401)
+    )
+    respx_mock.get("https://console.mistral.ai/api/vibe/whoami").mock(
+        return_value=httpx.Response(401)
+    )
+    requests: list[dict[str, Any]] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        requests.append(body)
+        said = _last_user_text(body)
+        if said is None:
+            return _sse("Done")
+        if "say hi" in said:
+            return _sse(_LONG_REPLY)
+        if "run two" in said:
+            return _sse("", [_BASH_CALL, _SECOND_BASH_CALL])
+        return _sse("", [_QUESTION_CALL if "ask me" in said else _BASH_CALL])
+
+    respx_mock.post(f"{MISTRAL_BASE_URL}{CHAT_COMPLETIONS_PATH}").mock(
+        side_effect=answer
+    )
+    return requests
+
+
+@pytest.fixture
+def _persistent_sessions(config_dir: Path, tmp_path: Path) -> None:
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    config["session_logging"] = {"enabled": True, "save_dir": str(tmp_path / "s")}
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+
+
+def _serve(monkeypatch: pytest.MonkeyPatch) -> tuple[_Multiplex, asyncio.Task[None]]:
+    """A multiplexed app-server process, as Desktop starts it."""
+    peer, transport = memory_transport_pair()
+    monkeypatch.setattr(
+        StdioJsonRpcTransport, "from_standard_streams", lambda: transport
+    )
+    return _Multiplex(peer), asyncio.create_task(serve_stdio(multiplex=True))
+
+
+@pytest_asyncio.fixture
+async def desktop(
+    _persistent_sessions: None, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[_Multiplex]:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    client, serving = _serve(monkeypatch)
+    try:
+        yield client
+    finally:
+        await client.aclose()
+        await serving
+
+
+async def _connect(
+    desktop: _Multiplex, channel: str, *, listens: bool = True, user: str = _ALICE
+) -> None:
+    """A channel of ``user``'s Desktop (alice's), told of its sessions' state
+    changes when ``listens``.
+    """
+    await desktop.initialize(
+        channel,
+        ("approval", "user_input"),
+        account=user,
+        lends=f"{user}-token",
+        client_tools={"sessionStates": True} if listens else None,
+    )
+
+
+async def _blocked(
+    desktop: _Multiplex,
+    channel: str,
+    text: str,
+    *,
+    started_by: str | None = None,
+    tools: tuple[str, ...] = ("bash",),
+) -> tuple[str, dict[str, Any]]:
+    """A session of ``channel`` whose turn waits on the user; its id and the
+    ``callback/call`` its pane got.
+    """
+    params: dict[str, Any] = {"agentConfig": {"enabledTools": list(tools)}}
+    if started_by is not None:
+        params["startedBySessionId"] = started_by
+    started = await desktop.request(channel, "session/start", params)
+    session_id = started["state"]["session"]["id"]
+    await desktop.request(
+        channel,
+        "turn/start",
+        {"sessionId": session_id, "message": [{"type": "text", "text": text}]},
+    )
+    try:
+        call = await desktop.wait_for_method(channel, "callback/call")
+    except AssertionError:
+        raise AssertionError(
+            json.dumps(desktop.received.get(channel), default=str)[-3000:]
+        )
+    await desktop.accept(channel, call)
+    return session_id, call
+
+
+def _callback_id(call: dict[str, Any]) -> str:
+    return call["params"]["callback"]["callbackId"]
+
+
+async def _read(desktop: _Multiplex, channel: str) -> list[dict[str, Any]]:
+    read = await desktop.request(channel, "session/pendingCallbacks/read", {})
+    return read["entries"]
+
+
+async def _answer(
+    desktop: _Multiplex,
+    channel: str,
+    session_id: str,
+    callback_id: str,
+    kind: str,
+    output: dict[str, Any],
+) -> dict[str, Any]:
+    return await desktop.request(
+        channel,
+        "session/pendingCallback/answer",
+        {
+            "sessionId": session_id,
+            "callbackId": callback_id,
+            "kind": kind,
+            "output": output,
+        },
+    )
+
+
+_APPROVE = {"type": "approval", "decision": {"type": "approve"}}
+_YES = {
+    "type": "user_input",
+    "result": {"answers": [{"question": "Ship it?", "answer": "Yes"}]},
+}
+
+
+def _changes(desktop: _Multiplex, channel: str) -> int:
+    return desktop.methods(channel).count(_CHANGED)
+
+
+async def _until(done: Callable[[], bool]) -> None:
+    async with asyncio.timeout(5):
+        while not done():
+            await asyncio.sleep(0.02)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_the_open_asks_of_plain_sessions_are_listed_with_their_choices(
+    desktop: _Multiplex,
+) -> None:
+    """*Prepare*: Two of alice's sessions, each on its own channel: one waits
+    on her approval of a command, the other on her answer to a question.
+    *Do*: A third channel of hers reads the open asks.
+    *Assert*: Both are listed, oldest first, with their session, the
+    approval's command and choices as its pane offers them, and the question
+    with its options.
+    """
+    # Prepare
+    await _connect(desktop, "1")
+    await _connect(desktop, "2")
+    await _connect(desktop, "3")
+    approving, approval = await _blocked(desktop, "1", "run it")
+    asking, question = await _blocked(
+        desktop, "2", "ask me", tools=("ask_user_question",)
+    )
+
+    # Do
+    entries = await _read(desktop, "3")
+
+    # Assert
+    assert [(e["sessionId"], e["callback"]["callbackId"]) for e in entries] == [
+        (approving, _callback_id(approval)),
+        (asking, _callback_id(question)),
+    ]
+    first, second = entries
+    assert first["callback"] == approval["params"]["callback"]
+    # On session_api, a fresh read falls back to turn.started_at for questions
+    # whose CALLBACK_DETAILS carries no openedAt, so timestamps may differ by
+    # a few ms from the live callback/call notification.
+    timestamps = {"createdAt", "updatedAt"}
+    assert {k: v for k, v in second["callback"].items() if k not in timestamps} == {
+        k: v for k, v in question["params"]["callback"].items() if k not in timestamps
+    }
+    detail = first["callback"]["detail"]
+    assert detail["kind"] == "approval"
+    assert _COMMAND in json.dumps(detail["effect"])
+    assert {"approve", "deny"} <= set(detail["choices"])
+    [asked] = second["callback"]["detail"]["request"]["questions"]
+    assert (asked["question"], [o["label"] for o in asked["options"]]) == (
+        "Ship it?",
+        ["Yes", "No"],
+    )
+    assert all(e["cwd"] for e in entries)
+    assert all(isinstance(e["openedAt"], int) for e in entries)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_a_session_a_host_started_is_neither_listed_nor_answered(
+    desktop: _Multiplex,
+) -> None:
+    """*Prepare*: A session a host of this process (Vibebot) started, waiting
+    on alice's approval.
+    *Do*: Read the open asks, then answer it from the list.
+    *Assert*: It is not listed, and the answer is refused as not listed: its
+    host answers it.
+    """
+    # Prepare
+    await _connect(desktop, "1")
+    await _connect(desktop, "2")
+    session_id, call = await _blocked(desktop, "1", "run it", started_by=_BOT_THREAD)
+
+    # Do
+    entries = await _read(desktop, "2")
+    answer = await _answer(
+        desktop, "2", session_id, _callback_id(call), "approval", _APPROVE
+    )
+
+    # Assert
+    assert entries == []
+    assert answer == {"answered": False, "reason": "not_listed"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_an_answer_from_the_list_runs_the_tool_once(
+    desktop: _Multiplex, model: list[dict[str, Any]]
+) -> None:
+    """*Prepare*: A session waiting on alice's approval of a command.
+    *Do*: Approve it from the list, then answer it again.
+    *Assert*: The first answer runs the command and the turn ends; it is no
+    longer listed, and the second answer is refused as no longer open.
+    """
+    # Prepare
+    await _connect(desktop, "1")
+    await _connect(desktop, "2")
+    session_id, call = await _blocked(desktop, "1", "run it")
+
+    # Do
+    first = await _answer(
+        desktop, "2", session_id, _callback_id(call), "approval", _APPROVE
+    )
+    await desktop.wait_for_method("1", "turn/completed")
+    again = await _answer(
+        desktop, "2", session_id, _callback_id(call), "approval", _APPROVE
+    )
+
+    # Assert
+    assert first == {"answered": True}
+    assert again == {"answered": False, "reason": "not_open"}
+    assert await _read(desktop, "2") == []
+    tool_results = [m for m in model[-1]["messages"] if m["role"] == "tool"]
+    assert tool_results, model[-1]["messages"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_an_answer_from_the_list_answers_a_question(
+    desktop: _Multiplex, model: list[dict[str, Any]]
+) -> None:
+    """*Prepare*: A session waiting on alice's answer to a question.
+    *Do*: Answer "Yes" from the list.
+    *Assert*: The session's turn goes on with her answer, and ends.
+    """
+    # Prepare
+    await _connect(desktop, "1")
+    await _connect(desktop, "2")
+    session_id, call = await _blocked(
+        desktop, "1", "ask me", tools=("ask_user_question",)
+    )
+
+    # Do
+    answered = await _answer(
+        desktop, "2", session_id, _callback_id(call), "user_input", _YES
+    )
+    await desktop.wait_for_method("1", "turn/completed")
+
+    # Assert
+    assert answered == {"answered": True}
+    assert "Yes" in json.dumps(model[-1]["messages"][-1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_an_ask_answered_in_its_pane_is_no_longer_open(
+    desktop: _Multiplex,
+) -> None:
+    """*Prepare*: A session waiting on alice's approval, which she gives in
+    its pane.
+    *Do*: Answer it from the list.
+    *Assert*: The answer is refused as no longer open.
+    """
+    # Prepare
+    await _connect(desktop, "1")
+    await _connect(desktop, "2")
+    session_id, call = await _blocked(desktop, "1", "run it")
+    await desktop.request(
+        "1",
+        "callback/result",
+        {
+            "sessionId": session_id,
+            "result": {"callbackId": _callback_id(call), "output": _APPROVE},
+        },
+    )
+    await desktop.wait_for_method("1", "turn/completed")
+
+    # Do
+    answer = await _answer(
+        desktop, "2", session_id, _callback_id(call), "approval", _APPROVE
+    )
+
+    # Assert
+    assert answer == {"answered": False, "reason": "not_open"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_an_answer_that_does_not_fit_the_ask_is_refused(
+    desktop: _Multiplex,
+) -> None:
+    """*Prepare*: A session waiting on alice's approval.
+    *Do*: Answer it as a question; then as an approval whose output is a
+    question's; then for a session no channel of this process holds.
+    *Assert*: Each is refused with its reason, and the approval stays open.
+    """
+    # Prepare
+    await _connect(desktop, "1")
+    await _connect(desktop, "2")
+    session_id, call = await _blocked(desktop, "1", "run it")
+    callback_id = _callback_id(call)
+
+    # Do
+    as_question = await _answer(
+        desktop, "2", session_id, callback_id, "user_input", _YES
+    )
+    wrong_output = await _answer(
+        desktop, "2", session_id, callback_id, "approval", _YES
+    )
+    elsewhere = await _answer(
+        desktop, "2", "another-process-session", callback_id, "approval", _APPROVE
+    )
+
+    # Assert
+    assert as_question == {"answered": False, "reason": "kind_mismatch"}
+    assert wrong_output == {"answered": False, "reason": "invalid_output"}
+    assert elsewhere == {"answered": False, "reason": "session_not_here"}
+    assert [e["callback"]["callbackId"] for e in await _read(desktop, "2")] == [
+        callback_id
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_a_change_is_told_only_to_the_clients_that_listen(
+    desktop: _Multiplex,
+) -> None:
+    """*Prepare*: Alice's channel told of state changes, and one that is not.
+    *Do*: A session's turn stops on an approval, which she then gives.
+    *Assert*: The listening channel hears a change once the ask is open and
+    again once it is answered; the other hears none.
+    """
+    # Prepare
+    await _connect(desktop, "3")
+    await _connect(desktop, "4", listens=False)
+    await _connect(desktop, "1", listens=False)
+
+    # Do
+    session_id, call = await _blocked(desktop, "1", "run it")
+    await _until(lambda: _changes(desktop, "3") >= 1)
+    await _until_listed(desktop, "3")
+    opened = _changes(desktop, "3")
+    await _answer(desktop, "3", session_id, _callback_id(call), "approval", _APPROVE)
+    await desktop.wait_for_method("1", "turn/completed")
+
+    # Assert
+    await _until(lambda: _changes(desktop, "3") > opened)
+    assert _changes(desktop, "4") == 0
+    assert _changes(desktop, "1") == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_an_ask_that_follows_another_tells_a_change(desktop: _Multiplex) -> None:
+    """*Prepare*: A session whose turn runs two commands at once, blocked on
+    alice's approval of the first; her listening channel lists it.
+    *Do*: She approves it from the list; the second command then asks.
+    *Assert*: Her channel hears a change, and lists the second ask.
+    """
+    # Prepare
+    await _connect(desktop, "3")
+    await _connect(desktop, "1", listens=False)
+    session_id, first = await _blocked(desktop, "1", "run two")
+    await _until_listed(desktop, "3")
+    before = _changes(desktop, "3")
+
+    # Do
+    await _answer(desktop, "3", session_id, _callback_id(first), "approval", _APPROVE)
+    second = await _next_call(desktop, "1", after=first)
+
+    # Assert
+    await _until(lambda: _changes(desktop, "3") > before)
+    assert [e["callback"]["callbackId"] for e in await _read(desktop, "3")] == [
+        _callback_id(second)
+    ]
+
+
+async def _next_call(
+    desktop: _Multiplex, channel: str, *, after: dict[str, Any]
+) -> dict[str, Any]:
+    async with asyncio.timeout(5):
+        while True:
+            calls = [
+                frame
+                for frame in desktop.received.get(channel, [])
+                if isinstance(frame, dict)
+                and frame.get("method") == "callback/call"
+                and _callback_id(frame) != _callback_id(after)
+            ]
+            if calls:
+                await desktop.accept(channel, calls[0])
+                return calls[0]
+            await asyncio.sleep(0.02)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_a_message_alone_tells_no_change(desktop: _Multiplex) -> None:
+    """*Prepare*: Alice's listening channel, and a session of hers.
+    *Do*: She sends a message the model answers with a long text.
+    *Assert*: Her channel hears the turn start and end, and nothing for the
+    messages streamed in between.
+    """
+    # Prepare
+    await _connect(desktop, "3")
+    await _connect(desktop, "1", listens=False)
+    started = await desktop.request("1", "session/start", {"agentConfig": {}})
+    session_id = started["state"]["session"]["id"]
+    before = _changes(desktop, "3")
+
+    # Do
+    await desktop.request(
+        "1",
+        "turn/start",
+        {"sessionId": session_id, "message": [{"type": "text", "text": "say hi"}]},
+    )
+    await desktop.wait_for_method("1", "turn/completed")
+    await _until(lambda: _changes(desktop, "3") >= before + 2)
+    await asyncio.sleep(0.2)
+
+    # Assert
+    assert _changes(desktop, "3") - before == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_a_subagents_ask_is_not_listed(
+    desktop: _Multiplex, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A session whose subagent waits on alice's approval of a
+    command; the parent's pane shows it.
+    *Do*: Read the open asks.
+    *Assert*: None is listed: only a root session's own asks are.
+    """
+    # Prepare
+    monkeypatch.setattr(_local_actions, "execute_completion", _RootSpawnsAskingChild())
+    await _connect(desktop, "1")
+    await _connect(desktop, "2")
+    started = await desktop.request("1", "session/start", {"agentConfig": {}})
+    session_id = started["state"]["session"]["id"]
+    await desktop.request(
+        "1",
+        "turn/start",
+        {"sessionId": session_id, "message": [{"type": "text", "text": "go"}]},
+    )
+    call = await desktop.wait_for_method("1", "callback/call")
+    await desktop.accept("1", call)
+
+    # Do
+    entries = await _read(desktop, "2")
+
+    # Assert
+    assert call["params"]["callback"]["sessionId"] != session_id
+    assert entries == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_a_parked_sessions_ask_is_listed_and_answered(
+    desktop: _Multiplex,
+) -> None:
+    """*Prepare*: A session waiting on alice's answer to a question, whose
+    channel then closes: the session runs on with no client.
+    *Do*: Another channel of hers reads the open asks and answers it.
+    *Assert*: It is listed, and her answer is taken.
+    """
+    # Prepare
+    await _connect(desktop, "1")
+    await _connect(desktop, "2")
+    session_id, call = await _blocked(
+        desktop, "1", "ask me", tools=("ask_user_question",)
+    )
+    await desktop.close_channel("1")
+    await desktop.wait_for("1", "close", lambda frame: frame is None)
+
+    # Do
+    entries = await _read(desktop, "2")
+    answered = await _answer(
+        desktop, "2", session_id, _callback_id(call), "user_input", _YES
+    )
+
+    # Assert
+    assert [e["sessionId"] for e in entries] == [session_id]
+    assert answered == {"answered": True}
+    await _until_empty(desktop, "2")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_an_ask_opening_in_a_parked_session_tells_its_owner(
+    desktop: _Multiplex,
+) -> None:
+    """*Prepare*: A session whose turn runs two commands at once, blocked on
+    alice's approval of the first, whose channel then closes: the session
+    runs on with no client.
+    *Do*: Her listening channel approves the first from the list; the second
+    command then asks, in the parked session.
+    *Assert*: Her channel hears the change and lists the second ask.
+    """
+    # Prepare
+    await _connect(desktop, "1", listens=False)
+    await _connect(desktop, "2")
+    session_id, first = await _blocked(desktop, "1", "run two")
+    await desktop.close_channel("1")
+    await desktop.wait_for("1", "close", lambda frame: frame is None)
+    await _until_listed(desktop, "2")
+    before = _changes(desktop, "2")
+
+    # Do
+    await _answer(desktop, "2", session_id, _callback_id(first), "approval", _APPROVE)
+
+    # Assert
+    await _until(lambda: _changes(desktop, "2") > before)
+    async with asyncio.timeout(5):
+        while [e["callback"]["callbackId"] for e in await _read(desktop, "2")] in (
+            [],
+            [_callback_id(first)],
+        ):
+            await asyncio.sleep(0.05)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_a_change_while_a_closing_channel_parks_its_session_is_told(
+    desktop: _Multiplex, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A session waiting on alice's approval, whose channel closes:
+    between the channel letting it go and parking it, its state changes,
+    when no channel holds it.
+    *Do*: Let the session be parked.
+    *Assert*: Her listening channel hears the change once it is parked.
+    """
+    # Prepare
+    stop_background_tasks = AppServer._stop_background_tasks
+
+    async def changing_meanwhile(
+        server: AppServer, current: asyncio.Task[object] | None
+    ) -> list[BaseException]:
+        errors = await stop_background_tasks(server, current)
+        root = server._root
+        if isinstance(root, FollowedBackend):
+            root.session_follower.report_state(
+                FollowedSessionState(status="running", open_callback_ids=frozenset())
+            )
+        return errors
+
+    monkeypatch.setattr(AppServer, "_stop_background_tasks", changing_meanwhile)
+    await _connect(desktop, "1", listens=False)
+    await _connect(desktop, "2")
+    await _blocked(desktop, "1", "run it")
+    await _until_listed(desktop, "2")
+    before = _changes(desktop, "2")
+
+    # Do
+    await desktop.close_channel("1")
+    await desktop.wait_for("1", "close", lambda frame: frame is None)
+
+    # Assert
+    await _until(lambda: _changes(desktop, "2") > before)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_a_turn_that_ends_while_its_channel_closes_is_told(
+    desktop: _Multiplex, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A session waiting on alice's approval, whose channel closes:
+    between the channel letting it go and parking it, its turn ends, so
+    there is nothing left to park and the session closes.
+    *Do*: Let the channel close.
+    *Assert*: Her listening channel hears the change.
+    """
+    # Prepare
+    stop_background_tasks = AppServer._stop_background_tasks
+
+    async def ending_meanwhile(
+        server: AppServer, current: asyncio.Task[object] | None
+    ) -> list[BaseException]:
+        errors = await stop_background_tasks(server, current)
+        root = server._root
+        if isinstance(root, FollowedBackend):
+            root.session_follower.report_state(
+                FollowedSessionState(status="idle", open_callback_ids=frozenset())
+            )
+        return errors
+
+    monkeypatch.setattr(AppServer, "_stop_background_tasks", ending_meanwhile)
+    monkeypatch.setattr(AppServer, "_park_running_session", lambda _server: False)
+    await _connect(desktop, "1", listens=False)
+    await _connect(desktop, "2")
+    await _blocked(desktop, "1", "run it")
+    await _until_listed(desktop, "2")
+    before = _changes(desktop, "2")
+
+    # Do
+    await desktop.close_channel("1")
+    await desktop.wait_for("1", "close", lambda frame: frame is None)
+
+    # Assert
+    await _until(lambda: _changes(desktop, "2") > before)
+
+
+async def _until_empty(desktop: _Multiplex, channel: str) -> None:
+    async with asyncio.timeout(5):
+        while await _read(desktop, channel):
+            await asyncio.sleep(0.05)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_an_ask_of_another_process_is_listed_and_answered_from_this_one(
+    desktop: _Multiplex, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: Alice's session waiting on her approval in one app-server
+    process, and a second process of the same Vibe home, which her client
+    reaches only through its own connection.
+    *Do*: That connection reads the open asks, then answers it, then answers
+    it again.
+    *Assert*: It lists the ask; the process that runs the session takes the
+    answer and the command runs; the second answer is refused as no longer
+    open.
+    """
+    # Prepare
+    await _connect(desktop, "1")
+    session_id, call = await _blocked(desktop, "1", "run it")
+    other, serving = _serve(monkeypatch)
+    try:
+        await _connect(other, "1")
+
+        # Do
+        entries = await _read_until_listed(other, "1")
+        answered = await _answer(
+            other, "1", session_id, _callback_id(call), "approval", _APPROVE
+        )
+        await desktop.wait_for_method("1", "turn/completed")
+        again = await _answer(
+            other, "1", session_id, _callback_id(call), "approval", _APPROVE
+        )
+    finally:
+        await other.aclose()
+        await serving
+
+    # Assert
+    assert [(e["sessionId"], e["callback"]["callbackId"]) for e in entries] == [
+        (session_id, _callback_id(call))
+    ]
+    assert answered == {"answered": True}
+    assert again == {"answered": False, "reason": "not_open"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_an_ask_of_another_process_tells_its_changes_to_this_one(
+    desktop: _Multiplex, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: Alice's session waiting on her approval in one app-server
+    process, and her listening client connected only to a second process of
+    the same Vibe home, which lists that ask.
+    *Do*: She approves it in the session's pane.
+    *Assert*: Her client on the second process hears that the ask closed.
+    """
+    # Prepare
+    await _connect(desktop, "1")
+    session_id, call = await _blocked(desktop, "1", "run it")
+    other, serving = _serve(monkeypatch)
+    try:
+        await _connect(other, "1")
+        await _read_until_listed(other, "1")
+        before = _changes(other, "1")
+
+        # Do
+        await desktop.request(
+            "1",
+            "callback/result",
+            {
+                "sessionId": session_id,
+                "result": {"callbackId": _callback_id(call), "output": _APPROVE},
+            },
+        )
+
+        # Assert
+        await _until(lambda: _changes(other, "1") > before)
+    finally:
+        await other.aclose()
+        await serving
+
+
+async def _read_until_listed(desktop: _Multiplex, channel: str) -> list[dict[str, Any]]:
+    # The second process registers with its peers as it starts serving.
+    async with asyncio.timeout(5):
+        while not (entries := await _read(desktop, channel)):
+            await asyncio.sleep(0.05)
+    return entries
+
+
+def test_an_archived_or_hosted_session_is_not_listed(tmp_path: Path) -> None:
+    """*Do*: Ask whether a root session, an archived one, a subagent, one a
+    host started and one another session started are listed.
+    *Assert*: The plain root session and the one another session started are.
+    """
+    hosts = vibe_bot_session_hosts(
+        VibeBotLocalSessions(client_id_file=tmp_path / "client-id")
+    )
+
+    def session(
+        *,
+        archived_at: int | None = None,
+        parent_session_id: str | None = None,
+        started_by_session_id: str | None = None,
+    ) -> PublicSession:
+        return PublicSession(
+            id="s",
+            status=IdleSessionStatus(),
+            created_at=1,
+            updated_at=1,
+            archived_at=archived_at,
+            parent_session_id=parent_session_id,
+            started_by_session_id=started_by_session_id,
+        )
+
+    assert listed_session(session(), hosts)
+    assert not listed_session(session(archived_at=5), hosts)
+    assert not listed_session(session(parent_session_id="p"), hosts)
+    assert not listed_session(session(started_by_session_id=_BOT_THREAD), hosts)
+    assert listed_session(session(started_by_session_id="local-parent"), hosts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_a_change_is_told_only_to_its_owner(desktop: _Multiplex) -> None:
+    """*Prepare*: Alice's and Bob's Desktops share the process, each with a
+    channel that lists open asks.
+    *Do*: One of Alice's sessions stops on an approval.
+    *Assert*: Alice's listening channel hears the change; Bob lists nothing
+    and hears nothing.
+    """
+    # Prepare
+    await _connect(desktop, "3")
+    await _connect(desktop, "4", user="u-2")
+    await _connect(desktop, "1", listens=False)
+
+    # Do
+    await _blocked(desktop, "1", "run it")
+    await _until(lambda: _changes(desktop, "3") >= 1)
+    bobs_list = await _read(desktop, "4")
+
+    # Assert
+    assert bobs_list == []
+    assert _changes(desktop, "4") == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_another_owner_cannot_answer_an_open_ask_in_the_same_process(
+    desktop: _Multiplex,
+) -> None:
+    """*Prepare*: Alice's session waiting on her approval, and Bob's channel
+    in the same app-server process.
+    *Do*: Bob tries to answer Alice's open ask.
+    *Assert*: Bob is refused with ``session_not_here`` and Alice's ask stays
+    listed.
+    """
+    # Prepare
+    await _connect(desktop, "3")
+    await _connect(desktop, "4", user="u-2")
+    await _connect(desktop, "1", listens=False)
+    session_id, call = await _blocked(desktop, "1", "run it")
+
+    # Do
+    reply = await _answer(
+        desktop, "4", session_id, _callback_id(call), "approval", _APPROVE
+    )
+
+    # Assert
+    assert reply == {"answered": False, "reason": "session_not_here"}
+    assert await _read(desktop, "4") == []
+    assert [
+        (e["sessionId"], e["callback"]["callbackId"]) for e in await _read(desktop, "3")
+    ] == [(session_id, _callback_id(call))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_another_owner_cannot_answer_an_open_ask_through_another_process(
+    desktop: _Multiplex, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: Alice's session waiting on her approval in one app-server
+    process, and a second peered process of the same Vibe home where Bob
+    connects.
+    *Do*: Bob reads open asks and tries to answer Alice's open ask through the
+    second process.
+    *Assert*: Bob lists nothing, is refused with ``session_not_here``, and
+    Alice's ask stays listed.
+    """
+    # Prepare
+    await _connect(desktop, "1")
+    session_id, call = await _blocked(desktop, "1", "run it")
+    other, serving = _serve(monkeypatch)
+    try:
+        await _connect(other, "1", user="u-2")
+        await _connect(other, "2")
+        # Confirm cross-process peering is active before Bob probes it.
+        await _read_until_listed(other, "2")
+
+        # Do
+        bobs_list = await _read(other, "1")
+        reply = await _answer(
+            other, "1", session_id, _callback_id(call), "approval", _APPROVE
+        )
+        alices_list = await _read(other, "2")
+    finally:
+        await other.aclose()
+        await serving
+
+    # Assert
+    assert bobs_list == []
+    assert reply == {"answered": False, "reason": "session_not_here"}
+    assert [(e["sessionId"], e["callback"]["callbackId"]) for e in alices_list] == [
+        (session_id, _callback_id(call))
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_after_an_account_switch_a_change_is_told_to_the_owner_only(
+    desktop: _Multiplex,
+) -> None:
+    """*Prepare*: Alice's session waiting on her approval, whose channel
+    closes: the session runs on, parked, hers. After an account switch, Bob's
+    channel tries to open it and is refused: it runs for Alice. Each has a
+    listening channel.
+    *Do*: Alice approves it from her list.
+    *Assert*: Her listening channel hears the change; his does not.
+    """
+    # Prepare
+    await _connect(desktop, "3")
+    await _connect(desktop, "4", user="u-2")
+    await _connect(desktop, "1", listens=False)
+    await _connect(desktop, "2", listens=False, user="u-2")
+    session_id, call = await _blocked(desktop, "1", "run it")
+    await desktop.close_channel("1")
+    await desktop.wait_for("1", "close", lambda frame: frame is None)
+    refused = await desktop.call("2", "session/resume", {"sessionId": session_id})
+    await _until_listed(desktop, "3")
+    alice, bob = _changes(desktop, "3"), _changes(desktop, "4")
+
+    # Do
+    await _answer(desktop, "3", session_id, _callback_id(call), "approval", _APPROVE)
+
+    # Assert
+    assert "error" in refused
+    await _until(lambda: _changes(desktop, "3") > alice)
+    await asyncio.sleep(0.3)
+    assert _changes(desktop, "4") == bob
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_after_an_account_switch_a_reopened_session_is_told_to_its_new_owner(
+    desktop: _Multiplex,
+) -> None:
+    """*Prepare*: Alice's idle session, after a turn, which her channel
+    closes. After an account switch, Bob's channel opens it. Each has a
+    listening channel.
+    *Do*: Bob's turn in it stops on an approval.
+    *Assert*: His listening channel hears the change; hers does not.
+    """
+    # Prepare
+    await _connect(desktop, "3")
+    await _connect(desktop, "4", user="u-2")
+    await _connect(desktop, "1", listens=False)
+    await _connect(desktop, "2", listens=False, user="u-2")
+    started = await desktop.request(
+        "1", "session/start", {"agentConfig": {"enabledTools": ["bash"]}}
+    )
+    session_id = started["state"]["session"]["id"]
+    await desktop.request(
+        "1",
+        "turn/start",
+        {"sessionId": session_id, "message": [{"type": "text", "text": "say hi"}]},
+    )
+    await desktop.wait_for_method("1", "turn/completed")
+    await desktop.close_channel("1")
+    await desktop.wait_for("1", "close", lambda frame: frame is None)
+    # The closed channel's session is let go shortly after.
+    async with asyncio.timeout(5):
+        while "error" in await desktop.call(
+            "2", "session/resume", {"sessionId": session_id}
+        ):
+            await asyncio.sleep(0.1)
+    alice, bob = _changes(desktop, "3"), _changes(desktop, "4")
+
+    # Do
+    await desktop.request(
+        "2",
+        "turn/start",
+        {"sessionId": session_id, "message": [{"type": "text", "text": "run it"}]},
+    )
+    call = await desktop.wait_for_method("2", "callback/call")
+    await desktop.accept("2", call)
+
+    # Assert
+    await _until(lambda: _changes(desktop, "4") > bob)
+    await asyncio.sleep(0.3)
+    assert _changes(desktop, "3") == alice
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_an_ask_open_before_its_session_reopens_tells_its_answer(
+    desktop: _Multiplex, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A session waiting on alice's answer to a question, in an app
+    server that then exits; a new process reopens the session, its question
+    still open.
+    *Do*: She answers it in its pane.
+    *Assert*: Her listening channel hears that it closed.
+    """
+    # Prepare
+    await _connect(desktop, "1")
+    session_id, _ = await _blocked(desktop, "1", "ask me", tools=("ask_user_question",))
+    await desktop.aclose()
+    reopened, serving = _serve(monkeypatch)
+    try:
+        await _connect(reopened, "1", listens=False)
+        await _connect(reopened, "3")
+        await reopened.request("1", "session/resume", {"sessionId": session_id})
+        call = await reopened.wait_for_method("1", "callback/call")
+        await reopened.accept("1", call)
+        await _until_listed(reopened, "3")
+        before = _changes(reopened, "3")
+
+        # Do
+        await reopened.request(
+            "1",
+            "callback/result",
+            {
+                "sessionId": session_id,
+                "result": {"callbackId": _callback_id(call), "output": _YES},
+            },
+        )
+
+        # Assert
+        await _until(lambda: _changes(reopened, "3") > before)
+    finally:
+        await reopened.aclose()
+        await serving
+
+
+async def _until_listed(desktop: _Multiplex, channel: str) -> None:
+    async with asyncio.timeout(5):
+        while not await _read(desktop, channel):
+            await asyncio.sleep(0.05)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_a_session_another_local_session_started_is_listed(
+    desktop: _Multiplex,
+) -> None:
+    """*Prepare*: A root session another local session started (as one a host
+    session may start: its starter is a local session, not the host's), and
+    that waits on alice's approval.
+    *Do*: Read the open asks.
+    *Assert*: It is listed: no host's inbox shows it.
+    """
+    # Prepare
+    await _connect(desktop, "1")
+    await _connect(desktop, "2")
+    starter = await desktop.request("2", "session/start", {"agentConfig": {}})
+    starter_id = starter["state"]["session"]["id"]
+    session_id, _ = await _blocked(desktop, "1", "run it", started_by=starter_id)
+
+    # Do
+    entries = await _read(desktop, "2")
+
+    # Assert
+    assert [e["sessionId"] for e in entries] == [session_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_an_ask_open_before_its_session_reopens_tells_its_end_on_interrupt(
+    desktop: _Multiplex, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A session waiting on alice's answer to a question, in an app
+    server that then exits; a new process reopens the session, its question
+    still open.
+    *Do*: She stops its turn instead of answering.
+    *Assert*: Her listening channel hears that the ask closed, and it is no
+    longer listed.
+    """
+    # Prepare
+    await _connect(desktop, "1")
+    session_id, _ = await _blocked(desktop, "1", "ask me", tools=("ask_user_question",))
+    await desktop.aclose()
+    reopened, serving = _serve(monkeypatch)
+    try:
+        await _connect(reopened, "1", listens=False)
+        await _connect(reopened, "3")
+        await reopened.request("1", "session/resume", {"sessionId": session_id})
+        call = await reopened.wait_for_method("1", "callback/call")
+        await reopened.accept("1", call)
+        await _until_listed(reopened, "3")
+        before = _changes(reopened, "3")
+
+        # Do
+        await reopened.request(
+            "1",
+            "turn/interrupt",
+            {
+                "sessionId": session_id,
+                "expectedTurnId": call["params"]["callback"]["turnId"],
+            },
+        )
+
+        # Assert
+        await _until(lambda: _changes(reopened, "3") > before)
+        assert await _read(reopened, "3") == []
+    finally:
+        await reopened.aclose()
+        await serving
+
+
+def _reply(reason: str | None = None) -> PendingCallbackAnswerResponse:
+    if reason is None:
+        return PendingCallbackAnswerResponse(answered=True)
+    return PendingCallbackAnswerResponse.model_validate({
+        "answered": False,
+        "reason": reason,
+    })
+
+
+_GONE = UnansweredProcess(process_id=7, reason="timed_out")
+
+
+@pytest.mark.parametrize(
+    ("there", "unanswered", "expected"),
+    [
+        pytest.param([_reply("not_open"), _reply()], [], _reply(), id="answered_first"),
+        pytest.param(
+            [_reply("session_not_here"), _reply("kind_mismatch")],
+            [],
+            _reply("kind_mismatch"),
+            id="then_a_refusal",
+        ),
+        pytest.param(
+            [_reply("session_not_here")],
+            [],
+            _reply("session_not_here"),
+            id="else_not_here",
+        ),
+        pytest.param([_reply()], [_GONE], _reply(), id="held_though_one_is_gone"),
+    ],
+)
+def test_the_answer_of_the_process_that_holds_the_session_wins(
+    there: list[PendingCallbackAnswerResponse],
+    unanswered: list[UnansweredProcess],
+    expected: PendingCallbackAnswerResponse,
+) -> None:
+    """*Do*: Merge this process's ``session_not_here`` with its peers'.
+    *Assert*: An answer comes first, then the first other refusal, else
+    ``session_not_here``.
+    """
+    here = _reply("session_not_here")
+
+    assert merged_answer(here, there, unanswered) == expected
+
+
+def test_no_session_here_is_not_said_while_a_peer_did_not_answer() -> None:
+    """*Do*: Merge when no peer that answered holds the session and one peer
+    did not answer.
+    *Assert*: It fails, naming the process: that one may hold it.
+    """
+    with pytest.raises(RequestFailure) as failed:
+        merged_answer(_reply("session_not_here"), [_reply("session_not_here")], [_GONE])
+
+    assert failed.value.data == [{"processId": 7, "reason": "timed_out"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_an_answer_fails_when_a_peer_that_may_hold_it_does_not_answer(
+    desktop: _Multiplex, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: Beside alice's process, another registered process of the
+    same Vibe home that never answers.
+    *Do*: Answer an ask of a session this process does not hold.
+    *Assert*: The answer fails instead of saying no process holds it.
+    """
+    # Prepare
+    from vibe.app_server import _turns_in_flight_peers
+
+    monkeypatch.setattr(_turns_in_flight_peers, "INTERRUPT_TIMEOUT_S", 0.3)
+
+    async def silent(reader: asyncio.StreamReader, _w: asyncio.StreamWriter) -> None:
+        await reader.read()
+
+    hung = await asyncio.start_server(silent, "127.0.0.1", 0)
+    await _connect(desktop, "1")
+    [directory] = {path.parent for path in config_dir.rglob("app-servers/*.json")}
+    lock = _register_peer(directory, "hung", 101, hung.sockets[0].getsockname()[1])
+    try:
+        # Do
+        reply = await desktop.call(
+            "1",
+            "session/pendingCallback/answer",
+            {
+                "sessionId": "held-elsewhere",
+                "callbackId": "cb-1",
+                "kind": "approval",
+                "output": _APPROVE,
+            },
+        )
+    finally:
+        lock.close()
+        hung.close()
+
+    # Assert
+    assert reply["error"]["data"] == [{"processId": 101, "reason": "timed_out"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_session_states_subscribe_toggles_listening_on_a_live_channel(
+    desktop: _Multiplex, config_dir: Path
+) -> None:
+    """*Prepare*: A channel that connected without declaring ``sessionStates``,
+    so no ``.states`` marker exists.
+    *Do*: Subscribe via ``session/states/subscribe`` (``enabled: true``),
+    trigger an approval ask, then unsubscribe (``enabled: false``) and
+    approve the ask.
+    *Assert*: No marker exists before subscribing; subscribing creates the
+    marker and delivers ``session/states/changed``; unsubscribing removes the
+    marker and stops further notices.
+    """
+    # Prepare
+    await _connect(desktop, "3", listens=False)
+    await _connect(desktop, "1", listens=False)
+    assert list(config_dir.rglob("app-servers/*.states")) == []
+
+    # Do: subscribe on the live channel
+    await desktop.request("3", "session/states/subscribe", {"enabled": True})
+    assert len(list(config_dir.rglob("app-servers/*.states"))) == 1
+
+    session_id, call = await _blocked(desktop, "1", "run it")
+    await _until(lambda: _changes(desktop, "3") >= 1)
+    after_open = _changes(desktop, "3")
+
+    # Unsubscribe on the live channel
+    await desktop.request("3", "session/states/subscribe", {"enabled": False})
+    assert list(config_dir.rglob("app-servers/*.states")) == []
+
+    await _answer(desktop, "3", session_id, _callback_id(call), "approval", _APPROVE)
+    await desktop.wait_for_method("1", "turn/completed")
+    await asyncio.sleep(0.1)
+
+    # Assert
+    assert _changes(desktop, "3") == after_open

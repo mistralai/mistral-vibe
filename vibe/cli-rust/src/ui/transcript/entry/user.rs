@@ -12,7 +12,7 @@ use super::loop_prompt::push_loop_prompt;
 use super::user_text;
 use crate::hints::{action, key, Hint};
 use crate::selection::Fold;
-use crate::server::{ImageAttachment, ImageSource, MessageContent, MessageEntry};
+use crate::server::{ImageAttachment, ImageSource, MessageContent, MessageEntry, NoticeDetail};
 use crate::transcript::{FiredLoop, TranscriptEntry};
 
 const QUEUE_HEADER_MARKER: &str = "» ";
@@ -75,10 +75,12 @@ pub(super) struct UserView<'a> {
     pub expanded: bool,
     /// The transcript entry id, naming its inline images for a click to open.
     pub entry_id: &'a str,
+    /// The pre-agent hook lines hanging under the prompt.
+    pub hook_lines: &'a [&'a NoticeDetail],
 }
 
 impl<'a> UserView<'a> {
-    pub(super) fn of(entry: &TranscriptEntry<'a>, selected: bool, expanded: bool) -> Self {
+    pub(super) fn of(entry: &'a TranscriptEntry<'a>, selected: bool, expanded: bool) -> Self {
         Self {
             pending: entry.pending,
             selected,
@@ -88,6 +90,7 @@ impl<'a> UserView<'a> {
             fired_loop: entry.fired_loop,
             expanded,
             entry_id: entry.id,
+            hook_lines: &entry.hook_lines,
         }
     }
 }
@@ -127,6 +130,7 @@ pub(super) fn push_user(
         fired_loop,
         expanded,
         entry_id,
+        hook_lines,
     } = view;
     let (prompt, content) = prompt_styles(fired_loop.is_some(), pending, selected);
     if !pending && !follows_user {
@@ -142,7 +146,8 @@ pub(super) fn push_user(
     if let Some(fired) = fired_loop {
         let text = super::message_text(message);
         let styles = (prompt, content);
-        push_loop_prompt(lines, &text, fired, expanded, styles, content_width);
+        let prompt = (text.as_str(), loop_hook_rows(hook_lines, width));
+        push_loop_prompt(lines, prompt, fired, expanded, styles, content_width);
         if !pending && !followed_by_user {
             push_separator(lines, width);
         }
@@ -168,7 +173,7 @@ pub(super) fn push_user(
             (Some(names), true) => alias_label(&names[index]),
             _ => alias_label(&attachment.alias),
         };
-        let connector = match index + 1 == images.len() {
+        let connector = match index + 1 == images.len() && hook_lines.is_empty() {
             true => LAST_ATTACHED_IMAGE,
             false => ATTACHED_IMAGE,
         };
@@ -197,9 +202,44 @@ pub(super) fn push_user(
             lines.fold_last(Fold::hung(gap, 0));
         }
     }
+    lines.append(hook_rows(hook_lines, width));
     if !pending && !followed_by_user && !steer {
         push_separator(lines, width);
     }
+}
+
+/// The pre-agent hook lines under a prompt's text: `┝ ` before each, `└ ` before the last.
+fn hook_rows(hooks: &[&NoticeDetail], width: u16) -> LinkedLines {
+    let mut lines = LinkedLines::default();
+    for (index, detail) in hooks.iter().enumerate() {
+        let connector = match index + 1 == hooks.len() {
+            true => "  └ ",
+            false => "  ┝ ",
+        };
+        lines.append(connected(detail, (connector, "    "), width));
+    }
+    lines
+}
+
+/// The pre-agent hook lines inside a loop prompt's border, above its closing loop line.
+fn loop_hook_rows(hooks: &[&NoticeDetail], width: u16) -> LinkedLines {
+    let mut lines = LinkedLines::default();
+    for detail in hooks {
+        lines.append(connected(detail, ("┝ ", "│ "), width));
+    }
+    lines
+}
+
+/// One hook line behind `first` on its opening row and `rest` on its wrapped rows.
+fn connected(detail: &NoticeDetail, (first, rest): (&str, &str), width: u16) -> LinkedLines {
+    let inner = width.saturating_sub(first.chars().count() as u16);
+    let mut rows = super::notice::hook_rows(detail, inner);
+    let (first, rest) = (first.to_owned(), rest.to_owned());
+    rows.prefix(|row| match row {
+        0 => Span::styled(first.clone(), theme::muted_style()),
+        _ => Span::styled(rest.clone(), theme::muted_style()),
+    });
+    rows
 }
 
 /// The names a resumed prompt gave its images, which the harness forgets on

@@ -1,14 +1,14 @@
 //! Session histories prepare bottom-up without paging or moving old scroll state.
 
-use serde_json::{json, Value};
+use serde_json::Value;
 use vibe_rs::transcript::Transcript;
 use vibe_rs::utils::transcript_cache::TranscriptCache;
 
+use crate::common::entries::{assistant, effect};
 use crate::support::session_state;
 
 fn message(index: usize) -> Value {
-    json!({"id": format!("message-{index}"), "type": "message", "role": "assistant",
-        "content": [{"type": "text", "text": format!("Message {index}")}]})
+    assistant(&format!("message-{index}"), &format!("Message {index}")).json()
 }
 
 #[test]
@@ -71,12 +71,8 @@ fn preparing_an_empty_history_finishes_immediately() {
 #[test]
 fn a_tool_group_is_never_split_from_its_header() {
     let mut history = vec![message(0)];
-    history.extend((0..40).map(|index| {
-        json!({
-            "id": format!("tool-{index}"), "type": "effect", "detail": {"kind": "shell"},
-            "state": {"status": "completed"}
-        })
-    }));
+    history
+        .extend((0..40).map(|index| effect(&format!("tool-{index}"), "shell", "completed").json()));
     history.extend((41..81).map(message));
     let mut transcript = Transcript::default();
     transcript.load_snapshot(&session_state("saved", history));

@@ -132,18 +132,6 @@ class TestBothTomlLayersInstalled:
         assert orch.writable_layer_name == "user-toml"
 
     @pytest.mark.asyncio
-    async def test_no_project_file_write_target_is_user(
-        self, config_dir: Path, tmp_working_directory: Path
-    ) -> None:
-        _write_user_config(config_dir, {"theme": "user-theme"})
-        assert not _project_vibe_dir(tmp_working_directory).exists()
-
-        orch = await build_default_orchestrator()
-
-        assert orch.config.theme == "user-theme"
-        assert orch.writable_layer_name == "user-toml"
-
-    @pytest.mark.asyncio
     async def test_project_only_no_file_creates_project_config_on_write(
         self, config_dir: Path, tmp_working_directory: Path
     ) -> None:

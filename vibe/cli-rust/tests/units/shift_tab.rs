@@ -1,7 +1,5 @@
 //! Shift+Tab moves back wherever Tab moves through something, and cycles approval policies elsewhere.
 
-use std::sync::Arc;
-
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -11,11 +9,10 @@ use vibe_rs::focus::tab_navigates;
 use vibe_rs::input::handle_priority_key;
 use vibe_rs::loops::{self, Form};
 use vibe_rs::proxy_setup::ProxySetupApp;
-use vibe_rs::server::Client;
 use vibe_rs::skills_browser::{self, Tab};
 
 use crate::skills_browser_support::{opened, registry, shared};
-use crate::support::key;
+use crate::support::{key, stub};
 
 fn back_tab() -> KeyEvent {
     KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)
@@ -42,7 +39,7 @@ async fn shift_tab_cycles_approval_policies_where_tab_navigates_nothing() {
     let mut app = ready();
     assert!(!tab_navigates(&app));
     assert_eq!(
-        handle_priority_key(&mut app, &Arc::new(Client::stub()), back_tab()),
+        handle_priority_key(&mut app, &stub(), back_tab()),
         Some(false)
     );
     assert_eq!(app.agents.desired.as_deref(), Some("accept-edits"));
@@ -54,7 +51,7 @@ async fn shift_tab_cycles_approval_policies_where_tab_navigates_nothing() {
 
 #[test]
 fn shift_tab_moves_back_through_the_loop_form_fields() {
-    let client = Arc::new(Client::stub());
+    let client = stub();
     let mut app = ready();
     loops::open(&mut app);
     app.loops.form = Some(Form::default());
@@ -73,7 +70,7 @@ fn shift_tab_moves_back_through_the_loop_form_fields() {
 
 #[test]
 fn shift_tab_moves_back_through_the_proxy_inputs() {
-    let client = Arc::new(Client::stub());
+    let client = stub();
     let mut app = ready();
     app.proxy_setup = ProxySetupApp::new(
         serde_json::from_value(
@@ -89,7 +86,7 @@ fn shift_tab_moves_back_through_the_proxy_inputs() {
 
 #[test]
 fn shift_tab_switches_the_skills_tabs_back() {
-    let client = Arc::new(Client::stub());
+    let client = stub();
     let mut app = opened(vec![registry("deploy", "global", 2, None)], Some(shared()));
     assert!(tab_navigates(&app));
     assert_eq!(handle_priority_key(&mut app, &client, back_tab()), None);
@@ -105,7 +102,7 @@ fn shift_tab_switches_the_skills_tabs_back() {
 
 #[test]
 fn shift_tab_moves_the_config_save_target_back() {
-    let client = Arc::new(Client::stub());
+    let client = stub();
     let (tx, _rx) = mpsc::channel(1);
     let mut app = ready();
     app.config_screen.open = true;

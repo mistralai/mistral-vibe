@@ -1,0 +1,15 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "vibe-cli",
+  "version": "1.0.0",
+  "description": "The Vibe CLI's own skills: its flags, slash commands, keybindings and terminal UI.",
+  "author": {
+    "name": "Mistral AI"
+  },
+  "extensions": {
+    "ai.mistral.vibe": {
+      "schemaVersion": 1,
+      "displayName": "Vibe CLI"
+    }
+  }
+}

@@ -49,6 +49,11 @@ pub fn press_owned(app: &mut App, at: (u16, u16), owner: RegionId) {
     press_with_padding(app, at, owner, false, false);
 }
 
+/// Like [`press_owned`], but allows starting a drag from bare padding / margin cells.
+pub fn press_owned_including_padding(app: &mut App, at: (u16, u16), owner: RegionId) {
+    press_with_padding(app, at, owner, true, false);
+}
+
 fn press_with_padding(
     app: &mut App,
     at: (u16, u16),

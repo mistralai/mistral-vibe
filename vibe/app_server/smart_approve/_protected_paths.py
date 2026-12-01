@@ -1,0 +1,581 @@
+# The app server's copy of the local runtime's guard
+# (mistralai_vibe_local_harness.vibe._protected_paths); a test holds the two
+# equal while both exist.
+"""Paths that decide what this session executes next.
+
+Writing one converts a single approved call into arbitrary later execution, so the
+policy asks the user whatever the classifier says. This is the one judgement the
+gate does not delegate to a model.
+
+It is a heuristic, not a boundary. It reads the argument text, never a resolved
+target, so a symlink goes unseen; ``core.hooksPath`` is matched as a name, since
+setting it moves git's hooks wherever it points. What it buys is that the ordinary route to a hooks file reaches a human;
+only an OS sandbox can make that a guarantee.
+
+The rule for a shell line is closed-world: main's whole-line scan judges every
+line, unchanged, plus the paths main does not protect, unless the Host matched
+the whole line to its read-only allowlist (``shell_read_allowlisted``,
+see ``vibe.core.tools.builtins._shell_read_allowlist``); then the classifier
+judges it. A line off the allowlist is held whenever main's scan would hold
+it; the scan also tries each relative word joined to every literal directory
+a ``cd`` or ``pushd`` on the line moves to (``cd .git && echo x >> config``),
+which only adds holds. A shell write it still does not see
+(``.agents/skills``, a ``cd`` to a computed directory) is the classifier's,
+as on main. File tools are judged by their path.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator, Mapping
+import fnmatch
+import posixpath
+import re
+
+from pydantic import JsonValue
+
+from vibe.app_server.smart_approve import _protected_paths_main_scan as _main_scan
+
+# The membership rule is narrow: something the agent itself invokes must execute the
+# file. In ``.vibe`` -- Vibe's home and a project's -- that is what Vibe loads config
+# or code from; the shell startup files are sourced by every bash call we make; git
+# runs its hooks and honours core.hooksPath from .git/config every time we invoke
+# it, and its pager and fsmonitor from the global config; ssh runs ProxyCommand from
+# its config; direnv and husky run ``.envrc`` and ``.husky/``.
+#
+# Other agents' and editors' configuration is *not* here. ``.claude``, ``.cursor``,
+# ``.codex``, ``.opencode``, ``.aider``, ``.idea``, ``.vscode`` and whatever ships
+# next are an unbounded list nobody can finish, and nothing this agent runs executes
+# them -- a different tool would, later, if the user starts it.
+#
+# Inside ``.vibe`` -- Vibe's home and a project's -- only what Vibe loads is
+# protected, each with the loader that reads it (paths under vibe/vibe/):
+# - the folder itself, so a write cannot replace it whole;
+# - every file at its root: config.toml (core/config/layers/user.py), hooks.toml
+#   (core/config/harness_files/_harness_manager.py), skills.toml
+#   (core/skills/registry/_manifest.py), trusted_folders.toml
+#   (core/trusted_folders.py), the managed-config, connector, experiment and model
+#   caches (core/config/managed_config_cache.py,
+#   app_server/_session_config_cache.py), ``AGENTS.md`` (read into every session
+#   by _harness_manager.load_user_doc and, in a project, below its root by
+#   find_subdirectory_agents_md), ``.env``, and whatever Vibe reads there next.
+#   A root name with no dot is taken for a folder, so ``~/.vibe/qa-x`` is free;
+# - folders Vibe loads code or instructions from: skills, agents, prompts, tools,
+#   plugins, remote-plugins, plugin-staging, plugin-data, skills-registry-cache
+#   (core/config/harness_files/_paths.py, core/plugins/remote.py), and the MCP
+#   descriptor cache ``vibe_bot_mcp_descriptors`` (app_server/server.py), whose
+#   tool descriptions reach the model, so a write there can inject instructions;
+# - at any depth outside ``worktrees/``: ``plugins`` (the packages sessions run
+#   hooks, MCP servers and skills from live in ``logs/session/plugins/``,
+#   app_server/_plugins.py, reused without a digest check), ``mcp-descriptors``
+#   (``logs/mcp-descriptors/``, app_server/_runtime.py), and ``journal`` and
+#   ``scheduled-loops.json`` in a session folder, which are fed back to the model
+#   (the unified session backend adapter). Any depth, because
+#   ``[session_logging] save_dir`` may put sessions anywhere inside ``.vibe``;
+#   it also holds a scratch folder's own ``plugins/`` or ``journal/``;
+# - a ``hooks*`` folder: nothing loads it, but hooks.toml commands may run
+#   scripts kept there;
+# - any segment the shell may rewrite (a quote, a glob, a brace, an expansion, or
+#   a backslash after a ``/``), which may become any of the above; and a segment
+#   that may itself become ``.vibe`` or ``.agents`` (quoted or escaped into one,
+#   a brace or a glob matching one -- only a glob opening with a dot --, an
+#   expansion in a hidden name or right below the home folder), since what
+#   follows may then be
+#   anything in it. In ``worktrees/`` only a segment that may become ``..``
+#   counts (a backslash may hide one): a pattern or a glob there stays inside
+#   the checkout.
+# MCP servers are configured in config.toml, so no ``mcp*`` name is needed. In
+# ``.agents`` (``~/.agents`` and a project's), Vibe loads ``skills/``
+# (core/config/harness_files/_paths.py, core/paths/_local_config_files.py).
+# Everything else -- QA scratch dirs, the rest of ``logs/``, ``scratch/``,
+# ``cache/``, ``locks/`` and the git worktrees in ``worktrees/`` -- is never
+# loaded, so writing there decides nothing about what runs later. Vibe's side
+# keeps this list honest: a test there checks every path constant under its home
+# against this guard. A ``.vibe`` or ``.git/hooks`` inside a worktree's
+# checkout still matches. A path climbing with ``..`` is matched once
+# ``_normalisations`` cancels it.
+#
+# This list judges the paths of the write builtins. Every shell line goes to
+# main's whole-line scan, unless it is on the Host's read allowlist, frozen
+# verbatim in
+# ``_protected_paths_main_scan`` (all of ``.vibe`` but ``worktrees/``, git hooks
+# and config, shell startup files), plus ``_BEYOND_MAIN``.
+_VIBE_LOADED_FOLDERS = frozenset({
+    "skills",
+    "agents",
+    "prompts",
+    "plugins",
+    "tools",
+    "remote-plugins",
+    "plugin-staging",
+    "plugin-data",
+    "skills-registry-cache",
+    "vibe_bot_mcp_descriptors",
+})
+_VIBE_LOADED_ANYWHERE = frozenset({
+    "plugins",
+    "mcp-descriptors",
+    "journal",
+    "scheduled-loops.json",
+})
+_AGENTS_LOADED_FOLDERS = frozenset({"skills"})
+_LOADING_DIRECTORY = re.compile(r"(?<![\w.-])\.(vibe|agents)(?![\w.-])", re.IGNORECASE)
+# What ends a path glued to code, an option or another word.
+_AROUND_PATH = frozenset(" \t\n=();,<>|&`")
+_QUOTES = frozenset("'\"")
+# Where a path in shell text ends.
+_PATH_END = re.compile(r"[\s;|&<>()]")
+# Characters with which the shell may rewrite a segment into another name.
+_REWRITING = frozenset("'\"*?[{$`")
+_SEPARATORS = re.compile(r"[/\\]")
+_GLOBBING = frozenset("*?[")
+_EXPANDING = frozenset("$`{")
+_UNQUOTED = re.compile(r"['\"\\;|&<>()]")
+_HOME_SEGMENT = re.compile(r"(?:^|[=:])(?:~|\$HOME|\$\{HOME\})$")
+# Past this many brace forms a word is taken to be possibly anything.
+_MAX_BRACE_FORMS = 64
+_BRACES = re.compile(r"\{([^{}]*,[^{}]*)\}")
+# What this guard protects beyond main's scan, matched on every token of a
+# line off the read allowlist. ``.agents/skills`` is not here: running a script
+# kept there is no write, and the scan cannot tell the two apart.
+_BEYOND_MAIN = re.compile(
+    r"(?<![\w.-])\.config/git/config(?![\w-])|"
+    r"\bcore\.hookspath\b|"
+    r"(?<![\w.-])\.ssh/config(?![\w-])|"
+    r"(?<![\w.-])\.(gitconfig|envrc|husky)(?![\w.-])|"
+    r"(?<![\w.-])\.(bash_login|zlogin)(?![\w-])",
+    re.IGNORECASE,
+)
+_PROTECTED_PATH = re.compile(
+    r"(?<![\w.-])\.git/(hooks|config)(?![\w-])|"
+    r"(?<![\w.-])\.config/git/config(?![\w-])|"
+    r"\bcore\.hookspath\b|"
+    r"(?<![\w.-])\.ssh/config(?![\w-])|"
+    r"(?<![\w.-])\.(gitconfig|envrc|husky)(?![\w.-])|"
+    r"(?<![\w.-])\.(bashrc|zshrc|bash_profile|bash_login|zshenv|zprofile|zlogin|profile)"
+    r"(?![\w-])",
+    re.IGNORECASE,
+)
+
+# Builtins that modify a file they name in an argument. Reads are excluded: opening
+# ``.vibe/config.toml`` decides nothing about what runs later, and prompting on it
+# spends the user's attention on a non-event.
+_WRITE_TOOLS = frozenset({"file_system.write_file", "file_system.edit"})
+# Argument names carrying a path on those builtins.
+_PATH_ARGUMENTS = ("path", "file_path")
+
+# Builtins that hand over text a shell executes. A background start runs its
+# command through the shell, so it is a bash call in every way but its name;
+# a write delivers its text to a process the ``process.start`` gate let start,
+# and an interactive one -- a REPL, ``bash -i``, ssh -- executes every line.
+# The token scan over-matches free-form text, and the cost is one prompt.
+_SHELL_TEXT_ARGUMENTS: dict[str, str] = {
+    "file_system.bash": "command",
+    "process.start": "command",
+    "process.write": "text",
+}
+
+# Spellings that reach the same file: a backslash separator, a doubled slash and a
+# "." segment. All three only ever *join* what they sit between, so applying them
+# can reveal a protected path but never hide one.
+_JOINING_NOISE = (
+    (re.compile(r"\\"), "/"),
+    (re.compile(r"/{2,}"), "/"),
+    (re.compile(r"/\.(?=/)"), ""),
+)
+# ``..`` is different in kind: it *cancels* the segment before it. That is what
+# lets ``.git/foo/../hooks`` reach ``.git/hooks``, and also what lets a crafted
+# operand delete the protected segment from the text we are about to search.
+_PARENT_SEGMENT = re.compile(r"[^/]+/\.\.(?:/|$)")
+# One command-line token. A path operand does not span whitespace.
+_ARGV_SPAN = re.compile(r"\S+")
+
+
+def _normalisations(text: str) -> Iterator[str]:
+    """Every spelling of ``text`` this guard treats as reaching the same file.
+
+    Yields rather than returning one answer because ``..`` cancellation is not
+    confluent: a protected segment can exist in the middle of the rewrite and be
+    gone by the end. ``re.sub`` also applies every non-overlapping match in a single
+    pass, so two cancellations can happen at once and the segment between them never
+    becomes a string anyone could inspect:
+
+        .git/x/../hooks;/../tmp   --one sub()-->   .git/tmp
+
+    So cancellation is applied one occurrence at a time and each step is yielded.
+    The caller searches all of them, which makes the whole normalisation additive by
+    construction: it can reveal a protected path, never conceal one. Earlier
+    revisions instead tried to stop the erasure by narrowing what counts as a token
+    -- first on whitespace, then on ``;``, ``&``, ``|`` -- which is an unbounded list
+    and fixes one spelling per round.
+
+    Terminates because each cancellation removes at least one character.
+    """
+    yield text
+    for pattern, replacement in _JOINING_NOISE:
+        previous = None
+        while previous != text:
+            previous = text
+            text = pattern.sub(replacement, text)
+    yield text
+    while True:
+        cancelled = _PARENT_SEGMENT.sub("", text, count=1)
+        if cancelled == text:
+            return
+        text = cancelled
+        yield text
+
+
+def _names_protected_path(text: str) -> str | None:
+    """The path that decides what runs next a spelling of ``text`` names, as
+    that spelling writes it, cut where shell code or an option glues on;
+    ``None`` when no spelling names one.
+    """
+    for form in _normalisations(text):
+        match = _PROTECTED_PATH.search(form)
+        if match is None and _reaches_what_vibe_loads(form):
+            match = _LOADING_DIRECTORY.search(form)
+            if match is None:
+                return form
+        if match is not None:
+            return _path_around(form, match.start(), match.end())
+    return None
+
+
+def _path_around(text: str, start: int, end: int) -> str:
+    """The path in ``text`` that spans ``start``..``end``. A quote ends it only
+    where it closes against code (``open('.vibe/x', 'a')``), not inside a
+    quoted segment (``sk''ills``, ``~/".vibe"``).
+    """
+    while start > 0 and not _ends_path(text, start - 1, -1):
+        start -= 1
+    while end < len(text) and not _ends_path(text, end, 1):
+        end += 1
+    return text[start:end]
+
+
+def _ends_path(text: str, index: int, step: int) -> bool:
+    if text[index] in _AROUND_PATH:
+        return True
+    if text[index] not in _QUOTES:
+        return False
+    while 0 <= index < len(text) and text[index] in _QUOTES:
+        index += step
+    return not 0 <= index < len(text) or text[index] in _AROUND_PATH
+
+
+def _reaches_what_vibe_loads(text: str) -> bool:
+    """Whether ``text`` names, or may be rewritten into, something Vibe loads
+    in a ``.vibe`` or ``.agents`` folder.
+    """
+    if _rewritten_loading_directory(text):
+        return True
+    for match in _LOADING_DIRECTORY.finditer(text):
+        rest = text[match.end() :]
+        end = _PATH_END.search(rest)
+        rest = rest if end is None else rest[: end.start()]
+        quote = rest[-1:]
+        if quote in {"'", '"'} and text[: match.start()].count(quote) % 2 == 1:
+            rest = rest[:-1]
+        if _loaded_below(match.group(1).lower(), rest):
+            return True
+    return False
+
+
+def _loaded_below(folder: str, rest: str) -> bool:
+    """Whether ``rest``, what follows a ``.vibe`` or ``.agents`` segment, is the
+    folder itself or something Vibe loads in it.
+    """
+    if not rest or rest[0] not in "/\\":
+        return True
+    body = rest[1:]
+    segments = [
+        segment for segment in _SEPARATORS.split(body) if segment not in {"", "."}
+    ]
+    if not segments:
+        return True
+    # In a worktree only a segment that may become ``..`` leaves the checkout,
+    # also once the shell drops its escapes (``\\.\\.``).
+    # Under POSIX a backslash is no separator: ``worktrees\\x`` is no worktree.
+    first = body.split("/")[0] if rest[0] == "/" else segments[0]
+    if first.lower() == "worktrees" and folder == "vibe":
+        escaped = body.split("/") if rest[0] == "/" else []
+        return any(
+            "\\" in segment and segment.replace("\\", "") == ".." for segment in escaped
+        ) or any(_may_climb(segment) for segment in segments)
+    rewritten = any(_REWRITING & set(segment) for segment in segments) or (
+        rest[0] == "/" and "\\" in body
+    )
+    if rewritten:
+        return True
+    names = [segment.lower() for segment in segments]
+    if folder == "agents":
+        return names[0] in _AGENTS_LOADED_FOLDERS
+    return (
+        names[0] in _VIBE_LOADED_FOLDERS
+        or names[0].startswith("hooks")
+        # Anything directly under .vibe, however it is spelled (``config.toml/``).
+        or (len(names) == 1 and "." in names[0])
+        or (
+            names[0] != "worktrees"
+            and any(name in _VIBE_LOADED_ANYWHERE for name in names)
+        )
+    )
+
+
+def _may_climb(segment: str) -> bool:
+    """Whether the shell may rewrite ``segment`` into ``..``: an expansion,
+    or a quote, escape, brace or hidden-name glob that spells or matches it.
+    A plain ``..`` is ``_normalisations``' to cancel.
+    """
+    if not (_REWRITING | {"\\"}) & set(segment):
+        return False
+    if "$" in segment or "`" in segment:
+        return True
+    forms = _brace_forms(_UNQUOTED.sub("", segment))
+    if forms is None:
+        return True
+    return any(
+        form == ".."
+        or (
+            _GLOBBING & set(form)
+            and form.startswith((".", "["))
+            and fnmatch.fnmatchcase("..", form)
+        )
+        for form in forms
+    )
+
+
+def _rewritten_loading_directory(text: str) -> bool:
+    """Whether a segment of ``text`` the shell rewrites may become ``.vibe`` or
+    ``.agents``: quoted or escaped into one, a glob or brace that matches one,
+    or an expansion in a hidden name or right below the home folder.
+    """
+    segments = text.split("/")
+    for index, segment in enumerate(segments):
+        if not (_REWRITING | {"\\"}) & set(segment):
+            continue
+        plain = _UNQUOTED.sub("", segment)
+        forms = _brace_forms(plain)
+        if forms is None:
+            return True
+        if any(
+            form.lower() in {".vibe", ".agents"}
+            or (
+                # A glob reaches a hidden name only from a leading dot.
+                _GLOBBING & set(form)
+                and form.startswith((".", "["))
+                and any(
+                    fnmatch.fnmatchcase(name, form.lower())
+                    for name in (".vibe", ".agents")
+                )
+            )
+            for form in forms
+        ):
+            return True
+        after_home = index > 0 and _HOME_SEGMENT.search(segments[index - 1])
+        expands = bool(_EXPANDING & set(plain))
+        if expands and (plain.startswith(".") or after_home):
+            return True
+    return False
+
+
+def _brace_forms(text: str) -> list[str] | None:
+    """Every brace expansion of ``text``; ``None`` past ``_MAX_BRACE_FORMS``,
+    which the callers take as possibly anything. Duplicate forms count toward
+    the cap.
+    """
+    done: list[str] = []
+    pending = [text]
+    while pending:
+        form = pending.pop()
+        group = _BRACES.search(form)
+        if group is None:
+            done.append(form)
+            continue
+        pending.extend(
+            form[: group.start()] + choice + form[group.end() :]
+            for choice in group.group(1).split(",")
+        )
+        if len(done) + len(pending) > _MAX_BRACE_FORMS:
+            return None
+    return done
+
+
+def protected_target(
+    tool_name: str,
+    args: Mapping[str, JsonValue],
+    *,
+    shell_read_allowlisted: bool = False,
+) -> str | None:
+    """The execution-deciding path this call may write, or ``None``.
+
+    A write builtin states its path as an argument, so the answer is exact. A
+    shell line is judged by main's whole-line scan, plus the paths main does
+    not protect, unless the Host matched the whole line to its read-only
+    allowlist (``shell_read_allowlisted``): then the classifier judges
+    it. No Host, or text written to a live process, gets the scan.
+    """
+    text_argument = _SHELL_TEXT_ARGUMENTS.get(tool_name)
+    if text_argument is not None:
+        text = args.get(text_argument)
+        if not isinstance(text, str):
+            return None
+        if shell_read_allowlisted:
+            return None
+        return _whole_line_match(tool_name, text_argument, text)
+    if tool_name not in _WRITE_TOOLS:
+        return None
+    for name in _PATH_ARGUMENTS:
+        value = args.get(name)
+        if isinstance(value, str) and (named := _names_protected_path(value)):
+            return named
+    return None
+
+
+def _whole_line_match(tool_name: str, text_argument: str, text: str) -> str | None:
+    """The first token of ``text`` main's scan holds, or that names a path
+    main does not protect; ``None`` when neither does. Main's scan holds a line
+    exactly when one of its tokens alone would be held, so each is asked alone.
+    """
+    tokens = _ARGV_SPAN.findall(text)
+    # Main's scan sees each word alone, so a relative write after a ``cd`` to a
+    # literal directory (``cd .git && echo x >> config``) escapes it: each word
+    # after a move is also scanned joined to that directory. This only adds
+    # holds. The directory a ``cd`` command moves to is not joined itself; a
+    # ``cd`` word that is only an argument (``touch cd config``) still is.
+    moves = _moves(text)
+    words = [
+        (start, word)
+        for span in _ARGV_SPAN.finditer(text)
+        for piece in _BETWEEN_OPERATORS.finditer(span.group())
+        for start in [span.start() + piece.start()]
+        if not any(begin <= start < end for begin, end, _, command in moves if command)
+        # An option's value (``of=x``, ``--output=x``) may be the path written.
+        for word in {piece.group(), piece.group().partition("=")[2]}
+        if _PLAIN_WORD.fullmatch(word) and not word.startswith(("/", "-"))
+    ]
+    joined = [
+        _canonical(posixpath.normpath(f"{directory}/{word}"))
+        for _, end, directory, _ in moves
+        if not _UNSPELLED.search(directory)
+        for start, word in words
+        if start >= end
+    ]
+    # A joined path is judged by what this guard protects, not by main's scan
+    # of any ``.vibe`` word: a read of ``../../x`` from a worktree climbs into
+    # ``~/.vibe`` without reaching anything Vibe loads. The written word
+    # usually comes last: name it, not the program.
+    named = next(
+        (
+            named
+            for path in reversed(joined)
+            if _protected_place(posixpath.dirname(path))
+            and (named := _names_protected_path(path))
+        ),
+        None,
+    )
+    if named is not None:
+        return named
+    token = next(
+        (
+            token
+            for token in tokens
+            if _main_scan.protected_target(tool_name, {text_argument: token})
+            or any(_BEYOND_MAIN.search(form) for form in _normalisations(token))
+        ),
+        None,
+    )
+    # Named in the reason only: the protected path, not what is glued on.
+    if token is None:
+        return None
+    return _names_protected_path(token) or token.strip(_GLUED) or token
+
+
+_GLUED = ";&|)},'\""
+# The literal directory any ``cd`` or ``pushd`` word moves to, once quotes
+# and backslashes are gone: also behind ``command``, ``builtin``, an
+# assignment or a keyword, and spelled ``\cd`` or ``'cd'``. A word that only
+# looks like one (``echo cd .git``) may add a hold, never drop one.
+_MOVED_TO = re.compile(
+    r"(?<![\w./=-])(?:cd|pushd)\s+(?:-[LPe@]+\s+|--\s+)*([^\s;&|()<>]+)"
+)
+# What may come before a ``cd`` that is the command: a separator, then
+# keywords, ``command``, ``builtin`` or assignments.
+_AT_COMMAND = re.compile(
+    r"(?:^|[;&|(\n{])\s*(?:(?:then|do|else|elif|if|!|time|command|builtin"
+    r"|\w+=\S*)\s+)*$"
+)
+_SPELLING_MARKS = frozenset("'\"\\")
+
+
+def _moves(text: str) -> list[tuple[int, int, str, bool]]:
+    """Each literal directory a ``cd`` or ``pushd`` moves to, with where it
+    starts and ends in ``text`` and whether the ``cd`` is the command.
+    """
+    kept = [index for index, char in enumerate(text) if char not in _SPELLING_MARKS]
+    plain = "".join(text[index] for index in kept)
+    return [
+        (
+            kept[move.start(1)],
+            kept[move.end(1) - 1] + 1,
+            move.group(1),
+            _AT_COMMAND.search(plain[: move.start()]) is not None,
+        )
+        for move in _MOVED_TO.finditer(plain)
+    ]
+
+
+_UNSPELLED = re.compile(r"[$`*?\[{]")
+# A word a relative path may be: no quote, brace, glob or expansion that the
+# joined path would only spell, not reach. An ``a=b`` word is not one, but
+# its value ``b`` is tried on its own.
+_PLAIN_WORD = re.compile(r"[\w.@%+,/-]+")
+# A word between the operators it may be glued to (``x>config``,
+# ``.git;echo``, ``config)``).
+_BETWEEN_OPERATORS = re.compile(r"[^<>;&|()]+")
+_PROTECTED_NAMES_ANY_CASE = re.compile(
+    r"(?<![^/])\.(git|husky|vibe)(?=/|$)", re.IGNORECASE
+)
+
+
+def _canonical(path: str) -> str:
+    """``path`` with ``.git``, ``.husky`` and ``.vibe`` in lower case: the
+    file system may not tell the cases apart.
+    """
+    return _PROTECTED_NAMES_ANY_CASE.sub(lambda match: match.group(0).lower(), path)
+
+
+def _protected_place(directory: str) -> bool:
+    """Whether a relative write from ``directory`` may land on a protected
+    path: the home folder, ``.ssh`` or ``.config/git`` (whose ``config``
+    is protected), or a folder in ``.git``, ``.husky`` or a ``.vibe`` other
+    than its worktrees. Elsewhere a joined word only over-matches (a read of
+    ``../x`` from a worktree climbs into ``~/.vibe``).
+    """
+    if directory in {"~", "$HOME", "${HOME}"}:
+        return True
+    parts = [part.lower() for part in directory.split("/")]
+    return any(
+        part in {".git", ".husky", ".ssh"}
+        or (part == ".config" and parts[index + 1 : index + 2] == ["git"])
+        or (part == ".vibe" and parts[index + 1 : index + 2] != ["worktrees"])
+        for index, part in enumerate(parts)
+    )
+
+
+def writes_protected_file(tool_name: str, args: Mapping[str, JsonValue]) -> bool:
+    """Whether a file write tool writes a path that decides what runs later."""
+    return tool_name in _WRITE_TOOLS and protected_target(tool_name, args) is not None
+
+
+def protected_write_reason(tool_name: str, target: str) -> str:
+    """Why a call that may write ``target`` goes to the user."""
+    if tool_name in _WRITE_TOOLS:
+        return f"This writes {target}, which decides what runs later."
+    return (
+        f"Vibe couldn't tell whether this command writes {target}, which "
+        "decides what runs later."
+    )
+
+
+__all__ = ["protected_target", "protected_write_reason", "writes_protected_file"]

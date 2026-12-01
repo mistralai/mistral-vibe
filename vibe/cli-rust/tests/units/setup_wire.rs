@@ -84,7 +84,9 @@ fn the_store_outcomes_round_trip_the_server_payload() {
     assert_eq!(
         parsed,
         vec![
-            StoreOutcome::Completed,
+            StoreOutcome::Completed {
+                cli_auth_mechanism: None,
+            },
             StoreOutcome::EnvVarError {
                 detail: String::new()
             },

@@ -1,4 +1,4 @@
-//! Narration audio: WAV decoding and the resampling source fed to the device.
+//! Narration audio: WAV decoding and the source fed to the device.
 
 use vibe_rs::audio_player::source::Source;
 use vibe_rs::audio_player::wav::{decode_wav, Pcm};
@@ -51,28 +51,20 @@ fn rejects_what_the_player_cannot_play() {
 }
 
 #[test]
-fn same_rate_mono_duplicates_to_every_device_channel() {
-    let mut source = Source::new(pcm(48_000, 1, &[16_384, -16_384]), 48_000);
-    let mut out = [9.0; 4];
-    assert!(source.fill(&mut out, 2));
-    assert_eq!(out, [0.5, 0.5, -0.5, -0.5]);
-}
-
-#[test]
-fn upsampling_interpolates_then_pads_with_silence() {
-    let mut source = Source::new(pcm(24_000, 1, &[0, 16_384]), 48_000);
-    let mut out = [9.0; 3];
-    assert!(!source.fill(&mut out, 1));
-    assert_eq!(out, [0.0, 0.25, 0.5]);
-    let mut tail = [9.0; 3];
-    assert!(source.fill(&mut tail, 1));
-    assert_eq!(tail, [0.5, 0.0, 0.0]);
+fn fills_blocks_in_order_then_pads_with_silence() {
+    let mut source = Source::new(pcm(24_000, 2, &[1, -1, 2, -2, 3, -3]));
+    let mut out = [9; 4];
+    assert!(!source.fill(&mut out));
+    assert_eq!(out, [1, -1, 2, -2]);
+    let mut tail = [9; 4];
+    assert!(source.fill(&mut tail));
+    assert_eq!(tail, [3, -3, 0, 0]);
 }
 
 #[test]
 fn an_empty_clip_is_silence_and_already_finished() {
-    let mut source = Source::new(pcm(24_000, 1, &[]), 48_000);
-    let mut out = [9.0; 2];
-    assert!(source.fill(&mut out, 2));
-    assert_eq!(out, [0.0, 0.0]);
+    let mut source = Source::new(pcm(24_000, 1, &[]));
+    let mut out = [9; 2];
+    assert!(source.fill(&mut out));
+    assert_eq!(out, [0, 0]);
 }

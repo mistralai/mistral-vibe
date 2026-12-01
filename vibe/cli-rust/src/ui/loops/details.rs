@@ -20,7 +20,7 @@ pub(super) fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     };
     let id = scheduled.id.clone();
     let instructions = shown(scheduled).to_owned();
-    let style = theme::muted_style().bg(theme::background());
+    let style = theme::on_bg::muted();
     let text = instructions.as_str();
     let mut lines = wrap(text, style, usize::from(area.width));
     let overflows = lines.len() > usize::from(area.height);
@@ -48,19 +48,9 @@ pub(super) fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         f.buffer_mut()
             .set_line(area.x, y, &ratatui::text::Line::from(spans), area.width);
     }
-    if overflows {
-        let bar = Rect::new(area.right() - 1, area.y, 1, area.height);
-        let (total, visible) = (lines.len() as u16, area.height);
-        scrollbar::draw(
-            app,
-            f,
-            MouseTarget::LoopsDetails,
-            bar,
-            total,
-            visible,
-            offset as u16,
-        );
-    }
+    let target = MouseTarget::LoopsDetails;
+    let x = area.right().saturating_sub(1);
+    scrollbar::column(app, f, target, x, area, lines.len(), offset);
 }
 
 /// Lines `scheduled`'s instructions take wrapped at `width`.

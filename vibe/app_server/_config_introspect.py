@@ -35,17 +35,29 @@ MAX_CONTEXT_LENGTH = "max_context_length"
 TELEMETRY_FIELD = "enable_telemetry"
 _REDACTED = "<redacted>"
 # Config entries whose values are credentials as often as not: header and
-# environment mappings, and the command line of a local MCP server.
-_SECRET_KEYS = frozenset({"headers", "extra_headers", "env", "args"})
+# environment mappings, the command line of a local MCP server, and the
+# passphrase of the TLS client key.
+CLIENT_KEY_PASSPHRASE = "client_key_passphrase"
+_SECRET_KEYS = frozenset({
+    "headers",
+    "extra_headers",
+    "env",
+    "args",
+    CLIENT_KEY_PASSPHRASE,
+})
 # Only an MCP server's command is redacted: tool configs may have their own.
 _MCP_SERVERS_KEY = "mcp_servers"
 _MCP_COMMAND_KEY = "command"
+# A provider's credential helper, redacted like an MCP server's command.
+_CREDENTIAL_COMMAND_KEY = "credential_command"
 
-# Internal fields never rendered in the settings UI: those a runtime layer
-# populates, tools, and Vibebot's ceiling while Vibebot is behind its flag.
+# Fields never rendered in the settings UI: those a runtime layer populates,
+# tools, Vibebot's ceiling while Vibebot is behind its flag, and a secret the
+# UI would show in clear.
 HIDDEN_SETTINGS: frozenset[str] = VibeConfigSchema.RUNTIME_INJECTED_FIELDS | {
     "tools",
     *VIBE_BOT_KEYS,
+    CLIENT_KEY_PASSPHRASE,
 }
 
 POPULAR_SETTINGS: frozenset[str] = frozenset({
@@ -356,7 +368,8 @@ def redact_config(config: Mapping[str, Any]) -> dict[str, Any]:
     """Hide the credentials a dumped config may hold, keeping its shape.
 
     Header, environment and MCP argument values are replaced whole, and an MCP
-    server's ``command`` keeps only its program. Any URL, such as a provider's
+    server's ``command`` and a provider's ``credential_command`` keep only
+    their program. Any URL, such as a provider's
     ``api_base`` or an MCP server's ``url``, keeps its host and path but loses
     its user info and query string.
     """
@@ -370,6 +383,8 @@ def _redact(value: Any, *, secret: bool = False) -> Any:
         return {
             key: _redact_mcp_servers(item)
             if key == _MCP_SERVERS_KEY
+            else _redact_command(_redact(item))
+            if key == _CREDENTIAL_COMMAND_KEY
             else _redact(item, secret=key in _SECRET_KEYS)
             for key, item in value.items()
         }
@@ -393,7 +408,7 @@ def _redact_mcp_servers(servers: Any) -> Any:
 
 
 def _redact_command(command: Any) -> Any:
-    # The program says which server runs; what follows it may be a credential.
+    # The program says what runs; what follows it may be a credential.
     match command:
         case str():
             words = command.split(maxsplit=1)

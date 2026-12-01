@@ -76,6 +76,10 @@ def _assert_scenario_expectations(captured: Capture, scenario: Scenario) -> None
         ), f"actions {captured.actions!r} do not match {expected!r}"
     if (titles := scenario.expected_titles) is not None:
         assert captured.titles == titles, f"titles {captured.titles!r} != {titles!r}"
+    if (resume_reports := scenario.expected_resume_reports) is not None:
+        assert captured.resume_reports == resume_reports, (
+            f"resume_reports {captured.resume_reports!r} != {resume_reports!r}"
+        )
 
     snapshot = captured.final
     screen = "\n".join(snapshot.rows)

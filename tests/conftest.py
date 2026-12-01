@@ -26,7 +26,7 @@ from tests.stubs.process_services import (
     fake_process_services,
 )
 from tests.stubs.respx_httpx2 import HTTPCore2Mocker
-from vibe.app_server._process_services import ProcessServices
+from vibe.app_server._process_services import ProcessServices, StartupTiming
 from vibe.core.config import (
     SessionLoggingConfig,
     VibeConfigSchema,
@@ -40,6 +40,7 @@ from vibe.core.config.harness_files import (
 )
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.utils.concurrency import run_sync
+from vibe.setup.auth._auth_mechanism import clear_auth_mechanism_cache
 from vibe.setup.auth._oidc_credentials import clear_oidc_token_cache
 from vibe.utils import keyring as keyring_utils
 from vibe.utils.platform import resolve_windows_shell
@@ -121,10 +122,41 @@ def _skip_fsync() -> Generator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _no_generated_titles(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A generated title is a real model call, which would take a scripted
+    # reply meant for a turn. A title test removes the variable.
+    monkeypatch.setenv("VIBE_TEST_DISABLE_AUTO_TITLE", "1")
+
+
+@pytest.fixture(autouse=True)
 def _reset_windows_shell_cache() -> None:
     # resolve_windows_shell is cached for the process; tests vary sys.platform,
     # env, and shutil.which between cases, so clear it before each test.
     resolve_windows_shell.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _reset_mcp_manifest_cache() -> None:
+    # Keyed by a manifest's path, size and mtime: a test that rewrites one in
+    # the same tick with the same size would read another test's answer.
+    from vibe.core.plugins import unsupported
+
+    unsupported._servers_with_apps.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_process_tls(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+    # The process's TLS settings follow every config a test loads, so one
+    # test's trust store or client certificate would reach the next test's
+    # clients.
+    from vibe.utils import http as http_module
+
+    monkeypatch.setattr(http_module, "_use_system_trust_store", False)
+    monkeypatch.setattr(http_module, "_client_certificate", None)
+    monkeypatch.setattr(http_module, "_pinned", False)
+    http_module.build_ssl_context.cache_clear()
+    yield
+    http_module.build_ssl_context.cache_clear()
 
 
 @pytest.fixture(autouse=True)
@@ -213,11 +245,13 @@ def _disable_os_keyring(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     keyring.set_keyring(_EmptyKeyring())
     keyring_utils.clear_api_key_keyring_cache()
     clear_oidc_token_cache()
+    clear_auth_mechanism_cache()
     try:
         yield
     finally:
         keyring_utils.clear_api_key_keyring_cache()
         clear_oidc_token_cache()
+        clear_auth_mechanism_cache()
         keyring.set_keyring(original)
 
 
@@ -250,19 +284,25 @@ def get_base_config() -> dict[str, Any]:
 
 
 @pytest.fixture(autouse=True)
-def tmp_working_directory(
-    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
-) -> Path:
-    tmp_working_directory = tmp_path_factory.mktemp("test_cwd")
+def _fixture_dirs(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """One numbered directory per test for the directories the autouse fixtures
+    below need: each ``mktemp`` scans the whole basetemp, so four per test made
+    a worker's session quadratic.
+    """
+    return tmp_path_factory.mktemp("t")
+
+
+@pytest.fixture(autouse=True)
+def tmp_working_directory(monkeypatch: pytest.MonkeyPatch, _fixture_dirs: Path) -> Path:
+    tmp_working_directory = _fixture_dirs / "test_cwd"
+    tmp_working_directory.mkdir()
     monkeypatch.chdir(tmp_working_directory)
     return tmp_working_directory
 
 
 @pytest.fixture(autouse=True)
-def config_dir(
-    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
-) -> Path:
-    tmp_path = tmp_path_factory.mktemp("vibe")
+def config_dir(monkeypatch: pytest.MonkeyPatch, _fixture_dirs: Path) -> Path:
+    tmp_path = _fixture_dirs / "vibe"
     config_dir = tmp_path / ".vibe"
     config_dir.mkdir(parents=True, exist_ok=True)
     config_file = config_dir / "config.toml"
@@ -322,9 +362,10 @@ def _init_harness_files_manager():
 
 @pytest.fixture(autouse=True)
 def _scratchpad_dir(
-    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+    monkeypatch: pytest.MonkeyPatch, _fixture_dirs: Path
 ) -> Generator[Path]:
-    scratchpad_root = tmp_path_factory.mktemp("scratchpad")
+    scratchpad_root = _fixture_dirs / "scratchpad"
+    scratchpad_root.mkdir()
     _counter = 0
 
     def _fake_mkdtemp(prefix: str = "") -> str:
@@ -368,11 +409,13 @@ def _offline_production_services(monkeypatch: pytest.MonkeyPatch) -> None:
     from an offline endpoint: with the mock key above, a real request.
     """
     offline = FakeOrgConfigServer()
-    monkeypatch.setattr(
-        ProcessServices,
-        "create",
-        classmethod(lambda _cls: fake_process_services(offline)),
-    )
+
+    def create(
+        _cls: type[ProcessServices], *, startup_timing: StartupTiming | None = None
+    ) -> ProcessServices:
+        return fake_process_services(offline, startup_timing=startup_timing)
+
+    monkeypatch.setattr(ProcessServices, "create", classmethod(create))
 
 
 @pytest.fixture
@@ -418,9 +461,7 @@ def _mock_platform(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _empty_login_profile(
-    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
-) -> None:
+def _empty_login_profile(monkeypatch: pytest.MonkeyPatch, _fixture_dirs: Path) -> None:
     """Keep the developer's shell startup files out of commands the tests run.
 
     The Unified Harness picks zsh when no shell is configured and reads its
@@ -429,7 +470,9 @@ def _empty_login_profile(
     files, and the variables naming a startup file for sh and bash are unset.
     ``HOME`` is left alone: tests rely on it for git and tool caches.
     """
-    monkeypatch.setenv("ZDOTDIR", str(tmp_path_factory.mktemp("zdotdir")))
+    zdotdir = _fixture_dirs / "zdotdir"
+    zdotdir.mkdir()
+    monkeypatch.setenv("ZDOTDIR", str(zdotdir))
     for name in ("BASH_ENV", "ENV"):
         monkeypatch.delenv(name, raising=False)
 

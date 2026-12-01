@@ -12,6 +12,9 @@ pub(crate) enum Mode {
         conversation_forking: bool,
         #[serde(default, skip_serializing_if = "IdleMessageStarts::is_direct_children")]
         idle_message_starts: IdleMessageStarts,
+        /// The Runtime's tree policy: a child's result starts a Turn in this idle agent.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        children_wake_idle_parent: bool,
     },
 }
 
@@ -41,6 +44,7 @@ impl Mode {
             operations: default_operations(),
             conversation_forking: false,
             idle_message_starts: IdleMessageStarts::DirectChildren,
+            children_wake_idle_parent: false,
         }
     }
     pub(crate) fn with_conversation_forking(mut self, enabled: bool) -> Self {
@@ -86,11 +90,23 @@ impl Mode {
             } if operations.contains(&ToolName::SendMessage)
         )
     }
-    pub(crate) fn changes_system_prompt(&self, next: &Self) -> bool {
-        self.without_idle_message_starts() != next.without_idle_message_starts()
+    /// Whether a child's input that arrives after the final answer starts a new Turn here.
+    pub(crate) fn children_wake_idle_parent(&self) -> bool {
+        matches!(
+            self,
+            Self::Enabled {
+                children_wake_idle_parent: true,
+                ..
+            }
+        )
     }
-    /// The Runtime's tree policy owns `idle_message_starts`; it only changes result text.
-    fn without_idle_message_starts(&self) -> Self {
+    /// `idle_message_starts` only changes result text; `children_wake_idle_parent` changes guidance.
+    pub(crate) fn changes_system_prompt(&self, next: &Self) -> bool {
+        self.children_wake_idle_parent() != next.children_wake_idle_parent()
+            || self.without_tree_policy() != next.without_tree_policy()
+    }
+    /// The Runtime's tree policy owns `idle_message_starts` and `children_wake_idle_parent`.
+    fn without_tree_policy(&self) -> Self {
         match self {
             Self::Disabled => Self::Disabled,
             Self::Enabled {
@@ -101,13 +117,15 @@ impl Mode {
                 operations: operations.clone(),
                 conversation_forking: *conversation_forking,
                 idle_message_starts: IdleMessageStarts::DirectChildren,
+                children_wake_idle_parent: false,
             },
         }
     }
 }
 
+/// Only the tree policy may change after creation: a restored Session adopts the current one.
 pub(crate) fn validate_reconfiguration(current: &Mode, next: &Mode) -> Result<(), &'static str> {
-    if current.without_idle_message_starts() != next.without_idle_message_starts() {
+    if current.without_tree_policy() != next.without_tree_policy() {
         return Err("settings.tools.subagents cannot be reconfigured after session creation");
     }
     Ok(())

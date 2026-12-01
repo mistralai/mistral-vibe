@@ -19,7 +19,7 @@ pub fn active_transcript(
         .as_deref()
         .and_then(|child_id| app.subagents.transcripts.child(child_id))
     {
-        Some(child) => (&child.transcript, &child.cache),
+        Some(child) => (&child.transcript, &child.transcript_cache),
         None => (&app.view.transcript, &app.view.transcript_cache),
     }
 }

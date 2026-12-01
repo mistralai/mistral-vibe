@@ -38,6 +38,7 @@ from mistralai_vibe_local_harness.session_api.app_server.session.procedures impo
     EventsReadParams,
 )
 from vibe.app_server._session_api_commands import rename_session
+from vibe.app_server._session_titler import catalog_title_writer
 
 
 class _TargetModelsBridge:
@@ -167,3 +168,22 @@ async def test_rename_session_refuses_an_empty_title_before_any_request() -> Non
         assert sent == []
         read = await client.read_session()
         assert read.state.session.title is None
+
+
+@pytest.mark.asyncio
+async def test_the_catalog_title_writer_titles_a_target_session() -> None:
+    """*Prepare*: A Session on the target runtime's local host.
+    *Do*: Write a generated title through the catalog title writer.
+    *Assert*: The Session reads with that title, written with ``catalog/rename``.
+    """
+    async with _target_session() as (client, bridge):
+        # Prepare
+        write = catalog_title_writer(bridge, client.session_id)
+
+        # Do
+        await write("Billing retries")
+
+        # Assert
+        assert bridge.requests == ["app_server/catalog/rename"]
+        read = await client.read_session()
+        assert read.state.session.title == "Billing retries"

@@ -1,16 +1,12 @@
 //! Startup first-frame cache file load and store contracts.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use serde_json::{json, Value};
 
 use vibe_rs::utils::startup_cache::{StartupConfig, MAX_AGE_SECONDS};
 
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// Guards VIBE_HOME, which is process-global across this binary's tests.
-static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 struct RestoreEnv(&'static str, Option<std::ffi::OsString>);
 
@@ -44,7 +40,7 @@ fn fresh_config() -> StartupConfig {
 }
 
 /// Creates a temp VIBE_HOME and points the process at it.
-/// Callers must hold `ENV_LOCK` and an active `RestoreEnv` first.
+/// Callers must hold an active `RestoreEnv` first.
 fn isolated_home(name: &str) -> PathBuf {
     let home = std::env::temp_dir().join(format!(
         "vibe-rs-startup-cache-{}-{name}",
@@ -60,7 +56,6 @@ fn cache_path(home: &Path) -> PathBuf {
 }
 
 fn with_isolated_home(name: &str, f: impl FnOnce(&Path)) {
-    let _lock = ENV_LOCK.lock().unwrap();
     let _restore = RestoreEnv("VIBE_HOME", std::env::var_os("VIBE_HOME"));
     let home = isolated_home(name);
     f(&home);

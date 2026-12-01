@@ -5,10 +5,12 @@ supplies definitions over initialize and implements the same runner using
 JSON-RPC. Plugin packages contain guidance, not client execution declarations.
 
 The tools reach the Core as provided-tool groups, one per namespace, and run
-through a provided-tool executor like Vibe's own. The executor awaits the
-host's runner: its ``output`` is the tool result, and its ``error``, an
-exception or no answer within the timeout is a tool error the model reads.
-The tool call's own history entry records the call and its result.
+like Vibe's own: from the local runtime's provided-tool executor on the direct
+path, from a ``client_tool`` callback on the Session API path
+(``_tool_bridge``). The runner awaits the host's runner: its ``output`` is the
+tool result, and its ``error``, an exception or no answer within the timeout is
+a tool error the model reads. The tool call's own history entry records the
+call and its result.
 
 Subagents call client tools too. Each call names its caller, the session
 that made it, so the client can tell a subagent's call from its root's.
@@ -20,28 +22,23 @@ import asyncio
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 import json
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import Literal, Protocol
 
 from pydantic import JsonValue, ValidationError
 
 from mistralai_vibe_local_harness.protocol import (  # pyright: ignore[reportMissingImports]
-    RustProtocolError,
-    RustProvidedToolCallAction,
     RustProvidedToolDefinition,
-    RustTextContentBlock,
-    RustToolFailedEvent,
-    RustToolFailureResult,
     RustToolGroupDefinition,
-    RustToolSucceededEvent,
-    RustToolSuccessResult,
+)
+from vibe.app_server._tool_calls import (
+    ToolCall,
+    ToolFailed,
+    ToolOutcome,
+    ToolRunner,
+    ToolRunnerFactory,
+    ToolSucceeded,
 )
 from vibe.observability.logging import logger
-
-if TYPE_CHECKING:
-    from mistralai_vibe_local_harness.vibe import (  # pyright: ignore[reportMissingImports]
-        ProvidedToolExecutor,
-        ProvidedToolExecutorFactory,
-    )
 
 DEFAULT_NAMESPACE = "client"
 """The namespace of a client tool that names none."""
@@ -176,40 +173,38 @@ class ClientToolExecutor:
                 + ", ".join(clashes)
             )
 
-    def executor_factory(
+    def runner_factory(
         self, resolve_caller: ClientToolCallerResolver | None = None
-    ) -> ProvidedToolExecutorFactory:
-        """Build one executor per session. ``resolve_caller`` names the
-        session on its calls; it runs on the session's first call.
+    ) -> ToolRunnerFactory:
+        """Build one runner per session. ``resolve_caller`` names the session on
+        its calls; it runs on the session's first call.
         """
 
-        def build(session_id: str) -> ProvidedToolExecutor:
+        def build(session_id: str) -> ToolRunner:
             caller: ClientToolCaller | None = None
 
-            async def execute(
-                action: RustProvidedToolCallAction,
-            ) -> RustToolSucceededEvent | RustToolFailedEvent:
+            async def execute(call: ToolCall) -> ToolOutcome:
                 nonlocal caller
                 if caller is None and resolve_caller is not None:
                     caller = await _resolve(resolve_caller, session_id)
-                return await self._call(action, caller)
+                return await self._call(call, caller)
 
             return execute
 
         return build
 
     async def _call(
-        self, action: RustProvidedToolCallAction, caller: ClientToolCaller | None
-    ) -> RustToolSucceededEvent | RustToolFailedEvent:
+        self, tool_call: ToolCall, caller: ClientToolCaller | None
+    ) -> ToolOutcome:
         tools = self._tools
-        name = f"{action.call.group_name}.{action.call.tool_name}"
+        name = tool_call.name
         if tools is None:
-            return _failed(action, "client_tool_unknown", f"No client tool {name}")
+            return ToolFailed("client_tool_unknown", f"No client tool {name}")
         call = ClientToolCall(
-            call_id=f"client_tool:{action.action_id}",
+            call_id=f"client_tool:{tool_call.invocation_id}",
             name=name,
-            input=dict(action.call.arguments),
-            tool_call_id=action.call_id,
+            input=dict(tool_call.arguments),
+            tool_call_id=tool_call.tool_call_id,
             caller=caller,
         )
         deadline = asyncio.timeout(tools.timeout)
@@ -219,9 +214,8 @@ class ClientToolExecutor:
         except TimeoutError as e:
             if not deadline.expired():
                 # The client gave up on the call itself.
-                return _failed(action, "client_tool_timeout", f"{name} timed out: {e}")
-            return _failed(
-                action,
+                return ToolFailed("client_tool_timeout", f"{name} timed out: {e}")
+            return ToolFailed(
                 "client_tool_timeout",
                 f"{name} did not answer within {tools.timeout:g} seconds",
             )
@@ -229,15 +223,14 @@ class ClientToolExecutor:
             # A call that fails to run is a tool error the model reads, not
             # the end of the session: the model can retry it or do without.
             logger.warning("The client tool %s failed", name, exc_info=True)
-            return _failed(action, "client_tool_failed", f"{name} failed: {e}")
+            return ToolFailed("client_tool_failed", f"{name} failed: {e}")
         if result.error is not None:
-            return _failed(
-                action,
+            return ToolFailed(
                 result.error.code or "client_tool_failed",
                 result.error.message,
                 details=result.error.details,
             )
-        return _succeeded(action, result)
+        return _succeeded(result)
 
 
 async def _resolve(
@@ -293,37 +286,12 @@ def _tool_groups(
         ) from e
 
 
-def _succeeded(
-    action: RustProvidedToolCallAction, result: ClientToolResult
-) -> RustToolSucceededEvent:
+def _succeeded(result: ClientToolResult) -> ToolSucceeded:
     output = result.output
-    text = output if isinstance(output, str) else json.dumps(output)
-    return RustToolSucceededEvent(
-        action_id=action.action_id,
-        call_id=action.call_id,
-        result=RustToolSuccessResult.model_validate({
-            "content": [RustTextContentBlock(text=text)],
-            "structured_content": output,
-            "_meta": dict(result.annotations) or None,
-        }),
-    )
-
-
-def _failed(
-    action: RustProvidedToolCallAction,
-    code: str,
-    message: str,
-    *,
-    details: JsonValue = None,
-) -> RustToolFailedEvent:
-    return RustToolFailedEvent(
-        action_id=action.action_id,
-        call_id=action.call_id,
-        result=RustToolFailureResult(
-            error=RustProtocolError(
-                code=code, message=message, retryable=False, details=details
-            )
-        ),
+    return ToolSucceeded(
+        text=output if isinstance(output, str) else json.dumps(output),
+        output=output,
+        meta=dict(result.annotations),
     )
 
 

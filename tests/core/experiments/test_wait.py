@@ -13,7 +13,7 @@ from vibe.core.config.vibe_schema import DEFAULT_ACTIVE_MODEL_CONFIG
 from vibe.core.experiments.manager import config_variants_from_response
 from vibe.core.experiments.models import EvalResponse
 import vibe.core.experiments.wait as wait_module
-from vibe.core.experiments.wait import experiments_pending, experiments_wait
+from vibe.core.experiments.wait import experiments_fetch, experiments_pending
 
 
 async def _config(**fields: Any) -> Any:
@@ -108,13 +108,12 @@ async def test_an_eval_slower_than_the_cap_ends_the_wait(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(wait_module, "EVAL_WAIT_CAP_SECONDS", 0.01)
-    task = asyncio.create_task(asyncio.sleep(3600))
-    wait = experiments_wait(task)
+    fetch = experiments_fetch(asyncio.sleep(3600), holds_start=True)
 
-    await wait.wait()
+    await fetch.wait()
 
-    assert not task.done()
-    assert wait.done is True
-    task.cancel()
+    assert not fetch.task.done()
+    assert fetch.waiting is False
+    fetch.cancel()
     with contextlib.suppress(asyncio.CancelledError):
-        await task
+        await fetch.task

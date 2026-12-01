@@ -17,7 +17,9 @@ import re
 from pydantic import BaseModel, JsonValue
 
 from vibe.app_server.models import (
+    CompletedEffectState,
     DiscardedGenerationOutcome,
+    FailedEffectState,
     PendingEffectState,
     PublicCheckpointEntry,
     PublicEffectEntry,
@@ -87,14 +89,18 @@ async def generate_session_title(
     previous_title: str | None,
     complete: TitleCompletion,
     policy: TitlePolicy = DEFAULT_TITLE_POLICY,
+    include_user_text: bool = True,
 ) -> str | None:
     """The cleaned title for ``entries``, or None when there is none to give.
 
     None when the transcript is empty, the call fails or runs past the policy's
     total limit, or the reply is not a usable title. A failure is logged: a
-    title is a background nicety, so it never raises.
+    title is a background nicety, so it never raises. ``include_user_text``:
+    see ``build_title_transcript``.
     """
-    transcript = build_title_transcript(entries, policy=policy)
+    transcript = build_title_transcript(
+        entries, policy=policy, include_user_text=include_user_text
+    )
     if not transcript:
         return None
     request = TitleRequest(
@@ -123,7 +129,8 @@ class TitleCadence:
     end, at ``initial_max_steps`` steps, or as soon as a compaction lands. One
     confirmation is due ``confirm_after_steps`` steps after the last attempt.
     An attempt counts when it starts, whatever its outcome, up to
-    ``capped_max_generations``. A title this cadence did not generate, such as
+    ``capped_max_generations``; one a rewind made stale is given back. A title
+    this cadence did not generate, such as
     a rename or the title a Session reopened with, stops it for good: a
     reopened titled Session is never regenerated, whatever its title source.
     """
@@ -140,6 +147,8 @@ class TitleCadence:
         self._generated_title: str | None = None
         self._attempts = 0
         self._last_attempt_step: int | None = None
+        # Where the last attempt started from, so a dropped one can be undone.
+        self._step_before_attempt: int | None = None
         self.reset(entries)
 
     @property
@@ -189,8 +198,20 @@ class TitleCadence:
         if not due:
             return False
         self._attempts += 1
+        self._step_before_attempt = self._last_attempt_step
         self._last_attempt_step = step
         return True
+
+    def give_back(self) -> None:
+        """Undo the attempt ``begin_if_due`` counted last.
+
+        For a call whose result is dropped because a rewind removed the
+        history it read: a failed call still counts.
+        """
+        if self._attempts == 0:
+            return
+        self._attempts -= 1
+        self._last_attempt_step = self._step_before_attempt
 
     def record(self, *, title: str) -> None:
         """Remember the title an attempt wrote, so it does not read as a rename."""
@@ -198,19 +219,30 @@ class TitleCadence:
 
 
 def build_title_transcript(
-    entries: Sequence[PublicHistoryEntry], *, policy: TitlePolicy = DEFAULT_TITLE_POLICY
+    entries: Sequence[PublicHistoryEntry],
+    *,
+    policy: TitlePolicy = DEFAULT_TITLE_POLICY,
+    include_user_text: bool = True,
 ) -> str:
     """The transcript the title model reads.
 
     User and assistant messages read as public history shows them; a user
     message a hook blocked is left out, as the agent's model never saw it.
     Each tool call reads as its input and its result or error.
+
+    Without ``include_user_text``, user messages are left out too. Public
+    history shows what the user typed, not what a ``pre_agent`` hook rewrote
+    it to for the model, and a hook may rewrite it to keep a secret from the
+    model: the assistant's replies and the tool calls came from the hook's
+    version, so they are what the title model may read.
     """
     blocks: list[str] = []
     for entry in entries:
         match entry:
             case PublicMessageEntry():
                 if _is_skipped_user_message(entry):
+                    continue
+                if entry.role == "user" and not include_user_text:
                     continue
                 block = _message_block(entry, policy=policy)
             case PublicEffectEntry():
@@ -258,7 +290,7 @@ def _is_model_step(entry: PublicHistoryEntry) -> bool:
         case PublicMessageEntry(role="assistant"):
             return True
         case PublicEffectEntry():
-            return bool(_output_text(entry).strip())
+            return _has_output(entry)
         case _:
             return False
 
@@ -322,11 +354,71 @@ def _tool_input(entry: PublicEffectEntry) -> JsonValue:
     return value
 
 
+def _has_output(entry: PublicEffectEntry) -> bool:
+    """Whether ``_output_text`` would give some text, without building it.
+
+    Called on every reported entry, so a large structured output is not
+    serialized just to learn it is not empty: a non-empty one always reads as
+    text, from its content blocks or else as JSON.
+    """
+    state = entry.state
+    if isinstance(state, PendingEffectState | SkippedEffectState):
+        return False
+    if state.output_text.strip():
+        return True
+    output = _structured_output(entry)
+    if isinstance(output, str):
+        return bool(output.strip())
+    return not _is_empty(output)
+
+
 def _output_text(entry: PublicEffectEntry) -> str:
+    """The tool's result as text.
+
+    Public history moves some results (a file read, for one) into ``output``
+    and leaves ``output_text`` empty. ``output`` is then read as its text
+    content blocks, else, when they hold no text, as JSON.
+    """
     state = entry.state
     if isinstance(state, PendingEffectState | SkippedEffectState):
         return ""
-    return state.output_text
+    if state.output_text.strip():
+        return state.output_text
+    output = _structured_output(entry)
+    if _is_empty(output):
+        return ""
+    if isinstance(output, str):
+        return output
+    text = _content_text(output)
+    return text if text.strip() else json.dumps(output, ensure_ascii=False, default=str)
+
+
+def _is_empty(output: JsonValue) -> bool:
+    return output is None or output in ("", {}, [])
+
+
+def _structured_output(entry: PublicEffectEntry) -> JsonValue:
+    """A settled tool's ``output``; None while it runs, or when it has none."""
+    match entry.state:
+        case CompletedEffectState(output=output) | FailedEffectState(output=output):
+            return output
+        case _:
+            return None
+
+
+def _content_text(output: JsonValue) -> str:
+    """The text blocks of a tool output's ``content``, joined by newlines."""
+    content = output.get("content") if isinstance(output, dict) else None
+    if not isinstance(content, list):
+        return ""
+    texts: list[str] = []
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") != "text":
+            continue
+        text = block.get("text")
+        if isinstance(text, str):
+            texts.append(text)
+    return "\n".join(texts)
 
 
 __all__ = [

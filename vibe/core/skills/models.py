@@ -166,6 +166,7 @@ class SkillInfo(BaseModel):
         scope: SkillScope = SkillScope.GLOBAL,
         registry: RegistryRef | None = None,
         model_invocable: bool = True,
+        skill_dir: Path | None = None,
     ) -> SkillInfo:
         return cls(
             name=meta.name,
@@ -177,7 +178,7 @@ class SkillInfo(BaseModel):
             user_invocable=meta.user_invocable,
             model_invocable=(model_invocable and not meta.disable_model_invocation),
             # Preserve the configured directory when SKILL.md is a symlink.
-            skill_path=skill_path.parent.resolve() / skill_path.name,
+            skill_path=(skill_dir or skill_path.parent.resolve()) / skill_path.name,
             prompt=prompt,
             source=source,
             scope=scope,

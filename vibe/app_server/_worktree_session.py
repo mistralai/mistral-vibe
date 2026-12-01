@@ -418,6 +418,33 @@ def session_harness_files(
     )
 
 
+def worktree_source_checkout(path: Path) -> Path | None:
+    """The repository checkout ``path`` is a managed worktree of, if any."""
+    try:
+        managed = ManagedWorktree.at(path)
+    except (OSError, ValueError):
+        return None
+    if managed is None:
+        return None
+    if (record := managed.claim.read()) is not None:
+        return record.repo_root
+    if (mapping := managed.retained_repository_mapping(path)) is not None:
+        return mapping.root
+    return None
+
+
+def overlaps(root: Path, checkout: Path) -> bool:
+    """Whether ``root``, expanded and resolved, is ``checkout`` or a folder
+    inside or around it: one that would hand a worktree session that checkout
+    back. Fails closed when ``root`` cannot be resolved.
+    """
+    try:
+        resolved = root.expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return True
+    return resolved.is_relative_to(checkout) or checkout.is_relative_to(resolved)
+
+
 def _rewritten(
     options: SessionOptions, resolved: ResolvedWorktree
 ) -> WorktreeResolution:
@@ -425,7 +452,8 @@ def _rewritten(
     cwd = str(resolved.cwd)
     previous_cwd = _base_cwd(options).expanduser().resolve()
     # Moving replaces the checkout root, not extra directories the caller
-    # authorized, such as Desktop's attachment cache.
+    # authorized, such as Desktop's attachment cache. A folder inside or
+    # around the checkout would hand it back, so it goes too.
     workspace_roots = [
         cwd,
         *(
@@ -433,7 +461,7 @@ def _rewritten(
             for root in dedup_paths(
                 Path(root).expanduser() for root in options.workspace_roots
             )
-            if root not in {previous_cwd, resolved.cwd}
+            if root != resolved.cwd and not overlaps(root, previous_cwd)
         ),
     ]
     return WorktreeResolution(

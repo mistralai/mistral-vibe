@@ -1,9 +1,9 @@
 //! File-backed image links survive the server's inline history projection.
 
-use vibe_rs::server::{
-    HistoryEntry, ImageSource, MessageContent, PublicSession, PublicSessionState,
-};
+use vibe_rs::server::{HistoryEntry, ImageSource, MessageContent};
 use vibe_rs::transcript::Transcript;
+
+use crate::support::session_state;
 
 fn local_message() -> serde_json::Value {
     serde_json::json!({
@@ -74,26 +74,7 @@ fn server_echo_keeps_local_file_image_metadata() {
 fn live_snapshot_keeps_local_file_image_metadata() {
     let mut transcript = Transcript::default();
     transcript.add(&serde_json::json!({"entry": local_message()}));
-    let state = PublicSessionState {
-        event_id: 1,
-        session: PublicSession {
-            id: "session-1".to_owned(),
-            title: None,
-            cwd: None,
-            worktree: None,
-            token_usage: None,
-            goal: None,
-            status: None,
-            loops: Vec::new(),
-        },
-        history: Some(vec![server_message()]),
-        history_before_cursor: None,
-        turns: None,
-        turn_queue: None,
-        retrying: None,
-        child_sessions: Vec::new(),
-        background_processes: Vec::new(),
-    };
+    let state = session_state("session-1", vec![server_message()]);
 
     transcript.load_live_snapshot(&state);
 

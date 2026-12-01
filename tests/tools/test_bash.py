@@ -11,12 +11,15 @@ import pytest
 from vibe.core.tools.base import BaseToolState, ToolPermission
 from vibe.core.tools.builtins._shell_command_policy import (
     _COMMAND_POLICIES,
+    ONLY_READING_COMMANDS_POSIX,
+    READ_ONLY_COMMANDS_POSIX,
     analyze_shell_command_policy,
     has_option_guardrails,
 )
 from vibe.core.tools.builtins._shell_permission_analysis import (
     analyze_shell_command,
     redirect_writes,
+    shell_arguments,
 )
 import vibe.core.tools.builtins.bash as bash_module
 from vibe.core.tools.builtins.bash import (
@@ -321,6 +324,116 @@ def test_sensitive_file_approval_overrides_always_permission(
     )
 
 
+def _resolve_always_shell_permission(
+    shell_kind: str, command: str
+) -> PermissionContext | None:
+    if shell_kind == "legacy":
+        tool = Bash(
+            config_getter=lambda: BashToolConfig(permission=ToolPermission.ALWAYS),
+            state=BaseToolState(),
+        )
+        return tool.resolve_permission(BashArgs(command=command))
+    tool = ExperimentalBash(
+        config_getter=lambda: ExperimentalBashToolConfig(
+            permission=ToolPermission.ALWAYS
+        ),
+        state=BaseToolState(),
+    )
+    return tool.resolve_permission(ExperimentalBashArgs(command=command))
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sed -n '1,50p' .env",
+        "sed -e p .env",
+        "rg -n KEY .env",
+        "rg --hidden KEY",
+        "rg -uu KEY src",
+        "rg -g '*.env' KEY",
+        "rg -f .env .",
+        "rg --file=.env .",
+        "rg -f=.env .",
+        "rg --unrestricted KEY",
+    ],
+)
+def test_readers_off_the_default_allowlist_still_ask_for_sensitive_files(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    """``sed`` and ``rg`` read like ``cat`` once a user allows them, so the
+    sensitive-file check covers them too. ``rg`` reaches hidden and ignored
+    files only with the options that ask it to.
+    """
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").touch()
+
+    permission = _resolve_always_shell_permission(shell_kind, command)
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command_template",
+    [
+        "sed -n '1,50p' {outside}",
+        "rg -n KEY {outside}",
+        "rg -f {outside} .",
+        "rg -f={outside} .",
+        "rg --ignore-file {outside} x",
+        "rg --files {outside}",
+    ],
+)
+def test_readers_off_the_default_allowlist_still_ask_outside_the_workdir(
+    shell_kind, command_template, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(bash_module, "uses_posix_shell", lambda: True)
+    workdir = tmp_path / "workdir"
+    outside = tmp_path / "outside" / "secret.txt"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+
+    permission = _resolve_always_shell_permission(
+        shell_kind, command_template.format(outside=outside.as_posix())
+    )
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rg foo f.txt",
+        "rg foo src",
+        "rg -n foo",
+        "rg '/api/users' src",
+        "sed '/^#/d' f.txt",
+        "sed -n '/secrets.env/p' f.txt",
+        "sed -e '/^#/d' -e p f.txt",
+        "rg --glob-case-insensitive foo src",
+        "rg --no-hidden foo src",
+    ],
+)
+def test_allowed_sed_and_rg_run_on_ordinary_files(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    """A ``sed`` script or an ``rg`` pattern is not a path, and ``rg`` skips
+    hidden and ignored files on its own.
+    """
+    monkeypatch.setattr(bash_module, "uses_posix_shell", lambda: True)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "f.txt").touch()
+
+    permission = _resolve_always_shell_permission(shell_kind, command)
+
+    assert permission is None or permission.permission is ToolPermission.ALWAYS
+
+
 @pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
 def test_shell_reader_uses_configured_sensitive_file_patterns(
     shell_kind, tmp_path, monkeypatch
@@ -378,6 +491,231 @@ def test_shell_reader_expands_globs_before_checking_sensitive_files(
     )
     store = _store_after_granting(shell_kind, command)
     assert _uncovered(store, shell_kind, "cat .env.local")
+
+
+def _assert_runs_without_asking(permission: PermissionContext | None) -> None:
+    assert permission is None or permission.permission is ToolPermission.ALWAYS
+
+
+def _wide_tree(root, directories: int) -> None:
+    for index in range(directories):
+        nested = root / f"d{index}" / "a" / "b"
+        nested.mkdir(parents=True)
+        (nested / "notes.txt").touch()
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_recursive_glob_within_the_walk_budget_stays_automatic(
+    shell_kind, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    _wide_tree(tmp_path, 20)
+
+    _assert_runs_without_asking(
+        _resolve_default_shell_permission(shell_kind, "cat **/*.txt")
+    )
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_recursive_glob_past_the_walk_budget_asks_for_the_exact_command(
+    shell_kind, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(bash_module, "_GLOB_WALK_BUDGET", 50)
+    _wide_tree(tmp_path, 200)
+    scanned: list[str] = []
+    real_scandir = bash_module.os.scandir
+
+    def counting_scandir(path):
+        scanned.append(str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(bash_module.os, "scandir", counting_scandir)
+
+    permission = _resolve_default_shell_permission(shell_kind, "cat **/*.txt")
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+    assert any(
+        required.literal and required.session_pattern == "cat **/*.txt"
+        for required in permission.required_permissions
+    )
+    assert len(scanned) <= 60
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_a_wide_single_star_glob_also_spends_the_walk_budget(
+    shell_kind, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(bash_module, "_GLOB_WALK_BUDGET", 50)
+    _wide_tree(tmp_path, 200)
+
+    permission = _resolve_default_shell_permission(shell_kind, "cat */*/*/*.txt")
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+
+
+@pytest.mark.skipif(is_windows(), reason="POSIX globbing")
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "**",
+        "**/",
+        "**/*",
+        "**/.env",
+        "**/.*",
+        "*/**/.env",
+        "a/**",
+        "a/**/c/*",
+        "**/b/**",
+        "**/**/.env",
+        "**.txt",
+        "**/linked/**",
+        ".hidden/**",
+        "*/*/*",
+    ],
+)
+def test_bounded_glob_finds_everything_glob_finds(tmp_path, pattern):
+    import glob
+    import os
+
+    for directory in ("a/b/c", ".hidden/x", "d"):
+        (tmp_path / directory).mkdir(parents=True)
+    for file in ("a/.env", "a/b/c/.env", "a/b/c/n.txt", ".hidden/x/.env", "d/k.txt"):
+        (tmp_path / file).touch()
+    (tmp_path / "d" / "linked").symlink_to(tmp_path / "a")
+    full = str(tmp_path / pattern)
+
+    expected = {os.path.realpath(m) for m in glob.glob(full, recursive=True)}
+    found = bash_module._bounded_glob(full, bash_module._WalkBudget(10**6))
+
+    assert found is not None
+    assert expected <= {os.path.realpath(m) for m in found}
+
+
+def test_a_listing_that_fails_midway_makes_the_operand_unknowable(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "a").mkdir()
+    real_scandir = bash_module.os.scandir
+
+    class _Failing:
+        def __init__(self, path):
+            self._entries = real_scandir(path)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._entries.close()
+
+        def __iter__(self):
+            yield next(iter(self._entries))
+            raise OSError("I/O error")
+
+    monkeypatch.setattr(bash_module.os, "scandir", _Failing)
+    (tmp_path / "b").mkdir()
+
+    found = bash_module._bounded_glob(
+        str(tmp_path / "**"), bash_module._WalkBudget(10**6)
+    )
+
+    assert found is None
+
+
+def test_a_walk_too_deep_to_recurse_makes_the_operand_unknowable(tmp_path, monkeypatch):
+    (tmp_path / "a" / "b").mkdir(parents=True)
+
+    def too_deep(*_args, **_kwargs):
+        raise RecursionError
+
+    monkeypatch.setattr(bash_module, "_glob_parts", too_deep)
+
+    found = bash_module._bounded_glob(
+        str(tmp_path / "**"), bash_module._WalkBudget(10**6)
+    )
+
+    assert found is None
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_recursive_glob_finds_a_nested_sensitive_file(
+    shell_kind, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    nested = tmp_path / "services" / "api"
+    nested.mkdir(parents=True)
+    (nested / ".env").touch()
+
+    permission = _resolve_default_shell_permission(shell_kind, "cat **/.env")
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+    assert any(
+        required.scope is PermissionScope.FILE_PATTERN
+        for required in permission.required_permissions
+    )
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_recursive_glob_reports_a_sensitive_file_inside_dependency_trees(
+    shell_kind, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / ".env").touch()
+    (tmp_path / "node_modules" / "pkg").mkdir(parents=True)
+    (tmp_path / "node_modules" / "pkg" / ".env").touch()
+
+    permission = _resolve_default_shell_permission(shell_kind, "cat **/.env")
+
+    assert isinstance(permission, PermissionContext)
+    reported = " ".join(
+        required.session_pattern for required in permission.required_permissions
+    )
+    assert "node_modules" in reported
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_a_trailing_recursive_glob_reads_the_files_below(
+    shell_kind, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "secrets").mkdir()
+    (tmp_path / "secrets" / "id_rsa").touch()
+    if shell_kind == "legacy":
+        config = BashToolConfig(sensitive_file_patterns=["**/id_rsa"])
+        tool = Bash(config_getter=lambda: config, state=BaseToolState())
+        permission = tool.resolve_permission(BashArgs(command="cat secrets/**"))
+    else:
+        config = ExperimentalBashToolConfig(sensitive_file_patterns=["**/id_rsa"])
+        tool = ExperimentalBash(config_getter=lambda: config, state=BaseToolState())
+        permission = tool.resolve_permission(
+            ExperimentalBashArgs(command="cat secrets/**")
+        )
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_recursive_globs_in_one_command_share_one_walk_budget(
+    shell_kind, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(bash_module, "_GLOB_WALK_BUDGET", 300)
+    _wide_tree(tmp_path, 20)
+
+    _assert_runs_without_asking(
+        _resolve_default_shell_permission(shell_kind, "cat **/*.txt")
+    )
+    permission = _resolve_default_shell_permission(
+        shell_kind, "cat **/*.txt **/*.md **/*.rst"
+    )
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
 
 
 @pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
@@ -2130,6 +2468,9 @@ def test_git_readers_remain_allowed_for_an_ordinary_repository(
         ("git log", "[pager]\n\tlog = ./pager\n"),
         ("git status", "[pager]\n\tstatus = ./pager\n"),
         ("git status", "[include]\n\tpath = ./included-config\n"),
+        ("git status", "\ufeff[include]\n\tpath = ./included-config\n"),
+        ("git status", "[core][include]path = ./included-config\n"),
+        ("git diff", "[diff]external = ./external-diff\n"),
         ("git log", "[gpg]\n\tprogram = ./fake-gpg\n"),
         ("git log", '[gpg "ssh"]\n\tprogram = ./fake-gpg\n'),
         ("git log", '[merge "unsafe"]\n\tdriver = ./merge-driver\n'),
@@ -2146,6 +2487,9 @@ def test_git_readers_remain_allowed_for_an_ordinary_repository(
         "log-pager",
         "status-pager",
         "include",
+        "include-after-bom",
+        "include-after-header",
+        "key-after-header",
         "signature-program",
         "ssh-signature-program",
         "merge-driver",
@@ -2663,9 +3007,12 @@ _WITHHOLDS_APPROVAL = {
     "file": ["file", "--files-from=/tmp/x"],
     "find": ["find", ".", "-delete"],
     "git": ["git", "log", "--ext-diff"],
+    "jq": ["jq", "-n", "env"],
     "less": ["less", "--log-file=/tmp/x", "f"],
+    "sed": ["sed", "-i", "s/a/b/", "f"],
     "md5sum": ["md5sum", "--check", "/tmp/x"],
     "more": ["more", "--log-file=/tmp/x", "f"],
+    "rg": ["rg", "--pre", "/tmp/x", "f"],
     "sha1sum": ["sha1sum", "--check", "/tmp/x"],
     "sha256sum": ["sha256sum", "--check", "/tmp/x"],
     "shasum": ["shasum", "--check", "/tmp/x"],
@@ -2698,6 +3045,231 @@ def test_option_guardrails_track_the_policies_that_can_withhold_approval():
         assert not policy.requires_approval
         assert policy.option_path_values
         assert not has_option_guardrails(tokens)
+
+
+# Read through their options: none writes a file, runs a command or reads a
+# program, so they need no policy to be trusted as readers.
+_NO_WRITING_OPTIONS = frozenset({
+    "basename",
+    "cat",
+    "comm",
+    "cut",
+    "dirname",
+    "fmt",
+    "fold",
+    "head",
+    "join",
+    "ls",
+    "nl",
+    "od",
+    "paste",
+    "pwd",
+    "readlink",
+    "stat",
+    "sum",
+    "tac",
+    "tail",
+    "tr",
+    "uname",
+    "which",
+    "whoami",
+})
+
+
+def test_every_command_trusted_to_only_read_has_a_policy_or_was_reviewed():
+    assert ONLY_READING_COMMANDS_POSIX <= set(_COMMAND_POLICIES) | _NO_WRITING_OPTIONS
+    assert set(READ_ONLY_COMMANDS_POSIX) <= ONLY_READING_COMMANDS_POSIX
+
+
+@pytest.mark.parametrize(
+    "tokens",
+    [
+        ["sed", "-i", "s/a/b/", "f"],
+        ["sed", "-Ei", "s/a/b/", "f"],
+        ["sed", "--in-place=.bak", "s/a/b/", "f"],
+        ["sed", "-n", "-f", "script.sed", "f"],
+        ["sed", "-n", "w out.txt", "f"],
+        ["sed", "-n", "-ew out.txt", "f"],
+        ["sed", "-n", "--expression=1w out.txt", "f"],
+        ["sed", "s/a/b/w out.txt", "f"],
+        ["sed", "1e", "f"],
+        ["sed", "s/^/date /e", "f"],
+        ["sed", "-n", "\\%a%w out.txt", "f"],
+        ["sed", "-n", "/a b/w /tmp/out", "f"],
+        ["sed", "2,/x y/W /tmp/x", "f"],
+        ["sed", "1, 10w out.txt", "f"],
+        ["sed", "/foo/, /bar/w out.txt", "f"],
+        ["sed", "1 ,10w out.txt", "f"],
+        ["sed", "-n", ":a w out.txt", "f"],
+        ["sed", "-n", "b x w out.txt", "f"],
+        ["sed", "-n", "bx w out.txt", "f"],
+        ["sed", "-n", "t x W out.txt", "f"],
+        ["sed", "-n", "T x w out.txt", "f"],
+        ["sed", "-n", "v 4.2 w out.txt", "f"],
+        ["sed", "-n", "b x e date", "f"],
+        # sed itself rejects these four; the policy stays strict on them.
+        ["sed", "-n", "lw out.txt", "f"],
+        ["sed", "10qw out.txt", "f"],
+        ["sed", "zw out.txt", "f"],
+        ["sed", "$Qe", "f"],
+        ["sed", "/a/,\t/b/w out.txt", "f"],
+        ["sed", "r /etc/passwd", "f"],
+        ["sed", "$R /etc/passwd", "f"],
+        ["sed", "-n", "/x/!w out.txt", "f"],
+        ["sed", "1~2{w out.txt\n}", "f"],
+        # macOS sed: -l takes no value, so its next word is the script.
+        ["sed", "-l", "w .git/hooks/pre-commit", "p", "/dev/stdin"],
+        ["sed", "-nl", "w out.txt", "p", "f"],
+        # macOS sed reads a delimiter inside a bracket as part of the pattern.
+        ["sed", "s/[/]/;/w ./tests/../.git/hooks/pre-commit", "f"],
+        ["sed", "-n", "/[/]/;/w out.txt", "f"],
+        ["sed", "s/[a/b/", "f"],
+    ],
+)
+def test_sed_asks_when_it_edits_in_place_writes_or_runs(tokens: list[str]):
+    """*Prepare*: sed calls that edit a file, write one from their script, run
+        a command, or take a script no one has read.
+    *Do*: Analyse their options.
+    *Assert*: Each needs approval, whatever allowlists ``sed``.
+    """
+    assert analyze_shell_command_policy(tokens).requires_approval
+
+
+@pytest.mark.parametrize(
+    "tokens",
+    [
+        ["sed", "-n", "1,40p", "f"],
+        ["sed", "-E", "s/((KEY|TOKEN)=)[^ ]+/\\1<hidden>/I", "f"],
+        ["sed", "-n", "-e", "/start/,/end/p", "f"],
+        ["sed", "-n", "/error/,/end/p", "f"],
+        ["sed", "s/a/ word/g", "f"],
+        ["sed", "y/abc/xyz/", "f"],
+        ["sed", "/x/!d;$!N", "f"],
+        ["sed", "-n", "/^#/!{s/ *$//;p}", "f"],
+        ["sed", "-n", "1, 10p", "f"],
+        ["sed", "-n", "/foo/, /bar/p", "f"],
+        ["sed", "-n", "/a/,\t/b/p", "f"],
+        ["sed", "-n", "1 ,10p", "f"],
+        ["sed", "5q", "f"],
+        ["sed", "-n", "l 40", "f"],
+        ["sed", "-n", "/x/{z;p}", "f"],
+        ["sed", "s/[^ ]*//", "f"],
+        ["sed", "-n", "/[[:space:]]x/p", "f"],
+        ["sed", "s/[]a]/b/", "f"],
+    ],
+)
+def test_sed_that_only_prints_needs_no_approval(tokens: list[str]):
+    """*Prepare*: sed calls that only print or rewrite their output.
+    *Do*: Analyse their options.
+    *Assert*: None needs approval for them.
+    """
+    assert not analyze_shell_command_policy(tokens).requires_approval
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "jq . data.json",
+        "jq -r '.items[] | .name' data.json",
+        "jq --arg v /etc/x . a.json",
+    ],
+)
+def test_jq_reads_inside_the_workspace_by_default(shell_kind, command):
+    """*Prepare*: jq reads of files in the workspace, one with a path as a value.
+    *Do*: Resolve them with the default lists.
+    *Assert*: They run on their own, like ``cat``: jq writes no file.
+    """
+    permission = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ALWAYS
+
+
+@pytest.mark.skipif(is_windows(), reason="outside-dir permissions are POSIX-only")
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command_template",
+    [
+        "jq . {outside}",
+        "jq -r .a input.json {outside}",
+        "jq --rawfile x {outside} . input.json",
+        "jq --slurpfile x {outside} . input.json",
+        "jq -f {outside} input.json",
+        "jq -nf {outside}",
+        "jq -rf {outside} input.json",
+        "jq --run-tests {outside}",
+        "jq -f{outside} input.json",
+        "jq -rf{outside} input.json",
+        "jq --from-file {outside} input.json",
+    ],
+)
+def test_jq_reads_outside_the_workspace_ask(
+    shell_kind, command_template, tmp_path, monkeypatch
+):
+    """*Prepare*: jq reading a file outside the workspace, as an operand or as an
+        option's value.
+    *Do*: Resolve it with the default lists.
+    *Assert*: It asks for that file.
+    """
+    workdir = tmp_path / "workdir"
+    outside = tmp_path / "outside" / "data.json"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+
+    permission = _resolve_default_shell_permission(
+        shell_kind, command_template.format(outside=outside)
+    )
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+    assert any(
+        required.invocation_pattern == str(outside.resolve())
+        for required in permission.required_permissions
+    )
+
+
+@pytest.mark.parametrize(
+    "tokens",
+    [
+        ["jq", "-n", "env"],
+        ["jq", "-n", "$ENV.HOME"],
+        ["jq", "-r", ".token // env.API_KEY", "a.json"],
+        ["jq", "-n", 'import "creds" as $c {search: "/tmp"}; $c'],
+        ["jq", "-n", 'include "x" {search: "/"}; .'],
+        ["jq", "-f", "prog.jq", "a.json"],
+        ["jq", "-nf", "prog.jq"],
+        ["jq", "--run-tests", "tests.txt"],
+        ["jq", "--some-future-option", ".", "a.json"],
+        ["jq", "-nZ", "."],
+    ],
+)
+def test_jq_asks_when_its_program_reads_beyond_its_input(tokens: list[str]):
+    """*Prepare*: jq programs that read the environment or other files, or a
+        program read from a file.
+    *Do*: Analyse their options.
+    *Assert*: Each needs approval: jq writes nothing, but these reach past the
+        files the command names.
+    """
+    assert analyze_shell_command_policy(tokens).requires_approval
+
+
+def test_an_allowlisted_sed_still_asks_before_editing_in_place(tmp_path, monkeypatch):
+    """*Prepare*: A user who allowlisted ``sed``.
+    *Do*: Resolve an in-place edit and a print.
+    *Assert*: Only the edit asks.
+    """
+    monkeypatch.chdir(tmp_path)
+    config = BashToolConfig(allowlist=["sed"])
+    tool = Bash(config_getter=lambda: config, state=BaseToolState())
+
+    edit = tool.resolve_permission(BashArgs(command="sed -i s/a/b/ notes.txt"))
+    read = tool.resolve_permission(BashArgs(command="sed -n 1p notes.txt"))
+
+    assert isinstance(edit, PermissionContext)
+    assert edit.permission is ToolPermission.ASK
+    assert isinstance(read, PermissionContext)
+    assert read.permission is ToolPermission.ALWAYS
 
 
 @pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
@@ -2745,6 +3317,92 @@ def test_an_invalidated_scope_always_carries_a_reason(command):
 
     assert analysis.invalidates_scope
     assert analysis.approval_reasons
+
+
+@pytest.mark.parametrize(
+    ("command", "parts"),
+    [
+        ("git push 2>/dev/null origin main", ("git push origin main <redirect>",)),
+        ("cat 2>/dev/null /etc/hosts", ("cat /etc/hosts <redirect>",)),
+        ("cat a >out b", ("cat a b <redirect>",)),
+        ("git push origin main 2>/dev/null", ("git push origin main <redirect>",)),
+    ],
+)
+def test_words_after_a_mid_command_redirect_are_the_commands_operands(
+    command: str, parts: tuple[str, ...]
+) -> None:
+    """The grammar hangs every word after a redirect on it, but the shell
+    opens only the first; the others stay the command's operands.
+    """
+    assert analyze_shell_command(command).command_parts == parts
+
+
+def test_shell_arguments_keeps_words_after_a_mid_command_redirect() -> None:
+    assert shell_arguments("cat 2>/dev/null /etc/hosts") == ["cat", "/etc/hosts"]
+
+
+@pytest.mark.parametrize(
+    ("command", "parts"),
+    [
+        (
+            "echo x | sort 2>/dev/null -o ~/.zshrc",
+            ("echo x", "sort -o ~/.zshrc <redirect>"),
+        ),
+        ("ls && find 2>/dev/null . -delete", ("ls", "find . -delete <redirect>")),
+        ("ls | cat 2>/dev/null ~/.ssh/id_rsa", ("ls", "cat ~/.ssh/id_rsa <redirect>")),
+        ("ls && cat 2>/dev/null /etc/hosts", ("ls", "cat /etc/hosts <redirect>")),
+        ("! find 2>/dev/null . -delete", ("find . -delete <redirect>",)),
+        (
+            "ls || ! cat 2>/dev/null ~/.ssh/id_rsa",
+            ("ls", "cat ~/.ssh/id_rsa <redirect>"),
+        ),
+        (
+            "! cat 2>/dev/null ~/.ssh/id_rsa | head -n 1",
+            ("cat ~/.ssh/id_rsa <redirect>", "head -n 1"),
+        ),
+        ("cat <<EOF /etc/hosts\nx\nEOF", ("cat /etc/hosts <redirect>",)),
+    ],
+)
+def test_a_statement_redirect_hands_its_words_to_the_command_before_it(
+    command: str, parts: tuple[str, ...]
+) -> None:
+    """After ``&&``, ``;`` or ``|`` the grammar hangs a redirect on the whole
+    list; its later words are operands of the last command before it.
+    """
+    assert analyze_shell_command(command).command_parts == parts
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo x | sort 2>/dev/null -o ~/.zshrc",
+        "ls && find 2>/dev/null . -delete",
+        "ls | cat 2>/dev/null ~/.ssh/id_rsa",
+        "ls && cat 2>/dev/null /etc/hosts",
+        "echo hi >$X /dev/null",
+        "! sort 2>/dev/null -o ~/.zshrc x",
+        "! find 2>/dev/null . -delete",
+        "! cat 2>/dev/null ~/.ssh/id_rsa",
+        "ls || ! cat 2>/dev/null ~/.ssh/id_rsa",
+        "! cat 2>/dev/null ~/.ssh/id_rsa | head -n 1",
+    ],
+)
+def test_words_after_a_list_redirect_still_ask(shell_kind: str, command: str) -> None:
+    permission = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(permission, PermissionContext)
+    assert permission.permission is ToolPermission.ASK
+
+
+def test_a_redirect_target_built_from_an_expansion_is_a_reason() -> None:
+    assert (
+        "redirection" in analyze_shell_command("echo hi >$X /dev/null").approval_reasons
+    )
+
+
+def test_shell_arguments_keeps_words_after_a_heredoc_start() -> None:
+    assert shell_arguments("cat <<EOF /etc/hosts\nx\nEOF") == ["cat", "/etc/hosts"]
 
 
 def _force_windows_bash(monkeypatch: pytest.MonkeyPatch) -> None:

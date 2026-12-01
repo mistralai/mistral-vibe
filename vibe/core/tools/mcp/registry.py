@@ -55,7 +55,9 @@ class MCPRegistry:
         *,
         descriptor_cache_root: Path | None = None,
         descriptor_cache_ttl_s: float = 86_400.0,
+        user_agent: str | None = None,
     ) -> None:
+        self._user_agent = user_agent
         self._cache: dict[str, dict[str, type[BaseTool]]] = {}
         self._memory_records: dict[str, _MemoryDescriptorRecord] = {}
         self._cache_keys_by_alias: dict[str, set[str]] = {}
@@ -168,6 +170,7 @@ class MCPRegistry:
         clone = MCPRegistry(
             descriptor_cache_root=self._descriptor_cache_root,
             descriptor_cache_ttl_s=self._descriptor_cache_ttl_s,
+            user_agent=self._user_agent,
         )
         if self._authorization_provider is not None:
             clone.configure_authorization(
@@ -340,6 +343,7 @@ class MCPRegistry:
                     server.url,
                     headers=dict(authorization.headers),
                     startup_timeout_sec=server.startup_timeout_sec,
+                    user_agent=self._user_agent,
                 )
             )
         except Exception as exc:
@@ -385,6 +389,7 @@ class MCPRegistry:
                             server.url,
                             headers=dict(replacement.headers),
                             startup_timeout_sec=server.startup_timeout_sec,
+                            user_agent=self._user_agent,
                         )
                     ),
                     replacement,

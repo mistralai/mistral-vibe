@@ -36,6 +36,7 @@ timeline: Timeline = [
     child_session_updated("failed", child_session_id=_FAILED_ID, name=_FAILED_NAME),
     assistant_msg("One investigation failed."),
     turn_completed(),
-    "\x18",  # Ctrl+X — focus the rail on its agents item
+    "\x18",  # Ctrl+X — navigation mode, on the newest conversation item
+    "\x1b[B",  # Down — the rail's first chip, its agents item
     "\r",  # Enter — open the subagent list
 ]

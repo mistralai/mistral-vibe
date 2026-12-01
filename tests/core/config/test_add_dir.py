@@ -249,7 +249,9 @@ class TestAdditionalDirsAreImplicitlyTrusted:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         # Untrusted cwd: primary workdir contributes nothing.
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: False)
+        monkeypatch.setattr(
+            trusted_folders_manager, "is_trusted", lambda _, **__: False
+        )
 
         extra = tmp_path / "extra_project"
         extra.mkdir()
@@ -266,7 +268,9 @@ class TestAdditionalDirsAreImplicitlyTrusted:
     def test_project_tools_dirs_skip_trust_check_for_additional_dir(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: False)
+        monkeypatch.setattr(
+            trusted_folders_manager, "is_trusted", lambda _, **__: False
+        )
 
         extra = tmp_path / "extra_project"
         tools_dir = extra / ".vibe" / "tools"

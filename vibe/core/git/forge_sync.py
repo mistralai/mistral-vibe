@@ -28,7 +28,7 @@ from datetime import datetime
 import json
 import os
 import subprocess
-from typing import Literal, NoReturn
+from typing import Literal, NamedTuple, NoReturn
 
 from vibe.core.git.forge import ForgeError
 from vibe.core.session.artifact_detector import find_cli_binary
@@ -45,11 +45,17 @@ from vibe.observability.logging import logger
 __all__ = [
     "GITHUB_CHECK_BATCH",
     "GITHUB_FULL_READ_BATCH",
+    "GITHUB_SUBSCRIBED_FULL_READ_BATCH",
     "ForgeSyncError",
     "GitHubPullRequestRef",
     "GitHubQuota",
+    "PullRequestActivity",
+    "PullRequestFingerprint",
     "PullRequestSnapshot",
     "RateLimitedSyncError",
+    "Review",
+    "ReviewComment",
+    "ReviewThread",
     "derive_pr_status",
     "fetch_gitlab_merge_request",
     "parse_github_pull_request",
@@ -131,8 +137,28 @@ _GH_CHECK_FIELDS = (
   } } } }"""
 )
 
+# Read for the PRs a session subscribes to, on top of the fields above. Every
+# review-thread comment, a reply included, comes with a review of its own, so
+# the review count moves with each thread comment and each review body.
+# Conversation comments are not counted: they never wake a session.
+_GH_CHECK_ACTIVITY_FIELDS = """
+  reviews { totalCount }"""
+_GH_CHECK_ACTIVITY_KEYS = ("reviews",)
+
+# The newest threads and reviews: an old PR's first ones are long settled.
+_GH_ACTIVITY_FIELDS = """
+      updatedAt headRefOid
+      reviewThreads(last: 50) { nodes { isResolved comments(last: 10) { nodes {
+        databaseId bodyText url author { __typename login } authorAssociation
+      } } } }
+      reviews(last: 20) { nodes {
+        databaseId state bodyText url author { __typename login } authorAssociation
+      } }"""
+
 GITHUB_CHECK_BATCH = 50
 GITHUB_FULL_READ_BATCH = 6
+# The review threads make a subscribed PR's read heavier.
+GITHUB_SUBSCRIBED_FULL_READ_BATCH = 3
 
 # GitHub Enterprise Server hosts that do not know ``isRequired``: an unknown
 # field fails the whole query, so their reads leave it out.
@@ -175,6 +201,54 @@ class GitHubQuota:
 
 
 @dataclass(frozen=True)
+class PullRequestFingerprint:
+    """What a cheap check saw of a PR: ``status`` changes with its state,
+    review, head commit or checks; ``activity`` (subscribed PRs only) with its
+    comments and reviews.
+    """
+
+    status: str
+    activity: str | None = None
+
+
+@dataclass(frozen=True)
+class ReviewComment:
+    id: int
+    body: str
+    url: str
+    author_login: str
+    # ``User`` or ``Bot``: GitHub's ``__typename`` of the author.
+    author_type: str
+    author_association: str
+
+
+@dataclass(frozen=True)
+class Review:
+    id: int
+    body: str
+    url: str
+    author_login: str
+    author_type: str
+    author_association: str
+    # GitHub's review state, such as ``CHANGES_REQUESTED``.
+    state: str
+
+
+@dataclass(frozen=True)
+class ReviewThread:
+    resolved: bool
+    comments: tuple[ReviewComment, ...] = ()
+
+
+@dataclass(frozen=True)
+class PullRequestActivity:
+    head_sha: str
+    updated_at: str | None = None
+    threads: tuple[ReviewThread, ...] = ()
+    reviews: tuple[Review, ...] = ()
+
+
+@dataclass(frozen=True)
 class PullRequestSnapshot:
     """The provider's current truth about one PR/MR.
 
@@ -204,6 +278,8 @@ class PullRequestSnapshot:
     merge_status: Literal["unknown", "mergeable", "blocked", "conflicting"] | None = (
         None
     )
+    # Read for subscribed PRs only; never part of the PR's status.
+    activity: PullRequestActivity | None = None
 
 
 # --- prStatus derivation ---
@@ -488,6 +564,90 @@ def _github_rollup_contexts(commit: dict[str, object]) -> list[object]:
     return nodes if isinstance(nodes, list) else []
 
 
+def _github_str(node: dict[str, object], key: str, default: str = "") -> str:
+    value = node.get(key)
+    return value if isinstance(value, str) else default
+
+
+class _Authored(NamedTuple):
+    id: int
+    body: str
+    url: str
+    author_login: str
+    author_type: str
+    author_association: str
+
+
+def _github_authored(node: dict[str, object]) -> _Authored | None:
+    comment_id = node.get("databaseId")
+    if not isinstance(comment_id, int):
+        return None
+    # A deleted account reads as no author.
+    author = node.get("author")
+    author = author if isinstance(author, dict) else {}
+    return _Authored(
+        id=comment_id,
+        body=_github_str(node, "bodyText"),
+        url=_github_str(node, "url"),
+        author_login=_github_str(author, "login"),
+        author_type=_github_str(author, "__typename"),
+        author_association=_github_str(node, "authorAssociation", "NONE"),
+    )
+
+
+def _github_review_comment(node: object) -> ReviewComment | None:
+    authored = _github_authored(node) if isinstance(node, dict) else None
+    return None if authored is None else ReviewComment(*authored)
+
+
+def _github_review(node: object) -> Review | None:
+    if not isinstance(node, dict):
+        return None
+    authored = _github_authored(node)
+    if authored is None:
+        return None
+    return Review(*authored, state=_github_str(node, "state"))
+
+
+def _github_activity(pull_request: dict[str, object]) -> PullRequestActivity | None:
+    head_sha = pull_request.get("headRefOid")
+    review_threads = pull_request.get("reviewThreads")
+    if not isinstance(head_sha, str) or not isinstance(review_threads, dict):
+        return None
+    threads: list[ReviewThread] = []
+    nodes = review_threads.get("nodes")
+    for node in nodes if isinstance(nodes, list) else []:
+        if not isinstance(node, dict):
+            continue
+        comments = node.get("comments")
+        comment_nodes = comments.get("nodes") if isinstance(comments, dict) else None
+        threads.append(
+            ReviewThread(
+                resolved=node.get("isResolved") is True,
+                comments=tuple(
+                    comment
+                    for comment_node in (
+                        comment_nodes if isinstance(comment_nodes, list) else []
+                    )
+                    if (comment := _github_review_comment(comment_node)) is not None
+                ),
+            )
+        )
+    reviews = pull_request.get("reviews")
+    review_nodes = reviews.get("nodes") if isinstance(reviews, dict) else None
+    updated_at = pull_request.get("updatedAt")
+    return PullRequestActivity(
+        head_sha=head_sha,
+        updated_at=updated_at if isinstance(updated_at, str) else None,
+        threads=tuple(threads),
+        reviews=tuple(
+            review
+            for node in (review_nodes if isinstance(review_nodes, list) else [])
+            if (review := _github_review(node)) is not None
+        ),
+    )
+
+
 def parse_github_pull_request(payload: object, checked_at: str) -> PullRequestSnapshot:
     """Parse the pages of a full read (``_gh_pull_request_fields``) into a snapshot.
 
@@ -554,6 +714,7 @@ def parse_github_pull_request(payload: object, checked_at: str) -> PullRequestSn
         optional_checks_state=optional_checks_state,
         review_decision=review_decision,
         merge_status=_gh_merge_status(pull_request.get("mergeStateStatus")),
+        activity=_github_activity(pull_request),
     )
 
 
@@ -952,12 +1113,12 @@ def _github_quota(data: dict[str, object]) -> GitHubQuota | None:
 
 
 def _github_aliases(
-    refs: Sequence[GitHubPullRequestRef], fields: Callable[[int], str]
+    refs: Sequence[GitHubPullRequestRef], fields: Callable[[GitHubPullRequestRef], str]
 ) -> str:
     aliases = " ".join(
         f"p{index}: repository(owner: {json.dumps(ref.owner)},"
         f" name: {json.dumps(ref.repo)}) {{ pullRequest(number: {ref.number})"
-        f" {{ {fields(ref.number)} }} }}"
+        f" {{ {fields(ref)} }} }}"
         for index, ref in enumerate(refs)
     )
     return f"query {{ rateLimit {{ remaining limit resetAt }} {aliases} }}"
@@ -971,34 +1132,59 @@ def _github_alias(data: dict[str, object], index: int) -> dict[str, object] | No
     return pull_request if isinstance(pull_request, dict) else None
 
 
+def _fingerprint(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
 def read_github_checks(
-    gh_path: str, host: str, refs: Sequence[GitHubPullRequestRef]
-) -> tuple[dict[GitHubPullRequestRef, str | None], GitHubQuota | None]:
+    gh_path: str,
+    host: str,
+    refs: Sequence[GitHubPullRequestRef],
+    subscribed: frozenset[GitHubPullRequestRef] = frozenset(),
+) -> tuple[
+    dict[GitHubPullRequestRef, PullRequestFingerprint | None], GitHubQuota | None
+]:
     """A fingerprint of each PR's status, in one query (``GITHUB_CHECK_BATCH``).
 
-    The fingerprint changes when the PR's state, review, head commit or
-    checks change; not when only its merge state does (the base branch
+    The status fingerprint changes when the PR's state, review, head commit
+    or checks change; not when only its merge state does (the base branch
     moved). ``None`` for a PR that GitHub did not return.
     """
     data = _github_graphql(
         gh_path,
         host,
-        _github_aliases(refs, lambda _number: _GH_CHECK_FIELDS),
+        _github_aliases(
+            refs,
+            lambda ref: (
+                _GH_CHECK_FIELDS + _GH_CHECK_ACTIVITY_FIELDS
+                if ref in subscribed
+                else _GH_CHECK_FIELDS
+            ),
+        ),
         f"gh api graphql checks of {len(refs)} pull requests",
     )
-    fingerprints: dict[GitHubPullRequestRef, str | None] = {}
+    fingerprints: dict[GitHubPullRequestRef, PullRequestFingerprint | None] = {}
     for index, ref in enumerate(refs):
         pull_request = _github_alias(data, index)
-        fingerprints[ref] = (
-            None
-            if pull_request is None
-            else json.dumps(pull_request, sort_keys=True, separators=(",", ":"))
+        if pull_request is None:
+            fingerprints[ref] = None
+            continue
+        # The status fingerprint is shared through the cache files: processes
+        # that disagree on which PRs are subscribed must compute the same one.
+        activity = {key: pull_request.pop(key, None) for key in _GH_CHECK_ACTIVITY_KEYS}
+        fingerprints[ref] = PullRequestFingerprint(
+            status=_fingerprint(pull_request),
+            activity=_fingerprint(activity) if ref in subscribed else None,
         )
     return fingerprints, _github_quota(data)
 
 
 def read_github_pull_requests(
-    gh_path: str, host: str, refs: Sequence[GitHubPullRequestRef], checked_at: str
+    gh_path: str,
+    host: str,
+    refs: Sequence[GitHubPullRequestRef],
+    checked_at: str,
+    subscribed: frozenset[GitHubPullRequestRef] = frozenset(),
 ) -> tuple[
     dict[GitHubPullRequestRef, PullRequestSnapshot | ForgeSyncError], GitHubQuota | None
 ]:
@@ -1006,7 +1192,7 @@ def read_github_pull_requests(
 
     A PR with more checks than one page holds reads the rest with its own
     paginated query. A PR that fails alone gets its error; a failure of the
-    whole query raises.
+    whole query raises. Subscribed PRs also read their activity.
     """
     required = host.lower() not in _HOSTS_WITHOUT_IS_REQUIRED
     label = f"gh api graphql {len(refs)} pull requests"
@@ -1016,15 +1202,18 @@ def read_github_pull_requests(
             host,
             _github_aliases(
                 refs,
-                lambda number: _gh_pull_request_fields(
-                    str(number), cursor=None, required=required
+                lambda ref: (
+                    _gh_pull_request_fields(
+                        str(ref.number), cursor=None, required=required
+                    )
+                    + (_GH_ACTIVITY_FIELDS if ref in subscribed else "")
                 ),
             ),
             label,
         )
     except _IsRequiredUnknownError:
         _HOSTS_WITHOUT_IS_REQUIRED.add(host.lower())
-        return read_github_pull_requests(gh_path, host, refs, checked_at)
+        return read_github_pull_requests(gh_path, host, refs, checked_at, subscribed)
     results: dict[GitHubPullRequestRef, PullRequestSnapshot | ForgeSyncError] = {}
     for index, ref in enumerate(refs):
         pull_request = _github_alias(data, index)

@@ -1,6 +1,6 @@
-//! Subagent effect and completion-notification projection.
+//! Subagent effect and Turn-outcome projection.
 
-use crate::server::{HistoryEntry, MessageContent};
+use crate::server::{AgentResultEntry, AgentResultOutcome, HistoryEntry, MessageContent};
 use serde_json::Value;
 
 pub(super) fn is_effect(entry: &HistoryEntry) -> bool {
@@ -19,8 +19,28 @@ pub(super) enum EffectMatch {
     AgentName,
 }
 
-/// Harness 0.4.x runtime-message format; unknown shapes remain user messages (ADR 0014).
+/// A subagent outcome whose answer attaches to the effect that started it.
+/// A failed or cancelled result stays a row of its own: the user must see it.
 pub(super) fn notification(entry: &HistoryEntry) -> Option<Notification> {
+    match entry {
+        HistoryEntry::AgentResult(result) => completed_result(result),
+        _ => runtime_notification(entry),
+    }
+}
+
+fn completed_result(result: &AgentResultEntry) -> Option<Notification> {
+    if result.outcome != AgentResultOutcome::Completed {
+        return None;
+    }
+    Some(Notification {
+        output: result.output.clone().unwrap_or_default(),
+        agent_name: Some(result.agent_name().to_owned()),
+        child_session_id: result.child_session_id.clone(),
+    })
+}
+
+/// Harness 0.4.x runtime-message format; unknown shapes remain user messages (ADR 0014).
+fn runtime_notification(entry: &HistoryEntry) -> Option<Notification> {
     let HistoryEntry::Message(message) = entry else {
         return None;
     };
@@ -76,6 +96,25 @@ pub(super) fn notification(entry: &HistoryEntry) -> Option<Notification> {
     })
 }
 
+/// Whether `entry` is a row for the notified subagent's Turn that ended early:
+/// the effects before it already had their outcome, so a later answer belongs
+/// to the effect that resumed the subagent.
+pub(super) fn ended_early_for(entry: &HistoryEntry, notification: &Notification) -> bool {
+    let HistoryEntry::AgentResult(result) = entry else {
+        return false;
+    };
+    if !result.ended_early() {
+        return false;
+    }
+    match (
+        result.child_session_id.as_deref(),
+        notification.child_session_id.as_deref(),
+    ) {
+        (Some(ended), Some(notified)) => ended == notified,
+        _ => notification.agent_name.as_deref() == Some(result.agent_name()),
+    }
+}
+
 pub(super) fn effect_match(
     raw: &Value,
     entry: &HistoryEntry,
@@ -97,8 +136,18 @@ pub(super) fn effect_match(
         .map(|_| EffectMatch::AgentName)
 }
 
+/// The subagent an effect addresses: by spawn name, message input, or path.
 fn effect_agent_name(raw: &Value) -> Option<&str> {
-    raw.pointer("/detail/input/agentName")
-        .and_then(Value::as_str)
-        .or_else(|| raw.pointer("/detail/input/agent").and_then(Value::as_str))
+    [
+        "/detail/agentName",
+        "/detail/input/agentName",
+        "/detail/input/agent",
+    ]
+    .into_iter()
+    .find_map(|pointer| raw.pointer(pointer).and_then(Value::as_str))
+    .or_else(|| {
+        raw.pointer("/detail/input/agent_path")
+            .and_then(Value::as_str)
+            .map(|path| path.rsplit('/').next().unwrap_or(path))
+    })
 }

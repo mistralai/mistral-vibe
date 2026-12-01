@@ -208,7 +208,7 @@ impl Builder {
                     .link
                     .unwrap_or_else(|| self.open_link(dest_url.into_string()));
                 let style = link_style(self.style());
-                self.push_chars("🖼  ", style, Some(link));
+                self.push_chars(super::IMAGE_PREFIX, style, Some(link));
                 self.link = Some(link);
                 self.styles.push(style);
             }

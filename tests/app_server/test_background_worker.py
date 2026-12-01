@@ -224,3 +224,60 @@ async def test_the_bundled_entry_points_serve_as_the_worker(entry_point: str) ->
         assert await worker.run("test.pid") != os.getpid()
     finally:
         await worker.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_idle_worker_exits_without_recovery_and_respawns_on_next_job() -> None:
+    """*Prepare*: A worker with a short idle timeout and a recovery hook.
+    *Do*: Run a job, wait for the idle timeout, then run another job.
+    *Assert*: The first process exits without triggering recovery, and the
+    second job runs in a fresh process.
+    """
+    recovered = threading.Event()
+    worker = BackgroundWorker(idle_timeout=0.1)
+    worker.add_jobs(_TEST_JOBS, after_restart=recovered.set)
+    try:
+        first = await worker.run("test.pid")
+        for _ in range(100):
+            if worker.pid is None and not _alive(first):
+                break
+            await asyncio.sleep(0.05)
+
+        assert worker.pid is None
+        assert not _alive(first)
+        assert not recovered.is_set()
+
+        second = await worker.run("test.pid")
+        assert second != first
+        assert second != os.getpid()
+    finally:
+        await worker.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_idle_shutdown_waits_when_job_set_reports_not_idle() -> None:
+    """*Prepare*: A worker whose job set initially reports deferred work.
+    *Do*: Run a job, wait past the idle timeout while busy, then allow idle.
+    *Assert*: The worker stays alive while busy and exits once idle.
+    """
+    ready_to_stop = threading.Event()
+    worker = BackgroundWorker(idle_timeout=0.1)
+    worker.add_jobs(_TEST_JOBS, is_idle=lambda _w: ready_to_stop.is_set())
+    try:
+        first = await worker.run("test.pid")
+        await asyncio.sleep(0.3)
+        assert worker.pid is not None
+        assert _alive(first)
+
+        ready_to_stop.set()
+        for _ in range(100):
+            if worker.pid is None and not _alive(first):
+                break
+            await asyncio.sleep(0.05)
+
+        assert worker.pid is None
+        assert not _alive(first)
+    finally:
+        await worker.close()

@@ -15,12 +15,14 @@ from uuid import UUID
 
 import pytest
 
+from tests.app_server._runtime_hosts import LOCAL_RUNTIME
 from tests.conftest import build_test_vibe_config
 from tests.stubs.app_server import FakeSessionBackendServices
 from tests.stubs.fake_config_orchestrator import FakeConfigOrchestrator
 from tests.stubs.process_services import fake_process_services
 from vibe.app_server._config_changes import ConfigChanges
 from vibe.app_server._dispatch import RequestFailure
+from vibe.app_server._listed_rows import ListedRows
 from vibe.app_server._mcp_auth import MCPAuthenticationService
 from vibe.app_server._plugin_mcp import PluginMCPCatalog
 from vibe.app_server._session_artifacts import (
@@ -32,6 +34,9 @@ from vibe.app_server._session_backend_port import (
     ResolvedMCPCatalog,
     SessionBackendError,
 )
+from vibe.app_server._session_hosts import NO_SESSION_HOSTS
+from vibe.app_server._session_lease_poll import SharedSessionLeases
+from vibe.app_server._skill_watch import SharedSkillWatch
 from vibe.app_server.events import (
     ArtifactCreated,
     ArtifactUpdated,
@@ -64,6 +69,7 @@ from vibe.core.session.artifacts import (
     SessionArtifact,
 )
 from vibe.core.session.session_loader import SessionLoader
+from vibe.core.skills.registry import SharedSkillCatalog
 from vibe.core.telemetry.send import TelemetryClient
 from vibe.core.telemetry.session import SessionTelemetry
 from vibe.core.tools.mcp.registry import MCPRegistry
@@ -124,10 +130,15 @@ class _GitHub:
         self.reads = 0
         self._fingerprints = iter(range(1_000_000))
 
-    def checks(self, gh_path, host, refs):
-        return {ref: f"fingerprint-{next(self._fingerprints)}" for ref in refs}, None
+    def checks(self, gh_path, host, refs, subscribed=frozenset()):
+        from vibe.core.git.forge_sync import PullRequestFingerprint
 
-    def full(self, gh_path, host, refs, checked_at):
+        return {
+            ref: PullRequestFingerprint(f"fingerprint-{next(self._fingerprints)}")
+            for ref in refs
+        }, None
+
+    def full(self, gh_path, host, refs, checked_at, subscribed=frozenset()):
         from vibe.core.git.forge_sync import ForgeSyncError
 
         self.reads += len(refs)
@@ -621,17 +632,17 @@ class TestPersistence:
         """
         import asyncio
 
-        import vibe.app_server._session_artifacts as artifacts_module
+        from vibe.app_server._session_data_store import SessionDataStore
 
         lock = asyncio.Lock()
         lock_held: list[bool] = []
-        real_persist = artifacts_module.persist_metadata
+        real_patch = SessionDataStore.patch_metadata_fields
 
-        async def spy_persist(raw: dict[str, Any], target: Path) -> None:
+        async def spy_patch(store: SessionDataStore, fields: Any) -> bool:
             lock_held.append(lock.locked())
-            await real_persist(raw, target)
+            return await real_patch(store, fields)
 
-        monkeypatch.setattr(artifacts_module, "persist_metadata", spy_persist)
+        monkeypatch.setattr(SessionDataStore, "patch_metadata_fields", spy_patch)
         service = SessionArtifactService(
             session_id=SESSION_ID, session_dir=session_dir, metadata_lock=lock
         )
@@ -1204,7 +1215,9 @@ def _artifact_adapter(
         ).for_session(Path(cwd) if cwd is not None else tmp_path),
         agents=cast(Any, None),
         derive=cast(Any, None),
-        permissions=cast(Any, None),
+        permissions=cast(
+            Any, SimpleNamespace(follow_widened_roots=lambda _roots: None)
+        ),
         mcp_catalog=ResolvedMCPCatalog(revision="test", servers=()),
         mcp_authorization_provider=MCPAuthenticationService(),
         plugin_mcp=PluginMCPCatalog(MCPRegistry(), MCPAuthenticationService()),
@@ -1215,7 +1228,9 @@ def _artifact_adapter(
         experiments_service=fake_process_services().experiments,
         model_catalog_service=fake_process_services().model_catalog,
         keep_awake=fake_process_services().keep_awake,
+        skill_watch=SharedSkillWatch(),
         config_changes=ConfigChanges(),
+        skill_catalog=SharedSkillCatalog(),
     )
     derivation = UnifiedRuntimeDerivation(
         runtime=cast(Any, object()),
@@ -1229,6 +1244,8 @@ def _artifact_adapter(
         context,
         derivation,
         services=services,
+        runtime_host=LOCAL_RUNTIME,
+        session_hosts=NO_SESSION_HOSTS,
     )
 
 
@@ -2136,7 +2153,12 @@ def _artifact_host(
         )
 
     return UnifiedHarnessBackendHostAdapter(
-        cast(Any, Mock()), cast(Any, None), build_read_context=build_read_context
+        cast(Any, Mock()),
+        cast(Any, None),
+        build_read_context=build_read_context,
+        session_hosts=NO_SESSION_HOSTS,
+        session_leases=SharedSessionLeases(),
+        listed_rows=ListedRows(),
     )
 
 

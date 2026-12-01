@@ -16,6 +16,7 @@ import tomllib
 from typing import Final
 
 from vibe.app_server._admin_config import MANAGED_CONFIG_FETCH_BUDGET
+from vibe.app_server._remote_value_service import KeyedDiskStore, RemoteValueService
 from vibe.core.config import DEFAULT_VIBE_BASE_URL, VibeConfigSchema
 from vibe.core.config._vibe_base_url import resolve_vibe_base_url
 from vibe.core.config.admin_config import (
@@ -39,11 +40,8 @@ from vibe.core.platform_auth._mistral import (
     mistral_credentials,
 )
 from vibe.core.utils.remote_cache import (
-    Cached,
     CacheStore,
-    Followed,
     RefreshPolicy,
-    RemoteCache,
     RemoteFetchFailedError,
 )
 
@@ -76,6 +74,17 @@ class OrgConfigKey:
     base_url: str
     credentials: PlatformCredentialProvider = field(compare=False, repr=False)
 
+    @property
+    def disk_key(self) -> str:
+        # The default endpoint keeps the bare key that existing caches hold.
+        base_url = self.base_url.rstrip("/")
+        if base_url == DEFAULT_VIBE_BASE_URL:
+            return self.cache_key
+        return f"{self.cache_key}@{base_url}"
+
+    def is_current(self) -> bool:
+        return fetched_for_current_account(self.credentials, self.cache_key)
+
 
 class OrgConfigFetchError(Exception):
     def __init__(self, outcome: AdminConfigOutcome, error: str | None) -> None:
@@ -83,34 +92,18 @@ class OrgConfigFetchError(Exception):
         self.outcome = outcome
 
 
-class DiskOrgConfigStore:
+class DiskOrgConfigStore(KeyedDiskStore[OrgConfigKey, str]):
     """The 7-day disk copy, shared with other Vibe processes."""
 
-    def load(self, key: OrgConfigKey) -> Cached[str] | None:
-        record = load_cached_managed_config_record(_disk_key(key))
-        if record is None:
-            return None
-        toml_text, stored_at = record
-        return Cached(toml_text, stored_at=stored_at)
-
-    def save(self, key: OrgConfigKey, entry: Cached[str]) -> None:
-        if not fetched_for_current_account(key.credentials, key.cache_key):
-            # A sign-in during the fetch makes it another account's.
-            return
-        store_cached_managed_config(
-            _disk_key(key), entry.value, stored_at=int(entry.stored_at)
-        )
+    def __init__(self) -> None:
+        super().__init__(load_cached_managed_config_record, store_cached_managed_config)
 
 
-def _disk_key(key: OrgConfigKey) -> str:
-    # The default endpoint keeps the bare key that existing caches hold.
-    base_url = key.base_url.rstrip("/")
-    if base_url == DEFAULT_VIBE_BASE_URL:
-        return key.cache_key
-    return f"{key.cache_key}@{base_url}"
+class OrgConfigService(RemoteValueService[OrgConfigKey, ManagedConfigResult, str]):
+    """``load`` answers ``""`` when the org enforces nothing, and ``None`` when
+    no copy is held.
+    """
 
-
-class OrgConfigService:
     def __init__(
         self,
         *,
@@ -121,23 +114,13 @@ class OrgConfigService:
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._fetch_managed_config = fetch
-        self._first_wait_s = first_wait_s
-        self._cache: RemoteCache[OrgConfigKey, str] = RemoteCache(
+        super().__init__(
             "Org config",
             policy,
-            self._fetch,
             store=store if store is not None else DiskOrgConfigStore(),
             clock=clock,
+            first_wait_s=first_wait_s,
         )
-
-    def on_changed(
-        self, callback: Callable[[OrgConfigKey], None]
-    ) -> Callable[[], None]:
-        """The first place an org-config change is observable process-wide,
-        before any session loads it at its next turn boundary. Returns the
-        function that stops the callback.
-        """
-        return self._cache.on_changed(callback)
 
     @staticmethod
     def key_for(
@@ -175,7 +158,7 @@ class OrgConfigService:
         if key is None:
             return None
         try:
-            entry = await self._cache.first(key, timeout_s=self._first_wait_s)
+            entry = await self._first(key)
         except RemoteFetchFailedError as exc:
             return _fetch_failure(exc)
         if entry is None:
@@ -183,15 +166,6 @@ class OrgConfigService:
                 AdminConfigOutcome.FETCH_FAILED, error="timed out"
             )
         return None
-
-    async def load(self, key: OrgConfigKey | None) -> str | None:
-        """The copy held, reading the disk the first time; ``""`` when the org
-        enforces nothing, ``None`` when there is no copy.
-        """
-        if key is None:
-            return None
-        entry = await self._cache.load(key)
-        return entry.value if entry is not None else None
 
     def failed_recently(self, key: OrgConfigKey) -> bool:
         return self._cache.failure(key) is not None
@@ -209,17 +183,14 @@ class OrgConfigService:
             return _fetch_failure(exc)
         return entry.value
 
-    def followed(self, key: OrgConfigKey) -> Followed[OrgConfigKey, str]:
-        """The copy a session follows, for a ``RemoteFollower``."""
-        return self._cache.followed(key)
-
-    async def close(self) -> None:
-        await self._cache.close()
-
-    async def _fetch(self, key: OrgConfigKey) -> str:
+    async def _request(self, key: OrgConfigKey) -> ManagedConfigResult:
         fetched = await self._fetch_managed_config(key.base_url, key.credentials)
         if fetched.error is not None:
             raise OrgConfigFetchError(AdminConfigOutcome.FETCH_FAILED, fetched.error)
+        return fetched
+
+    def _parse(self, fetched: ManagedConfigResult) -> str:
+        """The TOML; ``""`` when the org enforces nothing."""
         managed = fetched.config
         if managed is None or not managed.is_enabled or managed.toml is None:
             return ""

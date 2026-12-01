@@ -63,7 +63,6 @@ from mistralai_vibe_local_harness.protocol import (
     RustPostToolCallOutput,
     RustPreAgentTurnContinue,
     RustPreAgentTurnHookAction,
-    RustPreAgentTurnHookInput,
     RustPreAgentTurnHookResult,
     RustPreLlmCallHookAction,
     RustPreLlmCallHookResult,
@@ -865,8 +864,8 @@ def _continue_hook_pipeline(  # noqa: PLR0911 - one return per hook kind
         return (
             action.model_copy(
                 update={
-                    "input": RustPreAgentTurnHookInput(
-                        user_content=result.output.user_content
+                    "input": action.input.model_copy(
+                        update={"user_content": result.output.user_content}
                     )
                 }
             ),

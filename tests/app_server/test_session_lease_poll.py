@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncGenerator
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,11 @@ import pytest
 from mistralai_vibe_local_harness.vibe import _storage
 from mistralai_vibe_local_harness.vibe._storage import SessionLease
 from vibe.app_server import _session_lease_poll
-from vibe.app_server._session_lease_poll import LeaseHolder, watch_session_leases
+from vibe.app_server._session_lease_poll import (
+    LeaseHolder,
+    SharedSessionLeases,
+    watch_session_leases,
+)
 
 SESSION_ID = "11111111-2222-3333-4444-555555555555"
 OTHER_SESSION_ID = "66666666-7777-8888-9999-000000000000"
@@ -363,3 +368,99 @@ def test_process_exit_descriptor_falls_back_to_syscall(
         close()
     with pytest.raises(ProcessLookupError):
         _session_lease_poll._process_exit_descriptor(1 << 30)
+
+
+@pytest.mark.asyncio
+async def test_channels_watching_one_root_share_one_poll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    polls: list[Path] = []
+    watch = _session_lease_poll.watch_session_leases
+
+    def counted_watch(root: Path) -> AsyncGenerator[dict[str, LeaseHolder | None]]:
+        polls.append(root)
+        return watch(root)
+
+    monkeypatch.setattr(_session_lease_poll, "watch_session_leases", counted_watch)
+    leases = SharedSessionLeases()
+    first = leases.watch(tmp_path)
+    second = leases.watch(tmp_path)
+    try:
+        assert await anext(first) == {}
+        assert await anext(second) == {}
+
+        lease = SessionLease(tmp_path, SESSION_ID).acquire()
+        try:
+            expected = {SESSION_ID: LeaseHolder(os.getpid())}
+            assert await asyncio.wait_for(anext(first), 5) == expected
+            assert await asyncio.wait_for(anext(second), 5) == expected
+            late = leases.watch(tmp_path)
+            try:
+                assert await anext(late) == expected
+            finally:
+                await late.aclose()
+        finally:
+            lease.release()
+    finally:
+        await first.aclose()
+        await second.aclose()
+    assert polls == [tmp_path]
+
+    again = leases.watch(tmp_path)
+    try:
+        assert await anext(again) == {}
+    finally:
+        await again.aclose()
+        await leases.close()
+    assert polls == [tmp_path, tmp_path]
+
+
+@pytest.mark.asyncio
+async def test_a_watcher_after_a_failed_poll_starts_a_new_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    polls: list[int] = []
+    fail = asyncio.Event()
+
+    async def failing_then_working(
+        _root: Path,
+    ) -> AsyncGenerator[dict[str, LeaseHolder | None]]:
+        polls.append(len(polls))
+        yield {}
+        if len(polls) == 1:
+            await fail.wait()
+            raise RuntimeError("poll failed")
+
+    monkeypatch.setattr(
+        _session_lease_poll, "watch_session_leases", failing_then_working
+    )
+    leases = SharedSessionLeases()
+    first, lingering = leases.watch(tmp_path), leases.watch(tmp_path)
+    assert await anext(first) == {}
+    assert await anext(lingering) == {}
+    fail.set()
+    with pytest.raises(RuntimeError, match="poll failed"):
+        await asyncio.wait_for(anext(first), 5)
+    # ``lingering`` has not read the failure yet, so the failed poll stays listed.
+    fresh = leases.watch(tmp_path)
+    try:
+        assert await asyncio.wait_for(anext(fresh), 5) == {}
+    finally:
+        await fresh.aclose()
+        await lingering.aclose()
+        await leases.close()
+    assert polls == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_closing_the_leases_ends_a_live_subscription(tmp_path: Path) -> None:
+    leases = SharedSessionLeases()
+    watcher = leases.watch(tmp_path)
+    assert await anext(watcher) == {}
+    pending = asyncio.ensure_future(anext(watcher))
+    await asyncio.sleep(0)
+
+    await leases.close()
+
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(pending, 5)

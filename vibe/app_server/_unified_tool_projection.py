@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import lru_cache
 import os
 from pathlib import Path
 import re
@@ -190,6 +191,7 @@ class _TargetEditAnnotations(_TargetPreviousContent):
 
 class _ShellArguments(_SourceModel):
     command: str = Field(min_length=1)
+    description: str | None = None
 
 
 class _SkillArguments(_SourceModel):
@@ -767,10 +769,15 @@ _GREP_BINARY_LINE = re.compile(r"^Binary file (?P<path>.+?) matches$")
 _GREP_MAX_PARSED_MATCHES = 200
 
 
-def _split_shell(command: str) -> list[str] | None:
+def _split_shell(command: str) -> tuple[str, ...] | None:
     """Tokenize a shell command, or None when it is not a plain single command."""
     if "\n" in command or "`" in command or "$(" in command:
         return None
+    return _tokenized(command)
+
+
+@lru_cache(maxsize=1024)
+def _tokenized(command: str) -> tuple[str, ...] | None:
     lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     try:
@@ -782,7 +789,7 @@ def _split_shell(command: str) -> list[str] | None:
         for token in tokens
     ):
         return None
-    return tokens
+    return tuple(tokens)
 
 
 @dataclass
@@ -815,7 +822,7 @@ def _parse_grep_long_flag(
 
 
 def _parse_grep_short_flags(
-    token: str, is_rg: bool, state: _GrepParseState, tokens: list[str], index: int
+    token: str, is_rg: bool, state: _GrepParseState, tokens: Sequence[str], index: int
 ) -> int | None:
     """Consume a `-abc` token; returns the next index or None."""
     chars = token[1:]
@@ -869,6 +876,9 @@ def _parse_grep_invocation(command: str) -> _ShellGrep | None:
     invert-match, rg's `-r` (`--replace`), multiple `-e` patterns, and missing
     paths all fall back to the plain shell display.
     """
+    words = command.split(maxsplit=1)
+    if not words or Path(words[0].strip("\"'")).name not in {"grep", "rg"}:
+        return None
     tokens = _split_shell(command)
     if not tokens:
         return None
@@ -899,7 +909,7 @@ def _rg_prefixes_path(paths: list[str]) -> bool:
     return len(paths) > 1 or paths[0] in {".", ".."} or paths[0].endswith("/")
 
 
-def _parse_grep_tokens(tokens: list[str], is_rg: bool) -> _GrepParseState | None:
+def _parse_grep_tokens(tokens: Sequence[str], is_rg: bool) -> _GrepParseState | None:
     # The harness runs commands with piped stdout, so rg's TTY defaults (line
     # numbers, path prefixes) are off: both tools must ask for them explicitly.
     state = _GrepParseState()
@@ -1037,7 +1047,9 @@ def _project_shell(
         return _project_shell_grep(grep, display_roots)
     semantic = ShellEffectDetail(
         tool_name=detail.tool_name,
-        input=ShellEffectInput(command=arguments.command),
+        input=ShellEffectInput(
+            command=arguments.command, description=arguments.description
+        ),
         display=EffectCallDisplay(
             summary=f"bash: {arguments.command}",
             verb="Running",
@@ -1720,7 +1732,8 @@ _GOAL_STATUS_VERBS: dict[str, tuple[str, str]] = {
 
 
 def _goal_objective_summary(objective: str) -> str:
-    return " ".join(objective.split())[:100]
+    # Uncut, like the "Goal set" notice: the client fits it to the terminal width.
+    return " ".join(objective.split())
 
 
 def _project_goal(detail: GenericEffectDetail) -> _ProjectedCall:

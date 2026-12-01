@@ -373,11 +373,31 @@ class AllowApproval(_ApprovalAnswerModel):
     """
 
 
+BLANK_DENY_REASON_ERROR = "blank_deny_reason"
+
+
 class DenyApproval(_ApprovalAnswerModel):
     """Deny this call."""
 
     decision: Literal["deny"] = "deny"
     """Always ``"deny"``."""
+    reason: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    """Plain text the model reads as the denied call's result and error message. Without it,
+    the model reads "Tool call was rejected during approval." For an approval a
+    ``pre_tool_call`` hook asked for, it is the reason the hook skips the call. A blank
+    reason is refused: leave it out to deny without one. An agent deployed with an older SDK
+    refuses an answer that sets it, and the approval stays open.
+    """
+
+    @field_validator("reason")
+    @classmethod
+    def _refuse_a_blank_reason(cls, reason: str | None) -> str | None:
+        if reason is not None and not reason.strip():
+            raise PydanticCustomError(
+                BLANK_DENY_REASON_ERROR,
+                "A deny reason must not be blank; leave it out to deny without one.",
+            )
+        return reason
 
 
 type ApprovalAnswer = AllowApproval | DenyApproval

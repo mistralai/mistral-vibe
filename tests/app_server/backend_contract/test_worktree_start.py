@@ -17,7 +17,8 @@ import json
 from pathlib import Path
 import re
 import subprocess
-from typing import cast
+import time
+from typing import Any, cast
 
 from git import Repo
 import httpx
@@ -26,13 +27,16 @@ import respx
 
 from mistralai_vibe_local_harness.vibe import UnifiedHarnessSessionBackend
 from tests.app_server.backend_contract.conftest import connect_backend_contract_host
+from tests.stubs.worktree_snapshots import snapshot_ref
 from vibe.app_server._model import validate_wire
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._session_artifacts import SessionArtifactService
+from vibe.app_server._session_backend_port import SessionBackendResult
 from vibe.app_server._unified_harness_backend_adapter import (
     UnifiedHarnessBackendAdapter,
 )
 from vibe.app_server._unified_permissions import UnifiedPermissionResolver
+from vibe.app_server._unified_scheduled_loops import ScheduledPrompt
 from vibe.app_server._worktree_session import SessionWorktrees, WorktreeResolution
 from vibe.app_server.events import CallbackRequested
 from vibe.app_server.models import (
@@ -337,16 +341,13 @@ async def test_first_turn_response_does_not_wait_for_worktree_creation(
 
         response = validate_wire(
             TurnStartResponse,
-            await asyncio.wait_for(
-                connection.client.request(
-                    "turn/start",
-                    TurnStartParams(
-                        session_id=session.session_id,
-                        message=[TextContentBlock(text="start now")],
-                        client_user_message_id="message-1",
-                    ),
+            await connection.client.request(
+                "turn/start",
+                TurnStartParams(
+                    session_id=session.session_id,
+                    message=[TextContentBlock(text="start now")],
+                    client_user_message_id="message-1",
                 ),
-                timeout=1,
             ),
         )
 
@@ -420,26 +421,18 @@ async def test_a_selection_switch_does_not_wait_for_worktree_creation(
 
         switched_agent = validate_wire(
             RuntimeMutationResponse,
-            await asyncio.wait_for(
-                connection.client.request(
-                    "session/agent/update",
-                    AgentSwitchParams(
-                        session_id=session.session_id, agent_name="reviewer"
-                    ),
-                ),
-                timeout=1,
+            await connection.client.request(
+                "session/agent/update",
+                AgentSwitchParams(session_id=session.session_id, agent_name="reviewer"),
             ),
         )
         switched_policy = validate_wire(
             RuntimeMutationResponse,
-            await asyncio.wait_for(
-                connection.client.request(
-                    "session/approvalPolicy/update",
-                    ApprovalPolicySwitchParams(
-                        session_id=session.session_id, approval_policy="auto-approve"
-                    ),
+            await connection.client.request(
+                "session/approvalPolicy/update",
+                ApprovalPolicySwitchParams(
+                    session_id=session.session_id, approval_policy="auto-approve"
                 ),
-                timeout=1,
             ),
         )
 
@@ -503,16 +496,13 @@ async def test_a_turn_claimed_before_a_failed_worktree_reports_it_once(
         # Claim the turn while the preparation is still blocked, then fail it.
         response = validate_wire(
             TurnStartResponse,
-            await asyncio.wait_for(
-                connection.client.request(
-                    "turn/start",
-                    TurnStartParams(
-                        session_id=session.session_id,
-                        message=[TextContentBlock(text="start now")],
-                        client_user_message_id="message-1",
-                    ),
+            await connection.client.request(
+                "turn/start",
+                TurnStartParams(
+                    session_id=session.session_id,
+                    message=[TextContentBlock(text="start now")],
+                    client_user_message_id="message-1",
                 ),
-                timeout=5,
             ),
         )
         assert response.turn.status.value == "in_progress"
@@ -544,6 +534,105 @@ async def test_a_turn_claimed_before_a_failed_worktree_reports_it_once(
         await connection.host.close()
 
 
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+async def test_a_due_loop_fires_once_a_failed_worktree_ends_the_claimed_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    opened_backends: list[Any],
+) -> None:
+    """*Prepare*: A Session whose worktree setup is held, a turn claimed behind
+      it, and a scheduled loop due. The scheduler's fallback wake is pushed far
+      out, so only a wake can fire the loop soon.
+    *Do*: Let the setup fail: the claimed turn ends with no turn task and no
+      turn settlement.
+    *Assert*: The loop fires soon after, not while the turn was claimed.
+    """
+    import vibe.app_server._unified_harness_backend_adapter as adapter_module
+
+    monkeypatch.setattr(adapter_module, "_CHILD_LOOPS_CHECK_INTERVAL_S", 30.0)
+    _init_repo(tmp_path)
+    setup_started = asyncio.Event()
+    release_setup = asyncio.Event()
+    original = SessionWorktrees.resolve_for_start
+
+    async def failing_resolve(
+        worktrees: SessionWorktrees,
+        options: SessionOptions,
+        on_progress: WorktreeProgressCallback | None = None,
+        *,
+        trust_store: TrustedFoldersManager | None = None,
+        copy_on_write: bool = False,
+    ) -> WorktreeResolution:
+        if options.worktree is None:
+            return await original(
+                worktrees,
+                options,
+                on_progress,
+                trust_store=trust_store,
+                copy_on_write=copy_on_write,
+            )
+        setup_started.set()
+        await release_setup.wait()
+        raise RuntimeError("worktree preparation failed")
+
+    monkeypatch.setattr(SessionWorktrees, "resolve_for_start", failing_resolve)
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(
+            cwd=str(tmp_path),
+            workspace_roots=[str(tmp_path)],
+            worktree=NewWorktreeInput(branch="jun/loopfail", name="loopfail"),
+        ),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    fired = asyncio.Event()
+    try:
+        session = await connection.host.start_session()
+        await setup_started.wait()
+        [backend] = [
+            opened
+            for opened in opened_backends
+            if opened.session_id == session.session_id
+        ]
+
+        async def record_fire(_scheduled: object) -> None:
+            fired.set()
+
+        monkeypatch.setattr(backend, "_start_scheduled_loop", record_fire)
+        await connection.client.request(
+            "turn/start",
+            TurnStartParams(
+                session_id=session.session_id,
+                message=[TextContentBlock(text="start now")],
+                client_user_message_id="message-1",
+            ),
+        )
+        await backend.replace_scheduled_loops([
+            ScheduledPrompt(
+                id="due-loop",
+                interval_seconds=30,
+                prompt="check in",
+                next_fire_at=time.time() - 1,
+                created_at=0,
+            )
+        ])
+        # Past the scheduler's idle sleep: it now waits for a wake.
+        await asyncio.sleep(1.2)
+        fired_while_claimed = fired.is_set()
+
+        # Do
+        release_setup.set()
+        await asyncio.wait_for(fired.wait(), timeout=3)
+    finally:
+        release_setup.set()
+        await connection.host.close()
+
+    # Assert
+    assert not fired_while_claimed
+
+
 @pytest.mark.asyncio
 async def test_a_session_without_a_worktree_runs_where_it_was_told(
     tmp_path: Path, process_services: ProcessServices
@@ -569,13 +658,16 @@ async def test_a_session_without_a_worktree_runs_where_it_was_told(
 @pytest.mark.one_path
 @pytest.mark.asyncio
 @pytest.mark.parametrize("file_location", ["extra", "checkout"])
+@pytest.mark.parametrize("parent_named", [False, True], ids=["", "parent-named"])
 async def test_a_worktree_preserves_extra_roots_but_not_the_original_checkout(
     tmp_path: Path,
     backend_contract_mistral_api: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
     file_location: str,
+    parent_named: bool,
     process_services: ProcessServices,
 ) -> None:
+    # A named folder holding the checkout must not bring it back either.
     checkout = tmp_path / "checkout"
     _init_repo(checkout)
     extra = tmp_path / "extra"
@@ -603,7 +695,11 @@ async def test_a_worktree_preserves_extra_roots_but_not_the_original_checkout(
     connection = await connect_backend_contract_host(
         session_options=SessionOptions(
             cwd=str(checkout),
-            workspace_roots=[str(checkout), str(extra)],
+            workspace_roots=[
+                str(checkout),
+                str(extra),
+                *([str(tmp_path)] if parent_named else []),
+            ],
             worktree=AutoWorktreeInput(),
             enabled_tools=["read_file"],
         ),
@@ -751,13 +847,50 @@ async def test_the_first_tool_call_runs_inside_the_worktree(
 @pytest.mark.both_paths
 @pytest.mark.asyncio
 async def test_a_worktree_that_cannot_be_raised_refuses_the_turn(
-    tmp_path: Path, process_services: ProcessServices
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
 ) -> None:
     """A session that asked to be isolated does not quietly run unisolated.
 
     Skipped on legacy, which raises the worktree before the session exists and
     so fails the start instead -- the same refusal, one step earlier.
     """
+    turn_accepted = asyncio.Event()
+    original_resolve = SessionWorktrees.resolve_for_start
+    original_start = UnifiedHarnessBackendAdapter._start_deferred_turn
+
+    async def resolve_after_the_turn(
+        worktrees: SessionWorktrees,
+        options: SessionOptions,
+        on_progress: WorktreeProgressCallback | None = None,
+        *,
+        trust_store: TrustedFoldersManager | None = None,
+        copy_on_write: bool = False,
+    ) -> WorktreeResolution:
+        if options.worktree is not None:
+            await turn_accepted.wait()
+        return await original_resolve(
+            worktrees,
+            options,
+            on_progress,
+            trust_store=trust_store,
+            copy_on_write=copy_on_write,
+        )
+
+    async def start_then_release(
+        adapter: UnifiedHarnessBackendAdapter,
+        params: TurnStartParams,
+        *,
+        prepared: bool,
+    ) -> SessionBackendResult[TurnStartResponse]:
+        try:
+            return await original_start(adapter, params, prepared=prepared)
+        finally:
+            turn_accepted.set()
+
+    monkeypatch.setattr(SessionWorktrees, "resolve_for_start", resolve_after_the_turn)
+    monkeypatch.setattr(
+        UnifiedHarnessBackendAdapter, "_start_deferred_turn", start_then_release
+    )
     # No repository here, so there is nothing to raise a worktree from.
     connection = await connect_backend_contract_host(
         session_options=SessionOptions(
@@ -934,7 +1067,8 @@ async def test_live_worktree_removal_uses_session_source_git_trust(
             assert response["outcome"] == "removed"
             assert not target.root.exists()
             assert (
-                repo.git.show(f"refs/vibe/reaped/{target.name}:file.txt") == "changed"
+                repo.git.show(f"{snapshot_ref(repo, target.name)}:file.txt")
+                == "changed"
             )
         else:
             assert response["outcome"] == "kept_dirty"

@@ -18,7 +18,8 @@ use super::{
 use crate::core::action_id;
 use crate::core::config::HarnessConfig;
 use crate::core::error::CoreError;
-use crate::core::prompt::build_system_prompt;
+use crate::core::features::usage::record_committed_usage;
+use crate::core::prompt::generated_system_prompt;
 use crate::core::state::HarnessState;
 use crate::core::step_protocol::{CandidateDiscardCause, Observation, Outcome, WarningCode};
 use crate::core::tools::resolved::ResolvedTools;
@@ -87,7 +88,7 @@ pub(crate) fn next_turn_compaction_unfit(
         return Ok(None);
     }
     let generated_system = StoredMessage::generated_system(Message::system_text(
-        build_system_prompt(config, resolved_tools.tool_group_inventory_prompt_section()),
+        generated_system_prompt(config, resolved_tools.tool_group_inventory_prompt_section()),
     ));
     Ok(plan_compaction(
         messages,
@@ -107,6 +108,13 @@ pub(crate) fn finish_summary_request(
     pending: PendingCompaction,
     reply: Result<CompletionCandidate, ProtocolError>,
 ) -> Result<(Outcome, CompactionAttemptResolution), CoreError> {
+    // A Session that has ended no Turn of its own, such as one created from a labelled
+    // conversation, labels its compacted group with the latest label the context held.
+    let compacted_turn_id = pending
+        .in_turn_identity()
+        .map(|(turn_id, _)| turn_id.to_owned())
+        .or_else(|| state.last_finished_turn_id.clone())
+        .or_else(|| state.context.latest_turn_label().map(str::to_owned));
     let (outcome, resolution) = match reply {
         Ok(candidate) => {
             let resolution = finish_compaction(
@@ -138,8 +146,12 @@ pub(crate) fn finish_summary_request(
             (Outcome::quiet(), resolution)
         }
     };
-    if matches!(resolution, CompactionAttemptResolution::Compacted(_)) {
+    if let CompactionAttemptResolution::Compacted { usage, .. } = &resolution {
+        state
+            .context
+            .label_compacted_turn(compacted_turn_id.as_deref());
         record_compacted(state);
+        record_committed_usage(state, usage.as_ref());
     }
     Ok((outcome, resolution))
 }

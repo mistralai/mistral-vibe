@@ -30,19 +30,13 @@ fn cleanup(path: &std::path::Path) {
 }
 
 #[test]
-fn read_prompt_file_empty_returns_empty_string() {
-    let path = temp_prompt_file("empty", b"");
-    let result = read_prompt_file(&path).unwrap();
-    assert_eq!(result, "");
-    cleanup(&path);
-}
-
-#[test]
-fn read_prompt_file_whitespace_only_returns_empty_string() {
-    let path = temp_prompt_file("ws", b"  \n\t  ");
-    let result = read_prompt_file(&path).unwrap();
-    assert_eq!(result, "");
-    cleanup(&path);
+fn read_prompt_file_blank_returns_empty_string() {
+    for (case, content) in [("empty", &b""[..]), ("ws", b"  \n\t  ")] {
+        let path = temp_prompt_file(case, content);
+        let result = read_prompt_file(&path).unwrap();
+        assert_eq!(result, "", "{case}");
+        cleanup(&path);
+    }
 }
 
 #[test]

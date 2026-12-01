@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import (
     ConfigDict,
@@ -13,8 +13,12 @@ from pydantic import (
 )
 
 from vibe.app_server._model import ProtocolModel
+from vibe.setup.auth._auth_mechanism import AuthMechanism
 from vibe.utils import AgentEntrypoint
 from vibe.utils.terminal import TerminalEmulator
+
+if TYPE_CHECKING:
+    from vibe.core.plugins.unsupported import UnsupportedPart
 
 
 class ClientInfo(ProtocolModel):
@@ -115,10 +119,13 @@ class ClientCapabilities(ProtocolModel):
     callback_kinds: list[CallbackKind] = Field(default_factory=list)
     client_tools: list[ClientToolCapability] = Field(default_factory=list)
     session_spawn: bool = False
+    # Offer the session tools that reach other sessions, which the server
+    # answers itself; the four after it offer one more tool each.
     session_peers: bool = False
     session_peer_restore: bool = False
     session_peer_rename: bool = False
     session_peer_mark_seen: bool = False
+    session_peer_pin: bool = False
     agent_worktrees: bool = False
     # The client follows a session's `/project` patch, so the agent may move it.
     agent_projects: bool = False
@@ -131,9 +138,20 @@ class ClientCapabilities(ProtocolModel):
     client_tool_definitions: list[ClientToolDefinitionParams] = Field(
         default_factory=list
     )
+    # The client renders the MCP Apps of local MCP servers (DSK-2287), so a
+    # plugin's are not reported to it, or to its sessions' model, as unsupported.
+    mcp_server_apps: bool = False
     # The server carries on, by itself, the turns this connection's owner
     # (``initialize.account``) left mid-flight in an earlier process.
     resume_left_turns: bool = False
+    # Told ``session/states/changed`` when the status or the open callbacks
+    # of one of its owner's sessions change.
+    session_states: bool = False
+    idle_session_release: bool = False
+
+    def supported_plugin_parts(self) -> frozenset[UnsupportedPart]:
+        """The plugin parts this client runs: never reported unsupported to it."""
+        return frozenset({"mcp_app"}) if self.mcp_server_apps else frozenset()
 
 
 class ClientAccount(ProtocolModel):
@@ -206,6 +224,9 @@ class ClientToolTerminalOutputResponse(ProtocolModel):
     truncated: bool
 
 
+type CliAuthMechanism = AuthMechanism
+
+
 class InitializeResponse(ProtocolModel):
     server_info: ServerInfo
     process_id: int | None = None
@@ -213,6 +234,12 @@ class InitializeResponse(ProtocolModel):
     # sends `platformCredentials/invalidated` only when this is true, or once
     # the server asked it for a credential; older servers omit it.
     platform_credentials: bool = False
+    # The first-party Mistral auth mechanism bound to this CLI connection
+    # (`api_key` or `oidc`). Omitted for Desktop / non-CLI connections and by
+    # older servers.
+    cli_auth_mechanism: CliAuthMechanism | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class PlatformCredentialsResolveParams(ProtocolModel):

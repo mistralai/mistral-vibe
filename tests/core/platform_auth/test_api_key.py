@@ -160,3 +160,136 @@ def test_snapshot_repr_and_mutability_do_not_expose_the_key() -> None:
     assert "secret" not in repr(snapshot)
     with pytest.raises(TypeError):
         snapshot.headers["Authorization"] = "replacement"  # type: ignore[index]
+
+
+@pytest.mark.asyncio
+async def test_legacy_oidc_marker_rejection_never_falls_back_to_api_key_or_loops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When ``ApiKeyPlatformCredentialProvider`` resolves the CLI OIDC marker,
+    a 401 rejection withholds that OIDC revision cleanly and never falls back
+    to an API key or enters a refresh loop.
+    """
+    from unittest.mock import AsyncMock
+
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        write_persisted_auth_mechanism,
+    )
+    from vibe.setup.auth._oidc_config import OidcError
+    from vibe.utils.oidc_marker import OIDC_API_KEY
+
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setenv("MISTRAL_API_KEY", "ambient-api-key-must-not-be-used")
+    monkeypatch.setattr(
+        "vibe.setup.auth._oidc_runtime.stored_oidc_credential", lambda: OIDC_API_KEY
+    )
+    monkeypatch.setattr(
+        "vibe.setup.auth._oidc_runtime.stored_oidc_cache_key", lambda: None
+    )
+    headers_mock = AsyncMock(
+        return_value={
+            "Authorization": "Bearer oidc-id-token",
+            "x-external-organization-id": "org-1",
+        }
+    )
+    monkeypatch.setattr("vibe.setup.auth._oidc_runtime.oidc_headers", headers_mock)
+
+    provider = ApiKeyPlatformCredentialProvider("MISTRAL_API_KEY")
+    initial = await provider.resolve(_target())
+    assert isinstance(initial, PlatformCredentialSnapshot)
+    assert initial.kind == "oidc_id_token"
+
+    rejected = await provider.reject(
+        _target(), observed=initial.identity, reason="http_unauthorized"
+    )
+    assert rejected == PlatformCredentialRequired(
+        reason="rejected", observed_revision=initial.revision
+    )
+    # Resolving again while the same OIDC token is active stays withheld.
+    assert await provider.resolve(_target()) == rejected
+
+    # If OIDC resolution now fails with OidcError, it asks to reauthenticate
+    # rather than falling back to an API key.
+    headers_mock.side_effect = OidcError("session expired")
+    assert await provider.resolve(_target()) == PlatformCredentialRequired(
+        reason="reauthentication_required"
+    )
+
+
+@pytest.mark.asyncio
+async def test_credential_request_post_does_not_replay_on_401_and_ignores_403_and_timeout() -> (
+    None
+):
+    """``credential_request`` reports 401 without replaying a POST, and leaves
+    credentials untouched on 403, network error, and timeout.
+    """
+    from unittest.mock import AsyncMock
+
+    import httpx2
+
+    from vibe.core.platform_auth import PlatformCredentialProvider
+    from vibe.core.platform_auth._mistral import credential_request
+
+    snapshot = PlatformCredentialSnapshot(
+        kind="oidc_id_token",
+        headers={"Authorization": "Bearer id-token"},
+        cache_namespace="oidc_id_token:cli",
+        revision="rev-1",
+    )
+    credentials = AsyncMock(spec=PlatformCredentialProvider)
+    credentials.resolve.return_value = snapshot
+    credentials.reject.return_value = PlatformCredentialSnapshot(
+        kind="oidc_id_token",
+        headers={"Authorization": "Bearer refreshed-token"},
+        cache_namespace="oidc_id_token:cli",
+        revision="rev-2",
+    )
+
+    calls: list[str] = []
+
+    def handler_401(request: httpx2.Request) -> httpx2.Response:
+        calls.append(request.headers["Authorization"])
+        return httpx2.Response(401)
+
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(handler_401)
+    ) as client:
+        response = await credential_request(
+            credentials,
+            "POST",
+            "https://api.mistral.ai/v1/datalake/events",
+            client=client,
+            json={"event": "test"},
+        )
+    assert response.status_code == 401
+    assert calls == ["Bearer id-token"]
+    credentials.reject.assert_awaited_once()
+
+    credentials.reject.reset_mock()
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(lambda _r: httpx2.Response(403))
+    ) as client:
+        response = await credential_request(
+            credentials,
+            "POST",
+            "https://api.mistral.ai/v1/datalake/events",
+            client=client,
+        )
+    assert response.status_code == 403
+    credentials.reject.assert_not_awaited()
+
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(
+            lambda _r: (_ for _ in ()).throw(httpx2.ReadTimeout("timeout"))
+        )
+    ) as client:
+        with pytest.raises(httpx2.ReadTimeout):
+            await credential_request(
+                credentials,
+                "POST",
+                "https://api.mistral.ai/v1/datalake/events",
+                client=client,
+            )
+    credentials.reject.assert_not_awaited()

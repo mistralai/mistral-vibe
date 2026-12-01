@@ -27,7 +27,11 @@ from mistralai_vibe_local_harness.protocol import (
     RustTokenUsage,
     RustToolGroupDefinition,
 )
+from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+    ToolDefinition,
+)
 from mistralai_vibe_local_harness.session_api.app_server.session.transport import (
+    SessionTurnConflictError,
     UnsupportedSessionProcedureError,
 )
 from mistralai_vibe_local_harness.session_protocol import (
@@ -47,6 +51,10 @@ from mistralai_vibe_local_harness.vibe._runtime_config import (
     LocalRuntimeAdapterConfig,
     SessionConfig,
 )
+from mistralai_vibe_local_harness.vibe._session_api_state import SessionApiView
+from mistralai_vibe_local_harness.vibe._session_api_transport import (
+    LocalSessionApiTransport,
+)
 from tests.app_server._session_api_harness import use_model_calling_one_tool
 from vibe.app_server._session_api_commands import SessionApiCommands
 from vibe.app_server.models import TextContentBlock
@@ -57,6 +65,11 @@ from vibe.app_server.protocol import (
 )
 
 USAGE = RustTokenUsage(input_tokens=10, output_tokens=5, total_tokens=15)
+
+
+def _view(commands: SessionApiCommands) -> SessionApiView:
+    assert isinstance(commands.transport, LocalSessionApiTransport)
+    return commands.transport.view
 
 
 def _start(session_id: str, text: str) -> TurnStartParams:
@@ -146,7 +159,7 @@ async def test_a_model_switch_goes_through_config_write_with_its_limits(
     )
 
     # Assert
-    view = commands.transport.view
+    view = _view(commands)
     assert view.agent_config is not None
     written = cast(dict[str, Any], view.agent_config["completion"])
     assert written["model"] == "small-model"
@@ -189,11 +202,57 @@ async def test_a_classifier_pricing_change_is_not_part_of_a_model_switch(
     )
 
     # Assert
-    view = commands.transport.view
+    view = _view(commands)
     assert view.agent_config is None
     assert session.adapter_config is not None
     assert session.adapter_config.active_model.model == "small-model"
     assert session.adapter_config.classifier_pricing == changed_pricing
+    await commands.close()
+    await host.shutdown()
+
+
+class _Policy:
+    """A Smart Approve policy: each derivation builds a new one."""
+
+    async def decide(self, call: Any, rules: Any, facts: Any) -> Any:
+        raise AssertionError("not decided in this test")
+
+    async def settled(self, call: Any, settlement: Any) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_a_model_switch_with_a_rebuilt_smart_approve_policy_goes_through_config_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A resident session decided by one Smart Approve policy.
+    *Do*: Apply a model switch that carries the policy its new derivation built.
+    *Assert*: The switch goes through ``config/write`` and nothing else: the
+        running policy reads the adopted classifier route from the context.
+    """
+    # Prepare
+    running = _Policy()
+    host, session, commands, _provider = await _session_on_a_large_model(
+        tmp_path, monkeypatch, tool_policy=running
+    )
+    core, local = session.core_config, session.adapter_config
+    assert core is not None
+    assert local is not None
+    small = _route("small-model", 65_536, 32_768)
+    switched = _switch(core, local, small, 65_536)
+    rebuilt = _Policy()
+
+    # Do
+    await commands.apply_config(
+        replace(switched, local=replace(switched.local, tool_policy=rebuilt))
+    )
+
+    # Assert
+    view = _view(commands)
+    assert view.agent_config is not None
+    assert view.agent_config["completion"]["model"] == "small-model"  # type: ignore[index]
+    assert session.adapter_config is not None
+    assert session.adapter_config.tool_policy is running
     await commands.close()
     await host.shutdown()
 
@@ -232,11 +291,53 @@ async def test_a_priced_model_switch_under_a_price_budget_keeps_the_new_price(
     await commands.apply_config(_switch(core, local, small, 65_536))
 
     # Assert
-    assert (commands.transport.view.agent_config is not None) is through_config_write
+    assert (_view(commands).agent_config is not None) is through_config_write
     assert session.adapter_config is not None
     assert session.adapter_config.active_model.model == "small-model"
     if not through_config_write:
         assert session.adapter_config.active_model.pricing == small_price
+    await commands.close()
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_tools_write_while_a_turn_runs_is_refused_as_a_turn_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A Session on the Session API path whose Turn runs, its model
+        call held, as when a reopened Session's Turn waits on an approval.
+    *Do*: Write the app server's tools.
+    *Assert*: The write is refused with the Session API's Turn conflict, which
+        the tool bridge waits out to write between Turns.
+    """
+    # Prepare
+    called = asyncio.Event()
+    release = asyncio.Event()
+
+    async def held(*_args: Any, **_kwargs: Any) -> Any:
+        called.set()
+        await release.wait()
+        raise RuntimeError("released")
+
+    monkeypatch.setattr(_local_actions, "execute_completion", held)
+    host = UnifiedHarnessSessionBackendHost(tmp_path)
+    host.configure_runtime(
+        _core_config("runtime-template"),
+        LocalRuntimeAdapterConfig.at(cwd=tmp_path, session_api=True),
+    )
+    session = await host.start(SessionStartParams(history_limit=50))
+    commands = SessionApiCommands.local(session)
+    await commands.start_turn(_start(session.session_id, "Wait"))
+    await asyncio.wait_for(called.wait(), timeout=5)
+
+    # Do
+    with pytest.raises(SessionTurnConflictError):
+        await commands.write_tools([
+            ToolDefinition(namespace="vibe", name="todo", model_access="direct")
+        ])
+
+    # Assert
+    release.set()
     await commands.close()
     await host.shutdown()
 
@@ -368,6 +469,54 @@ async def _turn(commands: SessionApiCommands, session: Any, text: str) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_model_switch_during_a_turn_is_refused_as_a_turn_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A session on a large model whose second Turn waits on its model.
+    *Do*: Apply a model switch, which goes through ``config/write``.
+    *Assert*: It is refused with ``SessionTurnConflictError``, which the
+        adapter's deferred configuration parks until the Turn ends.
+    """
+    # Prepare
+    host, session, commands, _provider = await _session_on_a_large_model(
+        tmp_path, monkeypatch
+    )
+    asked = asyncio.Event()
+    release = asyncio.Event()
+
+    async def held(action: Any, *_args: Any, **_kwargs: Any) -> Any:
+        asked.set()
+        await release.wait()
+        return RustCompletionSucceededEvent(
+            action_id=action.action_id,
+            result=RustCompletionResult(
+                parts=[RustTextContentBlock(text="done")],
+                finish_reason="stop",
+                usage=USAGE,
+            ),
+        )
+
+    monkeypatch.setattr(_local_actions, "execute_completion", held)
+    await commands.start_turn(_start(session.session_id, "second"))
+    await asyncio.wait_for(asked.wait(), timeout=10)
+    core, local = session.core_config, session.adapter_config
+    assert core is not None
+    assert local is not None
+
+    # Do
+    try:
+        with pytest.raises(SessionTurnConflictError):
+            await commands.apply_config(
+                _switch(core, local, _route("small-model", 65_536, 32_768), 65_536)
+            )
+    finally:
+        release.set()
+        await session._wait_for_pending_turns()
+        await commands.close()
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_a_switch_back_drops_what_only_the_other_model_set(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -397,7 +546,7 @@ async def test_a_switch_back_drops_what_only_the_other_model_set(
     # Assert
     assert provider.sent[1] == ("small-model", 0.5, None)
     assert provider.sent[-1] == ("large-model", None, None)
-    view = commands.transport.view
+    view = _view(commands)
     assert view.agent_config is not None
     written = cast(dict[str, Any], view.agent_config["completion"])
     assert written["model"] == "large-model"
@@ -484,7 +633,7 @@ async def test_a_model_switch_goes_through_config_write_with_connector_tools_liv
     await commands.apply_config(_switch(derived_core, local, small, 65_536))
 
     # Assert
-    view = commands.transport.view
+    view = _view(commands)
     assert view.agent_config is not None
     assert view.agent_config["completion"]["model"] == "small-model"  # type: ignore[index]
     live = session.core_config
@@ -634,6 +783,7 @@ _KNOWN_LOCAL_FIELDS = frozenset({
     "classifier_model",
     "classifier_pricing",
     "classifier_provider",
+    "client_certificate",
     "command_environment",
     "compaction_max_tokens",
     "compaction_model",
@@ -647,14 +797,17 @@ _KNOWN_LOCAL_FIELDS = frozenset({
     "env",
     "extra_headers",
     "helper_crashes",
+    "idle_starts",
     "malformed_tool_calls_sink",
     "max_tokens",
     "model",
     "model_request_sink",
     "permission_resolver",
+    "tool_policy",
     "process_authority",
     "project_id",
     "provided_tool_mode",
+    "declared_tool_mode",
     "provider",
     "reasoning_field_name",
     "region",
@@ -671,11 +824,9 @@ _KNOWN_LOCAL_FIELDS = frozenset({
     "temperature",
     "thinking",
     "timeout_s",
-    "title_model",
-    "title_prompt",
-    "title_provider",
     "tool_modes",
     "tool_result_images",
+    "wake_idle_on_commands",
     "workspace",
 })
 _KNOWN_CORE_FIELDS = {
@@ -695,6 +846,11 @@ _KNOWN_CORE_FIELDS = {
     }),
     "settings": frozenset({"context", "prompts", "tools", "turn"}),
     "context": frozenset({
+        # Where requests carry the Session's catalogs (`RustCatalogPlacement`,
+        # ADR 0041). The app server never writes it and it does not follow the
+        # model: a model switch keeps it, and a push that changes it goes to
+        # the runtime directly, which is right.
+        "catalogs",
         "compaction",
         "compaction_model_input_modalities",
         "compaction_model_window",
@@ -763,3 +919,151 @@ async def test_rename_through_the_local_transport_is_refused(tmp_path: Path) -> 
     assert snapshot.snapshot.state.session.title is None
     await commands.close()
     await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_interrupt_turn_forwards_reason_and_defaults_to_client_interrupt(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: ``SessionApiCommands`` over a fake transport and
+        ``DirectCommands`` over a fake runtime Session.
+    *Do*: Interrupt a Turn without a reason and with an explicit reason on
+        both command paths.
+    *Assert*: Without a reason, the Session API path sends ``CLIENT_INTERRUPT``
+        and the direct path forwards the params unchanged; with an explicit
+        reason, both paths forward that reason.
+    """
+    # Prepare
+    from vibe.app_server._session_commands import DirectCommands
+    from vibe.app_server._session_projection import CLIENT_INTERRUPT
+    from vibe.app_server.protocol import TurnInterruptParams
+
+    sent_api: list[Any] = []
+
+    class _FakeTransport:
+        async def open(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+        async def request(self, method: str, params: Any, result_type: Any) -> Any:
+            sent_api.append((method, params))
+            return result_type(last_event_id="e1")
+
+    sent_direct: list[object] = []
+
+    class _FakeSession:
+        session_id = "s1"
+
+        async def interrupt_turn(self, params: object) -> object:
+            sent_direct.append(params)
+            return type(
+                "_Reply",
+                (),
+                {
+                    "response": {"accepted": True, "last_event_id": 1},
+                    "after_response": None,
+                    "on_response_abandoned": None,
+                },
+            )()
+
+    params = TurnInterruptParams(session_id="s1", expected_turn_id="t1")
+    api_commands = SessionApiCommands(
+        _FakeSession(),  # type: ignore[arg-type]
+        transport=_FakeTransport(),  # type: ignore[arg-type]
+    )
+    direct_commands = DirectCommands(_FakeSession())  # type: ignore[arg-type]
+
+    # Do
+    await api_commands.interrupt_turn(params)
+    await api_commands.interrupt_turn(params, reason="approval rejected")
+    await direct_commands.interrupt_turn(params)
+    await direct_commands.interrupt_turn(params, reason="approval rejected")
+
+    # Assert
+    assert [p.reason for _, p in sent_api] == [CLIENT_INTERRUPT, "approval rejected"]
+    assert sent_direct[0] is params
+    assert (
+        sent_direct[1].session_id,  # type: ignore[attr-defined]
+        sent_direct[1].expected_turn_id,  # type: ignore[attr-defined]
+        sent_direct[1].reason,  # type: ignore[attr-defined]
+    ) == ("s1", "t1", "approval rejected")
+
+
+def test_a_question_answer_is_the_tool_result_the_direct_path_gives() -> None:
+    """*Prepare*: A client's answer to a question.
+    *Do*: Build the tool result it answers the question's callback with.
+    *Assert*: The answer is the structured output, and its JSON the text.
+    """
+    # Prepare
+    from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+        TextContentBlock as ApiTextContentBlock,
+    )
+    from vibe.app_server._session_api_commands import question_answer
+    from vibe.app_server.protocol import CallbackResult
+
+    answer = {
+        "answers": [{"question": "Ship?", "answer": "Yes", "isOther": False}],
+        "cancelled": False,
+    }
+    result = CallbackResult(
+        callback_id="user-input-call-1", output={"type": "user_input", "result": answer}
+    )
+
+    # Do
+    api_result = question_answer("api-callback-1", result)
+
+    # Assert
+    assert api_result.callback_id == "api-callback-1"
+    assert api_result.output == answer
+    [block] = api_result.content or []
+    assert isinstance(block, ApiTextContentBlock)
+    assert json.loads(block.text) == api_result.output
+    assert api_result.error is None
+
+
+def test_a_question_answer_without_its_result_is_refused() -> None:
+    """*Prepare*: An answer that is not a ``user_input`` answer.
+    *Do*: Build its tool result.
+    *Assert*: It is refused rather than sent to the model as nothing.
+    """
+    # Prepare
+    from pydantic import ValidationError
+
+    from vibe.app_server._session_api_commands import question_answer
+    from vibe.app_server.protocol import CallbackResult
+
+    result = CallbackResult(callback_id="user-input-call-1", output={"answers": []})
+
+    # Do / Assert
+    with pytest.raises(ValidationError):
+        question_answer("api-callback-1", result)
+
+
+def test_a_refused_question_fails_its_call_with_a_fixed_code() -> None:
+    """*Prepare*: A client's refusal of a question, with a code of its own.
+    *Do*: Build the tool result.
+    *Assert*: The call fails with the direct path's code and the client's message.
+    """
+    # Prepare
+    from vibe.app_server._session_api_commands import (
+        QUESTION_DELIVERY_FAILED,
+        question_answer,
+    )
+    from vibe.app_server.protocol import CallbackResult, CallbackResultError
+
+    result = CallbackResult(
+        callback_id="user-input-call-1",
+        error=CallbackResultError(code="client_code", message="Cannot show it"),
+    )
+
+    # Do
+    api_result = question_answer("api-callback-1", result)
+
+    # Assert
+    assert api_result.error is not None
+    assert (api_result.error.code, api_result.error.message) == (
+        QUESTION_DELIVERY_FAILED,
+        "Cannot show it",
+    )

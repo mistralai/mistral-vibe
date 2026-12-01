@@ -4,19 +4,21 @@ import argparse
 import asyncio
 from collections.abc import Sequence
 from contextlib import ExitStack
+import logging
 from pathlib import Path
 import sys
+import time
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from vibe.app_server._agent_socket import AgentSocketMount
-    from vibe.app_server._process_services import ProcessServices
-    from vibe.app_server.multiplex import ChannelOpen, ChannelServer
     from vibe.app_server.transport import (
         BinaryLineReader,
         BinaryLineWriter,
         JsonRpcTransport,
     )
+
+logger = logging.getLogger(__name__)
 
 
 async def serve_stdio(
@@ -27,9 +29,13 @@ async def serve_stdio(
     additional_builtin_plugin_roots: Sequence[Path] = (),
     agent_socket: AgentSocketMount | None = None,
     end_on_sigterm: bool = False,
+    tune_gc: bool = False,
+    startup_started_at: float | None = None,
 ) -> None:
     """``end_on_sigterm``: SIGTERM ends the input as its end does; the process
-    exits once serving has wound down. For the process's own server only.
+    exits once serving has wound down. ``tune_gc``: freeze the loaded modules
+    out of garbage collection and collect less often. Both for the process's
+    own server only.
     """
     from vibe.app_server.transport import StdioJsonRpcTransport
 
@@ -48,6 +54,8 @@ async def serve_stdio(
             multiplex=multiplex,
             additional_builtin_plugin_roots=additional_builtin_plugin_roots,
             agent_socket=agent_socket,
+            tune_gc=tune_gc,
+            startup_started_at=startup_started_at,
         )
 
 
@@ -57,16 +65,35 @@ async def _serve(
     multiplex: bool,
     additional_builtin_plugin_roots: Sequence[Path],
     agent_socket: AgentSocketMount | None,
+    tune_gc: bool,
+    startup_started_at: float | None = None,
 ) -> None:
-    from vibe.app_server._process_services import ProcessServices
-    from vibe.app_server._worktree_housekeeping import has_managed_worktrees
+    from vibe.app_server._process_services import ProcessServices, StartupTiming
+    from vibe.app_server._serving import serve_with
 
-    services = ProcessServices.create()
+    if tune_gc:
+        from vibe.app_server._gc_tuning import tune_gc_for_serving
+
+        # Once what serving imports is loaded, and before any service exists,
+        # so the freeze keeps little but modules.
+        tune_gc_for_serving()
+
+    startup_timing = (
+        None
+        if startup_started_at is None
+        else StartupTiming(
+            startup_started_at,
+            "agent_socket"
+            if agent_socket is not None
+            else "multiplex"
+            if multiplex
+            else "stdio",
+        )
+    )
+    services = ProcessServices.create(startup_timing=startup_timing)
     try:
-        # Finish reaps left by earlier processes, in the background.
-        if await asyncio.to_thread(has_managed_worktrees):
-            services.worktrees.sweep()
-        await _serve_with(
+        services.worktrees.schedule_startup_sweep()
+        await serve_with(
             transport,
             services,
             multiplex=multiplex,
@@ -75,107 +102,6 @@ async def _serve(
         )
     finally:
         await services.close()
-
-
-async def _serve_with(
-    transport: JsonRpcTransport,
-    services: ProcessServices,
-    *,
-    multiplex: bool,
-    additional_builtin_plugin_roots: Sequence[Path],
-    agent_socket: AgentSocketMount | None,
-) -> None:
-    from vibe.app_server._connection_protocol import InitializeParams
-    from vibe.app_server._left_turns import (
-        close_left_turns_first,
-        list_on_own_channel,
-        resume_on_own_channel,
-    )
-    from vibe.app_server._runtime import HarnessProcess, create_harness_server
-    from vibe.app_server.multiplex import serve_multiplexed
-    from vibe.core.config.harness_files import HarnessFilesManager
-    from vibe.core.trusted_folders import trusted_folders_manager
-
-    if multiplex:
-
-        async def create_channel(
-            channel: JsonRpcTransport,
-            options: ChannelOpen | None,
-            left_turn_session: str | None = None,
-        ) -> ChannelServer:
-            if options is not None:
-                from vibe.app_server._run_channel import RunChannelServer
-
-                return RunChannelServer(
-                    channel,
-                    options,
-                    services=services,
-                    additional_builtin_plugin_roots=additional_builtin_plugin_roots,
-                )
-            harness_files = HarnessFilesManager(
-                sources=("user", "project"),
-                trust_store=trusted_folders_manager.for_session(),
-            )
-            process = HarnessProcess(
-                harness_files,
-                services=services,
-                additional_builtin_plugin_roots=additional_builtin_plugin_roots,
-            )
-            process.start_connector_warm_up()
-            return await create_harness_server(
-                channel,
-                transport_kind="stdio",
-                process=process,
-                open_sessions=services.open_sessions,
-                left_turns=services.left_turns,
-                open_left_turn_channel=open_left_turn_channel,
-                list_on_own_channel=list_left_on_own_channel,
-                left_turn_session=left_turn_session,
-            )
-
-        async def serve_own_channel(channel: JsonRpcTransport, session_id: str) -> None:
-            server = await create_channel(channel, None, session_id)
-            await server.serve()
-
-        async def serve_listing_channel(channel: JsonRpcTransport) -> None:
-            server = await create_channel(channel, None)
-            await server.serve()
-
-        async def list_left_on_own_channel(params: InitializeParams) -> list[str]:
-            return await list_on_own_channel(serve_listing_channel, params)
-
-        async def open_left_turn_channel(
-            params: InitializeParams, session_id: str, interrupt: bool
-        ) -> None:
-            await resume_on_own_channel(
-                serve_own_channel, params, session_id, interrupt
-            )
-
-        try:
-            await serve_multiplexed(transport, create_channel)
-        finally:
-            await close_left_turns_first(services.left_turns, services.open_sessions)
-        return
-    if agent_socket is None:
-        process = HarnessProcess(
-            services=services,
-            additional_builtin_plugin_roots=additional_builtin_plugin_roots,
-        )
-        process.start_connector_warm_up()
-        harness = await create_harness_server(
-            transport, transport_kind="stdio", process=process
-        )
-    else:
-        harness = await create_harness_server(
-            transport,
-            transport_kind="stdio",
-            process=HarnessProcess(
-                services=services,
-                additional_builtin_plugin_roots=additional_builtin_plugin_roots,
-                agent_socket=agent_socket,
-            ),
-        )
-    await harness.serve()
 
 
 def parse_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -203,7 +129,21 @@ def parse_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "ones shipped inside the package. May be given more than once."
         ),
     )
+    parser.add_argument(
+        "--cli-plugins",
+        action="store_true",
+        help="Also load the built-in plugins of the Vibe CLI, which passes it.",
+    )
     return parser.parse_args(argv)
+
+
+def _builtin_plugin_roots(args: argparse.Namespace) -> list[Path]:
+    """The extra built-in plugin roots ``args`` asks for, CLI ones first."""
+    if not args.cli_plugins:
+        return list(args.additional_builtin_plugin_roots)
+    from vibe.app_server._plugins import packaged_cli_plugin_root
+
+    return [packaged_cli_plugin_root(), *args.additional_builtin_plugin_roots]
 
 
 _PROCESS_TITLE = "vibe-app-server"
@@ -221,6 +161,7 @@ def _set_process_title() -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
+    started_at = time.monotonic()
     args = parse_arguments(argv)
     from vibe.core.paths import bootstrap_vibe_home
 
@@ -262,9 +203,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         asyncio.run(
             serve_stdio(
                 multiplex=args.multiplex,
-                additional_builtin_plugin_roots=args.additional_builtin_plugin_roots,
+                additional_builtin_plugin_roots=_builtin_plugin_roots(args),
                 agent_socket=agent_socket,
                 end_on_sigterm=True,
+                tune_gc=True,
+                startup_started_at=started_at,
             )
         )
     except ExperimentalHarnessUnavailableError as e:

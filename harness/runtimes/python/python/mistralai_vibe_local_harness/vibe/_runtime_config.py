@@ -3,9 +3,12 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from mistralai_vibe_local_harness.protocol import (
+    RustEnabledAgentTools,
+    RustEnabledBackgroundProcesses,
+    RustEnabledRuntimeToolFeature,
     RustHarnessConfig,
     RustMessage,
     RustRuntimeBuiltinToolName,
@@ -26,6 +29,8 @@ from mistralai_vibe_local_harness.vibe._sandbox import (
     SandboxAdapter,
     sandbox_path,
 )
+from mistralai_vibe_local_harness.vibe._ssl import ClientCertificate
+from mistralai_vibe_local_harness.vibe._tool_policy import ToolPolicy
 from mistralai_vibe_local_harness.vibe.completion_profile import (
     FIRST_OUTPUT_WAIT_SECONDS,
     REASONING_OFF,
@@ -39,6 +44,11 @@ from mistralai_vibe_local_harness.vibe.completion_profile import (
     request_reasoning,
 )
 
+if TYPE_CHECKING:
+    from mistralai_vibe_local_harness.session_api.app_server.session.models.configuration import (
+        ExperimentalIdleStarts,
+    )
+
 # Off, a standard level, or a level of the model's own: sent as written.
 type ThinkingLevel = ReasoningSetting
 
@@ -46,11 +56,11 @@ type ThinkingLevel = ReasoningSetting
 # other three are frozen decisions.
 type ToolApprovalMode = Literal["allow", "ask", "deny", "classify"]
 
-# ``classify`` and ``title`` name Runtime-issued completions outside Core's LLM
-# call actions (those stay ``agent`` or ``compaction``): the smart-approve risk
-# classifier's gate call and the background session title. They ride the same
-# host seams so a Host attributes and counts them like any other completion.
-type CompletionPurpose = Literal["agent", "compaction", "classify", "title"]
+# ``classify`` names the smart-approve risk classifier's gate call, a
+# Runtime-issued completion outside Core's LLM call actions (those stay
+# ``agent`` or ``compaction``). It rides the same host seams so a Host
+# attributes and counts it like any other completion.
+type CompletionPurpose = Literal["agent", "compaction", "classify"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +72,19 @@ class ProviderRetry:
 
 
 type ProviderRetryObserver = Callable[[ProviderRetry | None], Awaitable[None]]
+
+
+class ProviderRetrySink(Protocol):
+    """Reports one model call's retry: the Turn, the call (its action ID), and
+    the retry, or None once that call's retry ended.
+
+    The arguments are keyword-only: the Turn and call IDs are both strings, and
+    a swap would show the retry under the wrong call.
+    """
+
+    async def __call__(
+        self, *, turn_id: str, call_id: str, retry: ProviderRetry | None
+    ) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,7 +278,7 @@ def output_room(context_window: int, compaction_threshold: int) -> int | None:
 class LocalProviderRoute:
     """A provider destination for a completion: where to send it and how to auth.
 
-    Lets a background utility completion (e.g. title generation) target a
+    Lets a utility completion (e.g. the smart-approve classifier) target a
     provider other than the session's active one — for example the cheap fast
     Mistral model while the coding session runs on Anthropic — without threading
     a second config through the completion adapters. The adapters still take one
@@ -329,13 +352,13 @@ class LocalRuntimeAdapterPorts:
     """Host-owned callbacks and live providers that must be rebound on fork."""
 
     credentials: ProviderCredentialProvider
-    title_provider: LocalProviderRoute | None
     classifier_provider: LocalProviderRoute | None
     affinity_id: AffinityIdSource | None
     completion_metadata: CompletionMetadataSource | None
     permission_resolver: PermissionResolver | None
     correlation_id_sink: CorrelationIdSink | None
     request_sent_sink: RequestSentSink | None
+    tool_policy: ToolPolicy | None = None
     malformed_tool_calls_sink: MalformedToolCallsSink | None = None
     model_request_sink: ModelRequestSink | None = None
     sandbox: SandboxAdapter | None = None
@@ -351,7 +374,8 @@ class LocalRuntimeAdapterConfig:
     # "generic" (OpenAI-compatible / anthropic / openai-responses / vertex).
     backend: str = "mistral"
     # For the generic backend, the wire format of the endpoint. One of
-    # "openai", "reasoning", "anthropic", "openai-responses", "vertex-anthropic".
+    # "openai", "reasoning", "anthropic", "openai-responses", "vertex-anthropic",
+    # "bedrock-anthropic".
     api_style: str = "openai"
     base_url: str = "https://api.mistral.ai/v1"
     # Replaces a frozen ``api_key``: a credential that can expire mid-session
@@ -374,14 +398,6 @@ class LocalRuntimeAdapterConfig:
     # changes, and matched by post_agent hooks. None disables the transcript record.
     active_agent: str | None = None
     compaction_model: LocalModelRoute = field(default_factory=LocalModelRoute)
-    title_model: LocalModelRoute | None = None
-    # System prompt of the title completion; None uses the built-in one.
-    title_prompt: str | None = None
-    # Optional destination for the title completion when it must run on a
-    # different provider than the session's active one (e.g. the fast Mistral
-    # model while the session runs on Anthropic). ``None`` keeps the title on the
-    # session provider, using the fields above.
-    title_provider: LocalProviderRoute | None = None
     # Optional destination for the smart-approve classifier completion. The
     # classifier runs a fast Mistral model regardless of the session's active
     # model, so when the session runs on another provider (e.g. Anthropic) this
@@ -443,6 +459,8 @@ class LocalRuntimeAdapterConfig:
     # Certifi. That store also skips the strict chain checks of Python's
     # default context, which some private CAs fail.
     enable_system_trust_store: bool = False
+    # Presented to a provider that asks for a client certificate (mTLS).
+    client_certificate: ClientCertificate | None = None
     workspace: SessionWorkspace = field(default_factory=SessionWorkspace)
     # The environment of commands run on the host. Commands in a Sandbox
     # Environment run with the sandbox's own environment and never see it.
@@ -461,11 +479,27 @@ class LocalRuntimeAdapterConfig:
     # them all. Per-tool decisions come from ``permission_resolver`` instead, and a
     # Host can override the mode per group via ``configure_provided_tool_executor``.
     provided_tool_mode: ToolApprovalMode = "allow"
+    # The bar of the tools a Session API client declares in ``AgentConfig.tools``.
+    # The Host's own modes never apply to them, since the client chooses the names.
+    # It acts as ``provided_tool_mode`` does: ``ask`` asks the permission resolver,
+    # then the user; ``classify`` gates through the risk classifier after the
+    # resolver's rules; ``bypass_approval`` turns ``ask`` into ``allow``. A host
+    # that serves its own tools as declared ones gives it the mode it registers
+    # them with, so they are approved as when it registers them.
+    declared_tool_mode: ToolApprovalMode = "allow"
     # Subagent admission limits for the session's controller, resolved into
     # ``SubagentLimits`` when the subagent configuration is built. ``None``
     # keeps the Runtime default.
     subagent_max_children: int | None = None
     subagent_max_concurrent_turns: int | None = None
+    # Whether a stop holds the Turns the Session starts on its own; ``None``, off.
+    # ``None`` rather than an all-off default, so a process the Session API does not
+    # serve loads none of its modules.
+    idle_starts: ExperimentalIdleStarts | None = None
+    # Experimental, the Session API's ``builtins.wake_idle_on_commands``: a child's result
+    # starts a Turn in its idle parent, and a background process's end one in the idle root
+    # Session. A CLI child cannot send its parent a message, so no message starts one.
+    wake_idle_on_commands: bool = False
     # Whether the Session API serves this session. Only then does the Runtime
     # record the Session API facts and save them in the Session file.
     session_api: bool = False
@@ -474,6 +508,9 @@ class LocalRuntimeAdapterConfig:
     # name or a provided tool's full route. Under smart approve it runs first, and only
     # its ``ask`` residue is classified.
     permission_resolver: PermissionResolver | None = None
+    # Host-bound decision for ``classify`` calls. When set, it decides each call the
+    # resolver does not deny, in place of the built-in classifier.
+    tool_policy: ToolPolicy | None = None
     correlation_id_sink: CorrelationIdSink | None = None
     request_sent_sink: RequestSentSink | None = None
     malformed_tool_calls_sink: MalformedToolCallsSink | None = None
@@ -597,9 +634,9 @@ class LocalRuntimeAdapterConfig:
         """The ``max_tokens`` one request on ``route`` sends, or None for none.
 
         ``max_tokens`` wins when set, so a caller that pins a short completion
-        (a title, say) keeps its cap whatever the model allows. Otherwise only a
-        format that requires the field sends it: the model's max output, else a
-        fixed fallback.
+        keeps its cap whatever the model allows. Otherwise only a format that
+        requires the field sends it: the model's max output, else a fixed
+        fallback.
         """
         if self.max_tokens is not None:
             return self.max_tokens
@@ -617,11 +654,11 @@ class LocalRuntimeAdapterConfig:
         """Project the Host-owned values that a child Session must receive anew."""
         return LocalRuntimeAdapterPorts(
             credentials=self.credentials,
-            title_provider=self.title_provider,
             classifier_provider=self.classifier_provider,
             affinity_id=self.affinity_id,
             completion_metadata=self.completion_metadata,
             permission_resolver=self.permission_resolver,
+            tool_policy=self.tool_policy,
             correlation_id_sink=self.correlation_id_sink,
             request_sent_sink=self.request_sent_sink,
             malformed_tool_calls_sink=self.malformed_tool_calls_sink,
@@ -639,11 +676,11 @@ class LocalRuntimeAdapterConfig:
             self,
             workspace=workspace,
             credentials=ports.credentials,
-            title_provider=ports.title_provider,
             classifier_provider=ports.classifier_provider,
             affinity_id=ports.affinity_id,
             completion_metadata=ports.completion_metadata,
             permission_resolver=ports.permission_resolver,
+            tool_policy=ports.tool_policy,
             correlation_id_sink=ports.correlation_id_sink,
             request_sent_sink=ports.request_sent_sink,
             malformed_tool_calls_sink=ports.malformed_tool_calls_sink,
@@ -665,8 +702,6 @@ _LOCAL_RUNTIME_ADAPTER_BEHAVIOR_FIELDS = frozenset({
     "active_model_alias",
     "active_agent",
     "compaction_model",
-    "title_model",
-    "title_prompt",
     "classifier_model",
     "classifier_pricing",
     "completion_budget",
@@ -685,6 +720,7 @@ _LOCAL_RUNTIME_ADAPTER_BEHAVIOR_FIELDS = frozenset({
     "retry_max_elapsed_time_s",
     "credential_wait_s",
     "enable_system_trust_store",
+    "client_certificate",
     "env",
     "command_environment",
     "shell",
@@ -692,8 +728,11 @@ _LOCAL_RUNTIME_ADAPTER_BEHAVIOR_FIELDS = frozenset({
     "bypass_approval",
     "tool_modes",
     "provided_tool_mode",
+    "declared_tool_mode",
     "subagent_max_children",
     "subagent_max_concurrent_turns",
+    "idle_starts",
+    "wake_idle_on_commands",
     "session_api",
     "skills",
 })
@@ -718,6 +757,76 @@ class SessionConfig:
 
     core: RustHarnessConfig
     local: LocalRuntimeAdapterConfig
+
+
+def with_idle_start_guidance(
+    config: RustHarnessConfig, adapter: LocalRuntimeAdapterConfig | None, *, root: bool
+) -> RustHarnessConfig:
+    """``config`` telling the model which inputs start its next Turn while it is idle.
+
+    A child's result, and a background process's end for a ``root`` Session, under
+    ``wake_idle_on_commands``: a subagent Session never starts a Turn on its own. Applied wherever a Session's Core takes its
+    settings, as at a restore or a reload.
+    """
+    tools_update: dict[str, object] = {}
+    subagents = _updated_child_result_wakes(config.settings.tools.subagents, adapter)
+    if subagents is not None:
+        tools_update["subagents"] = subagents
+    wakes = root and adapter is not None and adapter.wake_idle_on_commands
+    processes = config.settings.tools.background_processes
+    if isinstance(processes, RustEnabledRuntimeToolFeature) and wakes != (
+        isinstance(processes, RustEnabledBackgroundProcesses)
+        and processes.ends_wake_idle_agent
+    ):
+        # Off, the feature stays the plain one an embedder builds, so the setting reads as
+        # configured.
+        tools_update["background_processes"] = (
+            RustEnabledBackgroundProcesses(ends_wake_idle_agent=True)
+            if wakes
+            else RustEnabledRuntimeToolFeature()
+        )
+    return _with_tools_update(config, tools_update)
+
+
+def with_child_result_wakes(
+    config: RustHarnessConfig, adapter: LocalRuntimeAdapterConfig | None
+) -> RustHarnessConfig:
+    """``config`` telling the model whether a child's result starts its next Turn.
+
+    That is ``wake_idle_on_commands`` of the adapter the Runtime runs under
+    (none starts nothing): Core words the agent tools' guidance after
+    ``children_wake_idle_parent``.
+    """
+    subagents = _updated_child_result_wakes(config.settings.tools.subagents, adapter)
+    if subagents is None:
+        return config
+    return _with_tools_update(config, {"subagents": subagents})
+
+
+def _updated_child_result_wakes(
+    agents: object, adapter: LocalRuntimeAdapterConfig | None
+) -> RustEnabledAgentTools | None:
+    wakes = adapter is not None and adapter.wake_idle_on_commands
+    if (
+        not isinstance(agents, RustEnabledAgentTools)
+        or agents.children_wake_idle_parent == wakes
+    ):
+        return None
+    return agents.model_copy(update={"children_wake_idle_parent": wakes})
+
+
+def _with_tools_update(
+    config: RustHarnessConfig, update: dict[str, object]
+) -> RustHarnessConfig:
+    if not update:
+        return config
+    return config.model_copy(
+        update={
+            "settings": config.settings.model_copy(
+                update={"tools": config.settings.tools.model_copy(update=update)}
+            )
+        }
+    )
 
 
 __all__ = [

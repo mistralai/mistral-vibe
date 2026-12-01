@@ -98,6 +98,8 @@ class OrgConfigReport:
     excluded_agent: str | None = None
     fetch_outcome: AdminConfigApplyResult | None = None
     """Why a start with nothing cached still has no org config."""
+    missing_key: str | None = None
+    """The notice for an active model whose org config provider has no key."""
 
 
 @dataclass(slots=True)

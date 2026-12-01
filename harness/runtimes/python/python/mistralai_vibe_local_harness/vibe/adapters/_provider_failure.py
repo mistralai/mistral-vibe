@@ -46,6 +46,7 @@ def read_provider_failure(error: BaseException) -> ProviderFailure:
         message=_message(error),
         explanation=_provider_explanation(error),
         error_code=_provider_error_code(error),
+        error_type=_provider_error_type(error),
         response=response,
     )
 
@@ -94,6 +95,13 @@ class ProviderFailure:
     Unlike the message, it names the kind of failure whatever the request, so
     error reports can group by it.
     """
+    error_type: str | None
+    """The type the provider put in its error response body, such as
+    ``invalid_request_error``.
+
+    For a refused payment it names what refused it, such as a spent budget or a
+    spending limit, which the message words for a person.
+    """
     response: ProviderErrorResponse | None
     """The provider's error response, or ``None`` when it never answered."""
 
@@ -108,12 +116,15 @@ class ProviderStreamError(RuntimeError):
     """An error the provider reported inside a response stream that had started.
 
     ``status`` is the HTTP status that the provider's error type stands for, when
-    it stands for one.
+    it stands for one. ``body`` is the error event's JSON, when the adapter keeps it.
     """
 
-    def __init__(self, message: str, status: int | None) -> None:
+    def __init__(
+        self, message: str, status: int | None, *, body: str | None = None
+    ) -> None:
         super().__init__(message)
         self.status = status
+        self.body = body
 
 
 class IncompleteProviderStream(RuntimeError):
@@ -358,6 +369,28 @@ def _provider_error_code(error: BaseException) -> str | None:
     return None
 
 
+def _provider_error_type(error: BaseException) -> str | None:
+    """The type a provider put in an error response body.
+
+    The OpenAI-compatible ``error.type`` first, then Mistral's top-level
+    ``type``, then the AWS JSON protocol's ``__type``. A body that nests its
+    error can name the envelope at the top level, as
+    ``{"type": "error", "error": {...}}``.
+    """
+    payload = _error_payload(error)
+    if payload is None:
+        return None
+    nested = payload.get("error")
+    for candidate in (
+        nested.get("type") if isinstance(nested, dict) else None,
+        payload.get("type"),
+        payload.get("__type"),
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return None
+
+
 def _error_payload(error: BaseException) -> dict[str, object] | None:
     body = _response_body(error)
     if body is None:
@@ -370,7 +403,7 @@ def _error_payload(error: BaseException) -> dict[str, object] | None:
 
 
 def _response_body(error: BaseException) -> str | None:
-    if isinstance(error, MistralError):
+    if isinstance(error, MistralError | ProviderStreamError):
         return error.body
     if not isinstance(error, httpx2.HTTPStatusError):
         return None

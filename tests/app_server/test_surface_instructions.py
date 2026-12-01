@@ -24,9 +24,18 @@ _HEADINGS: dict[ClientSurface, str] = {
 }
 
 
-def _prompt(variant: str, surface: ClientSurface) -> tuple[str, str]:
+_DESKTOP_SKILLS = frozenset({"desktop:desktop", "vibe:vibe"})
+
+
+def _prompt(
+    variant: str,
+    surface: ClientSurface,
+    loadable_skills: frozenset[str] = _DESKTOP_SKILLS,
+) -> tuple[str, str]:
     common = build_vibe_code_system_instructions(variant=variant)
-    return common, with_surface_instructions(common, variant=variant, surface=surface)
+    return common, with_surface_instructions(
+        common, variant=variant, surface=surface, loadable_skills=loadable_skills
+    )
 
 
 @pytest.mark.parametrize(
@@ -108,7 +117,7 @@ def test_the_cli_block_adds_no_rule_the_variant_never_had(variant: str) -> None:
     # Assert
     has_response_format = variant in _WITH_RESPONSE_FORMAT
     assert instructions.count("GitHub-flavored markdown in a terminal") == 1
-    assert ("**Response format.** Structure first." in instructions) is (
+    assert ("**Response format.** Default to concise prose." in instructions) is (
         has_response_format
     )
     assert ("- Tree / hierarchy → `├── └──`" in instructions) is has_response_format
@@ -158,9 +167,41 @@ def test_the_desktop_block_says_it_is_the_desktop_app(variant: str) -> None:
     assert "You are running in Vibe Desktop" in block
     assert "not in the Vibe CLI" in block
     assert "answer for the desktop app" in block
-    assert "The `vibe` skill describes the CLI" in block
+    assert "`desktop:desktop` skill" in block
     assert "You are running in Vibe Desktop" not in cli
     assert "You are running in Vibe Desktop" not in neutral
+
+
+@pytest.mark.parametrize(
+    ("loadable_skills", "named", "unnamed"),
+    [
+        (frozenset({"vibe:vibe"}), ["`vibe:vibe`"], ["`desktop:desktop`"]),
+        (frozenset({"desktop:desktop"}), ["`desktop:desktop`"], ["`vibe:vibe`"]),
+        (frozenset(), [], ["`desktop:desktop`", "`vibe:vibe`"]),
+    ],
+)
+def test_the_desktop_block_points_only_to_skills_the_session_can_load(
+    loadable_skills: frozenset[str], named: list[str], unnamed: list[str]
+) -> None:
+    """*Prepare*: A Desktop session that lacks some of the skills the Desktop
+    block names, as The Loop's agent lacks the `desktop` plugin and the
+    `skill` tool.
+    *Do*: Append the Desktop block.
+    *Assert*: It names only the skills the session can load, still says it is
+    the desktop app, and leaves no empty bullet when it names none.
+    """
+    # Do
+    common, instructions = _prompt("cli", "desktop", loadable_skills)
+
+    # Assert
+    block = instructions.removeprefix(f"{common}\n\n")
+    assert "You are running in Vibe Desktop" in block
+    for skill in named:
+        assert f"{skill} skill" in block
+    for skill in unnamed:
+        assert skill not in block
+    assert "\n- \n" not in block
+    assert "\n- If you do not know how the desktop app exposes something" in block
 
 
 @pytest.mark.parametrize("variant", _VARIANTS)
@@ -182,7 +223,9 @@ def test_the_neutral_block_claims_no_terminal_and_no_renderer(variant: str) -> N
     assert "Vibe CLI" not in block
     assert "Vibe Desktop" not in block
     assert "├──" not in block
-    assert ("**Response format.** Structure first." in block) is has_response_format
+    assert (
+        "**Response format.** Default to concise prose." in block
+    ) is has_response_format
     assert ("- Hierarchy → nested list" in block) is has_response_format
 
 

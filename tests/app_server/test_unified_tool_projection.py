@@ -13,7 +13,10 @@ from mistralai_vibe_local_harness.protocol import (
     RustProvidedToolCallAction,
     RustToolSucceededEvent,
 )
+from vibe.app_server import _unified_tool_projection
+from vibe.app_server._provided_tool_executor import provided_tool_executor_factory
 from vibe.app_server._provided_tools import VIBE_TOOL_GROUP, VibeProvidedTools
+from vibe.app_server._session_hosts import NO_SESSION_HOSTS
 from vibe.app_server._unified_scratchpad import SCRATCHPAD_TOOL_NAME
 from vibe.app_server._unified_tool_projection import (
     _parse_grep_invocation,
@@ -1202,6 +1205,45 @@ def test_projects_unified_shell_result_from_structured_transcript() -> None:
         projected.state.output
     ) == ShellEffectOutput(stdout="out", stderr="err", output="outerr", truncated=True)
     assert projected.state.output_text == "outerr"
+
+
+def test_shell_projection_keeps_the_agents_description() -> None:
+    """*Prepare*: A bash effect whose arguments carry the agent's description,
+    and one whose arguments do not.
+    *Do*: Project both.
+    *Assert*: The shell input keeps the description, and has none without it.
+    """
+    # Prepare
+    result = {
+        "structured_content": {
+            "command": "pytest -q",
+            "stdout": "1 passed\n",
+            "stderr": "",
+            "returncode": 0,
+            "was_truncated": False,
+        }
+    }
+    described = _effect(
+        "file_system.bash",
+        {"command": "pytest -q", "description": "Run the unit tests"},
+        result=result,
+    )
+    plain = _effect("file_system.bash", {"command": "pytest -q"}, result=result)
+
+    # Do
+    projected = [project_unified_history_entry(entry) for entry in (described, plain)]
+
+    # Assert
+    inputs = [
+        entry.detail.input
+        for entry in projected
+        if isinstance(entry, PublicEffectEntry)
+        and isinstance(entry.detail, ShellEffectDetail)
+    ]
+    assert [(i.command, i.description) for i in inputs if i is not None] == [
+        ("pytest -q", "Run the unit tests"),
+        ("pytest -q", None),
+    ]
 
 
 def test_shell_projection_preserves_the_auto_approved_note() -> None:
@@ -2473,8 +2515,12 @@ def test_a_scratchpad_result_the_projector_cannot_read_is_left_alone() -> None:
 
 
 def _execute(storage_root: Path, tool_name: str, arguments: JsonObject) -> RustEvent:
-    execute = VibeProvidedTools().executor_factory(
-        storage_root, max_todos=lambda: TodoConfig().max_todos
+    execute = provided_tool_executor_factory(
+        VibeProvidedTools().runner_factory(
+            storage_root,
+            max_todos=lambda: TodoConfig().max_todos,
+            session_hosts=NO_SESSION_HOSTS,
+        )
     )("session-1")
     action = RustProvidedToolCallAction(
         action_id="action-1",
@@ -2764,8 +2810,13 @@ async def test_cron_executor_result_projects_through_the_public_boundary(
     async def resolve_loops(_session_id: str) -> UnifiedScheduledLoops:
         return store
 
-    executor = VibeProvidedTools().executor_factory(
-        tmp_path, max_todos=lambda: 10, scheduled_loops=resolve_loops
+    executor = provided_tool_executor_factory(
+        VibeProvidedTools().runner_factory(
+            tmp_path,
+            max_todos=lambda: 10,
+            scheduled_loops=resolve_loops,
+            session_hosts=NO_SESSION_HOSTS,
+        )
     )("session-1")
     arguments: JsonObject = {
         "action": "schedule",
@@ -3105,6 +3156,27 @@ def test_parse_grep_invocation_recognizes_plain_invocations(
     assert (parsed.pattern, parsed.path) == expected
 
 
+def test_parse_grep_invocation_tokenizes_a_command_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A history projected again tokenizes each shell command only once."""
+    lexers = 0
+    shlex_class = _unified_tool_projection.shlex.shlex
+
+    def counting(*args: object, **kwargs: object) -> object:
+        nonlocal lexers
+        lexers += 1
+        return shlex_class(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(_unified_tool_projection.shlex, "shlex", counting)
+    command = 'grep -rn "tokenized once" src/'
+
+    parsed = [_parse_grep_invocation(command) for _ in range(3)]
+
+    assert lexers <= 1
+    assert parsed[0] == parsed[1] == parsed[2]
+
+
 @pytest.mark.parametrize(
     "command",
     [
@@ -3145,6 +3217,13 @@ def test_parse_grep_invocation_rejects_ambiguous_invocations(command: str) -> No
             "Setting",
             "Set",
             "goal: Write a.txt then check it",
+        ),
+        (
+            "vibe.create_goal",
+            {"objective": "word " * 60},
+            "Setting",
+            "Set",
+            f"goal: {' '.join(['word'] * 60)}",
         ),
         (
             "vibe.update_goal",

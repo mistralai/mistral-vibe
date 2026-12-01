@@ -115,7 +115,10 @@ fn skill_rows_carry_their_origin_and_built_ins_none() {
             .find(|entry| entry.label == label)
             .map(|entry| entry.origin)
     };
-    assert_eq!(origin("/retro"), Some(Some(SkillOrigin::User)));
+    assert_eq!(
+        origin("/retro"),
+        Some(Some(completion::Origin::Skill(SkillOrigin::User)))
+    );
     assert_eq!(origin("/retry"), Some(None));
 }
 
@@ -143,7 +146,7 @@ fn a_shadowed_skill_stays_reachable_as_a_mid_prompt_mention() {
     let retry = app.completion.entries.iter().find(|e| e.label == "/retry");
     assert_eq!(
         retry.map(|entry| entry.origin),
-        Some(Some(SkillOrigin::User))
+        Some(Some(completion::Origin::Skill(SkillOrigin::User)))
     );
 }
 

@@ -5,7 +5,7 @@ use ratatui::Frame;
 
 use super::browser_box::{self, draw_frame};
 use super::theme;
-use super::visual_lines::{merge, text, wrap_indented, VisualLine};
+use super::visual_lines::{text, wrap_indented, VisualLine};
 use crate::app::App;
 use crate::mouse::MouseTarget;
 use crate::trusted_folders::add::Add;
@@ -19,7 +19,7 @@ pub fn lay_out(add: &Add, width: usize) -> Vec<VisualLine> {
     let mut out: Vec<VisualLine> = Vec::new();
     if let Some((tone, line)) = add_text::status(add) {
         out.extend(wrapped(tone, &line, width));
-        out.push(plain(Vec::new()));
+        out.push(VisualLine::plain(&[]));
     }
     for (index, candidate) in add.candidates().iter().enumerate() {
         let highlighted = index == add.candidates.selected();
@@ -30,15 +30,11 @@ pub fn lay_out(add: &Add, width: usize) -> Vec<VisualLine> {
             chars.extend(text(&format!("  {note}"), dim));
         }
         chars.truncate(width);
-        out.push(VisualLine {
-            option: Some(index),
-            highlighted,
-            spans: merge(&chars),
-        });
+        out.push(VisualLine::option(Some(index), highlighted, &chars));
     }
     let details = add_text::details(add);
     if !details.is_empty() {
-        out.push(plain(Vec::new()));
+        out.push(VisualLine::plain(&[]));
     }
     for (tone, line) in details {
         out.extend(wrapped(tone, &line, width));
@@ -53,18 +49,8 @@ fn wrapped(tone: Tone, line: &str, width: usize) -> Vec<VisualLine> {
         Tone::Warning => theme::text(theme::text_warning()),
         Tone::Error => theme::text(theme::text_error()),
     };
-    wrap_indented(line, style, width)
-        .into_iter()
-        .map(plain)
-        .collect()
-}
-
-fn plain(chars: Vec<super::visual_lines::Sc>) -> VisualLine {
-    VisualLine {
-        option: None,
-        highlighted: false,
-        spans: merge(&chars),
-    }
+    let lines = wrap_indented(line, style, width).into_iter();
+    lines.map(|chars| VisualLine::plain(&chars)).collect()
 }
 
 /// Rows a box `width` wide needs around `lines`.

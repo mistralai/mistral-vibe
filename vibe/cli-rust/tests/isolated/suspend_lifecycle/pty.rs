@@ -135,6 +135,8 @@ alias = \"mistral-medium-3.5\"
 pub struct HomePaths {
     pub replay_wrapper: std::path::PathBuf,
     pub requests_log: std::path::PathBuf,
+    /// An editor that stays open until killed.
+    pub editor: std::path::PathBuf,
 }
 
 pub fn setup_home(home: &std::path::Path) -> HomePaths {
@@ -149,8 +151,12 @@ pub fn setup_home(home: &std::path::Path) -> HomePaths {
     )
     .expect("write replay wrapper");
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let editor = home.join("editor.sh");
+    std::fs::write(&editor, "#!/bin/sh\nexec sleep 60\n").expect("write editor");
+    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o700)).expect("chmod");
     HomePaths {
         replay_wrapper: wrapper,
         requests_log: home.join("requests.log"),
+        editor,
     }
 }

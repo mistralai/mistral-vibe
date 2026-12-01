@@ -16,8 +16,10 @@ pub use edit::{replace_selected, save_edit};
 pub use events::{apply_event, QueueEvent, ReplacementOutcome};
 pub use images::merge_edit_images;
 pub use interrupt::{interrupt_on_start, interrupt_pending, take_interrupt_on_start};
+pub use prompt::Prompt;
 pub use requests::{
-    enqueue_prompt, flush_pending, has_removable, pop_last, remove_selected, resume,
+    enqueue_prompt, flush_pending, has_removable, pop_last, remove_selected, requeue, resume,
+    take_held,
 };
 pub use selection::{
     confirm_consumed_edit, edit_selected, end_edit, enter, exit, finish_consumed_edit,
@@ -31,7 +33,6 @@ pub use steering::{
 
 use crate::app::App;
 use crate::clock::UiInstant;
-use crate::server::ImageAttachment;
 
 /// A prompt the server accepted and has not promoted to a turn yet.
 pub struct QueueItem {
@@ -43,8 +44,8 @@ pub struct QueueItem {
     /// User-entry id owned by the single merged server queue item. Later
     /// busy-time prompts keep their own UI id but share this server id.
     pub server_message_id: String,
-    pub text: String,
-    pub images: Vec<ImageAttachment>,
+    /// Its text, images and plugins, marked on every send.
+    pub prompt: Prompt,
     /// Mention stats of the sent revision, reported once the prompt runs.
     pub mentions: Option<serde_json::Value>,
     /// Whether this prompt's current content is part of the server queue item.
@@ -55,6 +56,13 @@ pub struct QueueItem {
     pub revision: u64,
     /// Whether one replace request for this group is in flight.
     pub replacing: bool,
+}
+
+/// A prompt typed while a queue mutation was in flight, sent once it settles.
+pub(crate) struct DeferredPrompt {
+    pub prompt: Prompt,
+    /// Typed on a held queue: sending it releases the queue, like a direct prompt.
+    pub releases: bool,
 }
 
 impl QueueItem {
@@ -80,7 +88,7 @@ pub struct QueueController {
     /// Retry the requested steer after the latest queue contents are accepted.
     pub(crate) steer_after_replace: bool,
     /// One prompt submitted while a queue mutation is in flight, and whether the queue was held then.
-    pub(crate) deferred_prompt: Option<(String, bool)>,
+    pub(crate) deferred_prompt: Option<DeferredPrompt>,
     /// Whether the server holds the queue until the user resumes it.
     pub paused: bool,
     /// When the user interrupted a turn the server had not started yet.

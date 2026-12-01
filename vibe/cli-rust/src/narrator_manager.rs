@@ -9,7 +9,7 @@ use tokio::task::AbortHandle;
 
 use crate::app::App;
 use crate::audio_player::{self, wav, AudioError};
-use crate::credentials::resolve_api_key;
+use crate::credentials::resolve_local_api_key;
 use crate::telemetry::{self, bmap, event};
 use crate::tts::{self, SpeechConfig};
 use crate::turn_summary::{Event, NarratorState};
@@ -146,11 +146,26 @@ async fn speak_summary(
     id: u64,
 ) -> Result<(), AudioError> {
     let env_var = cfg.api_key_env_var.clone();
-    let (available, api_key) = crate::work::spawn_blocking(move || {
-        (audio_player::check_available(), resolve_api_key(&env_var))
-    })
-    .await
-    .map_err(|e| AudioError::backend(e.to_string()))?;
+    let uses_oidc = env_var == "MISTRAL_API_KEY"
+        && crate::credentials::oidc::uses_oidc_for_client(credential_client);
+    let (available, api_key) = if uses_oidc {
+        let available = crate::work::spawn_blocking(audio_player::check_available)
+            .await
+            .map_err(|e| AudioError::backend(e.to_string()))?;
+        (
+            available,
+            Some(crate::credentials::oidc::API_KEY_MARKER.into()),
+        )
+    } else {
+        crate::work::spawn_blocking(move || {
+            (
+                audio_player::check_available(),
+                resolve_local_api_key(&env_var),
+            )
+        })
+        .await
+        .map_err(|e| AudioError::backend(e.to_string()))?
+    };
     available?;
     let metadata = tts::audio_request_metadata(session_id);
     let audio = tts::speak(

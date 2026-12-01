@@ -66,6 +66,7 @@ from vibe.core.platform_auth import PlatformCredentialFactory
 from vibe.core.skills.models import ManifestEntry, SkillScope
 from vibe.core.skills.registry import (
     RegistrySkillsError,
+    SharedSkillCatalog,
     check_new_versions,
     check_updates,
     convert_skill_to_local,
@@ -74,7 +75,6 @@ from vibe.core.skills.registry import (
     has_registry_endpoint,
     import_session_skill,
     import_skill,
-    list_catalog,
     list_skill_versions,
     project_scope_available,
     remove_skill,
@@ -108,6 +108,11 @@ class SkillsHost(Protocol):
     @property
     def credentials(self) -> PlatformCredentialFactory | None:
         """The connection's platform credential the registry calls carry."""
+        ...
+
+    @property
+    def skill_catalog(self) -> SharedSkillCatalog:
+        """The registry listing every session of the process shares."""
         ...
 
     @property
@@ -283,7 +288,9 @@ class SkillsController:
                 authenticated=False,
             )
         try:
-            catalog = await list_catalog(config, credentials=credentials)
+            catalog = await self._host.skill_catalog.list(
+                config, credentials=credentials
+            )
             updates = {
                 u.name: u.latest_version
                 for u in await check_updates(config, roots, credentials=credentials)
@@ -298,7 +305,8 @@ class SkillsController:
                     name=c.name,
                     skill_id=c.skill_id,
                     description=c.description,
-                    latest_version=c.latest_version,
+                    # The shared catalog may lag the fresh update check by its reuse window.
+                    latest_version=max(c.latest_version, updates.get(c.name, 0)),
                     sharing_scope=c.sharing_scope,
                 )
                 for c in catalog

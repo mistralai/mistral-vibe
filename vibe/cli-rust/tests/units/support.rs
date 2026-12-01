@@ -10,13 +10,16 @@ use ratatui::{Frame, Terminal};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use vibe_rs::app::{App, Status};
-use vibe_rs::message_queue::QueueItem;
+use vibe_rs::message_queue::{Prompt, QueueItem};
 use vibe_rs::selection::Region;
 use vibe_rs::server::{
     Client, HistoryEntry, MessageContent, Notification, QuestionChoice, UserQuestion,
 };
 use vibe_rs::sessions_page::Session;
 use vibe_rs::transcript::Transcript;
+
+#[path = "support/wired.rs"]
+pub mod wired;
 
 pub fn stub() -> Arc<Client> {
     Arc::new(Client::stub())
@@ -211,8 +214,7 @@ pub fn queued(id: &str, text: &str) -> QueueItem {
         queue_item_id: Some(format!("q-{id}")),
         message_id: id.into(),
         server_message_id: id.into(),
-        text: text.into(),
-        images: Vec::new(),
+        prompt: Prompt::from(text.to_owned()),
         mentions: None,
         sent: true,
         ever_sent: true,
@@ -225,7 +227,7 @@ pub fn queued_texts(app: &App) -> Vec<&str> {
     app.queue
         .items
         .iter()
-        .map(|item| item.text.as_str())
+        .map(|item| item.prompt.text.as_str())
         .collect()
 }
 
@@ -297,13 +299,9 @@ pub fn session_state(id: &str, history: Vec<Value>) -> vibe_rs::server::PublicSe
 
 /// A completed text message history entry.
 pub fn message(id: &str, role: &str, text: &str) -> Value {
-    json!({
-        "id": id,
-        "type": "message",
-        "role": role,
-        "content": [{"type": "text", "text": text}],
-        "generationStatus": "completed",
-    })
+    crate::common::entries::msg(id, role, text)
+        .completed()
+        .json()
 }
 
 /// An app with a picker open in the box's place (the theme picker).

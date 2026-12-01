@@ -3,11 +3,41 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
+import os
 from types import MappingProxyType
 from typing import Literal, Protocol, runtime_checkable
 from urllib.parse import unquote_to_bytes, urlsplit, urlunsplit
 
 type PlatformCredentialKind = Literal["api_key", "oauth_access_token", "oidc_id_token"]
+type TelemetryAuthMechanism = Literal["oidc", "api_key"]
+type TelemetryAuthMechanismSource = Literal[
+    "explicit", "inferred", "default", "unknown"
+]
+type TelemetryCredentialSource = Literal[
+    "cli_oidc",
+    "desktop_oidc",
+    "os_keyring",
+    "vibe_home_env_file",
+    "process_env",
+    "session",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class AuthTelemetry:
+    """Non-secret authentication metadata attached to telemetry events."""
+
+    auth_mechanism: TelemetryAuthMechanism
+    auth_mechanism_source: TelemetryAuthMechanismSource | None = None
+    credential_source: TelemetryCredentialSource | None = None
+
+
+@runtime_checkable
+class AuthTelemetryProvider(Protocol):
+    """Optional non-secret auth telemetry snapshot on a credential provider."""
+
+    def auth_telemetry(self) -> AuthTelemetry | None: ...
+
 
 # A user token refused again right after a successful refresh. The platform
 # answers the same bare 401 when the client's sign-in is retired (update Vibe)
@@ -15,6 +45,82 @@ type PlatformCredentialKind = Literal["api_key", "oauth_access_token", "oidc_id_
 UNAUTHORIZED_AFTER_REFRESH_MESSAGE = (
     "Vibe couldn't authenticate you. Update Vibe or sign in again."
 )
+
+
+class ConflictingAuthMechanismError(ValueError):
+    """A per-run Mistral API key was supplied while the connection uses OIDC."""
+
+    def __init__(self, env_var: str) -> None:
+        self.env_var = env_var
+        super().__init__(
+            f"Conflicting authentication configuration: per-run credential {env_var} "
+            "cannot be used while OIDC authentication is active. Remove the per-run "
+            "API key or switch authentication setup to API-key mode."
+        )
+
+
+def is_mistral_platform_host(api_base: str) -> bool:
+    """Whether ``api_base`` targets a Mistral-owned host (``*.mistral.ai`` or
+    the configured OIDC audience / first-party web origins such as staging).
+    """
+    from vibe.core.config._self_hosted import _self_hosted_host
+
+    if _self_hosted_host(api_base) is None:
+        return True
+    from vibe.setup.auth._cli_oidc_platform_credentials import destination_allowed
+    from vibe.setup.auth._oidc_config import OidcConfig, OidcError
+
+    try:
+        config = OidcConfig.from_env(require_flag=False)
+    except OidcError:
+        return False
+    return destination_allowed(config, api_base)
+
+
+def has_explicit_shell_api_key(env_var: str) -> bool:
+    """Whether ``env_var`` is explicitly set in the shell environment (excluding
+    values Vibe injected from ``$VIBE_HOME/.env`` or the OS keyring).
+    """
+    if not env_var or not os.environ.get(env_var):
+        return False
+    from vibe.core.config import env_value_origin
+
+    return env_value_origin(env_var) is None
+
+
+def conflicting_oidc_api_key(
+    env_var: str,
+    *,
+    selected: PlatformCredentialProvider,
+    run_keys: Mapping[str, str] | None,
+) -> ConflictingAuthMechanismError | None:
+    """Return ``ConflictingAuthMechanismError`` when a per-run or explicit shell
+    Mistral key conflicts with an OIDC-configured connection, else ``None``.
+
+    Shared by session start (``_runtime.py``) and model credential resolution
+    (``_provider_credentials.py``) so both layers agree on what counts as a
+    conflict:
+    - Any non-API-key (OIDC) connection rejects an explicit per-run
+      ``credentials`` override for the Mistral key.
+    - A CLI OIDC connection (``CliOidcPlatformCredentialProvider`` — never
+      Desktop) also rejects an explicit shell env ``MISTRAL_API_KEY=...``.
+    """
+    from vibe.core.platform_auth._api_key import ApiKeyPlatformCredentialProvider
+
+    if isinstance(selected, ApiKeyPlatformCredentialProvider):
+        return None
+    conflict_env_var = env_var or "MISTRAL_API_KEY"
+    if run_keys and run_keys.get(conflict_env_var):
+        return ConflictingAuthMechanismError(conflict_env_var)
+    from vibe.setup.auth._cli_oidc_platform_credentials import (
+        CliOidcPlatformCredentialProvider,
+    )
+
+    if isinstance(
+        selected, CliOidcPlatformCredentialProvider
+    ) and has_explicit_shell_api_key(conflict_env_var):
+        return ConflictingAuthMechanismError(conflict_env_var)
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +220,39 @@ class PlatformCredentialProvider(Protocol):
     ) -> PlatformCredentialResult: ...
 
 
+@dataclass(frozen=True, slots=True)
+class ResolvedCredentialProvider:
+    """Pin cache lookup and request send to the same resolved credential."""
+
+    target: PlatformCredentialTarget
+    snapshot: PlatformCredentialSnapshot
+    source: PlatformCredentialProvider
+
+    async def resolve(
+        self, target: PlatformCredentialTarget
+    ) -> PlatformCredentialResult:
+        # A request under the pinned URL carries its credential; base URLs end in "/".
+        if target.audience != self.target.audience or not target.base_url.startswith(
+            self.target.base_url
+        ):
+            return PlatformCredentialRequired(reason="invalid")
+        return self.snapshot
+
+    async def reject(
+        self,
+        target: PlatformCredentialTarget,
+        *,
+        observed: PlatformCredentialIdentity,
+        reason: Literal["http_unauthorized"],
+    ) -> PlatformCredentialResult:
+        return await self.source.reject(target, observed=observed, reason=reason)
+
+    def auth_telemetry(self) -> AuthTelemetry | None:
+        if isinstance(self.source, AuthTelemetryProvider):
+            return self.source.auth_telemetry()
+        return None
+
+
 @runtime_checkable
 class CachedPrincipal(Protocol):
     """What a provider knows without network or refresh, for hot paths."""
@@ -170,7 +309,10 @@ def _path_has_ambiguous_segments(raw_path: str | bytes) -> bool:
 
 __all__ = [
     "UNAUTHORIZED_AFTER_REFRESH_MESSAGE",
+    "AuthTelemetry",
+    "AuthTelemetryProvider",
     "CachedPrincipal",
+    "ConflictingAuthMechanismError",
     "PlatformCredentialFactory",
     "PlatformCredentialIdentity",
     "PlatformCredentialKind",
@@ -179,4 +321,10 @@ __all__ = [
     "PlatformCredentialResult",
     "PlatformCredentialSnapshot",
     "PlatformCredentialTarget",
+    "TelemetryAuthMechanism",
+    "TelemetryAuthMechanismSource",
+    "TelemetryCredentialSource",
+    "conflicting_oidc_api_key",
+    "has_explicit_shell_api_key",
+    "is_mistral_platform_host",
 ]

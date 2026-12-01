@@ -1,15 +1,16 @@
 //! `/voice` draft persistence against a scripted app-server.
 
-use std::io::{BufRead, Write};
+use std::io::BufRead;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::common::self_exec::{reply, self_launch};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use vibe_rs::app::App;
 use vibe_rs::commands::CommandEvent;
-use vibe_rs::server::{ChildHandle, Client, Launch};
+use vibe_rs::server::{ChildHandle, Client};
 use vibe_rs::voice_app;
 
 fn serve(reject: bool) {
@@ -45,9 +46,7 @@ fn serve(reject: bool) {
             "test/counts" => counts.clone(),
             _ => json!({}),
         };
-        let reply = json!({"jsonrpc": "2.0", "id": msg["id"], "result": result});
-        println!("{}", serde_json::to_string(&reply).unwrap());
-        std::io::stdout().flush().unwrap();
+        reply(&msg["id"], result);
     }
 }
 
@@ -64,19 +63,7 @@ fn fake_server_rejects_config_writes() {
 }
 
 async fn spawn(server: &str) -> (Arc<Client>, ChildHandle) {
-    let launch = Launch {
-        program: std::env::current_exe()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned(),
-        args: vec![
-            "--ignored".into(),
-            "--exact".into(),
-            test_name!(server),
-            "--nocapture".into(),
-        ],
-        cwd: None,
-    };
+    let launch = self_launch(&test_name!(server));
     let (client, child, _notifications, _crash) = Client::spawn(launch).await.unwrap();
     (Arc::new(client), child)
 }

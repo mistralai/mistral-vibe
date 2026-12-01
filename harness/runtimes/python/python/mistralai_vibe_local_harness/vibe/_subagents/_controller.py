@@ -35,7 +35,11 @@ from mistralai_vibe_local_harness.vibe._observability import (
     record_subagent_notification_lag,
     record_subagent_operation,
 )
-from mistralai_vibe_local_harness.vibe._storage import RuntimeStateV3, sha256_json
+from mistralai_vibe_local_harness.vibe._storage import (
+    ChildStopV1,
+    RuntimeStateV3,
+    sha256_json,
+)
 from mistralai_vibe_local_harness.vibe._subagents._closed_log import (
     ClosedSubagentLog,
     known_child_records,
@@ -110,6 +114,8 @@ from mistralai_vibe_local_harness.vibe._subagents._operations import (
     child_unavailable_failure,
     error_output,
     failure,
+    has_unsettled_child,
+    is_unsettled,
     listed_agent,
     live_child_count,
     request_digest,
@@ -139,7 +145,7 @@ class ParentRuntime(Protocol):
     ) -> None: ...
 
     async def deliver_notification(
-        self, notification: RustHarnessNotification
+        self, notification: RustHarnessNotification, *, caused_by_own_stop: bool
     ) -> object: ...
 
     def configure_subagent_controller(self, controller: SubagentController) -> None: ...
@@ -175,6 +181,7 @@ class ChildMessageResult:
 
 
 _BUSY_CHILD_FAILURES = frozenset({"subagent_busy", "subagent_concurrency_limit"})
+_RECORD_GRACE_SECONDS = 1.0
 
 
 class SubagentController:
@@ -202,6 +209,10 @@ class SubagentController:
         self._turn_admission_lock = asyncio.Lock()
         self._name_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._watchers: dict[tuple[str, int], asyncio.Task[None]] = {}
+        # Watchers currently waiting on ``wait_for_child_generation`` (past
+        # ``_open_current_child``) and watchers already saving a finished Turn.
+        self._awaiting_watchers: set[tuple[str, int]] = set()
+        self._recording_watchers: set[tuple[str, int]] = set()
         self._closing = False
         # Signalled on every commit to the graph, so a waiter re-reads it.
         self._graph_changed = asyncio.Condition()
@@ -756,10 +767,30 @@ class SubagentController:
         if self._closing:
             return True
         subagents = self._runtime.runtime_state.subagents
-        return subagents is None or not any(
-            isinstance(child.state, ReservedChild | RunningChild | DeletingRunningChild)
-            for child in subagents.children.values()
-        )
+        return subagents is None or not has_unsettled_child(subagents)
+
+    async def _watcher_turn_ended(self, key: tuple[str, int]) -> bool:
+        """Whether the child Turn watched by ``key`` has already ended."""
+        if key in self._recording_watchers:
+            return True
+        if key not in self._awaiting_watchers:
+            # The watcher has not even reached ``wait_for_child_generation``
+            # yet (still opening its child): do not let it run while closing,
+            # or ``_open_child`` will raise ``subagent controller is closed``
+            # and record a spurious ``child_watch_failed`` failure.
+            return False
+        subagents = self._runtime.runtime_state.subagents
+        if subagents is None:
+            return False
+        child = subagents.children.get(key[0])
+        if child is None:
+            return False
+        try:
+            return not await self._child_host.child_turn_in_flight(
+                child.child_session_id
+            )
+        except Exception:
+            return False
 
     async def close(self) -> None:
         if self._closing:
@@ -767,12 +798,29 @@ class SubagentController:
         self._closing = True
         async with self._graph_changed:
             self._graph_changed.notify_all()
-        watchers = list(self._watchers.values())
+        finishing: list[asyncio.Task[None]] = []
+        cancel_now: list[asyncio.Task[None]] = []
+        for key, watcher in list(self._watchers.items()):
+            if watcher.done():
+                continue
+            if await self._watcher_turn_ended(key):
+                finishing.append(watcher)
+            else:
+                # Cancel before awaiting ``finishing`` so a watcher still in
+                # ``_open_current_child`` does not wake up under ``_closing``
+                # and record a spurious ``child_watch_failed`` failure.
+                watcher.cancel()
+                cancel_now.append(watcher)
+        if finishing:
+            await asyncio.wait(finishing, timeout=_RECORD_GRACE_SECONDS)
+        watchers = list(dict.fromkeys([*cancel_now, *self._watchers.values()]))
         for watcher in watchers:
             watcher.cancel()
         if watchers:
             await asyncio.gather(*watchers, return_exceptions=True)
         self._watchers.clear()
+        self._awaiting_watchers.clear()
+        self._recording_watchers.clear()
         # No child loads from here on (`_open_child` refuses while closing),
         # so after the in-flight calls drain, the loaded set only shrinks.
         async with self._child_host_idle:
@@ -929,7 +977,14 @@ class SubagentController:
                     outcome = _pending_notification_outcome(
                         before, pending.agent_name, pending.generation
                     )
-                await self._runtime.deliver_notification(pending.notification)
+                    stopped = isinstance(outcome, InterruptedChildTurnOutcome) and any(
+                        stop.agent_name == pending.agent_name
+                        and stop.generation == pending.generation
+                        for stop in self._runtime.runtime_state.child_stops
+                    )
+                await self._runtime.deliver_notification(
+                    pending.notification, caused_by_own_stop=stopped
+                )
                 async with self._graph_lock:
                     state = self._subagents()
                     current = state.notifications.pending[0]
@@ -958,7 +1013,12 @@ class SubagentController:
                             target=close_receipt.state.target,
                             notification_id=pending.notification.id,
                         )
-                    await self._commit(state)
+                    await self._commit(
+                        state,
+                        child_stops=_stops_after_delivery(
+                            pending.agent_name, pending.generation
+                        ),
+                    )
                 record_subagent_notification_lag(
                     max(0, _now_milliseconds() - outcome.completed_at_unix_ms) / 1000,
                     outcome=outcome.type,
@@ -1454,7 +1514,14 @@ class SubagentController:
                     _add_operation_receipt(
                         state, operation_key, digest, agent_name, target
                     )
-                    await self._commit(state)
+                    # Saved before the child takes the stop: its result for this
+                    # Turn may reach the watcher before the stop returns.
+                    stop = ChildStopV1(
+                        agent_name=agent_name,
+                        generation=target.command.generation,
+                        stop_id=operation_key,
+                    )
+                    await self._commit(state, child_stops=lambda stops: [*stops, stop])
                 receipt_state: ActiveSubagentReceiptState = PreparedReceipt(
                     target=target
                 )
@@ -1556,7 +1623,20 @@ class SubagentController:
                     state = self._subagents()
                     state.children[request.agent_name].state = next_state
                     _add_receipt(state, action, request.agent_name, target)
-                    await self._commit(state)
+                    # A close of a running child stops its Turn, as an interrupt does:
+                    # saved before the child takes it, its result for that Turn is this
+                    # Session's own stop and starts no Turn of it.
+                    if isinstance(target, CloseRunningTarget):
+                        stop = ChildStopV1(
+                            agent_name=request.agent_name,
+                            generation=target.command.generation,
+                            stop_id=action_id,
+                        )
+                        await self._commit(
+                            state, child_stops=lambda saved: [*saved, stop]
+                        )
+                    else:
+                        await self._commit(state)
                 receipt_state: ActiveSubagentReceiptState = PreparedReceipt(
                     target=target
                 )
@@ -1781,16 +1861,27 @@ class SubagentController:
     async def _watch_generation(
         self, agent_name: str, generation: ChildGenerationRef
     ) -> None:
+        key = (agent_name, generation.generation)
         try:
             handle = await self._open_current_child(agent_name)
+            self._awaiting_watchers.add(key)
             outcome = await self._child_host.wait_for_child_generation(
                 handle, generation.generation, 2_147_483_647
             )
+            self._awaiting_watchers.discard(key)
+            self._recording_watchers.add(key)
             await self._record_outcome(agent_name, outcome)
             await self.deliver_pending_notifications()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            self._awaiting_watchers.discard(key)
+            if self._closing:
+                # ``_open_child`` refuses new opens once ``close()`` has set
+                # ``_closing``; leave the child record as-is so resume handles
+                # it instead of recording a spurious watch failure.
+                return
+            self._recording_watchers.add(key)
             add_subagent_recovery_failure(
                 failure_code=CHILD_WATCH_FAILED, phase="child_watch"
             )
@@ -1802,6 +1893,9 @@ class SubagentController:
             )
             await self._record_outcome(agent_name, outcome)
             await self.deliver_pending_notifications()
+        finally:
+            self._awaiting_watchers.discard(key)
+            self._recording_watchers.discard(key)
 
     async def _cancel_watcher(self, agent_name: str, generation: int | None) -> None:
         if generation is None:
@@ -2122,7 +2216,15 @@ class SubagentController:
     def known_child_records(self) -> tuple[ChildSessionRecord, ...]:
         return known_child_records(self._subagents(), self._closed_log)
 
-    async def _commit(self, subagents: SubagentRuntimeState) -> None:
+    async def _commit(
+        self,
+        subagents: SubagentRuntimeState,
+        *,
+        child_stops: Callable[[list[ChildStopV1]], list[ChildStopV1]] | None = None,
+    ) -> None:
+        """Save ``subagents``, and the stops ``child_stops`` makes of the saved
+        ones, in one commit.
+        """
         retired = _retirable_children(subagents)
         if retired:
             # Write-ahead: a crash before the generation leaves the record in
@@ -2139,11 +2241,14 @@ class SubagentController:
                 }
             )
         updated_subagents = _sorted_state(subagents)
-        await self._runtime.update_runtime_state(
-            lambda state: state.model_copy(
-                update={"subagents": updated_subagents}, deep=True
-            )
-        )
+
+        def update(state: RuntimeStateV3) -> RuntimeStateV3:
+            changes: dict[str, object] = {"subagents": updated_subagents}
+            if child_stops is not None:
+                changes["child_stops"] = child_stops(list(state.child_stops))
+            return state.model_copy(update=changes, deep=True)
+
+        await self._runtime.update_runtime_state(update)
         async with self._graph_changed:
             self._graph_changed.notify_all()
 
@@ -2271,9 +2376,7 @@ def _unbindable_recoverable_children(
     }
     unbindable: set[str] = set()
     for name, child in state.children.items():
-        if name not in open_operations and not isinstance(
-            child.state, ReservedChild | RunningChild | DeletingRunningChild
-        ):
+        if name not in open_operations and not is_unsettled(child):
             continue
         binding = bindings.get(child.agent_type)
         if binding is None or not _binding_matches(binding, child):
@@ -2604,6 +2707,23 @@ def _event_outcome(
     if operation == "wait" and failure_code == "subagent_wait_timeout":
         return "timeout", failure_code
     return "failure", failure_code
+
+
+def _stops_after_delivery(
+    agent_name: str, generation: int
+) -> Callable[[list[ChildStopV1]], list[ChildStopV1]]:
+    """The stops left once the result of ``agent_name``'s Turn ``generation`` is
+    delivered: that Turn's stop, and any older one of the child, are done.
+    """
+
+    def remaining(stops: list[ChildStopV1]) -> list[ChildStopV1]:
+        return [
+            stop
+            for stop in stops
+            if stop.agent_name != agent_name or stop.generation > generation
+        ]
+
+    return remaining
 
 
 def _pending_notification_outcome(

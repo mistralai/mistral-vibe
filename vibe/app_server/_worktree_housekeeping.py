@@ -2,14 +2,15 @@
 
 Reaps, sweeps and retention pruning run in the housekeeping worker process
 (``_worktree_cleanup.worktree_jobs``); this side only names the work. The
-worker remembers queued reaps, their retries, and the broken checkouts it
-reported, so a worker that died is swept once restarted.
+worker remembers queued reaps and their retries, so a worker that died is
+swept once restarted.
 """
 
 from __future__ import annotations
 
 import asyncio
 from concurrent.futures import Future, InvalidStateError
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 import threading
@@ -21,9 +22,11 @@ from vibe.core.git.worktree import ManagedWorktree
 from vibe.core.git.worktree.record import CLAIMS_DIR_NAME, TRASH_DIR_NAME
 from vibe.core.paths import WORKTREES_DIR
 from vibe.core.trusted_folders import TrustedFoldersManager, trusted_folders_manager
+from vibe.observability.logging import logger
 
 # Imported, not only named, so a frozen build bundles the module the worker loads.
 _JOBS = f"{worktree_jobs.__module__}:{worktree_jobs.__name__}"
+STARTUP_SWEEP_DELAY_S = 45.0
 
 
 @dataclass(slots=True)
@@ -46,7 +49,88 @@ class WorktreeHousekeeping:
         self._running: _Prune | None = None
         self._next: _Prune | None = None
         self._used = False
-        worker.add_jobs(_JOBS, after_restart=self.sweep)
+        self._closed = False
+        self._startup_sweep: (
+            tuple[asyncio.AbstractEventLoop, asyncio.Task[None]] | None
+        ) = None
+        self._startup_sweep_cancelled = False
+        worker.add_jobs(_JOBS, after_restart=self.sweep, is_idle=self._is_worker_idle)
+
+    def _is_worker_idle(self, _worker: BackgroundWorker) -> bool:
+        with self._lock:
+            if not self._used:
+                return True
+        return self.wait_idle(0.0)
+
+    def schedule_startup_sweep(self, *, delay_s: float | None = None) -> None:
+        delay = STARTUP_SWEEP_DELAY_S if delay_s is None else delay_s
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            if self._closed or (
+                self._startup_sweep is not None and not self._startup_sweep[1].done()
+            ):
+                return
+            self._startup_sweep_cancelled = False
+            task = loop.create_task(self._run_startup_sweep(delay))
+            self._startup_sweep = (loop, task)
+
+    async def _run_startup_sweep(self, delay: float) -> None:
+        current = asyncio.current_task()
+        try:
+            if delay > 0:
+                await asyncio.sleep(delay)
+            if not await asyncio.to_thread(has_managed_worktrees):
+                return
+            with self._lock:
+                if (
+                    self._closed
+                    or self._startup_sweep_cancelled
+                    or self._startup_sweep is None
+                    or self._startup_sweep[1] is not current
+                ):
+                    return
+                self._startup_sweep = None
+            self.sweep()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("Deferred worktree startup sweep failed", exc_info=True)
+        finally:
+            with self._lock:
+                if (
+                    self._startup_sweep is not None
+                    and self._startup_sweep[1] is current
+                ):
+                    self._startup_sweep = None
+
+    def _cancel_startup_sweep(self) -> None:
+        with self._lock:
+            self._startup_sweep_cancelled = True
+            pending = self._startup_sweep
+        if pending is None:
+            return
+        loop, task = pending
+        try:
+            current = asyncio.get_running_loop()
+        except RuntimeError:
+            current = None
+        if current is loop:
+            task.cancel()
+        elif not loop.is_closed():
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(task.cancel)
+
+    async def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._startup_sweep_cancelled = True
+            pending = self._startup_sweep
+        if pending is None:
+            return
+        _loop, task = pending
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
 
     def schedule_reap(
         self, cwd: Path, *, trust_store: TrustedFoldersManager | None = None
@@ -56,6 +140,7 @@ class WorktreeHousekeeping:
         self._post("worktrees.reap", {"cwd": str(cwd)}, trust_store)
 
     def sweep(self, *, trust_store: TrustedFoldersManager | None = None) -> None:
+        self._cancel_startup_sweep()
         self._post("worktrees.sweep", {}, trust_store)
 
     async def prune(
@@ -147,4 +232,4 @@ def has_managed_worktrees() -> bool:
         return False
 
 
-__all__ = ["WorktreeHousekeeping", "has_managed_worktrees"]
+__all__ = ["STARTUP_SWEEP_DELAY_S", "WorktreeHousekeeping", "has_managed_worktrees"]

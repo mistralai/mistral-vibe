@@ -18,7 +18,7 @@ use crate::core::features::model_wait::Mode as ModelWaitMode;
 use crate::core::features::skills::SkillDefinition;
 use crate::core::features::subagents::Mode as SubagentMode;
 use crate::core::prompt::PromptSettings;
-use crate::core::prompt::build_system_prompt;
+use crate::core::prompt::budgeted_system_prompt;
 use crate::core::prompt::settings::GuidanceSettings;
 use crate::core::testing::config;
 use crate::core::tools::command_environment::CommandEnvironment;
@@ -42,7 +42,7 @@ fn all_features(environment: CommandEnvironment) -> HarnessConfig {
     config.settings.prompts.guidance = GuidanceSettings::Stock;
     config.settings.tools.command_environment = environment;
     config.settings.tools.background_processes = if environment.is_enabled() {
-        BackgroundProcessMode::Enabled
+        BackgroundProcessMode::ENABLED
     } else {
         BackgroundProcessMode::Disabled
     };
@@ -60,7 +60,7 @@ fn all_features(environment: CommandEnvironment) -> HarnessConfig {
 
 fn system_prompt(config: &HarnessConfig) -> String {
     let tools = ResolvedTools::compile(config).expect("snapshot configuration is valid");
-    build_system_prompt(config, tools.tool_group_inventory_prompt_section())
+    budgeted_system_prompt(config, tools.tool_group_inventory_prompt_section())
 }
 
 #[test]
@@ -72,6 +72,21 @@ fn system_message_with_each_optional_section() {
     without_subagents.settings.tools.subagents = SubagentMode::Disabled;
     let mut without_skills = full.clone();
     without_skills.capabilities.skills.clear();
+    let mut children_wake_idle_parent = full.clone();
+    children_wake_idle_parent.settings.tools.subagents = serde_json::from_value(json!({
+        "mode": "enabled",
+        "children_wake_idle_parent": true,
+    }))
+    .expect("agent tools whose children wake the idle parent are valid");
+    let mut process_ends_wake_idle_agent = full.clone();
+    process_ends_wake_idle_agent
+        .settings
+        .tools
+        .background_processes = serde_json::from_value(json!({
+        "mode": "enabled",
+        "ends_wake_idle_agent": true,
+    }))
+    .expect("background processes whose ends wake the idle agent are valid");
     let mut default_guidance = full.clone();
     default_guidance.settings.prompts.guidance = PromptSettings::default().guidance;
 
@@ -90,6 +105,8 @@ fn system_message_with_each_optional_section() {
             "without_background_processes": reviewable(json!(system_prompt(&without_background))),
             "without_subagents": reviewable(json!(system_prompt(&without_subagents))),
             "without_skills": reviewable(json!(system_prompt(&without_skills))),
+            "children_wake_idle_parent": reviewable(json!(system_prompt(&children_wake_idle_parent))),
+            "process_ends_wake_idle_agent": reviewable(json!(system_prompt(&process_ends_wake_idle_agent))),
             "default_guidance": reviewable(json!(system_prompt(&default_guidance))),
         })
     );

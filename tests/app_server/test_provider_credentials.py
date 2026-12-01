@@ -909,16 +909,283 @@ async def test_a_third_party_provider_keeps_its_own_key(
 
 
 @pytest.mark.asyncio
-async def test_a_runs_own_key_wins_over_the_connection(
+async def test_a_conflicting_run_key_is_rejected_in_oidc_mode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """*Prepare*: A Mistral connection configured with an OIDC user token and
+      a per-run MISTRAL_API_KEY override.
+    *Do*: Resolve the active provider's credential.
+    *Assert*: The conflicting configuration fails clearly before any request
+      is sent, never silently ignoring the key or switching to API-key mode.
+    """
     connection = _ConnectionToken()
     resolved = await _service(
         monkeypatch, connection, run_keys={"MISTRAL_API_KEY": "run-key"}
     ).resolve()
+    assert isinstance(resolved, ProviderAuthRequired)
+    assert resolved.reason == "rejected"
+    assert resolved.provider == "mistral"
+    assert "Conflicting authentication configuration" in resolved.message
+    assert "MISTRAL_API_KEY" in resolved.message
+    assert "run-key" not in resolved.message
+
+
+@pytest.mark.asyncio
+async def test_a_runs_own_key_wins_on_an_api_key_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MISTRAL_API_KEY", "process-api-key")
+    service = ProviderCredentialService(
+        cast(
+            "ConfigOrchestrator[VibeConfigSchema]",
+            FakeConfigOrchestrator(build_test_vibe_config()),
+        ),
+        credentials={"MISTRAL_API_KEY": "run-key"},
+        platform_credentials=api_key_credentials,
+    )
+    resolved = await service.resolve()
     assert isinstance(resolved, ProviderCredentialSnapshot)
     assert resolved.headers == {"Authorization": "Bearer run-key"}
+
+
+@pytest.mark.asyncio
+async def test_a_third_party_run_key_remains_independent_in_oidc_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OTHER_API_KEY", raising=False)
+    connection = _ConnectionToken()
+    service = _service(
+        monkeypatch,
+        connection,
+        providers=[
+            {
+                "name": "other",
+                "api_base": "https://other.example/v1",
+                "api_key_env_var": "OTHER_API_KEY",
+                "api_style": "openai",
+                "backend": "generic",
+            }
+        ],
+        run_keys={"OTHER_API_KEY": "third-party-run-key"},
+    )
+    service._select_provider = lambda config: config.providers[0]
+    resolved = await service.resolve()
+    assert isinstance(resolved, ProviderCredentialSnapshot)
+    assert resolved.headers == {"Authorization": "Bearer third-party-run-key"}
     assert connection.env_vars == []
+
+
+@pytest.mark.asyncio
+async def test_an_oidc_connection_still_uses_its_token_when_mistral_env_var_is_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty ``api_key_env_var`` on a Mistral-hosted provider does not
+    bypass the connection's bound OIDC token.
+    """
+    connection = _ConnectionToken()
+    service = _service(
+        monkeypatch,
+        connection,
+        providers=[
+            {
+                "name": "mistral",
+                "api_base": "https://api.mistral.ai/v1",
+                "api_key_env_var": "",
+                "backend": "mistral",
+            }
+        ],
+    )
+    resolved = await service.resolve()
+    assert isinstance(resolved, ProviderCredentialSnapshot)
+    assert resolved.headers["Authorization"] == "Bearer user-id-token"
+    assert connection.env_vars == [""]
+
+
+@pytest.mark.asyncio
+async def test_keyless_self_hosted_mistral_backend_sends_no_auth_in_oidc_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A custom ``backend="mistral"`` provider with an empty
+    ``api_key_env_var`` pointing to a non-Mistral self-hosted endpoint stays
+    keyless instead of failing with an invalid OIDC destination.
+    """
+    connection = _ConnectionToken()
+    service = _service(
+        monkeypatch,
+        connection,
+        providers=[
+            {
+                "name": "self-hosted",
+                "api_base": "http://127.0.0.1:8000/v1",
+                "api_key_env_var": "",
+                "backend": "mistral",
+            }
+        ],
+    )
+    service._select_provider = lambda config: config.providers[0]
+    resolved = await service.resolve()
+    assert isinstance(resolved, ProviderCredentialSnapshot)
+    assert resolved.token is None
+    assert dict(resolved.headers) == {}
+    assert resolved.api_key_source is None
+    assert connection.env_vars == []
+
+    # Utility credentials and ``_connection_uses_cli_oidc`` agree that this
+    # self-hosted keyless provider does not use the OIDC sign-in.
+    from vibe.app_server._unified_harness_backend_adapter import (
+        _connection_uses_cli_oidc,
+    )
+    from vibe.core.llm.utility_credentials import UtilityCredentials, sends_sign_in
+    from vibe.setup.auth._cli_oidc_platform_credentials import (
+        CliOidcPlatformCredentialProvider,
+    )
+    from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+
+    cli_oidc = CliOidcPlatformCredentialProvider(OidcTenantResolver())
+    config = service._orchestrator.config
+    provider = config.providers[0]
+    utility = UtilityCredentials(
+        platform=lambda _env: cli_oidc, for_provider=lambda _name: service
+    )
+    assert sends_sign_in(provider, utility) is False
+    from vibe.core.config import ModelConfig
+
+    config_with_local = build_test_vibe_config(
+        providers=[provider],
+        models=[ModelConfig(name="local-model", provider="self-hosted", alias="local")],
+        active_model="local",
+    )
+    assert _connection_uses_cli_oidc(config_with_local, lambda _env: cli_oidc) is False
+
+
+@pytest.mark.asyncio
+async def test_explicit_shell_mistral_key_is_rejected_on_cli_oidc_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit shell ``MISTRAL_API_KEY=...`` fails clearly in CLI OIDC mode,
+    while a leftover ``.env`` key and Desktop OIDC connections continue working.
+    """
+    import time
+
+    from pydantic import SecretStr
+
+    from vibe.core.config import (
+        EnvValueOrigin,
+        forget_env_value_origin,
+        record_env_value_origin,
+    )
+    from vibe.setup.auth._cli_oidc_platform_credentials import (
+        CliOidcPlatformCredentialProvider,
+    )
+    from vibe.setup.auth._oidc_config import OidcConfig
+    from vibe.setup.auth._oidc_credentials import OidcTokens
+    from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+
+    monkeypatch.setenv("VIBE_CLI_OIDC_ORGANIZATION_ID", "org")
+    config = OidcConfig.from_env(require_flag=False)
+    tokens = OidcTokens(
+        issuer=config.issuer,
+        client_id=config.client_id,
+        audience=config.audience,
+        subject="user",
+        access_token=SecretStr("access"),
+        refresh_token=SecretStr("refresh"),
+        id_token=SecretStr("cli-id-token"),
+        expires_at=time.time() + 3600,
+    )
+    cli_oidc = CliOidcPlatformCredentialProvider(
+        OidcTenantResolver(),
+        id_token=lambda: "cli-id-token",
+        stored_tokens=lambda: tokens,
+    )
+    service = ProviderCredentialService(
+        cast(
+            "ConfigOrchestrator[VibeConfigSchema]",
+            FakeConfigOrchestrator(build_test_vibe_config()),
+        ),
+        platform_credentials=lambda _env: cli_oidc,
+    )
+
+    # 1. Explicit shell MISTRAL_API_KEY fails clearly before requests are sent.
+    monkeypatch.setenv("MISTRAL_API_KEY", "shell-key-secret")
+    conflict = await service.resolve()
+    assert isinstance(conflict, ProviderAuthRequired)
+    assert conflict.reason == "rejected"
+    assert "Conflicting authentication configuration" in conflict.message
+    assert "MISTRAL_API_KEY" in conflict.message
+    assert "shell-key-secret" not in conflict.message
+
+    # 2. Leftover ~/.vibe/.env key (origin VIBE_HOME_ENV_FILE) does NOT conflict.
+    record_env_value_origin(
+        "MISTRAL_API_KEY", "shell-key-secret", EnvValueOrigin.VIBE_HOME_ENV_FILE
+    )
+    try:
+        resolved = await service.resolve()
+        assert isinstance(resolved, ProviderCredentialSnapshot)
+        assert resolved.headers["Authorization"] == "Bearer cli-id-token"
+    finally:
+        forget_env_value_origin("MISTRAL_API_KEY")
+
+    # 3. Desktop OIDC connection ignores shell MISTRAL_API_KEY.
+    desktop_service = _service(monkeypatch, _ConnectionToken())
+    desktop_resolved = await desktop_service.resolve()
+    assert isinstance(desktop_resolved, ProviderCredentialSnapshot)
+    assert desktop_resolved.headers["Authorization"] == "Bearer user-id-token"
+
+
+@pytest.mark.asyncio
+async def test_api_key_utility_credentials_ignore_global_oidc_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An API-key-bound connection's ``UtilityCredentials`` stays on API-key
+    mode even after another CLI switches global auth to OIDC.
+    """
+    from vibe.app_server._connection_protocol import ClientInfo
+    from vibe.app_server._credential_selection import (
+        AuthMechanism,
+        ConnectionCredentialSelection,
+    )
+    from vibe.core.llm.utility_credentials import (
+        UtilityCredentials,
+        credential_identity,
+        holds_credential,
+    )
+    from vibe.setup.auth._auth_mechanism import write_persisted_auth_mechanism
+    from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+    from vibe.utils.oidc_marker import OIDC_API_KEY
+
+    monkeypatch.setenv("MISTRAL_API_KEY", "connection-api-key")
+    selection = ConnectionCredentialSelection(
+        client=ClientInfo(name="cli", version="1", entrypoint="cli"),
+        connection=None,
+        tenants=OidcTenantResolver(),
+        cli_mechanism=AuthMechanism.API_KEY,
+    )
+    # Another CLI switches persisted auth to OIDC.
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setattr(
+        "vibe.setup.auth._oidc_runtime.stored_oidc_credential", lambda: OIDC_API_KEY
+    )
+
+    provider = build_test_vibe_config().get_active_provider()
+    utility = UtilityCredentials(
+        platform=selection,
+        for_provider=lambda _name: ProviderCredentialService(
+            cast(
+                "ConfigOrchestrator[VibeConfigSchema]",
+                FakeConfigOrchestrator(build_test_vibe_config()),
+            ),
+            platform_credentials=selection,
+        ),
+    )
+
+    assert holds_credential(provider, utility) is True
+    assert credential_identity(provider, utility) == "connection-api-key"
+
+    monkeypatch.delenv("MISTRAL_API_KEY")
+    assert holds_credential(provider, utility) is False
+    assert credential_identity(provider, utility) == ""
 
 
 @pytest.mark.asyncio
@@ -1047,3 +1314,101 @@ async def test_a_connection_reporting_unauthorized_after_refresh_says_so(
 
     assert isinstance(resolved, ProviderAuthRequired)
     assert resolved.message == UNAUTHORIZED_AFTER_REFRESH_MESSAGE
+
+
+@pytest.mark.asyncio
+async def test_delayed_401_reports_to_exact_original_owner_after_owner_swap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the credential factory switches owners after a snapshot was issued,
+    a delayed 401 for the first snapshot must still report to the original owner
+    (never to the new owner) and must not withhold the new owner's credential.
+    """
+    owner_a = _ConnectionToken()
+    owner_a.revision = "rev-from-owner-a"
+    owner_b = _ConnectionToken()
+    owner_b.revision = "rev-from-owner-b"
+    active_owner = [owner_a]
+
+    def factory(env_var: str) -> Any:
+        active_owner[0].env_vars.append(env_var)
+        return active_owner[0]
+
+    monkeypatch.setenv("MISTRAL_API_KEY", "process-api-key")
+    service = ProviderCredentialService(
+        cast(
+            "ConfigOrchestrator[VibeConfigSchema]",
+            FakeConfigOrchestrator(build_test_vibe_config()),
+        ),
+        platform_credentials=factory,
+    )
+
+    first = await service.resolve()
+    assert isinstance(first, ProviderCredentialSnapshot)
+    active_owner[0] = owner_b
+    second = await service.resolve()
+    assert isinstance(second, ProviderCredentialSnapshot)
+    assert second.revision != first.revision
+
+    # Delayed 401 for ``first`` arrives after owner_b issued ``second``.
+    await service.reject(observed_revision=first.revision, reason="http_unauthorized")
+
+    assert [obs.revision for obs in owner_a.rejected] == ["rev-from-owner-a"]
+    assert owner_b.rejected == []
+    # The newer snapshot from owner_b must still resolve cleanly.
+    still_valid = await service.resolve()
+    assert isinstance(still_valid, ProviderCredentialSnapshot)
+    assert still_valid.revision == second.revision
+
+
+@pytest.mark.asyncio
+async def test_delayed_401_for_older_revision_after_rotation_does_not_withhold_new_token(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A delayed 401 for revision 1 after revision 2 was already issued must
+    not withhold revision 2 or trigger a refresh of revision 2, and must not
+    emit the active-credential rejection info log.
+    """
+    connection = _ConnectionToken(rotates=False)
+    connection.revision = "rev-1"
+    service = _service(monkeypatch, connection)
+
+    first = await service.resolve()
+    assert isinstance(first, ProviderCredentialSnapshot)
+    connection.revision = "rev-2"
+    second = await service.resolve()
+    assert isinstance(second, ProviderCredentialSnapshot)
+    assert second.revision != first.revision
+
+    with caplog.at_level("INFO"):
+        await service.reject(
+            observed_revision=first.revision, reason="http_unauthorized"
+        )
+
+    assert [obs.revision for obs in connection.rejected] == ["rev-1"]
+    assert "rejected the active credential" not in caplog.text
+    current = await service.resolve()
+    assert isinstance(current, ProviderCredentialSnapshot)
+    assert current.revision == second.revision
+
+
+@pytest.mark.asyncio
+async def test_provider_service_rejection_never_falls_back_to_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even when MISTRAL_API_KEY is present in the environment, a rejected
+    connection OIDC token never silently falls back to that API key.
+    """
+    monkeypatch.setenv("MISTRAL_API_KEY", "ambient-api-key-must-not-be-used")
+    connection = _ConnectionToken(rotates=False)
+    service = _service(monkeypatch, connection)
+
+    first = await service.resolve()
+    assert isinstance(first, ProviderCredentialSnapshot)
+    await service.reject(observed_revision=first.revision, reason="http_unauthorized")
+
+    resolved = await service.resolve()
+    assert isinstance(resolved, ProviderAuthRequired)
+    assert resolved.reason == "rejected"
+    assert "ambient-api-key-must-not-be-used" not in resolved.message
+    assert "API key" not in resolved.message

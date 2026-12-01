@@ -51,6 +51,12 @@ pub mod method {
     pub const WORKSPACE_TRUST_FOLDERS_INSPECT: &str = "workspace/trust/folders/inspect";
     /// Trust a new folder and everything under it.
     pub const WORKSPACE_TRUST_FOLDERS_ADD: &str = "workspace/trust/folders/add";
+    /// The hooks files a session in a folder reads, browsed by `/hooks`.
+    pub const HOOKS_LIST: &str = "hooks/list";
+    /// Add a hook to an editable hooks file, or replace one.
+    pub const HOOKS_SAVE: &str = "hooks/save";
+    /// Remove a hook from an editable hooks file.
+    pub const HOOKS_DELETE: &str = "hooks/delete";
     /// Queue a user turn.
     pub const TURN_ENQUEUE: &str = "session/turn/enqueue";
     /// Start a turn immediately, bypassing the queue.
@@ -644,14 +650,6 @@ pub struct ConfigEffectiveReadParams {
     pub session_id: String,
 }
 
-/// `config/effective/read` response (app-server `ConfigEffectiveReadResponse`):
-/// the whole config the session runs with, credentials redacted.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConfigEffectiveReadResponse {
-    pub config: Value,
-}
-
 /// App-server `NarrationSummarizeResponse`: `summary` is absent or null when the
 /// server has nothing to speak.
 #[derive(Debug, Deserialize)]
@@ -680,22 +678,13 @@ pub struct PublicSessionState {
     pub turn_queue: Option<crate::server::PublicTurnQueue>,
     /// Provider retry in flight (app-server `PublicRetryState`); `None` when idle.
     #[serde(default)]
-    pub retrying: Option<PublicRetryState>,
+    pub retrying: Option<serde::de::IgnoredAny>,
     /// Child (subagent) sessions in creation order.
     #[serde(default)]
     pub child_sessions: Vec<crate::server::PublicChildSession>,
     /// The session's background processes.
     #[serde(default, deserialize_with = "crate::utils::json::lenient")]
     pub background_processes: Vec<crate::server::PublicBackgroundProcess>,
-}
-
-/// A provider retry in progress: which turn, why, and the transport detail.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PublicRetryState {
-    pub turn_id: String,
-    pub category: String,
-    pub detail: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -782,6 +771,8 @@ pub enum HistoryEntry {
     Callback(CallbackEntry),
     Checkpoint(CheckpointEntry),
     Notice(NoticeEntry),
+    #[serde(rename = "agent_result")]
+    AgentResult(super::AgentResultEntry),
     /// Client-owned marker mounted after a cancelled turn; never sent by the server.
     Interrupt(InterruptEntry),
     #[serde(other)]
@@ -879,16 +870,6 @@ pub struct ReasoningEntry {
 pub struct CallbackEntry {
     #[serde(default)]
     pub generation_status: Option<String>,
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub state: Option<CallbackState>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct CallbackState {
-    #[serde(default)]
-    pub status: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -927,8 +908,6 @@ pub struct NoticeDetail {
     pub scope: Option<String>,
     #[serde(default, rename = "toolCallId")]
     pub tool_call_id: Option<String>,
-    #[serde(default, rename = "toolName")]
-    pub tool_name: Option<String>,
     #[serde(default, rename = "hookName")]
     pub hook_name: Option<String>,
     /// `ok` / `warning` / `error`; absent means warning.
@@ -979,10 +958,6 @@ pub struct WorktreeRemoveResponse {
     #[serde(default)]
     pub outcome: String,
     #[serde(default)]
-    pub root: Option<String>,
-    #[serde(default)]
-    pub branch: Option<String>,
-    #[serde(default)]
     pub branch_deleted: bool,
     #[serde(default)]
     pub reasons: Vec<String>,
@@ -1009,12 +984,6 @@ pub struct InterruptEntry {
     /// The live `/retry` offer covers this marker.
     #[serde(default)]
     pub retryable: bool,
-}
-
-/// `session/start` result envelope.
-#[derive(Debug, Deserialize)]
-pub struct SessionStartResponse {
-    pub state: PublicSessionState,
 }
 
 #[derive(Debug, Deserialize)]

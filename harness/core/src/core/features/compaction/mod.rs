@@ -77,6 +77,7 @@ pub(in crate::core) use overflow::{
 };
 pub(in crate::core) use projection::{
     CompactionPhase, CompactionProjection, CompactionProjectionFit, CompactionRequestKind,
+    PartialSummary,
 };
 pub(crate) use prompts::Prompts;
 pub(in crate::core) use request_size::{

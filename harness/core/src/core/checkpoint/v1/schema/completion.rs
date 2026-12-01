@@ -44,7 +44,7 @@ impl CheckpointCompletionFinishReason {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct CheckpointTokenUsage {
+pub(in crate::core::checkpoint::v1) struct CheckpointTokenUsage {
     input_tokens: u64,
     output_tokens: u64,
     total_tokens: u64,
@@ -57,7 +57,7 @@ struct CheckpointTokenUsage {
 }
 
 impl CheckpointTokenUsage {
-    fn capture(usage: &TokenUsage) -> Self {
+    pub(in crate::core::checkpoint::v1) fn capture(usage: &TokenUsage) -> Self {
         Self {
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
@@ -68,7 +68,7 @@ impl CheckpointTokenUsage {
         }
     }
 
-    fn restore(self) -> TokenUsage {
+    pub(in crate::core::checkpoint::v1) fn restore(self) -> TokenUsage {
         TokenUsage {
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,

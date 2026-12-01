@@ -50,6 +50,7 @@ from vibe.app_server.protocol import (
 )
 from vibe.core.auth.mcp_oauth import MCPOAuthError
 from vibe.core.config import MCPHttp, MCPOAuth, MCPServer, MCPStdio, MCPStreamableHttp
+from vibe.core.config.layers.project import ProjectConfigLayer
 from vibe.core.config.mcp_servers import (
     MCP_DISABLED_MESSAGE,
     MCPServerAddError,
@@ -654,7 +655,16 @@ class MCPCatalogService:
     ) -> ResolvedMCPCatalog:
         servers = orchestrator.config.mcp_servers
         await self._authentication.bind_catalog(servers, owner=owner)
-        resolved = tuple(self._resolve_server(server) for server in servers)
+        project = _project_layer(orchestrator)
+        resolved = tuple(
+            replace(
+                self._resolve_server(server),
+                project_root=project.project_root
+                if project is not None and project.declares_mcp_server(server.name)
+                else None,
+            )
+            for server in servers
+        )
         if not orchestrator.config.enable_mcp:
             resolved = tuple(replace(server, disabled=True) for server in resolved)
         payload = [
@@ -677,6 +687,9 @@ class MCPCatalogService:
                 "sampling_enabled": server.sampling_enabled,
                 "disabled": server.disabled,
                 "disabled_tools": sorted(server.disabled_tools),
+                "project_root": None
+                if server.project_root is None
+                else str(server.project_root),
             }
             for server in resolved
         ]
@@ -1057,6 +1070,17 @@ async def _remove_server_with_credentials(
         return await remove_mcp_server(orchestrator, name)
     async with authentication.credential_removal(configured.name, owner=owner):
         return await remove_mcp_server(orchestrator, name)
+
+
+def _project_layer(
+    orchestrator: ConfigOrchestrator[VibeConfigSchema],
+) -> ProjectConfigLayer | None:
+    """The session's project config layer, which outranks the user's."""
+    try:
+        layer = orchestrator.get_layer(ProjectConfigLayer.NAME)
+    except KeyError:
+        return None
+    return layer if isinstance(layer, ProjectConfigLayer) else None
 
 
 __all__ = [

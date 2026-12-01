@@ -17,7 +17,9 @@ use crate::core::tools::schema::ToolSchema;
 pub(crate) use bash_timeout::restored_bash_call;
 pub(crate) use bash_timeout::{BashTimeout, BashTimeoutSettings, bash_runtime_arguments};
 
-pub(crate) use settings::{Mode, ReadFileDocuments, ReadFileImages, ReadFileSupport};
+pub(crate) use settings::{
+    BashDescriptions, BashSettings, Mode, ReadFileDocuments, ReadFileImages, ReadFileSupport,
+};
 
 pub(crate) const NAMESPACE: &str = "file_system";
 const READ_FILE_DESCRIPTION: &str = "Read a text file with optional zero-indexed line offset and limit. When `was_truncated` is true, read on from `next_offset`. An offset past the end of the file is an error. A directory reads as a listing of its entries, one per line with `/` after each subdirectory, at most 500 at a time.";
@@ -157,6 +159,9 @@ struct BashInput {
     /// Seconds the command may run; `BashTimeout` fills in the Host's default and maximum.
     #[schemars(default, range(min = 1))]
     timeout_seconds: i64,
+    /// A short label for the command, in 2 to 4 words without paths or names, such as `Run tests`, `Check disk space` or `List large files`. A user may see it in place of the command.
+    #[schemars(extend("x-harness-non-null" = true))]
+    description: Option<String>,
 }
 
 #[derive(JsonSchema)]
@@ -200,7 +205,7 @@ impl ToolName {
         }
     }
 
-    fn schemas(self, timeout: BashTimeout) -> (Value, Value) {
+    fn schemas(self, timeout: BashTimeout, descriptions: BashDescriptions) -> (Value, Value) {
         match self {
             Self::ReadFile => (ReadFileInput::tool_schema(), ReadFileOutput::tool_schema()),
             Self::WriteFile => (
@@ -211,6 +216,11 @@ impl ToolName {
             Self::Bash => {
                 let mut input_schema = BashInput::tool_schema();
                 timeout.apply_to_input_schema(&mut input_schema);
+                if !descriptions.is_enabled()
+                    && let Value::Object(properties) = &mut input_schema["properties"]
+                {
+                    properties.remove("description");
+                }
                 (input_schema, BashOutput::tool_schema())
             }
         }
@@ -220,6 +230,7 @@ impl ToolName {
         self,
         environment: CommandEnvironment,
         timeout: BashTimeout,
+        descriptions: BashDescriptions,
         background: bool,
     ) -> Option<ToolSpec> {
         let direct_name = self.direct_name(environment)?;
@@ -229,7 +240,7 @@ impl ToolName {
             Self::Edit => EDIT_DESCRIPTION,
             Self::Bash => environment.profile()?.bash_description(background),
         };
-        let (mut input_schema, output_schema) = self.schemas(timeout);
+        let (mut input_schema, output_schema) = self.schemas(timeout, descriptions);
         if self == Self::Bash
             && let Some(hint) = environment.profile()?.timeout_hint(background)
         {
@@ -267,11 +278,12 @@ pub(crate) struct RuntimeToolContract {
 pub(crate) fn tools(
     environment: CommandEnvironment,
     timeout: BashTimeout,
+    descriptions: BashDescriptions,
     background: bool,
 ) -> Vec<ToolSpec> {
     ToolName::ALL
         .into_iter()
-        .filter_map(|name| name.spec(environment, timeout, background))
+        .filter_map(|name| name.spec(environment, timeout, descriptions, background))
         .collect()
 }
 
@@ -280,11 +292,12 @@ pub(crate) fn tools(
 pub(crate) fn exposed_tools(
     environment: CommandEnvironment,
     timeout: BashTimeout,
+    descriptions: BashDescriptions,
     background: bool,
     read_file: ReadFileSupport,
     exposure: Exposure,
 ) -> Vec<ToolSpec> {
-    tools(environment, timeout, background)
+    tools(environment, timeout, descriptions, background)
         .into_iter()
         .map(|spec| match spec.name {
             ToolName::ReadFile => ToolSpec {
@@ -296,11 +309,15 @@ pub(crate) fn exposed_tools(
         .collect()
 }
 
-pub(crate) fn runtime_contracts(timeout: BashTimeout) -> Vec<RuntimeToolContract> {
+/// The Runtime contracts, the same schemas the model sees.
+pub(crate) fn runtime_contracts(
+    timeout: BashTimeout,
+    descriptions: BashDescriptions,
+) -> Vec<RuntimeToolContract> {
     ToolName::ALL
         .into_iter()
         .map(|name| {
-            let (input_schema, output_schema) = name.schemas(timeout);
+            let (input_schema, output_schema) = name.schemas(timeout, descriptions);
             RuntimeToolContract {
                 name: name.runtime_tool(),
                 input_schema,
@@ -332,11 +349,16 @@ mod tests {
     fn runtime_edit_contract_is_the_model_edit_schema() {
         // Prepare
         let edit = ToolName::Edit
-            .spec(CommandEnvironment::Unix, BashTimeout::default(), false)
+            .spec(
+                CommandEnvironment::Unix,
+                BashTimeout::default(),
+                BashDescriptions::Disabled,
+                false,
+            )
             .expect("Unix exposes edit");
 
         // Do
-        let contracts = runtime_contracts(BashTimeout::default());
+        let contracts = runtime_contracts(BashTimeout::default(), BashDescriptions::Disabled);
         let contract = contracts
             .iter()
             .find(|contract| contract.name == RuntimeBuiltinToolName::FileSystemEdit)

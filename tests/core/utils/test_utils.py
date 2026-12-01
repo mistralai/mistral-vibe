@@ -423,3 +423,15 @@ class TestFileWriteLock:
         release.set()
         await asyncio.gather(t1, t2)
         assert order == ["first-acquired", "first-released", "second-acquired"]
+
+    @pytest.mark.asyncio
+    async def test_taking_the_lock_makes_no_filesystem_call(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def no_resolve(self: Path, strict: bool = False) -> Path:
+            raise AssertionError("resolve() stats the filesystem on the event loop")
+
+        monkeypatch.setattr(Path, "resolve", no_resolve)
+
+        async with file_write_lock(tmp_path / "f.txt"):
+            pass

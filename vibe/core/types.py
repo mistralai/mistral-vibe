@@ -29,8 +29,10 @@ from vibe.user_content import UserDisplayContent, UserResource
 from vibe.utils.tool_presentation import ToolCallPresentation, ToolResultPresentation
 
 
+# Nested ``meta.json`` models keep what a newer build adds, so the file stays
+# readable both ways (ADR 0006).
 class ScheduledLoop(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="allow")
 
     id: str
     interval_seconds: int
@@ -45,7 +47,7 @@ class Backend(StrEnum):
 
 
 class ChildSessionLink(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="allow")
 
     session_id: str
     tool_call_id: str
@@ -57,7 +59,7 @@ class ChildSessionLink(BaseModel):
 # the session has a first turn: there is no message it could belong to, and the
 # transcript is rebuilt on every resume from what was persisted here.
 class WorktreeContext(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="allow")
 
     entry_id: str
     name: str
@@ -77,6 +79,9 @@ class SessionProject(BaseModel):
     id: str | None = None
 
 
+type ReplyOutcome = Literal["completed", "failed", "interrupted"]
+
+
 class OwedReply(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -86,6 +91,12 @@ class OwedReply(BaseModel):
     # Saved as soon as the turn ends, so a send retried later, or after a
     # restart, still reports that turn and not what the session did since.
     text: str | None = None
+    # Set by `request_answer`: the reply asks this and waits for an answer.
+    question: str | None = None
+    outcome: ReplyOutcome | None = None
+    # The target heard a wait of the turn: a reopen, or a message joining the
+    # turn, does not tell it again.
+    told_waiting: bool = False
 
 
 def _readable_skill_pins(raw: Any) -> Any:
@@ -102,6 +113,17 @@ def _readable_skill_pins(raw: Any) -> Any:
 
 
 class SessionMetadata(BaseModel):
+    """The app server's ``meta.json``, written by ``_session_data_store``.
+
+    Compatible both ways (ADR 0006): the store writes only the top-level fields
+    a caller changed, so what a newer build wrote survives, and every field has
+    a value for "absent".
+    A fork writes a new file; ``title_source``, ``project``, ``skill_pins`` and
+    the scheduled loops carry over, everything else starts afresh.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
     session_id: str
     parent_session_id: str | None = None
     start_time: str
@@ -118,6 +140,10 @@ class SessionMetadata(BaseModel):
     child_sessions: list[ChildSessionLink] = Field(default_factory=list)
     loops: list[ScheduledLoop] = Field(default_factory=list)
     title: str | None = None
+    # Whether the user renamed the Session. Only a user rename writes
+    # "manual"; an automatic title never touches it. A file written before the
+    # app server owned it has no key: the next open of a local runtime session
+    # takes the runtime's value once (``"title_source" not in model_fields_set``).
     title_source: Literal["auto", "manual"] = "auto"
     bumped_at: str | None = None
     # When the user pinned this session, or ``None`` while it is unpinned. A
@@ -145,8 +171,19 @@ class SessionMetadata(BaseModel):
     # opens, so a resume after the switch changed records the new path. ``None``
     # for sessions written before this field existed.
     runtime_path: Literal["session_api", "direct"] | None = None
-    # The runtime that owns this session, fixed at creation. ``None`` for older
-    # sessions, which are local. Opens read it with ``_session_runtime_owner``.
+    # The context size the gauge last showed on the Session API path. Where the
+    # Session API reports none (see ``_harness_usage``), the runtime's own state
+    # keeps its reading; a reopened session starts from this one to keep it too.
+    # Saved with the rest of this file on every save, close included, so after
+    # a crash it can miss the replies since the last save. ``None`` when the app
+    # server has shown none, on the direct path, and for older sessions.
+    context_tokens: int | None = None
+    # The history position of the newest entry ``context_tokens`` accounts
+    # for: a reopened session resets the size to 0 for a compaction after it,
+    # such as one the app server did not follow. ``None`` when it accounts for
+    # no entry: a reopen then resets the size for any compaction it reads.
+    context_tokens_position: int | None = None
+    # The session's runtime, fixed at creation; ``None`` (older sessions) is local.
     runtime: Literal["local", "target"] | None = None
     import_provenance: dict[str, JsonValue] | None = None
     created_worktree: WorktreeContext | None = None
@@ -157,6 +194,21 @@ class SessionMetadata(BaseModel):
     artifacts: list[SessionArtifact] = Field(default_factory=list)
     worktrees: list[WorktreeArtifact] = Field(default_factory=list)
     owed_replies: list[OwedReply] = Field(default_factory=list)
+    # Failed or interrupted turns that turn/retry re-ran, so clients drop their
+    # error once the retry answers, also after the session is reopened.
+    retried_turn_ids: list[str] = Field(default_factory=list)
+    # The session its question went to, until that session writes back or
+    # the user writes; archiving that session afterwards does not clear it.
+    awaiting_answer_from: str | None = None
+    # The session whose `start_session` started this one, attached or detached.
+    spawned_by_session_id: str | None = None
+    # The ids this session had before `/clear` gave it new ones, oldest first.
+    earlier_session_ids: list[str] = Field(default_factory=list)
+    # The session a `/clear` of this one started: another session's tools
+    # naming this one reach that one.
+    cleared_into: str | None = None
+    # By the client's id, the sessions its `start_session` started, oldest first.
+    started_session_ids: list[str] = Field(default_factory=list)
     # Notes for the model a change made while no process held the session,
     # such as a move to another directory; its next turn sends and clears them.
     pending_context_notes: list[str] = Field(default_factory=list)

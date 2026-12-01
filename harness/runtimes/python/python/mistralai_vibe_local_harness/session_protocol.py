@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from collections.abc import Sequence
 from typing import Annotated, Literal, Self
 from uuid import UUID
 
@@ -17,6 +18,8 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
+    SerializerFunctionWrapHandler,
+    field_serializer,
     field_validator,
     model_validator,
 )
@@ -412,6 +415,15 @@ class PublicHistoryPageBase(SessionProtocolModel):
     entries: list[JsonObject] = Field(default_factory=list)
     cursor: HistoryCursor = Field(default_factory=HistoryCursor)
 
+    @field_serializer("entries", mode="wrap")
+    def _serialize_entries(
+        self, entries: Sequence[JsonObject], handler: SerializerFunctionWrapHandler
+    ) -> object:
+        # A loaded session may hold its older entries on disk behind a
+        # sequence that reads them on demand, without keeping them; a dump
+        # needs them all.
+        return handler(entries if isinstance(entries, list) else list(entries))
+
 
 class LatestPublicHistoryPage(PublicHistoryPageBase):
     range: Literal["latest"] = "latest"
@@ -506,16 +518,23 @@ class PublicSession(SessionProtocolModel):
     root_session_id: SessionId | None = None
     parent_session_id: SessionId | None = None
     title: str | None = None
-    # Whether ``title`` was set by a user rename ("manual") or auto-generated
-    # ("auto"). On resume this lets the runtime keep refreshing an auto title
-    # while leaving a manual one alone.
+    # Whether ``title`` was set by a user rename ("manual") or by an automatic
+    # title writer ("auto"), as the rename that set it said. Stored so the
+    # record survives resumes.
     title_source: TitleSource = "auto"
     preview: str = ""
     status: PublicSessionStatus
     created_at: UnixTimeMilliseconds
     updated_at: UnixTimeMilliseconds
     token_usage: TokenUsage | None = None
+    # The latest reply's usage, kept as the context gauge's last reading.
     context_usage: TokenUsage | None = None
+    # Set when ``context_usage`` no longer measures the context: after a reply
+    # without usage or reporting no input, or a change of model facts, of the
+    # compaction model's window or of image delivery. Core then has no
+    # measurement, so the Session API reports no context size; the gauge keeps
+    # the last reading. Omitted while unset.
+    context_unmeasured: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class PublicRetryState(SessionProtocolModel):
@@ -524,6 +543,9 @@ class PublicRetryState(SessionProtocolModel):
     detail: str
     retry_at: UnixTimeMilliseconds
     retry_attempt: int
+    call_id: str
+    """The model call waiting to be retried: its action ID, unique within the
+    Session."""
 
 
 class PublicBackgroundProcess(SessionProtocolModel):

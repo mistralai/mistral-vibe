@@ -29,6 +29,16 @@ pub struct TerminalGuard {
     vt_input: bool,
 }
 
+/// How far `restore` hands the terminal back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Restore {
+    Suspend,
+    /// Discard pending input.
+    Exit,
+    /// Discard input up to the terminal's DA1 reply, which no other reader can take.
+    ExitAfterReplies,
+}
+
 /// Ratatui's `try_init`, with the resyncing backend.
 pub fn try_init() -> std::io::Result<Tui> {
     let hook = std::panic::take_hook();
@@ -216,6 +226,10 @@ impl TerminalGuard {
     }
 
     pub fn suspend(&mut self) {
+        self.restore(Restore::Suspend);
+    }
+
+    fn restore(&mut self, how: Restore) {
         if !std::mem::take(&mut self.active) {
             return;
         }
@@ -235,8 +249,17 @@ impl TerminalGuard {
             crate::platform::disable_window_input();
         }
         crate::platform::restore_vt_input(std::mem::take(&mut self.vt_input));
+        // Still raw, so reports sent before capture ended are discarded instead of echoed to the shell.
+        if how != Restore::Suspend {
+            crate::terminal_probe::drain(how == Restore::ExitAfterReplies);
+        }
         let _ = ratatui::try_restore();
         let _ = execute!(std::io::stdout(), Show, crossterm::terminal::SetTitle(""));
+    }
+
+    /// Restore the terminal for good; the paused reader lets the exit read the terminal's DA1 reply.
+    pub fn finish(mut self, _paused: &crate::terminal_events::Paused) {
+        self.restore(Restore::ExitAfterReplies);
     }
 
     pub fn resume(&mut self) -> std::io::Result<()> {
@@ -254,6 +277,6 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        self.suspend();
+        self.restore(Restore::Exit);
     }
 }

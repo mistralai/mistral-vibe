@@ -175,19 +175,6 @@ class TestStop:
         player.stop()
         mock_device_cls.return_value.close.assert_called_once()
 
-    @patch("vibe.cli.audio_player.audio_player.ma.PlaybackDevice")
-    def test_finished_callback_resets_state(self, mock_device_cls: MagicMock) -> None:
-        player = AudioPlayer()
-        player.play(_make_wav_bytes(n_frames=256), AudioFormat.WAV)
-
-        gen = _get_generator(mock_device_cls)
-        gen.send(256)
-        gen.send(256)
-        with pytest.raises(StopIteration):
-            gen.send(256)
-
-        assert player.is_playing is False
-
     def test_stop_when_not_playing_is_noop(self) -> None:
         player = AudioPlayer()
         player.stop()

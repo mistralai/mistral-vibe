@@ -7,8 +7,9 @@ rule again to the disk at removal time.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable
+from collections.abc import Iterable
 import os
+from pathlib import Path
 import re
 
 from vibe.core.git.worktree.record import RECORD_FILENAME, WorktreeClaim, WorktreeRecord
@@ -23,16 +24,6 @@ BUCKET_PATTERN = re.compile(r"^.+-[0-9a-f]{12}$")
 # written, and its claim names no session until the session starting in it
 # joins: either, younger than this, may be about to be used.
 RESERVATION_GRACE_S = 10 * 60
-
-
-def frees_worktree(claimant_ids: Iterable[str], deleting: Collection[str]) -> bool:
-    """Whether deleting the sessions in ``deleting`` leaves a worktree no
-    session uses. ``claimant_ids`` are the sessions that claim it: those
-    still on disk, plus those of ``deleting`` its claim names. True when
-    there is at least one and every one is being deleted.
-    """
-    claimants = set(claimant_ids)
-    return bool(claimants) and claimants.issubset(deleting)
 
 
 def unattached_and_young(
@@ -56,6 +47,36 @@ def unattached_and_young(
     return now_s - newest < grace_s
 
 
+def meta_worktree_paths(raw: object) -> tuple[str, ...]:
+    """The ``worktrees[].path`` a session's parsed ``meta.json`` lists."""
+    entries = raw.get("worktrees") if isinstance(raw, dict) else None
+    if not isinstance(entries, list):
+        return ()
+    return tuple(
+        path
+        for entry in entries
+        if isinstance(entry, dict) and isinstance(path := entry.get("path"), str)
+    )
+
+
+def points_into(folder: Path, places: Iterable[Path]) -> bool:
+    """Whether one of ``places`` (resolved paths) is ``folder`` or inside it."""
+    return any(place == folder or folder in place.parents for place in places)
+
+
+def resolved(paths: Iterable[str]) -> list[Path]:
+    """``paths`` that are set, resolved; one that cannot be is left out."""
+    found: list[Path] = []
+    for item in paths:
+        if not item:
+            continue
+        try:
+            found.append(Path(item).resolve())
+        except (OSError, ValueError):
+            continue
+    return found
+
+
 def meta_cwd(raw: object) -> str | None:
     """The working directory a session's parsed ``meta.json`` records, or
     None when it records none a path could be.
@@ -72,7 +93,9 @@ __all__ = [
     "META_FILENAME",
     "RESERVATION_GRACE_S",
     "UNIFIED_DIR",
-    "frees_worktree",
     "meta_cwd",
+    "meta_worktree_paths",
+    "points_into",
+    "resolved",
     "unattached_and_young",
 ]

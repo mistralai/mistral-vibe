@@ -53,3 +53,18 @@ pub(super) fn below_its_hook_lines(entry: &HistoryEntry, entries: &[StoredEntry]
         .rposition(|stored| pre_tool_call_id(&stored.typed) == Some(call_id))
         .map(|index| start + index + 1)
 }
+
+/// A pre-agent hook notice slots in above the local echo of the prompt it runs on,
+/// as the server records that prompt after its hooks.
+pub(super) fn above_its_prompt_echo(
+    entry: &HistoryEntry,
+    entries: &[StoredEntry],
+) -> Option<usize> {
+    super::prompt_hooks::pre_agent_notice(entry)?;
+    let last = entries
+        .iter()
+        .rposition(|stored| !stored.pending && !stored.pinned_bottom)?;
+    let echo = &entries[last];
+    let prompt = matches!(&echo.typed, HistoryEntry::Message(message) if message.role == "user");
+    (echo.local && prompt).then_some(last)
+}

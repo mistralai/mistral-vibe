@@ -197,10 +197,108 @@ async fn resume_without_an_id_opens_the_sessions_page_once_ready_and_holds_the_p
     assert!(app.session.resume_picker_shown);
     assert_eq!(app.session.initial_prompt.as_deref(), Some("continue"));
     assert!(app.queue.is_empty());
-    sessions_page::close(&mut app);
+    sessions_page::close(&mut app, &client);
     assert_eq!(
         app.session.initial_prompt, None,
         "leaving the page drops it"
+    );
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// A prompt held while the startup Sessions page is open waits for the user's choice.
+async fn held_under_page(choose: impl FnOnce(&mut App, &Arc<Client>), expected: &str) {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let home = isolated_dir("held-under-page");
+    let (client, mut frames) = Client::stub_answering();
+    let client = Arc::new(client);
+    let (config_tx, _config_rx) = mpsc::channel::<config::Loaded>(1);
+    let mut app = App::default();
+    app.session.startup_resume = StartupResume::Picker;
+    app.chat_input.input = "go".into();
+    submission::submit(&mut app, &client, &config_tx);
+    let attached = StartupEvent::Attached("fresh".into());
+    apply_startup_event(&mut app, &client, &config_tx, attached);
+    apply_startup_event(
+        &mut app,
+        &client,
+        &config_tx,
+        ready("fresh", Vec::new(), Attach::Started),
+    );
+    assert!(app.sessions_page.open);
+    assert!(
+        !app.queue.items[0].sent,
+        "the fallback session never gets it"
+    );
+
+    choose(&mut app, &client);
+    assert_eq!(app.queue.len(), 1, "the prompt is sent once");
+    assert!(app.queue.items[0].sent);
+    let enqueue = loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), frames.recv())
+            .await
+            .expect("the prompt reaches the wire in time")
+            .expect("the prompt reaches the wire");
+        if frame["method"] == "session/turn/enqueue" {
+            break frame;
+        }
+    };
+    assert_eq!(enqueue["params"]["sessionId"], expected);
+    assert_eq!(enqueue["params"]["entries"][0]["content"][0]["text"], "go");
+    let _ = std::fs::remove_dir_all(home);
+}
+
+fn saved_state() -> vibe_rs::server::PublicSessionState {
+    let saved = json!({"eventId": 1, "history": [], "session": {"id": SAVED}});
+    serde_json::from_value(saved).unwrap()
+}
+
+#[tokio::test]
+async fn a_prompt_held_under_the_startup_page_goes_to_the_opened_session() {
+    let open = |app: &mut App, client: &Arc<Client>| {
+        sessions_page::adopted(app, client, saved_state(), "Resumed");
+    };
+    held_under_page(open, SAVED).await;
+}
+
+#[tokio::test]
+async fn a_prompt_held_under_the_startup_page_goes_to_the_kept_session_on_leave() {
+    held_under_page(sessions_page::close, "fresh").await;
+}
+
+/// A Sessions page opened from a ready session carries no prompt over and flushes none on close.
+#[tokio::test]
+async fn a_composer_sessions_page_leaves_the_queue_alone() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let home = isolated_dir("composer-page");
+    let client = Arc::new(Client::stub_answering().0);
+    let (config_tx, _config_rx) = mpsc::channel::<config::Loaded>(1);
+    let mut app = App::default();
+    apply_startup_event(
+        &mut app,
+        &client,
+        &config_tx,
+        StartupEvent::Attached("fresh".into()),
+    );
+    apply_startup_event(
+        &mut app,
+        &client,
+        &config_tx,
+        ready("fresh", Vec::new(), Attach::Started),
+    );
+    app.chat_input.input = "go".into();
+    submission::submit(&mut app, &client, &config_tx);
+    app.queue.items[0].sent = false;
+    app.queue.items[0].ever_sent = false;
+
+    sessions_page::open(&mut app, &client, sessions_page::Trigger::SessionsCommand);
+    sessions_page::close(&mut app, &client);
+    assert!(!app.queue.items[0].sent, "closing sends nothing again");
+
+    sessions_page::open(&mut app, &client, sessions_page::Trigger::SessionsCommand);
+    sessions_page::adopted(&mut app, &client, saved_state(), "Resumed");
+    assert!(
+        app.queue.is_empty(),
+        "the old session's prompt stays with it"
     );
     let _ = std::fs::remove_dir_all(home);
 }

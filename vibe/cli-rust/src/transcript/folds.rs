@@ -12,7 +12,8 @@ impl Transcript {
             return None;
         }
         let lone = self.group_of(id).is_none();
-        let reveal = !expanded.remove(id);
+        let flip = !expanded.remove(id);
+        let reveal = flip != self.opens_unfolded(id);
         // A lone call carries its fold into the group a later call may open under its id.
         if lone && !id.starts_with(TURN_DETAILS_PREFIX) && !id.starts_with(KEY_PREFIX) {
             let group_key = format!("{KEY_PREFIX}{id}");
@@ -21,7 +22,7 @@ impl Transcript {
                 expanded.insert(group_key);
             }
         }
-        if reveal {
+        if flip {
             expanded.insert(id.to_owned());
         }
         Some(reveal)

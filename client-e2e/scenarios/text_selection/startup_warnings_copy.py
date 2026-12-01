@@ -32,6 +32,6 @@ expected_clipboard = (
 )
 
 # Drag from the first warning's first letter to past the last row's closing rail (1-based SGR).
-_SELECT = "\x1b[<0;5;7M\x1b[<32;120;9M\x1b[<0;120;9m"
+_SELECT = "\x1b[<0;5;7M\x1b[<32;120;10M\x1b[<0;120;10m"
 
 timeline: Timeline = ["a", _SELECT]

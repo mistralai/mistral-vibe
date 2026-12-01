@@ -9,6 +9,7 @@ use tokio::sync::{mpsc, watch};
 use crate::app::App;
 use crate::commands::CommandEvent;
 use crate::config;
+use crate::server::signal::SignalKind;
 use crate::server::{method, Client, Notification, SESSION_STOP_GRACE};
 use crate::session_exit;
 use crate::startup::StartupEvent;
@@ -31,13 +32,39 @@ pub(crate) const REDRAW_INTERVAL: Duration = Duration::from_micros(16_667);
 pub const COMMAND_CHANNEL_CAP: usize = 16;
 /// Bounded voice-event channel; transcription deltas burst, drop on full.
 pub const VOICE_CHANNEL_CAP: usize = 256;
+/// Why the interactive event loop exited cleanly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuitReason {
+    /// User-initiated quit (`/exit`, Ctrl+C, Ctrl+D, or startup-rejected exit).
+    User,
+    /// An OS shutdown signal arrived.
+    Signal(SignalKind),
+    /// The terminal input stream ended (PTY hangup or closed stdin).
+    TerminalLost,
+}
+
+impl QuitReason {
+    /// True when the user asked Vibe to end rather than the terminal or OS terminating it.
+    pub fn is_user_initiated(self) -> bool {
+        matches!(self, Self::User | Self::Signal(SignalKind::Interrupt))
+    }
+
+    /// True when the terminal disappeared or an external termination signal arrived.
+    pub fn is_terminal_loss(self) -> bool {
+        matches!(
+            self,
+            Self::TerminalLost | Self::Signal(SignalKind::Terminate | SignalKind::Hangup)
+        )
+    }
+}
+
 /// How the steady loop ended: a plain quit, or the handshake's missing-key
 /// verdict — the wizard is a pre-session surface that never runs inside the
 /// TUI, so the loop hands its parts back to `main` for the wizard round and
 /// its child.
 pub enum LoopExit {
-    /// The user exited or an error ended the run.
-    Quit,
+    /// The user exited, a signal arrived, or the terminal disconnected.
+    Quit(QuitReason),
     /// The server reports a missing API key; the pre-session wizard round
     /// runs, seeded for the provider the verdict names (the server derives
     /// the env var itself at store-credential).
@@ -137,10 +164,11 @@ impl EventLoop {
                 &self.config_tx,
                 event,
             ) {
-                return Ok(Some(LoopExit::Quit));
+                return Ok(Some(LoopExit::Quit(QuitReason::User)));
             }
         }
         crate::terminal::draw(&mut self.terminal, &mut self.app)?;
+        crate::program_resume::flush(&mut self.app);
         timings.record("first_draw");
         crate::startup::mark_first_draw();
         crate::event_handler::flush_startup_telemetry(&mut self.app);
@@ -158,8 +186,8 @@ impl EventLoop {
     /// that prints the resume block.
     pub async fn run(mut self) -> RunOutcome {
         self.follow_width();
-        let result = match self.steady().await {
-            Ok(LoopExit::Quit) => Ok(()),
+        let (result, quit_reason) = match self.steady().await {
+            Ok(LoopExit::Quit(reason)) => (Ok(()), Some(reason)),
             Ok(LoopExit::NeedsOnboarding { provider, env_key }) => {
                 return RunOutcome::NeedsOnboarding {
                     parts: Box::new(self),
@@ -167,15 +195,19 @@ impl EventLoop {
                     env_key,
                 };
             }
-            Err(error) => Err(error),
+            Err(error) => (Err(error), None),
         };
         // Stop narration so the clip ends with the TUI and `read_aloud.ended` is
         // queued before the session/stop telemetry flush.
         crate::turn_summary::cancel(&mut self.app);
         // Closing input cancels the stream without joining an OS reader thread.
         self.input.close();
+        let paused = self.input_reader.pause().await;
+        if let Some(reason) = quit_reason {
+            crate::program_resume::shutdown(&mut self.app, reason);
+        }
         crate::terminal_notifier::shutdown(&mut self.app.terminal_notifier);
-        drop(self.terminal_guard);
+        self.terminal_guard.finish(&paused);
         crate::terminal::release(self.terminal);
         // Read the exit summary while the server is still alive, before the
         // session/stop drain; only a clean exit prints the resume block.

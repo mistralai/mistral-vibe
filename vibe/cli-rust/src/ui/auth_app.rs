@@ -2,10 +2,10 @@
 
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
-use ratatui::widgets::{Block, Borders, Clear};
 use ratatui::Frame;
 
-use super::theme;
+use super::popup_box;
+use super::theme::{self, on_bg};
 use crate::app::App;
 use crate::utils::text::wrap_hard;
 
@@ -180,25 +180,8 @@ fn draw_box(
     if area.height < 5 {
         return (Rect::default(), Rect::default());
     }
-    f.render_widget(Clear, area);
-    f.buffer_mut()
-        .set_style(area, Style::default().bg(theme::background()));
-    let border = theme::border_style().bg(theme::background());
-    f.render_widget(
-        Block::default().borders(Borders::ALL).border_style(border),
-        area,
-    );
-
-    f.buffer_mut().set_string(
-        area.x + 2,
-        area.y + 1,
-        &view.title,
-        Style::default()
-            .fg(theme::primary())
-            .bg(theme::background())
-            .add_modifier(Modifier::BOLD),
-    );
-
+    popup_box::frame(f, area, on_bg::border());
+    popup_box::title(f, area, &view.title);
     let top = area.y + 3;
     let highlighted = view
         .rows
@@ -217,7 +200,7 @@ fn draw_box(
         draw_spans(f, area.x + 2, y, line, base_style());
         y += 1;
     }
-    let muted = theme::muted_style().bg(theme::background());
+    let muted = on_bg::muted();
     for (row, line) in (y + 1..).zip(help) {
         draw_spans(f, area.x + 2, row, line, muted);
     }
@@ -229,9 +212,7 @@ fn draw_box(
 }
 
 fn base_style() -> Style {
-    Style::default()
-        .fg(theme::foreground())
-        .bg(theme::background())
+    on_bg::plain().fg(theme::foreground())
 }
 
 fn draw_row(f: &mut Frame, area: Rect, y: u16, row: &Row, highlighted: bool) {

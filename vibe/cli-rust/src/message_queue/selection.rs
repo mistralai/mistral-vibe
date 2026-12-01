@@ -125,7 +125,9 @@ pub fn edit_selected(app: &mut App) {
     app.queue.editing = true;
     app.queue.consumed_edit = None;
     let text = app.queue.items[position].raw_edit_text();
+    let plugins = app.queue.items[position].prompt.plugins.clone();
     crate::long_paste::load_collapsed_prompt(app, text);
+    crate::plugin_mention::restore(&mut app.chat_input, &plugins);
 }
 
 /// Leave edit mode back to selection, dropping any consumed-edit warning.

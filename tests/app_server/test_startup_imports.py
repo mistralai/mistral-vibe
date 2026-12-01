@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+from pathlib import Path
 import subprocess
 import sys
 
@@ -52,3 +54,61 @@ def test_session_start_modules_do_not_import_the_session_api() -> None:
     assert result.returncode == 0, (
         f"{result.stderr}\nIf harness sources changed, run `uv sync` to restage them."
     )
+
+
+@pytest.mark.timeout(60)
+def test_real_initialize_and_interval_first_use_do_not_import_croniter(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "vibe"
+    home.mkdir(mode=0o700)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import asyncio
+import json
+import sys
+from vibe.app_server.stdio import serve_stdio
+
+class Reader:
+    def __init__(self):
+        self.lines = [json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "test", "version": "1"}, "capabilities": {}}}).encode() + b"\\n", b""]
+    def readline(self):
+        return self.lines.pop(0)
+
+class Writer:
+    def write(self, data):
+        assert "result" in json.loads(data)
+        assert "croniter" not in sys.modules
+    def flush(self):
+        pass
+
+asyncio.run(serve_stdio(reader=Reader(), writer=Writer()))
+from vibe.app_server._unified_scheduled_loops import UnifiedScheduledLoops
+from pathlib import Path
+async def first_use():
+    loops = UnifiedScheduledLoops(Path("unused.json"), persistent=lambda: False)
+    interval = await loops.create_interval(30, "fixture interval")
+    assert interval.interval_seconds == 30
+    assert "croniter" not in sys.modules
+    cron = await loops.create_cron("0 9 * * *", "fixture calendar")
+    assert cron.cron == "0 9 * * *"
+    assert "croniter" in sys.modules
+asyncio.run(first_use())
+""",
+        ],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "HOME": str(tmp_path),
+            "VIBE_HOME": str(home),
+            "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
+            "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring",
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr

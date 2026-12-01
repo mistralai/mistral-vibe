@@ -37,9 +37,4 @@ impl Rng {
     pub fn random(&mut self) -> f64 {
         (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
     }
-
-    /// Uniform f64 in `[a, b)`.
-    pub fn uniform(&mut self, a: f64, b: f64) -> f64 {
-        a + self.random() * (b - a)
-    }
 }

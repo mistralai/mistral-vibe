@@ -33,6 +33,14 @@ pub(super) fn apply_done(
     crate::commands::retry::cancel(app);
     let new_session_id = state.session.id.clone();
     crate::background_work::adopt_session(app, &state);
+    if app.session.session_log_enabled
+        && state
+            .history
+            .as_ref()
+            .is_some_and(|history| !history.is_empty())
+    {
+        app.session.session_persisted = true;
+    }
     app.session.active_turn_id = None;
     // Drop the queued prompts and rebuild every row from the returned
     // history, so no client-owned entry survives the rewind.
@@ -71,6 +79,8 @@ pub(super) fn apply_done(
     }
     crate::long_paste::restore(app, display.as_ref());
     crate::inline_images::restore_placeholders(app, &message, &images);
+    let plugins = crate::plugin_mention::names(display.as_ref());
+    crate::plugin_mention::restore(&mut app.chat_input, &plugins);
     app.chat_input.cursor = app.chat_input.input.len();
     crate::completion_manager::input_changed(app);
     // A trailing `@file` or `/skill` mention stays closed until the next edit, like a recall.

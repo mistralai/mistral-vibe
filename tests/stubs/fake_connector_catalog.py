@@ -17,13 +17,17 @@ from vibe.app_server.connector_catalog import (
 from vibe.app_server.protocol import ConnectorAuthReadParams, ConnectorAuthReadResponse
 from vibe.core.config import VibeConfigSchema
 from vibe.core.config.orchestrator import ConfigOrchestrator
+from vibe.core.identity_cache import IdentityCache
 
 
 class FakeConnectorCatalogService(ConnectorCatalogService):
     """Test catalog owner backed by the same fixture as the legacy executor."""
 
     def __init__(self, registry: FakeConnectorRegistry) -> None:
-        super().__init__(SharedConnectorCatalog(), implicit_source_enabled=False)
+        super().__init__(
+            SharedConnectorCatalog(identity=IdentityCache()),
+            implicit_source_enabled=False,
+        )
         self._registry = registry
         self._catalog = ResolvedConnectorCatalog(
             provider_fingerprint="fake-provider",

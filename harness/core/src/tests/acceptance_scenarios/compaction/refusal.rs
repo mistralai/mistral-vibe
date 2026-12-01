@@ -339,6 +339,8 @@ fn agent_request_refused_right_after_compaction_fails_the_turn_retryably() {
         )
         .only_action();
     let compacted = runtime.checkpoint_value()["context"].clone();
+    // A user's Turn compacted mid-Turn records no `turn_input`: Cores without the field read it.
+    assert!(compacted.get("turn_input").is_none());
     let rebuilt_estimate = agent_request_estimate(&runtime.checkpoint_value(), config.clone());
 
     let second = grown_correction(first, window, rebuilt_estimate);

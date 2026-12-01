@@ -151,6 +151,8 @@ pub struct StorageLeftoverFolder {
     pub id: String,
     pub path: String,
     pub bytes: u64,
+    /// Too large to check that nothing uses it: listed, left out of `reclaimableBytes`.
+    pub unverified: bool,
 }
 
 /// `storage/leftovers/clean` params: the server checks each item again.

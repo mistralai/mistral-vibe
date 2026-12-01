@@ -22,8 +22,7 @@ pub use paging::{
 };
 pub use parse::{parse_entries, parse_page, timestamp_ms};
 pub use scroll::{
-    copy_entry_at, entry_at, maybe_load_previous, scroll, scroll_down, scroll_for_key, scroll_home,
-    scroll_up, wheel, Scroll,
+    copy_entry_at, entry_at, scroll, scroll_down, scroll_for_key, scroll_home, wheel, Scroll,
 };
 
 /// Entries per older-page request.

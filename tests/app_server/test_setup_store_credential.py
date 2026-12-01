@@ -296,3 +296,246 @@ async def test_store_credential_emits_onboarding_telemetry_once(
     assert captured[0].launch_context is not None
     assert captured[0].launch_context.agent_entrypoint == "cli"
     assert captured[0].launch_context.client_name == "setup-test"
+
+
+@pytest.mark.asyncio
+async def test_store_credential_persists_api_key_mechanism_only_for_mistral_provider(
+    monkeypatch: pytest.MonkeyPatch, config_dir: Path, process_services: ProcessServices
+) -> None:
+    """Storing a third-party provider key does not overwrite the persisted
+    Mistral auth mechanism; storing a Mistral key persists ``api_key``.
+    """
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        read_persisted_auth_mechanism,
+        write_persisted_auth_mechanism,
+    )
+
+    _write_custom_provider_config(
+        config_dir / "config.toml", api_key_env_var="CUSTOM_API_KEY"
+    )
+    monkeypatch.setattr(keyring, "set_password", lambda s, u, p: None)
+    clear_api_key_keyring_cache()
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+
+    client, client_transport, server_transport = await setup_client(
+        entrypoint="cli", process_services=process_services
+    )
+    try:
+        custom_resp = await _store(client, provider="custom", api_key="custom-key")
+        assert custom_resp.outcome == "completed"
+        assert custom_resp.cli_auth_mechanism is None
+        # Third-party key storage leaves Mistral's persisted mechanism intact.
+        assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
+
+        # Explicit Mistral key setup switches the persisted mechanism to api_key.
+        mistral_resp = await _store(client, provider="mistral", api_key="mistral-key")
+        assert mistral_resp.outcome == "completed"
+        assert mistral_resp.cli_auth_mechanism == "api_key"
+        assert read_persisted_auth_mechanism() is AuthMechanism.API_KEY
+    finally:
+        await client_transport.close()
+        await server_transport.close()
+
+
+@pytest.mark.asyncio
+async def test_store_credential_custom_mistral_gateway_env_var_keeps_oidc_mechanism(
+    monkeypatch: pytest.MonkeyPatch, config_dir: Path, process_services: ProcessServices
+) -> None:
+    """A Mistral-backend gateway using a custom env var (not MISTRAL_API_KEY)
+    must not overwrite the persisted first-party CLI OIDC mechanism.
+    """
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        read_persisted_auth_mechanism,
+        write_persisted_auth_mechanism,
+    )
+
+    base = get_base_config()
+    base["providers"].append({
+        "name": "mistral-gateway",
+        "api_base": "https://gateway.example/v1",
+        "api_key_env_var": "GATEWAY_API_KEY",
+        "backend": "mistral",
+    })
+    (config_dir / "config.toml").write_text(tomli_w.dumps(base), encoding="utf-8")
+    monkeypatch.setattr(keyring, "set_password", lambda s, u, p: None)
+    clear_api_key_keyring_cache()
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+
+    client, client_transport, server_transport = await setup_client(
+        entrypoint="cli", process_services=process_services
+    )
+    try:
+        resp = await _store(client, provider="mistral-gateway", api_key="gw-key")
+        assert resp.outcome == "completed"
+        assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
+    finally:
+        await client_transport.close()
+        await server_transport.close()
+
+
+@pytest.mark.asyncio
+async def test_store_credential_save_error_does_not_rebind_oidc_connection(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """When ``persist_api_key`` fails with ``save_error`` (neither keyring nor
+    ``.env`` writable), the connection must NOT be rebound from OIDC to API-key.
+    """
+    from vibe.app_server._connection_protocol import ClientCapabilities, ClientInfo
+    from vibe.app_server._runtime import HarnessProcess, create_harness_server
+    from vibe.app_server.transport import memory_transport_pair
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        read_persisted_auth_mechanism,
+        write_persisted_auth_mechanism,
+    )
+    from vibe.setup.auth._cli_oidc_platform_credentials import (
+        CliOidcPlatformCredentialProvider,
+    )
+
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+
+    def _unavailable(service: str, username: str, password: str) -> None:
+        raise KeyringError("no keyring")
+
+    monkeypatch.setattr(keyring, "set_password", _unavailable)
+    clear_api_key_keyring_cache()
+    # A directory where .env belongs causes the .env fallback write to fail.
+    GLOBAL_ENV_FILE.path.mkdir(parents=True, exist_ok=True)
+
+    client_transport, server_transport = memory_transport_pair()
+    server = await create_harness_server(
+        server_transport,
+        transport_kind="in_process",
+        process=HarnessProcess(services=process_services),
+    )
+    client = AppServerClient(client_transport, run_peer=server.serve)
+    await client.initialize(
+        ClientInfo(name="setup-test", version="1", entrypoint="cli"),
+        ClientCapabilities(),
+    )
+    await client.notify("initialized")
+    try:
+        assert isinstance(
+            server._server.platform_credentials("MISTRAL_API_KEY"),
+            CliOidcPlatformCredentialProvider,
+        )
+        response = await _store(client, provider="mistral", api_key="unsaved-key")
+        assert response.outcome == "save_error"
+        assert isinstance(
+            server._server.platform_credentials("MISTRAL_API_KEY"),
+            CliOidcPlatformCredentialProvider,
+        )
+        assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_store_credential_cancels_in_flight_oidc_only_when_mistral_api_key_succeeds(
+    monkeypatch: pytest.MonkeyPatch, config_dir: Path, process_services: ProcessServices
+) -> None:
+    """In-flight OIDC sign-in is left alone when ``setup/store-credential``
+    stores a third-party key, fails with ``save_error``, or is rejected; it is
+    cancelled only when a Mistral API-key write actually succeeds.
+    """
+    from unittest.mock import AsyncMock
+
+    from vibe.app_server._connection_protocol import ClientCapabilities, ClientInfo
+    from vibe.app_server._runtime import HarnessProcess, create_harness_server
+    from vibe.app_server.transport import memory_transport_pair
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        read_persisted_auth_mechanism,
+        write_persisted_auth_mechanism,
+    )
+
+    _write_custom_provider_config(
+        config_dir / "config.toml", api_key_env_var="CUSTOM_API_KEY"
+    )
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setattr(keyring, "set_password", lambda s, u, p: None)
+    clear_api_key_keyring_cache()
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+
+    client_transport, server_transport = memory_transport_pair()
+    server = await create_harness_server(
+        server_transport,
+        transport_kind="in_process",
+        process=HarnessProcess(services=process_services),
+    )
+    cancel_mock = AsyncMock()
+    monkeypatch.setattr(server._server._setup_oidc, "cancel_in_flight", cancel_mock)
+
+    client = AppServerClient(client_transport, run_peer=server.serve)
+    await client.initialize(
+        ClientInfo(name="setup-test", version="1", entrypoint="cli"),
+        ClientCapabilities(),
+    )
+    await client.notify("initialized")
+    try:
+        # 1. Third-party provider store must NOT cancel in-flight OIDC.
+        custom_resp = await _store(client, provider="custom", api_key="custom-key")
+        assert custom_resp.outcome == "completed"
+        cancel_mock.assert_not_awaited()
+
+        # 2. Rejected Mistral write (while OIDC is active) must NOT cancel in-flight OIDC.
+        with pytest.raises(AppServerResponseError) as exc_info:
+            await _store(client, provider="mistral", api_key="rejected-key")
+        assert exc_info.value.error.code is ProtocolErrorCode.INVALID_PARAMS
+        cancel_mock.assert_not_awaited()
+
+        # 3. Failed Mistral write (save_error) must NOT cancel in-flight OIDC.
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+        monkeypatch.setattr(
+            keyring,
+            "set_password",
+            lambda s, u, p: (_ for _ in ()).throw(KeyringError("no keyring")),
+        )
+        GLOBAL_ENV_FILE.path.mkdir(parents=True, exist_ok=True)
+        save_err_resp = await _store(client, provider="mistral", api_key="unsaved-key")
+        assert save_err_resp.outcome == "save_error"
+        cancel_mock.assert_not_awaited()
+
+        # 4. Successful Mistral API-key write DOES cancel in-flight OIDC and
+        # keeps API_KEY persisted even if the cancelled attempt had just written OIDC.
+        async def _simulate_late_oidc_write() -> None:
+            write_persisted_auth_mechanism(AuthMechanism.OIDC)
+
+        cancel_mock.side_effect = _simulate_late_oidc_write
+        monkeypatch.setattr(keyring, "set_password", lambda s, u, p: None)
+        clear_api_key_keyring_cache()
+        ok_resp = await _store(client, provider="mistral", api_key="good-key")
+        assert ok_resp.outcome == "completed"
+        cancel_mock.assert_awaited_once()
+        assert read_persisted_auth_mechanism() is AuthMechanism.API_KEY
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_store_credential_omits_cli_auth_mechanism_for_desktop_connection(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """Desktop connections do not rebind a CLI auth mechanism, so
+    ``setup/store-credential`` omits ``cliAuthMechanism`` on the wire.
+    """
+    monkeypatch.setattr(keyring, "set_password", lambda s, u, p: None)
+    clear_api_key_keyring_cache()
+    client, client_transport, server_transport = await setup_client(
+        entrypoint="desktop", process_services=process_services
+    )
+    try:
+        raw = await client.request(
+            "setup/store-credential",
+            SetupStoreCredentialParams(
+                provider="mistral", api_key="desktop-key", custom_domain=False
+            ),
+        )
+        assert raw["outcome"] == "completed"
+        assert "cliAuthMechanism" not in raw
+    finally:
+        await client_transport.close()
+        await server_transport.close()

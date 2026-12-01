@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
+import httpx
 from mistralai.vibe.harness.app_server.session import (
     AgentConfig,
     HookDefinition,
@@ -44,6 +45,7 @@ from mistralai.vibe.harness.runtime.completion.models import (
 )
 from mistralai.vibe.harness.runtime.session.definition import SessionDefinition
 import pytest
+import respx
 
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     SessionEventAdapter,
@@ -55,7 +57,6 @@ from mistralai_vibe_local_harness.vibe._session_api_extensions import (
     VibeSessionReadResponse,
 )
 from tests.app_server._session_api_harness import StreamBatches, api_adapter, publish
-from tests.app_server.target_session_bridge import TARGET_MODEL, target_model_facts
 from tests.constants import MISTRAL_BASE_URL
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._session_api_session import ApiSessionState
@@ -63,6 +64,29 @@ from vibe.app_server.events import TurnCompleted
 from vibe.app_server.models import PublicHistoryEntry, PublicMessageEntry
 
 _REVIEW_HOOK = HookDefinition(type="post_agent_turn", name="review")
+_TARGET_MODEL = "mistral-medium-latest"
+
+
+@contextmanager
+def _target_model_facts() -> Iterator[None]:
+    """Serve the target model's facts, read at start.
+
+    The default respx mocker does not patch the target's HTTPX calls.
+    """
+    with respx.mock(
+        using="httpcore", assert_all_mocked=True, assert_all_called=False
+    ) as router:
+        router.get(f"{MISTRAL_BASE_URL}/v1/models/{_TARGET_MODEL}").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": _TARGET_MODEL,
+                    "max_context_length": 128_000,
+                    "capabilities": {"vision": False},
+                },
+            )
+        )
+        yield
 
 
 class _ReviewOnce:
@@ -116,13 +140,13 @@ async def _target_session_with_review() -> AsyncIterator[tuple[SessionClient, st
     config = AgentConfig(
         completion={
             "type": "mistral",
-            "model": TARGET_MODEL,
+            "model": _TARGET_MODEL,
             "base_url": MISTRAL_BASE_URL,
         },
         hooks=[_REVIEW_HOOK],
     )
     try:
-        with target_model_facts():
+        with _target_model_facts():
             await client.start_session(SessionStartParams(agent_config=config))
             yield client, client.session_id
     finally:

@@ -13,16 +13,33 @@ from mistralai_vibe_local_harness.protocol import (
     JsonObject,
     JsonSchema,
     RustEvent,
+    RustProtocolError,
     RustProvidedToolCall,
     RustProvidedToolCallAction,
     RustTextContentBlock,
     RustToolFailedEvent,
+    RustToolFailureResult,
     RustToolGroupDefinition,
     RustToolSucceededEvent,
+)
+from mistralai_vibe_local_harness.vibe import (
+    LocalRuntimeAdapterConfig,
+    StaticProviderCredentials,
+)
+from mistralai_vibe_local_harness.vibe._local_actions import (
+    ApprovalGrant,
+    build_local_action_executor,
+)
+from mistralai_vibe_local_harness.vibe._smart_approve import (
+    ClassificationTier,
+    ClassificationVerdict,
+    RiskClassificationRequest,
+    RiskClassificationResult,
 )
 from tests.conftest import build_test_vibe_config
 from tests.stubs.fake_config_orchestrator import FakeConfigOrchestrator
 from vibe.app_server._cron import CRON_TOOL_NAME, CronArgs
+from vibe.app_server._provided_tool_executor import provided_tool_executor_factory
 from vibe.app_server._provided_tools import (
     TODO_TOOL_NAME,
     VIBE_PROVIDED_TOOL_MODES,
@@ -32,6 +49,7 @@ from vibe.app_server._provided_tools import (
     resolved_max_todos,
     vibe_tool_groups,
 )
+from vibe.app_server._session_hosts import NO_SESSION_HOSTS
 from vibe.app_server._session_spawn import (
     MAX_SESSION_HOPS,
     MAX_TURN_STARTED_SESSIONS,
@@ -83,12 +101,15 @@ def _executor(
         assert scheduled_loops is not None
         return scheduled_loops(session_id)
 
-    return holder.executor_factory(
-        root,
-        max_todos=max_todos or (lambda: TodoConfig().max_todos),
-        scheduled_loops=resolve_loops if scheduled_loops is not None else None,
-        session_spawner=session_spawner,
-        session_origin=session_origin or _parent_in_a_managed_worktree,
+    return provided_tool_executor_factory(
+        holder.runner_factory(
+            root,
+            max_todos=max_todos or (lambda: TodoConfig().max_todos),
+            scheduled_loops=resolve_loops if scheduled_loops is not None else None,
+            session_spawner=session_spawner,
+            session_origin=session_origin or _parent_in_a_managed_worktree,
+            session_hosts=NO_SESSION_HOSTS,
+        )
     )(session_id)
 
 
@@ -386,12 +407,14 @@ def test_todo_is_routed_to_the_name_its_permission_is_configured_under() -> None
         f"{VIBE_TOOL_GROUP}.read_session": "read_session",
         f"{VIBE_TOOL_GROUP}.rename_session": "rename_session",
         f"{VIBE_TOOL_GROUP}.send_to_session": "send_to_session",
+        f"{VIBE_TOOL_GROUP}.request_answer": "request_answer",
         f"{VIBE_TOOL_GROUP}.archive_sessions": "archive_sessions",
         f"{VIBE_TOOL_GROUP}.restore_sessions": "restore_sessions",
         f"{VIBE_TOOL_GROUP}.get_goal": "get_goal",
         f"{VIBE_TOOL_GROUP}.create_goal": "create_goal",
         f"{VIBE_TOOL_GROUP}.update_goal": "update_goal",
         f"{VIBE_TOOL_GROUP}.mark_sessions_seen": "mark_sessions_seen",
+        f"{VIBE_TOOL_GROUP}.pin_sessions": "pin_sessions",
         f"{VIBE_TOOL_GROUP}.enter_worktree": "enter_worktree",
         f"{VIBE_TOOL_GROUP}.list_projects": "list_projects",
         f"{VIBE_TOOL_GROUP}.move_to_project": "move_to_project",
@@ -399,14 +422,14 @@ def test_todo_is_routed_to_the_name_its_permission_is_configured_under() -> None
     assert VIBE_PROVIDED_TOOL_MODES == {
         TODO_TOOL_NAME: "ask",
         CRON_TOOL_NAME: "ask",
-        START_SESSION_TOOL_NAME: "ask",
         "list_sessions": "ask",
         "read_session": "ask",
         "rename_session": "ask",
-        "send_to_session": "ask",
+        "request_answer": "allow",
         "archive_sessions": "ask",
         "restore_sessions": "ask",
         "mark_sessions_seen": "ask",
+        "pin_sessions": "ask",
         SCRATCHPAD_TOOL_NAME: "allow",
         "get_goal": "allow",
         "create_goal": "allow",
@@ -941,6 +964,41 @@ async def test_start_session_asks_the_client_for_the_calling_session(
 
 
 @pytest.mark.asyncio
+async def test_start_session_remembers_the_session_it_started(tmp_path: Path) -> None:
+    """*Prepare*: A client that starts a session.
+    *Do*: The session starts one.
+    *Assert*: The caller remembers that session by the server's id, which its
+    peer tools take.
+    """
+
+    # Prepare
+    async def answer(params: SessionSpawnParams) -> SessionSpawnResponse:
+        return SessionSpawnResponse(session_id="server-1", title=params.title)
+
+    remembered: list[str] = []
+
+    async def remember(child_id: str) -> None:
+        remembered.append(child_id)
+
+    def origin(_session_id: str) -> SessionSpawnOrigin:
+        return replace(
+            _parent_in_a_managed_worktree(_session_id), remember_started=remember
+        )
+
+    # Do
+    await _executor(
+        tmp_path, session_spawner=_FakeSpawner(answer), session_origin=origin
+    )(
+        _start_session(
+            "start", prompt="Fix it", placement="new_worktree", link="detached"
+        )
+    )
+
+    # Assert
+    assert remembered == ["server-1"]
+
+
+@pytest.mark.asyncio
 async def test_start_session_starts_the_session_on_the_callers_agent(
     tmp_path: Path,
 ) -> None:
@@ -1330,12 +1388,13 @@ async def test_the_link_decides_whether_the_client_attaches_the_session(
     [
         (
             "/code/p/spawned-1",
-            "Started [Fix](/code/p/spawned-1). It is a session of its own and "
-            "will not report back here.",
+            "Started [Fix](/code/p/spawned-1). It is a session of its own: its "
+            "final message will not come back here.",
         ),
         (
             None,
-            'Started "Fix". It is a session of its own and will not report back here.',
+            'Started "Fix". It is a session of its own: its final message will '
+            "not come back here.",
         ),
     ],
 )
@@ -1410,7 +1469,7 @@ async def test_start_session_asks_for_approval_by_default(
     resolver = UnifiedPermissionResolver(manager, store, orchestrator)
     resolver.provided_names.register(VIBE_TOOL_GROUP, VIBE_PROVIDED_TOOL_NAMES)
 
-    assert VIBE_PROVIDED_TOOL_MODES[START_SESSION_TOOL_NAME] == "ask"
+    assert START_SESSION_TOOL_NAME not in VIBE_PROVIDED_TOOL_MODES
     outcome = await resolver.resolve(
         f"{VIBE_TOOL_GROUP}.{START_SESSION_TOOL_NAME}",
         {"prompt": "Fix it", "placement": "new_worktree", "link": "attached"},
@@ -1447,17 +1506,13 @@ async def test_start_session_names_the_session_by_its_title_and_link(
 
 
 @pytest.mark.asyncio
-async def test_start_session_names_the_session_by_the_clients_id(
+async def test_start_session_names_the_session_by_the_servers_id(
     tmp_path: Path,
 ) -> None:
-    """The id the client's session tools take, which the app server's own id
-    stops matching after a handoff.
-    """
+    """The id the session tools take, which the server answers itself."""
 
     async def hosted(params: SessionSpawnParams) -> SessionSpawnResponse:
-        return SessionSpawnResponse(
-            session_id="app-server-1", client_session_id="code-session-1"
-        )
+        return SessionSpawnResponse(session_id="app-server-1")
 
     execute = _executor(tmp_path, session_spawner=_FakeSpawner(hosted))
     started = await execute(
@@ -1468,7 +1523,7 @@ async def test_start_session_names_the_session_by_the_clients_id(
 
     assert isinstance(started, RustToolSucceededEvent)
     assert isinstance(started.result.structured_content, dict)
-    assert started.result.structured_content["session_id"] == "code-session-1"
+    assert started.result.structured_content["session_id"] == "app-server-1"
 
 
 @pytest.mark.asyncio
@@ -1537,3 +1592,104 @@ async def test_running_the_same_call_again_asks_for_the_same_session(
     first, replayed, other = (request.idempotency_key for request in spawner.requests)
     assert first == replayed
     assert other != first
+
+
+class _AllowingClassifier:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def classify(
+        self, request: RiskClassificationRequest
+    ) -> RiskClassificationResult:
+        self.calls.append(request.tool_name)
+        return RiskClassificationResult(
+            verdict=ClassificationVerdict.ALLOW,
+            tier=ClassificationTier.FAST,
+            reason="scoped brief",
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "provided_tool_mode", "classified", "prompted"),
+    [
+        (START_SESSION_TOOL_NAME, "classify", True, False),
+        ("send_to_session", "classify", True, False),
+        (START_SESSION_TOOL_NAME, "ask", False, True),
+        ("send_to_session", "ask", False, True),
+        ("archive_sessions", "classify", False, True),
+    ],
+)
+async def test_smart_approve_classifies_starting_and_messaging_sessions(
+    tmp_path: Path,
+    tool_name: str,
+    provided_tool_mode: str,
+    classified: bool,
+    prompted: bool,
+) -> None:
+    """Smart approve asks its classifier about a session start or message,
+    where the other policies ask the user; archiving still asks the user.
+    """
+    config = build_test_vibe_config(tools={})
+    orchestrator = FakeConfigOrchestrator(config)
+    store = PermissionStore()
+    manager = ToolManager(
+        lambda: orchestrator.config,
+        defer_mcp=True,
+        cwd=tmp_path,
+        harness_files=HarnessFilesManager().for_session(tmp_path),
+        permission_getter=store.get_tool_permission,
+    )
+    resolver = UnifiedPermissionResolver(manager, store, orchestrator)
+    resolver.provided_names.register(VIBE_TOOL_GROUP, VIBE_PROVIDED_TOOL_NAMES)
+    classifier = _AllowingClassifier()
+    prompts: list[str] = []
+    ran: list[str] = []
+
+    async def request_approval(action, _reason, _required, **_options):
+        prompts.append(action.call.tool_name)
+        return ApprovalGrant.ONCE
+
+    async def execute_tool(action):
+        ran.append(action.call.tool_name)
+        return RustToolFailedEvent(
+            action_id=action.action_id,
+            call_id=action.call_id,
+            result=RustToolFailureResult(
+                error=RustProtocolError(
+                    code="stub", message="ran", retryable=False, details=None
+                )
+            ),
+        )
+
+    execute = build_local_action_executor(
+        LocalRuntimeAdapterConfig.at(
+            tmp_path,
+            credentials=StaticProviderCredentials("test-key"),
+            permission_resolver=resolver.resolve,
+            provided_tool_mode=provided_tool_mode,
+        ),
+        request_approval=request_approval,
+        provided_tool_executor=execute_tool,
+        classifier_factory=lambda _config: classifier,
+        provided_tool_modes={VIBE_TOOL_GROUP: VIBE_PROVIDED_TOOL_MODES},
+    )
+
+    await execute(
+        RustProvidedToolCallAction(
+            action_id="a1",
+            turn_id="turn-1",
+            call_id="call-a1",
+            call=RustProvidedToolCall(
+                group_name=VIBE_TOOL_GROUP,
+                tool_name=tool_name,
+                arguments={"prompt": "Fix the flaky test in tests/x.py"},
+            ),
+        )
+    )
+
+    assert (bool(classifier.calls), bool(prompts), ran) == (
+        classified,
+        prompted,
+        [tool_name],
+    )

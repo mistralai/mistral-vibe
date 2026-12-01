@@ -52,13 +52,13 @@ fn gitlab(id: &str, iid: u64, discovered_at: &str) -> PublicSessionArtifact {
 }
 
 #[test]
-fn label_uses_the_pr_number_for_github() {
-    assert_eq!(artifacts::label(&github("a1", 123, T1)), "PR #123");
-}
-
-#[test]
-fn label_uses_the_mr_iid_for_gitlab() {
-    assert_eq!(artifacts::label(&gitlab("a1", 7, T1)), "MR !7");
+fn label_uses_the_forge_number() {
+    for (case, artifact, want) in [
+        ("github PR number", github("a1", 123, T1), "PR #123"),
+        ("gitlab MR iid", gitlab("a1", 7, T1), "MR !7"),
+    ] {
+        assert_eq!(artifacts::label(&artifact), want, "{case}");
+    }
 }
 
 #[test]

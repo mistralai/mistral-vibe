@@ -88,6 +88,7 @@ fn file_system_specs(config: &HarnessConfig) -> Vec<file_system::ToolSpec> {
     file_system::exposed_tools(
         config.settings.tools.command_environment,
         bash_timeout(config),
+        config.settings.tools.bash.descriptions,
         config.settings.tools.background_processes.is_enabled(),
         direct_read_file_support(config),
         file_system::Exposure::Direct,
@@ -120,6 +121,7 @@ fn session_filesystem_tools(config: &HarnessConfig) -> Vec<ToolBinding> {
     filesystem_tools(
         config.settings.tools.command_environment,
         bash_timeout(config),
+        config.settings.tools.bash.descriptions,
         config.settings.tools.background_processes.is_enabled(),
         direct_read_file_support(config),
     )
@@ -128,32 +130,40 @@ fn session_filesystem_tools(config: &HarnessConfig) -> Vec<ToolBinding> {
 fn filesystem_tools(
     environment: CommandEnvironment,
     timeout: file_system::BashTimeout,
+    descriptions: file_system::BashDescriptions,
     background: bool,
     read_file: file_system::ReadFileSupport,
 ) -> Vec<ToolBinding> {
     let exposure = file_system::Exposure::Direct;
-    file_system::exposed_tools(environment, timeout, background, read_file, exposure)
-        .into_iter()
-        .map(|spec| {
-            let name = spec.direct_name;
-            ToolBinding {
-                descriptor: TypeScriptTool {
+    file_system::exposed_tools(
+        environment,
+        timeout,
+        descriptions,
+        background,
+        read_file,
+        exposure,
+    )
+    .into_iter()
+    .map(|spec| {
+        let name = spec.direct_name;
+        ToolBinding {
+            descriptor: TypeScriptTool {
+                name: name.to_string(),
+                programmatic_name: ProgrammaticName {
+                    namespace: file_system::NAMESPACE.to_string(),
                     name: name.to_string(),
-                    programmatic_name: ProgrammaticName {
-                        namespace: file_system::NAMESPACE.to_string(),
-                        name: name.to_string(),
-                    },
-                    description: spec.description,
-                    input_schema: spec.input_schema,
-                    output_schema: Some(spec.output_schema),
-                    runtime_builtin: Some(spec.name.runtime_tool()),
                 },
-                target: ToolTarget::RuntimeBuiltin {
-                    name: spec.name.runtime_tool(),
-                },
-            }
-        })
-        .collect()
+                description: spec.description,
+                input_schema: spec.input_schema,
+                output_schema: Some(spec.output_schema),
+                runtime_builtin: Some(spec.name.runtime_tool()),
+            },
+            target: ToolTarget::RuntimeBuiltin {
+                name: spec.name.runtime_tool(),
+            },
+        }
+    })
+    .collect()
 }
 
 fn subagent_tools(mode: &subagents::Mode, prompts: &subagents::Prompts) -> Vec<ToolBinding> {
@@ -238,7 +248,11 @@ pub(crate) fn builtin_direct_tools(config: &HarnessConfig) -> Vec<ToolDefinition
                 parameters: tool.descriptor.input_schema,
             }),
     );
-    if let Some(spec) = skills::direct_tool(config.settings.tools.skills, config.skills()) {
+    if let Some(spec) = skills::direct_tool(
+        config.settings.tools.skills,
+        config.skills(),
+        config.settings.context.catalogs,
+    ) {
         tools.push(ToolDefinition {
             name: spec.name.direct_name().to_string(),
             description: spec.description.to_string(),
@@ -412,7 +426,7 @@ Example:
         let mut config = config();
         config.settings.tools.background_processes = BackgroundProcessMode::Disabled;
         let mut background = config.clone();
-        background.settings.tools.background_processes = BackgroundProcessMode::Enabled;
+        background.settings.tools.background_processes = BackgroundProcessMode::ENABLED;
 
         // Do
         let bash = |config: &HarnessConfig| {
@@ -511,6 +525,7 @@ Example:
         let bindings = filesystem_tools(
             CommandEnvironment::Unix,
             file_system::BashTimeout::default(),
+            file_system::BashDescriptions::Enabled,
             true,
             file_system::ReadFileSupport::default(),
         )
@@ -563,7 +578,7 @@ Example:
 
         // Do
         let baseline = hook_tool_catalog(&config);
-        config.settings.tools.background_processes = BackgroundProcessMode::Enabled;
+        config.settings.tools.background_processes = BackgroundProcessMode::ENABLED;
         config.settings.tools.subagents = SubagentMode::enabled();
         config.settings.tools.model_wait =
             serde_json::from_value(serde_json::json!({"mode": "enabled"})).unwrap();
@@ -668,20 +683,23 @@ Example:
     #[test]
     fn runtime_builtin_names_round_trip_through_their_live_wire_encoding() {
         // Prepare
-        let names = file_system::runtime_contracts(file_system::BashTimeout::default())
-            .into_iter()
-            .map(|contract| contract.name)
-            .chain(
-                non_filesystem_runtime_builtin_tools(30_000, false)
-                    .into_iter()
-                    .map(|tool| match tool.target {
-                        ToolTarget::RuntimeBuiltin { name } => name,
-                        ToolTarget::Provided { .. } => {
-                            unreachable!("resolved built-in tools contain no provided tools")
-                        }
-                    }),
-            )
-            .collect::<Vec<_>>();
+        let names = file_system::runtime_contracts(
+            file_system::BashTimeout::default(),
+            file_system::BashDescriptions::Disabled,
+        )
+        .into_iter()
+        .map(|contract| contract.name)
+        .chain(
+            non_filesystem_runtime_builtin_tools(30_000, false)
+                .into_iter()
+                .map(|tool| match tool.target {
+                    ToolTarget::RuntimeBuiltin { name } => name,
+                    ToolTarget::Provided { .. } => {
+                        unreachable!("resolved built-in tools contain no provided tools")
+                    }
+                }),
+        )
+        .collect::<Vec<_>>();
 
         // Do
         let round_tripped = names

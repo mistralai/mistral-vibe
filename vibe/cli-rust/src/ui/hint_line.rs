@@ -8,7 +8,7 @@ use ratatui::Frame;
 use super::theme;
 use crate::hints::{self, action, key, Hint};
 
-/// The `/thinking` picker's hints.
+/// The hints of the pickers that save on Enter and keep a pick to the session on `s`: `/thinking` and the mode picker.
 pub(crate) const PICK_HINTS: &[Hint] = &[
     hints::NAVIGATE,
     (key::ENTER, action::SAVE),

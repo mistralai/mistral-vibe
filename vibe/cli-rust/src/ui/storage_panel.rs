@@ -2,11 +2,11 @@
 
 use ratatui::layout::Rect;
 use ratatui::style::Style;
-use ratatui::widgets::{Block, Borders, Clear};
 use ratatui::Frame;
 
 use super::storage_rows::{self as rows, Runs};
-use super::{list_cursor, theme};
+use super::theme::on_bg;
+use super::{list_cursor, popup_box};
 use crate::app::App;
 use crate::hints::{self, action, key, Hint};
 use crate::storage_panel::model;
@@ -55,20 +55,8 @@ fn draw_box(
     list: &[Line],
     bottom: &[Line],
 ) {
-    f.render_widget(Clear, area);
-    let bg = theme::background();
-    f.buffer_mut().set_style(area, Style::default().bg(bg));
-    let border = theme::border_style().bg(bg);
-    f.render_widget(
-        Block::default().borders(Borders::ALL).border_style(border),
-        area,
-    );
-    let inner = Rect::new(
-        area.x + 2,
-        area.y + 1,
-        area.width.saturating_sub(4),
-        area.height.saturating_sub(2),
-    );
+    popup_box::frame(f, area, on_bg::border());
+    let inner = super::bottom_app::content(area);
     let mut y = inner.y;
     for line in top {
         draw_line(f, inner, y, line);
@@ -111,11 +99,7 @@ fn draw_line(f: &mut Frame, inner: Rect, y: u16, line: &Line) {
         list_cursor::paint(f, bar);
     }
     let indent = if line.option.is_some() { 2 } else { 0 };
-    let mut x = bar.x + indent;
-    for (text, style) in &line.runs {
-        let room = bar.right().saturating_sub(x) as usize;
-        x = f.buffer_mut().set_stringn(x, y, text, room, *style).0;
-    }
+    super::runs::draw(f, bar.x + indent, y, bar.right(), &line.runs);
 }
 
 /// The header lines, the scrolling list, and the lines under it.
@@ -211,7 +195,7 @@ fn footer(app: &App) -> Vec<Hint> {
     if state.busy.is_some() {
         return match crate::storage_panel::waiting_for_scan(app) {
             true => vec![hints::CLOSE],
-            false => Vec::new(),
+            false => vec![(key::ESC, action::CLOSE_KEEP_RUNNING)],
         };
     }
     if let Some(confirm) = &state.confirm {

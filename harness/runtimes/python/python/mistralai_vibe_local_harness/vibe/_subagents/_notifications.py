@@ -57,7 +57,16 @@ def pending_notification(
 
 
 def notification_id(child: ChildSessionRecord, outcome: ChildTurnOutcome) -> str:
+    # Durable: `child_session_id_of` reads the child Session back from this ID
+    # for the public `agent_result` entry, so a format change must update it.
     return f"subagent:{child.child_session_id}:{child.agent_name}:{outcome.generation}:{outcome.type}"
 
 
-__all__ = ["notification_id", "pending_notification"]
+def child_session_id_of(notification_id: str) -> str | None:
+    """The child session ID that `notification_id` embeds, else None."""
+    prefix, _, rest = notification_id.partition(":")
+    child_session_id = rest.partition(":")[0]
+    return child_session_id if prefix == "subagent" and child_session_id else None
+
+
+__all__ = ["child_session_id_of", "notification_id", "pending_notification"]

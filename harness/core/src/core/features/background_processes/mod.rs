@@ -12,7 +12,13 @@ pub(crate) const SEARCH_DESCRIPTION: &str =
 
 /// `wait_offered`: the Session offers the `wait` tool, so the section tells the model to wait
 /// for a process with it. Without it, `tools.process.output` already waits for output or the end.
-pub(crate) fn prompt_section(profile: CommandEnvironmentProfile, wait_offered: bool) -> String {
+/// `ends_wake`: a process's end starts a Turn in this idle agent, so the model may end its Turn
+/// while a process runs.
+pub(crate) fn prompt_section(
+    profile: CommandEnvironmentProfile,
+    wait_offered: bool,
+    ends_wake: bool,
+) -> String {
     let mut section = format!(
         r#"## Background processes
 
@@ -27,10 +33,17 @@ Use background processes through the programmatic `tools.process` namespace when
 Use ordinary `tools.file_system.{tool_name}` for commands whose complete result is needed immediately. Keep each returned process ID and output cursor. The Runtime injects a metadata-only notification when a process reaches a terminal state; call `tools.process.output` to inspect remaining output before drawing conclusions and stop processes that are no longer needed."#,
         tool_name = profile.tool_name,
     );
-    if wait_offered {
-        section.push_str(
+    match (wait_offered, ends_wake) {
+        (true, false) => section.push_str(
             "\n\nWhen you have nothing else to do until a process ends, call `wait`: it returns when the process's notification arrives. Then inspect its output.",
-        );
+        ),
+        (true, true) => section.push_str(
+            "\n\nIf you need a process's end to finish your current answer, call `wait` before your final answer: it returns when the process's notification arrives. Then inspect its output. Otherwise you may end your turn while processes run: say in your final answer what you started. A process that ends after your final answer wakes you: a new turn starts with its notification, so you can then inspect its output and report.",
+        ),
+        (false, true) => section.push_str(
+            "\n\nYou may end your turn while processes run: say in your final answer what you started. A process that ends after your final answer wakes you: a new turn starts with its notification, so you can then inspect its output and report.",
+        ),
+        (false, false) => {}
     }
     section
 }

@@ -16,7 +16,10 @@ use crate::server::Client;
 /// per dispatch, so the reducer can tell when the UI is settled again.
 pub enum CommandEvent {
     Plugins(Box<crate::plugins::Event>),
+    /// The session's plugins for the `@` popup.
+    PluginMentions(Box<crate::completion_manager::plugin_entries::Loaded>),
     TrustedFolders(Box<crate::trusted_folders::Event>),
+    Hooks(Box<crate::hooks::Event>),
     Skills(Box<crate::skills_browser::Event>),
     /// The `/context` breakdown read, with the generation it was requested at.
     Context(Box<(u64, crate::context_app::Event)>),
@@ -130,6 +133,12 @@ impl From<crate::plugins::Event> for CommandEvent {
 impl From<crate::trusted_folders::Event> for CommandEvent {
     fn from(event: crate::trusted_folders::Event) -> Self {
         Self::TrustedFolders(Box::new(event))
+    }
+}
+
+impl From<crate::hooks::Event> for CommandEvent {
+    fn from(event: crate::hooks::Event) -> Self {
+        Self::Hooks(Box::new(event))
     }
 }
 

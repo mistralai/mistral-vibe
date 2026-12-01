@@ -52,6 +52,9 @@ class _RecordingHost:
     async def archive_open(self, params: Any) -> None:
         return None
 
+    async def update_seen_state_open(self, session_id: str, transform: Any) -> bool:
+        return False
+
     async def reload_config_files(self) -> None:
         self.reloads += 1
 

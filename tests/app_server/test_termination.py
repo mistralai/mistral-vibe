@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterator
+import errno
 from io import BytesIO
+import json
+import logging
 import os
 from pathlib import Path
 import signal
@@ -18,6 +21,8 @@ from vibe.app_server._host import HostRequestHandler
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._runtime import HarnessProcess, create_harness_server
 from vibe.app_server._session_backend_port import SessionBackendHost
+from vibe.app_server._session_data_store import SessionDataStore
+from vibe.app_server._session_hosts import NO_SESSION_HOSTS
 from vibe.app_server._termination import (
     TERMINATED_EXIT_CODE,
     InputEndingTransport,
@@ -26,12 +31,18 @@ from vibe.app_server._termination import (
 from vibe.app_server.multiplex import (
     _CHANNEL_INBOX_SIZE,
     ChannelOpen,
+    ChannelServer,
     _ChannelTransport,
     serve_multiplexed,
 )
 from vibe.app_server.server import AppServer
-from vibe.app_server.transport import JsonRpcTransport, memory_transport_pair
+from vibe.app_server.transport import (
+    JsonRpcTransport,
+    StdioJsonRpcTransport,
+    memory_transport_pair,
+)
 from vibe.core.config.harness_files import HarnessFilesManager
+from vibe.observability.logging import app_server_channel
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
 
@@ -126,6 +137,7 @@ async def test_a_server_closing_itself_mid_read_ends_its_serving_cleanly(
             experiments=process_services.experiments,
             model_catalog=process_services.model_catalog,
         ),
+        session_hosts=NO_SESSION_HOSTS,
     )
     serving = asyncio.create_task(server.serve())
     await asyncio.sleep(0)
@@ -166,6 +178,7 @@ def _server_over(
             experiments=services.experiments,
             model_catalog=services.model_catalog,
         ),
+        session_hosts=NO_SESSION_HOSTS,
     )
 
 
@@ -410,7 +423,7 @@ async def test_a_sigtermed_stdio_server_closes_as_on_the_end_of_its_stdin(
 
     exits: list[int] = []
     monkeypatch.setattr(
-        "vibe.app_server._runtime.create_harness_server", create_harness_server
+        "vibe.app_server._serving.create_harness_server", create_harness_server
     )
     monkeypatch.setattr(_termination, "_exit_now", exits.append)
     serving = asyncio.create_task(
@@ -426,6 +439,101 @@ async def test_a_sigtermed_stdio_server_closes_as_on_the_end_of_its_stdin(
     assert exits == [TERMINATED_EXIT_CODE]
     # The real process exits instead: the loop would wait for the read.
     stdin.released.set()
+
+
+class _StdinWith(OpenStdin):
+    """An open stdin that first reads ``frames``."""
+
+    def __init__(self, *frames: dict[str, Any]) -> None:
+        super().__init__()
+        self._lines = [json.dumps(frame).encode() + b"\n" for frame in frames]
+
+    def readline(self) -> bytes:
+        return self._lines.pop(0) if self._lines else super().readline()
+
+
+class _ClosedStdout:
+    """A stdout whose reader quit: every write fails, as on a closed pipe."""
+
+    def write(self, data: bytes, /) -> int:
+        raise BrokenPipeError(errno.EPIPE, os.strerror(errno.EPIPE))
+
+    def flush(self, /) -> None:
+        pass
+
+
+@posix_only
+@pytest.mark.asyncio
+async def test_a_client_gone_mid_sigterm_shutdown_lets_every_channel_finish_it(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """As Vibe Desktop quits: it sends SIGTERM, then exits and closes its end
+    of stdout while the sessions still flush.
+    """
+    stdin = _StdinWith(*({"channelId": c, "message": {"id": 1}} for c in "12"))
+    transport = StdioJsonRpcTransport(stdin, _ClosedStdout())
+    shutting_down: dict[str, asyncio.Event] = {}
+    flushed = asyncio.Event()
+    shutdowns: list[str] = []
+
+    async def create_channel(
+        channel: JsonRpcTransport, _options: ChannelOpen | None
+    ) -> ChannelServer:
+        channel_id = app_server_channel.get()
+        assert channel_id is not None
+        shutting_down[channel_id] = asyncio.Event()
+
+        class FlushingServer:
+            async def serve(self) -> None:
+                async for _ in channel.messages():
+                    pass
+                shutting_down[channel_id].set()
+                try:
+                    # Channel 2 still flushes when channel 1 acknowledges its close.
+                    if channel_id == "2":
+                        await flushed.wait()
+                except asyncio.CancelledError:
+                    shutdowns.append(f"{channel_id} cancelled")
+                    raise
+                shutdowns.append(f"{channel_id} done")
+
+        return FlushingServer()
+
+    exits: list[int] = []
+
+    async def serve() -> None:
+        with ending_on_sigterm(transport, exit_process=exits.append) as ending:
+            await serve_multiplexed(ending, create_channel)
+
+    serving = asyncio.create_task(serve())
+    try:
+        await _wait_for(lambda: len(shutting_down) == 2)
+        # The first write after the client quit stops the writer: every later
+        # send fails, the close acknowledgements included.
+        async with asyncio.timeout(5):
+            while True:
+                try:
+                    await transport.send({"jsonrpc": "2.0", "method": "ping"})
+                except RuntimeError:
+                    break
+                await asyncio.sleep(0.01)
+
+        os.kill(os.getpid(), signal.SIGTERM)
+        await _wait_for(lambda: "1 done" in shutdowns)
+        await shutting_down["2"].wait()
+        flushed.set()
+        async with asyncio.timeout(5):
+            await serving
+    finally:
+        flushed.set()
+        # A failure before the SIGTERM must not leave its handler installed.
+        serving.cancel()
+        await asyncio.gather(serving, return_exceptions=True)
+        stdin.released.set()
+
+    assert shutdowns == ["1 done", "2 done"]
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
+    assert exits == [TERMINATED_EXIT_CODE]
 
 
 _FAKE_MODEL_CONFIG = """
@@ -487,16 +595,18 @@ async def test_input_ending_while_a_stop_saves_the_session_ends_serving_cleanly(
     await request(1, "initialize", {"clientInfo": {"name": "test", "version": "1"}})
     await client.send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
     started = await request(2, "session/start", {"agentConfig": {"cwd": str(tmp_path)}})
-    persist = adapter_module.persist_metadata
+    persist = SessionDataStore.write_metadata
     saving = asyncio.Event()
 
-    async def hold_first_save(metadata: Any, session_dir: Path) -> None:
+    async def hold_first_save(
+        store: SessionDataStore, metadata: Any, *, base: Any, derived: Any = ()
+    ) -> Any:
         if not saving.is_set():
             saving.set()
             await asyncio.Event().wait()
-        await persist(metadata, session_dir)
+        return await persist(store, metadata, base=base, derived=derived)
 
-    monkeypatch.setattr(adapter_module, "persist_metadata", hold_first_save)
+    monkeypatch.setattr(SessionDataStore, "write_metadata", hold_first_save)
     # As a session with a turn to save.
     monkeypatch.setattr(
         adapter_module.UnifiedHarnessBackendAdapter, "_persists_to_disk", lambda _: True

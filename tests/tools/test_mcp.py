@@ -170,7 +170,7 @@ class TestMCPHttpClient:
             )
 
         create_client.assert_called_once_with(
-            {"Authorization": "Bearer token"}, auth=None
+            {"Authorization": "Bearer token"}, auth=None, user_agent=None
         )
         assert fake_client.entered is True
         assert fake_client.closed is True

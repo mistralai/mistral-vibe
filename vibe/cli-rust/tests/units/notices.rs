@@ -34,6 +34,12 @@ fn messages(app: &App) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Asserts the transcript holds exactly one message, `(role, text)`.
+#[track_caller]
+fn assert_only(app: &App, role: &str, text: &str) {
+    assert_eq!(messages(app), vec![(role.to_owned(), text.to_owned())]);
+}
+
 fn runtime(issues: Value, warnings: &[&str]) -> Value {
     json!({"runtime": {"issues": issues, "config": {"validationWarnings": warnings}}})
 }
@@ -48,13 +54,7 @@ fn startup_issues_and_warnings_share_one_box() {
         &runtime(issues, &["Model 'toto' is not available."]),
     );
 
-    assert_eq!(
-        messages(&app),
-        vec![(
-            "startup_notices".to_owned(),
-            "- \\/proj\\/\\.vibe\\/skills\\/broken\\/SKILL\\.md\\: Failed to load\\: bad yaml\n- Model \\'toto\\' is not available\\.".to_owned()
-        )]
-    );
+    assert_only(&app, "startup_notices", "- \\/proj\\/\\.vibe\\/skills\\/broken\\/SKILL\\.md\\: Failed to load\\: bad yaml\n- Model \\'toto\\' is not available\\.");
     assert!(app.overlays.notice.is_none());
 }
 
@@ -66,12 +66,10 @@ fn a_warning_before_the_first_turn_joins_the_box() {
     notices::warn(&mut app, "MCP server 'github' failed to connect: timeout.");
     notices::warn(&mut app, "MCP server 'github' failed to connect: timeout.");
 
-    assert_eq!(
-        messages(&app),
-        vec![(
-            "startup_notices".to_owned(),
-            "- first\n- MCP server \\'github\\' failed to connect\\: timeout\\.".to_owned()
-        )]
+    assert_only(
+        &app,
+        "startup_notices",
+        "- first\n- MCP server \\'github\\' failed to connect\\: timeout\\.",
     );
 }
 
@@ -96,10 +94,7 @@ fn a_cleared_box_mounts_again_with_every_warning() {
 
     notices::warn(&mut app, "second");
 
-    assert_eq!(
-        messages(&app),
-        vec![("startup_notices".to_owned(), "- first\n- second".to_owned())]
-    );
+    assert_only(&app, "startup_notices", "- first\n- second");
 }
 
 #[test]
@@ -112,10 +107,7 @@ fn a_restored_transcript_gets_the_box_back_on_sync() {
 
     notices::sync(&mut app);
 
-    assert_eq!(
-        messages(&app),
-        vec![("startup_notices".to_owned(), "- first".to_owned())]
-    );
+    assert_only(&app, "startup_notices", "- first");
 }
 
 #[test]
@@ -124,10 +116,7 @@ fn errors_are_sanitized() {
 
     notices::error(&mut app, "\u{1b}[1mboom\u{1b}[0m");
 
-    assert_eq!(
-        messages(&app),
-        vec![("notice_error".to_owned(), "boom".to_owned())]
-    );
+    assert_only(&app, "notice_error", "boom");
 }
 
 #[test]
@@ -158,13 +147,7 @@ fn startup_messages_are_markdown_escaped() {
 
     notices::warn(&mut app, "\u{1b}[31mbad\u{1b}[0m `code` *star*");
 
-    assert_eq!(
-        messages(&app),
-        vec![(
-            "startup_notices".to_owned(),
-            "- bad \\`code\\` \\*star\\*".to_owned()
-        )]
-    );
+    assert_only(&app, "startup_notices", "- bad \\`code\\` \\*star\\*");
 }
 
 #[test]
@@ -181,31 +164,21 @@ fn a_closed_box_stays_gone_after_a_transcript_restore() {
 }
 
 #[test]
-fn a_clear_drops_the_startup_warnings() {
-    let mut app = App::default();
-    notices::warn(&mut app, "before clear");
+fn a_clear_restarts_the_startup_box_with_only_later_warnings() {
+    let pending: fn(&mut App) = |app| notices::warn(app, "before clear");
+    for (case, before) in [
+        ("drops pending warnings", pending),
+        ("reopens after a turn", notices::close_startup),
+    ] {
+        let mut app = App::default();
+        before(&mut app);
 
-    clear(&mut app);
-    notices::warn(&mut app, "after clear");
+        clear(&mut app);
+        notices::warn(&mut app, "after clear");
 
-    assert_eq!(
-        messages(&app),
-        vec![("startup_notices".to_owned(), "- after clear".to_owned())]
-    );
-}
-
-#[test]
-fn a_clear_after_a_turn_reopens_the_startup_box() {
-    let mut app = App::default();
-    notices::close_startup(&mut app);
-
-    clear(&mut app);
-    notices::warn(&mut app, "after clear");
-
-    assert_eq!(
-        messages(&app),
-        vec![("startup_notices".to_owned(), "- after clear".to_owned())]
-    );
+        let want = vec![("startup_notices".to_owned(), "- after clear".to_owned())];
+        assert_eq!(messages(&app), want, "{case}");
+    }
 }
 
 #[test]
@@ -217,12 +190,10 @@ fn an_error_never_joins_the_startup_box() {
         "Your administrator-managed configuration could not be applied",
     );
 
-    assert_eq!(
-        messages(&app),
-        vec![(
-            "notice_error".to_owned(),
-            "Your administrator-managed configuration could not be applied".to_owned()
-        )]
+    assert_only(
+        &app,
+        "notice_error",
+        "Your administrator-managed configuration could not be applied",
     );
 }
 
@@ -304,16 +275,11 @@ fn a_huge_failure_mounts_capped() {
 
     notices::failed(&mut app, &"A".repeat(1_200_000));
 
-    assert_eq!(
-        messages(&app),
-        vec![(
-            "command_error".to_owned(),
-            format!(
-                "{}{MESSAGE_TRUNCATION_MARKER}",
-                "A".repeat(MESSAGE_MAX_CHARS)
-            )
-        )]
+    let capped = format!(
+        "{}{MESSAGE_TRUNCATION_MARKER}",
+        "A".repeat(MESSAGE_MAX_CHARS)
     );
+    assert_only(&app, "command_error", &capped);
 }
 
 #[test]
@@ -325,10 +291,7 @@ fn withdrawing_one_of_several_warnings_keeps_the_others() {
     assert!(notices::withdraw(&mut app, "first"));
     assert!(!notices::withdraw(&mut app, "first"));
 
-    assert_eq!(
-        messages(&app),
-        vec![("startup_notices".to_owned(), "- second".to_owned())]
-    );
+    assert_only(&app, "startup_notices", "- second");
 }
 
 #[test]
@@ -339,10 +302,7 @@ fn withdrawing_the_last_warning_removes_the_box() {
     assert!(notices::withdraw(&mut app, "only"));
     notices::warn(&mut app, "later");
 
-    assert_eq!(
-        messages(&app),
-        vec![("startup_notices".to_owned(), "- later".to_owned())]
-    );
+    assert_only(&app, "startup_notices", "- later");
 }
 
 #[test]
@@ -361,13 +321,7 @@ fn a_markdown_warning_keeps_its_code_spans_and_skips_a_closed_box() {
 
     notices::warn_markdown(&mut app, "run `vibe`");
 
-    assert_eq!(
-        messages(&app),
-        vec![(
-            "startup_notices".to_owned(),
-            "- plain \\`x\\`\n- run `vibe`".to_owned()
-        )]
-    );
+    assert_only(&app, "startup_notices", "- plain \\`x\\`\n- run `vibe`");
     assert!(notices::withdraw(&mut app, "run `vibe`"));
 
     notices::close_startup(&mut app);

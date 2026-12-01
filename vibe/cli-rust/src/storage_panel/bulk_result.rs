@@ -27,6 +27,7 @@ pub(super) fn finish_bulk(app: &mut App, measured: Option<&StorageUsageUpdated>)
     let Some(bulk) = app.storage.bulk.take() else {
         return;
     };
+    app.storage.busy = None;
     let done: HashSet<String> = bulk.done.iter().cloned().collect();
     let refused = bulk
         .acted
@@ -52,7 +53,8 @@ fn archived(
     report::bulk_archive(
         app,
         &report::BulkCounts {
-            suggested: bulk.suggested,
+            source: report::Source::Review,
+            suggested: Some(bulk.suggested),
             selected: bulk.selected.len(),
             archived: bulk.done.len(),
             refused,

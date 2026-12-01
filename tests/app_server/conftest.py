@@ -11,6 +11,7 @@ from tests.stubs.process_services import (
     FakeOrgConfigServer,
     fake_process_services,
 )
+from vibe.app_server import _left_turns
 from vibe.app_server._process_services import ProcessServices
 
 
@@ -21,6 +22,14 @@ def _direct_path_tests_turn_the_session_api_off(
     """Turn the Session API switch off for the tests written for the direct path."""
     if request.path.name == "test_unified_harness_backend_direct.py":
         monkeypatch.setenv("VIBE_EXPERIMENTAL_LOCAL_RUNTIME_SESSION_API", "false")
+
+
+@pytest.fixture(autouse=True)
+def _left_turns_listing_without_grace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests' channels rarely list first: their left turns resume at once."""
+    monkeypatch.setattr(_left_turns, "LISTING_GRACE_S", 0.0)
+    monkeypatch.setattr(_left_turns, "STARTUP_GRACE_S", 0.0)
+    monkeypatch.setattr(_left_turns, "LAUNCH_STAGGER_S", 0.0)
 
 
 # Asserts what the skill store cleanup left behind through a session, so it

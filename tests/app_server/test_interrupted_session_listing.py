@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+import inspect
 from pathlib import Path
 import shutil
+import threading
 import tomllib
 from typing import Any, cast
 
@@ -16,6 +18,7 @@ from mistralai_vibe_local_harness.protocol import (
     RustTextContentBlock,
 )
 from mistralai_vibe_local_harness.vibe._host import UnifiedHarnessSessionBackendHost
+from mistralai_vibe_local_harness.vibe._storage import UnifiedSessionStore
 from tests.app_server._session_api_harness import USAGE
 from tests.app_server.test_unified_harness_backend_adapter import _harness_backend_host
 from tests.conftest import build_test_vibe_config
@@ -62,6 +65,25 @@ def _answer_then_hold(monkeypatch: pytest.MonkeyPatch) -> list[asyncio.Event]:
 
     monkeypatch.setattr(_local_actions, "execute_completion", execute_completion)
     return calls
+
+
+def _pausable_stores(monkeypatch: pytest.MonkeyPatch) -> threading.RLock:
+    """Every session store call runs under the returned lock, so holding it
+    pauses the stores between two writes, as a killed process leaves them.
+    """
+    lock = threading.RLock()
+
+    def held(call: Callable[..., Any]) -> Callable[..., Any]:
+        def under_lock(*args: Any, **kwargs: Any) -> Any:
+            with lock:
+                return call(*args, **kwargs)
+
+        return under_lock
+
+    for name, call in list(vars(UnifiedSessionStore).items()):
+        if not name.startswith("_") and inspect.isfunction(call):
+            monkeypatch.setattr(UnifiedSessionStore, name, held(call))
+    return lock
 
 
 async def _until_idle(backend: Any) -> None:
@@ -131,6 +153,7 @@ async def test_interrupted_sessions_are_listed_to_the_owner_that_left_them(
     """
     # Prepare
     answered, held = _answer_then_hold(monkeypatch)
+    stores = _pausable_stores(monkeypatch)
     _persist_sessions(config_dir, tmp_path)
     first = _Multiplexed(process_services)
     await first.open("1", **DESKTOP)
@@ -143,7 +166,8 @@ async def test_interrupted_sessions_are_listed_to_the_owner_that_left_them(
     await first.turn("2", busy, "work on it")
     await asyncio.wait_for(held.wait(), timeout=10)
     # A copy holds no lease: the store a killed process leaves behind.
-    shutil.copytree(tmp_path / "logs", tmp_path / "dead")
+    with stores:
+        shutil.copytree(tmp_path / "logs", tmp_path / "dead")
     await first.close()
     _persist_sessions(config_dir, tmp_path, "dead")
     second = _Multiplexed(process_services)
@@ -171,6 +195,7 @@ async def test_the_owner_of_a_session_is_the_latest_client_to_open_it(
     """
     # Prepare
     answered, held = _answer_then_hold(monkeypatch)
+    stores = _pausable_stores(monkeypatch)
     _persist_sessions(config_dir, tmp_path)
     first = _Multiplexed(process_services)
     await first.open("1", **DESKTOP)
@@ -184,7 +209,8 @@ async def test_the_owner_of_a_session_is_the_latest_client_to_open_it(
     await first.rpc("2", "session/resume", {"sessionId": session_id})
     await first.turn("2", session_id, "work on it")
     await asyncio.wait_for(held.wait(), timeout=10)
-    shutil.copytree(tmp_path / "logs", tmp_path / "dead")
+    with stores:
+        shutil.copytree(tmp_path / "logs", tmp_path / "dead")
     await first.close()
     _persist_sessions(config_dir, tmp_path, "dead")
     second = _Multiplexed(process_services)
@@ -216,6 +242,7 @@ async def test_a_turn_started_by_a_client_with_no_account_is_offered_to_no_one(
     """
     # Prepare
     answered, held = _answer_then_hold(monkeypatch)
+    stores = _pausable_stores(monkeypatch)
     _persist_sessions(config_dir, tmp_path)
     first = _Multiplexed(process_services)
     await first.open("1", **DESKTOP)
@@ -229,7 +256,8 @@ async def test_a_turn_started_by_a_client_with_no_account_is_offered_to_no_one(
     await first.rpc("2", "session/resume", {"sessionId": session_id})
     await first.turn("2", session_id, "work on it")
     await asyncio.wait_for(held.wait(), timeout=10)
-    shutil.copytree(tmp_path / "logs", tmp_path / "dead")
+    with stores:
+        shutil.copytree(tmp_path / "logs", tmp_path / "dead")
     await first.close()
     _persist_sessions(config_dir, tmp_path, "dead")
     second = _Multiplexed(process_services)
@@ -312,6 +340,7 @@ async def _left_mid_turn_by(
     app server dies, its store then read by the next app server.
     """
     calls = _answer_then_hold(monkeypatch)
+    stores = _pausable_stores(monkeypatch)
     calls[0].set()
     _persist_sessions(config_dir, tmp_path)
     first = _Multiplexed(process_services)
@@ -319,7 +348,8 @@ async def _left_mid_turn_by(
     session_id = await first.start("1", tmp_path)
     await first.turn("1", session_id, "work on it")
     await asyncio.wait_for(calls[1].wait(), timeout=10)
-    shutil.copytree(tmp_path / "logs", tmp_path / "dead")
+    with stores:
+        shutil.copytree(tmp_path / "logs", tmp_path / "dead")
     await first.close()
     _persist_sessions(config_dir, tmp_path, "dead")
     return calls, session_id
@@ -528,6 +558,7 @@ async def test_opening_a_session_does_not_take_it_over_but_a_turn_does(
     """
     # Prepare
     answered, held = _answer_then_hold(monkeypatch)
+    stores = _pausable_stores(monkeypatch)
     _persist_sessions(config_dir, tmp_path)
     first = _Multiplexed(process_services)
     await first.open("1", **DESKTOP)
@@ -546,7 +577,8 @@ async def test_opening_a_session_does_not_take_it_over_but_a_turn_does(
     # Do
     await first.turn("2", session_id, "work on it")
     await asyncio.wait_for(held.wait(), timeout=10)
-    shutil.copytree(tmp_path / "logs", tmp_path / "dead")
+    with stores:
+        shutil.copytree(tmp_path / "logs", tmp_path / "dead")
     await first.close()
     _persist_sessions(config_dir, tmp_path, "dead")
     second = _Multiplexed(process_services)

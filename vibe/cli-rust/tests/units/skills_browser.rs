@@ -1,15 +1,10 @@
 //! `/skills` list: tabs, filter, footer, keys.
 
-use std::sync::Arc;
-use std::time::Duration;
-
 use crossterm::event::KeyCode;
 use serde_json::json;
-use tokio::sync::mpsc;
-use vibe_rs::app::App;
+use vibe_rs::app::{App, Status};
 use vibe_rs::commands::CommandEvent;
 use vibe_rs::hints::{self, action, key};
-use vibe_rs::server::Client;
 use vibe_rs::skills_browser::labels;
 use vibe_rs::skills_browser::list::{self, Row};
 use vibe_rs::skills_browser::{self, help, Event};
@@ -18,6 +13,7 @@ use crate::skills_browser_support::{
     catalog, catalog_row, highlighted, installed_row, opened, pin, pins, press, registry,
     registry_on, search, shadowed, shared,
 };
+use crate::support::wired::Wired;
 use crate::support::{render, rows, stub};
 
 #[test]
@@ -253,21 +249,16 @@ fn a_failed_read_stays_closed() {
 
 #[tokio::test]
 async fn show_reads_the_installed_skills_with_the_spinner_on() {
-    let (client, mut frames) = Client::stub_answering();
-    let (tx, mut rx) = mpsc::channel(4);
-    let mut app = App::default();
-    app.session.session_id = Some("session".to_owned());
-    app.command_tx = Some(tx);
-    skills_browser::show(&mut app, &Arc::new(client));
+    let mut wired = Wired::with_status(Status::Starting);
+    skills_browser::show(&mut wired.app, &wired.client);
     assert!(
-        app.view.command_loading,
+        wired.app.view.command_loading,
         "the spinner runs until the answer"
     );
-    let wait = tokio::time::timeout(Duration::from_secs(5), frames.recv());
-    let frame = wait.await.unwrap().unwrap();
+    let frame = wired.next_frame().await;
     assert_eq!(frame["method"], "skills/installed");
     assert_eq!(frame["params"], json!({"sessionId": "session"}));
-    let Some(CommandEvent::Skills(event)) = rx.recv().await else {
+    let Some(CommandEvent::Skills(event)) = wired.commands.recv().await else {
         panic!("the answer reaches the reducer as a Skills event");
     };
     assert!(

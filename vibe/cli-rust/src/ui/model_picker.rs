@@ -3,11 +3,11 @@
 //! the current choice, no live preview), and a hint.
 
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
-use ratatui::widgets::{Block, Borders, Clear};
 use ratatui::Frame;
 
-use super::{hint_line, list_cursor, scrollbar, search_field, theme};
+use super::browser_box::{GUTTER, SCROLLBAR_GUTTER};
+use super::theme::on_bg;
+use super::{hint_line, list_cursor, popup_box, scrollbar, search_field};
 use crate::app::App;
 use crate::hints::{self, action, key, Hint};
 use crate::model_picker::{self, Row};
@@ -46,32 +46,11 @@ fn draw_box(app: &mut App, f: &mut Frame, area: Rect, rows: &[Row]) {
     if area.height < chrome {
         return;
     }
-    f.render_widget(Clear, area);
-    f.buffer_mut()
-        .set_style(area, Style::default().bg(theme::background()));
-    let border = theme::border_style().bg(theme::background());
-    f.render_widget(
-        Block::default().borders(Borders::ALL).border_style(border),
-        area,
-    );
-
-    let bx = area.x;
-    let by = area.y;
-    let w = area.width;
-    let h = area.height;
-
-    let (title_end, _) = f.buffer_mut().set_stringn(
-        bx + 2,
-        by + 1,
-        TITLE,
-        w.saturating_sub(4) as usize,
-        Style::default()
-            .fg(theme::primary())
-            .bg(theme::background())
-            .add_modifier(Modifier::BOLD),
-    );
+    popup_box::frame(f, area, on_bg::border());
+    let title_end = popup_box::title(f, area, TITLE);
+    let (bx, by, w, h) = (area.x, area.y, area.width, area.height);
     if app.model_picker.checks_in_flight > 0 {
-        let style = theme::muted_style().bg(theme::background());
+        let style = on_bg::muted();
         let room = (bx + w).saturating_sub(title_end + 2) as usize;
         let label = format!("  · {}", model_picker::CHECKING_LABEL);
         f.buffer_mut()
@@ -94,7 +73,11 @@ fn draw_box(app: &mut App, f: &mut Frame, area: Rect, rows: &[Row]) {
     // Without overflow there is no scrollbar gutter, so the options span one
     // column further right (Textual `OptionList` option width).
     let has_scrollbar = total > visible;
-    let gutter = if has_scrollbar { 7 } else { 6 };
+    let gutter = if has_scrollbar {
+        SCROLLBAR_GUTTER
+    } else {
+        GUTTER
+    };
     let options = Rect::new(bx + 3, top, w.saturating_sub(gutter), visible as u16);
     let lines: Vec<_> = rows
         .iter()
@@ -123,18 +106,8 @@ fn draw_box(app: &mut App, f: &mut Frame, area: Rect, rows: &[Row]) {
         );
     }
 
-    if has_scrollbar {
-        let bar = Rect::new(bx + w - 4, top, 1, visible as u16);
-        scrollbar::draw(
-            app,
-            f,
-            MouseTarget::ModelPicker,
-            bar,
-            total as u16,
-            visible as u16,
-            offset as u16,
-        );
-    }
+    let target = MouseTarget::ModelPicker;
+    scrollbar::column(app, f, target, bx + w - 4, options, total, offset);
 
     hint_line::draw_footer(f, area, &footer);
 }
@@ -155,19 +128,8 @@ fn draw_option(app: &App, f: &mut Frame, area: Rect, row: Row, marks: Marks) {
     let is_hl = marks.highlighted && row.selectable();
     let current = marks.current;
     let (x, y) = (area.x, area.y);
-    if is_hl {
-        list_cursor::paint(f, area);
-    }
-    // A highlighted row is bold across the whole option (block cursor); a
-    // current-but-unhighlighted row bolds only its label.
-    let (base, dim) = list_cursor::styles(is_hl);
-    let marker_style = list_cursor::marker_style(base, current);
-    f.buffer_mut()
-        .set_string(x, y, list_cursor::marker(current), marker_style);
-    let name_style = match current {
-        true => base.add_modifier(Modifier::BOLD),
-        false => base,
-    };
+    // A highlighted row is bold across the whole option (block cursor); a current-but-unhighlighted row bolds only its label.
+    let (_, name_style, dim) = list_cursor::marked_row(f, area, is_hl, current);
     match row {
         Row::Note => {
             f.buffer_mut()

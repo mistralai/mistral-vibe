@@ -5,7 +5,7 @@ from copy import deepcopy
 from typing import Any, cast
 
 from jsonpatch import apply_patch, make_patch
-from jsonpointer import resolve_pointer
+from jsonpointer import JsonPointer, resolve_pointer
 from pydantic import JsonValue
 
 from vibe.app_server.models import JsonPatchOperation
@@ -88,6 +88,87 @@ def make_json_patch(
 
 
 def _diff(
+    source: dict[str, Any], target: dict[str, Any], append_paths: Collection[str]
+) -> list[JsonPatchOperation]:
+    # Grown text leaves leave the jsonpatch diff, which would serialize them
+    # whole, and travel as appends of what was added.
+    appends: list[JsonPatchOperation] = []
+    stripped: list[str] = []
+    bare_source, bare_target = source, target
+    for path in append_paths:
+        parts = JsonPointer(path).parts
+        before = _leaf(source, parts)
+        after = _leaf(target, parts)
+        if not (
+            isinstance(before, str)
+            and isinstance(after, str)
+            and after.startswith(before)
+        ):
+            continue
+        bare_source = _without_leaf(bare_source, parts)
+        bare_target = _without_leaf(bare_target, parts)
+        stripped.append(path)
+        if after != before:
+            appends.append(
+                JsonPatchOperation(op="append", path=path, value=after[len(before) :])
+            )
+    if not stripped:
+        return _full_diff(source, target, append_paths)
+    raw_operations = make_patch(bare_source, bare_target).patch
+    if any(
+        _moves(str(pointer), path)
+        for raw_operation in raw_operations
+        for pointer in (raw_operation["path"], raw_operation.get("from"))
+        if pointer is not None
+        for path in stripped
+    ):
+        return _full_diff(source, target, append_paths)
+    operations = [
+        operation
+        for raw_operation in raw_operations
+        for operation in _model_operations(source, raw_operation)
+    ]
+    return [*operations, *appends]
+
+
+def _leaf(document: Any, parts: list[str]) -> Any:
+    # jsonpointer formats the whole document into the error for a missing path.
+    for part in parts:
+        if isinstance(document, dict):
+            document = cast(dict[str, Any], document).get(part)
+        elif isinstance(document, list) and part.isdigit():
+            items = cast(list[Any], document)
+            document = items[int(part)] if int(part) < len(items) else None
+        else:
+            return None
+    return document
+
+
+def _without_leaf(document: Any, parts: list[str]) -> Any:
+    if not parts:
+        return ""
+    head, *rest = parts
+    if isinstance(document, list):
+        items = list(cast(list[Any], document))
+        index = int(head)
+        items[index] = _without_leaf(items[index], rest)
+        return items
+    members = dict(cast(dict[str, Any], document))
+    members[head] = _without_leaf(members[head], rest)
+    return members
+
+
+def _moves(pointer: str, leaf: str) -> bool:
+    if leaf == pointer or leaf.startswith(f"{pointer}/"):
+        return True
+    parent, _, index = pointer.rpartition("/")
+    if not (index.isdigit() or index == "-"):
+        return False
+    leaf_index = leaf.removeprefix(f"{parent}/").partition("/")[0]
+    return leaf.startswith(f"{parent}/") and leaf_index.isdigit()
+
+
+def _full_diff(
     source: dict[str, Any], target: dict[str, Any], append_paths: Collection[str]
 ) -> list[JsonPatchOperation]:
     operations: list[JsonPatchOperation] = []

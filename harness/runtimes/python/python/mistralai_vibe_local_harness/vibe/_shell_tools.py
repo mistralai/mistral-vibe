@@ -162,7 +162,7 @@ class ShellSession:
 
 @dataclass(frozen=True, slots=True)
 class SpawnedShell:
-    process: asyncio.subprocess.Process
+    process: _sandbox_helper.ShellProcess
     output_encoding: str
 
 

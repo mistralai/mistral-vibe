@@ -9,9 +9,11 @@ chunks, and translate the final assistant message back into a
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Callable, Mapping
+import asyncio
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from html import escape
 import json
 import logging
@@ -46,6 +48,11 @@ from mistralai_vibe_local_harness.vibe._credentials import ProviderCredentialSna
 from mistralai_vibe_local_harness.vibe._http_transport import (
     env_proxy_transport,
     keepalive_socket_options,
+    proxy_settings,
+)
+from mistralai_vibe_local_harness.vibe._request_size import (
+    ToolCatalogue,
+    costly_to_build,
 )
 from mistralai_vibe_local_harness.vibe._route_profile import generic_wire
 from mistralai_vibe_local_harness.vibe._runtime_config import (
@@ -85,6 +92,7 @@ from mistralai_vibe_local_harness.vibe.adapters._tool_call_finish import (
 from mistralai_vibe_local_harness.vibe.adapters.generic._base import (
     MODEL_HTTP_KEEPALIVE_EXPIRY_SECONDS,
     APIAdapter,
+    PreparedRequest,
 )
 from mistralai_vibe_local_harness.vibe.adapters.generic._model import (
     AvailableFunction,
@@ -161,12 +169,21 @@ def _vertex_anthropic_adapter() -> APIAdapter:
     return VertexAnthropicAdapter()
 
 
+def _bedrock_anthropic_adapter() -> APIAdapter:
+    from mistralai_vibe_local_harness.vibe.adapters.generic._bedrock import (
+        BedrockAnthropicAdapter,
+    )
+
+    return BedrockAnthropicAdapter()
+
+
 _ADAPTERS: dict[str, Callable[[], APIAdapter]] = {
     "openai": OpenAIAdapter,
     "reasoning": ReasoningAdapter,
     "anthropic": _anthropic_adapter,
     "openai-responses": _openai_responses_adapter,
     "vertex-anthropic": _vertex_anthropic_adapter,
+    "bedrock-anthropic": _bedrock_anthropic_adapter,
 }
 
 
@@ -185,7 +202,7 @@ def _get_adapter(api_style: str) -> APIAdapter:
 
 async def execute_generic_completion(
     messages: list[RustMessage],
-    tools: list[RustToolDefinition],
+    tools: Sequence[RustToolDefinition],
     config: LocalRuntimeAdapterConfig,
     credential: ProviderCredentialSnapshot,
     route: LocalModelRoute | None = None,
@@ -218,7 +235,16 @@ async def execute_generic_completion(
             client=client,
             url=url,
             body=request.body,
-            headers=headers,
+            # Signed per attempt: a signature covers the time it is sent, so
+            # a retry after a backoff needs a new one.
+            headers=adapter.sign(
+                url=url,
+                headers=headers,
+                body=request.body,
+                credential=credential,
+                provider=provider,
+                now=datetime.now(UTC),
+            ),
             provider=provider,
             model=route.model,
             guard=config.stream_guard(),
@@ -227,26 +253,37 @@ async def execute_generic_completion(
             provider_attempt=provider_attempt,
         )
 
-    request = adapter.prepare_request(
-        model_name=route.model,
-        messages=[_to_llm_message(message) for message in messages],
-        temperature=route.temperature,
-        top_p=route.top_p,
-        tools=[_to_available_tool(tool) for tool in tools],
-        max_tokens=config.output_token_cap(
-            route, required=wire is WireFormat.ANTHROPIC
-        ),
-        tool_choice=None,
-        enable_streaming=True,
-        provider=provider,
-        # Each adapter turns the key into the header its API expects
-        # (``Authorization``, ``x-api-key``), so the resolved token is what
-        # crosses the boundary rather than the snapshot's headers. The
-        # ``vertex-anthropic`` adapter ignores it and obtains its own Google ADC
-        # token.
-        api_key=credential.token,
-        thinking=route.reasoning_setting(wire),
-        reasoning_support=route.reasoning,
+    # Snapshots: the hop below lets the loop run on while they are read.
+    sent_messages, sent_tools = tuple(messages), ToolCatalogue.of(tools)
+
+    def prepare() -> PreparedRequest:
+        return adapter.prepare_request(
+            model_name=route.model,
+            messages=[_to_llm_message(message) for message in sent_messages],
+            temperature=route.temperature,
+            top_p=route.top_p,
+            tools=[_to_available_tool(tool) for tool in sent_tools],
+            max_tokens=config.output_token_cap(
+                route, required=wire is WireFormat.ANTHROPIC
+            ),
+            tool_choice=None,
+            enable_streaming=True,
+            provider=provider,
+            # Each adapter turns the key into the header its API expects
+            # (``Authorization``, ``x-api-key``), so the resolved token is what
+            # crosses the boundary rather than the snapshot's headers. The
+            # ``vertex-anthropic`` adapter ignores it and obtains its own Google ADC
+            # token. ``bedrock-anthropic`` signs with the snapshot's AWS
+            # credentials in ``sign`` instead when it carries them.
+            api_key=credential.token,
+            thinking=route.reasoning_setting(wire),
+            reasoning_support=route.reasoning,
+        )
+
+    request = (
+        await asyncio.to_thread(prepare)
+        if costly_to_build(sent_messages, sent_tools)
+        else prepare()
     )
 
     headers = dict(request.headers)
@@ -268,8 +305,10 @@ async def execute_generic_completion(
             config.timeout_s, read=config.stream_guard().read_timeout_seconds
         ),
         transport=env_proxy_transport(
+            proxies=proxy_settings(),
             verify=build_ssl_context(
-                use_system_trust_store=config.enable_system_trust_store
+                use_system_trust_store=config.enable_system_trust_store,
+                client_certificate=config.client_certificate,
             ),
             limits=httpx2.Limits(
                 max_keepalive_connections=5,

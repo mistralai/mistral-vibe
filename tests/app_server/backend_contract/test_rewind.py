@@ -749,3 +749,172 @@ async def test_a_turn_after_rewinding_past_a_compaction_is_answered_below_its_me
         "Sixth",
         "Sixth answer",
     ]
+
+
+_REWIND_STOP = "was stopped when the conversation was rewound"
+
+
+def _process_starting_model(
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    commands: dict[str, str],
+) -> Callable[[httpx.Request], httpx.Response]:
+    """Answer each prompt, starting ``commands[prompt]`` in the background first."""
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        messages = json.loads(request.content)["messages"]
+        last = messages[-1]
+        if last["role"] == "tool":
+            return backend_contract_mistral_response("Started.")
+        prompt = _last_text(last)
+        command = commands.get(prompt)
+        if command is None:
+            return backend_contract_mistral_response(f"{prompt} answer")
+        return backend_contract_mistral_response(
+            "",
+            tool_calls=[
+                {
+                    "id": f"call_{prompt}",
+                    "index": 0,
+                    "function": {
+                        "name": "run_typescript",
+                        "arguments": json.dumps({
+                            "code": "async function main() { return "
+                            f"tools.process.start({{command: '{command}'}}); }}"
+                        }),
+                    },
+                }
+            ],
+        )
+
+    return respond
+
+
+def _last_text(message: dict[str, Any]) -> str:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    return next(
+        block["text"]
+        for block in reversed(content or [])
+        if block.get("type") == "text"
+    )
+
+
+async def _open_auto_approved_session(
+    process_services: ProcessServices, cwd: Path
+) -> tuple[Any, AppServerSession]:
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(cwd=str(cwd), auto_approve=True),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    return connection, await connection.host.open_session()
+
+
+def _process_ids(session: AppServerSession) -> dict[str, str]:
+    return {
+        process.command: process.process_id
+        for process in session.state.background_processes
+    }
+
+
+@pytest.mark.asyncio
+async def test_rewind_is_refused_while_a_background_process_runs(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_persistent_config: None,
+    process_services: ProcessServices,
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A session whose first turn left a background process running.
+    *Do*: Rewind to the second message, in place and as a fork.
+    *Assert*: Both are refused as a conflict that names the running process.
+    """
+    # Prepare
+    backend_contract_mistral_api.mock(
+        side_effect=_process_starting_model(
+            backend_contract_mistral_response, {"First": "sleep 30"}
+        )
+    )
+    connection, session = await _open_auto_approved_session(process_services, tmp_path)
+    try:
+        await _act(session, "First", "user-1")
+        await _act(session, "Second", "user-2")
+        entry_id = _user_entry_id(session, "Second")
+        process_id = _process_ids(session)["sleep 30"]
+
+        # Do
+        refusals: list[AppServerResponseError] = []
+        for inplace in (True, False):
+            with pytest.raises(AppServerResponseError) as refused:
+                await session.resources.sessions.rewind(
+                    entry_id, restore_files=False, inplace=inplace
+                )
+            refusals.append(refused.value)
+    finally:
+        await session.close()
+        await connection.host.close()
+
+    # Assert
+    processes = [{"process_id": process_id, "command": "sleep 30"}]
+    for refusal in refusals:
+        assert refusal.error.code is ProtocolErrorCode.CONFLICT
+        assert refusal.error.data == {
+            "harnessCode": "background_processes_running",
+            "reason": "background_processes_running",
+            "details": {
+                "reason": "background_processes_running",
+                "processes": processes,
+            },
+        }
+
+
+@pytest.mark.parametrize("inplace", [True, False], ids=["in-place", "fork"])
+@pytest.mark.asyncio
+async def test_a_rewind_that_stops_background_processes_tells_the_model_about_kept_starts(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_persistent_config: None,
+    process_services: ProcessServices,
+    tmp_path: Path,
+    inplace: bool,
+) -> None:
+    """*Prepare*: A session whose first and second turns each left a background
+        process running.
+    *Do*: Rewind to the second message, stopping processes, then send a message.
+    *Assert*: No process runs anymore. The next model call hears that the first
+        process was stopped by the rewind, and nothing of the second, whose start
+        the rewind dropped.
+    """
+    # Prepare
+    backend_contract_mistral_api.mock(
+        side_effect=_process_starting_model(
+            backend_contract_mistral_response,
+            {"First": "sleep 30", "Second": "sleep 31"},
+        )
+    )
+    connection, session = await _open_auto_approved_session(process_services, tmp_path)
+    try:
+        await _act(session, "First", "user-1")
+        await _act(session, "Second", "user-2")
+        processes = _process_ids(session)
+
+        # Do
+        rewound = await session.resources.sessions.rewind(
+            _user_entry_id(session, "Second"),
+            restore_files=False,
+            inplace=inplace,
+            stop_background_processes=True,
+        )
+        await _act(session, "Third", "user-3")
+        prompt = "\n".join(_last_prompt(backend_contract_mistral_api))
+    finally:
+        await session.close()
+        await connection.host.close()
+
+    # Assert
+    assert not any(
+        process.status == "running" for process in rewound.state.background_processes
+    )
+    assert f"Background process {processes['sleep 30']} {_REWIND_STOP}" in prompt
+    assert processes["sleep 31"] not in prompt

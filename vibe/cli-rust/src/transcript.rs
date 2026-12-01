@@ -7,6 +7,7 @@ mod hook_anchor;
 pub(crate) mod local;
 mod older;
 pub(crate) mod patch;
+mod prompt_hooks;
 mod scheduled_loop;
 mod settle;
 mod shown;
@@ -16,7 +17,7 @@ mod unanswered;
 
 use std::collections::{HashMap, HashSet};
 
-use crate::server::{is_discarded_draft, HistoryEntry};
+use crate::server::{is_discarded_draft, HistoryEntry, NoticeDetail};
 use serde_json::Value;
 
 use grouping::is_hidden_hook_notice;
@@ -73,8 +74,6 @@ struct StoredEntry {
     /// Client-pinned to the document bottom (the what's-new message mounts
     /// after the messages area, so later entries slot in above it).
     pinned_bottom: bool,
-    /// Whether history entries existed at mount time.
-    after_history: bool,
     /// The latest `/state/outputText` append this entry received (the stream
     /// line shows the last patch's delta, not the merged text).
     stream_delta: Option<String>,
@@ -102,15 +101,22 @@ pub struct TranscriptEntry<'a> {
     pub steer: bool,
     /// Opens the queued run, so it paints the `» Queued` header above itself.
     pub queue_header: bool,
-    /// What's-new body mounted below history.
-    pub after_history: bool,
     /// The latest text appended to a running effect's `state.outputText`.
     pub stream_delta: Option<&'a str>,
     /// Completed subagent response carried by the following harness notification.
     pub attached_output: Option<&'a str>,
     /// The scheduled loop whose firing sent this user prompt.
     pub fired_loop: Option<&'a FiredLoop>,
+    /// The pre-agent hook lines hanging under this user prompt.
+    pub hook_lines: Vec<&'a NoticeDetail>,
     pub entry: &'a HistoryEntry,
+}
+
+impl TranscriptEntry<'_> {
+    /// Whether the body shows: `expanded` flips the default, and questions default open.
+    pub fn is_open(&self, expanded: &HashSet<String>) -> bool {
+        expanded.contains(self.id) != grouping::is_question(self.entry)
+    }
 }
 
 /// What every member of one tool group shares, computed once per group.
@@ -123,6 +129,9 @@ struct GroupSpan<'a> {
     /// A reasoning row is still streaming.
     thinking: bool,
     hooks: usize,
+    /// From the first visible member's creation to the last one's update, once every call has a result,
+    /// a resumed call cut short included.
+    elapsed_ms: Option<u64>,
 }
 
 impl Transcript {
@@ -209,7 +218,7 @@ impl Transcript {
                     return None;
                 };
                 (message.role == "user").then(|| {
-                    let text = crate::collapsed_pastes::collapse_marked(
+                    let text = crate::display_content::render(
                         &message.text("\n"),
                         message.user_display_content.as_ref(),
                     );
@@ -358,7 +367,6 @@ impl Transcript {
             followed_by_user,
             historical: historical || raw["historical"] == true,
             pinned_bottom: raw["pinnedBottom"] == true,
-            after_history: raw["afterHistory"] == true,
             stream_delta: None,
             attached_output,
             fired_loop,
@@ -371,9 +379,11 @@ impl Transcript {
         }
         // The queued run is pinned to the bottom, so content arriving for the
         // running turn slots in above it; a bottom-pinned banner stays below even
-        // the queue. A tool and its pre-tool hook notices slot in next to each other.
+        // the queue. A tool and its pre-tool hook notices slot in next to each other,
+        // and a prompt's pre-agent hook notices above its local echo.
         let at = hook_anchor::above_its_tool(&stored.typed, &self.entries)
             .or_else(|| hook_anchor::below_its_hook_lines(&stored.typed, &self.entries))
+            .or_else(|| hook_anchor::above_its_prompt_echo(&stored.typed, &self.entries))
             .unwrap_or_else(|| match (stored.pinned_bottom, stored.pending) {
                 (true, _) => self.entries.len(),
                 (false, true) => self.first_pinned(),
@@ -382,18 +392,23 @@ impl Transcript {
         // A goal notice tied to a turn sits with that turn's output.
         let at = goal_notice::anchor(&self.entries[..at], &stored.typed, &stored.raw).unwrap_or(at);
         if let Some(notification) = subagent::notification(&stored.typed) {
+            let floor = self.entries[..at]
+                .iter()
+                .rposition(|entry| subagent::ended_early_for(&entry.typed, &notification))
+                .map_or(0, |index| index + 1);
             let previous = [
                 subagent::EffectMatch::ChildSession,
                 subagent::EffectMatch::AgentName,
             ]
             .into_iter()
             .find_map(|wanted| {
-                self.entries[..at].iter().rposition(|entry| {
+                self.entries[floor..at].iter().rposition(|entry| {
                     entry.attached_output.is_none()
                         && subagent::effect_match(&entry.raw, &entry.typed, &notification)
                             == Some(wanted)
                 })
-            });
+            })
+            .map(|index| floor + index);
             if let Some(previous) = previous {
                 self.next_rev += 1;
                 self.entries[previous].rev = self.next_rev;
@@ -527,12 +542,15 @@ impl Transcript {
 
     fn is_hidden(&self, index: usize) -> bool {
         let stored = &self.entries[index];
-        if is_hidden_hook_notice(&stored.typed, &self.entries[..index]) {
+        if is_hidden_hook_notice(&stored.typed, &self.entries[..index])
+            || self.hangs_under_prompt(index)
+        {
             return true;
         }
         if self.hidden.contains(&stored.id)
             || self.dismissed.contains(&stored.id)
             || scheduled_loop::is_fired(&stored.typed)
+            || goal_notice::is_told_by_notice(&self.entries, index)
         {
             return true;
         }
@@ -560,10 +578,10 @@ impl Transcript {
             followed_by_user: stored.followed_by_user,
             steer: crate::server::is_steer(&stored.raw),
             queue_header: stored.pending && !self.previous_is_pending(index),
-            after_history: stored.after_history,
             stream_delta: stored.stream_delta.as_deref(),
             attached_output: stored.attached_output.as_deref(),
             fired_loop: stored.fired_loop.as_ref(),
+            hook_lines: self.prompt_hook_lines(index),
             entry: &stored.typed,
         }
     }
@@ -632,6 +650,9 @@ impl Transcript {
             reasoning: span.reasoning,
             thinking: !finalized && span.thinking,
             hooks: span.hooks,
+            elapsed_ms: span
+                .elapsed_ms
+                .filter(|&ms| first && finalized && ms >= 1_000),
         })
     }
 
@@ -665,7 +686,8 @@ impl Transcript {
                     if !stored.local && !effect.is_terminal())
             })
             .peekable();
-        let only_waits = live.peek().is_some() && live.all(|stored| self.is_live_wait(stored));
+        let running = live.peek().is_some();
+        let only_waits = running && live.all(|stored| self.is_live_wait(stored));
         GroupSpan {
             end,
             open: end == self.entries.len() && self.live_tail_open && !only_waits,
@@ -679,6 +701,10 @@ impl Transcript {
                 .iter()
                 .filter(|(_, entry)| matches!(entry.typed, HistoryEntry::Notice(_)))
                 .count(),
+            // A call still running, a hidden wait included, has not set the group's end yet.
+            elapsed_ms: (!running)
+                .then(|| grouping::span_ms(visible.iter().map(|(_, entry)| *entry)))
+                .flatten(),
             visible,
         }
     }
@@ -723,7 +749,12 @@ impl Transcript {
 
     /// The group the entry `id` belongs to, if any.
     pub fn group_of(&self, id: &str) -> Option<Group<'_>> {
-        self.entry(*self.indices.get(id)?)?.group
+        self.entry_by_id(id)?.group
+    }
+
+    /// Borrow the entry `id`, wherever inserts moved it.
+    pub fn entry_by_id(&self, id: &str) -> Option<TranscriptEntry<'_>> {
+        self.entry(*self.indices.get(id)?)
     }
 
     /// Borrow one entry by its stable position in the append-only transcript.
@@ -773,16 +804,14 @@ impl Transcript {
             .get(id)
             .and_then(|&index| self.entries.get(index))
         {
-            // An effect whose result renders without a fold, or whose
-            // section has nothing to unfold, gives a click nothing to reveal.
+            // An effect whose section has nothing to unfold gives a click nothing to reveal.
             Some(stored) => match &stored.typed {
                 HistoryEntry::Effect(effect) => {
-                    effect.is_collapsible()
-                        && (effect.has_body()
-                            || stored
-                                .attached_output
-                                .as_deref()
-                                .is_some_and(|output| !output.is_empty()))
+                    effect.has_body()
+                        || stored
+                            .attached_output
+                            .as_deref()
+                            .is_some_and(|output| !output.is_empty())
                 }
                 HistoryEntry::Reasoning(_) => true,
                 HistoryEntry::Message(_) => stored.fired_loop.is_some(),
@@ -801,15 +830,23 @@ impl Transcript {
             .is_some_and(|stored| matches!(stored.typed, HistoryEntry::Reasoning(_)))
     }
 
+    /// Whether the entry `id` defaults open: a question, see [`TranscriptEntry::is_open`].
+    pub fn opens_unfolded(&self, id: &str) -> bool {
+        self.indices
+            .get(id)
+            .and_then(|&index| self.entries.get(index))
+            .is_some_and(|stored| grouping::is_question(&stored.typed))
+    }
+
     /// Every toggle key Ctrl+O unfolds: each folded group plus each entry a
-    /// click can fold. The id set does not depend on the group's running state.
+    /// click can fold, except questions. The id set does not depend on the group's running state.
     pub fn expandable_ids(&self) -> Vec<String> {
         let mut ids = Vec::new();
         for value in self.lines() {
             if let Some(group) = value.group.as_ref().filter(|group| group.first) {
                 ids.push(group.key.clone());
             }
-            if self.is_expandable(value.id) {
+            if self.is_expandable(value.id) && !grouping::is_question(value.entry) {
                 ids.push(value.id.to_owned());
             }
         }
@@ -895,7 +932,8 @@ impl Transcript {
     }
 
     /// The turn of the latest server entry that belongs to a turn. Entries
-    /// outside any turn, like hook notices, carry a null `turnId`.
+    /// outside any turn, like hook notices recorded before hooks named their turn,
+    /// carry a null `turnId`.
     fn latest_turn_id(&self) -> Option<&str> {
         self.entries
             .iter()

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from vibe.core.vibe_code_project.project_store import VibeProjectsStore
+from vibe.core.vibe_code_project.project_store import (
+    LegacyProjectLinks,
+    LegacyProjectLinksUnparsable,
+)
 from vibe.core.vibe_code_project.selection import (
     LocalProjectLink,
     ProjectLink,
@@ -9,9 +12,10 @@ from vibe.core.vibe_code_project.selection import (
 )
 
 __all__ = [
+    "LegacyProjectLinks",
+    "LegacyProjectLinksUnparsable",
     "LocalProjectLink",
     "ProjectLink",
     "RemoteProjectLink",
-    "VibeProjectsStore",
     "project_link_path",
 ]

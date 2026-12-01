@@ -156,7 +156,12 @@ class ConnectorRuntimeFailure(Exception):
 
 class ConnectorGateway(Protocol):
     async def call(
-        self, *, raw_connector_id: str, remote_tool_name: str, arguments: JsonObject
+        self,
+        *,
+        raw_connector_id: str,
+        remote_tool_name: str,
+        arguments: JsonObject,
+        session_id: str | None = None,
     ) -> ConnectorNormalizedResult: ...
 
     async def aclose(self) -> None: ...

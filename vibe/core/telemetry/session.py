@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Literal
 
 from vibe.core.telemetry.send import (
+    ShellCallQuality,
     SubagentOperation,
     SubagentOutcome,
     SubagentProfileSource,
@@ -126,6 +127,7 @@ class SessionTelemetry:
         | None = None,
         error_code: str | None = None,
         error_reason: str | None = None,
+        shell_call: ShellCallQuality | None = None,
     ) -> None:
         send_unified_tool_call_finished(
             self._client,
@@ -143,6 +145,7 @@ class SessionTelemetry:
             approval_source=approval_source,
             error_code=error_code,
             error_reason=error_reason,
+            shell_call=shell_call,
         )
 
     def record_subagent_tool_call_finished(

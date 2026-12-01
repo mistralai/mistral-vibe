@@ -16,12 +16,15 @@ from __future__ import annotations
 import asyncio
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
+import json
 import logging
 from pathlib import Path
 import shutil
 from types import MappingProxyType
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from pydantic import ValidationError
 
@@ -45,7 +48,7 @@ from vibe.core.config.harness_files import HarnessFilesManager
 from vibe.core.config.models import MCPHttp, MCPStdio, MCPStreamableHttp
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.hooks.models import HookProtocol, RuntimeHookDefinition
-from vibe.core.paths import VIBE_HOME
+from vibe.core.paths import PLUGIN_DATA_DIR, PLUGIN_STAGING_DIR
 from vibe.core.plugins import (
     DetectedPluginFormat,
     MaterializedPluginSet,
@@ -62,6 +65,8 @@ from vibe.core.plugins import (
     ResolvedPluginSet,
     ResolvedPluginSnapshot,
     build_snapshot,
+    is_plugin_install_key,
+    plugin_install_key,
     plugin_runtime_state_names,
     plugin_skill_runtime_path,
     reconcile_plugin_routes,
@@ -74,7 +79,13 @@ from vibe.core.plugins import (
     user_facing_issues,
     validate_resolved_plugin_snapshot,
 )
-from vibe.core.plugins.unsupported import unsupported_note
+from vibe.core.plugins.remote import (
+    REMOTE_PLUGIN_DATA_DIR,
+    is_library_account_folder,
+    library_account_folder,
+    library_plugin_data_root,
+)
+from vibe.core.plugins.unsupported import UnsupportedPart, unsupported_note
 from vibe.core.skills.models import SkillInfo, SkillScope
 
 if TYPE_CHECKING:
@@ -113,6 +124,18 @@ def packaged_builtin_plugin_roots() -> list[Path]:
     except ImportError:
         return []
     return [Path(_pkg.__file__).parent]
+
+
+def packaged_cli_plugin_root() -> Path:
+    """The built-in plugins only the Vibe CLI loads, shipped inside the package.
+
+    The CLI asks for them with ``vibe-app-server --cli-plugins``, as Desktop
+    passes its own with ``--additional-builtin-plugin-root``: they describe one
+    app, so another client must not offer them.
+    """
+    import vibe.plugins.cli as _pkg
+
+    return Path(_pkg.__file__).parent
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,13 +226,37 @@ def _resolve_installed(
     tens of thousands of syscalls, and the session opening behind this is what
     waits. ``bind`` offloads the same work for the same reason.
     """
+    config = config_orchestrator.config if config_orchestrator is not None else None
     return PluginResolver.from_harness_files(
         harness_files,
         builtin_roots=builtin_roots,
-        data_root_base=VIBE_HOME.path / "plugin-data",
+        data_root_base=PLUGIN_DATA_DIR.path,
+        # Never in ${PLUGIN_DATA}: that folder is the plugin's own.
+        staging_root_base=PLUGIN_STAGING_DIR.path,
+        # Each plugin's data folder is keyed by where it is installed.
+        install_keys={},
+        remote_data_root=library_plugin_data_root(config, credentials),
         config_orchestrator=config_orchestrator,
         credentials=credentials,
     ).resolve()
+
+
+async def resolve_plugin_hooks(
+    harness_files: HarnessFilesManager,
+    *,
+    config_orchestrator: ConfigOrchestrator[VibeConfigSchema],
+    builtin_plugin_roots: Sequence[Path],
+    credentials: PlatformCredentialFactory | None = None,
+) -> tuple[RuntimeHookDefinition, ...]:
+    """The hooks installed plugins ship, Vibe-protocol or not, for listing."""
+    resolution = await asyncio.to_thread(
+        _resolve_installed,
+        harness_files,
+        config_orchestrator,
+        list(builtin_plugin_roots),
+        credentials,
+    )
+    return resolution.runtime_hooks
 
 
 async def resolve_plugin_skills(
@@ -303,6 +350,49 @@ def requested_plugin_definitions(
     ]
 
 
+# Next to a session's staged files: the name of the account folder its library
+# plugins keep their data in, written once a pinned set is bound.
+_LIBRARY_ACCOUNT_FILE = ".library-account"
+
+
+# Next to them too: ``{plugin name: install key}`` of its local plugins, so a
+# restore keeps the data folder of the install the pinned content came from.
+_INSTALL_KEYS_FILE = ".install-keys.json"
+# Where an install-keys record that could not be replaced is moved: read as {}.
+_INSTALL_KEYS_INVALID_FILE = ".install-keys.invalid"
+
+
+@dataclass(frozen=True, slots=True)
+class _Pin:
+    """What a pin read, for the bind that follows it to record."""
+
+    # The account folder of its library plugins; None: none, or no account.
+    account: str | None
+    # Each local plugin's install key, by name.
+    install_keys: Mapping[str, str]
+    # The library plugins it took, whose data is the account's.
+    library_names: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class _PinRecord:
+    """What the set a session last bound was pinned with, read back on a restore."""
+
+    install_keys: Mapping[str, str]
+    library_names: frozenset[str]
+
+
+# In the install-keys record, the value of a library plugin.
+_LIBRARY_PLUGIN = "library"
+
+
+class _Unpinned:
+    """A bind no pin came before: a restore."""
+
+
+_UNPINNED = _Unpinned()
+
+
 class PluginReloadUnavailableError(Exception):
     """This Runtime has no way to go looking for plugins a second time."""
 
@@ -315,8 +405,12 @@ class UnifiedPluginProvider:
     what lets a session outlive the plugin being upgraded or uninstalled.
 
     One instance serves every session. Per-session state — the bound set and
-    ``plugins/data/<session_id>/`` — is keyed by session id, because two
-    sessions pinned to different content must not share a ``${PLUGIN_DATA}``.
+    the files staged under ``plugins/data/<session_id>/`` — is keyed by session
+    id, because two sessions pinned to different content must not share staged
+    copies of it. ``${PLUGIN_DATA}`` is not one of them: it is the plugin's own,
+    one folder per installed plugin under ``PLUGIN_DATA_DIR`` that every session,
+    restart and update of the plugin finds again (Agent Plugins 1.0 §9.1,
+    DSK-2399). A plugin that runs in two sessions at once shares it.
     """
 
     def __init__(  # noqa: PLR0913 - one collaborator per concern, all keyword-only
@@ -337,9 +431,11 @@ class UnifiedPluginProvider:
         sandbox_skills: SandboxSkills | None = None,
         client_tool_groups: Callable[[SessionPlugins], list[RustToolGroupDefinition]]
         | None = None,
+        client_tools_in_core: bool = True,
         credentials: PlatformCredentialFactory | None = None,
+        supported_parts: frozenset[UnsupportedPart] = frozenset(),
     ) -> None:
-        self._plugins_root = Path(storage_root).expanduser().resolve() / "plugins"
+        self._plugins_root = _plugins_root(storage_root)
         # Kept so ``plugin/reload`` reads the library plugins of the same account.
         self._credentials = credentials
         self._workdir = workdir
@@ -366,10 +462,21 @@ class UnifiedPluginProvider:
         # the copies of the skills there.
         self._sandbox_skills = sandbox_skills
         self._client_tool_groups = client_tool_groups
+        # Off on the Session API path: the app server declares a session's
+        # client tools in ``AgentConfig.tools`` instead (``client_tool_groups``).
+        self._client_tools_in_core = client_tools_in_core
+        # The plugin parts the session's client runs: the model is not told
+        # they are unsupported (an MCP App Vibe Desktop renders, DSK-2287).
+        self._supported_parts = supported_parts
         self._bound: dict[str, SessionPlugins] = {}
+        # Per session, the install folder each plugin was first pinned from.
+        self._source_roots: dict[str, dict[str, Path]] = {}
         # The set each session started with, which a re-pin does not replace.
         self._first_bound: dict[str, SessionPlugins] = {}
         self._binding: set[str] = set()
+        # What each pin read (library account, install keys), until the bind
+        # that follows it.
+        self._pins: dict[str, _Pin] = {}
         self._observers: list[Callable[[str, SessionPlugins], Awaitable[None]]] = []
         self._release_observers: list[Callable[[str], Awaitable[None]]] = []
         self._commit_observers: list[
@@ -401,6 +508,17 @@ class UnifiedPluginProvider:
         the re-pinned checkout either: a kept command would run the new files.
         """
         return self._first_bound.get(session_id)
+
+    def source_root(self, session_id: str, plugin_name: str) -> Path | None:
+        """The install folder this session last pinned ``plugin_name`` from.
+
+        Kept across content changes of that install, so an identity derived
+        from it (an MCP App's origin) is one per install and survives updates;
+        a re-pin from another install moves it there, with the code the
+        session then runs. The lock records only content, so a restored
+        session records the install it found when it was restored.
+        """
+        return self._source_roots.get(session_id, {}).get(plugin_name)
 
     @property
     def installed_roots(self) -> Mapping[str, Path]:
@@ -470,6 +588,20 @@ class UnifiedPluginProvider:
             PinnedPlugins,
         )
 
+        self._pins[session_id] = _Pin(
+            account=self._library_account(requested),
+            install_keys=self._install_keys(requested),
+            library_names=frozenset(
+                definition.name
+                for definition in requested
+                if self._plugin_scopes.get(definition.name) is SkillScope.REMOTE
+            ),
+        )
+        # A re-pin from another install runs that install's code: its root.
+        recorded = self._source_roots.setdefault(session_id, {})
+        for definition in requested:
+            if (root := self._installed_roots.get(definition.name)) is not None:
+                recorded[definition.name] = root
         return PinnedPlugins(
             packages={
                 definition.name: PinnedPackage(
@@ -504,9 +636,18 @@ class UnifiedPluginProvider:
         which makes it a re-pin that carries the tools the derivation lost.
         """
         self._binding.add(session_id)
+        # A restore has no pin: record the install found now for its checkouts.
+        # Not the install keys of ${PLUGIN_DATA}, which a restore reads from its
+        # record: the two can differ after a same-name install replaced it.
+        recorded = self._source_roots.setdefault(session_id, {})
+        for name in plugins.checkouts:
+            if (root := self._installed_roots.get(name)) is not None:
+                recorded.setdefault(name, root)
         previous = self._bound.get(session_id)
+        # Taken now, so a failed bind drops it with the set it was for.
+        pinned = self._pins.pop(session_id, _UNPINNED)
         resolution = await asyncio.to_thread(
-            self._resolve, session_id, plugins.checkouts
+            self._resolve, session_id, plugins.checkouts, pinned
         )
         materialized = await _materialize(
             resolution,
@@ -538,6 +679,8 @@ class UnifiedPluginProvider:
             await observer(session_id, bound)
         self._bound[session_id] = bound
         self._first_bound.setdefault(session_id, bound)
+        if not isinstance(pinned, _Unpinned):
+            await asyncio.to_thread(self._record_pin, session_id, pinned)
         commit_failed = False
         try:
             for observer in self._commit_observers:
@@ -573,9 +716,24 @@ class UnifiedPluginProvider:
         # ghosts the bound catalogue carries. A restore discards these anyway.
         return snapshot_bytes(derived), self._project(bound)
 
+    def client_tool_groups(self, session_id: str) -> list[RustToolGroupDefinition]:
+        """The client tool groups the plugins bound to ``session_id`` let it call."""
+        bound = self._bound.get(session_id)
+        if bound is None or self._client_tool_groups is None:
+            return []
+        return self._client_tool_groups(bound)
+
+    def pin_client_tools_in_core(self, in_core: bool) -> None:
+        """Put client plugin tools in Core, or leave them to ``AgentConfig.tools``.
+
+        Set from the path the session opened on, which a later switch change
+        does not move.
+        """
+        self._client_tools_in_core = in_core
+
     def core_plugins(self, bound: SessionPlugins) -> list[RustPluginContextDefinition]:
-        definitions = core_plugins(bound)
-        if self._client_tool_groups is None:
+        definitions = core_plugins(bound, supported_parts=self._supported_parts)
+        if self._client_tool_groups is None or not self._client_tools_in_core:
             return definitions
         groups = {group.name: group for group in self._client_tool_groups(bound)}
         return [
@@ -682,8 +840,8 @@ class UnifiedPluginProvider:
         still the one in ``_bound`` and this returns without touching it —
         otherwise a rejected re-pin would take a working session's plugins down.
 
-        ``${PLUGIN_DATA}`` survives, being the session's own durable state. Only
-        the staged runtime files go, and the next bind rebuilds them.
+        ``${PLUGIN_DATA}`` is the plugin's durable folder and is not touched.
+        Only the staged runtime files go, and the next bind rebuilds them.
         """
         if session_id in self._binding:
             # A bind is in flight. It keeps the marker until its commit
@@ -695,6 +853,10 @@ class UnifiedPluginProvider:
 
     async def _release(self, session_id: str) -> None:
         self._bound.pop(session_id, None)
+        # A pin no bind followed (the Runtime rejected it) must not reach the
+        # next bind of this session, a restore.
+        self._pins.pop(session_id, None)
+        self._source_roots.pop(session_id, None)
         self._first_bound.pop(session_id, None)
         for observer in self._release_observers:
             try:
@@ -711,36 +873,276 @@ class UnifiedPluginProvider:
             )
 
     def _resolve(
-        self, session_id: str, checkouts: Mapping[str, Path]
+        self, session_id: str, checkouts: Mapping[str, Path], pinned: _Pin | _Unpinned
     ) -> ResolvedPluginSet:
-        """Resolve the checkouts as the plugin set, with a per-session data root.
+        """Resolve the checkouts as the plugin set, staging per session.
+
+        ``${PLUGIN_DATA}`` is the plugin's durable folder; what the host builds
+        from the checkout goes to the session's own staging root.
 
         Sorted by plugin name so the order the resolver sees does not depend on
         the order the Runtime happened to check the packages out.
         """
         sorted_names = sorted(checkouts)
+        # What the set was pinned with: which plugins came from the library,
+        # and each local plugin's install. From the pin itself, else, on a
+        # restore, from its record: what is listed or installed under those
+        # names now may be other plugins.
+        record = (
+            self._read_pin_record(session_id)
+            if isinstance(pinned, _Unpinned)
+            else _PinRecord(
+                install_keys=pinned.install_keys, library_names=pinned.library_names
+            )
+        )
         resolution = PluginResolver(
             plugin_dirs=[checkouts[name] for name in sorted_names],
             plugin_scopes={
-                checkouts[name].resolve(): self._plugin_scopes.get(
-                    name, SkillScope.PROJECT
-                )
+                checkouts[name].resolve(): self._scope_of(name, record)
                 for name in sorted_names
             },
-            data_root_base=self._data_root(session_id),
+            data_root_base=PLUGIN_DATA_DIR.path,
+            staging_root_base=self._data_root(session_id),
+            # The checkouts are copies: a local plugin's data is keyed by where
+            # it is installed.
+            install_keys=self._checkout_install_keys(checkouts, record),
+            remote_data_root=self._library_data_root(session_id, pinned),
             config_orchestrator=self._config_orchestrator,
             apply_switches=False,
         ).resolve()
         for plugin in resolution.plugins:
             # ${PLUGIN_DATA} is handed out as writable, so it has to exist first.
             plugin.data_root.mkdir(parents=True, exist_ok=True)
+            plugin.staging_root.mkdir(parents=True, exist_ok=True)
         return resolution
 
     def _data_root(self, session_id: str) -> Path:
-        return self._plugins_root / "data" / session_id
+        """The session's staging root: knowledge copies, libraries, ``.runtime``."""
+        return _session_data_root(self._plugins_root, session_id)
+
+    def _library_account(
+        self, requested: Sequence[ResolvedPluginDefinition]
+    ) -> str | None:
+        """The account folder for the library plugins this pin takes, if any.
+
+        A pin reads the library of the account signed in now, so that is the
+        account those plugins' data belongs to. None: no library plugin, or no
+        account known.
+        """
+        if not any(
+            self._plugin_scopes.get(definition.name) is SkillScope.REMOTE
+            for definition in requested
+        ):
+            return None
+        config = (
+            self._config_orchestrator.config
+            if self._config_orchestrator is not None
+            else None
+        )
+        return library_account_folder(config, self._credentials)
+
+    def _install_keys(
+        self, requested: Sequence[ResolvedPluginDefinition]
+    ) -> dict[str, str]:
+        """Each local plugin this pin takes, by name: the key of its install."""
+        return {
+            definition.name: plugin_install_key(self._installed_roots[definition.name])
+            for definition in requested
+            if definition.name in self._installed_roots
+            and self._plugin_scopes.get(definition.name)
+            not in {SkillScope.REMOTE, SkillScope.BUILTIN}
+        }
+
+    def _scope_of(self, name: str, record: _PinRecord | None) -> SkillScope:
+        """A checkout's scope: what it was pinned as, else what it is now."""
+        scope = self._plugin_scopes.get(name, SkillScope.PROJECT)
+        if record is None:
+            return scope
+        if name in record.library_names:
+            return SkillScope.REMOTE
+        if name in record.install_keys and scope is SkillScope.REMOTE:
+            return SkillScope.PROJECT
+        return scope
+
+    def _checkout_install_keys(
+        self, checkouts: Mapping[str, Path], record: _PinRecord | None
+    ) -> dict[Path, str]:
+        """The install key of each checkout, from the pin or its record.
+
+        A restore keeps the keys recorded when the set was bound: the plugin
+        installed under that name now may be another install. A session bound
+        before keys were recorded falls back to what is installed now.
+        """
+        if record is not None:
+            keys = dict(record.install_keys)
+        else:
+            keys = self._install_keys_now(checkouts)
+        return {checkouts[name]: key for name, key in keys.items() if name in checkouts}
+
+    def _install_keys_now(self, checkouts: Mapping[str, Path]) -> dict[str, str]:
+        return {
+            name: plugin_install_key(self._installed_roots[name])
+            for name in checkouts
+            if name in self._installed_roots
+        }
+
+    def _read_pin_record(self, session_id: str) -> _PinRecord | None:
+        """The record of the set the session last bound; None before records."""
+        staging = self._data_root(session_id)
+        recorded = staging / _INSTALL_KEYS_FILE
+        empty = _PinRecord(install_keys={}, library_names=frozenset())
+        try:
+            loaded = json.loads(recorded.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            if (staging / _INSTALL_KEYS_INVALID_FILE).exists():
+                # The last bind could not record its keys: none is trusted.
+                return empty
+            return None
+        except (OSError, ValueError):
+            # Unreadable: no key is trusted, each checkout is its own install.
+            return empty
+        if not isinstance(loaded, dict):
+            return empty
+        return _PinRecord(
+            install_keys={
+                name: value
+                for name, value in loaded.items()
+                if isinstance(name, str)
+                and isinstance(value, str)
+                and is_plugin_install_key(value)
+            },
+            library_names=frozenset(
+                name for name, value in loaded.items() if value == _LIBRARY_PLUGIN
+            ),
+        )
+
+    def _record_pin(self, session_id: str, pin: _Pin) -> None:
+        """Record what the bound set's pin read, for the session's restores.
+
+        Written only once a bind published the set, so a rejected re-pin leaves
+        the records of the set the session still runs. A record that cannot be
+        written never stays describing an older set: the account record is
+        removed (a restore keeps library data to the session), and the install
+        keys are moved aside, read as ``{}`` (a restore keys each checkout by
+        itself), never another account's or another install's folder.
+        """
+        staging = self._data_root(session_id)
+        account = staging / _LIBRARY_ACCOUNT_FILE
+        try:
+            _write_record(account, pin.account)
+        except OSError:
+            with suppress(OSError):
+                account.unlink(missing_ok=True)
+            logger.warning(
+                "Failed to record the library account of session %r",
+                session_id,
+                exc_info=True,
+            )
+        keys = staging / _INSTALL_KEYS_FILE
+        invalid = staging / _INSTALL_KEYS_INVALID_FILE
+        try:
+            content = {
+                **dict(pin.install_keys),
+                **dict.fromkeys(pin.library_names, _LIBRARY_PLUGIN),
+            }
+            _write_record(keys, json.dumps(content, sort_keys=True))
+        except OSError:
+            # Not removed: a missing file means a session from before the
+            # record, which falls back to what is installed now. Moved aside
+            # instead, which needs no space on a full disk, and read as {}.
+            with suppress(OSError):
+                if keys.exists():
+                    keys.replace(invalid)
+                else:
+                    invalid.touch()
+            logger.warning(
+                "Failed to record the install keys of session %r",
+                session_id,
+                exc_info=True,
+            )
+        else:
+            # Only once the record is written: a marker left behind is the safe
+            # side, since a present record always wins over it.
+            with suppress(OSError):
+                invalid.unlink(missing_ok=True)
+
+    def _library_data_root(self, session_id: str, pinned: _Pin | _Unpinned) -> Path:
+        """Where this session's library plugins keep their data.
+
+        The folder of the account the pin being bound read the library of, else,
+        on a restore, the one recorded for the set the session last bound. With
+        neither (no account was known, or the session predates the record), the
+        session keeps its library plugins' data to itself.
+        """
+        staging = self._data_root(session_id)
+        if isinstance(pinned, _Unpinned):
+            try:
+                folder = (staging / _LIBRARY_ACCOUNT_FILE).read_text(encoding="utf-8")
+            except (OSError, ValueError):
+                # Unreadable, or not text: no record.
+                folder = ""
+        else:
+            folder = pinned.account or ""
+        if is_library_account_folder(folder):
+            return REMOTE_PLUGIN_DATA_DIR.path / folder
+        return staging / ".library-data"
 
     def _discard_runtime_files(self, session_id: str) -> None:
         shutil.rmtree(self._data_root(session_id) / ".runtime", ignore_errors=True)
+
+
+def _write_record(recorded: Path, content: str | None) -> None:
+    """Replace ``recorded`` with ``content`` at once, or remove it for None."""
+    if content is None:
+        recorded.unlink(missing_ok=True)
+        return
+    recorded.parent.mkdir(parents=True, exist_ok=True)
+    staged = recorded.with_name(f"{recorded.name}.{uuid4().hex}")
+    try:
+        staged.write_text(content, encoding="utf-8")
+        staged.replace(recorded)
+    except OSError:
+        staged.unlink(missing_ok=True)
+        raise
+
+
+def _plugins_root(storage_root: Path) -> Path:
+    return Path(storage_root).expanduser().resolve() / "plugins"
+
+
+def _session_data_root(plugins_root: Path, session_id: str) -> Path:
+    return plugins_root / "data" / session_id
+
+
+def delete_session_plugin_staging(storage_root: Path, session_id: str) -> None:
+    """Remove a deleted session's staged plugin files, which outlive its closes.
+
+    ``${PLUGIN_DATA}`` is not there: it belongs to the installed plugin and
+    stays (DSK-2399). This is the session's own staging folder, with its
+    records of the library account and install keys.
+
+    ``storage_root`` is the one ``UnifiedPluginProvider`` was built with. An ID
+    that is not a single path segment names no session's folder and is ignored.
+    A folder that is a link goes as a link. A removal that fails is logged, not
+    raised: the session itself is already deleted, so its delete has succeeded.
+    """
+    if session_id in {"", ".", ".."} or Path(session_id).name != session_id:
+        return
+    data = _session_data_root(_plugins_root(storage_root), session_id)
+    try:
+        if data.is_symlink():
+            data.unlink()
+        else:
+            shutil.rmtree(data)
+    except FileNotFoundError:
+        return
+    except OSError:
+        logger.warning(
+            "Could not remove the staged plugin files of deleted session %s at %s",
+            session_id,
+            data,
+            exc_info=True,
+        )
 
 
 def _pinned_snapshot(blob: bytes | None) -> ResolvedPluginSnapshot | None:
@@ -1169,7 +1571,11 @@ def _source_path(ref: PluginPathRef | None, roots: Mapping[str, Path]) -> str | 
     return str(resolve_plugin_path(ref, dict(roots)))
 
 
-def core_plugins(plugins: SessionPlugins) -> list[RustPluginContextDefinition]:
+def core_plugins(
+    plugins: SessionPlugins,
+    *,
+    supported_parts: frozenset[UnsupportedPart] = frozenset(),
+) -> list[RustPluginContextDefinition]:
     """Project the resolved plugins into the Harness Core configuration.
 
     The lock pins what the plugin environment *is*; this is what Core can *use*.
@@ -1187,6 +1593,7 @@ def core_plugins(plugins: SessionPlugins) -> list[RustPluginContextDefinition]:
         resolution,
         knowledge=_core_knowledge(plugins.materialized.knowledge),
         agents=_core_agents(resolution.agents),
+        supported_parts=supported_parts,
     )
 
 
@@ -1195,6 +1602,7 @@ def _plugin_contexts(
     *,
     knowledge: Mapping[str, list[RustKnowledgeFolderDefinition]],
     agents: Mapping[str, list[RustAgentTypeDefinition]],
+    supported_parts: frozenset[UnsupportedPart] = frozenset(),
 ) -> list[RustPluginContextDefinition]:
     from mistralai_vibe_local_harness.protocol import (
         RustHarnessCapabilitySet,
@@ -1206,7 +1614,7 @@ def _plugin_contexts(
     return [
         RustPluginContextDefinition(
             name=plugin.name,
-            description=_described_with_unsupported_parts(plugin),
+            description=_described_with_unsupported_parts(plugin, supported_parts),
             path=str(plugin.root),
             capabilities=RustHarnessCapabilitySet(
                 skills=skills[plugin.name],
@@ -1218,9 +1626,11 @@ def _plugin_contexts(
     ]
 
 
-def _described_with_unsupported_parts(plugin: PluginDescriptor) -> str:
+def _described_with_unsupported_parts(
+    plugin: PluginDescriptor, supported_parts: frozenset[UnsupportedPart]
+) -> str:
     """The plugin's description, and the parts not supported here (DSK-2284)."""
-    note = unsupported_note(plugin)
+    note = unsupported_note(plugin, supported=supported_parts)
     return plugin.description if note is None else f"{plugin.description} {note}"
 
 

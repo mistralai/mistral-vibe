@@ -5,13 +5,13 @@ use std::time::Duration;
 
 use crossterm::event::KeyCode;
 use serde_json::json;
-use tokio::sync::mpsc;
 use vibe_rs::app::App;
 use vibe_rs::goal::{self, EditForm, Panel};
 use vibe_rs::server::{Client, PublicGoal};
-use vibe_rs::ui_event::{self, UiEvent};
+use vibe_rs::ui_event;
 
 use crate::support::key;
+use crate::support::wired::Wired;
 
 fn goal(objective: &str) -> PublicGoal {
     serde_json::from_value(json!({
@@ -37,44 +37,37 @@ fn form(app: &App) -> &EditForm {
 
 #[tokio::test]
 async fn an_empty_objective_is_refused_in_the_form() {
-    let (client, mut frames) = Client::stub_answering();
-    let client = Arc::new(client);
-    let mut app = App::default();
-    editing(&mut app, &client, "");
-    if let Some(Panel::Edit { form, .. }) = app.goal.panel.as_mut() {
+    let mut wired = Wired::ready();
+    editing(&mut wired.app, &wired.client, "");
+    if let Some(Panel::Edit { form, .. }) = wired.app.goal.panel.as_mut() {
         form.objective = " \n ".into();
         form.cursor = form.objective.len();
     }
-    goal::handle_key(&mut app, &client, key(KeyCode::Enter));
-    assert!(form(&app).error.is_some(), "the form shows why");
-    let sent = tokio::time::timeout(Duration::from_millis(50), frames.recv()).await;
+    goal::handle_key(&mut wired.app, &wired.client, key(KeyCode::Enter));
+    assert!(form(&wired.app).error.is_some(), "the form shows why");
+    let sent = tokio::time::timeout(Duration::from_millis(50), wired.frames.recv()).await;
     assert!(sent.is_err(), "nothing is sent");
 }
 
 /// Type into the form, save it against a server that rejects it, and apply the answer after `meanwhile`.
 async fn rejected_save(meanwhile: impl FnOnce(&mut App)) -> App {
-    let client = Arc::new(Client::stub());
-    let (tx, mut rx) = mpsc::channel::<UiEvent>(8);
-    let mut app = App {
-        events: Some(tx),
-        ..App::default()
-    };
-    editing(&mut app, &client, " now");
-    goal::handle_key(&mut app, &client, key(KeyCode::Tab));
-    goal::paste(&mut app, "200k");
-    goal::handle_key(&mut app, &client, key(KeyCode::Enter));
+    let mut wired = Wired::refusing();
+    editing(&mut wired.app, &wired.client, " now");
+    goal::handle_key(&mut wired.app, &wired.client, key(KeyCode::Tab));
+    goal::paste(&mut wired.app, "200k");
+    goal::handle_key(&mut wired.app, &wired.client, key(KeyCode::Enter));
     assert!(
-        app.goal.panel.is_none(),
+        wired.app.goal.panel.is_none(),
         "the form closes while the save runs"
     );
-    meanwhile(&mut app);
-    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+    meanwhile(&mut wired.app);
+    let event = tokio::time::timeout(Duration::from_secs(5), wired.events.recv())
         .await
         .expect("the save answers")
         .expect("an event");
-    ui_event::apply(&mut app, &client, event);
-    assert!(app.overlays.notice.is_some(), "the failure is shown");
-    app
+    ui_event::apply(&mut wired.app, &wired.client, event);
+    assert!(wired.app.overlays.notice.is_some(), "the failure is shown");
+    wired.app
 }
 
 #[tokio::test]

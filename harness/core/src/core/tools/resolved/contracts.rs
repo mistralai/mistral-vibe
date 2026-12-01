@@ -35,14 +35,15 @@ struct ProvidedInputContract {
 impl ToolContracts {
     pub(super) fn compile(config: &HarnessConfig) -> Self {
         let bash_timeout = assembly::bash_timeout(config);
-        let mut runtime = file_system::runtime_contracts(bash_timeout)
-            .into_iter()
-            .map(|contract| RuntimeContract {
-                name: contract.name,
-                input_schema: contract.input_schema,
-                output_schema: Some(contract.output_schema),
-            })
-            .collect::<Vec<_>>();
+        let mut runtime =
+            file_system::runtime_contracts(bash_timeout, config.settings.tools.bash.descriptions)
+                .into_iter()
+                .map(|contract| RuntimeContract {
+                    name: contract.name,
+                    input_schema: contract.input_schema,
+                    output_schema: Some(contract.output_schema),
+                })
+                .collect::<Vec<_>>();
         runtime.push(RuntimeContract {
             name: RuntimeBuiltinToolName::SelfWait,
             input_schema: crate::core::features::model_wait::runtime_input_schema(
@@ -347,7 +348,7 @@ mod tests {
                 default_seconds: 120,
                 max_seconds: 300,
             }));
-        let bash = file_system::runtime_contracts(timeout)
+        let bash = file_system::runtime_contracts(timeout, file_system::BashDescriptions::Disabled)
             .into_iter()
             .find(|contract| contract.name == RuntimeBuiltinToolName::FileSystemBash)
             .unwrap();

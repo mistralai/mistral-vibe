@@ -18,6 +18,7 @@ from vibe.core.config import (
     MissingAPIKeyError,
     ModelConfig,
     ProviderConfig,
+    SessionLoggingConfig,
     UtilityFeature,
 )
 from vibe.core.config.layers.environment import EnvironmentLayer
@@ -440,13 +441,33 @@ def test_unmatched_allowed_model_name_emits_validation_warning() -> None:
         ModelConfig(name="model-a", provider="mistral", alias="a"),
         ModelConfig(name="model-b", provider="mistral", alias="b"),
     ]
-    config = VibeConfigSchema.model_validate({
-        "models": models,
-        "allowed_models": ["model-a", "does-not-exist"],
-    })
+    config = VibeConfigSchema.validate_merged(
+        {"models": models, "allowed_models": ["model-a", "does-not-exist"]},
+        origins={"allowed_models": UserConfigLayer.NAME},
+        defined_entries={},
+    )
 
     assert len(config.validation_warnings) == 1
     assert "does-not-exist" in config.validation_warnings[0]
+
+
+def test_allowed_model_matching_a_catalog_alias_is_not_a_warning() -> None:
+    models = [
+        ModelConfig(name="catalog-model", provider="mistral", alias="catalog-model"),
+        ModelConfig(name="model-b", provider="mistral", alias="b"),
+    ]
+    config = VibeConfigSchema.validate_merged(
+        {
+            "models": models,
+            "allowed_models": ["old-wire-name"],
+            "catalog_model_aliases": {"catalog-model": ["old-wire-name"]},
+        },
+        origins={"allowed_models": UserConfigLayer.NAME},
+        defined_entries={},
+    )
+
+    assert set(config.available_models()) == {"catalog-model"}
+    assert config.validation_warnings == ()
 
 
 def test_unknown_utility_model_emits_validation_warning() -> None:
@@ -647,11 +668,11 @@ def test_allowed_models_matching_nothing_falls_back_to_all() -> None:
         ModelConfig(name="model-a", provider="mistral", alias="a"),
         ModelConfig(name="model-b", provider="mistral", alias="b"),
     ]
-    config = VibeConfigSchema.model_validate({
-        "active_model": "a",
-        "models": models,
-        "allowed_models": ["does-not-exist"],
-    })
+    config = VibeConfigSchema.validate_merged(
+        {"active_model": "a", "models": models, "allowed_models": ["does-not-exist"]},
+        origins={"allowed_models": UserConfigLayer.NAME},
+        defined_entries={},
+    )
 
     assert set(config.available_models()) == {"a", "b"}
     assert config.get_active_model().alias == "a"
@@ -1314,14 +1335,17 @@ def test_the_vibebot_ceiling_is_set_only_by_the_users_own_config(layer: str) -> 
         ("smart-approve", "ask", "ask"),
         ("smart-approve", "accept-edits", "accept-edits"),
         ("ask", "auto-approve", "ask"),
-        (None, "auto-approve", "ask"),
+        (None, "auto-approve", "smart-approve"),
+        (None, "ask", "ask"),
         ("accept-edits", "smart-approve", "accept-edits"),
     ],
 )
 def test_an_admin_can_only_lower_the_vibebot_ceiling(
     user: str | None, admin: str, runs: str
 ) -> None:
-    """Gabriel's review: the stricter of the user's ceiling and the admin's wins."""
+    """Gabriel's review: the stricter of the user's ceiling (smart approve by
+    default) and the admin's wins.
+    """
     layers = VibeConfigSchema.prepare_layers([
         ("default", {}),
         ("user-toml", {"vibe_bot_max_approval_policy": user} if user else {}),
@@ -1329,7 +1353,8 @@ def test_an_admin_can_only_lower_the_vibebot_ceiling(
     ])
 
     merged = [data.get("vibe_bot_max_approval_policy") for _, data in layers]
-    effective = next((v for v in reversed(merged) if v is not None), "ask")
+    default = VibeConfigSchema.model_fields["vibe_bot_max_approval_policy"].default
+    effective = next((v for v in reversed(merged) if v is not None), default)
     assert effective == runs
 
 
@@ -1454,6 +1479,47 @@ async def test_tool_result_images_resolves_from_a_gateway_toml(
 
     assert providers["gateway"].sends_tool_result_images is expected
     assert providers["llamacpp"].sends_tool_result_images is False
+
+
+def test_without_client_cert_no_client_certificate_is_presented() -> None:
+    config = build_test_vibe_config()
+
+    assert config.tls_client_certificate() is None
+
+
+def test_the_client_certificate_expands_the_user_directory() -> None:
+    config = build_test_vibe_config(
+        client_cert="~/certs/client.pem",
+        client_key="~/certs/client.key",
+        client_key_passphrase="hunter2",
+    )
+
+    certificate = config.tls_client_certificate()
+
+    home = Path("~").expanduser()
+    assert certificate is not None
+    assert certificate.cert_file == str(home / "certs" / "client.pem")
+    assert certificate.key_file == str(home / "certs" / "client.key")
+    assert certificate.key_password == "hunter2"
+
+
+def test_a_client_key_without_client_cert_warns() -> None:
+    config = build_test_vibe_config(client_key="/certs/client.key")
+
+    assert config.tls_client_certificate() is None
+    assert any("client_cert" in warning for warning in config.validation_warnings)
+
+
+def test_a_relative_client_certificate_path_warns() -> None:
+    config = build_test_vibe_config(
+        client_cert="certs/client.pem", client_key="~/certs/client.key"
+    )
+
+    relative = [w for w in config.validation_warnings if "relative path" in w]
+    assert relative == [
+        "client_cert is a relative path, which resolves against the folder Vibe"
+        " was started from, not the config file. Use an absolute path."
+    ]
 
 
 _UNCONFIGURED_MODEL = {
@@ -1662,3 +1728,39 @@ def test_a_pin_on_a_left_out_model_is_not_taken_by_a_catalog_alias() -> None:
     assert config.missing_model_warnings[-1].startswith(
         "Model 'my-model' is not available: provider 'my-gateway' is not configured"
     )
+
+
+def test_a_retargeted_skill_paths_symlink_resolves_to_its_new_target(
+    tmp_path: Path,
+) -> None:
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    link = tmp_path / "team-skills"
+    link.symlink_to(first)
+
+    before = build_test_vibe_config(skill_paths=[link]).skill_paths
+    link.unlink()
+    link.symlink_to(second)
+    after = build_test_vibe_config(skill_paths=[link]).skill_paths
+
+    assert before == [first.resolve()]
+    assert after == [second.resolve()]
+
+
+def test_a_retargeted_save_dir_symlink_resolves_to_its_new_target(
+    tmp_path: Path,
+) -> None:
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    link = tmp_path / "sessions"
+    link.symlink_to(first)
+
+    before = SessionLoggingConfig(save_dir=str(link)).save_dir
+    link.unlink()
+    link.symlink_to(second)
+    after = SessionLoggingConfig(save_dir=str(link)).save_dir
+
+    assert before == str(first.resolve())
+    assert after == str(second.resolve())

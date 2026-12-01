@@ -53,7 +53,7 @@ pub fn open(app: &mut App, client: &Arc<Client>) {
         return;
     };
     if app.session.session_id.as_deref() == Some(session.id.as_str()) {
-        return super::close(app);
+        return super::close(app, client);
     }
     if app.sessions_page.locked.contains(&session.id) {
         return notice(app, Severity::Warning, SESSION_BUSY_MESSAGE);

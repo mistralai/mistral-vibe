@@ -7,26 +7,18 @@ use vibe_rs::theme_detection::{
 
 #[test]
 fn classifies_dark_and_light_backgrounds() {
-    assert_eq!(
-        classify_osc11_response(b"\x1b]11;rgb:0000/0000/0000\x07"),
-        Some(true)
-    );
-    assert_eq!(
-        classify_osc11_response(b"\x1b]11;rgb:ffff/ffff/ffff\x07"),
-        Some(false)
-    );
-}
-
-#[test]
-fn accepts_short_components_and_string_terminators() {
-    assert_eq!(
-        classify_osc11_response(b"noise\x1b]11;rgb:00/00/00\x1b\\"),
-        Some(true)
-    );
-    assert_eq!(
-        classify_osc11_response(b"\x1b]11;rgb:ff/ff/ff\x1b\\"),
-        Some(false)
-    );
+    for (case, response, dark) in [
+        ("dark", &b"\x1b]11;rgb:0000/0000/0000\x07"[..], true),
+        ("light", b"\x1b]11;rgb:ffff/ffff/ffff\x07", false),
+        (
+            "short dark after noise",
+            b"noise\x1b]11;rgb:00/00/00\x1b\\",
+            true,
+        ),
+        ("short light, ST", b"\x1b]11;rgb:ff/ff/ff\x1b\\", false),
+    ] {
+        assert_eq!(classify_osc11_response(response), Some(dark), "{case}");
+    }
 }
 
 #[test]

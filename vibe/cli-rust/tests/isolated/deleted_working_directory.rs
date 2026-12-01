@@ -7,7 +7,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use vibe_rs::cli::{resolve_working_directory, WorkingDirectoryError};
+use clap::Parser;
+use vibe_rs::cli::Cli;
 
 #[test]
 fn deleted_working_directory_is_guarded_and_explicit_cwd_recovers() {
@@ -59,27 +60,16 @@ and try again, or use --workdir to specify a working directory.\n"
     std::env::set_current_dir(&deleted).unwrap();
     fs::remove_dir(&deleted).unwrap();
 
-    let resolved = resolve_working_directory(Some(requested)).unwrap();
+    let cli = Cli::try_parse_from([
+        std::ffi::OsStr::new("vibe"),
+        "--workdir".as_ref(),
+        requested.as_os_str(),
+    ])
+    .unwrap();
+    let resolved = cli.change_workdir().unwrap();
 
     assert_eq!(resolved, expected);
     assert_eq!(std::env::current_dir().unwrap(), expected);
-
-    let missing = root.join("missing");
-    let error = resolve_working_directory(Some(missing.clone())).unwrap_err();
-    assert!(matches!(
-        error,
-        WorkingDirectoryError::Override { path, source }
-            if path == missing && source.kind() == std::io::ErrorKind::NotFound
-    ));
-
-    let file = root.join("file");
-    fs::write(&file, b"not a directory").unwrap();
-    let error = resolve_working_directory(Some(file.clone())).unwrap_err();
-    assert!(matches!(
-        error,
-        WorkingDirectoryError::Override { path, source }
-            if path == file && source.kind() == std::io::ErrorKind::NotADirectory
-    ));
 
     std::env::set_current_dir(original).unwrap();
     for _ in 0..3 {

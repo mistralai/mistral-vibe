@@ -74,3 +74,24 @@ async def test_a_version_the_registry_no_longer_serves_stays(
 
     assert evicted == []
     assert [_store.is_materialized_sync("cid", v) for v in (1, 2)] == [True, True]
+
+
+@pytest.mark.asyncio
+async def test_a_recent_cleanup_skips_starting_the_worker(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """*Prepare*: A cleanup marker written moments ago.
+    *Do*: Run skill-store cleanup against a real lazy BackgroundWorker.
+    *Assert*: Nothing runs and the worker process is never spawned.
+    """
+    from vibe.core.skills.registry._eviction import claim_cleanup
+
+    assert claim_cleanup()
+    worker = BackgroundWorker()
+    cleanup = SkillStoreCleanup(worker)
+    try:
+        evicted = await cleanup.run(build_test_vibe_config(), [], credentials=None)
+        assert evicted == []
+        assert worker.pid is None
+    finally:
+        await worker.close()

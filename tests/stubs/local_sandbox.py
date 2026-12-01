@@ -158,7 +158,7 @@ def _helper_operation(command: str) -> str:
 def build_trusted_project(root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A git repository with a root and a subdirectory AGENTS.md, trusted on the host."""
     monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
-    monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+    monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
     monkeypatch.setattr(
         trusted_folders_manager, "find_trust_root", lambda path: path.resolve()
     )

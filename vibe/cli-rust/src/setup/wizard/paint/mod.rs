@@ -8,6 +8,7 @@ mod hint_row;
 mod input;
 mod options;
 mod panel;
+mod selection;
 mod theme_selection;
 mod welcome;
 
@@ -27,9 +28,11 @@ pub fn draw(app: &mut App, wizard: &mut OnboardingState, f: &mut Frame, area: Re
     // Paint the theme background on every cell first; widgets set only fg.
     f.buffer_mut()
         .set_style(area, Style::default().bg(crate::ui::theme::background()));
-    // The wizard owns the screen: rebuild the shared link hitmap like the
-    // transcript painter does.
+    // The wizard owns the screen: rebuild the shared link hitmap and selection
+    // chrome like the transcript and bottom-app painters do.
     app.view.link_hitmap.clear();
+    app.view.bottom_app_selection_chrome.clear();
+    app.view.bottom_app_selection_folds = crate::selection::Folds::default();
     let chat_frame = app.view.banner.chat_frame();
     // Read the option-screen inputs before the screens take `app` mutably.
     let auth_selected = wizard.auth_method_selected;
@@ -44,9 +47,10 @@ pub fn draw(app: &mut App, wizard: &mut OnboardingState, f: &mut Frame, area: Re
         .override_confirm_armed
         .then(|| wizard.override_confirm_domain.clone());
     let shell_key_override = wizard.context.shell_key_override.clone();
+    let mut preview_box = None;
     match wizard.screen {
         Screen::Welcome => welcome::draw(wizard, f, area),
-        Screen::ThemeSelection => theme_selection::draw(app, wizard, f, area),
+        Screen::ThemeSelection => preview_box = theme_selection::draw(app, wizard, f, area),
         Screen::ProviderChoice => options::draw(
             app,
             wizard,
@@ -90,6 +94,7 @@ pub fn draw(app: &mut App, wizard: &mut OnboardingState, f: &mut Frame, area: Re
         Screen::BrowserSignIn => browser_sign_in::draw(app, wizard, f, area, &chat_frame),
         Screen::ApiKey => api_key::draw(app, wizard, f, area, &chat_frame),
     }
+    selection::finish(app, f, area, preview_box);
 }
 
 /// The fallback when a screen cannot fit: a wrapped, centered notice instead

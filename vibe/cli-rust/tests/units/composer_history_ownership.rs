@@ -1,7 +1,5 @@
 //! Draft restoration preserves local history; other text fields ignore composer undo.
 
-use std::sync::Arc;
-
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -9,21 +7,19 @@ use vibe_rs::app::{App, Status};
 use vibe_rs::commands::submission;
 use vibe_rs::config::ConfigField;
 use vibe_rs::input_modes::InputMode;
-use vibe_rs::message_queue::{self, QueueItem};
-use vibe_rs::server::Client;
+use vibe_rs::message_queue::{self, Prompt, QueueItem};
 use vibe_rs::{chat_input::Action, config_edit, input, keymap, mcp};
 
+use crate::support::wired::generating;
+use crate::support::{key, stub, with_status};
+
 fn queued_app() -> App {
-    let mut app = App::default();
-    app.session.status = Status::Generating {
-        since: vibe_rs::clock::now(),
-    };
+    let mut app = with_status(generating());
     app.queue.items.push(QueueItem {
         queue_item_id: None,
         message_id: "queued".into(),
         server_message_id: "queued".into(),
-        text: "queued prompt".into(),
-        images: Vec::new(),
+        prompt: Prompt::from("queued prompt".to_owned()),
         mentions: None,
         sent: false,
         ever_sent: false,
@@ -94,7 +90,7 @@ fn loading_a_queued_prompt_starts_a_separate_history() {
 #[test]
 fn editing_a_queued_slash_message_keeps_it_a_prompt() {
     let mut app = queued_app();
-    app.queue.items[0].text = "/config".into();
+    app.queue.items[0].prompt.text = "/config".into();
     assert!(message_queue::enter(&mut app));
 
     message_queue::edit_selected(&mut app);
@@ -106,19 +102,14 @@ fn editing_a_queued_slash_message_keeps_it_a_prompt() {
 #[tokio::test]
 async fn pending_commands_preserve_draft_history_and_literal_prefixes() {
     for text in ["draft", "/literal", "!literal"] {
-        let mut app = App::default();
-        app.session.status = Status::Ready;
+        let mut app = with_status(Status::Ready);
         paste_draft(&mut app, text);
         input::handle_paste(&mut app, " suffix".into());
         assert!(app.chat_input.restore_edit(false));
         app.pending_commands.push("/help".into());
         let (tx, _rx) = mpsc::channel(1);
 
-        assert!(!submission::flush_pending(
-            &mut app,
-            &Arc::new(Client::stub()),
-            &tx
-        ));
+        assert!(!submission::flush_pending(&mut app, &stub(), &tx));
 
         assert_eq!(app.chat_input.mode, InputMode::Prompt);
         assert_eq!(app.chat_input.input, text);
@@ -137,11 +128,7 @@ async fn restoring_a_rejected_command_does_not_inherit_draft_history() {
     app.pending_commands = vec!["/clear".into(), "/help".into()];
     let (tx, _rx) = mpsc::channel(1);
 
-    assert!(!submission::flush_pending(
-        &mut app,
-        &Arc::new(Client::stub()),
-        &tx
-    ));
+    assert!(!submission::flush_pending(&mut app, &stub(), &tx));
 
     assert_eq!(app.chat_input.full_text(), "/clear");
     assert!(!app.chat_input.restore_edit(true));
@@ -176,14 +163,9 @@ fn history_shortcuts_do_not_clear_a_config_validation_error() {
             layers: Vec::new(),
         },
     );
-    let client = Arc::new(Client::stub());
+    let client = stub();
     let (tx, _rx) = mpsc::channel(1);
-    config_edit::handle_key(
-        &mut app,
-        &client,
-        &tx,
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-    );
+    config_edit::handle_key(&mut app, &client, &tx, key(KeyCode::Enter));
     for ch in ['z', 'y'] {
         config_edit::handle_key(
             &mut app,

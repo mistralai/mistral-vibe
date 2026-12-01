@@ -17,7 +17,6 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 import dataclasses
 from datetime import UTC, datetime
-import json
 from pathlib import Path
 from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid5
@@ -28,6 +27,7 @@ from uuid_utils import uuid7
 from vibe.app_server._dispatch import DispatchResult, method_not_found
 from vibe.app_server._model import ProtocolModel, validate_wire
 from vibe.app_server._pull_request_cache import PullRequestDetails, pull_request_cache
+from vibe.app_server._session_data_store import SessionDataStore
 from vibe.app_server.protocol import (
     ArtifactsListParams,
     ArtifactsListResponse,
@@ -74,12 +74,9 @@ from vibe.core.session.artifacts import (
     SessionArtifact,
     WorktreeArtifact,
 )
-from vibe.core.session.metadata import persist_metadata
-from vibe.core.session.session_index import METADATA_FILENAME
 from vibe.core.telemetry.session import SessionTelemetry
 from vibe.core.types import SessionMetadata
 from vibe.observability.logging import logger
-from vibe.utils.io import read_safe
 
 __all__ = [
     "ArtifactRequestHandler",
@@ -914,19 +911,14 @@ class SessionArtifactService:
             return
         if self._on_artifacts_changed is not None:
             self._on_artifacts_changed(self.list_artifacts(), self.list_worktrees())
-        metadata_path = self._session_dir / METADATA_FILENAME
-        if not metadata_path.is_file():
-            return
-        raw: object = json.loads(read_safe(metadata_path).text)
-        if not isinstance(raw, dict):
-            raise ValueError(f"Session metadata must be an object: {metadata_path}")
-        raw["artifacts"] = [
-            artifact.model_dump(mode="json") for artifact in self.list_artifacts()
-        ]
-        raw["worktrees"] = [
-            worktree.model_dump(mode="json") for worktree in self.list_worktrees()
-        ]
-        await persist_metadata(raw, self._session_dir)
+        await SessionDataStore(self._session_dir).patch_metadata_fields({
+            "artifacts": [
+                artifact.model_dump(mode="json") for artifact in self.list_artifacts()
+            ],
+            "worktrees": [
+                worktree.model_dump(mode="json") for worktree in self.list_worktrees()
+            ],
+        })
         self._dirty = False
 
 

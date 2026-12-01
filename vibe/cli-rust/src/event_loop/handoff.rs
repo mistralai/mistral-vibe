@@ -40,6 +40,6 @@ impl Lent<'_> {
     /// The run is ending: re-enter for teardown, keep the reader off for post-TUI prompts.
     pub(super) fn abandon(self) {
         let _ = self.handoff.guard.resume();
-        std::mem::forget(self.paused);
+        self.handoff.reader.keep(self.paused);
     }
 }

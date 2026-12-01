@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 from vibe.core.skills.registry._client import RegistrySkillsError
-from vibe.core.skills.registry._eviction import evict_versions
+from vibe.core.skills.registry._eviction import cleanup_ran_lately, evict_versions
 from vibe.core.skills.registry._leases import StoreLease
 from vibe.core.skills.registry._manifest import SkillManifest, pinned_names_sync
 from vibe.core.skills.registry._service import (
     CatalogItem,
     RegistrySyncResult,
     RegistrySyncStatus,
+    SharedSkillCatalog,
     SkillDetails,
     SkillUpdate,
     check_new_versions,
@@ -38,6 +39,7 @@ __all__ = [
     "RegistrySkillsError",
     "RegistrySyncResult",
     "RegistrySyncStatus",
+    "SharedSkillCatalog",
     "SkillDetails",
     "SkillManifest",
     "SkillUpdate",
@@ -46,6 +48,7 @@ __all__ = [
     "check_new_versions",
     "check_updates",
     "cleanup_candidates",
+    "cleanup_ran_lately",
     "convert_skill_to_local",
     "evict_versions",
     "get_skill_body",

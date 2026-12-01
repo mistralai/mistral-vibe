@@ -60,15 +60,6 @@ class CommandResult[ReplyT]:
 class SessionCommands(Protocol):
     """The commands the adapter sends to one root Session and its subagents."""
 
-    grant_before_answer: bool
-    """Whether an approval's grant is recorded before its answer goes out.
-
-    The local runtime asks Vibe's grants about the calls an answer releases, so
-    the grant must exist first. A runtime that settles callbacks on its own can
-    refuse the answer, for one it closed or timed out: there the grant waits
-    for a successful reply. That reply does not say the answer was used.
-    """
-
     async def start_turn(
         self, params: TurnStartParams
     ) -> CommandResult[StartedTurn]: ...
@@ -76,8 +67,13 @@ class SessionCommands(Protocol):
     async def steer_turn(self, params: TurnSteerParams) -> CommandResult[Accepted]: ...
 
     async def interrupt_turn(
-        self, params: TurnInterruptParams
-    ) -> CommandResult[Accepted]: ...
+        self, params: TurnInterruptParams, *, reason: str | None = None
+    ) -> CommandResult[Accepted]:
+        """Interrupt the active Turn of this Session or of one of its subagents.
+
+        ``reason`` names why; None records the client's own interrupt.
+        """
+        ...
 
     async def respond_to_callback(
         self, params: CallbackResultParams
@@ -90,14 +86,21 @@ class SessionCommands(Protocol):
     async def close(self) -> None: ...
 
 
+@dataclass(frozen=True, slots=True)
+class _DirectInterruptParams:
+    """``TurnInterruptParams`` plus a ``reason`` for the local runtime."""
+
+    session_id: str
+    expected_turn_id: str
+    reason: str
+
+
 class DirectCommands(SessionCommands):
     """The commands sent to the Runtime session, without the Session API.
 
     A callback answer goes through the Host when there is one, so an answer for
     a subagent reaches that subagent's Session.
     """
-
-    grant_before_answer = True
 
     def __init__(
         self,
@@ -114,9 +117,29 @@ class DirectCommands(SessionCommands):
         return accepted(await self._session.steer_turn(params))
 
     async def interrupt_turn(
-        self, params: TurnInterruptParams
+        self, params: TurnInterruptParams, *, reason: str | None = None
     ) -> CommandResult[Accepted]:
-        return accepted(await self._session.interrupt_turn(params))
+        request: object = (
+            params
+            if reason is None
+            else _DirectInterruptParams(
+                session_id=params.session_id,
+                expected_turn_id=params.expected_turn_id,
+                reason=reason,
+            )
+        )
+        if params.session_id == self._session.session_id:
+            return accepted(await self._session.interrupt_turn(request))
+        child = (
+            None
+            if self._host is None
+            else self._host.live_child(self._session.session_id, params.session_id)
+        )
+        if child is None:
+            from mistralai_vibe_local_harness.vibe import HarnessSessionNotFoundError
+
+            raise HarnessSessionNotFoundError(params.session_id)
+        return accepted(await child.interrupt_turn(request))
 
     async def respond_to_callback(
         self, params: CallbackResultParams

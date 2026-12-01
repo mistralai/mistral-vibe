@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
@@ -44,6 +45,12 @@ if TYPE_CHECKING:
         SessionWorkspace,
         UnifiedHarnessSessionBackend,
     )
+    from mistralai_vibe_local_harness.vibe._mcp_models import (
+        MCPCallAdmit,
+        MCPNormalizedResult,
+        MCPReadAdmit,
+        MCPToolDescriptor,
+    )
     from mistralai_vibe_local_harness.vibe._storage import PluginLockV1, SessionPin
 
 
@@ -76,6 +83,9 @@ class RuntimeSessionPort(Protocol):  # noqa: PLR0904 - mirrors what the adapter 
     @property
     def has_active_work(self) -> bool: ...
 
+    @property
+    def ended_left_turn(self) -> bool: ...
+
     async def read(self, params: SessionReadParams) -> SessionReadResult: ...
 
     async def subscribe(
@@ -94,9 +104,13 @@ class RuntimeSessionPort(Protocol):  # noqa: PLR0904 - mirrors what the adapter 
 
     def guard_request(self) -> None: ...
 
+    def turn_admission_boundary(self) -> AbstractAsyncContextManager[None]: ...
+
     def turn_start_boundary(self) -> AbstractAsyncContextManager[None]: ...
 
     async def wait_for_recovered_turn(self) -> None: ...
+
+    async def wait_for_reserved_turn(self) -> None: ...
 
     def configure_turn_settlement(
         self, settle: Callable[[], Awaitable[None]]
@@ -168,9 +182,15 @@ class RuntimeSessionPort(Protocol):  # noqa: PLR0904 - mirrors what the adapter 
         *,
         on_moved: Callable[[SessionWorkspace], Awaitable[None]] | None = None,
         on_dropped: Callable[[], Awaitable[None]] | None = None,
+        keep_widened: Callable[[Path], bool] | None = None,
     ) -> None: ...
 
     async def drop_workspace_move(self) -> None: ...
+
+    async def widen_workspace(self, roots: tuple[Path, ...]) -> bool: ...
+
+    @property
+    def widened_roots(self) -> tuple[Path, ...]: ...
 
     def pin(self, pin: SessionPin) -> str | None: ...
 
@@ -178,15 +198,13 @@ class RuntimeSessionPort(Protocol):  # noqa: PLR0904 - mirrors what the adapter 
 
     async def promote(self) -> bool: ...
 
-    # Gaps to remove: private members of the local runtime.
-    def _fork_boundary(self) -> AbstractAsyncContextManager[None]: ...
-
-    async def _guard_relocation(self) -> PluginLockV1: ...
-
     # MCP, connectors and plugins
 
     @property
     def mcp_discovery_due(self) -> bool: ...
+
+    @property
+    def mcp_servers_failing(self) -> frozenset[str]: ...
 
     async def read_mcp(self) -> MCPRouteSnapshot: ...
 
@@ -236,6 +254,31 @@ class RuntimeSessionPort(Protocol):  # noqa: PLR0904 - mirrors what the adapter 
     async def read_plugin_info(self) -> PluginInfo: ...
 
     async def read_plugin_lock(self) -> PluginLockV1: ...
+
+    # MCP Apps of the session's MCP servers (``McpAppServerSession``). Gaps to
+    # remove (HAR-1419): direct runtime calls, until the Session API has a
+    # procedure for an app's requests to its server.
+
+    async def mcp_server_tools(
+        self, server_name: str
+    ) -> tuple[MCPToolDescriptor, ...]: ...
+
+    async def read_mcp_resource(
+        self, *, server_name: str, uri: str, admit: MCPReadAdmit
+    ) -> JsonObject: ...
+
+    async def gate_mcp_app_tool_call(
+        self, *, server_name: str, remote_name: str, arguments: JsonObject
+    ) -> JsonObject: ...
+
+    async def call_mcp_server_tool(
+        self,
+        *,
+        server_name: str,
+        remote_name: str,
+        arguments: JsonObject,
+        admit: MCPCallAdmit,
+    ) -> MCPNormalizedResult: ...
 
     # Config and instructions
 

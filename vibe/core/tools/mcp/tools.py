@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, TextIO
 
 import httpx2
 
-from vibe import __version__
 from vibe.core.tools.base import BaseTool, BaseToolConfig, BaseToolState
 from vibe.core.tools.mcp.authorization import (
     MCPAuthorizationRequired,
@@ -18,7 +17,7 @@ from vibe.core.tools.mcp.authorization import (
 )
 from vibe.core.tools.remote import MCPTool, MCPToolResult, RemoteTool, _OpenArgs
 from vibe.observability.logging import logger
-from vibe.utils.http import VibeAsyncHTTPClient, build_ssl_context
+from vibe.utils.http import VibeAsyncHTTPClient, build_ssl_context, mcp_user_agent
 from vibe.utils.io import decode_console_safe
 
 # The MCP SDK is imported where used: its package import loads ~230 modules.
@@ -64,11 +63,14 @@ async def _mcp_stderr_capture() -> AsyncGenerator[TextIO]:
 
 
 def create_vibe_mcp_http_client(
-    headers: dict[str, str] | None, *, auth: httpx2.Auth | None = None
+    headers: dict[str, str] | None,
+    *,
+    auth: httpx2.Auth | None = None,
+    user_agent: str | None = None,
 ) -> VibeAsyncHTTPClient:
     effective_headers = dict(headers or {})
     if not any(k.lower() == "user-agent" for k in effective_headers):
-        effective_headers["User-Agent"] = f"MistralAI-VibeCLI/{__version__}"
+        effective_headers["User-Agent"] = user_agent or mcp_user_agent("cli")
     return VibeAsyncHTTPClient(
         follow_redirects=True,
         headers=effective_headers,
@@ -120,12 +122,15 @@ async def list_tools_http(
     headers: dict[str, str] | None = None,
     auth: httpx2.Auth | None = None,
     startup_timeout_sec: float | None = None,
+    user_agent: str | None = None,
 ) -> list[RemoteTool]:
     from mcp import ClientSession
     from mcp.client.streamable_http import streamable_http_client
 
     timeout = startup_timeout_sec or None
-    async with create_vibe_mcp_http_client(headers, auth=auth) as http_client:
+    async with create_vibe_mcp_http_client(
+        headers, auth=auth, user_agent=user_agent
+    ) as http_client:
         async with streamable_http_client(url, http_client=http_client) as (
             read,
             write,

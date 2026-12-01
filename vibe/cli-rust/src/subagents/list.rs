@@ -275,7 +275,12 @@ pub fn handle_list_key(app: &mut App, key: KeyEvent) -> bool {
         // about one visible page of options.
         KeyCode::PageUp | KeyCode::PageDown => {
             let total = app.subagents.list.rows.len() + 1;
-            let page = MAX_ROWS.min(total);
+            // Expanded, a page is what the last frame showed.
+            let page = match crate::rail::expanded(app) {
+                true => usize::from(app.subagents.list.area.height).max(1),
+                false => MAX_ROWS,
+            };
+            let page = page.min(total);
             app.subagents.list.mouse_session_id = None;
             let down = key.code == KeyCode::PageDown;
             app.subagents.list.options.page(down, total, page);
@@ -290,15 +295,8 @@ pub fn handle_list_key(app: &mut App, key: KeyEvent) -> bool {
     };
     app.subagents.list.mouse_session_id = None;
     let total = app.subagents.list.rows.len() + 1;
-    let moved = app
-        .subagents
-        .list
-        .options
-        .step(down, total, false, |_| true);
-    // Python posts `FocusInputRequested` only when nothing is viewed.
-    if !down && !moved && app.subagents.list.selected_session_id.is_none() {
-        focus_input(app);
-    }
+    // The list is a rail window like the tasks, PR and loop lists: ↑↓ wrap at both ends and never leave it.
+    app.subagents.list.options.step(down, total, true, |_| true);
     true
 }
 

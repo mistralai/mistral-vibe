@@ -208,6 +208,8 @@ def get_platform_id() -> str:
     return _PLATFORM_IDS.get(sys.platform, sys.platform)
 
 
+# Read from a file on macOS and Linux; the OS version does not change while the process runs.
+@lru_cache(maxsize=1)
 def get_platform_version() -> str | None:
     match get_platform_id():
         case "darwin":

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.stubs.fake_sign_in import SIGNED_IN_PRINCIPAL, FakeSignIn
 from tests.stubs.process_services import FakeOrgConfigServer
 from vibe.app_server._org_config_service import (
     ORG_CONFIG_POLICY,
@@ -15,7 +16,7 @@ from vibe.app_server._org_config_service import (
     OrgConfigService,
 )
 from vibe.core.config import managed_config_cache
-from vibe.core.config.admin_config import AdminConfigOutcome
+from vibe.core.config.admin_config import AdminConfigApplyResult, AdminConfigOutcome
 from vibe.core.config.vibe_schema import VibeConfigSchema
 from vibe.core.platform_auth import ApiKeyPlatformCredentialProvider
 from vibe.core.utils.remote_cache import Cached, CacheStore
@@ -156,6 +157,63 @@ async def test_a_failed_fetch_is_remembered_until_its_retry() -> None:
 
     assert server.fetches == 1
     assert service.failed_recently(_KEY)
+    await service.close()
+
+
+async def _refresh_while_signing_in(
+    key: OrgConfigKey,
+    sign_in: FakeSignIn,
+    server: FakeOrgConfigServer,
+    service: OrgConfigService,
+) -> str | AdminConfigApplyResult:
+    server.release = asyncio.Event()
+    pending = asyncio.create_task(service.refresh(key))
+    while server.fetches == 0:
+        await asyncio.sleep(0)
+    sign_in.principal = "oidc:v1:another-user"
+    server.release.set()
+    return await pending
+
+
+@pytest.mark.asyncio
+async def test_an_answer_fetched_across_a_sign_in_is_not_held() -> None:
+    # The request carried the new account's token: its answer is that
+    # account's org config, not the one of the key the fetch started under.
+    sign_in = FakeSignIn()
+    key = replace(_KEY, cache_key=SIGNED_IN_PRINCIPAL, credentials=sign_in)
+    server = FakeOrgConfigServer()
+    server.serve('theme = "other"\n')
+    store = _Store(Cached('theme = "nord"\n', stored_at=_NOW))
+    service = _service(server, store)
+    await service.ensure(key)
+
+    refreshed = await _refresh_while_signing_in(key, sign_in, server, service)
+
+    assert not isinstance(refreshed, str)
+    assert refreshed.outcome is AdminConfigOutcome.FETCH_FAILED
+    assert refreshed.error == "Signed in to another account"
+    sign_in.principal = SIGNED_IN_PRINCIPAL
+    assert await service.load(key) == 'theme = "nord"\n'
+    assert store.saved == []
+    assert service.failed_recently(key)
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_an_api_key_answer_is_held_whatever_the_sign_in() -> None:
+    # An API key's principal names the key the request carried.
+    sign_in = FakeSignIn()
+    key = replace(_KEY, credentials=sign_in)
+    server = FakeOrgConfigServer()
+    server.serve('theme = "dark"\n')
+    store = _Store(Cached('theme = "nord"\n', stored_at=_NOW))
+    service = _service(server, store)
+    await service.ensure(key)
+
+    refreshed = await _refresh_while_signing_in(key, sign_in, server, service)
+
+    assert refreshed == 'theme = "dark"\n'
+    assert await service.load(key) == 'theme = "dark"\n'
     await service.close()
 
 

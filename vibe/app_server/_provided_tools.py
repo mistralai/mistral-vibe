@@ -9,23 +9,16 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Container, Mapping, Sequence
+from functools import partial
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, JsonValue, ValidationError
 
 from mistralai_vibe_local_harness.protocol import (  # pyright: ignore[reportMissingImports]
-    RustProtocolError,
-    RustProvidedToolCall,
-    RustProvidedToolCallAction,
     RustProvidedToolDefinition,
-    RustTextContentBlock,
-    RustToolFailedEvent,
-    RustToolFailureResult,
     RustToolGroupDefinition,
-    RustToolSucceededEvent,
-    RustToolSuccessResult,
 )
 
 if TYPE_CHECKING:
@@ -33,8 +26,6 @@ if TYPE_CHECKING:
     # `mistralai`, which `test_importing_app_server_local_does_not_import_mcp_package`
     # keeps off the CLI's startup path.
     from mistralai_vibe_local_harness.vibe import (  # pyright: ignore[reportMissingImports]
-        ProvidedToolExecutor,
-        ProvidedToolExecutorFactory,
         ToolApprovalMode,
     )
 
@@ -85,6 +76,7 @@ from vibe.app_server._project_moves import (
     ProjectMoveError,
     ProjectMover,
 )
+from vibe.app_server._session_hosts import SessionHosts
 from vibe.app_server._session_peers import (
     ARCHIVE_SESSIONS_TOOL_DESCRIPTION,
     ARCHIVE_SESSIONS_TOOL_NAME,
@@ -92,33 +84,48 @@ from vibe.app_server._session_peers import (
     LIST_SESSIONS_TOOL_NAME,
     MARK_SESSIONS_SEEN_TOOL_DESCRIPTION,
     MARK_SESSIONS_SEEN_TOOL_NAME,
+    PIN_SESSIONS_TOOL_DESCRIPTION,
+    PIN_SESSIONS_TOOL_NAME,
     READ_SESSION_TOOL_DESCRIPTION,
     READ_SESSION_TOOL_NAME,
     RENAME_SESSION_TOOL_DESCRIPTION,
     RENAME_SESSION_TOOL_NAME,
+    REQUEST_ANSWER_TOOL_DESCRIPTION,
+    REQUEST_ANSWER_TOOL_NAME,
     RESTORE_SESSIONS_TOOL_DESCRIPTION,
     RESTORE_SESSIONS_TOOL_NAME,
     SEND_TO_SESSION_TOOL_DESCRIPTION,
     SEND_TO_SESSION_TOOL_NAME,
     ArchiveSessionsArgs,
+    ArchiveSessionsResult,
+    ArchiveWhenTurnEnds,
     HopsOf,
     ListSessionsArgs,
     MarkSessionsSeenArgs,
     PeerContext,
+    PinSessionsArgs,
     ReadSessionArgs,
     RenameSessionArgs,
+    RequestAnswerArgs,
+    RequestAnswerResult,
     RestoreSessionsArgs,
     SenderOf,
     SendToSessionArgs,
     SessionPeerError,
     SessionPeers,
+    StartedSessions,
     StarterOf,
+    TurnOwesReplyTo,
+    TurnRequestAnswer,
     TurnStarts,
+    log_timeout,
     run_archive_sessions,
     run_list_sessions,
     run_mark_sessions_seen,
+    run_pin_sessions,
     run_read_session,
     run_rename_session,
+    run_request_answer,
     run_restore_sessions,
     run_send_to_session,
 )
@@ -134,6 +141,14 @@ from vibe.app_server._session_spawn import (
     run_start_session,
     start_session_input_schema,
 )
+from vibe.app_server._tool_calls import (
+    ToolCall,
+    ToolFailed,
+    ToolOutcome,
+    ToolRunner,
+    ToolRunnerFactory,
+    ToolSucceeded,
+)
 from vibe.app_server._unified_scheduled_loops import (
     ScheduledLoopStoreError,
     UnifiedScheduledLoops,
@@ -147,9 +162,9 @@ from vibe.app_server._unified_scratchpad import (
     scratchpad_dir,
 )
 from vibe.app_server.protocol import (
-    SessionPeerArchiveResponse,
     SessionPeerListResponse,
     SessionPeerMarkSeenResponse,
+    SessionPeerPinResponse,
     SessionPeerReadResponse,
     SessionPeerRenameResponse,
     SessionPeerRestoreResponse,
@@ -169,6 +184,10 @@ from vibe.core.utils.matching import name_matches
 
 VIBE_TOOL_GROUP = "vibe"
 
+USER_QUESTION_GROUP = "ui"
+USER_QUESTION = f"{USER_QUESTION_GROUP}.ask_user_question"
+"""The tool that asks the user a question, which a client answers."""
+
 TODO_TOOL_NAME = "todo"
 
 # Routes the Runtime gates by, mapped to the names Vibe configures the tools under,
@@ -181,10 +200,12 @@ VIBE_PROVIDED_TOOL_NAMES = {
     f"{VIBE_TOOL_GROUP}.{READ_SESSION_TOOL_NAME}": READ_SESSION_TOOL_NAME,
     f"{VIBE_TOOL_GROUP}.{RENAME_SESSION_TOOL_NAME}": RENAME_SESSION_TOOL_NAME,
     f"{VIBE_TOOL_GROUP}.{SEND_TO_SESSION_TOOL_NAME}": SEND_TO_SESSION_TOOL_NAME,
+    f"{VIBE_TOOL_GROUP}.{REQUEST_ANSWER_TOOL_NAME}": REQUEST_ANSWER_TOOL_NAME,
     f"{VIBE_TOOL_GROUP}.{ARCHIVE_SESSIONS_TOOL_NAME}": ARCHIVE_SESSIONS_TOOL_NAME,
     f"{VIBE_TOOL_GROUP}.{RESTORE_SESSIONS_TOOL_NAME}": RESTORE_SESSIONS_TOOL_NAME,
     **{f"{VIBE_TOOL_GROUP}.{name}": name for name in GOAL_TOOL_NAMES},
     f"{VIBE_TOOL_GROUP}.{MARK_SESSIONS_SEEN_TOOL_NAME}": MARK_SESSIONS_SEEN_TOOL_NAME,
+    f"{VIBE_TOOL_GROUP}.{PIN_SESSIONS_TOOL_NAME}": PIN_SESSIONS_TOOL_NAME,
     f"{VIBE_TOOL_GROUP}.{ENTER_WORKTREE_TOOL_NAME}": ENTER_WORKTREE_TOOL_NAME,
     f"{VIBE_TOOL_GROUP}.{LIST_PROJECTS_TOOL_NAME}": LIST_PROJECTS_TOOL_NAME,
     f"{VIBE_TOOL_GROUP}.{MOVE_TO_PROJECT_TOOL_NAME}": MOVE_TO_PROJECT_TOOL_NAME,
@@ -192,21 +213,25 @@ VIBE_PROVIDED_TOOL_NAMES = {
 
 # "ask" routes through Vibe's permission resolver. Cron defaults to allowed there,
 # while explicit config and session permission overrides still take precedence.
-# Starting, messaging, archiving or restoring sessions keeps the resolver's
-# default: ask. Listing, reading, marking sessions seen and renaming sessions
-# default to allowed there.
+# Archiving or restoring sessions keeps the resolver's default: ask. Listing,
+# reading, marking sessions seen, renaming and pinning sessions default to
+# allowed there.
+# Starting and messaging sessions are not pinned: they take the session
+# policy's mode: the classifier under smart approve, a prompt under the default
+# policy, and allow under auto-approve.
 # Scratchpad writes only inside the session's own storage and is pinned allowed.
 VIBE_PROVIDED_TOOL_MODES: dict[str, ToolApprovalMode] = {
     TODO_TOOL_NAME: "ask",
     CRON_TOOL_NAME: "ask",
-    START_SESSION_TOOL_NAME: "ask",
     LIST_SESSIONS_TOOL_NAME: "ask",
     READ_SESSION_TOOL_NAME: "ask",
     RENAME_SESSION_TOOL_NAME: "ask",
-    SEND_TO_SESSION_TOOL_NAME: "ask",
+    # Sends nothing itself: it only marks the reply the turn already owes.
+    REQUEST_ANSWER_TOOL_NAME: "allow",
     ARCHIVE_SESSIONS_TOOL_NAME: "ask",
     RESTORE_SESSIONS_TOOL_NAME: "ask",
     MARK_SESSIONS_SEEN_TOOL_NAME: "ask",
+    PIN_SESSIONS_TOOL_NAME: "ask",
     SCRATCHPAD_TOOL_NAME: "allow",
     # The goal tools touch only the session's own goal, and the user keeps every
     # lifecycle control, so they never ask.
@@ -230,6 +255,7 @@ def vibe_tool_groups(  # noqa: PLR0913 - independent optional client capabilitie
     session_peer_rename: bool = False,
     goals: bool = False,
     session_peer_mark_seen: bool = False,
+    session_peer_pin: bool = False,
     enter_worktree: bool = False,
     projects: bool = False,
 ) -> list[RustToolGroupDefinition]:
@@ -273,8 +299,8 @@ def vibe_tool_groups(  # noqa: PLR0913 - independent optional client capabilitie
                 exposure="direct",
             )
         )
-    if session_spawn is not None and _passes_tool_filters(
-        START_SESSION_TOOL_NAME, enabled=enabled_tools, disabled=disabled_tools
+    if session_spawn is not None and start_session_offered(
+        enabled_tools=enabled_tools, disabled_tools=disabled_tools
     ):
         tools.append(
             RustProvidedToolDefinition(
@@ -322,10 +348,16 @@ def vibe_tool_groups(  # noqa: PLR0913 - independent optional client capabilitie
                 SessionPeerSendResponse,
             ),
             (
+                REQUEST_ANSWER_TOOL_NAME,
+                REQUEST_ANSWER_TOOL_DESCRIPTION,
+                RequestAnswerArgs,
+                RequestAnswerResult,
+            ),
+            (
                 ARCHIVE_SESSIONS_TOOL_NAME,
                 ARCHIVE_SESSIONS_TOOL_DESCRIPTION,
                 ArchiveSessionsArgs,
-                SessionPeerArchiveResponse,
+                ArchiveSessionsResult,
             ),
             (
                 RESTORE_SESSIONS_TOOL_NAME,
@@ -345,11 +377,18 @@ def vibe_tool_groups(  # noqa: PLR0913 - independent optional client capabilitie
                 MarkSessionsSeenArgs,
                 SessionPeerMarkSeenResponse,
             ),
+            (
+                PIN_SESSIONS_TOOL_NAME,
+                PIN_SESSIONS_TOOL_DESCRIPTION,
+                PinSessionsArgs,
+                SessionPeerPinResponse,
+            ),
         ):
             if not {
                 RENAME_SESSION_TOOL_NAME: session_peer_rename,
                 RESTORE_SESSIONS_TOOL_NAME: session_peer_restore,
                 MARK_SESSIONS_SEEN_TOOL_NAME: session_peer_mark_seen,
+                PIN_SESSIONS_TOOL_NAME: session_peer_pin,
             }.get(name, True):
                 continue
             if _passes_tool_filters(
@@ -434,6 +473,14 @@ def enter_worktree_offered(
     )
 
 
+def start_session_offered(
+    *, enabled_tools: Sequence[str], disabled_tools: Sequence[str]
+) -> bool:
+    return _passes_tool_filters(
+        START_SESSION_TOOL_NAME, enabled=enabled_tools, disabled=disabled_tools
+    )
+
+
 def _passes_tool_filters(
     name: str, *, enabled: Sequence[str], disabled: Sequence[str]
 ) -> bool:
@@ -449,7 +496,7 @@ class VibeProvidedTools:
         # truncated history would let `todo read` return the discarded entries.
         self._todos: dict[str, list[TodoItem]] = {}
 
-    def executor_factory(  # noqa: PLR0913 - one optional hook per tool family, all keyword-only
+    def runner_factory(  # noqa: PLR0913 - one optional hook per tool family, all keyword-only
         self,
         storage_root: str | Path,
         *,
@@ -459,85 +506,100 @@ class VibeProvidedTools:
         session_spawner: SessionSpawner | None = None,
         session_origin: SessionOriginResolver | None = None,
         session_peers: SessionPeers | None = None,
+        session_hosts: SessionHosts,
         hops_of: HopsOf | None = None,
         goals: Callable[[str], GoalController] | None = None,
         sender_of: SenderOf | None = None,
         starter_of: StarterOf | None = None,
+        started_sessions: StartedSessions | None = None,
+        owes_reply_to: TurnOwesReplyTo | None = None,
+        request_answer: TurnRequestAnswer | None = None,
+        archive_when_turn_ends: ArchiveWhenTurnEnds | None = None,
         turn_starts: TurnStarts | None = None,
         enter_worktree: WorktreeEnterer | None = None,
         list_projects: ProjectLister | None = None,
         move_to_project: ProjectMover | None = None,
-    ) -> ProvidedToolExecutorFactory:
+    ) -> ToolRunnerFactory:
+        """Build the runner of Vibe's own tools for one Session."""
         root = Path(storage_root).expanduser().resolve()
 
-        def build(session_id: str) -> ProvidedToolExecutor:
+        def build(session_id: str) -> ToolRunner:
             todos = self._todos.setdefault(session_id, [])
             directory = scratchpad_dir(root, session_id)
 
-            async def execute(
-                action: RustProvidedToolCallAction,
-            ) -> RustToolSucceededEvent | RustToolFailedEvent:
+            async def execute(call: ToolCall) -> ToolOutcome:
                 try:
-                    if action.call.tool_name == CRON_TOOL_NAME:
+                    if call.tool == CRON_TOOL_NAME:
                         if scheduled_loops is None:
                             raise ValueError(
                                 "Scheduled prompts are not available for this session"
                             )
                         result = await run_cron(
-                            CronArgs.model_validate(action.call.arguments),
+                            CronArgs.model_validate(call.arguments),
                             scheduled_loops=await scheduled_loops(session_id),
                         )
-                    elif action.call.tool_name == START_SESSION_TOOL_NAME:
+                    elif call.tool == START_SESSION_TOOL_NAME:
                         if session_spawner is None or session_origin is None:
                             raise ValueError(
                                 "Starting sessions is not available for this session"
                             )
                         result = await run_start_session(
-                            StartSessionArgs.model_validate(action.call.arguments),
+                            StartSessionArgs.model_validate(call.arguments),
                             parent_session_id=session_id,
-                            invocation_id=action.action_id,
+                            invocation_id=call.invocation_id,
                             origin_of=session_origin,
                             spawner=session_spawner,
                         )
-                    elif action.call.tool_name in GOAL_TOOL_NAMES:
+                    elif call.tool in GOAL_TOOL_NAMES:
                         if goals is None:
                             raise ValueError("Goals are not available for this session")
                         result = await goals(session_id).run_tool(
-                            action.call.tool_name,
-                            action.call.arguments,
-                            call_id=action.action_id,
-                            turn_id=action.turn_id,
+                            call.tool,
+                            call.arguments,
+                            call_id=call.invocation_id,
+                            turn_id=call.turn_id,
                         )
-                    elif action.call.tool_name == ENTER_WORKTREE_TOOL_NAME:
+                    elif call.tool == ENTER_WORKTREE_TOOL_NAME:
                         if enter_worktree is None:
                             raise ValueError(
                                 "Worktrees are not available for this session"
                             )
                         result = await run_enter_worktree(
-                            EnterWorktreeArgs.model_validate(action.call.arguments),
+                            EnterWorktreeArgs.model_validate(call.arguments),
                             session_id=session_id,
                             enter=enter_worktree,
                         )
-                    elif action.call.tool_name in PROJECT_TOOL_NAMES:
+                    elif call.tool in PROJECT_TOOL_NAMES:
                         result = await _run_project_tool(
-                            action,
+                            call,
                             session_id,
                             list_projects=list_projects,
                             move_to_project=move_to_project,
                         )
-                    elif peer_tool := _PEER_TOOLS.get(action.call.tool_name):
+                    elif peer_tool := _PEER_TOOLS.get(call.tool):
                         if session_peers is None or hops_of is None:
                             raise ValueError(
                                 "Other sessions are not reachable from this session"
                             )
                         result = await peer_tool(
-                            action,
+                            call,
                             session_id,
                             session_peers,
                             PeerContext(
                                 hops_of=hops_of,
+                                hosts=session_hosts,
                                 sender_of=sender_of,
                                 starter_of=starter_of,
+                                started_sessions=started_sessions,
+                                owes_reply_to=None
+                                if owes_reply_to is None
+                                else partial(_for_turn, owes_reply_to, call.turn_id),
+                                request_answer=None
+                                if request_answer is None
+                                else partial(
+                                    _asking_in_turn, request_answer, call.turn_id
+                                ),
+                                archive_when_turn_ends=archive_when_turn_ends,
                                 **(
                                     {}
                                     if turn_starts is None
@@ -547,7 +609,7 @@ class VibeProvidedTools:
                         )
                     else:
                         result = await _run(
-                            action.call,
+                            call,
                             todos=todos,
                             directory=directory,
                             max_todos=max_todos(),
@@ -567,8 +629,10 @@ class VibeProvidedTools:
                     EnterWorktreeError,
                     ProjectMoveError,
                 ) as error:
-                    return _failed(action, error)
-                return _succeeded(action, result)
+                    if isinstance(error, SessionPeerError):
+                        log_timeout(error, tool=call.tool, session_id=session_id)
+                    return _failed(error)
+                return _succeeded(result)
 
             return execute
 
@@ -585,22 +649,18 @@ class VibeProvidedTools:
 
 
 async def _run(
-    call: RustProvidedToolCall,
-    *,
-    todos: list[TodoItem],
-    directory: Path,
-    max_todos: int,
+    call: ToolCall, *, todos: list[TodoItem], directory: Path, max_todos: int
 ) -> BaseModel:
-    if call.tool_name == TODO_TOOL_NAME:
+    if call.tool == TODO_TOOL_NAME:
         return _run_todo(call.arguments, todos, max_todos=max_todos)
-    if call.tool_name == SCRATCHPAD_TOOL_NAME:
+    if call.tool == SCRATCHPAD_TOOL_NAME:
         args = ScratchpadArgs.model_validate(call.arguments)
         return await asyncio.to_thread(run_scratchpad, args, directory=directory)
-    raise ValueError(f"Unsupported {VIBE_TOOL_GROUP} tool: {call.tool_name}")
+    raise ValueError(f"Unsupported {VIBE_TOOL_GROUP} tool: {call.tool}")
 
 
 async def _run_project_tool(
-    action: RustProvidedToolCallAction,
+    call: ToolCall,
     session_id: str,
     *,
     list_projects: ProjectLister | None,
@@ -608,65 +668,78 @@ async def _run_project_tool(
 ) -> BaseModel:
     if list_projects is None or move_to_project is None:
         raise ValueError("Projects are not available for this session")
-    if action.call.tool_name == LIST_PROJECTS_TOOL_NAME:
-        ListProjectsArgs.model_validate(action.call.arguments)
+    if call.tool == LIST_PROJECTS_TOOL_NAME:
+        ListProjectsArgs.model_validate(call.arguments)
         return await list_projects(session_id)
     return await move_to_project(
-        session_id, MoveToProjectArgs.model_validate(action.call.arguments)
+        session_id, MoveToProjectArgs.model_validate(call.arguments)
     )
 
 
 type _PeerToolRunner = Callable[
-    [RustProvidedToolCallAction, str, SessionPeers, PeerContext], Awaitable[BaseModel]
+    [ToolCall, str, SessionPeers, PeerContext], Awaitable[BaseModel]
 ]
 
 _PEER_TOOLS: dict[str, _PeerToolRunner] = {
-    LIST_SESSIONS_TOOL_NAME: lambda action, session_id, peers, _peer: run_list_sessions(
-        ListSessionsArgs.model_validate(action.call.arguments),
+    LIST_SESSIONS_TOOL_NAME: lambda call, session_id, peers, peer: run_list_sessions(
+        ListSessionsArgs.model_validate(call.arguments),
+        session_id=session_id,
+        peers=peers,
+        peer=peer,
+    ),
+    READ_SESSION_TOOL_NAME: lambda call, session_id, peers, _peer: run_read_session(
+        ReadSessionArgs.model_validate(call.arguments),
         session_id=session_id,
         peers=peers,
     ),
-    READ_SESSION_TOOL_NAME: lambda action, session_id, peers, _peer: run_read_session(
-        ReadSessionArgs.model_validate(action.call.arguments),
-        session_id=session_id,
-        peers=peers,
-    ),
-    SEND_TO_SESSION_TOOL_NAME: lambda action, session_id, peers, peer: (
+    SEND_TO_SESSION_TOOL_NAME: lambda call, session_id, peers, peer: (
         run_send_to_session(
-            SendToSessionArgs.model_validate(action.call.arguments),
+            SendToSessionArgs.model_validate(call.arguments),
             session_id=session_id,
-            invocation_id=action.action_id,
+            invocation_id=call.invocation_id,
             peers=peers,
             peer=peer,
         )
     ),
-    ARCHIVE_SESSIONS_TOOL_NAME: lambda action, session_id, peers, _peer: (
+    REQUEST_ANSWER_TOOL_NAME: lambda call, session_id, peers, peer: run_request_answer(
+        RequestAnswerArgs.model_validate(call.arguments),
+        session_id=session_id,
+        peers=peers,
+        peer=peer,
+    ),
+    ARCHIVE_SESSIONS_TOOL_NAME: lambda call, session_id, peers, peer: (
         run_archive_sessions(
-            ArchiveSessionsArgs.model_validate(action.call.arguments),
+            ArchiveSessionsArgs.model_validate(call.arguments),
             session_id=session_id,
             peers=peers,
+            peer=peer,
         )
     ),
-    RESTORE_SESSIONS_TOOL_NAME: lambda action, session_id, peers, _peer: (
+    RESTORE_SESSIONS_TOOL_NAME: lambda call, session_id, peers, _peer: (
         run_restore_sessions(
-            RestoreSessionsArgs.model_validate(action.call.arguments),
+            RestoreSessionsArgs.model_validate(call.arguments),
             session_id=session_id,
             peers=peers,
         )
     ),
-    RENAME_SESSION_TOOL_NAME: lambda action, session_id, peers, _peer: (
-        run_rename_session(
-            RenameSessionArgs.model_validate(action.call.arguments),
-            session_id=session_id,
-            peers=peers,
-        )
+    RENAME_SESSION_TOOL_NAME: lambda call, session_id, peers, peer: run_rename_session(
+        RenameSessionArgs.model_validate(call.arguments),
+        session_id=session_id,
+        peers=peers,
+        sender_of=peer.sender_of,
     ),
-    MARK_SESSIONS_SEEN_TOOL_NAME: lambda action, session_id, peers, _peer: (
+    MARK_SESSIONS_SEEN_TOOL_NAME: lambda call, session_id, peers, _peer: (
         run_mark_sessions_seen(
-            MarkSessionsSeenArgs.model_validate(action.call.arguments),
+            MarkSessionsSeenArgs.model_validate(call.arguments),
             session_id=session_id,
             peers=peers,
         )
+    ),
+    PIN_SESSIONS_TOOL_NAME: lambda call, session_id, peers, peer: run_pin_sessions(
+        PinSessionsArgs.model_validate(call.arguments),
+        session_id=session_id,
+        peers=peers,
+        sender_of=peer.sender_of,
     ),
 }
 _PEER_READ_TOOL_NAMES = frozenset({LIST_SESSIONS_TOOL_NAME, READ_SESSION_TOOL_NAME})
@@ -692,47 +765,31 @@ def resolved_max_todos(overrides: Mapping[str, Any] | None) -> int:
         return TodoConfig().max_todos
 
 
-def _succeeded(
-    action: RustProvidedToolCallAction, result: BaseModel
-) -> RustToolSucceededEvent:
+def _succeeded(result: BaseModel) -> ToolSucceeded:
     # Snake case, like the arguments the model passes back.
     payload = result.model_dump(mode="json", by_alias=False)
-    return RustToolSucceededEvent(
-        action_id=action.action_id,
-        call_id=action.call_id,
-        result=RustToolSuccessResult(
-            content=[
-                RustTextContentBlock(text=json.dumps(payload, ensure_ascii=False))
-            ],
-            structured_content=payload,
-        ),
-    )
+    return ToolSucceeded(text=json.dumps(payload, ensure_ascii=False), output=payload)
 
 
-def _failed(
-    action: RustProvidedToolCallAction, error: Exception
-) -> RustToolFailedEvent:
+def _failed(error: Exception) -> ToolFailed:
     reason = (
         error.reason
         if isinstance(error, SessionSpawnError | SessionPeerError)
         else None
     )
-    return RustToolFailedEvent(
-        action_id=action.action_id,
-        call_id=action.call_id,
-        result=RustToolFailureResult(
-            error=RustProtocolError(
-                code="tool_failed",
-                message=str(error),
-                retryable=False,
-                details=None if reason is None else {"reason": reason},
-            )
-        ),
+    details: dict[str, JsonValue] | None = (
+        None if reason is None else {"reason": reason}
     )
+    if details is not None and isinstance(error, SessionPeerError):
+        if error.process_id is not None:
+            details["process_id"] = error.process_id
+    return ToolFailed(code="tool_failed", message=str(error), details=details)
 
 
 __all__ = [
     "TODO_TOOL_NAME",
+    "USER_QUESTION",
+    "USER_QUESTION_GROUP",
     "VIBE_PROVIDED_TOOL_MODES",
     "VIBE_PROVIDED_TOOL_NAMES",
     "VIBE_TOOL_GROUP",
@@ -740,3 +797,19 @@ __all__ = [
     "resolved_max_todos",
     "vibe_tool_groups",
 ]
+
+
+def _for_turn(
+    owes_reply_to: TurnOwesReplyTo, turn_id: str, session_id: str
+) -> frozenset[str]:
+    return owes_reply_to(session_id, turn_id)
+
+
+async def _asking_in_turn(
+    request_answer: TurnRequestAnswer,
+    turn_id: str,
+    session_id: str,
+    to_session_id: str | None,
+    question: str,
+) -> str:
+    return await request_answer(session_id, turn_id, to_session_id, question)

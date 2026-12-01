@@ -16,6 +16,10 @@ use std::fmt;
 /// - `InvalidConfiguration` — a create or reconfigure payload failed validation.
 ///   Also a caller error, but about configuration rather than a turn, and it
 ///   names the offending field.
+/// - `ContextDoesNotFit` — new model facts, or a new compaction model window,
+///   that the Session's context cannot continue under. A configuration refusal
+///   of its own, so a caller can tell it from a malformed configuration; it
+///   names the refused field.
 /// - `Invariant` — a Core invariant was violated. This is a Core bug, not client
 ///   input, and should be triaged as such rather than blamed on the caller.
 ///
@@ -42,6 +46,10 @@ pub(crate) enum CoreError {
     /// client can tell the caller to wait for the Turn instead.
     OutputTypeMismatch,
     InvalidConfiguration {
+        field: &'static str,
+        detail: String,
+    },
+    ContextDoesNotFit {
         field: &'static str,
         detail: String,
     },
@@ -83,6 +91,13 @@ impl CoreError {
         }
     }
 
+    pub(crate) fn context_does_not_fit(field: &'static str, detail: impl Into<String>) -> Self {
+        Self::ContextDoesNotFit {
+            field,
+            detail: detail.into(),
+        }
+    }
+
     pub(crate) fn invariant(detail: impl Into<String>) -> Self {
         Self::Invariant {
             detail: detail.into(),
@@ -101,6 +116,7 @@ impl CoreError {
             }
             Self::InvalidCommand { detail }
             | Self::InvalidConfiguration { detail, .. }
+            | Self::ContextDoesNotFit { detail, .. }
             | Self::Invariant { detail } => detail,
         }
     }
@@ -112,17 +128,21 @@ impl fmt::Display for CoreError {
     }
 }
 
-/// Why a checkpoint did not restore.
+/// Why Core did not open a Session: a checkpoint did not restore, or a Session
+/// was not created.
 ///
-/// - `Invalid` — the checkpoint, the configuration or the resume cursor is
-///   malformed, or the checkpoint breaks a Core invariant.
+/// - `Invalid` — the checkpoint, the configuration, the resume cursor or the
+///   history is malformed, or the checkpoint breaks a Core invariant.
 /// - `InvalidConfiguration` — Core refused the configuration, which names the
-///   offending field. A move to model facts the Session's context cannot
-///   continue under is refused this way, on `settings.context.model_facts`.
+///   offending field.
+/// - `ContextDoesNotFit` — the Session's context, restored or seeded, cannot
+///   continue under the model facts or the compaction model window of the
+///   configuration, named by `field`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RestoreError {
     Invalid(String),
     InvalidConfiguration { field: &'static str, detail: String },
+    ContextDoesNotFit { field: &'static str, detail: String },
 }
 
 impl From<String> for RestoreError {
@@ -137,6 +157,9 @@ impl From<CoreError> for RestoreError {
             CoreError::InvalidConfiguration { field, detail } => {
                 Self::InvalidConfiguration { field, detail }
             }
+            CoreError::ContextDoesNotFit { field, detail } => {
+                Self::ContextDoesNotFit { field, detail }
+            }
             error => Self::Invalid(error.detail().to_string()),
         }
     }
@@ -145,9 +168,9 @@ impl From<CoreError> for RestoreError {
 impl fmt::Display for RestoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Invalid(detail) | Self::InvalidConfiguration { detail, .. } => {
-                formatter.write_str(detail)
-            }
+            Self::Invalid(detail)
+            | Self::InvalidConfiguration { detail, .. }
+            | Self::ContextDoesNotFit { detail, .. } => formatter.write_str(detail),
         }
     }
 }

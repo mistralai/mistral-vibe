@@ -8,12 +8,14 @@ const PATH_ROOTS: [char; 2] = ['/', '~'];
 const NARROW_NO_BREAK_SPACE: char = '\u{202f}';
 
 mod list;
+mod local;
 
 pub use list::{
     escape_on, pasted_image_path, pasted_image_path_on, pasted_image_paths, pasted_image_paths_on,
-    path_candidates, path_candidates_on, paths_resolve, paths_resolve_on, shell_path,
-    shell_path_on, unescape_on, MAX_PASTED_PATHS,
+    path_candidates, path_candidates_on, paths_resolve, paths_resolve_on, shell_path, unescape_on,
+    MAX_PASTED_PATHS,
 };
+pub use local::local_image_paths;
 
 pub fn has_supported_path_root(candidate: &str, windows: bool) -> bool {
     candidate.starts_with(PATH_ROOTS)

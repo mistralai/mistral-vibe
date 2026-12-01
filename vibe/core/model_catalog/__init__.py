@@ -20,8 +20,8 @@ from vibe.core.model_catalog.models import (
     parse_model_catalog_response,
 )
 from vibe.core.model_catalog.wait import (
+    model_catalog_fetch,
     model_catalog_pending,
-    model_catalog_wait,
     model_catalog_wait_needed,
 )
 
@@ -31,8 +31,8 @@ __all__ = [
     "ModelCatalogParameters",
     "ModelCatalogResponse",
     "load_cached_model_catalog",
+    "model_catalog_fetch",
     "model_catalog_pending",
-    "model_catalog_wait",
     "model_catalog_wait_needed",
     "parse_model_catalog_response",
     "store_cached_model_catalog",

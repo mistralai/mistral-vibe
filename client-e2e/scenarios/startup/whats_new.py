@@ -38,8 +38,8 @@ screen_contains = ("Release notes", "v9.9.9")
 _URI = "vscode:extension/mistralai.mistral-vibe-code"
 expected_actions = [Action("open_url", _URI)]
 
-# The fixture's `VS Code extension` link spans one-based columns 13-29 on row 12.
-_CLICK = "\x1b[<0;16;12M\x1b[<0;16;12m"
+# The fixture's `VS Code extension` link spans one-based columns 13-29 on row 13.
+_CLICK = "\x1b[<0;16;13M\x1b[<0;16;13m"
 
 # The banner mounts after startup; typing settles it before the snapshot.
 timeline: Timeline = ["x", take_snapshot(), _CLICK, take_snapshot()]

@@ -1,5 +1,5 @@
 use crate::core::checkpoint::Checkpoint;
-use crate::core::config::HarnessConfig;
+use crate::core::config::{ContextSettings, HarnessConfig};
 use crate::core::conversation::ConversationSeed;
 use crate::core::error::{CoreError, RestoreError};
 use crate::core::state::{ActivePhase, ActiveTurn, HarnessState, StateInspection, TurnState};
@@ -34,27 +34,41 @@ impl HarnessSession {
         initial_history: Vec<Message>,
     ) -> Result<Self, String> {
         Self::create_with_conversation(config, initial_history, None)
+            .map_err(|error| error.to_string())
     }
 
+    /// Creates a Session from `initial_history` or from a `conversation` seed.
+    ///
+    /// A seeded Session must be able to carry its conversation under its own
+    /// model facts and compaction model window, by the rules a model switch
+    /// applies: a seed the first Turn could not compact to fit is refused with
+    /// `ContextDoesNotFit`.
     pub(crate) fn create_with_conversation(
         config: HarnessConfig,
         initial_history: Vec<Message>,
         conversation: Option<ConversationSeed>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, RestoreError> {
         if conversation.is_some() && !initial_history.is_empty() {
-            return Err("initial history and conversation seed cannot both be supplied".into());
+            return Err(RestoreError::Invalid(
+                "initial history and conversation seed cannot both be supplied".into(),
+            ));
         }
         let imported = conversation.map(ConversationSeed::import).transpose()?;
         let initial_history = imported.as_ref().map_or(initial_history, |messages| {
             messages.iter().map(|item| item.message.clone()).collect()
         });
-        let mut state = initial_state_with_history(config, initial_history)
-            .map_err(|error| error.detail().to_string())?;
+        let mut state = initial_state_with_history(config, initial_history)?;
         if let Some(imported) = imported {
             let mut messages = state.context.messages().to_vec();
             messages.retain(StoredMessage::is_generated_system);
             messages.extend(imported);
             state.context = crate::core::model_context::ModelContext::new(messages);
+            crate::core::validate_seeded_create(
+                state.config(),
+                state.resolved_tools(),
+                state.context.messages(),
+                crate::core::features::compaction::RequestMeasurements::of(&state),
+            )?;
         }
         Ok(Self::from_state(state))
     }
@@ -84,6 +98,36 @@ impl HarnessSession {
         )
     }
 
+    /// Rewinds the idle conversation in place to just before a user message, as `cut` places
+    /// it. Everything else Core holds stays: system messages, instructions notes and their
+    /// keys, and the Session's counters. The next model input replaces the whole conversation.
+    pub(crate) fn rewind_conversation(
+        &mut self,
+        cut: crate::core::conversation::ConversationCut,
+    ) -> Result<(), String> {
+        if !matches!(
+            self.state.turn,
+            TurnState::Idle | TurnState::Terminal { .. }
+        ) || !self.state.pending_input.is_empty()
+        {
+            return Err("Core rewinds only an idle conversation".to_string());
+        }
+        let mut messages = crate::core::conversation::rewound(self.state.context.messages(), cut)?;
+        // A new Session holds no system prompt before its first message: neither does one
+        // rewound to it.
+        if messages.iter().all(StoredMessage::is_generated_system) {
+            messages.clear();
+        }
+        self.state.context.replace_messages(messages);
+        // The Turn that ended is gone with the conversation it ended.
+        self.state.turn = TurnState::Idle;
+        // Both describe the longer conversation the rewind removed.
+        self.state.last_reported_context_tokens = None;
+        self.state.exact_request_tokens = None;
+        self.delivery = StepDelivery::resumed(self.delivery.last_input_id())?;
+        Ok(())
+    }
+
     /// Restores like [`Self::restore_moved_from`], without a move.
     #[cfg(test)]
     pub(crate) fn restore(
@@ -102,21 +146,19 @@ impl HarnessSession {
     /// fresh sequence.
     ///
     /// A Runtime that restores a checkpoint under another configuration than the
-    /// one it was taken under passes that one as `moved_from`. The Session then
-    /// moves by the rule a reconfiguration applies, before it fits any pending
-    /// work: new model facts reset the estimate correction, and are refused when
-    /// the next Turn could not carry the context under them.
+    /// one it was taken under passes that one's context settings as `moved_from`:
+    /// a move reads nothing else of it. The Session then moves by the rule a
+    /// reconfiguration applies, before it fits any pending work: new model facts
+    /// reset the estimate correction, and are refused when the next Turn could not
+    /// carry the context under them.
     pub(crate) fn restore_moved_from(
         config: HarnessConfig,
         checkpoint: Checkpoint,
         resume_input_id: u64,
-        moved_from: Option<&HarnessConfig>,
+        moved_from: Option<&ContextSettings>,
     ) -> Result<Self, RestoreError> {
         Ok(Self {
-            state: checkpoint.restore_moved_from(
-                config,
-                moved_from.map(|previous| &previous.settings.context),
-            )?,
+            state: checkpoint.restore_moved_from(config, moved_from)?,
             delivery: StepDelivery::resumed(resume_input_id)?,
         })
     }
@@ -231,6 +273,9 @@ impl HarnessSession {
             last_turn_id,
             pending_actions,
             message_count,
+            token_usage,
+            context_tokens,
+            turn_token_usage,
         } = self.state.inspection();
         Inspection {
             has_pending_model_input,
@@ -243,6 +288,10 @@ impl HarnessSession {
             context_revision: self.state.context.revision(),
             tool_catalog_revision: self.state.tool_catalog.revision,
             last_input_id: self.delivery.last_input_id(),
+            token_usage,
+            context_tokens,
+            turn_token_usage,
+            instruction_keys: crate::core::features::instructions::live_runtime_keys(&self.state),
         }
     }
 
@@ -274,6 +323,7 @@ fn core_rejection(error: CoreError, command_type: &'static str) -> HarnessComman
         }
         CoreError::InvalidCommand { detail }
         | CoreError::InvalidConfiguration { detail, .. }
+        | CoreError::ContextDoesNotFit { detail, .. }
         | CoreError::Invariant { detail } => invalid_command(detail),
     }
 }

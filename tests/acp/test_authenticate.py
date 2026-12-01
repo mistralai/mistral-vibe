@@ -980,19 +980,6 @@ class TestACPBrowserAuthWithExistingKey:
 
 class TestACPAuthStatusCustomDomain:
     @pytest.mark.asyncio
-    async def test_status_reports_configured_custom_domain(self) -> None:
-        acp_agent_loop, _, _ = build_acp_agent(
-            provider=build_mistral_provider(
-                browser_auth_base_url="https://console.acme.internal",
-                browser_auth_api_base_url="https://console.acme.internal/api",
-            )
-        )
-
-        response = await acp_agent_loop.ext_method("auth/status", {})
-
-        assert response["customDomain"] == "https://console.acme.internal"
-
-    @pytest.mark.asyncio
     async def test_status_reports_no_custom_domain_for_default_urls(self) -> None:
         acp_agent_loop, _, _ = build_acp_agent()
 

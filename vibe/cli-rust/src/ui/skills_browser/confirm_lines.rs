@@ -5,7 +5,7 @@ use ratatui::style::Modifier;
 use super::body_lines::blank;
 use crate::skills_browser::files::Confirm;
 use crate::skills_browser::labels;
-use crate::ui::visual_lines::{merge, text, wrap_indented, Sc, VisualLine};
+use crate::ui::visual_lines::{text, wrap_indented, Sc, VisualLine};
 use crate::ui::{list_cursor, theme};
 
 const CANCEL: &str = " Cancel ";
@@ -25,9 +25,12 @@ pub(super) fn lay_out(confirm: &Confirm, width: usize) -> Vec<VisualLine> {
         dim,
         width,
     ));
-    let mut out: Vec<VisualLine> = lines.into_iter().map(line).collect();
+    let mut out: Vec<VisualLine> = lines
+        .into_iter()
+        .map(|chars| VisualLine::plain(&chars))
+        .collect();
     out.push(blank());
-    out.push(line(buttons(confirm.delete_focused)));
+    out.push(VisualLine::plain(&buttons(confirm.delete_focused)));
     out
 }
 
@@ -44,12 +47,4 @@ fn buttons(delete_focused: bool) -> Vec<Sc> {
     chars.extend(text("  ", base));
     chars.extend(text(DELETE, delete));
     chars
-}
-
-fn line(chars: Vec<Sc>) -> VisualLine {
-    VisualLine {
-        option: None,
-        highlighted: false,
-        spans: merge(&chars),
-    }
 }

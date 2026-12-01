@@ -13,4 +13,7 @@ on_request = {"goal/set": [goal_updated(_PAUSED)]}
 
 timeline: Timeline = [*SETUP, CTRL_X, "g", "p"]
 
-screen_contains = ("‖ goal paused", "p resume  e edit  c clear  Esc close")
+screen_contains = (
+    "‖ goal paused",
+    "p resume  e edit  c clear  Ctrl+F expand  Esc close",
+)

@@ -224,12 +224,16 @@ class SessionMessageRejection(SessionModel):
     upload_id: UUID | None = None
 
 
-type SessionConfigRejectedCode = Literal["immutable_field", "context_does_not_fit"]
+type SessionConfigRejectedCode = Literal[
+    "immutable_field", "context_does_not_fit", "invalid_workdir"
+]
 """Why a Session refused a configuration write, before applying any of it.
 
 ``immutable_field``: the running Session cannot change a field, named in
 ``SessionConfigRejectedError.fields``. ``context_does_not_fit``: the Session's context
 cannot move to the new model; Core refuses before anything is applied.
+``invalid_workdir``: a write that moves the Session names a ``workdir`` that is not an
+absolute path to a directory.
 Clients must still accept codes outside this set: a newer host can add one.
 """
 
@@ -237,7 +241,7 @@ Clients must still accept codes outside this set: a newer host can add one.
 class SessionConfigRejectedError(RuntimeError):
     """The Session refused this configuration and applied nothing.
 
-    A write applies completely or not at all, so do not retry it unchanged. Images in
+    A refused write applies nothing, so do not retry it unchanged. Images in
     history becoming placeholders for a model without image input is not a refusal: the
     write applies and the Session reports it afterwards.
 
@@ -260,6 +264,57 @@ class SessionConfigRejectedError(RuntimeError):
         """A machine-readable refusal code."""
         self.fields: tuple[str, ...] = fields
         """The refused `AgentConfig` fields, when the refusal concerns fields."""
+
+
+type SessionRewindRejectedCode = Literal[
+    "unknown_entry",
+    "not_a_user_message",
+    "before_compaction",
+    "not_in_model_context",
+]
+"""Why a Session rejected an in-place rewind, before changing anything.
+
+``unknown_entry``: the Session has no history entry with that ID. ``not_a_user_message``: the
+entry is not a user message. ``before_compaction``: the entry comes before the Session's latest
+compaction, which rebuilt the model context. ``not_in_model_context``: the user messages of the
+history cannot be lined up with the ones the model context holds.
+Clients must still accept codes outside this set: a newer host can add one.
+"""
+
+
+class SessionRewindRejectedError(RuntimeError):
+    """The Session rejected the rewind to this entry, and this call changed nothing.
+
+    Retrying does not help. A busy Session raises `SessionBusyError` instead: retry once its
+    work ends. A retry without the idempotency key of a rewind that already happened, as one
+    that raised `SessionRewindPendingError`, gets `unknown_entry`: the rewind removed the entry.
+    Retry with the same key to get its answer.
+
+    Args:
+        message: The rejection reason.
+        code: A machine-readable rejection code. Hosts may add codes, so treat an unknown code
+            as a rejection without further detail.
+    """
+
+    def __init__(self, message: str, *, code: SessionRewindRejectedCode | str) -> None:
+        super().__init__(message)
+        self.code: SessionRewindRejectedCode | str = code
+        """A machine-readable rejection code."""
+
+
+class SessionRewindPendingError(RuntimeError):
+    """The Session saved the rewind, but cannot answer it yet.
+
+    The rewind has happened and will not be undone: the model context no longer holds the
+    message, but the Session has not published its updates, so its history still shows the
+    removed entries and no answer can be built from it. Retry the rewind: a retry publishes
+    the updates first. With the same idempotency key it then returns the first answer;
+    without a key, once the updates are published, it refuses with `unknown_entry`, since the
+    message is gone, and the Session shows the rewind (while they still cannot be published,
+    a keyless retry is busy: it did nothing, and the first rewind stands). Unlike
+    `SessionBusyError`, which means the rewind did not happen, a client that restores files
+    after a rewind restores them on this error too.
+    """
 
 
 class SessionCompactionFailedError(RuntimeError):
@@ -403,6 +458,9 @@ __all__ = [
     "SessionMessageRejectedCode",
     "SessionMessageRejectedError",
     "SessionMessageRejection",
+    "SessionRewindPendingError",
+    "SessionRewindRejectedCode",
+    "SessionRewindRejectedError",
     "SessionTerminatedError",
     "SessionTransport",
     "SessionTurnActiveError",

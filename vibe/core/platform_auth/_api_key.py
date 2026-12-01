@@ -5,31 +5,52 @@ from hashlib import sha256
 from typing import Literal
 
 from vibe.core.platform_auth._credentials_port import (
+    AuthTelemetry,
     PlatformCredentialIdentity,
     PlatformCredentialRequired,
     PlatformCredentialResult,
     PlatformCredentialSnapshot,
     PlatformCredentialTarget,
+    TelemetryAuthMechanismSource,
+    TelemetryCredentialSource,
 )
-from vibe.utils.api_keys import resolve_api_key_with_origin
+from vibe.utils.api_keys import ApiKeySource, resolve_api_key_with_origin
 from vibe.utils.oidc_marker import is_oidc_authorization, is_oidc_marker
 
 
 class ApiKeyPlatformCredentialProvider:
     """Resolve the current platform API key without freezing it into a client."""
 
-    def __init__(self, env_var: str, *, cli_oidc: bool = True) -> None:
+    def __init__(
+        self,
+        env_var: str,
+        *,
+        cli_oidc: bool = True,
+        bypass_oidc: bool = False,
+        mechanism_source: TelemetryAuthMechanismSource | None = None,
+    ) -> None:
         self._env_var = env_var
         # Whether the CLI OIDC marker may stand for the CLI user's session. A
         # non-CLI connection never borrows it, even when the flag is set.
         self._cli_oidc = cli_oidc
+        # When True (a CLI connection bound to API-key mode), read API-key
+        # sources directly even if the ambient CLI flag or persisted mechanism
+        # is OIDC. When False and ``cli_oidc`` is False (a non-CLI connection),
+        # never borrow the CLI OIDC session and return None if OIDC would answer.
+        self._bypass_oidc = bypass_oidc
+        self._mechanism_source: TelemetryAuthMechanismSource | None = mechanism_source
         self._fixed_api_key: str | None = None
         self._rejected: dict[PlatformCredentialTarget, PlatformCredentialIdentity] = {}
         self._lock = asyncio.Lock()
 
     @classmethod
-    def from_api_key(cls, api_key: str) -> ApiKeyPlatformCredentialProvider:
-        provider = cls("")
+    def from_api_key(
+        cls,
+        api_key: str,
+        *,
+        mechanism_source: TelemetryAuthMechanismSource | None = None,
+    ) -> ApiKeyPlatformCredentialProvider:
+        provider = cls("", mechanism_source=mechanism_source)
         provider._fixed_api_key = api_key
         return provider
 
@@ -40,9 +61,16 @@ class ApiKeyPlatformCredentialProvider:
         """
         if self._fixed_api_key is not None:
             return self
-        resolved = resolve_api_key_with_origin(self._env_var)
+        resolved = resolve_api_key_with_origin(
+            self._env_var, allow_oidc=not self._bypass_oidc
+        )
+        if resolved is not None and not self._cli_oidc and is_oidc_marker(resolved[0]):
+            return ApiKeyPlatformCredentialProvider.from_api_key(
+                "", mechanism_source=self._mechanism_source
+            )
         return ApiKeyPlatformCredentialProvider.from_api_key(
-            resolved[0] if resolved is not None else ""
+            resolved[0] if resolved is not None else "",
+            mechanism_source=self._mechanism_source,
         )
 
     async def resolve(
@@ -68,16 +96,16 @@ class ApiKeyPlatformCredentialProvider:
         reason: Literal["http_unauthorized"],
     ) -> PlatformCredentialResult:
         del reason
-        current = await self._snapshot_for_target(target)
-        if isinstance(current, PlatformCredentialRequired):
-            return current
-        if current is not None and current.identity != observed:
-            return current
         async with self._lock:
+            current = await self._snapshot_for_target(target)
+            if isinstance(current, PlatformCredentialRequired):
+                return current
+            if current is not None and current.identity != observed:
+                return current
             self._rejected[target] = observed
-        return PlatformCredentialRequired(
-            reason="rejected", observed_revision=observed.revision
-        )
+            return PlatformCredentialRequired(
+                reason="rejected", observed_revision=observed.revision
+            )
 
     async def _snapshot_for_target(
         self, target: PlatformCredentialTarget
@@ -108,6 +136,57 @@ class ApiKeyPlatformCredentialProvider:
     def has_credential(self) -> bool:
         return self._resolve_snapshot() is not None
 
+    def auth_telemetry(self) -> AuthTelemetry | None:
+        if self._fixed_api_key is not None:
+            if not self._fixed_api_key:
+                return None
+            return (
+                AuthTelemetry(
+                    auth_mechanism="oidc",
+                    auth_mechanism_source=self._mechanism_source,
+                    credential_source="cli_oidc",
+                )
+                if is_oidc_marker(self._fixed_api_key)
+                else AuthTelemetry(
+                    auth_mechanism="api_key",
+                    auth_mechanism_source=self._mechanism_source,
+                )
+            )
+        resolved = resolve_api_key_with_origin(
+            self._env_var, allow_oidc=not self._bypass_oidc
+        )
+        if resolved is None:
+            return None
+        api_key, origin = resolved
+        if origin.source is ApiKeySource.OIDC or is_oidc_marker(api_key):
+            if not self._cli_oidc:
+                return None
+            return AuthTelemetry(
+                auth_mechanism="oidc",
+                auth_mechanism_source=self._mechanism_source,
+                credential_source="cli_oidc",
+            )
+        credential_source: TelemetryCredentialSource
+        if origin.source is ApiKeySource.SESSION:
+            credential_source = "session"
+        elif origin.source is ApiKeySource.KEYRING:
+            credential_source = "os_keyring"
+        else:
+            from vibe.core.config import EnvValueOrigin, env_value_origin
+
+            env_origin = env_value_origin(self._env_var)
+            if env_origin is EnvValueOrigin.VIBE_HOME_ENV_FILE:
+                credential_source = "vibe_home_env_file"
+            elif env_origin is EnvValueOrigin.OS_KEYRING:
+                credential_source = "os_keyring"
+            else:
+                credential_source = "process_env"
+        return AuthTelemetry(
+            auth_mechanism="api_key",
+            auth_mechanism_source=self._mechanism_source,
+            credential_source=credential_source,
+        )
+
     def cached_principal(self) -> str | None:
         snapshot = self._resolve_snapshot()
         if snapshot is None:
@@ -127,7 +206,9 @@ class ApiKeyPlatformCredentialProvider:
                 cache_namespace="api_key:fixed",
                 source="the provided credential",
             )
-        snapshot = _resolve_api_key_snapshot(self._env_var)
+        snapshot = _resolve_api_key_snapshot(
+            self._env_var, allow_oidc=not self._bypass_oidc
+        )
         if (
             snapshot is not None
             and not self._cli_oidc
@@ -137,8 +218,10 @@ class ApiKeyPlatformCredentialProvider:
         return snapshot
 
 
-def _resolve_api_key_snapshot(env_var: str) -> PlatformCredentialSnapshot | None:
-    resolved = resolve_api_key_with_origin(env_var)
+def _resolve_api_key_snapshot(
+    env_var: str, *, allow_oidc: bool
+) -> PlatformCredentialSnapshot | None:
+    resolved = resolve_api_key_with_origin(env_var, allow_oidc=allow_oidc)
     if resolved is None:
         return None
     api_key, origin = resolved

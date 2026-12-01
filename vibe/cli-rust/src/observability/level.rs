@@ -72,10 +72,6 @@ pub fn get_effective_log_level() -> String {
     get_log_level_chain().effective
 }
 
-pub fn get_session_override() -> Option<String> {
-    get_log_level_chain().session
-}
-
 pub fn set_session_override(level: Option<&str>) {
     mutate(|state| state.session_override = level.and_then(normalize));
 }

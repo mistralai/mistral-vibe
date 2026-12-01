@@ -24,13 +24,11 @@ class _StrictHooksTomlRoot(BaseModel):
     hooks: list[Any] = Field(default_factory=list)
 
 
-class _StrictHookConfig(HookConfig):
+class StrictHookConfig(HookConfig):
     model_config = ConfigDict(extra="forbid")
 
 
-def _format_validation_error(
-    err: ValidationError, *, root_label: str = "config"
-) -> str:
+def format_validation_error(err: ValidationError, *, root_label: str = "config") -> str:
     """Single-line, human-readable summary (avoids pydantic's multi-line str(err) dump)."""
     parts: list[str] = []
     for item in err.errors():
@@ -69,21 +67,21 @@ def load_hooks_file(path: Path, *, strict: bool = False) -> HookConfigResult:
     except ValidationError as e:
         issues.append(
             HookConfigIssue(
-                file=path, message=_format_validation_error(e, root_label="hooks file")
+                file=path, message=format_validation_error(e, root_label="hooks file")
             )
         )
         return HookConfigResult(hooks=hooks, issues=issues)
 
     for i, entry in enumerate(root.hooks):
         try:
-            hook_model = _StrictHookConfig if strict else HookConfig
+            hook_model = StrictHookConfig if strict else HookConfig
             hooks.append(hook_model.model_validate(entry))
         except ValidationError as e:
             label = _hook_entry_label(entry, i)
             issues.append(
                 HookConfigIssue(
                     file=path,
-                    message=f"{label} - {_format_validation_error(e, root_label='hook')}",
+                    message=f"{label} - {format_validation_error(e, root_label='hook')}",
                 )
             )
             continue

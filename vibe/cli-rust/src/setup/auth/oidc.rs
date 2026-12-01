@@ -11,7 +11,7 @@ use tokio::time::{timeout, timeout_at, Instant};
 use super::browser_sign_in::SignInHandle;
 use super::rpc::{call, SetupError};
 use super::sign_in_flow::{SignInEvent, SignInStatus};
-use crate::server::Client;
+use crate::server::{CliAuthMechanism, Client};
 use crate::work::Work;
 
 pub const SETUP_OIDC_START: &str = "setup/oidc-start";
@@ -42,6 +42,8 @@ pub struct OidcPoll {
     pub status: OidcStatus,
     pub authorization_url: Option<String>,
     pub detail: Option<String>,
+    #[serde(default)]
+    pub cli_auth_mechanism: Option<String>,
 }
 
 pub async fn start(client: &Client) -> Result<OidcStart, SetupError> {
@@ -89,8 +91,8 @@ async fn run(
         biased;
         work = &mut cancel => work.ok(),
         result = timeout_at(deadline, authenticate(&mut attempt, tx, busy)) => {
-            result.map_err(|_| "Browser sign-in expired.".to_owned())??;
-            return emit(tx, SignInEvent::OidcCompleted).await;
+            let cli_auth_mechanism = result.map_err(|_| "Browser sign-in expired.".to_owned())??;
+            return emit(tx, SignInEvent::OidcCompleted { cli_auth_mechanism }).await;
         }
     };
     *busy = stopping;
@@ -101,7 +103,7 @@ async fn authenticate(
     attempt: &mut Attempt,
     tx: &mpsc::Sender<SignInEvent>,
     busy: &mut Option<Work>,
-) -> Result<(), String> {
+) -> Result<Option<CliAuthMechanism>, String> {
     let mut opened = false;
     loop {
         let result = poll(
@@ -132,7 +134,11 @@ async fn authenticate(
             OidcStatus::Completed => {
                 attempt.id = None;
                 status(tx, SignInStatus::Completed).await?;
-                return Ok(());
+                let mechanism = result
+                    .cli_auth_mechanism
+                    .as_deref()
+                    .and_then(CliAuthMechanism::from_wire);
+                return Ok(mechanism);
             }
         }
         busy.take();

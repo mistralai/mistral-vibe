@@ -2,7 +2,8 @@
 
 - ``storage_usage_cache.json``: the last scan, written whole by the process
   that ran it (a temp file, then ``os.replace``) and reloaded by the others
-  when it is newer than what they hold.
+  when its stat (mtime, inode, size) differs from what they hold; while that
+  stat is too recent to tell two writes apart, by its content's digest.
 - ``storage_usage.lock``: held by the process scanning, so one scan runs at a
   time across processes. Never taken just to look: ``storage_usage.scanning``
   names the scanning process for readers, so a read cannot make a scan
@@ -18,6 +19,8 @@ Imports only the standard library and the file lock: the worktree reaper and
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -54,34 +57,94 @@ def stale_marker_ms(home: Path) -> int:
         return 0
 
 
-def cache_mtime_ns(home: Path) -> int | None:
+# A write can land in the same timestamp tick as an earlier one on a disk
+# with a coarse clock (FAT, SMB, some network mounts): a cache seen less than
+# this after its modification time may change with its stat unchanged.
+AMBIGUOUS_WINDOW_NS = 3 * 10**9
+
+
+@dataclass(frozen=True, slots=True)
+class CacheFingerprint:
+    """What the cache file's stat says about which write it holds. A write
+    replaces the file, so the inode changes even within one clock tick.
+    """
+
+    mtime_ns: int
+    inode: int
+    size: int
+
+
+@dataclass(frozen=True, slots=True)
+class CacheVersion:
+    """One cache write, as a reader last saw it."""
+
+    fingerprint: CacheFingerprint
+    digest: bytes
+    # When the fingerprint was read, on the clock that writes ``mtime_ns``.
+    seen_at_ns: int
+
+    def ambiguous(self) -> bool:
+        """Whether a later write could still share this fingerprint: seen
+        within ``AMBIGUOUS_WINDOW_NS`` of its modification time, or that time
+        is in the future.
+        """
+        return self.seen_at_ns - self.fingerprint.mtime_ns < AMBIGUOUS_WINDOW_NS
+
+
+def cache_fingerprint(home: Path) -> CacheFingerprint | None:
     try:
-        return (home / CACHE_FILENAME).stat().st_mtime_ns
+        stat = (home / CACHE_FILENAME).stat()
+    except OSError:
+        return None
+    return CacheFingerprint(stat.st_mtime_ns, stat.st_ino, stat.st_size)
+
+
+def cache_digest(data: bytes) -> bytes:
+    return hashlib.blake2b(data, digest_size=16).digest()
+
+
+def read_cache_bytes(home: Path) -> bytes | None:
+    try:
+        return (home / CACHE_FILENAME).read_bytes()
     except OSError:
         return None
 
 
-def read_cache(home: Path, version: int) -> dict[str, Any] | None:
-    """None for a missing, unreadable or other-version cache: no numbers yet."""
+def parse_cache(data: bytes, version: int) -> dict[str, Any] | None:
+    """None for an unreadable or other-version cache: no numbers yet."""
     try:
-        document = json.loads((home / CACHE_FILENAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        document = json.loads(data.decode("utf-8"))
+    except ValueError:
         return None
     if not isinstance(document, dict) or document.get("version") != version:
         return None
     return document
 
 
-def write_cache(home: Path, document: dict[str, Any]) -> None:
+def read_cache(home: Path, version: int) -> dict[str, Any] | None:
+    """None for a missing, unreadable or other-version cache: no numbers yet."""
+    data = read_cache_bytes(home)
+    return None if data is None else parse_cache(data, version)
+
+
+def write_cache(home: Path, document: dict[str, Any]) -> CacheVersion | None:
+    """The version written, for the writer to adopt without reading it back;
+    None when the file could not be read after the write (a reader will).
+    """
     path = home / CACHE_FILENAME
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    data = json.dumps(document, separators=(",", ":")).encode("utf-8")
     try:
         home.mkdir(parents=True, exist_ok=True)
-        temporary.write_text(json.dumps(document, separators=(",", ":")), "utf-8")
+        temporary.write_bytes(data)
         os.replace(temporary, path)
     except OSError:
         temporary.unlink(missing_ok=True)
         raise
+    fingerprint = cache_fingerprint(home)
+    if fingerprint is None:
+        return None
+    return CacheVersion(fingerprint, cache_digest(data), time.time_ns())
 
 
 class ScanLock:
@@ -188,14 +251,20 @@ def _alive_windows(pid: int) -> bool:
 
 
 __all__ = [
+    "AMBIGUOUS_WINDOW_NS",
     "CACHE_FILENAME",
     "LOCK_FILENAME",
     "SCANNING_FILENAME",
     "STALE_FILENAME",
+    "CacheFingerprint",
+    "CacheVersion",
     "ScanLock",
-    "cache_mtime_ns",
+    "cache_digest",
+    "cache_fingerprint",
     "clear_scanning_marker",
+    "parse_cache",
     "read_cache",
+    "read_cache_bytes",
     "scanning_elsewhere",
     "stale_marker_ms",
     "touch_stale_marker",

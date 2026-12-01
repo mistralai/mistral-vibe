@@ -16,6 +16,7 @@ import pytest
 from vibe.app_server._host import HostRequestHandler
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._session_backend_port import SessionBackendHost
+from vibe.app_server._session_hosts import NO_SESSION_HOSTS
 from vibe.app_server.client import AppServerClient
 from vibe.app_server.protocol import ClientInfo
 from vibe.app_server.server import AppServer
@@ -114,6 +115,7 @@ def login(monkeypatch) -> LoginFixture:
         return service
 
     def make_session(**kwargs: Any) -> AsyncOAuth2Client:
+        kwargs.pop("transport", None)
         session = AsyncOAuth2Client(
             transport=httpx2.MockTransport(fixture.issuer.reply), **kwargs
         )
@@ -186,6 +188,7 @@ async def test_pending_login_is_cancelled_by_connection_teardown(
         session_backend_host_factory=lambda _: cast(
             SessionBackendHost, FakeBackendHost()
         ),
+        session_hosts=NO_SESSION_HOSTS,
     )
     serving = asyncio.create_task(
         server.serve_connection(
@@ -239,6 +242,7 @@ async def test_shared_host_disconnect_does_not_cancel_other_connection_login(
             session_backend_host_factory=lambda _: cast(
                 SessionBackendHost, FakeBackendHost()
             ),
+            session_hosts=NO_SESSION_HOSTS,
         )
         servers.append(server)
         serving_tasks.append(
@@ -289,6 +293,7 @@ async def test_completed_login_credentials_survive_connection_teardown(
         session_backend_host_factory=lambda _: cast(
             SessionBackendHost, FakeBackendHost()
         ),
+        session_hosts=NO_SESSION_HOSTS,
     )
     serving = asyncio.create_task(server.serve())
     client = AppServerClient(client_transport)
@@ -317,9 +322,16 @@ async def test_completed_login_credentials_survive_connection_teardown(
         await asyncio.wait_for(task, 2)
         assert login.stored
         stored = dict(login.stored)
+        from vibe.setup.auth._auth_mechanism import (
+            AuthMechanism,
+            read_persisted_auth_mechanism,
+        )
+
+        assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
         await server.close()
         await asyncio.wait_for(serving, 2)
         assert login.stored == stored
+        assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
         assert all(session.is_closed for session in login.sessions)
     finally:
         await server.close()

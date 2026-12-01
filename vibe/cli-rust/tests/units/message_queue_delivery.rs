@@ -1,10 +1,10 @@
 //! Delivered prompt identity across copy-on-write queue edits.
 
-use serde_json::json;
 use vibe_rs::app::App;
 use vibe_rs::message_queue::{self, QueueEvent, QueueItem, ReplacementOutcome};
 use vibe_rs::server::{HistoryEntry, MessageContent};
 
+use crate::common::entries::user;
 use crate::support::stub;
 
 fn queued(message_id: &str, text: &str) -> QueueItem {
@@ -17,17 +17,11 @@ fn queued(message_id: &str, text: &str) -> QueueItem {
 }
 
 fn add_pending_prompt(app: &mut App, message_id: &str, text: &str) {
-    app.view.transcript.add(&json!({
-        "entry": {
-            "id": message_id,
-            "type": "message",
-            "role": "user",
-            "content": [{"type": "text", "text": text}],
-            "generationStatus": "completed",
-            "local": true,
-            "pending": true
-        }
-    }));
+    let entry = user(message_id, text)
+        .completed()
+        .local()
+        .set("pending", true);
+    app.view.transcript.add(&entry.wrapped());
 }
 
 fn consumed(delivered: &[&str], text: &str) -> QueueEvent {
@@ -71,7 +65,7 @@ fn consumed_edit_keeps_the_delivered_prompt_and_copies_the_new_text() {
     assert_eq!(prompt_text(&app, "message-1"), "original");
     assert!(!app.view.transcript.entry(0).expect("kept").pending);
     assert_eq!(app.queue.items.len(), 1);
-    assert_eq!(app.queue.items[0].text, "edited");
+    assert_eq!(app.queue.items[0].prompt.text, "edited");
     assert_ne!(app.queue.items[0].message_id, "message-1");
 }
 
@@ -103,7 +97,7 @@ fn consumed_edit_before_enqueue_answer_keeps_the_original_transcript() {
     assert!(app.view.transcript.contains("message-1"));
     assert_eq!(prompt_text(&app, "message-1"), "original");
     assert!(!app.view.transcript.entry(0).expect("kept").pending);
-    assert_eq!(app.queue.items[0].text, "edited");
+    assert_eq!(app.queue.items[0].prompt.text, "edited");
     assert_ne!(app.queue.items[0].message_id, "message-1");
 }
 
@@ -119,7 +113,7 @@ fn consumed_edit_preserves_the_delivered_group_order() {
         app.queue.items.push(queued(message_id, text));
         add_pending_prompt(&mut app, message_id, text);
     }
-    app.queue.items[1].text = "edited".to_string();
+    app.queue.items[1].prompt.text = "edited".to_string();
     app.queue.items[1].sent = false;
     app.queue.items[1].replacing = true;
 

@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from vibe.app_server._history_projection import project_message_history
+from vibe.app_server._state import with_requested_history
 from vibe.app_server._time import optional_time_ms, time_ms
 from vibe.app_server.models import (
     IdleSessionStatus,
@@ -124,33 +125,29 @@ class LegacySessionStore:
         metadata = SessionMetadata.model_validate(metadata_dict)
         session_id = metadata.session_id
         history = project_message_history(session_id, messages, metadata)
-        # Limit to the requested page size for consistency with the unified path.
-        history_limit = params.history.limit if params.history else len(history)
-        truncated = history_limit < len(history)
-        history = history[-history_limit:] if truncated else history
-        return SessionReadResponse(
-            state=PublicSessionState(
-                event_id=0,
-                session=self.with_previews([
-                    self._public_session(
-                        ResumeSessionInfo(
-                            session_id=session_id,
-                            cwd=metadata.environment.get("working_directory") or "",
-                            title=metadata.title,
-                            start_time=metadata.start_time,
-                            bumped_at=metadata.bumped_at,
-                            pinned_at=metadata.pinned_at,
-                            updated_at=metadata.start_time,
-                            parent_session_id=metadata.parent_session_id,
-                        )
+        state = PublicSessionState(
+            event_id=0,
+            session=self.with_previews([
+                self._public_session(
+                    ResumeSessionInfo(
+                        session_id=session_id,
+                        cwd=metadata.environment.get("working_directory") or "",
+                        title=metadata.title,
+                        start_time=metadata.start_time,
+                        bumped_at=metadata.bumped_at,
+                        pinned_at=metadata.pinned_at,
+                        updated_at=metadata.start_time,
+                        parent_session_id=metadata.parent_session_id,
                     )
-                ])[0],
-                history=history,
-                history_before_cursor=history[0].id if truncated and history else None,
-                turns=[],
-                turn_queue=PublicTurnQueue(),
-            ),
-            last_event_id=0,
+                )
+            ])[0],
+            history=history,
+            turns=[],
+            turn_queue=PublicTurnQueue(),
+        )
+        # Limit to the requested page size for consistency with the unified path.
+        return SessionReadResponse(
+            state=with_requested_history(state, params), last_event_id=0
         )
 
     def has_session(self, session_id: str) -> bool:

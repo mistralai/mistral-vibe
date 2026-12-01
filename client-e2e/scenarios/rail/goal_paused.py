@@ -11,4 +11,7 @@ handshake = started_with(goal("paused", status_reason="user"))
 
 timeline: Timeline = [*SETUP, CTRL_X, "g", take_snapshot()]
 
-screen_contains = ("‖ goal paused · ≡ 1/3", "p resume  e edit  c clear  Esc close")
+screen_contains = (
+    "‖ goal paused · ≡ 1/3",
+    "p resume  e edit  c clear  Ctrl+F expand  Esc close",
+)

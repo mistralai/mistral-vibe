@@ -132,6 +132,7 @@ async def test_connector_gateway_resolves_the_connection_credential_per_call(
         spec=adapter.UnifiedSessionContext,
         connector_base_url="https://api.mistral.ai",
         mcp_enable_system_trust_store=True,
+        mcp_client_certificate=None,
         platform_credentials=lambda _env: provider,
         config_orchestrator=MagicMock(config=build_test_vibe_config()),
     )

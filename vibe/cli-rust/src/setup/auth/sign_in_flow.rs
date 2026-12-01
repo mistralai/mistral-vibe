@@ -5,6 +5,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 use super::sign_in_gateway::{SignInError, SignInErrorCode, SignInGateway};
+use crate::server::CliAuthMechanism;
 
 /// Status events emitted during the sign-in flow.
 #[derive(Debug, Clone)]
@@ -18,11 +19,19 @@ pub enum SignInStatus {
 /// Events from the browser sign-in flow.
 #[derive(Debug, Clone)]
 pub enum SignInEvent {
-    Started { sign_in_url: String },
+    Started {
+        sign_in_url: String,
+    },
     StatusChanged(SignInStatus),
-    Completed { api_key: String },
-    OidcCompleted,
-    Failed { message: String },
+    Completed {
+        api_key: String,
+    },
+    OidcCompleted {
+        cli_auth_mechanism: Option<CliAuthMechanism>,
+    },
+    Failed {
+        message: String,
+    },
 }
 
 /// Run the full browser sign-in flow, emitting events via `tx`. The key

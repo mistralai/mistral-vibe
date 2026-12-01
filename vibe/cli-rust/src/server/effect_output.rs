@@ -95,9 +95,6 @@ pub fn format_effect_output(kind: Option<&str>, output: Option<&Value>) -> Vec<B
         Some("file_search") => cleaned_text(output, "matches"),
         Some("shell") => shell_lines(output),
         Some("web_search") => return web_search_lines(output),
-        // Nothing to show: the answer is
-        // already on the call line, so the raw result must never be dumped.
-        Some("user_question") => Vec::new(),
         Some("subagent") => python_json_lines(Some(output)),
         Some("todo") => todo_rows(output).into_iter().map(|row| row.text).collect(),
         _ => {

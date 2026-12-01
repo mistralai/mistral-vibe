@@ -30,6 +30,20 @@ type ProviderRejectionReason = Literal["http_unauthorized", "http_forbidden"]
 
 
 @dataclass(frozen=True, slots=True)
+class AwsCredentials:
+    """AWS credentials an adapter signs its requests with (Signature Version 4).
+
+    Unlike a token, they are not sent: each request carries a signature
+    computed from them when it is sent. ``session_token`` is set for
+    temporary credentials, which AWS refuses once they expire.
+    """
+
+    access_key_id: str
+    secret_access_key: str = field(repr=False)
+    session_token: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class ProviderCredentialSnapshot:
     """One resolution of the active provider's credential.
 
@@ -50,6 +64,10 @@ class ProviderCredentialSnapshot:
     # rejection can tell the user which of the two to fix.
     api_key_source: str | None = None
     follow_redirects: bool = True
+    # Set when the provider's requests are signed rather than carrying a token;
+    # ``token`` and ``headers`` are then empty. Only an adapter that signs its
+    # requests (``bedrock-anthropic``) reads it, in ``APIAdapter.sign``.
+    aws: AwsCredentials | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "headers", MappingProxyType(dict(self.headers)))
@@ -119,6 +137,7 @@ def static_revision(token: str | None) -> str:
 
 
 __all__ = [
+    "AwsCredentials",
     "ProviderAuthReason",
     "ProviderAuthRequired",
     "ProviderCredentialProvider",

@@ -1,20 +1,12 @@
-//! Pasted file lists: image placeholders, Finder clipboard file URLs and
+//! Pasted file lists: image placeholders, clipboard file lists and
 //! off-reducer path existence probes.
 
-use std::fs::File;
-use std::io::{Read, Seek};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 
 use crate::app::App;
 use crate::edit_history::Snapshot;
 use crate::paste_image::{self, Event};
 use crate::{completion_manager, input, paste_path};
-
-const FILE_URLS_SCRIPT: &str = r#"ObjC.import("AppKit");
-const options = $.NSDictionary.dictionaryWithObjectForKey(true, $.NSPasteboardURLReadingFileURLsOnlyKey);
-const urls = $.NSPasteboard.generalPasteboard.readObjectsForClassesOptions($([$.NSURL]), options);
-urls.js.map((url) => url.path.js).join("\n")"#;
 
 /// Check an inserted path list on a blocking job; it stays as typed without a job slot.
 pub fn request_probe(app: &mut App, start: usize, raw: String, candidates: Vec<String>) {
@@ -172,7 +164,7 @@ fn add_mentions(app: &mut App, mut start: usize, tokens: &[String]) {
     }
 }
 
-/// Keep only the image files of a Finder copy, bounded like pasted path lists.
+/// Keep only the image files of a file-manager copy, bounded like pasted path lists.
 pub fn image_files(files: Vec<PathBuf>) -> Vec<PathBuf> {
     files
         .into_iter()
@@ -181,30 +173,10 @@ pub fn image_files(files: Vec<PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
-pub fn read_clipboard_files() -> Vec<PathBuf> {
-    if !paste_image::is_supported() {
-        return Vec::new();
-    }
-    read_macos_files().unwrap_or_default()
-}
-
 pub fn parse_clipboard_files(output: &str) -> Vec<PathBuf> {
     output
         .lines()
         .filter(|line| !line.is_empty())
         .map(PathBuf::from)
         .collect()
-}
-
-fn read_macos_files() -> Option<Vec<PathBuf>> {
-    let mut output: File = tempfile::tempfile().ok()?;
-    let mut command = Command::new("osascript");
-    command.args(["-l", "JavaScript", "-e", FILE_URLS_SCRIPT]);
-    if !paste_image::run_with_timeout(&mut command, Stdio::from(output.try_clone().ok()?)) {
-        return None;
-    }
-    let mut text = String::new();
-    output.rewind().ok()?;
-    output.read_to_string(&mut text).ok()?;
-    Some(parse_clipboard_files(&text))
 }

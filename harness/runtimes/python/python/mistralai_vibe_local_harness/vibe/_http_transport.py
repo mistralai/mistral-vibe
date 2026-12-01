@@ -7,14 +7,16 @@ options, gets the same routing from ``env_proxy_transport``. Its ``NO_PROXY``
 rules also accept CIDR ranges and ports.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from functools import cache
 import ipaddress
 import socket
 import ssl
+import threading
+import time
 from typing import TypedDict, Unpack
 from urllib.parse import urlparse
-from urllib.request import getproxies
+from urllib.request import getproxies, getproxies_environment
 
 import httpx2
 
@@ -28,21 +30,69 @@ class TransportOptions(TypedDict, total=False):
 
 
 def env_proxy_transport(
-    **options: Unpack[TransportOptions],
+    *, proxies: Mapping[str, str] | None = None, **options: Unpack[TransportOptions]
 ) -> httpx2.AsyncBaseTransport:
-    """A transport that sends each request through the proxy the environment sets."""
-    proxy_info = getproxies()
-    proxies = {
+    """A transport that sends each request through the proxy the environment
+    sets, or through ``proxies``, read the way ``getproxies`` reports them.
+    """
+    proxy_info = getproxies() if proxies is None else proxies
+    routes = {
         scheme: proxy_url
         for scheme in ("http", "https", "all")
         if (proxy_url := _normalize_proxy_url(proxy_info.get(scheme)))
     }
-    if not proxies:
+    if not routes:
         return httpx2.AsyncHTTPTransport(trust_env=False, **options)
     no_proxy = tuple(
         part.strip() for part in proxy_info.get("no", "").split(",") if part.strip()
     )
-    return _EnvProxyTransport(proxies, no_proxy, **options)
+    return _EnvProxyTransport(routes, no_proxy, **options)
+
+
+def proxy_settings() -> dict[str, str]:
+    """What ``getproxies`` reports, without its slow system lookup on every call.
+
+    The environment is read on every call, as it is cheap to read. Any proxy
+    variable set there, even ``NO_PROXY`` alone, replaces the system's settings,
+    as it does for ``getproxies``. Without one, ``getproxies`` asks the system
+    (on macOS, its network configuration), so that answer is reused for
+    ``_SYSTEM_PROXIES_TTL_S``.
+    """
+    if getproxies_environment():
+        return getproxies()
+    return _system_proxies.read()
+
+
+# Long enough that a VPN or proxy switch reaches model calls within a minute.
+_SYSTEM_PROXIES_TTL_S = 60.0
+
+
+class _SystemProxies:
+    # The wall clock, as the monotonic one stops while a Mac sleeps, and the
+    # network often changes across a sleep. A wall clock can step backwards:
+    # an answer from the future is read again rather than trusted.
+    def __init__(self, clock: Callable[[], float] = time.time) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._fetched_at: float | None = None
+        self._proxies: dict[str, str] = {}
+
+    def read(self) -> dict[str, str]:
+        now = self._clock()
+        with self._lock:
+            if (
+                self._fetched_at is not None
+                and 0 <= now - self._fetched_at < _SYSTEM_PROXIES_TTL_S
+            ):
+                return self._proxies
+        proxies = getproxies()
+        with self._lock:
+            self._proxies = proxies
+            self._fetched_at = now
+        return proxies
+
+
+_system_proxies = _SystemProxies()
 
 
 @cache
@@ -211,4 +261,5 @@ __all__ = [
     "TransportOptions",
     "env_proxy_transport",
     "keepalive_socket_options",
+    "proxy_settings",
 ]

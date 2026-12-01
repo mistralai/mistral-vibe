@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -16,14 +16,21 @@ from mistralai_vibe_local_harness.protocol import (
     RustTokenUsage,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+    CompletedTermination,
     PageRequest as ApiPageRequest,
+    RetryState,
+    SessionRetryUpdatedEvent,
     ToolResultHistoryEntry,
+    TurnStartedEvent,
+    TurnState,
+    TurnTerminatedEvent,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
     EventsReadParams,
     SessionReadParams as ApiSessionReadParams,
 )
 from mistralai_vibe_local_harness.vibe import _local_actions
+from mistralai_vibe_local_harness.vibe._session_api_events import SessionApiEventLog
 from mistralai_vibe_local_harness.vibe._session_api_extensions import (
     NOTICE,
     TURN_QUEUE_UPDATED,
@@ -38,6 +45,7 @@ from tests.app_server._session_api_harness import (
     use_model_calling_one_tool,
 )
 from vibe.app_server._process_services import ProcessServices
+from vibe.app_server._session_api_streams import SessionApiStreams
 from vibe.app_server._session_backend_port import SessionBackendEvent
 from vibe.app_server._unified_harness_backend_adapter import (
     UnifiedHarnessBackendAdapter,
@@ -47,6 +55,7 @@ from vibe.app_server.events import (
     SessionUpdated,
     TurnCompleted,
     TurnQueueUpdated,
+    TurnRetrying,
     TurnStarted,
 )
 from vibe.app_server.models import (
@@ -516,3 +525,144 @@ async def test_a_compaction_after_the_stream_ended_replies_with_its_checkpoint(
     assert history
     assert isinstance(history[-1], PublicCheckpointEntry)
     assert history[-1].kind == "compaction"
+
+
+@pytest.mark.asyncio
+async def test_a_read_whose_bookmark_is_a_dropped_retry_replies_before_the_turn_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """*Prepare*: A subscribed adapter whose stream pump is held, and a log
+        holding a Turn's start then a provider retry.
+    *Do*: Read, so the read's bookmark is the retry's event; end the Turn,
+        which drops the retry from the log; then release the pump.
+    *Assert*: The read replies, with the cursor of the Turn's start: after
+        what it includes, before the Turn's end. The client never gets the
+        dropped retry.
+    """
+    # Prepare
+    pump_released = _hold_stream_pump(monkeypatch)
+    running = TurnState(id="turn-retry", status="running", started_at=1)
+    async with api_adapter(tmp_path, process_services=process_services) as harness:
+        adapter = harness.adapter
+        api_path = adapter._api_path
+        assert api_path is not None
+        log = api_transport(adapter)._log
+        await _append_a_turn_waiting_for_a_retry(log, running)
+        async with forwarding(harness) as forwarded:
+            # Do
+            reading = asyncio.create_task(
+                adapter.read(SessionReadParams(session_id=adapter.session_id))
+            )
+            await until(lambda: bool(api_path._pending_reads))
+            await log.append([_turn_end(running)])
+            pump_released.set()
+            response = await asyncio.wait_for(reading, timeout=5)
+            await until(
+                lambda: any(isinstance(item.event, TurnCompleted) for item in forwarded)
+            )
+
+    # Assert
+    started = next(item for item in forwarded if isinstance(item.event, TurnStarted))
+    completed = next(
+        item for item in forwarded if isinstance(item.event, TurnCompleted)
+    )
+    assert started.event_id is not None and completed.event_id is not None
+    assert response.last_event_id is not None
+    assert started.event_id <= response.last_event_id < completed.event_id
+    assert not any(isinstance(item.event, TurnRetrying) for item in forwarded)
+    assert not api_path._pending_reads
+
+
+@pytest.mark.asyncio
+async def test_a_flush_whose_bookmark_is_a_dropped_retry_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """*Prepare*: A subscribed adapter whose stream pump is held, and a log
+        holding a Turn's start then a provider retry.
+    *Do*: Flush the events, so the flush waits for the retry's event; end the
+        Turn, which drops the retry from the log; then release the pump.
+    *Assert*: The flush returns once the stream reaches the Turn's end.
+    """
+    # Prepare
+    pump_released = _hold_stream_pump(monkeypatch)
+    awaited: list[str] = []
+    wait_observed = SessionApiStreams.wait_observed
+
+    async def recording_wait_observed(
+        streams: SessionApiStreams, session_id: str, event_id: str
+    ) -> None:
+        awaited.append(event_id)
+        await wait_observed(streams, session_id, event_id)
+
+    monkeypatch.setattr(SessionApiStreams, "wait_observed", recording_wait_observed)
+    running = TurnState(id="turn-retry", status="running", started_at=1)
+    async with api_adapter(tmp_path, process_services=process_services) as harness:
+        api_path = harness.adapter._api_path
+        assert api_path is not None
+        log = api_transport(harness.adapter)._log
+        await _append_a_turn_waiting_for_a_retry(log, running)
+        retry_event_id = log.last_event_id
+        async with forwarding(harness):
+            # Do
+            flushing = asyncio.create_task(api_path.flush_events())
+            await until(lambda: bool(awaited))
+            await log.append([_turn_end(running)])
+            pump_released.set()
+            await asyncio.wait_for(flushing, timeout=5)
+
+    # Assert
+    assert awaited == [retry_event_id]
+
+
+def _hold_stream_pump(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    """Hold every event log follower before each read until the event is set."""
+    pump_released = asyncio.Event()
+    follow_appends = SessionApiEventLog.follow_appends
+
+    async def held_follow_appends(
+        log: SessionApiEventLog, after_event_id: str | None
+    ) -> AsyncIterator[Any]:
+        stream = cast(AsyncGenerator[Any], follow_appends(log, after_event_id))
+        try:
+            while True:
+                await pump_released.wait()
+                try:
+                    batch = await anext(stream)
+                except StopAsyncIteration:
+                    return
+                yield batch
+        finally:
+            await stream.aclose()
+
+    monkeypatch.setattr(SessionApiEventLog, "follow_appends", held_follow_appends)
+    return pump_released
+
+
+async def _append_a_turn_waiting_for_a_retry(
+    log: SessionApiEventLog, running: TurnState
+) -> None:
+    await log.append([TurnStartedEvent(turn=running)])
+    await log.append([
+        SessionRetryUpdatedEvent(
+            retrying=RetryState(
+                turn_id=running.id,
+                call_id="call-1",
+                category="rate_limited",
+                detail="HTTP 429",
+                retry_at=5_000,
+                retry_attempt=1,
+            )
+        )
+    ])
+
+
+def _turn_end(running: TurnState) -> TurnTerminatedEvent:
+    return TurnTerminatedEvent(
+        turn=running.model_copy(
+            update={
+                "status": "terminated",
+                "completed_at": 2,
+                "termination": CompletedTermination(),
+            }
+        )
+    )

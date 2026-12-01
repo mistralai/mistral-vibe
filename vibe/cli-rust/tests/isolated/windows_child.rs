@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use crate::common::self_exec::self_command;
 use tempfile::TempDir;
 use vibe_rs::server::{ChildHandle, Client, Launch, SHUTDOWN_GRACE};
 use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -22,9 +23,7 @@ use windows_sys::Win32::System::Threading::{
 const DEADLINE: Duration = Duration::from_secs(10);
 
 fn helper_command(name: &str) -> Command {
-    let mut command = Command::new(std::env::current_exe().expect("test executable"));
-    command.args(["--ignored", "--exact", &test_name!(name), "--nocapture"]);
-    command
+    self_command(&test_name!(name))
 }
 
 fn mark_ready(name: &str) {

@@ -1,19 +1,24 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import aclosing
+from functools import partial
 from html import escape
+from http import HTTPStatus
 import json
 import re
 from typing import Any, cast
 
 import httpx2
-from mistralai.client import Mistral
+from mistralai.client import Mistral, models
+from mistralai.client.errors import ResponseValidationError
 from mistralai.client.models.chatcompletionstreamrequest import (
     ChatCompletionStreamRequestMessageTypedDict,
 )
 from mistralai.client.models.completionevent import CompletionEvent
 from mistralai.client.utils.retries import BackoffStrategy, RetryConfig
+from pydantic import TypeAdapter
 
 from mistralai_vibe_local_harness.protocol import (
     JsonObject,
@@ -43,7 +48,9 @@ from mistralai_vibe_local_harness.vibe._credentials import ProviderCredentialSna
 from mistralai_vibe_local_harness.vibe._http_transport import (
     env_proxy_transport,
     keepalive_socket_options,
+    proxy_settings,
 )
+from mistralai_vibe_local_harness.vibe._request_size import costly_to_build_for_the_sdk
 from mistralai_vibe_local_harness.vibe._runtime_config import (
     LocalModelRoute,
     LocalRuntimeAdapterConfig,
@@ -55,6 +62,7 @@ from mistralai_vibe_local_harness.vibe._ssl import build_ssl_context
 from mistralai_vibe_local_harness.vibe.adapters._correlation import correlation_hook
 from mistralai_vibe_local_harness.vibe.adapters._provider_failure import (
     IncompleteProviderStream,
+    ProviderStreamError,
     is_read_timeout,
     until_connection_lost,
 )
@@ -101,7 +109,7 @@ _NO_SDK_RETRIES = RetryConfig(
 
 async def execute_mistral_completion(
     messages: list[RustMessage],
-    tools: list[RustToolDefinition],
+    tools: Sequence[RustToolDefinition],
     config: LocalRuntimeAdapterConfig,
     credential: ProviderCredentialSnapshot,
     route: LocalModelRoute,
@@ -124,8 +132,10 @@ async def execute_mistral_completion(
     async with httpx2.AsyncClient(
         timeout=httpx2.Timeout(config.timeout_s, read=read_timeout_s),
         transport=env_proxy_transport(
+            proxies=proxy_settings(),
             verify=build_ssl_context(
-                use_system_trust_store=config.enable_system_trust_store
+                use_system_trust_store=config.enable_system_trust_store,
+                client_certificate=config.client_certificate,
             ),
             socket_options=keepalive_socket_options(),
         ),
@@ -147,12 +157,21 @@ async def execute_mistral_completion(
         replay_reasoning = takes_reasoning_input(
             WireFormat.MISTRAL, route.thinking, route.reasoning, route.request_thinking
         )
+        build = partial(
+            _sdk_inputs,
+            tuple(messages),
+            tuple(tools),
+            replay_reasoning=replay_reasoning,
+            stream=stream,
+        )
+        sdk_messages, sdk_tools = (
+            await asyncio.to_thread(build)
+            if costly_to_build_for_the_sdk(messages, len(tools))
+            else build()
+        )
         kwargs: dict[str, Any] = {
             "model": route.model,
-            "messages": _keep_recent_images([
-                _message_payload(message, replay_reasoning=replay_reasoning)
-                for message in messages
-            ]),
+            "messages": sdk_messages,
             "temperature": route.temperature,
         }
         if (thinking := route.reasoning_setting(WireFormat.MISTRAL)) is not None:
@@ -167,8 +186,8 @@ async def execute_mistral_completion(
             kwargs["metadata"] = dict(metadata)
         if headers := config.request_headers():
             kwargs["http_headers"] = headers
-        if tools:
-            kwargs["tools"] = [_tool_payload(tool) for tool in tools]
+        if sdk_tools:
+            kwargs["tools"] = sdk_tools
             kwargs["parallel_tool_calls"] = True
         log_completion_request(
             config.provider,
@@ -193,8 +212,13 @@ async def execute_mistral_completion(
                     async with await client.chat.stream_async(**kwargs) as events:
                         opened = True
                         provider_attempt.accept()
-                        async for event in events:
-                            yield event
+                        try:
+                            async for event in events:
+                                yield event
+                        except ResponseValidationError as error:
+                            if (stream_error := _stream_error_event(error)) is None:
+                                raise
+                            raise stream_error from error
 
                 async with aclosing(open_events()) as events:
                     return await _read_stream(
@@ -386,6 +410,32 @@ async def _read_stream(
             record=record,
         ),
         usage=_report_provider_usage(raw_usage, provider_attempt),
+    )
+
+
+def _stream_error_event(error: ResponseValidationError) -> ProviderStreamError | None:
+    """The `data: {"error": ...}` event the SDK failed to decode as a chunk, if any."""
+    try:
+        event = json.loads(error.body or "")
+    except ValueError:
+        return None
+    # The SDK decodes the whole server-sent event, so the chunk sits under `data`.
+    data = event.get("data") if isinstance(event, dict) else None
+    body = data.get("error") if isinstance(data, dict) else None
+    if body is None:
+        return None
+    if not isinstance(body, dict):
+        body = {"message": str(body)}
+    code = body.get("code") or body.get("type") or "unknown_error"
+    message = body.get("message") or "Unknown streaming error"
+    status = body.get("raw_status_code")
+    # The request was accepted, so without an error status a resampled reply can succeed.
+    if not isinstance(status, int) or status < HTTPStatus.BAD_REQUEST:
+        status = HTTPStatus.BAD_GATEWAY
+    return ProviderStreamError(
+        f"Mistral stream error ({code}): {message}",
+        status,
+        body=json.dumps({"error": body}),
     )
 
 
@@ -652,6 +702,40 @@ def _assistant_tool_call_payload(part: RustModelToolCallPart) -> dict[str, Any]:
             "arguments": tool_call_wire_arguments(part.arguments),
         },
     }
+
+
+# By whether the request streams: the type adapters building the SDK's models
+# for its messages and tools, which it would otherwise make on every call.
+# Made at import: about 20 to 40 ms, next to the ~570 ms this module's imports
+# take.
+_SDK_ADAPTERS: dict[bool, tuple[TypeAdapter[list[Any]], TypeAdapter[list[Any]]]] = {
+    stream: (TypeAdapter(list[message_type]), TypeAdapter(list[tool_type]))
+    for stream, (message_type, tool_type) in {
+        True: (
+            models.ChatCompletionStreamRequestMessage,
+            models.ChatCompletionStreamRequestTool,
+        ),
+        False: (models.ChatCompletionRequestMessage, models.ChatCompletionRequestTool),
+    }.items()
+}
+
+
+def _sdk_inputs(
+    messages: Sequence[RustMessage],
+    tools: Sequence[RustToolDefinition],
+    *,
+    replay_reasoning: bool,
+    stream: bool,
+) -> tuple[list[Any], list[Any]]:
+    message_adapter, tool_adapter = _SDK_ADAPTERS[stream]
+    payloads = _keep_recent_images([
+        _message_payload(message, replay_reasoning=replay_reasoning)
+        for message in messages
+    ])
+    return (
+        message_adapter.validate_python(payloads),
+        tool_adapter.validate_python([_tool_payload(tool) for tool in tools]),
+    )
 
 
 def _tool_payload(tool: RustToolDefinition) -> dict[str, Any]:

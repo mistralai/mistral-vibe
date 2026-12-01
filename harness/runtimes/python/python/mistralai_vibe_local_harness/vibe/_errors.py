@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 
@@ -18,11 +18,12 @@ class HarnessSessionError(RuntimeError):
 
 
 class HarnessSessionBusyError(HarnessSessionError):
-    def __init__(self, session_id: str) -> None:
+    def __init__(self, session_id: str, *, process_id: int | None = None) -> None:
+        details: dict[str, Any] = {"session_id": session_id}
+        if process_id is not None:
+            details["process_id"] = process_id
         super().__init__(
-            "session_busy",
-            f"Session is already open: {session_id}",
-            details={"session_id": session_id},
+            "session_busy", f"Session is already open: {session_id}", details=details
         )
 
 
@@ -142,6 +143,26 @@ class HarnessForkEntryNotFoundError(HarnessSessionError):
             "fork_entry_not_found",
             f"Cannot find user entry: {entry_id}",
             details={"entry_id": entry_id},
+        )
+
+
+class HarnessBackgroundProcessesRunningError(HarnessSessionError):
+    """A rewind or fork refused only because background processes still run.
+
+    Stopping them lets the same operation proceed, so the details name each one.
+    """
+
+    def __init__(self, message: str, processes: Sequence[tuple[str, str]]) -> None:
+        super().__init__(
+            "background_processes_running",
+            message,
+            details={
+                "reason": "background_processes_running",
+                "processes": [
+                    {"process_id": process_id, "command": command}
+                    for process_id, command in processes
+                ],
+            },
         )
 
 

@@ -63,10 +63,10 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Op
                     item.queue_item_id = Some(queue_item_id.clone());
                 }
             }
-            app.queue.items[index].images = images.clone();
+            app.queue.items[index].prompt.images = images.clone();
             app.queue.items[index].mentions = mentions;
             if app.queue.items[index].sent {
-                let text = app.queue.items[index].text.clone();
+                let text = app.queue.items[index].prompt.text.clone();
                 local::set_prompt(&mut app.view.transcript, &message_id, &text, &images);
             }
             if app.queue.take_started(&queue_item_id) {
@@ -128,7 +128,7 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Op
                             continue;
                         };
                         if app.queue.items[index].server_message_id == server_message_id
-                            && app.queue.items[index].text == text
+                            && app.queue.items[index].prompt.text == text
                         {
                             local::set_prompt(
                                 &mut app.view.transcript,
@@ -136,7 +136,7 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Op
                                 &text,
                                 &images,
                             );
-                            app.queue.items[index].images = images;
+                            app.queue.items[index].prompt.images = images;
                             app.queue.items[index].mentions = mentions;
                             app.queue.items[index].mark_sent();
                         }
@@ -239,12 +239,12 @@ pub(super) fn consume_group(
         if !delivered.contains(&item.message_id) {
             app.view.transcript.remove(&item.message_id);
         }
-        prompts.push((item.text, item.images));
+        prompts.push(item.prompt);
     }
     retire_group(app, server_message_id);
     local::promote_prompts(&mut app.view.transcript, &delivered);
-    for (text, images) in prompts {
-        requests::enqueue_prompt_with_images(app, client, text, images);
+    for prompt in prompts {
+        requests::enqueue_prompt(app, client, prompt);
     }
 }
 
@@ -260,7 +260,9 @@ pub(super) fn retire_group(app: &mut App, server_message_id: &str) {
         .position(|item| item.server_message_id == server_message_id && item.sent)
     {
         let item = drop_item(app, index);
-        crate::telemetry::at_mention_inserted(app, item.mentions.as_ref(), &item.message_id);
+        let plugins = item.prompt.plugins.len();
+        let mentions = crate::telemetry::with_plugin_mentions(item.mentions.as_ref(), plugins);
+        crate::telemetry::at_mention_inserted(app, mentions.as_ref(), &item.message_id);
         message_ids.push(item.message_id);
     }
     local::promote_prompts(&mut app.view.transcript, &message_ids);

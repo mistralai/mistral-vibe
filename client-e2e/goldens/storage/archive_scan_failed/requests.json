@@ -96,6 +96,7 @@
     "measured_freed_bucket": null,
     "refused_bucket": "1\u201310",
     "selected_bucket": "1\u201310",
+    "source": "review",
     "status": "success",
     "suggested_bucket": "1\u201310",
     "surface": "cli"

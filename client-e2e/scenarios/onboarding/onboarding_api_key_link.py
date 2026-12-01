@@ -12,14 +12,14 @@ request_methods = {"setup/status"}
 # row under the card is always reserved, so the panel sits one row higher).
 _CLICK_PROVIDER_LINK = "\x1b[<0;30;18M\x1b[<0;30;18m"
 
-# The terminal can open each link itself; the panel clips the second label, not its target.
+# The terminal can open each link itself across the full painted URL width.
 screen_hyperlinks = (
     (
         "https://chat.mistral.ai/code/extensions?focus=key",
         "https://chat.mistral.ai/code/extensions?focus=key",
     ),
     (
-        "https://github.com/mistralai/mistral-vibe?tab=readme-ov-file#configu",
+        "https://github.com/mistralai/mistral-vibe?tab=readme-ov-file#configuration",
         "https://github.com/mistralai/mistral-vibe?tab=readme-ov-file#configuration",
     ),
 )

@@ -2,10 +2,10 @@
 
 use ratatui::layout::Rect;
 use ratatui::style::Style;
-use ratatui::widgets::{Block, Borders, Clear};
 use ratatui::Frame;
 
-use super::{scrollbar, theme};
+use super::theme::{self, on_bg};
+use super::{popup_box, runs, scrollbar};
 use crate::app::App;
 use crate::selection::{Fold, Folds};
 
@@ -62,49 +62,18 @@ pub(super) fn draw_box(
     if area.height < 3 {
         return;
     }
-    f.render_widget(Clear, area);
-    f.buffer_mut()
-        .set_style(area, Style::default().bg(theme::background()));
-    let border = theme::border_style().bg(theme::background());
-    f.render_widget(
-        Block::default().borders(Borders::ALL).border_style(border),
-        area,
-    );
-
+    popup_box::frame(f, area, on_bg::border());
     let x = area.x + 2;
-    let width = area.width.saturating_sub(4) as usize;
+    let width = area.width.saturating_sub(4);
     let visible = area.height.saturating_sub(2);
-    for (screen_row, row) in rows
-        .iter()
-        .skip(scroll as usize)
-        .take(visible as usize)
-        .enumerate()
-    {
+    let shown = rows.iter().skip(scroll as usize).take(visible as usize);
+    for (screen_row, row) in shown.enumerate() {
         let y = area.y + 1 + screen_row as u16;
-        if super::list_cursor::is_bar(row) {
-            let bar = Rect::new(x, y, width as u16, 1);
-            f.buffer_mut().set_style(bar, super::list_cursor::style());
-        }
-        let mut cx = x;
-        for (text, style) in row {
-            let room = width.saturating_sub((cx - x) as usize);
-            let style = match style.bg {
-                Some(_) => *style,
-                None => style.bg(theme::background()),
-            };
-            (cx, _) = f.buffer_mut().set_stringn(cx, y, text, room, style);
-        }
+        runs::draw_row(f, Rect::new(x, y, width, 1), row, theme::background());
     }
-    if total > visible {
-        let bar = Rect::new(area.right().saturating_sub(2), area.y + 1, 1, visible);
-        scrollbar::draw(
-            app,
-            f,
-            crate::mouse::MouseTarget::Question,
-            bar,
-            total,
-            visible,
-            scroll,
-        );
-    }
+    let window = Rect::new(x, area.y + 1, width, visible);
+    let target = crate::mouse::MouseTarget::Question;
+    let (total, scroll) = (usize::from(total), usize::from(scroll));
+    let x = area.right().saturating_sub(2);
+    scrollbar::column(app, f, target, x, window, total, scroll);
 }

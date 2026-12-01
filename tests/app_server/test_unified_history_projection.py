@@ -10,6 +10,7 @@ import pytest
 from mistralai_vibe_local_harness.vibe._session_api_entries import convert_history_entry
 from mistralai_vibe_local_harness.vibe._session_api_state import HistoryIndex
 from vibe.app_server._session_api_projection import ApiHistoryProjection
+from vibe.app_server._session_projection import HistoryProjections
 from vibe.app_server._unified_history_projection import project_raw_history_entry
 from vibe.app_server.models import (
     CompletedEffectState,
@@ -133,3 +134,36 @@ def test_a_session_api_client_gets_the_content_text_as_output_text(
     wire = entry.model_dump(mode="json", by_alias=True)["state"]
     assert wire["status"] == state["status"]
     assert wire["outputText"] == OUTPUT
+
+
+def _agent_result(entry_id: str, outcome: str) -> dict[str, Any]:
+    return {
+        "type": "agent_result",
+        "id": entry_id,
+        "sessionId": "session-1",
+        "turnId": None,
+        "createdAt": 1,
+        "updatedAt": 1,
+        "generationStatus": "completed",
+        "relatedEntryId": None,
+        "agentPath": "/root/qa",
+        "childSessionId": "child-0123",
+        "outcome": outcome,
+        "message": "boom",
+        "output": None,
+    }
+
+
+def test_a_subagent_result_with_an_outcome_added_later_does_not_fail_the_read() -> None:
+    """*Prepare*: A raw history holding a known subagent failure, then a result
+        whose outcome this build does not know.
+    *Do*: Project the history as a session read does.
+    *Assert*: The failure shows and the unknown result shows nothing.
+    """
+    history = HistoryProjections().project(
+        [_agent_result("result-1", "failed"), _agent_result("result-2", "paused")], ()
+    )
+
+    assert [(entry.type, entry.id) for entry in history] == [
+        ("agent_result", "result-1")
+    ]

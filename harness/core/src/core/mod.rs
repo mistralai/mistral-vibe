@@ -35,7 +35,7 @@ pub(crate) use checkpoint::Checkpoint;
 #[allow(unused_imports)]
 pub(crate) use checkpoint::decode_checkpoint;
 pub(crate) use config::HarnessConfig;
-pub(crate) use conversation::{ConversationSeed, SpawnContext};
+pub(crate) use conversation::{ConversationCut, ConversationSeed, SpawnContext};
 pub(crate) use error::RestoreError;
 #[cfg(feature = "python-binding")]
 pub(crate) use features::file_system::{BashTimeout, BashTimeoutSettings, restored_bash_call};
@@ -57,23 +57,23 @@ pub(crate) use features::tool_discovery::run_benchmark as run_tool_discovery_ben
 pub(crate) use testing::{
     AcceptedToolResult, Action, ActionAbandonedCause, ActivePhase, ActiveTurn,
     AgentCompletionAcceptance, AssistantPart, AssistantRole, AssistantSemanticPart,
-    BackgroundProcessMode, CandidateDiscardCause, CandidateMessage, CommandEnvironment,
-    CommandState, CompactionBudget, CompactionPolicy, CompactionTrigger, CompletionActionKind,
-    CompletionCandidate, CompletionFinishReason, CompletionHookOutput, CompletionPurpose,
-    CompletionResult, CompletionResultPart, CompletionResultSemanticPart, ContextSettings,
-    ExternalCallStage, ExternalTool, ExternalToolCall, HarnessConfigurationChange, HarnessSettings,
-    HookBinding, HookCall, HookPoint, HookResult, HookSelector, HookToolCall, HookToolKey,
-    HookToolTarget, ImageCostRule, ImageDeliveryMode, ImageDeliverySettings, InputModality,
-    ModelFacts, ModelInputUpdate, ModelMessageUpdate, ModelToolCatalogUpdate, Notification,
-    NotificationLevel, NotificationSource, PendingActionInspection, PendingCompletionPurpose,
-    PendingLifecycleHook, PreAgentTurnOutput, PreToolCallOutput, ProcessTerminalStatus,
-    ProgramExecution, ProgrammaticToolSettings, ProtocolError, ProvidedToolCall,
-    ProvidedToolDefinition, ProvidedToolExposure, ReasoningContent, RuntimeBuiltinToolCall,
-    RuntimeBuiltinToolName, SessionStatus, SkillDefinition, StateInspection, StoredMessageSource,
-    StructuredContent, SubagentMode, TokenUsage, ToolArguments, ToolBatch, ToolCall, ToolContext,
-    ToolDefinition, ToolExecution, ToolExecutionState, ToolGroupDefinition, ToolGroupMetadata,
-    ToolOrigin, ToolOutcome, ToolResult, ToolSettings, ToolTarget, Turn, TurnOutcome, TurnSettings,
-    UserMessageMode,
+    BackgroundProcessMode, BashDescriptions, CandidateDiscardCause, CandidateMessage,
+    CommandEnvironment, CommandState, CompactionBudget, CompactionPolicy, CompactionTrigger,
+    CompletionActionKind, CompletionCandidate, CompletionFinishReason, CompletionHookOutput,
+    CompletionPurpose, CompletionResult, CompletionResultPart, CompletionResultSemanticPart,
+    ContextSettings, ExternalCallStage, ExternalTool, ExternalToolCall, HarnessConfigurationChange,
+    HarnessSettings, HookBinding, HookCall, HookPoint, HookResult, HookSelector, HookToolCall,
+    HookToolKey, HookToolTarget, ImageCostRule, ImageDeliveryMode, ImageDeliverySettings,
+    InputModality, ModelFacts, ModelInputUpdate, ModelMessageUpdate, ModelToolCatalogUpdate,
+    Notification, NotificationLevel, NotificationSource, PendingActionInspection,
+    PendingCompletionPurpose, PendingLifecycleHook, PreAgentTurnOutput, PreToolCallOutput,
+    ProcessTerminalStatus, ProgramExecution, ProgrammaticToolSettings, ProtocolError,
+    ProvidedToolCall, ProvidedToolDefinition, ProvidedToolExposure, ReasoningContent,
+    RuntimeBuiltinToolCall, RuntimeBuiltinToolName, SessionStatus, SkillDefinition,
+    StateInspection, StoredMessageSource, StructuredContent, SubagentMode, TokenUsage,
+    ToolArguments, ToolBatch, ToolCall, ToolContext, ToolDefinition, ToolExecution,
+    ToolExecutionState, ToolGroupDefinition, ToolGroupMetadata, ToolOrigin, ToolOutcome,
+    ToolResult, ToolSettings, ToolTarget, Turn, TurnOutcome, TurnSettings, UserMessageMode,
 };
 
 use std::sync::Arc;
@@ -81,6 +81,7 @@ use std::sync::Arc;
 use crate::core::compiled_config::CompiledConfig;
 use crate::core::config::HarnessConfigUpdate;
 use crate::core::error::CoreError;
+use crate::core::features::catalogs::CatalogPlacement;
 use crate::core::features::compaction::{
     CompactionLimits, EstimateCorrection, RequestMeasurements, corrected_request_tokens,
     next_turn_compaction_unfit,
@@ -89,7 +90,7 @@ use crate::core::features::instructions;
 use crate::core::features::subagents;
 use crate::core::model_context::ModelContext;
 use crate::core::pending_input::PendingInput;
-use crate::core::prompt::{build_system_prompt, configuration_update_changes_system_prompt};
+use crate::core::prompt::{configuration_update_changes_system_prompt, generated_system_prompt};
 use crate::core::router::reduce;
 use crate::core::state::{HarnessState, TurnState};
 use crate::core::step_protocol::DeterminismContext;
@@ -175,6 +176,8 @@ pub(crate) fn initial_state_with_history(
         estimate_correction: EstimateCorrection::NONE,
         exact_request_tokens: None,
         rebuilt_since_reply: false,
+        committed_token_usage: None,
+        turn_token_usage: None,
         turn: TurnState::Idle,
         last_finished_turn_id: None,
         pending_input: PendingInput::default(),
@@ -191,7 +194,7 @@ pub(crate) fn import_initial_history(
         return Ok(Vec::new());
     }
     let mut messages = vec![StoredMessage::generated_system(Message::system_text(
-        build_system_prompt(config, tool_group_inventory_prompt_section),
+        generated_system_prompt(config, tool_group_inventory_prompt_section),
     ))];
     for message in initial_history {
         message.validate()?;
@@ -213,22 +216,28 @@ pub(crate) fn reconfigure_in_place(
     let rebuild_system_prompt = rebuild_system_prompt
         || state.resolved_tools().tool_group_inventory_prompt_section()
             != next.resolved_tools().tool_group_inventory_prompt_section();
-    let patched_messages = if rebuild_system_prompt && !state.context.is_empty() {
-        // Rewriting the system prompt in place invalidates the provider KV cache for
-        // the whole history. A skill catalog change takes this path because the
-        // catalog lives in the system prompt. It stops once catalog changes are
-        // delivered as appended context with a KV-cache-friendly context upsert.
-        let system_prompt = build_system_prompt(
-            next.config(),
-            next.resolved_tools().tool_group_inventory_prompt_section(),
-        );
-        Some(patched_system_prompt(
-            state.context.messages(),
-            system_prompt,
-        )?)
-    } else {
-        None
-    };
+    // Rewriting the system prompt in place invalidates the provider KV cache for
+    // the whole history. A catalog change takes this path when the catalogs live
+    // in the system prompt. When the catalogs are instructions
+    // (`CatalogPlacement::Instructions`), the system prompt is rewritten only
+    // when its own text changes; a catalog change is appended as instructions
+    // before the next Turn, context command or compaction.
+    let system_prompt = generated_system_prompt(
+        next.config(),
+        next.resolved_tools().tool_group_inventory_prompt_section(),
+    );
+    let keeps_system_prompt = next.config().settings.context.catalogs
+        == CatalogPlacement::Instructions
+        && system_prompt == state.generated_system_prompt();
+    let patched_messages =
+        if rebuild_system_prompt && !state.context.is_empty() && !keeps_system_prompt {
+            Some(patched_system_prompt(
+                state.context.messages(),
+                system_prompt,
+            )?)
+        } else {
+            None
+        };
     let measurements = carried_measurements(
         &state.config().settings.context,
         next.config(),
@@ -338,7 +347,7 @@ fn validate_compaction_window_switch(
     else {
         return Ok(());
     };
-    Err(CoreError::invalid_configuration(
+    Err(CoreError::context_does_not_fit(
         "settings.context.compaction_model_window",
         format!(
             "the Session's context cannot move to a compaction model with a {}-token \
@@ -347,6 +356,32 @@ fn validate_compaction_window_switch(
             unfit.error().message
         ),
     ))
+}
+
+/// Refuses a Session created from a seed it could not carry, by the rules a
+/// model switch applies. With a separate compaction model, the agent model's
+/// check already plans the compaction under that model's window; a seed whose
+/// compaction would fit on the agent model is refused naming the compaction
+/// model's window, since that window is what does not fit. A seed that fits
+/// neither keeps the agent model's `model_facts` refusal.
+pub(crate) fn validate_seeded_create(
+    config: &HarnessConfig,
+    resolved_tools: &ResolvedTools,
+    messages: &[StoredMessage],
+    measurements: RequestMeasurements,
+) -> Result<(), CoreError> {
+    let Err(refused) = validate_model_switch(config, resolved_tools, messages, measurements) else {
+        return Ok(());
+    };
+    if config.settings.context.compaction_model_window.is_none() {
+        return Err(refused);
+    }
+    let mut on_agent_model = config.clone();
+    on_agent_model.settings.context.compaction_model_window = None;
+    if validate_model_switch(&on_agent_model, resolved_tools, messages, measurements).is_err() {
+        return Err(refused);
+    }
+    validate_compaction_window_switch(config, resolved_tools, messages, measurements)
 }
 
 fn store_measurements(state: &mut HarnessState, measurements: RequestMeasurements) {
@@ -381,7 +416,7 @@ pub(crate) fn validate_model_switch(
         if tokens < facts.context_window {
             return Ok(());
         }
-        return Err(CoreError::invalid_configuration(
+        return Err(CoreError::context_does_not_fit(
             "settings.context.model_facts",
             format!(
                 "the Session's context cannot move to a model with a {}-token context window \
@@ -394,7 +429,7 @@ pub(crate) fn validate_model_switch(
     else {
         return Ok(());
     };
-    Err(CoreError::invalid_configuration(
+    Err(CoreError::context_does_not_fit(
         "settings.context.model_facts",
         format!(
             "the Session's context cannot move to a model with a {}-token context window \
@@ -440,6 +475,7 @@ fn patched_system_prompt(
 
 fn tool_catalog_source_changed(current: &HarnessConfig, next: &HarnessConfig) -> bool {
     current.settings.tools.command_environment != next.settings.tools.command_environment
+        || current.settings.tools.bash != next.settings.tools.bash
         || current
             .settings
             .prompts
@@ -782,6 +818,44 @@ mod tests {
         assert_eq!(
             error.detail(),
             "settings.tools.subagents cannot be reconfigured after session creation"
+        );
+    }
+
+    /// *Prepare*: A started Session whose children do not wake it while it is idle.
+    /// *Do*: Reconfigure it under a tree policy whose children wake the idle parent.
+    /// *Assert*: The change is accepted, and the system message now tells the model so.
+    #[test]
+    fn reconfigure_adopts_the_tree_policy_for_children_waking_the_parent() {
+        // Prepare
+        let state = started();
+        let mut settings = state.config().settings.clone();
+        settings.tools.subagents = serde_json::from_value(json!({
+            "mode": "enabled",
+            "children_wake_idle_parent": true,
+        }))
+        .unwrap();
+
+        // Do
+        let state = reconfigure(
+            state,
+            HarnessConfigUpdate {
+                settings: Some(settings),
+                ..HarnessConfigUpdate::default()
+            },
+        )
+        .unwrap();
+
+        // Assert
+        let system = message_text(&state.context.messages()[0]);
+        assert!(
+            system.contains(
+                &state
+                    .config()
+                    .settings
+                    .prompts
+                    .agent_tools
+                    .results_wake_guidance
+            )
         );
     }
 

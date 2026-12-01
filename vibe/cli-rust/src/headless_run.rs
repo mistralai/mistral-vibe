@@ -18,18 +18,6 @@ pub const STOP_GRACE_SECONDS: f64 = 10.0;
 /// turn and the subagents may not use it, so the report can still read them.
 pub const REPORT_GRACE_SECONDS: f64 = 3.0;
 
-/// Raised when SIGTERM arrives before the run is listening for it.
-#[derive(Debug)]
-pub struct RunTerminated;
-
-impl std::fmt::Display for RunTerminated {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Run terminated by SIGTERM")
-    }
-}
-
-impl std::error::Error for RunTerminated {}
-
 /// Requests to stop a headless run early: signals, deadlines, turn limits, and aborts.
 pub struct StopRequests {
     limits: RunLimits,

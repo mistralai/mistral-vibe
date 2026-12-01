@@ -18,5 +18,7 @@ mod rejected;
 mod requests;
 mod standalone;
 mod support;
+mod turn_labels;
+mod usage;
 
 use support::*;

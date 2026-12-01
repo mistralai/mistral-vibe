@@ -23,4 +23,4 @@ timeline: Timeline = [
 ]
 
 # The pin shows the prompt alone above the steer it no longer covers.
-screen_rows = {0: "> fix it", 1: "─" * 119, 3: "↳ also check the docs"}
+screen_rows = {0: "> fix it", 1: "─" * 118, 3: "↳ also check the docs"}

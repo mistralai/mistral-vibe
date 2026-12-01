@@ -36,10 +36,10 @@ fn restores_images_from_a_server_queue_snapshot() {
     message_queue::sync(&mut app, &queued_turn());
 
     assert_eq!(app.queue.items.len(), 1);
-    assert_eq!(app.queue.items[0].images.len(), 1);
-    assert_eq!(app.queue.items[0].images[0].alias, "diagram.png");
+    assert_eq!(app.queue.items[0].prompt.images.len(), 1);
+    assert_eq!(app.queue.items[0].prompt.images[0].alias, "diagram.png");
     assert!(matches!(
-        app.queue.items[0].images[0].source,
+        app.queue.items[0].prompt.images[0].source,
         ImageSource::File { .. }
     ));
 }
@@ -59,16 +59,16 @@ fn snapshot_adopts_the_matching_in_flight_prompt_without_duplication() {
 
     assert_eq!(app.queue.items.len(), 1);
     assert_eq!(app.queue.items[0].queue_item_id.as_deref(), Some("queue-1"));
-    assert_eq!(app.queue.items[0].text, "inspect");
-    assert_eq!(app.queue.items[0].images.len(), 1);
+    assert_eq!(app.queue.items[0].prompt.text, "inspect");
+    assert_eq!(app.queue.items[0].prompt.images.len(), 1);
 }
 
 #[test]
 fn accepted_replacement_commits_the_new_text_and_images() {
     let mut app = App::default();
     message_queue::sync(&mut app, &queued_turn());
-    let images = app.queue.items[0].images.clone();
-    app.queue.items[0].text = "inspect closely".to_owned();
+    let images = app.queue.items[0].prompt.images.clone();
+    app.queue.items[0].prompt.text = "inspect closely".to_owned();
     app.queue.items[0].sent = false;
     app.queue.items[0].replacing = true;
 
@@ -89,8 +89,8 @@ fn accepted_replacement_commits_the_new_text_and_images() {
         },
     );
 
-    assert_eq!(app.queue.items[0].text, "inspect closely");
-    assert_eq!(app.queue.items[0].images.len(), 1);
+    assert_eq!(app.queue.items[0].prompt.text, "inspect closely");
+    assert_eq!(app.queue.items[0].prompt.images.len(), 1);
     assert!(!app.queue.items[0].replacing);
 }
 
@@ -147,8 +147,8 @@ fn merged_replacement_restores_images_to_their_visible_prompts() {
         },
     );
 
-    assert_eq!(app.queue.items[0].images[0].alias, "/tmp/first.png");
-    assert_eq!(app.queue.items[1].images[0].alias, "/tmp/second.png");
+    assert_eq!(app.queue.items[0].prompt.images[0].alias, "/tmp/first.png");
+    assert_eq!(app.queue.items[1].prompt.images[0].alias, "/tmp/second.png");
     assert!(app.queue.items.iter().all(|item| item.sent));
     assert!(app.queue.items.iter().all(|item| !item.replacing));
 }
@@ -194,7 +194,7 @@ fn a_failed_replacement_allows_the_prompt_to_be_edited_again() {
 fn editing_does_not_duplicate_an_existing_image_mention() {
     let mut app = App::default();
     message_queue::sync(&mut app, &queued_turn());
-    app.queue.items[0].text = "@diagram.png inspect".to_owned();
+    app.queue.items[0].prompt.text = "@diagram.png inspect".to_owned();
     app.queue.selected = Some("message-1".to_owned());
 
     message_queue::edit_selected(&mut app);

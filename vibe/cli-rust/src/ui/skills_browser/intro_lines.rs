@@ -8,7 +8,7 @@ use crate::skills_browser::pins::listed;
 use crate::skills_browser::State;
 use crate::ui::list_cursor;
 use crate::ui::theme;
-use crate::ui::visual_lines::{merge, text, wrap_indented, Sc, VisualLine};
+use crate::ui::visual_lines::{text, wrap_indented, Sc, VisualLine};
 
 /// The description's lines; a longer one ends in `…`.
 pub(super) const TEXT_LINES: usize = 2;
@@ -22,7 +22,10 @@ pub(super) fn lay_out(state: &State, width: usize) -> Vec<VisualLine> {
     };
     lines.truncate(TEXT_LINES);
     lines.resize(TEXT_LINES, Vec::new());
-    let mut out: Vec<VisualLine> = lines.into_iter().map(|chars| line(&chars)).collect();
+    let mut out: Vec<VisualLine> = lines
+        .into_iter()
+        .map(|chars| VisualLine::plain(&chars))
+        .collect();
     out.push(rule("", width));
     out
 }
@@ -64,20 +67,12 @@ fn columns(chars: &[Sc]) -> usize {
 
 /// A rule across `width`, `label` near its start when there is one, all in the box border's color so it stays behind the text.
 pub(super) fn rule(label: &str, width: usize) -> VisualLine {
-    let style = theme::border_style().bg(theme::background());
+    let style = theme::on_bg::border();
     let mut chars = Vec::new();
     if !label.is_empty() {
         chars.extend(text(&format!("── {label} "), style));
     }
     let fill = width.saturating_sub(columns(&chars));
     chars.extend(text(&"─".repeat(fill), style));
-    line(&chars)
-}
-
-fn line(chars: &[Sc]) -> VisualLine {
-    VisualLine {
-        option: None,
-        highlighted: false,
-        spans: merge(chars),
-    }
+    VisualLine::plain(&chars)
 }

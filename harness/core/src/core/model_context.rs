@@ -1,8 +1,11 @@
 use crate::core::config::ImageDeliveryMode;
 use crate::core::error::CoreError;
-use crate::core::model_input_projection::project_model_input_messages;
+use crate::core::helpers::{
+    MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_SIDE_PX, NormalizedImage, normalize_image,
+};
+use crate::core::model_input_projection::{embedded_image, project_model_input_messages};
 use crate::core::step_protocol::ModelMessageUpdate;
-use crate::core::wire::content::ContentBlock;
+use crate::core::wire::content::{ContentBlock, ResourceContents};
 use crate::core::wire::message::{AssistantPart, Message, StoredMessage, StoredMessageSource};
 
 /// Gives every message except the generated system prompt a Turn group, numbered from zero.
@@ -58,6 +61,12 @@ enum ContextChange {
 #[derive(Clone, Debug)]
 pub(crate) struct ModelContext {
     messages: Vec<StoredMessage>,
+    /// The index of the running Turn's input message, whatever its source, or `None` when the
+    /// Turn has none or none is running.
+    turn_input: Option<usize>,
+    /// Count of trailing messages pushed via `push_before_next_turn` that wait for the next Turn
+    /// to start.
+    waiting_context: usize,
     revision: u64,
     replacement_revision: u64,
     change: ContextChange,
@@ -76,13 +85,27 @@ pub(crate) struct ModelContextCursor {
 }
 
 impl ModelContext {
+    /// Every message enters history through `new`, `push`, `extend`,
+    /// `push_initial_instructions` or `replace_messages`, which normalize its images: history never holds an
+    /// image a provider refuses. A history restored with a larger image, kept
+    /// before this rule, is replaced in the Runtime's model messages.
     pub(crate) fn new(mut messages: Vec<StoredMessage>) -> Self {
+        let mut normalized = false;
+        for message in &mut messages {
+            normalized |= normalize_images(message);
+        }
         assign_turn_indexes(&mut messages);
         Self {
             messages,
+            turn_input: None,
+            waiting_context: 0,
             revision: 0,
             replacement_revision: 0,
-            change: ContextChange::Clean,
+            change: if normalized {
+                ContextChange::Replace
+            } else {
+                ContextChange::Clean
+            },
         }
     }
 
@@ -91,14 +114,19 @@ impl ModelContext {
         Self::new(messages)
     }
 
-    pub(crate) fn push(&mut self, message: StoredMessage) {
+    pub(crate) fn push(&mut self, mut message: StoredMessage) {
+        normalize_images(&mut message);
         self.messages.push(message);
         self.mark_appended();
     }
 
     pub(crate) fn extend(&mut self, messages: impl IntoIterator<Item = StoredMessage>) {
         let previous_len = self.messages.len();
-        self.messages.extend(messages);
+        self.messages
+            .extend(messages.into_iter().map(|mut message| {
+                normalize_images(&mut message);
+                message
+            }));
         if self.messages.len() != previous_len {
             self.mark_appended();
         }
@@ -107,75 +135,118 @@ impl ModelContext {
     /// Adds a message to the latest Turn's group, or to Turn 0 before any Turn exists.
     pub(crate) fn push_in_current_turn(&mut self, mut message: StoredMessage) {
         message.turn_index = Some(self.current_turn_index());
+        message.turn_id = self.current_turn_label();
         self.push(message);
+        self.waiting_context = 0;
     }
 
     pub(crate) fn extend_current_turn(
         &mut self,
         messages: impl IntoIterator<Item = StoredMessage>,
     ) {
+        let previous_len = self.messages.len();
         let turn_index = Some(self.current_turn_index());
+        let turn_id = self.current_turn_label();
         self.extend(messages.into_iter().map(|mut message| {
             message.turn_index = turn_index;
+            message.turn_id.clone_from(&turn_id);
             message
         }));
+        if self.messages.len() != previous_len {
+            self.waiting_context = 0;
+        }
     }
 
     /// Replaces history with a compacted form that becomes Turn 0. A Turn in progress
-    /// continues in that group, and later Turns count up from it.
+    /// continues in that group, and later Turns count up from it. The group is unlabelled until
+    /// [`Self::label_compacted_turn`] names its Turn.
     pub(crate) fn replace_with_compacted(&mut self, mut messages: Vec<StoredMessage>) {
+        for message in &mut messages {
+            normalize_images(message);
+        }
         for message in messages
             .iter_mut()
             .filter(|message| !message.is_generated_system())
         {
             message.turn_index = Some(0);
+            message.turn_id = None;
         }
-        self.replace_messages(messages);
+        let turn_input = self.turn_input.and_then(|input| {
+            self.kept_input(input, &messages)
+                .or_else(|| self.carried_input(input, &messages))
+        });
+        self.replace_recording_input(messages, turn_input, 0);
     }
 
-    /// Replaces the input of the latest Turn, whose request the provider rejected, with an
-    /// injected context message holding `note`, so later Turns do not send the input again.
-    /// Returns whether it replaced a message.
-    ///
-    /// The input is the newest user message from the history in the Turn's group, before the
-    /// `delivered_steering` steering messages the Turn added after it: the Turn's own message,
-    /// or its copy after a compaction during the Turn. Everything else in the group stays,
-    /// such as steering, notifications, context messages and a compaction summary.
-    /// Nothing is replaced when the model already answered in the Turn: an assistant message
-    /// or a tool result follows the input.
-    ///
-    /// Replacing keeps the message count, which identities such as completion Action IDs
-    /// derive from, and keeps a context that holds only the system prompt from arising.
-    pub(crate) fn replace_rejected_turn_input(
-        &mut self,
-        delivered_steering: u32,
-        note: &str,
-    ) -> bool {
-        let Some(latest) = self.latest_turn_index() else {
-            return false;
-        };
-        let start = self
+    /// Labels every message with `turn_id`, the Turn running or last ended when a compaction
+    /// rebuilt the history into one group.
+    pub(crate) fn label_compacted_turn(&mut self, turn_id: Option<&str>) {
+        for message in self
             .messages
-            .iter()
-            .rposition(|message| message.turn_index != Some(latest))
-            .map_or(0, |index| index + 1);
-        let group = &self.messages[start..];
-        let Some(input) = group
+            .iter_mut()
+            .filter(|message| !message.is_generated_system())
+        {
+            message.turn_id = turn_id.map(str::to_owned);
+        }
+    }
+
+    /// Restores the running Turn's input message from a checkpoint.
+    pub(crate) fn restore_turn_input(&mut self, index: Option<usize>) -> Result<(), String> {
+        let is_input = |index: usize| {
+            self.messages.get(index).is_some_and(|message| {
+                !message.is_generated_system() && matches!(message.message, Message::User { .. })
+            })
+        };
+        if index.is_some_and(|index| !is_input(index)) {
+            return Err("turn input index must name a user or context message".to_string());
+        }
+        self.turn_input = index;
+        Ok(())
+    }
+
+    /// Where a checkpoint that does not record the running Turn's input finds it: the
+    /// historical user message with `delivered_steering` such messages after it in the latest
+    /// Turn's group, the Turn's own message, since the user's steering follows it. It cannot find
+    /// an input that a context input brought, which is injected.
+    pub(crate) fn legacy_turn_input(&self, delivered_steering: u32) -> Option<usize> {
+        let latest = self.latest_turn_index()?;
+        self.messages
             .iter()
             .enumerate()
             .rev()
-            .filter(|(_, message)| {
-                message.source == StoredMessageSource::History
-                    && matches!(message.message, Message::User { .. })
-            })
+            .take_while(|(_, message)| message.turn_index == Some(latest))
+            .filter(|(_, message)| is_history_user_message(message))
             .nth(usize::try_from(delivered_steering).unwrap_or(usize::MAX))
             .map(|(index, _)| index)
-        else {
+    }
+
+    pub(crate) fn turn_input(&self) -> Option<usize> {
+        self.turn_input
+    }
+
+    /// Forgets the input of the Turn that ended.
+    pub(crate) fn end_turn_input(&mut self) {
+        self.turn_input = None;
+    }
+
+    /// Replaces the input of the running Turn, whose request the provider rejected, with an
+    /// injected context message holding `note`, so later Turns do not send the input again.
+    /// Returns whether it replaced a message.
+    ///
+    /// The input is the message the Turn started with, whatever its source: a user's message
+    /// or the context a context input brought, or its copy after a compaction during the Turn.
+    /// Everything else stays, such as steering, notifications, context messages and a
+    /// compaction summary. Nothing is replaced when the Turn started without a message, or
+    /// when the model already answered in the Turn: an assistant message or a tool result
+    /// follows the input.
+    ///
+    /// Replacing keeps the message count, which identities such as completion Action IDs
+    /// derive from, and keeps a context that holds only the system prompt from arising.
+    pub(crate) fn replace_rejected_turn_input(&mut self, note: &str) -> bool {
+        let Some(input) = self.turn_input else {
             return false;
         };
-        // The Turn's own replies follow its input; replies before it, kept by a compaction,
-        // belong to earlier Turns.
-        let answered = group[input..].iter().any(|message| {
+        let answered = self.messages[input..].iter().any(|message| {
             matches!(
                 message.message,
                 Message::Assistant { .. } | Message::Tool { .. }
@@ -184,11 +255,68 @@ impl ModelContext {
         if answered {
             return false;
         }
-        let replaced = &mut self.messages[start + input];
+        let replaced = &mut self.messages[input];
         replaced.message = Message::context(vec![ContentBlock::text(note)]);
         replaced.source = StoredMessageSource::Injection;
+        self.turn_input = None;
         self.mark_replaced();
         true
+    }
+
+    /// Restores the count of trailing messages waiting for the next Turn from a checkpoint.
+    pub(crate) fn restore_waiting_context(&mut self, count: usize) -> Result<(), String> {
+        if count == 0 {
+            self.waiting_context = 0;
+            return Ok(());
+        }
+        let Some(latest) = self.latest_turn_index() else {
+            return Err("waiting context requires messages in model context".to_string());
+        };
+        let Some(start) = self.messages.len().checked_sub(count) else {
+            return Err("waiting context count exceeds model context length".to_string());
+        };
+        let valid_tail = self.messages[start..].iter().all(|message| {
+            !message.is_generated_system()
+                && message.is_injected()
+                && message.turn_index == Some(latest)
+        });
+        let precedes_same_group = start > 0
+            && !self.messages[start - 1].is_generated_system()
+            && self.messages[start - 1].turn_index == Some(latest);
+        if !valid_tail || precedes_same_group {
+            return Err(
+                "waiting context must cover the entire latest injected turn group".to_string(),
+            );
+        }
+        self.waiting_context = count;
+        Ok(())
+    }
+
+    pub(crate) fn waiting_context_count(&self) -> usize {
+        self.waiting_context
+    }
+
+    /// Where a checkpoint that does not record waiting context infers it (only while idle,
+    /// compacting, or awaiting a pre-agent hook): the latest Turn group when every message in it
+    /// is injected.
+    pub(crate) fn legacy_waiting_context(&self) -> usize {
+        let Some(latest) = self.latest_turn_index() else {
+            return 0;
+        };
+        let mut count = 0;
+        for message in self
+            .messages
+            .iter()
+            .rev()
+            .filter(|message| !message.is_generated_system())
+            .take_while(|message| message.turn_index == Some(latest))
+        {
+            if !message.is_injected() {
+                return 0;
+            }
+            count += 1;
+        }
+        count
     }
 
     /// Adds context that arrives between Turns to the group of the Turn that follows it.
@@ -197,59 +325,125 @@ impl ModelContext {
         mut message: StoredMessage,
     ) -> Result<(), CoreError> {
         message.turn_index = Some(self.next_turn_index()?);
+        message.turn_id = None;
         self.push(message);
+        self.waiting_context += 1;
         Ok(())
     }
 
-    /// Starts the next Turn with the inputs retained while idle, then `message`. Context
-    /// messages waiting for this Turn move after the retained inputs, so that each stays
-    /// right before the message it came with.
-    pub(crate) fn extend_new_turn(
-        &mut self,
-        retained: Vec<StoredMessage>,
-        message: StoredMessage,
-    ) -> Result<(), CoreError> {
-        let index = self.next_turn_index()?;
+    /// Context messages added between Turns that wait for the next Turn.
+    pub(crate) fn has_context_waiting_for_next_turn(&self) -> bool {
+        self.waiting_context_start() < self.messages.len()
+    }
+
+    /// The content of each context message added between Turns that waits for the next Turn,
+    /// in order.
+    pub(crate) fn context_waiting_for_next_turn(&self) -> Vec<Vec<ContentBlock>> {
+        self.messages[self.waiting_context_start()..]
+            .iter()
+            .filter_map(|message| match &message.message {
+                Message::User { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Where the context messages waiting for the next Turn start: the end of the messages when
+    /// none waits.
+    fn waiting_context_start(&self) -> usize {
+        let floor = self.messages.len().saturating_sub(self.waiting_context);
         let mut waiting_from = self.messages.len();
-        while waiting_from > 0 {
+        while waiting_from > floor {
             let previous = &self.messages[waiting_from - 1];
-            let waiting_context = previous.turn_index == Some(index)
-                && matches!(previous.message, Message::User { context: true, .. });
-            if !waiting_context {
+            if !matches!(previous.message, Message::User { context: true, .. }) {
                 break;
             }
             waiting_from -= 1;
         }
+        waiting_from
+    }
+
+    /// Adds an instructions note right after the system prompt and the notes already there,
+    /// ahead of the history, when every note sits there; otherwise before the next Turn.
+    pub(crate) fn push_initial_instructions(
+        &mut self,
+        mut message: StoredMessage,
+    ) -> Result<(), CoreError> {
+        let start = usize::from(
+            self.messages
+                .first()
+                .is_some_and(StoredMessage::is_generated_system),
+        );
+        let end = start
+            + self.messages[start..]
+                .iter()
+                .take_while(|message| message.instructions.is_some())
+                .count();
+        let Some(next) = self.messages.get(end) else {
+            return self.push_before_next_turn(message);
+        };
+        if self.messages[end..]
+            .iter()
+            .any(|message| message.instructions.is_some())
+        {
+            return self.push_before_next_turn(message);
+        }
+        message.turn_index = next.turn_index;
+        message.turn_id.clone_from(&next.turn_id);
+        normalize_images(&mut message);
+        self.messages.insert(end, message);
+        self.mark_replaced();
+        Ok(())
+    }
+
+    /// Starts the Turn `turn_id` with the inputs retained while idle, then `message` (none for a
+    /// Turn whose input is what was retained or waits for it). Context
+    /// messages waiting for this Turn move after the retained inputs, so that each stays
+    /// right before the message it came with. The Turn's group, waiting context included,
+    /// takes its ID.
+    pub(crate) fn extend_new_turn(
+        &mut self,
+        turn_id: &str,
+        retained: Vec<StoredMessage>,
+        message: Option<StoredMessage>,
+    ) -> Result<(), CoreError> {
+        let has_message = message.is_some();
+        let index = self.next_turn_index()?;
+        let waiting_from = self.waiting_context_start();
         let reorders = waiting_from < self.messages.len() && !retained.is_empty();
         let waiting = self.messages.split_off(waiting_from);
         let messages = retained
             .into_iter()
             .chain(waiting)
-            .chain([message])
+            .chain(message)
             .map(|mut message| {
                 message.turn_index = Some(index);
                 message
             });
         self.extend(messages);
+        for message in self
+            .messages
+            .iter_mut()
+            .rev()
+            .filter(|message| !message.is_generated_system())
+            .take_while(|message| message.turn_index == Some(index))
+        {
+            message.turn_id = Some(turn_id.to_owned());
+        }
+        self.waiting_context = 0;
+        self.turn_input = has_message.then(|| self.messages.len() - 1);
         if reorders {
             self.mark_replaced();
         }
         Ok(())
     }
 
-    /// A group holding only injected context is still waiting for its Turn, which joins it.
+    /// A group holding context pushed between Turns is still waiting for its Turn, which joins it.
     fn next_turn_index(&self) -> Result<u64, CoreError> {
         let Some(latest) = self.latest_turn_index() else {
             return Ok(0);
         };
-        let waiting_for_turn = self
-            .messages
-            .iter()
-            .rev()
-            .filter(|message| !message.is_generated_system())
-            .take_while(|message| message.turn_index == Some(latest))
-            .all(StoredMessage::is_injected);
-        if waiting_for_turn {
+        if self.waiting_context > 0 {
             return Ok(latest);
         }
         latest
@@ -259,6 +453,23 @@ impl ModelContext {
 
     fn current_turn_index(&self) -> u64 {
         self.latest_turn_index().unwrap_or(0)
+    }
+
+    /// The label of the latest labelled group, skipping context that waits for its Turn.
+    pub(crate) fn latest_turn_label(&self) -> Option<&str> {
+        self.messages
+            .iter()
+            .rev()
+            .find_map(|message| message.turn_id.as_deref())
+    }
+
+    /// The Turn ID of the latest group, which all its messages share.
+    fn current_turn_label(&self) -> Option<String> {
+        self.messages
+            .iter()
+            .rev()
+            .find(|message| !message.is_generated_system())
+            .and_then(|message| message.turn_id.clone())
     }
 
     fn latest_turn_index(&self) -> Option<u64> {
@@ -350,9 +561,75 @@ impl ModelContext {
         self.replace_all(image_delivery)
     }
 
-    pub(crate) fn replace_messages(&mut self, messages: Vec<StoredMessage>) {
+    /// Replaces the messages. The running Turn's input keeps its place counted from the end,
+    /// as a compaction keeps the messages after the last reply; when no message equal to it
+    /// stands there, it was rewritten and no input is recorded any more.
+    pub(crate) fn replace_messages(&mut self, mut messages: Vec<StoredMessage>) {
+        for message in &mut messages {
+            normalize_images(message);
+        }
+        let turn_input = self
+            .turn_input
+            .and_then(|input| self.kept_input(input, &messages));
+        let waiting_context = self.kept_waiting_context(&messages);
+        self.replace_recording_input(messages, turn_input, waiting_context);
+    }
+
+    fn replace_recording_input(
+        &mut self,
+        messages: Vec<StoredMessage>,
+        turn_input: Option<usize>,
+        waiting_context: usize,
+    ) {
         self.messages = messages;
+        self.turn_input = turn_input;
+        self.waiting_context = waiting_context;
         self.mark_replaced();
+    }
+
+    fn kept_waiting_context(&self, messages: &[StoredMessage]) -> usize {
+        if self.waiting_context == 0 || messages.len() < self.waiting_context {
+            return 0;
+        }
+        let old_tail = &self.messages[self.messages.len() - self.waiting_context..];
+        let new_tail = &messages[messages.len() - self.waiting_context..];
+        if old_tail == new_tail {
+            self.waiting_context
+        } else {
+            0
+        }
+    }
+
+    /// Where `messages` keep the input at `input` after the last reply: at the same place
+    /// counted from the end, unchanged.
+    fn kept_input(&self, input: usize, messages: &[StoredMessage]) -> Option<usize> {
+        let from_end = self.messages.len() - input;
+        let moved = messages.len().checked_sub(from_end)?;
+        let (old, new) = (&self.messages[input], &messages[moved]);
+        (old.message == new.message && old.source == new.source).then_some(moved)
+    }
+
+    /// Where a compaction carried the input at `input` among the previous user messages it
+    /// keeps before its summary: a Turn not yet answered after any reply is summarized whole,
+    /// and the carry keeps the newest user messages from the history, the oldest one perhaps
+    /// cut. The input is the one with as many such messages after it as before the
+    /// compaction; none when the carry left it out, or when it was injected context, which
+    /// the carry never keeps.
+    fn carried_input(&self, input: usize, messages: &[StoredMessage]) -> Option<usize> {
+        if !is_history_user_message(&self.messages[input]) {
+            return None;
+        }
+        let after = self.messages[input + 1..]
+            .iter()
+            .filter(|message| is_history_user_message(message))
+            .count();
+        messages
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, message)| is_history_user_message(message))
+            .nth(after)
+            .map(|(index, _)| index)
     }
 
     pub(crate) fn mark_projection_replacement(&mut self) {
@@ -382,5 +659,149 @@ impl ModelContext {
         }
         self.change = ContextChange::Clean;
         Ok(())
+    }
+}
+
+fn is_history_user_message(message: &StoredMessage) -> bool {
+    message.source == StoredMessageSource::History
+        && matches!(message.message, Message::User { .. })
+}
+
+/// Normalizes each image `message` holds, an embedded image resource's
+/// included. Returns whether it changed one. Messages restored outside
+/// `ModelContext`, such as a compaction in progress, go through it too.
+pub(crate) fn normalize_images(message: &mut StoredMessage) -> bool {
+    let mut changed = false;
+    let mut normalize = |block: &mut ContentBlock| {
+        if let Some(normalized) = normalized_image_block(block) {
+            *block = normalized;
+            changed = true;
+        }
+    };
+    match &mut message.message {
+        Message::System { content }
+        | Message::User { content, .. }
+        | Message::Tool { content, .. } => content.iter_mut().for_each(&mut normalize),
+        Message::Assistant { content } => {
+            for part in content {
+                if let AssistantPart::Content(block) = part {
+                    normalize(block);
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// The block history keeps in place of an image block over the limits, if any.
+fn normalized_image_block(block: &ContentBlock) -> Option<ContentBlock> {
+    let (data, uri) = match block {
+        ContentBlock::Image(image) => (image.data.as_str(), None),
+        ContentBlock::Resource(resource) => {
+            let (uri, blob, _) = embedded_image(&resource.resource)?;
+            (blob, Some(uri))
+        }
+        _ => return None,
+    };
+    match normalize_image(data) {
+        NormalizedImage::Unchanged => None,
+        NormalizedImage::Replaced { data, mime_type } => {
+            let mut normalized = block.clone();
+            match &mut normalized {
+                ContentBlock::Image(image) => {
+                    image.data = data;
+                    image.mime_type = mime_type.to_string();
+                }
+                ContentBlock::Resource(resource) => {
+                    if let ResourceContents::BlobResourceContents {
+                        blob,
+                        mime_type: resource_mime_type,
+                        ..
+                    } = &mut resource.resource
+                    {
+                        *blob = data;
+                        *resource_mime_type = Some(mime_type.to_string());
+                    }
+                }
+                _ => {}
+            }
+            Some(normalized)
+        }
+        NormalizedImage::Omitted => {
+            let note = format!(
+                "[Image omitted: it could not be shrunk to {MAX_IMAGE_SIDE_PX} px and {} MB. Crop or convert it.]",
+                MAX_IMAGE_BASE64_BYTES / (1024 * 1024)
+            );
+            Some(ContentBlock::text(match uri {
+                Some(uri) => format!("{note} [resource: {uri}]"),
+                None => note,
+            }))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::wire::message::InstructionsNote;
+
+    fn note(key: &str) -> StoredMessage {
+        StoredMessage::instructions(InstructionsNote::Upsert { key: key.into() }, key.into())
+    }
+
+    fn keys(context: &ModelContext) -> Vec<Option<&str>> {
+        context
+            .messages()
+            .iter()
+            .map(|stored| stored.instructions.as_ref().map(InstructionsNote::key))
+            .collect()
+    }
+
+    /// *Prepare*: A context whose history holds a note after its first message.
+    /// *Do*: Add initial instructions.
+    /// *Assert*: The note goes after the history, not between the leading
+    /// messages: placing it earlier would move it before a note it follows.
+    #[test]
+    fn initial_instructions_after_a_note_in_the_history_go_last() {
+        // Prepare
+        let mut context = ModelContext::new(vec![
+            StoredMessage::generated_system(Message::system_text("system")),
+            StoredMessage::visible(Message::user_text("hello")),
+            note("first"),
+            StoredMessage::visible(Message::user_text("again")),
+        ]);
+
+        // Do
+        context
+            .push_initial_instructions(note("second"))
+            .expect("the note is added");
+
+        // Assert
+        assert_eq!(
+            keys(&context),
+            [None, None, Some("first"), None, Some("second")]
+        );
+        assert_eq!(context.messages()[4].turn_index, Some(2));
+    }
+
+    /// *Prepare*: A context with a system prompt, a leading note and history.
+    /// *Do*: Add initial instructions.
+    /// *Assert*: The note joins the leading notes, ahead of the history.
+    #[test]
+    fn initial_instructions_join_the_leading_notes() {
+        // Prepare
+        let mut context = ModelContext::new(vec![
+            StoredMessage::generated_system(Message::system_text("system")),
+            note("first"),
+            StoredMessage::visible(Message::user_text("hello")),
+        ]);
+
+        // Do
+        context
+            .push_initial_instructions(note("second"))
+            .expect("the note is added");
+
+        // Assert
+        assert_eq!(keys(&context), [None, Some("first"), Some("second"), None]);
     }
 }

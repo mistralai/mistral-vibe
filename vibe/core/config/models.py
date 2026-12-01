@@ -53,6 +53,7 @@ class MissingAPIKeyError(RuntimeError):
         super().__init__(message)
         self.env_key = env_key
         self.provider_name = provider_name
+        self.keyring_error = keyring_error
 
 
 class ProjectContextConfig(BaseSettings):
@@ -75,6 +76,7 @@ class UtilityFeature(StrEnum):
 
     TITLE = "title"
     SMART_APPROVE = "smart_approve"
+    PROMPT_SUGGESTION = "prompt_suggestion"
 
 
 # The ``[utility_models]`` value that selects the session's active model.
@@ -88,6 +90,7 @@ class UtilityModelsConfig(BaseSettings):
 
     title: str = ""
     smart_approve: str = ""
+    prompt_suggestion: str = ""
 
     def alias_for(self, feature: UtilityFeature) -> str:
         match feature:
@@ -95,6 +98,8 @@ class UtilityModelsConfig(BaseSettings):
                 return self.title.strip()
             case UtilityFeature.SMART_APPROVE:
                 return self.smart_approve.strip()
+            case UtilityFeature.PROMPT_SUGGESTION:
+                return self.prompt_suggestion.strip()
 
     def configured(self) -> list[tuple[UtilityFeature, str]]:
         """Features with a non-empty override."""
@@ -172,6 +177,13 @@ class ProviderConfig(BaseModel):
     project_id: str = ""
     region: str = ""
     extra_headers: dict[str, str] = Field(default_factory=dict)
+    # A command, as an argument list run without a shell, that prints the
+    # provider's credential on stdout: a bearer token on its own line, or AWS
+    # ``credential_process`` JSON for ``bedrock-anthropic``, which signs. When
+    # set, it replaces ``api_key_env_var``. Vibe runs it again when the
+    # provider refuses the credential it printed, so a short-lived token is
+    # refreshed without a restart. Vibe never obtains the credential itself.
+    credential_command: list[str] = Field(default_factory=list)
 
     def _is_legacy_mistral_provider_without_backend(self) -> bool:
         return (
@@ -225,6 +237,32 @@ class ProviderConfig(BaseModel):
         The Mistral backend ignores ``api_style``, so the backend decides first.
         """
         return self.backend != Backend.MISTRAL and self.api_style == "vertex-anthropic"
+
+    @property
+    def uses_mistral_connection(self) -> bool:
+        """Whether model calls carry the Mistral connection's credential: a
+        sign-in, or the API key. A credential command replaces both.
+        """
+        return (
+            self.backend == Backend.MISTRAL
+            and not self.uses_vertex
+            and not self.uses_credential_command
+        )
+
+    @property
+    def uses_bedrock(self) -> bool:
+        """Whether this provider is Claude on Amazon Bedrock, whose requests
+        are signed with AWS credentials or carry a Bedrock API key.
+        """
+        return self.backend != Backend.MISTRAL and self.api_style == "bedrock-anthropic"
+
+    @property
+    def uses_credential_command(self) -> bool:
+        """Whether this provider's credential comes from ``credential_command``.
+
+        Vertex mints its own Google token and ignores the command.
+        """
+        return bool(self.credential_command) and not self.uses_vertex
 
 
 class TranscribeClient(StrEnum):
@@ -708,7 +746,7 @@ def normalize_model_configs(value: Any) -> Any:
 def serialize_model_configs(value: Any) -> Any:
     """Write the internal model map back as legacy [[models]] TOML entries.
 
-    None-valued fields are dropped: TOML has no null and tomli_w rejects it.
+    None-valued fields are dropped: TOML has no null and the writer rejects it.
     """
     normalized = normalize_model_configs(value)
     if not isinstance(normalized, Mapping):

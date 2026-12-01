@@ -37,7 +37,7 @@ from vibe.utils import VIBE_WARNING_TAG
 
 @pytest.fixture()
 def _trusted_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+    monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: True)
     monkeypatch.setattr(
         trusted_folders_manager, "find_trust_root", lambda path: path.resolve()
     )
@@ -185,7 +185,7 @@ async def test_untrusted_cwd_does_not_inject_despite_production_roots(
     (outside / "file.py").write_text("hello", encoding="utf-8")
 
     # Untrusted project layer: the cwd contributes no project root.
-    monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: False)
+    monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _, **__: False)
     handler = agents_md_hook(
         HarnessFilesManager(sources=("user", "project"), cwd=tmp_path)
     )
@@ -219,7 +219,7 @@ async def test_an_entered_worktree_injects_no_agents_md(
     (worktree / "sub" / "file.py").write_text("hello", encoding="utf-8")
     checkout = (tmp_path / "repo").resolve()
     monkeypatch.setattr(
-        trusted_folders_manager, "is_trusted", lambda path: path == checkout
+        trusted_folders_manager, "is_trusted", lambda path, **__: path == checkout
     )
     handler = agents_md_hook(
         HarnessFilesManager(sources=("user", "project"), cwd=checkout)
@@ -284,3 +284,29 @@ def test_merge_takes_an_order_unique_against_foreign_bindings() -> None:
     assert builtin.id == AGENTS_MD_HOOK_BINDING_ID
     assert builtin.order == 4
     assert [binding.order for binding in merged.bindings] == [0, 3, 4]
+
+
+def test_a_workspace_reads_only_the_access_roots_registered_for_it(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: Access roots registered for two workspaces of one cwd.
+    *Do*: Look up a third workspace of that cwd holding both sets of roots.
+    *Assert*: It borrows neither registration: a workspace's access roots are
+        the ones registered for exactly it.
+    """
+    from mistralai_vibe_local_harness.vibe import SessionWorkspace
+    from vibe.app_server._agents_md_hooks import access_roots_for, register_access_roots
+
+    cwd, other, attachments = (
+        tmp_path / "project",
+        tmp_path / "other",
+        tmp_path / "attachments",
+    )
+    register_access_roots(cwd, (cwd, other), (other,))
+    register_access_roots(cwd, (cwd, other, attachments), (attachments,))
+
+    holding_both = SessionWorkspace(
+        cwd=cwd, roots=(cwd, other, attachments, tmp_path / "more")
+    )
+
+    assert access_roots_for(holding_both) == ()

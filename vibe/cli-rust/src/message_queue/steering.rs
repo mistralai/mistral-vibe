@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::QueueEvent;
+use super::{DeferredPrompt, Prompt, QueueEvent};
 use crate::app::{App, Status};
 use crate::server::{is_steer, method, Client, TurnQueueSteerParams};
 
@@ -14,11 +14,12 @@ pub fn mutation_in_flight(app: &App) -> bool {
     app.queue.any_replacement_in_flight() || is_active(app)
 }
 
-pub fn defer_prompt(app: &mut App, text: String) -> bool {
+pub fn defer_prompt(app: &mut App, prompt: Prompt) -> bool {
     if app.queue.deferred_prompt.is_some() {
         return false;
     }
-    app.queue.deferred_prompt = Some((text, app.queue.paused));
+    let releases = app.queue.paused;
+    app.queue.deferred_prompt = Some(DeferredPrompt { prompt, releases });
     true
 }
 
@@ -225,9 +226,9 @@ pub(crate) fn turn_started(app: &mut App, queue_item_id: &str) -> bool {
 
 /// Send the prompt typed during a mutation; typed on a held queue, it releases it like a direct prompt.
 pub(crate) fn flush_deferred(app: &mut App, client: &Arc<Client>) {
-    if let Some((text, typed_while_paused)) = app.queue.deferred_prompt.take() {
-        super::requests::enqueue_prompt(app, client, text);
-        if typed_while_paused {
+    if let Some(DeferredPrompt { prompt, releases }) = app.queue.deferred_prompt.take() {
+        super::requests::enqueue_prompt(app, client, prompt);
+        if releases {
             super::requests::resume(app, client);
         }
     }

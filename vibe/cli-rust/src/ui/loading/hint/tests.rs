@@ -2,7 +2,7 @@ use serde_json::json;
 
 use super::{push, queue, running, CANCEL_LAST_QUEUED};
 use crate::app::{App, Status};
-use crate::message_queue::QueueItem;
+use crate::message_queue::{Prompt, QueueItem};
 
 fn busy_app(status: Status) -> App {
     let mut app = App::default();
@@ -13,8 +13,7 @@ fn busy_app(status: Status) -> App {
         queue_item_id: Some("q-a".into()),
         message_id: "a".into(),
         server_message_id: "a".into(),
-        text: "a".into(),
-        images: Vec::new(),
+        prompt: Prompt::from("a".to_owned()),
         mentions: None,
         sent: true,
         ever_sent: true,

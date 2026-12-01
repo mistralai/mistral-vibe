@@ -1,0 +1,3 @@
+# Git Bash runs this in the hosted Windows bundle build: keep LF line endings
+# even when the checkout defaults to CRLF.
+build-pyinstaller-binaries.sh text eol=lf

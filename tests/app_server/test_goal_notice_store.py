@@ -19,6 +19,8 @@ from vibe.app_server.models import (
     GoalNoticeEvent,
     GoalStatus,
     GoalStatusReason,
+    HookNoticeDetail,
+    HookScope,
     PublicEntryGenerationStatus,
     PublicHistoryEntry,
     PublicMessageEntry,
@@ -59,6 +61,24 @@ def _notice(
     )
 
 
+def _hook_line(
+    entry_id: str, scope: HookScope, turn_id: str, created_at: int
+) -> PublicNoticeEntry:
+    return PublicNoticeEntry(
+        id=entry_id,
+        session_id="s",
+        turn_id=turn_id,
+        created_at=created_at,
+        updated_at=created_at,
+        generation_status=PublicEntryGenerationStatus.COMPLETED,
+        level="info",
+        message="Checked",
+        detail=HookNoticeDetail(
+            kind="hook_completed", scope=scope, hook_name="guard", content="Checked"
+        ),
+    )
+
+
 def _ids(history: list[PublicHistoryEntry]) -> list[str]:
     return [entry.id for entry in history]
 
@@ -81,6 +101,47 @@ def test_a_continuation_notice_heads_its_turns_output() -> None:
 
     # Assert
     assert _ids(merged) == ["u1", "a1", "n", "a2"]
+
+
+def test_a_continuation_notice_heads_its_turns_output_after_its_hook_lines() -> None:
+    """*Prepare*: A continuation turn whose pre_agent hook line, which names the
+        turn, came before its user message, and a late continuation notice.
+    *Do*: Merge the notice into the history.
+    *Assert*: The notice sits right before the continuation's first output, not
+        before its hook line or its message.
+    """
+    # Prepare
+    history = [
+        _hook_line("h", HookScope.PRE_AGENT, "t2", 25),
+        _message("u2", "user", "t2", 26),
+        _message("a2", "assistant", "t2", 30),
+    ]
+    notice = _notice("n", "continued", "t2", 35)
+
+    # Do
+    merged = with_goal_notices(history, [notice], complete=True)
+
+    # Assert
+    assert _ids(merged) == ["h", "u2", "n", "a2"]
+
+
+def test_a_stop_notice_follows_its_turn_hook_lines_included() -> None:
+    """*Prepare*: A goal turn ending with a post_agent hook line that names it.
+    *Do*: Merge the turn's stop notice, recorded after the hook line.
+    *Assert*: The notice closes the turn, after its hook line.
+    """
+    # Prepare
+    history = [
+        _message("a1", "assistant", "t1", 10),
+        _hook_line("h", HookScope.POST_AGENT, "t1", 20),
+    ]
+    notice = _notice("n", "completed", "t1", 30)
+
+    # Do
+    merged = with_goal_notices(history, [notice], complete=True)
+
+    # Assert
+    assert _ids(merged) == ["a1", "h", "n"]
 
 
 def test_a_stop_notice_follows_its_turn_even_after_a_later_turn_started() -> None:

@@ -13,6 +13,8 @@ const SECRET_KEYS: [&str; 4] = ["headers", "extra_headers", "env", "args"];
 /// Only an MCP server's command is redacted: tool configs may have their own.
 const MCP_SERVERS_KEY: &str = "mcp_servers";
 const MCP_COMMAND_KEY: &str = "command";
+/// A provider's credential helper, redacted like an MCP server's command.
+const CREDENTIAL_COMMAND_KEY: &str = "credential_command";
 
 /// Hide the credentials a dumped config may hold, keeping its shape, as the
 /// app server's `redact_config` does.
@@ -68,6 +70,8 @@ fn redact_value(value: Value, secret: bool) -> Value {
                     .map(|(key, item)| {
                         let redacted = if key == MCP_SERVERS_KEY {
                             redact_mcp_servers(item)
+                        } else if key == CREDENTIAL_COMMAND_KEY {
+                            redact_command(redact_value(item, false))
                         } else {
                             redact_value(item, SECRET_KEYS.contains(&key.as_str()))
                         };
@@ -102,7 +106,7 @@ fn redact_mcp_servers(servers: Value) -> Value {
     redacted
 }
 
-/// The program says which server runs; what follows it may be a credential.
+/// The program says what runs; what follows it may be a credential.
 fn redact_command(command: Value) -> Value {
     match command {
         Value::String(text) => {

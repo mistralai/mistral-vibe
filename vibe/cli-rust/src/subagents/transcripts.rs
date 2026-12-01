@@ -54,13 +54,14 @@ impl SubagentTranscripts {
         }
     }
 
-    /// Drop the previous selection's
-    /// completeness, keep the picked one most recent; false when not cached.
+    /// Drop the previous selection's completeness and prepared rows,
+    /// keep the picked one most recent; false when not cached.
     pub fn select(&mut self, session_id: Option<&str>) -> bool {
         if self.selected.as_deref() != session_id {
             if let Some(previous) = self.selected.clone() {
                 if let Some(entry) = self.child_mut(&previous) {
                     entry.history_complete = false;
+                    entry.markdown_cache = Default::default();
                 }
             }
         }

@@ -8,7 +8,6 @@ from vibe.core.git.worktree.progress import (
 from vibe.core.git.worktree.repository import (
     SNAPSHOT_REF_PREFIX,
     BrokenCheckoutError,
-    BrokenCheckouts,
     LinkedWorktree,
     ManagedWorktree,
     PendingSessionHold,
@@ -26,7 +25,6 @@ from vibe.core.git.worktree.repository import (
 __all__ = [
     "SNAPSHOT_REF_PREFIX",
     "BrokenCheckoutError",
-    "BrokenCheckouts",
     "LinkedWorktree",
     "ManagedWorktree",
     "PendingSessionHold",

@@ -144,60 +144,34 @@ fn the_selection_animation_flag_is_cached_and_older_caches_keep_it_on() {
 }
 
 #[test]
-fn a_cache_from_an_older_release_is_rejected() {
-    let config = config_with("2.24.3", 1000);
-    assert!(!config.is_fresh("2.25.1", 1000));
+fn freshness_requires_a_parsable_version_from_the_same_minor_release() {
+    for (case, cached, client, fresh) in [
+        ("older release", "2.24.3", "2.25.1", false),
+        ("patch drift", "2.25.4", "2.25.3", true),
+        ("unparsable cached", "stable", CLIENT_VERSION, false),
+        ("unparsable client", CLIENT_VERSION, "stable", false),
+    ] {
+        assert_eq!(
+            config_with(cached, 1000).is_fresh(client, 1000),
+            fresh,
+            "{case}"
+        );
+    }
 }
 
 #[test]
-fn patch_level_drift_between_releases_stays_fresh() {
-    let config = config_with("2.25.4", 1000);
-    assert!(config.is_fresh("2.25.3", 1000));
-}
-
-#[test]
-fn a_cache_older_than_the_ttl_is_rejected() {
+fn freshness_requires_a_stamp_within_max_age_of_now() {
     let now = 1_000_000;
-    let config = config_with(CLIENT_VERSION, now - MAX_AGE_SECONDS - 1);
-    assert!(!config.is_fresh(CLIENT_VERSION, now));
-}
-
-#[test]
-fn a_cache_exactly_at_the_ttl_boundary_is_fresh() {
-    let now = 1_000_000;
-    let config = config_with(CLIENT_VERSION, now - MAX_AGE_SECONDS);
-    assert!(config.is_fresh(CLIENT_VERSION, now));
-}
-
-#[test]
-fn an_unparsable_cached_version_is_rejected() {
-    let config = config_with("stable", 1000);
-    assert!(!config.is_fresh(CLIENT_VERSION, 1000));
-}
-
-#[test]
-fn an_unparsable_client_version_rejects_everything() {
-    let config = config_with(CLIENT_VERSION, 1000);
-    assert!(!config.is_fresh("stable", 1000));
-}
-
-#[test]
-fn an_extreme_past_stamp_is_rejected_without_panicking() {
-    let config = config_with(CLIENT_VERSION, i64::MIN);
-    assert!(!config.is_fresh(CLIENT_VERSION, 1_000_000));
-}
-
-#[test]
-fn a_stamp_exactly_max_age_ahead_is_fresh() {
-    let now = 1_000_000;
-    let config = config_with(CLIENT_VERSION, now + MAX_AGE_SECONDS);
-    assert!(config.is_fresh(CLIENT_VERSION, now));
-}
-
-#[test]
-fn an_extreme_future_stamp_is_rejected() {
-    let config = config_with(CLIENT_VERSION, i64::MAX);
-    assert!(!config.is_fresh(CLIENT_VERSION, 1_000_000));
+    for (case, cached_at, fresh) in [
+        ("older than the ttl", now - MAX_AGE_SECONDS - 1, false),
+        ("exactly at the ttl", now - MAX_AGE_SECONDS, true),
+        ("extreme past", i64::MIN, false),
+        ("exactly max age ahead", now + MAX_AGE_SECONDS, true),
+        ("extreme future", i64::MAX, false),
+    ] {
+        let config = config_with(CLIENT_VERSION, cached_at);
+        assert_eq!(config.is_fresh(CLIENT_VERSION, now), fresh, "{case}");
+    }
 }
 
 #[test]

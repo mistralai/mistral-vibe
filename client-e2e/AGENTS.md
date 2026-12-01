@@ -77,7 +77,7 @@ Snapshots are opt-in: put `take_snapshot()` (from `e2e.app_server.scenario`) rig
 ## Debugging golden mismatches
 
 - On failure, `test_golden.py` saves the live SVGs under `goldens/_live/<scenario>/` (never committed): `diff goldens/<scenario>/snapshot_NN_<label>.svg goldens/_live/<scenario>/snapshot_NN_<label>.svg` shows the difference. CI keeps the same `_live` SVGs as build artifacts.
-- The `make` test targets build the binary like CI, without default features (no `voice`, see `TEST_CARGO_FLAGS` in the Makefile). Compare against goldens rendered from that build, not from a plain `cargo build`.
+- The `make` test targets build the binary like the CI tests, without default features (no `voice`, see `TEST_CARGO_FLAGS` in the Makefile). Compare against goldens rendered from that build, not from a plain `cargo build`.
 - Rendering path: the PTY screen is emulated with `pyte`, `e2e/app_server/normalize.py` (`_normalized_cells`) masks volatile cells, then `e2e/app_server/svg.py` renders the SVG with `rich`. Both packages are pinned; other versions render different SVGs.
 - A golden that passes on one platform and fails on another usually differs on a single row, often the footer: a value whose width depends on the environment (checkout or home path, PID, version, elapsed time) shifts every cell after it. Fix it in `_normalized_cells` by replacing the whole variable span with a fixed-width placeholder, so later cells keep their columns. Never hand-edit a golden.
 - Then regenerate the affected goldens, review the SVG diff, and run `make test_golden`.

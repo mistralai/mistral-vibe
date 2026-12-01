@@ -17,7 +17,7 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
     // A key can move or rewrite the text a screen-anchored selection covers.
     super::clear_selections(app);
     if is_ctrl_c(&key) {
-        return super::close(app);
+        return super::close(app, client);
     }
     if app.sessions_page.busy.is_some() {
         return;
@@ -55,7 +55,7 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
         return;
     }
     match key.code {
-        KeyCode::Esc => super::close(app),
+        KeyCode::Esc => super::close(app, client),
         KeyCode::Up => step(app, false),
         KeyCode::Down => step(app, true),
         KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End => page(app, key.code),

@@ -95,4 +95,6 @@ pub struct QueuedEntry {
     pub role: Option<String>,
     #[serde(deserialize_with = "crate::utils::json::lenient")]
     pub content: Vec<ContentBlock>,
+    /// Entry annotations, such as `vibe.userDisplayContent`; any shape is accepted.
+    pub annotations: serde_json::Value,
 }

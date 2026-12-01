@@ -67,7 +67,7 @@ pub fn request_suspend(_: &mut App, _: &KeyEvent) -> bool {
 }
 
 /// Copy: Ctrl+Y on Unix, Ctrl+Shift+C (either letter case) or Command+C everywhere.
-fn is_copy_key(key: &KeyEvent) -> bool {
+pub(crate) fn is_copy_key(key: &KeyEvent) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let command = key.modifiers.contains(KeyModifiers::SUPER);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -364,7 +364,7 @@ fn handle_key_inner(
         return false;
     }
     if paste_image::is_paste_image_key(&key, paste_image::is_supported()) {
-        paste_image::request(app, true);
+        paste_image::request(app, true, paste_image::pastes_text(&key));
         return false;
     }
     if app.chat_input.apply_mode_key(&key) {
@@ -821,7 +821,7 @@ pub fn handle_paste(app: &mut App, text: String) {
         paste_files::request_probe(app, start, raw, candidates);
     }
     if text.trim().is_empty() {
-        paste_image::request(app, false);
+        paste_image::request(app, false, false);
     }
 }
 
@@ -842,7 +842,10 @@ fn handle_paste_inner(app: &mut App, text: &str) -> Option<(usize, String, Vec<S
         return None;
     }
     let names = app.chat_input.mode.names_images();
-    if let Some(paths) = paste_path::pasted_image_paths(text).filter(|_| names) {
+    // A `file://` URL or a WSL Windows path reads as its local path; undo restores the pasted text.
+    let local = paste_path::local_image_paths(text, paste_image::is_wsl());
+    let pasted = local.as_deref().unwrap_or(text);
+    if let Some(paths) = paste_path::pasted_image_paths(pasted).filter(|_| names) {
         let span = paste_files::insert_images(app, &paths);
         crate::long_paste::offer_literal(app, text, span);
         completion_manager::input_changed(app);
@@ -886,7 +889,7 @@ fn handle_ctrl_c(app: &mut App, client: &Arc<Client>) -> bool {
         return false;
     }
     if app.focus() == Focus::SessionsPage {
-        crate::sessions_page::close(app);
+        crate::sessions_page::close(app, client);
         return false;
     }
     // The server is opening a session the page picked: it lands whatever is

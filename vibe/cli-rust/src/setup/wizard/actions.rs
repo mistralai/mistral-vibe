@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use crate::server::Client;
+use crate::server::{CliAuthMechanism, Client};
 use crate::setup::auth::browser_sign_in::{self, SignInHandle};
 use crate::setup::auth::rpc;
 use crate::setup::wizard::{BrowserSignInState, SignInVariant};
@@ -116,6 +116,7 @@ pub async fn handle_onboarding_action(
             None
         }
         Action::CopySignInUrl => {
+            // Handled inline in `flow::wizard_key` so the copy posts the wizard notice; keep fallback for unit callers.
             if let Some(url) = wizard.browser_sign_in.sign_in_url.clone() {
                 crate::clipboard::copy_to_clipboard(&url);
                 wizard.browser_sign_in.show_url_help = true;
@@ -124,7 +125,15 @@ pub async fn handle_onboarding_action(
             None
         }
         Action::SubmitApiKey(key) => submit_api_key(wizard, client, &key).await,
-        Action::CompleteOidc => submit_choices(wizard, client, &mut Vec::new()).await,
+        Action::CompleteOidc(cli_auth_mechanism) => {
+            let close = submit_choices(wizard, client, &mut Vec::new()).await;
+            if matches!(close, Some(Close::Completed { .. })) {
+                if let Some(mechanism) = cli_auth_mechanism {
+                    client.set_cli_auth_mechanism(mechanism);
+                }
+            }
+            close
+        }
     }
 }
 
@@ -136,7 +145,9 @@ async fn submit_api_key(
     client: &Arc<Client>,
     api_key: &str,
 ) -> Option<Close> {
-    if wizard.context.oidc_enabled && wizard.context.provider.api_key_env_var == "MISTRAL_API_KEY" {
+    if !wizard.context.allow_mistral_api_key_setup
+        && wizard.context.provider.api_key_env_var == "MISTRAL_API_KEY"
+    {
         wizard.api_key_input.validation = super::ValidationState::Invalid(
             "OIDC mode requires browser sign-in; disable VIBE_CLI_OIDC_ENABLED to use an API key"
                 .into(),
@@ -171,7 +182,14 @@ async fn submit_api_key(
             tracing::warn!(%error, "could not save API key");
             warnings.push(crate::setup::exit::save_warning_message(&error));
         }
-        rpc::StoreOutcome::Completed => {}
+        rpc::StoreOutcome::Completed { cli_auth_mechanism } => {
+            if let Some(mechanism) = cli_auth_mechanism
+                .as_deref()
+                .and_then(CliAuthMechanism::from_wire)
+            {
+                client.set_cli_auth_mechanism(mechanism);
+            }
+        }
     }
     resolve_tenant(wizard, api_key).await;
     submit_choices(wizard, client, &mut warnings).await

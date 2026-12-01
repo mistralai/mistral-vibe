@@ -490,6 +490,7 @@ fn rejected_request_replaces_its_input_with_a_note() {
             "tool_catalog_revision": 0,
             "has_pending_model_input": false,
             "last_input_id": 4,
+            "token_usage": {"input_tokens": 0, "output_tokens": 20, "cached_input_tokens": 0},
         })
     );
     runtime.assert_last_model_message_update(

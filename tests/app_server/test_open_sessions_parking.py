@@ -17,7 +17,10 @@ class _Session:
         self.release.set()
         self.stopped = False
 
-    def has_turn_work(self) -> bool:
+    def keeps_running(self) -> bool:
+        return self.working
+
+    def runs_turn(self) -> bool:
         return self.working
 
     async def stop(self) -> None:
@@ -25,6 +28,12 @@ class _Session:
         self.stopping.set()
         await self.release.wait()
         self.stopped = True
+
+    def owner(self) -> None:
+        return None
+
+    def root(self) -> None:
+        return None
 
 
 @pytest.fixture(autouse=True)

@@ -8,7 +8,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-from pydantic import JsonValue
 import pytest
 
 from mistralai_vibe_local_harness.protocol import (
@@ -27,17 +26,23 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     CallbackResolvedEvent,
     FailedTermination,
     ProtocolError,
+    RetryState,
+    SessionRetryUpdatedEvent,
     TurnStartedEvent,
     TurnState,
     TurnTerminatedEvent,
     TurnUpdatedEvent,
     UnknownTermination,
 )
+from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
+    CallbacksTreeParams,
+    CallbacksTreeResponse,
+)
 from mistralai_vibe_local_harness.vibe import _local_actions
-from mistralai_vibe_local_harness.vibe._session_api_extensions import RETRYING_UPDATED
 from tests.app_server._session_api_harness import (
     StreamBatches,
     api_adapter,
+    api_transport,
     forwarding,
     publish,
     until,
@@ -47,6 +52,9 @@ from vibe.app_server._effect_models import ShellEffectDetail
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._session_api_commands import SessionApiCommands
 from vibe.app_server._session_api_path import SessionApiPath
+from vibe.app_server._unified_harness_backend_adapter import (
+    UnifiedHarnessBackendAdapter,
+)
 from vibe.app_server.events import (
     AppServerEvent,
     CallbackRequested,
@@ -123,18 +131,18 @@ async def test_a_snapshot_sent_while_a_callback_is_open_still_lists_it(
                 ),
             ),
         )
-        retrying: JsonValue = {
-            "turnId": "turn-1",
-            "category": "rate_limited",
-            "detail": "Rate limited",
-            "retryAt": 2,
-            "retryAttempt": 1,
-        }
+        retrying = RetryState(
+            turn_id="turn-1",
+            call_id="call-1",
+            category="rate_limited",
+            detail="Rate limited",
+            retry_at=2,
+            retry_attempt=1,
+        )
 
         # Do
         events = await publish(
-            adapter,
-            batches.batch(extensions=[(RETRYING_UPDATED, {"retrying": retrying})]),
+            adapter, batches.batch(SessionRetryUpdatedEvent(retrying=retrying))
         )
 
     # Assert
@@ -583,6 +591,117 @@ async def test_a_subagent_approval_open_before_the_stream_follows_it_is_sent_aga
         expected.model_dump(exclude=unlinked)
     ]
     assert without_subagent == []
+
+
+class _RootSpawnsChildReadingTodos:
+    """The root spawns subagent "checker", whose first completion reads its todo list."""
+
+    def __init__(self) -> None:
+        self.root = 0
+        self.child = 0
+
+    async def __call__(
+        self, action: Any, *_args: Any, **_kwargs: Any
+    ) -> RustCompletionSucceededEvent:
+        if action.turn_id is not None and action.turn_id.startswith("child-"):
+            self.child += 1
+            if self.child == 1:
+                return _completion(
+                    action, "todo", json.dumps({"action": "read"}), "child-todo-1"
+                )
+            return _completion(action, text="child done")
+        self.root += 1
+        if self.root == 1:
+            return _completion(
+                action,
+                "run_typescript",
+                json.dumps({"code": spawn_only("checker", "Go")}),
+                "program-1",
+            )
+        return _completion(action, text="done")
+
+
+@pytest.mark.asyncio
+async def test_an_app_server_tool_call_open_in_an_unfollowed_subagent_is_not_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """*Prepare*: A real adapter on the Session API path whose root spawns a
+        subagent that reads its todo list, a Vibe tool. The stream's adoption
+        of the subagent is held and the tool's run waits, so its ``client_tool``
+        callback stays open in a Session the adapter has no state for.
+    *Do*: Read the open callbacks a reconnecting client is sent.
+    *Assert*: Nothing is listed, and the subagent is not read for it: a client
+        is never sent a ``client_tool`` callback.
+    """
+    # Prepare
+    monkeypatch.setattr(
+        _local_actions, "execute_completion", _RootSpawnsChildReadingTodos()
+    )
+    release = asyncio.Event()
+    registered = SessionApiPath._subagent_registered
+
+    async def held(self: SessionApiPath, streams: Any, child_id: str) -> Any:
+        await release.wait()
+        return await registered(self, streams, child_id)
+
+    monkeypatch.setattr(SessionApiPath, "_subagent_registered", held)
+    read_page = SessionApiPath._read_page
+    reads: list[str] = []
+
+    async def counted(self: SessionApiPath, session_id: str, limit: int) -> Any:
+        reads.append(session_id)
+        return await read_page(self, session_id, limit)
+
+    monkeypatch.setattr(SessionApiPath, "_read_page", counted)
+
+    async def waits(*_args: Any) -> Any:
+        await release.wait()
+        raise RuntimeError("released")
+
+    monkeypatch.setattr(UnifiedHarnessBackendAdapter, "_run_app_server_tool", waits)
+    options = SessionOptions(cwd=str(tmp_path), enabled_tools=["todo"])
+    async with (
+        api_adapter(
+            tmp_path, options=options, process_services=process_services
+        ) as harness,
+        forwarding(harness),
+    ):
+        adapter = harness.adapter
+        transport = api_transport(adapter)
+        open_items: list[Any] = []
+
+        async def tree_callbacks() -> list[Any]:
+            tree = await transport.request(
+                "app_server/session/callbacks/tree",
+                CallbacksTreeParams(session_id=adapter.session_id),
+                CallbacksTreeResponse,
+            )
+            return list(tree.callbacks)
+
+        await adapter.start_turn(
+            TurnStartParams(
+                session_id=adapter.session_id, message=[TextContentBlock(text="Go")]
+            )
+        )
+        async with asyncio.timeout(5):
+            while not open_items:
+                open_items = await tree_callbacks()
+                await asyncio.sleep(0.02)
+        reads.clear()
+
+        # Do
+        try:
+            listed = await adapter.read_open_callbacks()
+        finally:
+            release.set()
+
+    # Assert
+    [item] = open_items
+    assert (item.callback.kind, item.session_id != adapter.session_id) == (
+        "client_tool",
+        True,
+    )
+    assert (listed, item.session_id in reads) == ([], False)
 
 
 @pytest.mark.asyncio

@@ -13,6 +13,7 @@ lookups.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import json
 import os
 import time
@@ -31,8 +32,11 @@ from vibe.core.platform_auth import (
     PlatformCredentialProvider,
     PlatformCredentialRequired,
     PlatformCredentialUnavailable,
+    ScopeKey,
+    credential_scope,
 )
 from vibe.core.platform_auth._mistral import credential_request, resolve_snapshot
+from vibe.core.utils.keyed_cache import KeyedCache
 from vibe.observability.logging import logger
 
 _PRINCIPAL_TIMEOUT_SECONDS = 5.0
@@ -98,6 +102,10 @@ class AccountGatewayUnauthorized(Exception):
     pass
 
 
+class AccountGatewayForbidden(AccountGatewayUnauthorized):
+    """HTTP 403: the request/account was refused, not the credential itself."""
+
+
 class AccountGatewayUnavailable(Exception):
     pass
 
@@ -134,8 +142,10 @@ class HttpAccountGateway:
         except (httpx2.RequestError, PlatformCredentialUnavailable) as exc:
             raise AccountGatewayUnavailable() from exc
 
-        if response.status_code in {httpx2.codes.UNAUTHORIZED, httpx2.codes.FORBIDDEN}:
+        if response.status_code == httpx2.codes.UNAUTHORIZED:
             raise AccountGatewayUnauthorized()
+        if response.status_code == httpx2.codes.FORBIDDEN:
+            raise AccountGatewayForbidden()
         if not response.is_success:
             raise AccountGatewayUnavailable(
                 f"Unexpected account response status {response.status_code}"
@@ -148,6 +158,45 @@ class HttpAccountGateway:
             return WhoAmIResult.model_validate(payload)
         except (ValueError, ValidationError) as exc:
             raise AccountGatewayUnavailable("Invalid account response") from exc
+
+
+# Long enough for every session a burst of clients opens to read one answer.
+_SHARED_READ_REUSE_SECONDS = 10.0
+
+
+class SharedAccountGateway:
+    """``AccountGateway`` sharing reads per origin and principal for a few seconds; failures are not reused."""
+
+    def __init__(
+        self,
+        gateway: AccountGateway,
+        *,
+        reuse_seconds: float = _SHARED_READ_REUSE_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._gateway = gateway
+        self._reads: KeyedCache[ScopeKey, WhoAmIResult] = KeyedCache(
+            reuse_seconds, clock=clock
+        )
+
+    async def read(
+        self,
+        *,
+        base_url: str,
+        credentials: PlatformCredentialProvider,
+        timeout: float | None = None,
+    ) -> WhoAmIResult:
+        scope = await credential_scope(credentials, base_url)
+        if scope is None:
+            return await self._gateway.read(
+                base_url=base_url, credentials=credentials, timeout=timeout
+            )
+        return await self._reads.get(
+            scope.key,
+            lambda: self._gateway.read(
+                base_url=base_url, credentials=scope.credentials, timeout=timeout
+            ),
+        )
 
 
 async def fetch_whoami(

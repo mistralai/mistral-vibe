@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 from collections.abc import AsyncIterator, Callable
+import io
 import json
 import os
 import shutil
@@ -16,7 +18,7 @@ from tests.app_server.storage_usage._tree import Tree, write
 from tests.stubs.background_worker import FakeBackgroundWorker
 from vibe.app_server._background_worker_process import Job
 from vibe.app_server._model import ProtocolModel
-from vibe.app_server._storage_usage import cleanup, deletion, files
+from vibe.app_server._storage_usage import cleanup, files
 from vibe.app_server._storage_usage.scan import SCAN_JOB, ScanRequest, scan
 from vibe.app_server._storage_usage.service import StorageUsageService
 from vibe.app_server._time import now_ms
@@ -1246,18 +1248,16 @@ async def test_a_read_sizes_each_delete_and_flags_unmeasured_worktrees(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("step", ["finish_deletes", "clean_leftovers"])
-async def test_a_removal_failing_outside_one_item_still_answers_and_refreshes(
+async def test_a_cleanup_failing_as_a_whole_still_answers_and_refreshes(
     tree: Tree,
     services: Callable[..., StorageUsageService],
     monkeypatch: pytest.MonkeyPatch,
-    step: str,
 ) -> None:
-    """*Prepare*: The worktree removal after a delete, or the leftover
-    cleanup, failing as a whole (the prune lock unreadable, say).
-    *Do*: Finish a delete, or clean a worktree and a folder.
-    *Assert*: An answer comes, the cleanup's items kept with ``error``, and a
-    refresh starts.
+    """*Prepare*: The leftover cleanup failing as a whole (the prune lock
+    unreadable, say).
+    *Do*: Clean a worktree and a folder.
+    *Assert*: An answer comes, both items kept with ``error``, and a refresh
+    starts.
     """
     # Prepare
     tree.session("s")
@@ -1273,23 +1273,18 @@ async def test_a_removal_failing_outside_one_item_still_answers_and_refreshes(
         raise OSError("the prune lock is unreadable")
 
     monkeypatch.setattr(service, "refresh", refresh)
-    monkeypatch.setattr(deletion, "remove_orphaned_worktrees", broken)
     monkeypatch.setattr(cleanup, "clean", broken)
 
     # Do
-    if step == "finish_deletes":
-        freed = await service.finish_deletes(["gone"])
-        kept = [(item.id, item.reason) for item in freed.kept_worktrees]
-    else:
-        response = await service.clean_leftovers(
-            StorageLeftoversCleanParams(worktree_ids=["b/w"], folder_ids=["b/f"])
-        )
-        kept = [(item.id, item.reason) for item in response.kept]
+    response = await service.clean_leftovers(
+        StorageLeftoversCleanParams(worktree_ids=["b/w"], folder_ids=["b/f"])
+    )
 
     # Assert
-    assert kept == (
-        [] if step == "finish_deletes" else [("b/w", "error"), ("b/f", "error")]
-    )
+    assert [(item.id, item.reason) for item in response.kept] == [
+        ("b/w", "error"),
+        ("b/f", "error"),
+    ]
     assert refreshes
 
 
@@ -1371,7 +1366,7 @@ async def test_a_failing_refresh_never_loses_what_a_cleanup_removed(
 
 
 @pytest.mark.asyncio
-async def test_a_folder_too_large_to_check_is_not_offered_until_it_changes(
+async def test_a_folder_too_large_to_check_stays_listed_as_unverified_until_it_changes(
     tree: Tree,
     services: Callable[..., StorageUsageService],
     monkeypatch: pytest.MonkeyPatch,
@@ -1380,9 +1375,9 @@ async def test_a_folder_too_large_to_check_is_not_offered_until_it_changes(
     check allowed fewer entries than it holds.
     *Do*: Clean it; read; scan again; then change its top folder's time and
     read.
-    *Assert*: Kept as too large to check; neither the read nor the next scan
-    offers it, though it still counts in Other Vibe data; once its top
-    folder's time changed it is offered again.
+    *Assert*: Kept as too large to check; the read and the next scan still
+    list it, marked unverified and left out of the reclaimable total; once
+    its top folder's time changed it is listed plainly again.
     """
     # Prepare
     monkeypatch.setattr(cleanup, "FRESH_CHECK_MAX_ENTRIES", 10)
@@ -1396,7 +1391,9 @@ async def test_a_folder_too_large_to_check_is_not_offered_until_it_changes(
     service.listen(updates)
     first = await _refreshed(service, updates)
     assert first.snapshot is not None
-    assert _offered(first.snapshot) == [item]
+    assert _offered(first.snapshot) == [(item, False)]
+    reclaimable = first.snapshot.leftover_cleanup.reclaimable_bytes
+    assert reclaimable > 0
 
     # Do
     response = await service.clean_leftovers(
@@ -1413,19 +1410,20 @@ async def test_a_folder_too_large_to_check_is_not_offered_until_it_changes(
         (item, "too_large_to_check")
     ]
     assert after_clean.snapshot is not None and rescanned.snapshot is not None
-    assert _offered(after_clean.snapshot) == []
+    assert _offered(after_clean.snapshot) == [(item, True)]
     assert after_clean.snapshot.leftover_cleanup.reclaimable_bytes == 0
-    assert _offered(rescanned.snapshot) == []
-    assert any(
-        row.kind == "worktrees_unknown" and row.bytes > 0
-        for row in rescanned.snapshot.other
-    )
+    assert _offered(rescanned.snapshot) == [(item, True)]
+    assert rescanned.snapshot.leftover_cleanup.reclaimable_bytes == 0
     assert after_change.snapshot is not None
-    assert _offered(after_change.snapshot) == [item]
+    assert _offered(after_change.snapshot) == [(item, False)]
+    assert after_change.snapshot.leftover_cleanup.reclaimable_bytes == reclaimable
 
 
-def _offered(snapshot: Any) -> list[str]:
-    return [row.id for row in snapshot.leftover_cleanup.unknown_folders]
+def _offered(snapshot: Any) -> list[tuple[str, bool]]:
+    return [
+        (row.id, getattr(row, "unverified", False))
+        for row in snapshot.leftover_cleanup.unknown_folders
+    ]
 
 
 def _age_tree(root: Any, seconds: float) -> None:
@@ -1434,3 +1432,122 @@ def _age_tree(root: Any, seconds: float) -> None:
         for name in [*dirs, *names]:
             os.utime(os.path.join(folder, name), (when, when))
     os.utime(root, (when, when))
+
+
+def _cache_path(tree: Tree) -> Any:
+    return tree.home / files.CACHE_FILENAME
+
+
+def _rewrite_in_place(path: Any, old: bytes, new: bytes, mtime_ns: int) -> None:
+    """Same file, same size, other content, then the old modification time:
+    what a write within one tick of a coarse clock looks like.
+    """
+    assert len(old) == len(new)
+    data = path.read_bytes()
+    assert old in data
+    with open(path, "r+b") as handle:
+        handle.write(data.replace(old, new))
+    os.utime(path, ns=(mtime_ns, mtime_ns))
+
+
+@pytest.mark.asyncio
+async def test_a_rescan_with_the_same_cache_time_is_still_reloaded(
+    tree: Tree, services: Callable[..., StorageUsageService]
+) -> None:
+    """*Prepare*: B read A's first result; A scans again with a new session,
+    and the new cache gets the first one's modification time, as on a disk
+    whose clock ticks coarsely.
+    *Do*: B reads.
+    *Assert*: B sees both sessions.
+    """
+    # Prepare
+    tree.session("first")
+    first, second = services(_Gate()), services(_Gate())
+    updates = _Updates()
+    first.listen(updates)
+    await _refreshed(first, updates)
+    first_mtime = _cache_path(tree).stat().st_mtime_ns
+    before = await second.read()
+    tree.session("second")
+    await _refreshed(first, updates)
+    os.utime(_cache_path(tree), ns=(first_mtime, first_mtime))
+
+    # Do
+    after = await second.read()
+
+    # Assert
+    assert before.snapshot is not None and after.snapshot is not None
+    assert {row.session_id for row in before.snapshot.sessions} == {"first"}
+    assert {row.session_id for row in after.snapshot.sessions} == {"first", "second"}
+
+
+@pytest.mark.asyncio
+async def test_a_same_looking_cache_written_too_recently_is_compared_by_content(
+    tree: Tree, services: Callable[..., StorageUsageService]
+) -> None:
+    """*Prepare*: B read a cache whose modification time is too close to when
+    B looked at it to rule out a later write in the same tick (here in the
+    future); then the cache is rewritten in place, same size, same time.
+    *Do*: B reads.
+    *Assert*: B sees the new content.
+    """
+    # Prepare
+    tree.session("first")
+    first, second = services(_Gate()), services(_Gate())
+    updates = _Updates()
+    first.listen(updates)
+    await _refreshed(first, updates)
+    path = _cache_path(tree)
+    ahead = time.time_ns() + 3_600 * 10**9
+    os.utime(path, ns=(ahead, ahead))
+    before = await second.read()
+    _rewrite_in_place(path, b'"first"', b'"fir5t"', ahead)
+
+    # Do
+    after = await second.read()
+
+    # Assert
+    assert before.snapshot is not None and after.snapshot is not None
+    assert {row.session_id for row in before.snapshot.sessions} == {"first"}
+    assert {row.session_id for row in after.snapshot.sessions} == {"fir5t"}
+
+
+@pytest.mark.asyncio
+async def test_an_unchanged_cache_seen_well_after_it_was_written_is_not_read_again(
+    tree: Tree,
+    services: Callable[..., StorageUsageService],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A cache last written an hour ago; opens of it counted.
+    *Do*: B reads three times.
+    *Assert*: The cache file is opened once, by the first read: later reads
+    see from its stat alone that it is unchanged.
+    """
+    # Prepare
+    tree.session("first")
+    first, second = services(_Gate()), services(_Gate())
+    updates = _Updates()
+    first.listen(updates)
+    await _refreshed(first, updates)
+    path = _cache_path(tree)
+    old = time.time_ns() - 3_600 * 10**9
+    os.utime(path, ns=(old, old))
+    opened: list[str] = []
+    real_open = io.open
+
+    def counted_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(file, (str, os.PathLike)) and os.fspath(file) == str(path):
+            opened.append(os.fspath(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(io, "open", counted_open)
+    monkeypatch.setattr(builtins, "open", counted_open)
+
+    # Do
+    await second.read()
+    await second.read()
+    after = await second.read()
+
+    # Assert
+    assert after.snapshot is not None
+    assert len(opened) == 1

@@ -12,8 +12,8 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 import time
 
+from vibe.app_server._worktree_finished import session_finished
 from vibe.core.git.worktree.record import WorktreeClaim
-from vibe.core.session.session_loader import SessionLoader
 
 _POLL_S = 0.25
 
@@ -31,7 +31,7 @@ def finished_worktrees(session_ids: Iterable[str], worktrees_root: Path) -> list
             continue
         if not any(folder.name in wanted for folder in record.session_dirs):
             continue
-        if all(_finished(folder) for folder in record.session_dirs):
+        if all(session_finished(folder) for folder in record.session_dirs):
             folders.append(worktrees_root / claim.bucket / claim.name)
     return folders
 
@@ -50,15 +50,6 @@ def wait_until_gone(
         if cancelled() or clock() >= deadline:
             return False
         time.sleep(_POLL_S)
-
-
-def _finished(session_dir: Path) -> bool:
-    if not session_dir.exists():
-        return True
-    try:
-        return SessionLoader.load_metadata(session_dir).archived_at is not None
-    except ValueError:
-        return False
 
 
 __all__ = ["finished_worktrees", "wait_until_gone"]

@@ -24,6 +24,7 @@ pub(crate) fn cancel_capture(app: &mut App, keep_selection: bool) {
                 | MouseTarget::ThemePicker
                 | MouseTarget::ModelPicker
                 | MouseTarget::ThinkingPicker
+                | MouseTarget::ModePicker
                 | MouseTarget::LogLevelPicker
                 | MouseTarget::ArtifactsModal
                 | MouseTarget::Loops
@@ -33,12 +34,19 @@ pub(crate) fn cancel_capture(app: &mut App, keep_selection: bool) {
                 | MouseTarget::Mcp
                 | MouseTarget::Plugins
                 | MouseTarget::TrustedFolders
+                | MouseTarget::Hooks
+                | MouseTarget::HooksForm
                 | MouseTarget::Skills
                 | MouseTarget::SkillsBody
                 | MouseTarget::LoopsDetails
                 | MouseTarget::LoopsForm
                 | MouseTarget::McpOAuth
                 | MouseTarget::ConnectorAuth
+                | MouseTarget::Onboarding
+                | MouseTarget::OnboardingThemeList
+                | MouseTarget::OnboardingPreview
+                | MouseTarget::OnboardingLinks
+                | MouseTarget::OnboardingInputs
         ) {
             if keep_selection {
                 selection::end_drag(app);

@@ -1,10 +1,16 @@
-//! The built-in Vibe skill names exactly the slash commands the CLI registers.
+//! The built-in skills name exactly the slash commands the CLI registers: the
+//! CLI's own skill (`vibe-cli:cli`) lists every one, and neither it nor the
+//! shared `vibe:vibe` skill names one that does not exist.
 
 use std::collections::BTreeSet;
 
 use vibe_rs::commands::{entries, parse};
 
-const SKILL_PATH: &str = concat!(
+const CLI_SKILL_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../plugins/cli/vibe-cli/skills/cli/SKILL.md"
+);
+const SHARED_SKILL_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../plugins/builtins/vibe/skills/vibe/SKILL.md"
 );
@@ -39,8 +45,8 @@ fn slash_tokens(text: &str) -> BTreeSet<String> {
     tokens
 }
 
-fn documented() -> BTreeSet<String> {
-    let skill = std::fs::read_to_string(SKILL_PATH).expect("the built-in Vibe skill is readable");
+fn documented(path: &str) -> BTreeSet<String> {
+    let skill = std::fs::read_to_string(path).expect("the built-in skill is readable");
     slash_tokens(&skill)
         .into_iter()
         .filter(|token| !NON_COMMAND_TOKENS.contains(&token.as_str()))
@@ -59,19 +65,20 @@ fn the_token_scan_survives_arguments_and_skips_paths() {
 
 #[test]
 fn every_documented_command_is_registered() {
-    let phantoms: Vec<String> = documented()
+    let phantoms: Vec<String> = documented(CLI_SKILL_PATH)
         .into_iter()
+        .chain(documented(SHARED_SKILL_PATH))
         .filter(|token| parse(token).is_none() && !PLATFORM_COMMANDS.contains(&token.as_str()))
         .collect();
     assert!(
         phantoms.is_empty(),
-        "the built-in skill documents unregistered commands: {phantoms:?}"
+        "the built-in skills document unregistered commands: {phantoms:?}"
     );
 }
 
 #[test]
 fn every_registered_command_is_documented() {
-    let documented = documented();
+    let documented = documented(CLI_SKILL_PATH);
     let missing: Vec<String> = entries(&[], |_| true)
         .into_iter()
         .map(|entry| entry.label)
@@ -83,6 +90,6 @@ fn every_registered_command_is_documented() {
         .collect();
     assert!(
         missing.is_empty(),
-        "commands missing from the built-in skill: {missing:?}"
+        "commands missing from the CLI's skill: {missing:?}"
     );
 }

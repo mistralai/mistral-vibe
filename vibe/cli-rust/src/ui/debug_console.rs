@@ -139,23 +139,11 @@ fn draw_body(app: &mut App, f: &mut Frame, area: Rect) {
         f.render_widget(Paragraph::new(lines), area);
         (total, view)
     };
-    // The log paints a 1-column scrollbar over its right edge when it
-    // overflows; dragging it never loads pages.
-    if view.overflow {
-        scrollbar::draw_large(
-            app,
-            f,
-            MouseTarget::DebugConsole,
-            Rect {
-                x: area.right().saturating_sub(1),
-                width: 1,
-                ..area
-            },
-            total as usize,
-            area.height as usize,
-            view.position as usize,
-        );
-    }
+    // The log paints a scrollbar over its right edge when it overflows; dragging it never loads pages.
+    let x = area.right().saturating_sub(1);
+    let target = MouseTarget::DebugConsole;
+    let (total, position) = (total.into(), view.position.into());
+    scrollbar::column(app, f, target, x, area, total, position);
 }
 
 /// One wrapped visual line of an entry: dim timestamp, colored level, message.

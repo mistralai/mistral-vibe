@@ -1,6 +1,6 @@
 //! Test doubles for `Client`, with no app-server behind them.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
@@ -70,6 +70,7 @@ impl Client {
             active_session: Arc::new(Mutex::new(None)),
             replay_drained: AtomicU64::new(0),
             server_pid: AtomicU32::new(0),
+            cli_auth_mechanism: AtomicU8::new(0),
         }
     }
 }

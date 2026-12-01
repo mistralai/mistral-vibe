@@ -2,9 +2,24 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+from typing import Literal
 from urllib.parse import urlsplit
 
 from vibe.utils.oidc_marker import oidc_enabled
+
+type OidcFlow = Literal["browser", "device"]
+type OidcErrorReason = Literal[
+    "access_denied",
+    "provider_error",
+    "browser_timeout",
+    "timeout",
+    "network_error",
+    "callback_bind_error",
+    "storage_error",
+    "cancelled",
+    "oidc_error",
+    "unexpected_error",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,10 +67,49 @@ def registered_web_origin(origin: str) -> RegisteredWebOrigin | None:
 class OidcError(Exception):
     """A safe-to-display error from the isolated CLI experiment."""
 
+    def __init__(self, message: str, *, reason: OidcErrorReason | None = None) -> None:
+        super().__init__(message)
+        self.reason: OidcErrorReason | None = reason
+
 
 def require_oidc_enabled() -> None:
     if not oidc_enabled():
         raise OidcError("CLI OIDC experiment is disabled")
+
+
+def _oidc_config_from_env(*, require_flag: bool) -> OidcConfig:
+    if require_flag:
+        require_oidc_enabled()
+    issuer = os.environ.get("VIBE_CLI_OIDC_ISSUER", _DEFAULT_ISSUER)
+    registration = _CLI_REGISTRATIONS.get(issuer)
+    client_id = os.environ.get(
+        "VIBE_CLI_OIDC_CLIENT_ID",
+        registration.client_id if registration is not None else "",
+    )
+    if not issuer or not client_id:
+        raise OidcError("Set VIBE_CLI_OIDC_CLIENT_ID for the configured issuer")
+    redirect = os.environ.get(
+        "VIBE_CLI_OIDC_REDIRECT_URI", "http://127.0.0.1:8766/callback"
+    )
+    audience = os.environ.get(
+        "VIBE_CLI_OIDC_AUDIENCE",
+        registration.audience if registration is not None else "",
+    )
+    validate_oidc_url(issuer)
+    validate_oidc_url(redirect, loopback=True)
+    if audience:
+        # The audience origin receives ID tokens: never over cleartext.
+        validate_oidc_url(audience)
+    scope = os.environ.get("VIBE_CLI_OIDC_SCOPE", "openid offline_access email profile")
+    if "openid" not in scope.split():
+        raise OidcError("OIDC scope must include openid")
+    return OidcConfig(
+        issuer=issuer,
+        client_id=client_id,
+        audience=audience,
+        redirect_uri=redirect,
+        scope=scope,
+    )
 
 
 def validate_oidc_url(value: str, *, loopback: bool = False) -> str:
@@ -96,37 +150,5 @@ class OidcConfig:
         return registration.web_origins if registration is not None else ()
 
     @classmethod
-    def from_env(cls) -> OidcConfig:
-        require_oidc_enabled()
-        issuer = os.environ.get("VIBE_CLI_OIDC_ISSUER", _DEFAULT_ISSUER)
-        registration = _CLI_REGISTRATIONS.get(issuer)
-        client_id = os.environ.get(
-            "VIBE_CLI_OIDC_CLIENT_ID",
-            registration.client_id if registration is not None else "",
-        )
-        if not issuer or not client_id:
-            raise OidcError("Set VIBE_CLI_OIDC_CLIENT_ID for the configured issuer")
-        redirect = os.environ.get(
-            "VIBE_CLI_OIDC_REDIRECT_URI", "http://127.0.0.1:8766/callback"
-        )
-        audience = os.environ.get(
-            "VIBE_CLI_OIDC_AUDIENCE",
-            registration.audience if registration is not None else "",
-        )
-        validate_oidc_url(issuer)
-        validate_oidc_url(redirect, loopback=True)
-        if audience:
-            # The audience origin receives ID tokens: never over cleartext.
-            validate_oidc_url(audience)
-        scope = os.environ.get(
-            "VIBE_CLI_OIDC_SCOPE", "openid offline_access email profile"
-        )
-        if "openid" not in scope.split():
-            raise OidcError("OIDC scope must include openid")
-        return cls(
-            issuer=issuer,
-            client_id=client_id,
-            audience=audience,
-            redirect_uri=redirect,
-            scope=scope,
-        )
+    def from_env(cls, *, require_flag: bool = True) -> OidcConfig:
+        return _oidc_config_from_env(require_flag=require_flag)

@@ -14,11 +14,9 @@ use crate::utils::transcript_cache::TranscriptLayout;
 
 /// Below this many transcript rows the conversation keeps every row.
 pub const MIN_HEIGHT: u16 = 15;
-/// The pinned prompt shows at most this many text rows, the last one ellipsized.
-pub const MAX_ROWS: usize = 3;
 /// Below this many transcript rows the pinned prompt leaves out the steer under it.
 pub const MIN_STEER_HEIGHT: u16 = 24;
-/// Rows of a pin showing a steer: the prompt's row, the steer's row and the separator.
+/// Rows of the tallest pin, one showing a steer: the prompt's row, the steer's row and the separator.
 const STEER_PIN_ROWS: u16 = 3;
 
 /// The pinned prompt's entry, the last steer scrolled past under it, and the viewport row the next section's prompt starts on.
@@ -102,7 +100,7 @@ pub(super) fn measure(geometry: &Geometry<'_>, position: u16) -> Option<Measured
     let (message, _, fired_loop) = transcript.settled_prompt(pin.index)?;
     let steer = pin.steer.and_then(|at| transcript.settled_prompt(at));
     let steer = steer.map(|(steer, _, _)| steer);
-    let lines = entry::sticky(message, fired_loop, steer, width, MAX_ROWS);
+    let lines = entry::sticky(message, fired_loop, steer, width);
     // The next section's prompt pushes the pinned one up and out, like a CSS sticky header.
     let tall = lines.len() as u16;
     let shown = pin.next.map_or(tall, |next| next.min(tall));
@@ -113,18 +111,20 @@ pub(super) fn measure(geometry: &Geometry<'_>, position: u16) -> Option<Measured
 pub(super) fn scroll_to(geometry: &Geometry<'_>, index: usize, total: u16) -> Option<u16> {
     let entry = geometry.layout.entries.iter().find(|e| e.index == index)?;
     let row = geometry.top.saturating_add(entry.top);
+    Some(scroll_to_row(geometry, row, total))
+}
+
+/// The scroll that brings document row `row` to the viewport top, under the prompt pinned there.
+pub(super) fn scroll_to_row(geometry: &Geometry<'_>, row: u16, total: u16) -> u16 {
     // The closest viewport top whose pin leaves the entry uncovered; a prompt pushes the previous one out, so it needs none.
-    let rows = MAX_ROWS as u16 + 1;
     let covered = |landing: u16| landing.saturating_add(inset(geometry, landing)) > row;
-    let landing = (0..=rows)
+    let landing = (0..=STEER_PIN_ROWS)
         .map(|up| row.saturating_sub(up))
         .find(|&landing| !covered(landing))
-        .unwrap_or(row.saturating_sub(rows));
-    Some(
-        total
-            .saturating_sub(geometry.height)
-            .saturating_sub(landing),
-    )
+        .unwrap_or(row.saturating_sub(STEER_PIN_ROWS));
+    total
+        .saturating_sub(geometry.height)
+        .saturating_sub(landing)
 }
 
 /// Viewport rows the pinned prompt covers at document row `position`.

@@ -9,7 +9,7 @@ from pathlib import Path
 import tempfile
 
 from vibe.core.types import FileImageSource, ImageAttachment, InlineImageSource
-from vibe.utils.images import IMAGE_EXTENSIONS, MAX_IMAGE_BYTES
+from vibe.utils.images import IMAGE_EXTENSIONS, MAX_IMAGE_BYTES, image_too_large_message
 
 _DEFAULT_MIME_BY_EXT = {
     ".png": "image/png",
@@ -26,7 +26,7 @@ class ImageSnapshotError(Exception):
 
 def _check_size(data: bytes) -> None:
     if len(data) > MAX_IMAGE_BYTES:
-        raise ImageSnapshotError(f"Image is too large: {len(data)} > {MAX_IMAGE_BYTES}")
+        raise ImageSnapshotError(image_too_large_message(len(data)))
 
 
 def _persist(data: bytes, *, ext: str, session_dir: Path) -> Path:

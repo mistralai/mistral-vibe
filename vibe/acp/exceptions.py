@@ -12,7 +12,7 @@ and ACP error handling (https://agentclientprotocol.com/protocol/overview#error-
   -31xxx            Application errors (Vibe-specific, outside reserved range)
 
 Vibe application codes:
-  -31001            Rate limited
+  -31001            Rate limited, or out of Vibe allowance
   -31002            Configuration error
   -31003            Conversation limit
   -31004            Context too long
@@ -24,6 +24,7 @@ Vibe application codes:
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 from acp import RequestError
@@ -91,14 +92,49 @@ class SessionNotFoundError(VibeRequestError):
         )
 
 
+def _model_data(provider: str | None, model: str | None) -> dict[str, Any]:
+    data: dict[str, Any] = {}
+    if provider is not None:
+        data["provider"] = provider
+    if model is not None:
+        data["model"] = model
+    return data
+
+
+def _parse_reset_at(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
 class RateLimitError(VibeRequestError):
     code = RATE_LIMITED
 
-    def __init__(self, provider: str, model: str) -> None:
+    def __init__(self, provider: str | None = None, model: str | None = None) -> None:
+        target = f" for {provider} (model: {model})" if provider and model else ""
         super().__init__(
-            message=f"Rate limit exceeded for {provider} (model: {model}).",
-            data={"provider": provider, "model": model},
+            message=f"Rate limit exceeded{target}.", data=_model_data(provider, model)
         )
+
+
+class UsageLimitError(VibeRequestError):
+    # Shares -31001 with rate limits: ACP clients such as T3 Code show their
+    # "Limited" state for that code only.
+    code = RATE_LIMITED
+
+    def __init__(
+        self, provider: str | None, model: str | None, reset_at: str | None
+    ) -> None:
+        data = _model_data(provider, model) | {"reason": "usage_limit"}
+        message = "You're out of Vibe allowance."
+        if (reset := _parse_reset_at(reset_at)) is not None:
+            data["resetAt"] = reset.isoformat()
+            message += f" It resets on {reset:%B} {reset.day}, {reset.year}."
+        super().__init__(message=message, data=data)
 
 
 class ContextTooLongError(VibeRequestError):
@@ -107,7 +143,7 @@ class ContextTooLongError(VibeRequestError):
     def __init__(self, provider: str, model: str) -> None:
         super().__init__(
             message=f"Context too long for {provider} (model: {model}). "
-            "Use /rewind to undo recent actions, then /compact to summarize.",
+            "Run /compact to summarize the conversation, or start a new session.",
             data={"provider": provider, "model": model},
         )
 
@@ -183,16 +219,31 @@ class InternalError(VibeRequestError):
         super().__init__(message=detail or "Internal error")
 
 
-def from_public_error(error: PublicError) -> VibeRequestError:
+# `model_billing_denied` is the harness's payment refusal; the app server
+# passes it through unmapped.
+_USAGE_LIMIT_CODES = frozenset({TurnErrorCode.USAGE_LIMIT, "model_billing_denied"})
+
+
+def is_usage_limit(error: PublicError) -> bool:
+    return error.code in _USAGE_LIMIT_CODES
+
+
+def from_public_error(
+    error: PublicError, reset_at: str | None = None
+) -> VibeRequestError:
     details = error.details if isinstance(error.details, dict) else {}
     provider = details.get("provider")
     model = details.get("model")
     reason = details.get("reason")
+    provider_name = provider if isinstance(provider, str) else None
+    model_name = model if isinstance(model, str) else None
     match error.code:
-        case TurnErrorCode.RATE_LIMIT if isinstance(provider, str) and isinstance(
-            model, str
-        ):
-            mapped: VibeRequestError = RateLimitError(provider, model)
+        case _ if is_usage_limit(error):
+            mapped: VibeRequestError = UsageLimitError(
+                provider_name, model_name, reset_at
+            )
+        case TurnErrorCode.RATE_LIMIT:
+            mapped = RateLimitError(provider_name, model_name)
         case TurnErrorCode.CONTEXT_TOO_LONG if isinstance(provider, str) and isinstance(
             model, str
         ):

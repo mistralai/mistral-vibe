@@ -1,12 +1,6 @@
-//! The VIBE_HOME sandbox for the config-verifying scenarios. Included per
-//! test binary via `#[path]`, so the env lock is per-process.
+//! The VIBE_HOME sandbox for the config-verifying scenarios.
 
 use std::path::PathBuf;
-
-/// `std::env::set_var` is process-global and the scenarios persist into
-/// `VIBE_HOME`: the env-mutating tests serialize and never touch the real
-/// home. One lock per test binary (the module is included per binary).
-static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// A sandboxed `VIBE_HOME` with the keyring disabled and browser opens
 /// recorded to a log instead of spawned. Every env mutation is undone on
@@ -16,11 +10,9 @@ pub struct Sandbox {
     /// Holds the temp dir alive for the sandbox's lifetime (never read).
     pub _home: tempfile::TempDir,
     pub action_log: PathBuf,
-    _guard: std::sync::MutexGuard<'static, ()>,
 }
 
 pub fn sandbox() -> Sandbox {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
     let home = tempfile::tempdir().expect("temp home");
     std::fs::create_dir_all(home.path().join("logs")).expect("logs dir");
     let action_log = home.path().join("logs").join("actions.jsonl");
@@ -31,7 +23,6 @@ pub fn sandbox() -> Sandbox {
     Sandbox {
         _home: home,
         action_log,
-        _guard,
     }
 }
 

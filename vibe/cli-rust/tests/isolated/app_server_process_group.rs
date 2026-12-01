@@ -6,8 +6,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::Duration;
 
+use crate::common::self_exec::self_launch;
 use vibe_rs::server::child::ChildHandle;
-use vibe_rs::server::{Client, Launch};
+use vibe_rs::server::Client;
 
 const HELPER_FD: &str = "VIBE_TEST_HELPER_ALIVE_FD";
 const GROUP_FD: &str = "VIBE_TEST_GROUP_ALIVE_FD";
@@ -47,21 +48,9 @@ async fn spawn_helper(test: &str) -> Helper {
     let (group, group_w) = pipe();
     std::env::set_var(HELPER_FD, alive_w.as_raw_fd().to_string());
     std::env::set_var(GROUP_FD, group_w.as_raw_fd().to_string());
-    let launch = Launch {
-        program: std::env::current_exe()
-            .expect("test executable")
-            .to_string_lossy()
-            .into_owned(),
-        args: vec![
-            "--ignored".into(),
-            "--exact".into(),
-            test_name!(test),
-            "--nocapture".into(),
-        ],
-        cwd: None,
-    };
-    let (_client, child, _notifications, _crash_rx) =
-        Client::spawn(launch).await.expect("spawn helper");
+    let (_client, child, _notifications, _crash_rx) = Client::spawn(self_launch(&test_name!(test)))
+        .await
+        .expect("spawn helper");
     drop((alive_w, group_w));
     let (group, grandchild) = blocking(move || {
         let mut group = BufReader::new(group);

@@ -138,6 +138,7 @@ pub fn leave_box(app: &mut App, client: &Arc<Client>) -> bool {
         Focus::ThemePicker => crate::theme_picker::cancel(app),
         Focus::ModelPicker => crate::model_picker::cancel(app),
         Focus::ThinkingPicker => crate::thinking_picker::cancel(app),
+        Focus::ModePicker => crate::mode_picker::cancel(app),
         Focus::LogLevelPicker => crate::log_level_picker::apply(app, client),
         Focus::Mcp => crate::mcp::close(app),
         Focus::Plugins => crate::plugins::close(app),

@@ -33,7 +33,7 @@ fn slash_mid_prompt_lists_matching_skills() {
     assert_eq!(labels(&app), ["/lint"]);
     assert_eq!(app.completion.entries[0].description, "Run the linters.");
     assert!(completion_manager::active_is_mention(&app));
-    assert!(!completion_manager::active_is_file(&app));
+    assert!(!completion_manager::active_is_at_mention(&app));
 }
 
 #[test]

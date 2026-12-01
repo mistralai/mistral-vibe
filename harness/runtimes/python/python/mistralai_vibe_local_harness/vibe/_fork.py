@@ -12,6 +12,7 @@ from mistralai_vibe_local_harness.vibe._errors import HarnessForkEntryNotFoundEr
 from mistralai_vibe_local_harness.vibe._projection import SKIPPED_USER_MESSAGE_OUTCOME
 from mistralai_vibe_local_harness.vibe._storage import (
     InteropHistoryMessageV1,
+    ManagedProcessV1,
     PluginLockV1,
     SessionMetadataV1,
     UnifiedInteropSourceV1,
@@ -184,23 +185,128 @@ def turn_public_start(
     """Where the Turn opened by the user message at ``anchor`` starts in public history.
 
     A Turn's pre_agent hooks run before its user message is recorded, so their
-    notices sit right before it. Hook notices carry no Turn id, so the Turn's
-    notices are the pre_agent notices directly before the message: a cut that
-    removes the message removes them too, and stops at any other entry.
+    notices sit right before it, naming the message's Turn: a cut that removes
+    the message removes them too, and stops at any other entry. Older sessions
+    recorded notices that name no Turn: those are taken by position, the
+    pre_agent notices directly before the message, unless the Turn's own named
+    notices came first, as they belong to an earlier Turn then.
     """
+    turn = public_entries[anchor].get("turnId")
     start = anchor
-    while start > 0 and _is_pre_agent_notice(public_entries[start - 1]):
+    named = False
+    while start > 0:
+        notice_turn = _pre_agent_notice_turn(public_entries[start - 1])
+        if notice_turn is _NOT_PRE_AGENT:
+            break
+        if notice_turn is None:
+            if named:
+                break
+        elif notice_turn != turn:
+            break
+        else:
+            named = True
         start -= 1
     return start
 
 
-def _is_pre_agent_notice(entry: Mapping[str, object]) -> bool:
+def public_fork_cut(
+    public_entries: Sequence[Mapping[str, object]],
+    entry_id: str | None,
+    *,
+    include_entry: bool,
+) -> int:
+    """Where a fork at ``entry_id`` cuts public history; the fork keeps what precedes it.
+
+    Without an entry, or for an entry public history no longer holds, nothing
+    is cut.
+    """
+    end = len(public_entries)
+    if entry_id is None:
+        return end
+    anchor = next(
+        (
+            index
+            for index, entry in enumerate(public_entries)
+            if entry.get("id") == entry_id and _is_user_entry(entry)
+        ),
+        None,
+    )
+    if anchor is None:
+        return end
+    if include_entry:
+        anchor = next(
+            (
+                index
+                for index in range(anchor + 1, end)
+                if _is_user_entry(public_entries[index])
+            ),
+            end,
+        )
+        if anchor == end:
+            return end
+    return turn_public_start(public_entries, anchor)
+
+
+def holds_user_entry(
+    public_entries: Sequence[Mapping[str, object]], entry_id: str
+) -> bool:
+    """Whether public history holds a user message with the id ``entry_id``."""
+    return any(
+        entry.get("id") == entry_id and _is_user_entry(entry)
+        for entry in public_entries
+    )
+
+
+def processes_started_before(
+    processes: Sequence[ManagedProcessV1],
+    public_entries: Sequence[Mapping[str, object]],
+    cut: int,
+) -> list[ManagedProcessV1]:
+    """The processes whose start lies in the public history before ``cut``.
+
+    Each process start is a ``process.start`` effect entry. A process whose
+    start entry sits only at or after the cut was started by a dropped Turn.
+    Any other process counts as started before the cut, including one whose
+    start entry public history no longer holds.
+    """
+    kept, dropped = public_entries[:cut], public_entries[cut:]
+    return [
+        process
+        for process in processes
+        if _holds_start_of(kept, process) or not _holds_start_of(dropped, process)
+    ]
+
+
+def _holds_start_of(
+    entries: Sequence[Mapping[str, object]], process: ManagedProcessV1
+) -> bool:
+    # A tool Action's effect entry is ``effect-{action_id}``, suffixed with
+    # ``-{n}`` when an earlier run already took that ID: a provider may reuse a
+    # call ID, so the entry must also name this process's own start call.
+    own = f"effect-{process.start_action_id}"
+    return any(
+        entry.get("type") == "effect"
+        and entry.get("title") == "process.start"
+        and entry.get("toolCallId") == process.start_call_id
+        and isinstance(entry_id := entry.get("id"), str)
+        and (entry_id == own or entry_id.startswith(f"{own}-"))
+        for entry in entries
+    )
+
+
+_NOT_PRE_AGENT = object()
+
+
+def _pre_agent_notice_turn(entry: Mapping[str, object]) -> object:
+    """The Turn a pre_agent hook notice names, ``None`` for none, or ``_NOT_PRE_AGENT``."""
     detail = entry.get("detail")
-    return (
+    if not (
         entry.get("type") == "notice"
         and isinstance(detail, Mapping)
         and cast(Mapping[str, object], detail).get("scope") == "pre_agent"
-    )
+    ):
+        return _NOT_PRE_AGENT
+    return entry.get("turnId")
 
 
 def _is_user_entry(entry: Mapping[str, object]) -> bool:

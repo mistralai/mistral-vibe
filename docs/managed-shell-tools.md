@@ -17,6 +17,8 @@ commands can be left alive with `background = true`, and interactive commands ca
 be driven with the matching stdin tool.
 
 POSIX `bash` reads permissions, allowlists, and denylists from `[tools.bash]`.
+`allowlist` replaces the default list; `allowlist_extra` adds to it, and is
+where "Always allow" saves a command.
 Supported POSIX and PowerShell readers also apply `sensitive_file_patterns`
 (the `.env` family by default) and require file-scoped approval before reading
 a match, including allowlisted commands. Wrappers such as `env`, `nice`,

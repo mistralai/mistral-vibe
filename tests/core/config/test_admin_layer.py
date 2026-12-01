@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from vibe.core.config.layers.admin import AdminConfigLayer
+from vibe.core.config.layers.admin import AdminConfigLayer, defines_provider
 from vibe.core.config.layers.default import DefaultConfigLayer
 from vibe.core.config.layers.overrides import OverridesLayer
 from vibe.core.config.orchestrator import ConfigOrchestrator
@@ -265,3 +265,77 @@ async def test_unmatched_admin_allowed_model_names_fail_closed() -> None:
             layers=[defaults, overrides, admin],
             default_layer_resolver=lambda: overrides,
         )
+
+
+@pytest.mark.asyncio
+async def test_admin_allowed_model_without_a_configured_model_is_not_a_warning() -> (
+    None
+):
+    defaults = DefaultConfigLayer(schema=VibeConfigSchema)
+    overrides = OverridesLayer(data={})
+    admin = AdminConfigLayer(
+        data={"allowed_models": ["mistral-vibe-cli-latest", "undefined-model-*"]}
+    )
+
+    orchestrator = await ConfigOrchestrator.create(
+        schema=VibeConfigSchema,
+        layers=[defaults, overrides, admin],
+        default_layer_resolver=lambda: overrides,
+    )
+
+    assert orchestrator.config.validation_warnings == ()
+
+
+@pytest.mark.asyncio
+async def test_admin_allowed_models_replace_a_user_list_without_warning() -> None:
+    defaults = DefaultConfigLayer(schema=VibeConfigSchema)
+    overrides = OverridesLayer(data={"allowed_models": ["typo-*"]})
+    admin = AdminConfigLayer(data={"allowed_models": ["mistral-vibe-cli-latest"]})
+
+    orchestrator = await ConfigOrchestrator.create(
+        schema=VibeConfigSchema,
+        layers=[defaults, overrides, admin],
+        default_layer_resolver=lambda: overrides,
+    )
+
+    assert orchestrator.config.allowed_models == ["mistral-vibe-cli-latest"]
+    assert orchestrator.config.validation_warnings == ()
+
+
+@pytest.mark.asyncio
+async def test_user_allowed_model_without_a_configured_model_is_a_warning() -> None:
+    defaults = DefaultConfigLayer(schema=VibeConfigSchema)
+    overrides = OverridesLayer(
+        data={"allowed_models": ["mistral-vibe-cli-latest", "undefined-model-*"]}
+    )
+
+    orchestrator = await ConfigOrchestrator.create(
+        schema=VibeConfigSchema,
+        layers=[defaults, overrides],
+        default_layer_resolver=lambda: overrides,
+    )
+
+    assert (
+        "Allowed model 'undefined-model-*' matches none of your configured models."
+        in orchestrator.config.validation_warnings
+    )
+
+
+@pytest.mark.asyncio
+async def test_defines_provider_names_only_the_org_config_providers() -> None:
+    overrides = OverridesLayer(
+        data={"providers": [{"name": "local", "api_base": "https://local.example"}]}
+    )
+    admin = AdminConfigLayer()
+    admin.load_managed_toml(
+        '[[providers]]\nname = "corp"\napi_base = "https://corp.example"\n'
+    )
+    orchestrator = await ConfigOrchestrator.create(
+        schema=VibeConfigSchema,
+        layers=[overrides, admin],
+        default_layer_resolver=lambda: overrides,
+    )
+
+    assert defines_provider(orchestrator, "corp")
+    assert not defines_provider(orchestrator, "local")
+    assert not defines_provider(orchestrator, "mistral")

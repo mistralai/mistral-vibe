@@ -12,10 +12,19 @@ import httpx
 import pytest
 import respx
 
+from mistralai_vibe_local_harness.session_protocol import (
+    SessionReadParams as HarnessSessionReadParams,
+)
 from tests.stubs.app_server import FakeSessionBackendServices
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._runtime import HarnessProcess
-from vibe.app_server._session_follower import EndedTurn, SessionFollowerConsumer
+from vibe.app_server._session_api_follower import SessionApiFeed
+from vibe.app_server._session_follower import (
+    EndedTurn,
+    FollowedSessionState,
+    RuntimeSessionFeed,
+    SessionFollowerConsumer,
+)
 from vibe.app_server.models import (
     CompletedEffectState,
     PublicCheckpointEntry,
@@ -46,6 +55,7 @@ class _Recorder(SessionFollowerConsumer):
         self.entries: list[PublicHistoryEntry] = []
         self.turn_ends: list[EndedTurn] = []
         self.resets = 0
+        self.states: list[FollowedSessionState] = []
         self._changed = asyncio.Event()
 
     def entry_reported(self, entry: PublicHistoryEntry) -> None:
@@ -58,6 +68,10 @@ class _Recorder(SessionFollowerConsumer):
 
     def history_reset(self) -> None:
         self.resets += 1
+        self._wake()
+
+    def state_updated(self, state: FollowedSessionState) -> None:
+        self.states.append(state)
         self._wake()
 
     async def wait_for(self, done: Callable[[], bool]) -> None:
@@ -389,3 +403,179 @@ async def test_a_failing_consumer_breaks_neither_the_follower_nor_the_stream(
     assert failing.calls > 0
     assert _texts(list(session.history), "assistant") == ["one", "two"]
     assert _texts(recorder.completed(), "assistant") == ["one", "two"]
+
+
+class _HeldFeeds:
+    """Holds one feed method of both runtime paths until released."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, method: str) -> None:
+        self.held = asyncio.Event()
+        self.release = asyncio.Event()
+        for feed_class in (RuntimeSessionFeed, SessionApiFeed):
+            original = getattr(feed_class, method)
+
+            async def held(feed: Any, *args: Any, _original: Any = original) -> None:
+                self.held.set()
+                await self.release.wait()
+                await _original(feed, *args)
+
+            monkeypatch.setattr(feed_class, method, held)
+
+
+async def _until_turn_ended(backend: Any) -> None:
+    async def wait() -> None:
+        while True:
+            read = await backend._session.read(
+                HarnessSessionReadParams(session_id=backend.session_id, history_limit=1)
+            )
+            latest = read.snapshot.state.latest_turn
+            if latest is not None and latest.status != "in_progress":
+                return
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(wait(), timeout=_TIMEOUT_S)
+
+
+@pytest.mark.asyncio
+async def test_the_open_does_not_wait_for_the_follower_and_misses_no_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A follower whose first read waits until released.
+    *Do*: Open a session, run a Turn to its end, then release the read.
+    *Assert*: The open answered before the read. Once the read lands, the
+    follower reports the Turn's user message, answer and end, once.
+    """
+    # Prepare
+    backend_contract_mistral_api.mock(
+        return_value=backend_contract_mistral_response("answer")
+    )
+    held = _HeldFeeds(monkeypatch, "start")
+    process = HarnessProcess(services=process_services)
+    monkeypatch.setattr(
+        process.connector_catalog, "resolve_catalog", AsyncMock(return_value=None)
+    )
+    host = cast(
+        Any,
+        process.create_session_backend_host(cast(Any, FakeSessionBackendServices())),
+    )
+    recorder = _Recorder()
+    try:
+        # Do
+        started = await asyncio.wait_for(
+            host.start(
+                SessionStartParams(agent_config=SessionOptions(cwd=str(tmp_path)))
+            ),
+            timeout=_TIMEOUT_S,
+        )
+        backend = started.backend
+        backend.session_follower.add_consumer(recorder)
+        await asyncio.wait_for(held.held.wait(), timeout=_TIMEOUT_S)
+        result = await backend.start_turn(
+            TurnStartParams(
+                session_id=backend.session_id, message=[TextContentBlock(text="Hi")]
+            )
+        )
+        if result.after_response is not None:
+            result.after_response()
+        await _until_turn_ended(backend)
+        heard_before_the_read = list(recorder.turn_ends)
+        held.release.set()
+        await recorder.wait_for(lambda: bool(recorder.turn_ends))
+        await asyncio.sleep(0.05)
+    finally:
+        held.release.set()
+        await host.shutdown()
+        await process.close()
+
+    # Assert
+    assert heard_before_the_read == []
+    assert _texts(recorder.completed(), "user") == ["Hi"]
+    assert _texts(recorder.completed(), "assistant") == ["answer"]
+    (ended,) = recorder.turn_ends
+    assert ended.turn is not None
+    assert ended.turn.status is PublicTurnStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_a_rewind_answers_before_the_follower_reconciles(
+    monkeypatch: pytest.MonkeyPatch,
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_persistent_session: AppServerSession,
+    opened_backends: list[Any],
+) -> None:
+    """*Prepare*: A session with two Turns, whose follower's reconciliation
+    after a rewind waits until released.
+    *Do*: Rewind in place to the second Turn, then release the follower.
+    *Assert*: The rewind answers while the follower still waits; the follower
+    then reports one history reset.
+    """
+    # Prepare
+    backend_contract_mistral_api.mock(
+        return_value=backend_contract_mistral_response("answer")
+    )
+    session = backend_contract_persistent_session
+    (backend,) = opened_backends
+    recorder = _Recorder()
+    backend.session_follower.add_consumer(recorder)
+    _ = [event async for event in session.act("First", client_message_id="u-1")]
+    _ = [event async for event in session.act("Second", client_message_id="u-2")]
+    await recorder.wait_for(lambda: len(recorder.turn_ends) == 2)
+    held = _HeldFeeds(monkeypatch, "history_rewound")
+
+    # Do
+    try:
+        await asyncio.wait_for(
+            session.resources.sessions.rewind("u-2", restore_files=False, inplace=True),
+            timeout=_TIMEOUT_S,
+        )
+        still_reconciling = not held.release.is_set() and held.held.is_set()
+    finally:
+        held.release.set()
+    await recorder.wait_for(lambda: recorder.resets > 0)
+
+    # Assert
+    assert still_reconciling
+    assert recorder.resets == 1
+
+
+@pytest.mark.asyncio
+async def test_a_turn_reports_the_session_running_then_idle(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_session: AppServerSession,
+    opened_backends: list[Any],
+) -> None:
+    """*Prepare*: A session its client follows.
+    *Do*: Run one Turn the model answers with text.
+    *Assert*: The follower reports the session running, then idle with no
+    open callback.
+    """
+    # Prepare
+    backend_contract_mistral_api.mock(
+        return_value=backend_contract_mistral_response("Hello")
+    )
+    session = backend_contract_session
+    (backend,) = opened_backends
+    recorder = _Recorder()
+    backend.session_follower.add_consumer(recorder)
+
+    # Do
+    _ = [event async for event in session.act("Hi")]
+    await recorder.wait_for(
+        lambda: (
+            bool(recorder.turn_ends)
+            and bool(recorder.states)
+            and recorder.states[-1].status == "idle"
+        )
+    )
+
+    # Assert
+    assert "running" in [state.status for state in recorder.states]
+    assert recorder.states[-1] == FollowedSessionState(
+        status="idle", open_callback_ids=frozenset()
+    )

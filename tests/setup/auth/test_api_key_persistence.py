@@ -330,9 +330,10 @@ def test_persist_returns_env_var_error_for_empty_env_var(
 
 
 class _FakeTelemetry:
-    def __init__(self, *, config_getter, launch_context=None) -> None:
+    def __init__(self, *, config_getter, launch_context=None, credentials=None) -> None:
         self.config_getter = config_getter
         self.launch_context = launch_context
+        self.credentials = credentials
         self.sent = False
         self.custom_domain: bool | None = None
 
@@ -378,6 +379,13 @@ def test_persist_telemetry_config_getter_honors_env_enable(
 
     assert len(captured) == 1
     assert captured[0].config_getter().enable_telemetry is True
+    assert captured[0].credentials is not None
+    provider = captured[0].credentials("MISTRAL_API_KEY")
+    auth = provider.auth_telemetry()
+    assert auth is not None
+    assert auth.auth_mechanism == "api_key"
+    assert auth.auth_mechanism_source == "explicit"
+    assert auth.credential_source == "os_keyring"
 
 
 def test_remove_deletes_keyring_env_and_process_env(

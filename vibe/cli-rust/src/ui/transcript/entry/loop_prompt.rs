@@ -10,10 +10,10 @@ use crate::ui::markdown::{self, LinkedLines, Sc};
 use crate::ui::theme;
 use crate::utils::{datetime, text};
 
-/// `⏵ title`; unfolded, the instructions and `loop {id} - {fired at}` hang under a `│`/`└` border.
+/// `⏵ title`; unfolded, the instructions, the `hooks` rows and `loop {id} - {fired at}` hang under a `│`/`└` border.
 pub(super) fn push_loop_prompt(
     lines: &mut LinkedLines,
-    prompt: &str,
+    (prompt, hooks): (&str, LinkedLines),
     fired: &FiredLoop,
     expanded: bool,
     (marker_style, title_style): (Style, Style),
@@ -35,10 +35,13 @@ pub(super) fn push_loop_prompt(
     for line in body.lines() {
         content.append(wrapped(line, muted, width));
     }
-    push_fired_loop(&mut content, fired);
-    let last = content.len() - 1;
-    content.prefix(|index| Span::styled(if index == last { "└ " } else { "│ " }, muted));
+    content.prefix(|_| Span::styled("│ ", muted));
     lines.append(content);
+    lines.append(hooks);
+    let mut fired_line = LinkedLines::default();
+    push_fired_loop(&mut fired_line, fired);
+    fired_line.prefix(|_| Span::styled("└ ", muted));
+    lines.append(fired_line);
 }
 
 /// `text` wrapped to `width`; an empty line keeps its row.

@@ -256,14 +256,14 @@ fn a_cut_off_summary_is_asked_for_again_with_the_instruction() {
     ] {
         let attempt = start.attempt();
         let retry = start
-            .after_cut_off(Some("partial".to_string()), &[], budget(None), &prompts)
+            .after_cut_off(partial("partial"), &[], budget(None), &prompts)
             .unwrap()
             .expect("a first cut-off is retried");
         assert_eq!(
             retry.phase(),
             &CompactionPhase::CutOffRetry {
                 attempt: 1,
-                partial: Some("partial".to_string()),
+                partial: partial("partial"),
             }
         );
         assert_eq!(retry.attempt(), attempt + 1);
@@ -275,7 +275,7 @@ fn a_cut_off_summary_is_asked_for_again_with_the_instruction() {
 #[test]
 fn an_empty_cut_off_text_is_no_partial() {
     let retry = in_context()
-        .after_cut_off(Some("  \n".to_string()), &[], budget(None), &prompts())
+        .after_cut_off(partial("  \n"), &[], budget(None), &prompts())
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -291,17 +291,12 @@ fn an_empty_cut_off_text_is_no_partial() {
 fn a_cut_off_retry_cut_off_again_has_no_retry_left() {
     let prompts = prompts();
     let retry = in_context()
-        .after_cut_off(Some("partial".to_string()), &[], budget(None), &prompts)
+        .after_cut_off(partial("partial"), &[], budget(None), &prompts)
         .unwrap()
         .unwrap();
     assert!(
         retry
-            .after_cut_off(
-                Some("a longer partial".to_string()),
-                &[],
-                budget(None),
-                &prompts
-            )
+            .after_cut_off(partial("a longer partial"), &[], budget(None), &prompts)
             .unwrap()
             .is_none()
     );
@@ -310,21 +305,15 @@ fn a_cut_off_retry_cut_off_again_has_no_retry_left() {
 #[test]
 fn the_longer_partial_is_kept() {
     assert_eq!(
-        longer(Some("short".to_string()), Some("much longer".to_string())),
-        Some("much longer".to_string())
+        longer(partial("short"), partial("much longer")),
+        partial("much longer")
     );
     assert_eq!(
-        longer(Some("much longer".to_string()), Some("short".to_string())),
-        Some("much longer".to_string())
+        longer(partial("much longer"), partial("short")),
+        partial("much longer")
     );
-    assert_eq!(
-        longer(None, Some("new".to_string())),
-        Some("new".to_string())
-    );
-    assert_eq!(
-        longer(Some("old".to_string()), None),
-        Some("old".to_string())
-    );
+    assert_eq!(longer(None, partial("new")), partial("new"));
+    assert_eq!(longer(partial("old"), None), partial("old"));
 }
 
 #[test]
@@ -427,12 +416,7 @@ fn a_standalone_request_is_refitted_until_its_minimal_size_is_refused() {
 fn a_refused_cut_off_retry_keeps_its_phase_and_partial() {
     let prompts = prompts();
     let retry = initial(&history(), Some(1_000_000))
-        .after_cut_off(
-            Some("partial".to_string()),
-            &[],
-            budget(Some(1_000_000)),
-            &prompts,
-        )
+        .after_cut_off(partial("partial"), &[], budget(Some(1_000_000)), &prompts)
         .unwrap()
         .unwrap();
     let refit = retry
@@ -530,4 +514,9 @@ fn restore_refits_under_the_recorded_refit_limit() {
         .unwrap(),
     );
     assert_eq!(restored, refit);
+}
+
+/// A cut-off text without usage; `None` when it is empty.
+fn partial(text: &str) -> Option<PartialSummary> {
+    PartialSummary::new(Some(text.to_string()), None)
 }

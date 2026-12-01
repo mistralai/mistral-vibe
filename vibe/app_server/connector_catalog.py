@@ -21,13 +21,13 @@ import httpx2
 from opentelemetry import trace
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
-from vibe.app_server._connector_mcp_apps import connector_tool_ui
 from vibe.app_server._connector_observability import (
     ConnectorCatalogOutcome,
     add_connector_cache_read,
     record_connector_catalog_operation,
 )
 from vibe.app_server._dispatch import DispatchResult, RequestFailure, method_not_found
+from vibe.app_server._mcp_apps import connector_tool_ui
 from vibe.app_server._model import ProtocolModel, validate_wire
 from vibe.app_server._session_backend_port import (
     ConnectorAuthAction,
@@ -128,8 +128,6 @@ _DEFAULT_BUILTIN_CONNECTORS = builtin_connectors(
 )
 
 
-# Resolves the caller's org/workspace once per (base_url, api_key) for the console link.
-_IDENTITY_CACHE = IdentityCache()
 _WHOAMI_CACHE = WhoAmICache()
 # Last /whoami failure per key, so an unreachable console doesn't slow every read.
 _WHOAMI_FAILED_AT: dict[tuple[str, str], float] = {}
@@ -552,7 +550,9 @@ class SharedConnectorCatalog:
         policy: RefreshPolicy = CONNECTOR_CATALOG_POLICY,
         first_wait_s: float = CONNECTOR_CATALOG_FETCH_TIMEOUT_S,
         clock: Callable[[], float] = time.time,
+        identity: IdentityCache,
     ) -> None:
+        self.identity = identity
         self._fetch_bootstrap = fetch_bootstrap or _fetch_bootstrap
         self._first_wait_s = first_wait_s
         # The accounts a live session follows, and by how many sessions.
@@ -930,7 +930,9 @@ class ConnectorCatalogService:
             else None
         )
         manage_url, private_connectors_hidden = await asyncio.gather(
-            _manage_connectors_url(context.orchestrator.config, self._credentials),
+            _manage_connectors_url(
+                context.orchestrator.config, self._shared.identity, self._credentials
+            ),
             _private_connectors_hidden(context.orchestrator.config, self._credentials),
         )
         return ConnectorCatalogReadResponse(
@@ -1976,7 +1978,9 @@ async def _provider_snapshot(
 
 
 async def _manage_connectors_url(
-    config: VibeConfigSchema, credentials: PlatformCredentialFactory | None = None
+    config: VibeConfigSchema,
+    identity_cache: IdentityCache,
+    credentials: PlatformCredentialFactory | None = None,
 ) -> str | None:
     """Build the console "manage connectors" link for the caller's tenant.
 
@@ -1993,7 +1997,7 @@ async def _manage_connectors_url(
         return None
     # Identity lives under the versioned API base (/v1/users/me), not the bare
     # server root that provider.base_url uses for the connectors bootstrap path.
-    identity = await _IDENTITY_CACHE.resolve(
+    identity = await identity_cache.resolve(
         base_url=mistral_provider.api_base, credentials=provider.credentials
     )
     if identity is None or identity.organization is None or identity.workspace is None:

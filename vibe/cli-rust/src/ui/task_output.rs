@@ -60,6 +60,7 @@ pub fn hints(app: &App, view: &OutputView, scrolls: bool) -> Vec<Hint> {
         list.push(("s", action::STOP));
     }
     list.push(hints::SEARCH);
+    list.push(hints::expand(app.rail.expanded));
     // With no task left, Esc closes the window instead of going back to an empty list.
     list.push(match app.session.background_tasks.is_empty() {
         true => hints::CLOSE,
@@ -107,15 +108,9 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect, content: Rect) {
             f.buffer_mut().set_line(text.x, y, &line, text.width);
         }
     }
-    if rows > usize::from(text.height) {
-        let bar = Rect {
-            x: content.right() - 1,
-            width: 1,
-            ..text
-        };
-        let target = crate::mouse::MouseTarget::RailWindow;
-        super::scrollbar::draw_large(app, f, target, bar, rows, text.height.into(), top);
-    }
+    let target = crate::mouse::MouseTarget::RailWindow;
+    let x = content.right().saturating_sub(1);
+    super::scrollbar::column(app, f, target, x, text, rows, top);
     let row = Rect {
         y: text.bottom(),
         height: 1,

@@ -3,10 +3,10 @@
 
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
-use ratatui::widgets::{Block, Borders, Clear};
 use ratatui::Frame;
 
-use super::{list_cursor, theme};
+use super::theme::{self, on_bg};
+use super::{list_cursor, popup_box};
 use crate::app::App;
 use crate::hints::{self, action, key, Hint};
 use crate::rewind::{options, Step};
@@ -14,6 +14,8 @@ use crate::rewind::{options, Step};
 /// Preview characters kept in the title.
 const PREVIEW_LIMIT: usize = 80;
 const TITLE_PREFIX: &str = "Rewind to: ";
+/// Running processes listed before the rest are summed up in one row.
+const PROCESS_LIMIT: usize = 5;
 
 /// One rendered row: `(text, style)` runs starting at the content column.
 type Row = Vec<(String, Style)>;
@@ -32,16 +34,8 @@ fn draw_box(f: &mut Frame, area: Rect, rows: &[Row]) {
     if area.height < 3 {
         return;
     }
-    f.render_widget(Clear, area);
+    popup_box::frame(f, area, on_bg::border());
     let bg = theme::background();
-    f.buffer_mut().set_style(area, Style::default().bg(bg));
-    f.render_widget(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(theme::border_style().bg(bg)),
-        area,
-    );
-
     // One border column plus the `padding: 0 1` of `#rewind-app`.
     let x = area.x + 2;
     let visible = area.height.saturating_sub(2) as usize;
@@ -83,6 +77,9 @@ fn rows(app: &App, width: u16) -> Vec<Row> {
         })
         .collect();
     rows.push(Vec::new());
+    if app.rewind.step == Step::StopProcesses {
+        rows.extend(processes(&app.rewind.processes, width));
+    }
     for (index, label) in options(app).iter().enumerate() {
         let style = if index == app.rewind.list.selected() {
             list_cursor::style()
@@ -96,6 +93,27 @@ fn rows(app: &App, width: u16) -> Vec<Row> {
     rows
 }
 
+/// The stop step's explanation: the running commands, one per row, then a gap.
+fn processes(commands: &[String], width: u16) -> Vec<Row> {
+    let text = Style::default().fg(theme::foreground());
+    let mut rows = vec![vec![(
+        "These background processes are still running:".to_owned(),
+        text,
+    )]];
+    let width = usize::from(width.saturating_sub(2));
+    for command in commands.iter().take(PROCESS_LIMIT) {
+        let line = command.lines().next().unwrap_or_default();
+        let line = crate::utils::text::ellipsize(line, width);
+        rows.push(vec![(format!("  {line}"), theme::muted_style())]);
+    }
+    if commands.len() > PROCESS_LIMIT {
+        let more = format!("  and {} more", commands.len() - PROCESS_LIMIT);
+        rows.push(vec![(more, theme::muted_style())]);
+    }
+    rows.push(Vec::new());
+    rows
+}
+
 /// The hints for the current step.
 fn help(app: &App) -> &'static [Hint] {
     const PICK: Hint = (key::NAV, action::PICK_OPTION);
@@ -103,6 +121,7 @@ fn help(app: &App) -> &'static [Hint] {
     const QUIT: Hint = ("q", action::QUIT);
     match app.rewind.step {
         Step::Persistence => &[PICK, CONFIRM, hints::BACK, QUIT],
+        Step::StopProcesses => &[CONFIRM, hints::BACK, QUIT],
         Step::Action => &[
             (key::LEFT_ESC, action::PREVIOUS),
             (key::RIGHT, action::NEXT),

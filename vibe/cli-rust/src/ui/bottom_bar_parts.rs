@@ -3,8 +3,16 @@
 use ratatui::style::Style;
 use ratatui::text::Span;
 
-use super::footer_fit::{Form, Tone};
+use super::footer_fit::{Form, Tone, GAUGE_SEP};
 use super::theme;
+
+/// The `← sessions · ` hint leading the footer cwd when Left opens Sessions.
+pub fn sessions_hint() -> Vec<Span<'static>> {
+    let mut spans =
+        super::hint_line::spans(&[(crate::hints::key::LEFT, crate::hints::action::SESSIONS)]);
+    spans.push(Span::styled(GAUGE_SEP, theme::muted_style()));
+    spans
+}
 
 pub fn spans(form: Form) -> Vec<Span<'static>> {
     form.into_iter()

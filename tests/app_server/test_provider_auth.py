@@ -830,15 +830,21 @@ def _record_probes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 class TestCliOidcSource:
-    """With ``VIBE_CLI_OIDC_ENABLED``, ``MISTRAL_API_KEY`` resolves from the
+    """When CLI OIDC is selected, ``MISTRAL_API_KEY`` resolves from the
     CLI OIDC sign-in and never reads an API-key source, so the view reports the
     sign-in and inspects nothing else.
     """
 
     @pytest.fixture(autouse=True)
     def _cli_oidc_enabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from vibe.setup.auth._auth_mechanism import (
+            AuthMechanism,
+            write_persisted_auth_mechanism,
+        )
+
         monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        write_persisted_auth_mechanism(AuthMechanism.OIDC)
 
     @pytest.mark.asyncio
     async def test_signed_in_session_is_reported_over_a_keyring_api_key(
@@ -941,6 +947,59 @@ class TestCliOidcSource:
             (ProviderCredentialSourceKind.OS_KEYRING, "present"),
         ]
 
+    @pytest.mark.asyncio
+    async def test_bound_api_key_connection_reports_api_key_even_when_global_is_oidc(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``/status`` follows the connection's bound mechanism when passed,
+        rather than global state.
+        """
+        monkeypatch.setenv("MISTRAL_API_KEY", "env-key")
+        monkeypatch.setattr(provider_auth_module, "env_value_origin", lambda _key: None)
+        monkeypatch.setattr(
+            provider_auth_module, "probe_keyring", lambda _var: SourceProbe(value=None)
+        )
+        monkeypatch.setattr(
+            provider_auth_module,
+            "probe_env_file",
+            lambda _path, _var: SourceProbe(value=None),
+        )
+
+        view = await read_provider_auth(_mistral_config(), uses_cli_oidc=False)
+
+        assert _kinds(view) == [(ProviderCredentialSourceKind.PROCESS_ENV, "in_use")]
+
+    @pytest.mark.asyncio
+    async def test_mistral_provider_with_empty_env_var_reports_cli_oidc_when_bound(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A Mistral provider with ``api_key_env_var == ""`` on a CLI OIDC
+        connection still probes and reports ``CLI_OIDC`` instead of ``NONE``.
+        """
+        monkeypatch.setattr(
+            "vibe.setup.auth._oidc_runtime.read_stored_oidc_credential",
+            lambda: OIDC_API_KEY,
+        )
+        provider = ProviderConfig(
+            name="mistral",
+            api_base="https://api.mistral.ai/v1",
+            api_key_env_var="",
+            backend=Backend.MISTRAL,
+        )
+        model = ModelConfig(
+            name="mistral-medium-latest", provider="mistral", alias="mistral-medium"
+        )
+        config = build_test_vibe_config(
+            providers=[provider], models=[model], active_model="mistral-medium"
+        )
+
+        view = await read_provider_auth(config, uses_cli_oidc=True)
+        source = await active_credential_source(provider, uses_cli_oidc=True)
+
+        assert view.auth_kind is ProviderAuthKind.API_KEY
+        assert _kinds(view) == [(ProviderCredentialSourceKind.CLI_OIDC, "in_use")]
+        assert source is ProviderCredentialSourceKind.CLI_OIDC
+
 
 _OIDC_SLOT = ("ai.mistral.vibe.oidc", "cli-oidc:v1:tokens")
 _API_KEY_SLOT = ("ai.mistral.vibe", "MISTRAL_API_KEY")
@@ -975,12 +1034,18 @@ class TestCliOidcStoredSession:
 
     @pytest.fixture(autouse=True)
     def _cli_oidc_enabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from vibe.setup.auth._auth_mechanism import (
+            AuthMechanism,
+            write_persisted_auth_mechanism,
+        )
+
         for name in list(os.environ):
             if name.startswith("VIBE_CLI_OIDC_"):
                 monkeypatch.delenv(name)
         monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
+        write_persisted_auth_mechanism(AuthMechanism.OIDC)
 
     @pytest.mark.asyncio
     async def test_a_stored_session_is_read_from_the_oidc_keyring_slot(self) -> None:

@@ -5,6 +5,7 @@ from collections.abc import Callable
 import contextlib
 import json
 from pathlib import Path
+import time
 import tomllib
 from typing import Any
 
@@ -13,6 +14,14 @@ import pytest
 import respx
 import tomli_w
 
+from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+    HistoryEntry,
+    MessageHistoryEntry,
+)
+from mistralai_vibe_local_harness.session_protocol import JsonObject
+from mistralai_vibe_local_harness.vibe import (
+    _session_api_entries as session_api_entries,
+)
 from tests.app_server.backend_contract.conftest import (
     BackendContractConnection,
     connect_backend_contract_host,
@@ -22,7 +31,9 @@ from vibe.app_server.events import (
     CallbackRequested,
     HistoryEntryAdded,
     SessionSnapshot,
+    SessionUpdated,
     StatsUpdated,
+    TurnStarted,
 )
 from vibe.app_server.models import (
     ApprovalCallbackOutput,
@@ -50,6 +61,7 @@ from vibe.app_server.protocol import (
     SessionOptions,
     SessionReadParams,
     SessionReadResponse,
+    SessionResumeParams,
     SessionTurnsListParams,
     SessionTurnsListResponse,
     TurnRetryParams,
@@ -538,6 +550,77 @@ async def test_interrupt_closes_shell_approval_callback(
 
 
 @pytest.mark.asyncio
+async def test_cancel_the_turn_interrupts_it_without_running_the_tool(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    tmp_path,
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A Turn waits for the user's approval of a shell command.
+    *Do*: Answer "cancel the Turn".
+    *Assert*: The Turn ends interrupted, the command never ran, no model request
+      followed the answer, and the approval is closed.
+    """
+    marker = tmp_path / "ran"
+    backend_contract_mistral_api.mock(
+        return_value=backend_contract_mistral_response(
+            "",
+            tool_calls=[
+                {
+                    "id": "bash-1",
+                    "index": 0,
+                    "function": {
+                        "name": "bash",
+                        "arguments": json.dumps({
+                            "command": f"touch {marker}",
+                            "timeout_seconds": 5,
+                        }),
+                    },
+                }
+            ],
+        )
+    )
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(cwd=str(tmp_path), enabled_tools=["bash"]),
+        capabilities=ClientCapabilities(callback_kinds=["approval"]),
+        process_services=process_services,
+    )
+    callback_id: str | None = None
+    requests_before_answer = 0
+    try:
+        session = await connection.host.open_session()
+
+        async for event in session.act("run shell with approval"):
+            if isinstance(event, CallbackRequested):
+                callback_id = event.callback.callback_id
+                requests_before_answer = backend_contract_mistral_api.call_count
+                await session.respond_to_callback(
+                    callback_id,
+                    ApprovalCallbackOutput(
+                        decision=ApprovalDecision(type=ApprovalDecisionType.CANCEL_TURN)
+                    ),
+                )
+
+        assert callback_id is not None
+        latest_turn = session.state.latest_turn
+        assert latest_turn is not None
+        assert latest_turn.status is PublicTurnStatus.INTERRUPTED
+        assert not marker.exists()
+        assert backend_contract_mistral_api.call_count == requests_before_answer
+        assert session.state.active_callbacks == []
+        with pytest.raises(AppServerResponseError) as exc_info:
+            await session.respond_to_callback(
+                callback_id,
+                ApprovalCallbackOutput(
+                    decision=ApprovalDecision(type=ApprovalDecisionType.APPROVE)
+                ),
+            )
+        assert exc_info.value.error.code is ProtocolErrorCode.CALLBACK_CLOSED
+    finally:
+        await connection.host.close()
+
+
+@pytest.mark.asyncio
 async def test_context_injection_adds_a_public_user_message(
     backend_contract_session: AppServerSession,
 ) -> None:
@@ -653,6 +736,245 @@ async def test_retry_reruns_a_failed_turn_without_a_visible_prompt(
 
 
 @pytest.mark.asyncio
+async def test_retry_records_the_turn_it_retried_on_the_session(
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[[str], httpx.Response],
+    backend_contract_session: AppServerSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vibe.app_server._unified_harness_backend_adapter import (
+        UnifiedHarnessBackendAdapter,
+    )
+    from vibe.core.types import SessionMetadata
+
+    store = UnifiedHarnessBackendAdapter._store_metadata_locked
+
+    async def slow_retried_turn_writes(
+        self: UnifiedHarnessBackendAdapter,
+        metadata: SessionMetadata,
+        *,
+        derived: frozenset[str] = frozenset(),
+    ) -> SessionMetadata:
+        # A slow disk must not let the retry's turn show before its record.
+        if metadata.retried_turn_ids:
+            await asyncio.sleep(0.2)
+        return await store(self, metadata, derived=derived)
+
+    monkeypatch.setattr(
+        UnifiedHarnessBackendAdapter, "_store_metadata_locked", slow_retried_turn_writes
+    )
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            httpx.Response(400, json={"message": "provider rejected the request"}),
+            backend_contract_mistral_response("recovered"),
+            backend_contract_mistral_response("next answer"),
+        ]
+    )
+    with pytest.raises(AppServerTurnError):
+        _ = [event async for event in backend_contract_session.act("fail first")]
+    failed_turn = backend_contract_session.state.latest_turn
+    assert failed_turn is not None
+
+    events = [event async for event in backend_contract_session.retry(failed_turn.id)]
+    # The next turn writes the session metadata again, which must keep the id.
+    events += [event async for event in backend_contract_session.act("go on")]
+    read = SessionReadResponse.model_validate(
+        await backend_contract_connection.client.request(
+            "session/read",
+            SessionReadParams(session_id=backend_contract_session.session_id),
+        )
+    )
+
+    assert read.state.session.retried_turn_ids == [failed_turn.id]
+    recorded = next(
+        index
+        for index, event in enumerate(events)
+        if isinstance(event, SessionUpdated)
+        and any(
+            operation.path == "/retriedTurnIds" and operation.value == [failed_turn.id]
+            for operation in event.patch
+        )
+    )
+    retry_started = next(
+        index
+        for index, event in enumerate(events)
+        if isinstance(event, TurnStarted) and event.turn.id != failed_turn.id
+    )
+    # Clients must never draw the retry's answer under the error it answers.
+    assert recorded < retry_started
+
+
+def _carries_retried_turns(data: bytes) -> bool:
+    return bool(json.loads(data).get("retried_turn_ids"))
+
+
+@pytest.mark.asyncio
+async def test_retry_runs_when_recording_the_retried_turn_fails(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[[str], httpx.Response],
+    backend_contract_persistent_session: AppServerSession,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from vibe.app_server import _session_data_store
+
+    write = _session_data_store.atomic_write_bytes
+
+    def fail_retried_turn_writes(path: Path, data: bytes) -> None:
+        if _carries_retried_turns(data):
+            raise OSError("disk full")
+        write(path, data)
+
+    monkeypatch.setattr(
+        _session_data_store, "atomic_write_bytes", fail_retried_turn_writes
+    )
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            httpx.Response(400, json={"message": "provider rejected the request"}),
+            backend_contract_mistral_response("recovered"),
+        ]
+    )
+    session = backend_contract_persistent_session
+    with pytest.raises(AppServerTurnError):
+        _ = [event async for event in session.act("fail first")]
+    failed_turn = session.state.latest_turn
+    assert failed_turn is not None
+
+    _ = [event async for event in session.retry(failed_turn.id)]
+
+    assert backend_contract_mistral_api.call_count == 2
+    assert "Failed to record the retried turn" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_retry_answered_just_before_a_close_is_recorded_on_reopen(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[[str], httpx.Response],
+    backend_contract_persistent_connection: BackendContractConnection,
+    backend_contract_persistent_session: AppServerSession,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    from vibe.app_server import _session_data_store
+
+    write = _session_data_store.atomic_write_bytes
+
+    def slow_retried_turn_writes(path: Path, data: bytes) -> None:
+        # Long enough that a close not waiting for it would reopen first.
+        if _carries_retried_turns(data):
+            time.sleep(1.0)
+        write(path, data)
+
+    monkeypatch.setattr(
+        _session_data_store, "atomic_write_bytes", slow_retried_turn_writes
+    )
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            httpx.Response(400, json={"message": "provider rejected the request"}),
+            backend_contract_mistral_response("recovered"),
+        ]
+    )
+    session = backend_contract_persistent_session
+    session_id = session.session_id
+    with pytest.raises(AppServerTurnError):
+        _ = [event async for event in session.act("fail first")]
+    failed_turn = session.state.latest_turn
+    assert failed_turn is not None
+
+    await backend_contract_persistent_connection.client.request(
+        "turn/retry",
+        TurnRetryParams(session_id=session_id, expected_turn_id=failed_turn.id),
+    )
+    await session.close()
+    await backend_contract_persistent_connection.host.close()
+    reopened = await connect_backend_contract_host(
+        session_options=SessionOptions(),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    try:
+        await reopened.client.request(
+            "session/resume", SessionResumeParams(session_id=session_id)
+        )
+        read = SessionReadResponse.model_validate(
+            await reopened.client.request(
+                "session/read", SessionReadParams(session_id=session_id)
+            )
+        )
+    finally:
+        await reopened.host.close()
+
+    assert read.state.session.retried_turn_ids == [failed_turn.id]
+
+
+@pytest.mark.asyncio
+async def test_a_metadata_write_racing_a_retry_keeps_the_retried_turn(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[[str], httpx.Response],
+    backend_contract_session: AppServerSession,
+    opened_backends: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vibe.app_server._unified_harness_backend_adapter import (
+        UnifiedHarnessBackendAdapter,
+    )
+    from vibe.core.types import SessionMetadata
+
+    store = UnifiedHarnessBackendAdapter._store_metadata_locked
+    racing_entered = asyncio.Event()
+    release_racing = asyncio.Event()
+    release_record = asyncio.Event()
+
+    async def held_store(
+        self: UnifiedHarnessBackendAdapter,
+        metadata: SessionMetadata,
+        *,
+        derived: frozenset[str] = frozenset(),
+    ) -> SessionMetadata:
+        if metadata.retried_turn_ids:
+            await release_record.wait()
+        elif not release_racing.is_set():
+            racing_entered.set()
+            await release_racing.wait()
+        return await store(self, metadata, derived=derived)
+
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            httpx.Response(400, json={"message": "provider rejected the request"}),
+            backend_contract_mistral_response("recovered"),
+        ]
+    )
+    with pytest.raises(AppServerTurnError):
+        _ = [event async for event in backend_contract_session.act("fail first")]
+    failed_turn = backend_contract_session.state.latest_turn
+    assert failed_turn is not None
+    backend = opened_backends[-1]
+    started = await backend.retry_turn(
+        TurnRetryParams(
+            session_id=backend_contract_session.session_id,
+            expected_turn_id=failed_turn.id,
+        )
+    )
+    monkeypatch.setattr(
+        UnifiedHarnessBackendAdapter, "_store_metadata_locked", held_store
+    )
+    try:
+        # A write built from the metadata before the retry was shown.
+        racing = asyncio.create_task(backend._persist_session_metadata())
+        await racing_entered.wait()
+        assert started.after_response is not None
+        started.after_response()
+        release_racing.set()
+        await racing
+
+        assert backend._metadata.retried_turn_ids == [failed_turn.id]
+    finally:
+        release_racing.set()
+        release_record.set()
+
+
+@pytest.mark.asyncio
 async def test_retry_after_a_completed_turn_is_refused_as_nothing_to_retry(
     backend_contract_mistral_api: respx.Route,
     backend_contract_mistral_response: Callable[[str], httpx.Response],
@@ -743,6 +1065,47 @@ async def test_retry_resent_after_its_response_was_lost_starts_afresh(
     )
 
     assert resent.response.turn.id != lost.response.turn.id
+    assert backend_contract_mistral_api.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_an_abandoned_retry_does_not_record_the_turn_it_retried(
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[[str], httpx.Response],
+    backend_contract_session: AppServerSession,
+    opened_backends: list[Any],
+) -> None:
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            httpx.Response(400, json={"message": "provider rejected the request"}),
+            backend_contract_mistral_response("an answer to the new message"),
+        ]
+    )
+    with pytest.raises(AppServerTurnError):
+        _ = [event async for event in backend_contract_session.act("fail first")]
+    failed_turn = backend_contract_session.state.latest_turn
+    assert failed_turn is not None
+    backend = opened_backends[-1]
+
+    lost = await backend.retry_turn(
+        TurnRetryParams(
+            session_id=backend_contract_session.session_id,
+            expected_turn_id=failed_turn.id,
+            idempotency_key="retry-key",
+        )
+    )
+    assert lost.on_response_abandoned is not None
+    lost.on_response_abandoned()
+    _ = [event async for event in backend_contract_session.act("something else")]
+    read = SessionReadResponse.model_validate(
+        await backend_contract_connection.client.request(
+            "session/read",
+            SessionReadParams(session_id=backend_contract_session.session_id),
+        )
+    )
+
+    assert read.state.session.retried_turn_ids == []
     assert backend_contract_mistral_api.call_count == 2
 
 
@@ -1458,3 +1821,117 @@ async def test_rejects_unsupported_approval_scope_without_closing_the_callback(
 
     assert saw_approval
     assert note.read_text() == "hello\n"
+
+
+@pytest.fixture
+def stripped_message_sources(
+    monkeypatch: pytest.MonkeyPatch, session_api_path: bool
+) -> list[str]:
+    """The local runtime's Session API messages, without their ``vibe.source``.
+
+    The target runtime writes no source, so on the Session API path the app
+    server works it out from the history alone; the direct path keeps the
+    local runtime's own sources, which the test compares against. Returns the
+    IDs of the messages whose source was dropped, so a test can check that
+    the stripping still happens.
+    """
+    stripped: list[str] = []
+    if not session_api_path:
+        return stripped
+    builders = session_api_entries.ENTRY_BUILDERS
+    build_message = builders["message"]
+
+    def without_source(raw: JsonObject, base: dict[str, Any]) -> HistoryEntry:
+        entry = build_message(raw, base)
+        assert isinstance(entry, MessageHistoryEntry)
+        if "vibe.source" not in entry.annotations:
+            return entry
+        stripped.append(entry.id)
+        annotations = {
+            key: value
+            for key, value in entry.annotations.items()
+            if key != "vibe.source"
+        }
+        return entry.model_copy(update={"annotations": annotations})
+
+    monkeypatch.setitem(builders, "message", without_source)
+    return stripped
+
+
+@pytest.mark.asyncio
+async def test_a_steered_turn_shows_its_start_and_steer_and_keeps_them_after_a_resume(
+    backend_contract_gated_mistral_response: Callable[..., httpx.Response],
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_persistent_connection: BackendContractConnection,
+    process_services: ProcessServices,
+    session_api_path: bool,
+    stripped_message_sources: list[str],
+) -> None:
+    """*Prepare*: A Session whose model answer is held, with the runtime's
+        own source left out of the Session API entries.
+    *Do*: Start a Turn, steer it with the client's message ID, let the model
+        answer, then resume the Session on a new host.
+    *Assert*: Live and after the resume, the first message is the Turn's
+        start, the steer keeps its ID and is a steer, and the model's answers
+        are the runtime's, as the direct path shows them.
+    """
+    # Prepare
+    started = asyncio.Event()
+    release = asyncio.Event()
+    backend_contract_mistral_api.mock(
+        return_value=backend_contract_gated_mistral_response(
+            "answered", started=started, release=release
+        )
+    )
+    session = await backend_contract_persistent_connection.host.open_session()
+
+    # Do
+    async def consume_turn() -> None:
+        _ = [event async for event in session.act("start", client_message_id="u1")]
+
+    turn = asyncio.create_task(consume_turn())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        active_turn = await _await_latest_turn(session)
+        await session.inject_user_context(
+            "steer", as_message=True, client_message_id="u2"
+        )
+        release.set()
+        await asyncio.wait_for(turn, timeout=10)
+        live = _message_sources(session.history)
+        session_id = session.session_id
+    finally:
+        release.set()
+        await session.close()
+    resumed_connection = await connect_backend_contract_host(
+        session_options=SessionOptions(),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    resumed = await resumed_connection.host.resume_session(session_id)
+    try:
+        reopened = _message_sources(resumed.history)
+    finally:
+        await resumed.close()
+        await resumed_connection.host.close()
+
+    # Assert
+    if session_api_path:
+        assert {"u1", "u2"} <= set(stripped_message_sources)
+    assert live == reopened
+    assert [
+        (m_id, source, turn) for m_id, role, source, turn in live if role == "user"
+    ] == [("u1", "turn_start", active_turn.id), ("u2", "turn_steer", active_turn.id)]
+    answers = [source for _, role, source, _ in live if role == "assistant"]
+    assert answers and set(answers) == {"harness"}
+
+
+def _message_sources(
+    history: list[PublicHistoryEntry],
+) -> list[tuple[str, str, str | None, str | None]]:
+    """Each message's ID, role, source and Turn, in history order."""
+    return [
+        (entry.id, entry.role, entry.source, entry.turn_id)
+        for entry in history
+        if isinstance(entry, PublicMessageEntry)
+    ]

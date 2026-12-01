@@ -21,12 +21,15 @@ if TYPE_CHECKING:
     from vibe.app_server.protocol import (
         ClientCapabilities,
         ClientInfo,
+        SessionBotApprovalParams,
         SessionPeerArchiveParams,
         SessionPeerArchiveResponse,
         SessionPeerListParams,
         SessionPeerListResponse,
         SessionPeerMarkSeenParams,
         SessionPeerMarkSeenResponse,
+        SessionPeerPinParams,
+        SessionPeerPinResponse,
         SessionPeerReadParams,
         SessionPeerReadResponse,
         SessionPeerRenameParams,
@@ -35,6 +38,7 @@ if TYPE_CHECKING:
         SessionPeerRestoreResponse,
         SessionPeerSendParams,
         SessionPeerSendResponse,
+        SessionPeerWaitingParams,
         SessionSpawnParams,
         SessionSpawnResponse,
     )
@@ -97,6 +101,12 @@ class SessionLink:
     ) -> SessionPeerSendResponse:
         return await self.server.send_to_peer_session(params)
 
+    async def report_bot_approval(self, params: SessionBotApprovalParams) -> None:
+        await self.server.report_bot_approval(params)
+
+    async def tell_peer_session_waiting(self, params: SessionPeerWaitingParams) -> None:
+        await self.server.tell_peer_session_waiting(params)
+
     async def archive_peer_sessions(
         self, params: SessionPeerArchiveParams
     ) -> SessionPeerArchiveResponse:
@@ -116,6 +126,11 @@ class SessionLink:
         self, params: SessionPeerMarkSeenParams
     ) -> SessionPeerMarkSeenResponse:
         return await self.server.mark_peer_sessions_seen(params)
+
+    async def pin_peer_sessions(
+        self, params: SessionPeerPinParams
+    ) -> SessionPeerPinResponse:
+        return await self.server.pin_peer_sessions(params)
 
 
 __all__ = ["SessionLink"]

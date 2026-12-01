@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use super::bottom_bar_parts::spans;
+use super::bottom_bar_parts::{sessions_hint, spans};
 use super::footer_fit::{self, Tone, COPY_ICON, GAUGE_SEP};
 use super::theme;
 use crate::app::App;
@@ -61,17 +61,26 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     // The history search line takes the quit hint's slot.
     let quit = quit.or_else(|| super::reverse_search::line(app, area.width));
     let path = app.session.cwd.clone().map(crate::replay::footer_cwd);
+    let lead_spans = crate::sessions_page::left_opens_now(app)
+        .then(sessions_hint)
+        .unwrap_or_default();
+    let lead_width = lead_spans.iter().map(Span::width).sum::<usize>();
     let fitted = footer_fit::fit(footer_fit::Inputs {
         width: area.width as usize,
         cwd: &cwd,
+        lead: lead_width,
         copy_icon: path.is_some(),
         quit: quit.as_ref().map(Line::width),
         tokens: app.session.tokens,
         usage: crate::usage_gauge::footer_usage(app),
     });
     let mut left = quit.map_or_else(Vec::new, |line| line.spans);
+    if fitted.lead {
+        left.extend(lead_spans);
+    }
     // Each link's span range in `left` and its click action.
     let mut links = Vec::new();
+    let cwd_start = left.len();
     if !fitted.cwd.is_empty() {
         left.push(Span::styled(fitted.cwd, muted));
     }
@@ -100,6 +109,17 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let right_width = right.iter().map(Span::width).sum::<usize>() as u16;
     let right = Line::from(right);
     let left_width = (left.width() as u16).min(area.width);
+    let cwd_x = area.x
+        + left.spans[..cwd_start]
+            .iter()
+            .map(Span::width)
+            .sum::<usize>() as u16;
+    let cwd_width = left.spans.get(cwd_start).map_or(0, Span::width) as u16;
+    app.view.footer_cwd_area =
+        match app.session.cwd.is_some() && cwd_width > 0 && cwd_x < area.right() {
+            true => Rect::new(cwd_x, area.y, cwd_width.min(area.right() - cwd_x), 1),
+            false => Rect::default(),
+        };
     // The spacer never collapses below one cell.
     let spaced = (area.x + left_width + 1).min(area.right());
     let right_x = area.right().saturating_sub(right_width).max(spaced);
@@ -149,6 +169,10 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     };
     if app.view.mouse_position.is_some_and(|at| tokens_at(app, at)) {
         super::list_hover::paint_button(f.buffer_mut(), app.view.footer_tokens_area);
+    }
+    use crate::rail::nav::{self, Chrome};
+    if let Some(chrome @ (Chrome::Cwd | Chrome::Context)) = nav::focused(app) {
+        super::list_hover::paint_button(f.buffer_mut(), nav::area(app, chrome));
     }
     super::reverse_search::draw_caret(app, f, area);
     paint_selection(app, f, area);

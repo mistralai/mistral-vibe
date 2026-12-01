@@ -40,7 +40,15 @@ fn oidc_start_returns_only_identity_and_poll_accepts_optional_fields() {
             Some("https://auth.mistral.ai/authorize")
         );
         assert_eq!(poll.detail.as_deref(), Some("detail"));
+        assert!(poll.cli_auth_mechanism.is_none());
     }
+    let completed: OidcPoll = serde_json::from_value(json!({
+        "status": "completed",
+        "authorizationUrl": "https://auth.mistral.ai/authorize",
+        "cliAuthMechanism": "oidc",
+    }))
+    .unwrap();
+    assert_eq!(completed.cli_auth_mechanism.as_deref(), Some("oidc"));
 }
 
 #[test]
@@ -174,19 +182,43 @@ fn oidc_flag_defaults_false_and_is_omitted_for_legacy_status() {
     let frame = super::fixture()["statusResponse"].clone();
     let status: SetupStatus = serde_json::from_value(frame).unwrap();
     assert!(!status.oidc_enabled);
-    assert!(serde_json::to_value(status)
-        .unwrap()
-        .get("oidcEnabled")
-        .is_none());
+    assert_eq!(status.allow_mistral_api_key_setup, None);
+    assert!(OnboardingContext::from_status(&status).allow_mistral_api_key_setup);
+    let serialized = serde_json::to_value(status).unwrap();
+    assert!(serialized.get("oidcEnabled").is_none());
+    assert!(serialized.get("allowMistralApiKeySetup").is_none());
 }
 
 #[test]
 fn oidc_enabled_round_trips_and_seeds_context() {
     let mut frame = super::fixture()["statusResponse"].clone();
     frame["oidcEnabled"] = json!(true);
-    let status: SetupStatus = serde_json::from_value(frame).unwrap();
-    assert!(OnboardingContext::from_status(&status).oidc_enabled);
-    assert_eq!(serde_json::to_value(status).unwrap()["oidcEnabled"], true);
+    // Older servers omit `allowMistralApiKeySetup`: falls back to `!oidc_enabled`.
+    let legacy_status: SetupStatus = serde_json::from_value(frame.clone()).unwrap();
+    let legacy_ctx = OnboardingContext::from_status(&legacy_status);
+    assert!(legacy_ctx.oidc_enabled);
+    assert!(!legacy_ctx.allow_mistral_api_key_setup);
+    assert_eq!(
+        serde_json::to_value(legacy_status).unwrap()["oidcEnabled"],
+        true
+    );
+
+    // Server explicitly allowing API-key setup while rollout flag is on
+    // (persisted `api_key` mechanism).
+    frame["allowMistralApiKeySetup"] = json!(true);
+    let allowed_status: SetupStatus = serde_json::from_value(frame.clone()).unwrap();
+    let allowed_ctx = OnboardingContext::from_status(&allowed_status);
+    assert!(allowed_ctx.oidc_enabled);
+    assert!(allowed_ctx.allow_mistral_api_key_setup);
+    assert_eq!(
+        serde_json::to_value(allowed_status).unwrap()["allowMistralApiKeySetup"],
+        true
+    );
+
+    // Server explicitly blocking API-key setup in OIDC mode.
+    frame["allowMistralApiKeySetup"] = json!(false);
+    let blocked_status: SetupStatus = serde_json::from_value(frame).unwrap();
+    assert!(!OnboardingContext::from_status(&blocked_status).allow_mistral_api_key_setup);
 }
 
 #[test]
@@ -200,9 +232,17 @@ fn oidc_completed_submits_choices_after_the_success_dwell() {
     assert_eq!(state.message, "Sign-in complete");
     assert!(state.finished.is_none());
     let before = vibe_rs::clock::now();
-    apply_sign_in_event(&mut state, SignInEvent::OidcCompleted);
+    apply_sign_in_event(
+        &mut state,
+        SignInEvent::OidcCompleted {
+            cli_auth_mechanism: Some(vibe_rs::server::CliAuthMechanism::Oidc),
+        },
+    );
     let (at, action) = state.finished.as_ref().expect("armed");
-    assert!(matches!(action, Action::CompleteOidc));
+    assert!(matches!(
+        action,
+        Action::CompleteOidc(Some(vibe_rs::server::CliAuthMechanism::Oidc))
+    ));
     assert!(*at >= before + SUCCESS_DWELL);
 }
 

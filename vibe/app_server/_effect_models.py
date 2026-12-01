@@ -18,6 +18,10 @@ MANUAL_SHELL_TOOL_NAME = "shell"
 
 class ShellEffectInput(ProtocolModel):
     command: str
+    # The agent's one-line summary of the command, when it wrote one.
+    description: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class ShellEffectOutput(ProtocolModel):
@@ -288,6 +292,11 @@ def _mcp_app_kind(value: object) -> str | None:
 class GenericEffectDetail(_EffectDetailBase):
     kind: Literal[ToolEffectKind.TOOL] = ToolEffectKind.TOOL
     input: JsonValue = None
+    # The manifest name of the plugin that owns the call (``plugins/local/list``'s
+    # ``name``), set by ``SessionPluginOwners``; absent when no plugin owns it.
+    plugin_name: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     mcp_app: (
         Annotated[
             Annotated[McpAppReference, Tag("connector")]
@@ -347,6 +356,11 @@ class WebFetchEffectDetail(_EffectDetailBase):
 class SkillEffectDetail(_EffectDetailBase):
     kind: Literal[ToolEffectKind.SKILL] = ToolEffectKind.SKILL
     input: SkillEffectInput | None = None
+    # The manifest name of the plugin that owns the call (``plugins/local/list``'s
+    # ``name``), set by ``SessionPluginOwners``; absent when no plugin owns it.
+    plugin_name: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 # The card is built when the call starts -- before its arguments finish

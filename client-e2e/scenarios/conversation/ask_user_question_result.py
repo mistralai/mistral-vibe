@@ -1,4 +1,4 @@
-"""The settled `ask_user_question` effect: one line, no foldable body."""
+"""The settled single-question `ask_user_question` effect shows open on the question, under its answer."""
 
 from __future__ import annotations
 
@@ -13,17 +13,13 @@ from e2e.app_server.scenario import Timeline
 
 _QUESTION = "Which part of the repo should I focus on?"
 
-# Answers never fold, so the row shows the settled check mark, not a disclosure triangle.
-screen_contains = (f'✓ Answered "{_QUESTION}" → vibe/core',)
-screen_excludes = ("Asked questions",)
+screen_contains = ("⏷ Answered Focus → vibe/core", f"│ {_QUESTION}", "└ → vibe/core")
 
 timeline: Timeline = [
     "where should I look\r",
     turn_started(),
     user_msg("where should I look"),
-    ask_user_question_effect(_QUESTION, "vibe/core"),
+    ask_user_question_effect(_QUESTION, "vibe/core", header="Focus"),
     assistant_msg("Focusing on vibe/core."),
     turn_completed(),
-    # Clicking the row must not fold anything open: the result is not collapsible.
-    "\x1b[<0;10;27M\x1b[<0;10;27m",
 ]

@@ -16,12 +16,16 @@ def entry(
     description: str = "",
     scope: str | None = "global",
     installed: bool = True,
+    mentionable: bool = True,
     components: Sequence[tuple[str, str]] = (),
     drifted: int = 0,
+    display_name: str | None = None,
 ) -> dict[str, Any]:
     """One plugin the session pinned; `components` are `(kind, name)` pairs."""
+    shown = {} if display_name is None else {"displayName": display_name}
     return {
         "name": name,
+        **shown,
         "version": version,
         "sourceFormat": "agent_plugins_1_0",
         "manifestDigest": f"manifest-{name}",
@@ -35,6 +39,7 @@ def entry(
             {"kind": kind, "name": component} for kind, component in components
         ],
         "drifted": drifted,
+        "mentionable": mentionable,
     }
 
 
@@ -68,3 +73,23 @@ def sample_plugins() -> list[dict[str, Any]]:
         entry("docs", "a1b2c3d4e5f60718293a4b5c6d7e8f90", scope=None, version=None),
         entry("legacy", "ffeeddccbbaa00998877665544332211", installed=False),
     ]
+
+
+def mentionable_plugins() -> dict[str, Any]:
+    """A `plugin_catalog/read` answer for `@` mentions: two a mention reaches, two it does not."""
+    return catalog([
+        entry(
+            "devtools",
+            "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+            description="Lint, format and review helpers.",
+            display_name="Dev Tools",
+        ),
+        entry("docs", "a1b2c3d4e5f60718293a4b5c6d7e8f90", description="Write docs."),
+        entry(
+            "legacy",
+            "ffeeddccbbaa00998877665544332211",
+            installed=False,
+            mentionable=False,
+        ),
+        entry("clashing", "00112233445566778899aabbccddeeff", mentionable=False),
+    ])

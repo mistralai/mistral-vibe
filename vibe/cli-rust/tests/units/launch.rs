@@ -96,6 +96,7 @@ fn blank_cmd_and_bin_fall_back_to_default() {
             "--python",
             UV_PYTHON_REQUEST,
             "vibe-app-server",
+            "--cli-plugins",
         ]
     );
     assert_eq!(launch.cwd, cwd());

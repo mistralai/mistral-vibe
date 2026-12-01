@@ -11,10 +11,10 @@ from git import Repo
 import pytest
 
 from tests.app_server.storage_usage._tree import Tree, age, write
-from vibe.app_server._storage_usage import cleanup
+from tests.stubs.worktree_snapshots import snapshot_ref
+from vibe.app_server._storage_usage import attribution, cleanup
 from vibe.app_server._storage_usage.cleanup import CleanRequest, clean
 from vibe.core.git.worktree import (
-    SNAPSHOT_REF_PREFIX,
     ManagedWorktree,
     WorktreeRelease,
     WorktreeReleaseOutcome,
@@ -313,8 +313,9 @@ def test_an_unclaimed_worktree_is_removed_and_its_work_saved_to_a_ref(
     # Assert
     assert response.removed == [item]
     assert not worktree.root.exists()
-    ref = f"{SNAPSHOT_REF_PREFIX}/{managed.claim.name}"
-    assert "notes.txt" in repo.git.show("--stat", ref)
+    assert "notes.txt" in repo.git.show(
+        "--stat", snapshot_ref(repo, managed.claim.name)
+    )
 
 
 def test_a_held_worktree_is_kept_in_use(tmp_path: Path, config_dir: Path) -> None:
@@ -387,8 +388,8 @@ def test_a_corrupt_claim_is_kept_as_an_error_and_the_rest_still_goes(
 
 def _cargo_like(root: Path, crates: int) -> int:
     """A build tree shaped like a cargo ``target``: per crate a build script
-    folder, an ``out`` folder and incremental session folders. Folders only:
-    the freshness check never reads a file. The number of folders made.
+    folder, an ``out`` folder and incremental session folders, all empty.
+    The number of folders made.
     """
     made = 0
     for crate in range(crates):
@@ -619,3 +620,145 @@ def test_each_folder_is_checked_again_right_before_it_moves(
     # Assert
     assert response.removed == ["repo-0123456789ab/first", "repo-0123456789ab/second"]
     assert events == ["check first", "move first", "check second", "move second"]
+
+
+def test_open_session_working_directories_are_read_by_the_scan_parser(
+    tree: Tree, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: An open session with a working directory, the scan's own
+    session parser spied on.
+    *Do*: Read the working directories of open sessions.
+    *Assert*: The session's, read through ``attribution.read_session``.
+    """
+    # Prepare
+    folder = tree.worktrees_root / _BUCKET / "scratch"
+    folder.mkdir(parents=True)
+    tree.session("open", cwd=folder)
+    monkeypatch.setattr(cleanup.live, "open_sessions", lambda roots: {"open"})
+    read: list[str] = []
+    real = attribution.read_session
+
+    def spy(session_id: str, path: Path) -> attribution.SessionFolder:
+        read.append(session_id)
+        return real(session_id, path)
+
+    monkeypatch.setattr(cleanup, "read_session", spy)
+
+    # Do
+    cwds = cleanup._open_session_cwds((tree.sessions_root,))
+
+    # Assert
+    assert cwds == [folder.resolve()]
+    assert read == ["open"]
+
+
+def test_a_file_rewritten_in_place_deep_inside_an_old_folder_keeps_it(
+    tree: Tree,
+) -> None:
+    """*Prepare*: An unknown folder whose every folder is an hour old, but a
+    file deep inside was just rewritten in place (its folder's time does not
+    move).
+    *Do*: Check whether it changed recently.
+    *Assert*: Changed.
+    """
+    # Prepare
+    folder = tree.worktrees_root / _BUCKET / ".cargo-target"
+    _cargo_like(folder, 20)
+    deep = folder / "debug" / "incremental" / "crate7-abc" / "s-1-x" / "dep-graph.bin"
+    deep.write_bytes(b"graph")
+    age(folder, 3600)
+    now = time.time()
+    # A rewrite in place: the file's time moves, its folder's does not.
+    with deep.open("r+b") as file:
+        file.write(b"GRAPH")
+    os.utime(deep, (now, now))
+    assert deep.parent.stat().st_mtime < now - 60
+
+    # Do
+    result = cleanup.freshness(folder, now)
+
+    # Assert
+    assert result is cleanup.Freshness.CHANGED
+
+
+@pytest.mark.parametrize("how", ["cwd", "worktree"])
+def test_a_folder_a_closed_saved_session_points_to_is_kept_claimed(
+    tree: Tree, how: str
+) -> None:
+    """*Prepare*: An old unknown folder; a closed session working inside it,
+    by its cwd or by a worktree its metadata lists.
+    *Do*: Clean it.
+    *Assert*: Kept as claimed; the folder stays.
+    """
+    # Prepare
+    folder = tree.worktrees_root / _BUCKET / "scratch"
+    write(folder / "sub" / "f", 10)
+    inside = folder / "sub"
+    if how == "cwd":
+        tree.session("closed", cwd=inside)
+    else:
+        tree.session("closed", worktrees=[inside])
+
+    # Do
+    response = clean(_request(tree, folders=(f"{_BUCKET}/scratch",)))
+
+    # Assert
+    assert _reasons(response) == {f"{_BUCKET}/scratch": "claimed"}
+    assert folder.is_dir()
+
+
+def test_a_folder_an_open_session_lists_as_its_worktree_is_kept_in_use(
+    tree: Tree, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: An old unknown folder an open session lists among its
+    worktrees, its cwd elsewhere.
+    *Do*: Clean it.
+    *Assert*: Kept as in use; the folder stays.
+    """
+    # Prepare
+    folder = tree.worktrees_root / _BUCKET / "scratch"
+    write(folder / "sub" / "f", 10)
+    tree.session("open", cwd=tree.home / "elsewhere", worktrees=[folder / "sub"])
+    monkeypatch.setattr(cleanup.live, "open_sessions", lambda roots: {"open"})
+
+    # Do
+    response = clean(_request(tree, folders=(f"{_BUCKET}/scratch",)))
+
+    # Assert
+    assert _reasons(response) == {f"{_BUCKET}/scratch": "in_use"}
+    assert folder.is_dir()
+
+
+@pytest.mark.parametrize("how", ["cwd", "worktree"])
+def test_a_session_closing_during_the_cleanup_keeps_its_folder(
+    tree: Tree, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """*Prepare*: An old unknown folder a session works in, by its cwd or a
+    worktree its metadata lists; the session is open when the cleanup starts
+    and closes (its lease released) before the folder's move.
+    *Do*: Clean the folder.
+    *Assert*: The folder stays, kept as in use.
+    """
+    # Prepare
+    folder = tree.worktrees_root / _BUCKET / "scratch"
+    write(folder / "sub" / "f", 10)
+    inside = folder / "sub"
+    if how == "cwd":
+        tree.session("closing", cwd=inside)
+    else:
+        tree.session("closing", cwd=tree.home / "elsewhere", worktrees=[inside])
+    probes: list[str] = []
+
+    def open_sessions(_roots: object) -> set[str]:
+        # Open at the first probe, the request's start; closed afterwards.
+        probes.append("probe")
+        return {"closing"} if len(probes) == 1 else set()
+
+    monkeypatch.setattr(cleanup.live, "open_sessions", open_sessions)
+
+    # Do
+    response = clean(_request(tree, folders=(f"{_BUCKET}/scratch",)))
+
+    # Assert
+    assert _reasons(response) == {f"{_BUCKET}/scratch": "in_use"}
+    assert folder.is_dir()

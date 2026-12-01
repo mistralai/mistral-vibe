@@ -23,13 +23,14 @@ pub enum Kind {
     Model,
     LogLevel,
     Thinking,
+    Mode,
     Loops,
-    Resume,
     Storage,
     Rewind,
     Mcp,
     Plugins,
     TrustedFolders,
+    Hooks,
     Skills,
     Context,
     McpOAuth,
@@ -96,6 +97,15 @@ pub(crate) fn content(area: Rect) -> Rect {
         width: area.width.saturating_sub(BORDER_WIDTH),
         height: area.height.saturating_sub(2),
     }
+}
+
+/// Rows a box can take on `area`: all but the loading row, the goal row, the footer and a few transcript rows.
+pub(crate) fn room(app: &App, area: Rect) -> u16 {
+    let used = super::loading_height(app, area.width)
+        + goal_row::height(app)
+        + super::reverse_search::height(app, area.width);
+    area.height
+        .saturating_sub(used + super::MIN_TRANSCRIPT_ROWS)
 }
 
 /// `[transcript, loading, goal_row, box, bottom_bar]`, top to bottom.

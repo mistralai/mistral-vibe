@@ -19,27 +19,22 @@ fn no_flags_resolve_to_defaults() {
 }
 
 #[test]
-fn agent_flag_selects_agent() {
-    assert_eq!(
-        control(&["--agent", "lean"]),
-        ExecutionControl {
+fn agent_and_approval_policy_flags_select_them() {
+    for (case, args, approval_policy) in [
+        ("agent", &["--agent", "lean"][..], None),
+        (
+            "policy alongside the agent",
+            &["--agent", "lean", "--approval-policy", "ask"],
+            Some("ask"),
+        ),
+    ] {
+        let want = ExecutionControl {
             agent: Some("lean".into()),
-            approval_policy: None,
+            approval_policy: approval_policy.map(Into::into),
             auto_approve: false,
-        }
-    );
-}
-
-#[test]
-fn approval_policy_flag_selects_the_policy_alongside_the_agent() {
-    assert_eq!(
-        control(&["--agent", "lean", "--approval-policy", "ask"]),
-        ExecutionControl {
-            agent: Some("lean".into()),
-            approval_policy: Some("ask".into()),
-            auto_approve: false,
-        }
-    );
+        };
+        assert_eq!(control(args), want, "{case}");
+    }
 }
 
 #[test]

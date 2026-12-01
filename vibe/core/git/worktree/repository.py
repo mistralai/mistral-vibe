@@ -8,7 +8,6 @@ from functools import cached_property, partial
 import os
 from pathlib import Path, PureWindowsPath
 import shutil
-import threading
 import time
 from typing import Any, Literal
 from uuid import uuid4
@@ -29,6 +28,7 @@ from vibe.core.git.worktree.copy_on_write import (
     CopyOnWriteOutcome,
     evict_unused as evict_unused_templates,
     populate as populate_from_template,
+    remove_tree,
     schedule_refresh as schedule_template_refresh,
     templates_root,
 )
@@ -43,6 +43,7 @@ from vibe.core.git.worktree.progress import (
 )
 from vibe.core.git.worktree.record import (
     RECORD_FILENAME,
+    UnremovableMark,
     WorktreeClaim,
     WorktreeRecord,
     WorktreeRecordError,
@@ -64,6 +65,9 @@ _REMOVAL_POLL_SECONDS = 0.25
 # the branch picker, in `git branch`, or as something to push. It is a way back
 # to work removed by explicit deletion or automatic retention.
 SNAPSHOT_REF_PREFIX = "refs/vibe/reaped"
+# Hex digits of the snapshot commit in its ref's name: enough to never meet
+# two snapshots of one worktree name, short enough to type.
+_SNAPSHOT_REF_SHA_DIGITS = 12
 _RESERVED_WORKTREE_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"}
     | {f"COM{index}" for index in range(1, 10)}
@@ -71,10 +75,22 @@ _RESERVED_WORKTREE_NAMES = frozenset(
 )
 
 
+def snapshot_ref(name: str, commit: str) -> str:
+    """The ref a snapshot of worktree ``name`` taken as ``commit`` is kept at.
+    A suffix rather than a folder: a ``refs/vibe/reaped/<name>`` ref written
+    before would block ``refs/vibe/reaped/<name>/...``.
+    """
+    return f"{SNAPSHOT_REF_PREFIX}/{name}-{commit[:_SNAPSHOT_REF_SHA_DIGITS]}"
+
+
 class WorktreeError(GitError): ...
 
 
 class BrokenCheckoutError(WorktreeError): ...
+
+
+class UntrustedSnapshotError(WorktreeError):
+    """Saving the work would need repository config the user has not trusted."""
 
 
 @dataclass(frozen=True)
@@ -164,8 +180,13 @@ class PreparedWorktree:
     def snapshot(self) -> str:
         """Commit this worktree's whole state to a ref nothing checks out.
 
-        Returns the ref. Raises when the state could not be saved, which is
-        the caller's signal to keep the worktree instead of removing it.
+        Returns the ref, ``refs/vibe/reaped/<name>-<12 hex of the commit>``:
+        the commit's own id makes it unique, so a later worktree given the
+        same name never overwrites an earlier one's snapshot, and the same
+        commit saved twice lands on the same ref. Callers keep the ref they
+        are given; nothing derives it from the name. Raises when the state
+        could not be saved, which is the caller's signal to keep the worktree
+        instead of removing it.
 
         Explicit deletion and automatic retention can remove a worktree even
         when work was left behind. Untracked files are included; ignored files
@@ -178,20 +199,19 @@ class PreparedWorktree:
         temporary directory that would outlive a crash.
         """
         git = _git_python()
-        ref = f"{SNAPSHOT_REF_PREFIX}/{self.name}"
         try:
             repo = git.repo(self.root)
             if not repository_is_trusted(
                 repo, self.trust_store, trust_root=self.repo_root
             ):
                 if has_indexed_submodules(repo, base_commit=self.base_commit):
-                    raise WorktreeError(
+                    raise UntrustedSnapshotError(
                         "Cannot safely snapshot untrusted submodule contents; keep the worktree."
                     )
                 if _repository_filter_overrides(repo):
                     # Disabled clean filters can leave already-smudged bytes in
                     # the snapshot; a later trusted restore would smudge again.
-                    raise WorktreeError(
+                    raise UntrustedSnapshotError(
                         "Cannot safely snapshot contents with untrusted Git filters; keep the worktree."
                     )
             guarded = partial(
@@ -214,6 +234,7 @@ class PreparedWorktree:
                     "-m",
                     f"vibe: state of worktree {self.name} before it was removed",
                 ).strip()
+            ref = snapshot_ref(self.name, commit)
             guarded(repo).update_ref(ref, commit)
         except WorktreeError:
             raise
@@ -283,6 +304,9 @@ class WorktreeRelease:
     # Where the work went when a removed worktree still had some. None when it
     # had none, so a caller can tell "nothing to recover" from "recover here".
     snapshot_ref: str | None = None
+    # Kept because saving the work needs this repository, which the user has
+    # not trusted.
+    untrusted_repo_root: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -1013,6 +1037,43 @@ class ManagedWorktree:
     def holders(self) -> frozenset[str]:
         return self.claim.holders()
 
+    def marked_unremovable(self, trust_store: TrustedFoldersManager) -> bool:
+        """Whether cleanup already reported it cannot remove this worktree, and
+        neither its checkout nor the trust of the repository it waits on
+        changed since: retrying would fail and log the same way again.
+        """
+        mark = self.claim.read_unremovable()
+        if mark is None or mark.signature != _checkout_signature(self):
+            return False
+        return (
+            mark.untrusted_repo_root is None
+            or trust_store.is_trusted(mark.untrusted_repo_root) is not True
+        )
+
+    def mark_broken(self, error: BrokenCheckoutError) -> None:
+        self._mark_unremovable(untrusted_repo_root=None)
+        logger.warning(
+            "Skipping worktree %s until it changes: its checkout is broken (%s)",
+            self.root,
+            error,
+        )
+
+    def mark_untrusted(self, repo_root: Path) -> None:
+        """Skip this worktree in every process until ``repo_root`` is
+        trusted, or its checkout or the repository's own config files change.
+        Logs nothing: the release already warned, naming the repository to
+        trust.
+        """
+        self._mark_unremovable(untrusted_repo_root=repo_root)
+
+    def _mark_unremovable(self, *, untrusted_repo_root: Path | None) -> None:
+        mark = UnremovableMark(
+            signature=_checkout_signature(self), untrusted_repo_root=untrusted_repo_root
+        )
+        # Unwritable, it only costs a retry.
+        with suppress(OSError):
+            self.claim.write_unremovable(mark)
+
     @classmethod
     def prune(
         cls,
@@ -1020,7 +1081,6 @@ class ManagedWorktree:
         session_finished: Callable[[Path], bool] | None = None,
         *,
         trust_store: TrustedFoldersManager | None = None,
-        broken: BrokenCheckouts | None = None,
     ) -> int:
         """Snapshot and remove the oldest inactive managed worktrees over the limit.
 
@@ -1039,7 +1099,7 @@ class ManagedWorktree:
         removed = 0
         while True:
             with cls._claimed_next_to_prune(
-                limit, session_finished, broken, kept
+                limit, session_finished, kept, trust_store
             ) as chosen:
                 if chosen is None:
                     break
@@ -1049,9 +1109,7 @@ class ManagedWorktree:
                         record, snapshot_before_removal=True, trust_store=trust_store
                     )
                 except BrokenCheckoutError as exc:
-                    if broken is None:
-                        raise
-                    broken.record(managed, exc)
+                    managed.mark_broken(exc)
                     kept.add(managed.claim)
                     continue
                 except (GitError, OSError) as exc:
@@ -1061,6 +1119,8 @@ class ManagedWorktree:
             if release.outcome is WorktreeReleaseOutcome.REMOVED:
                 removed += 1
             elif release.outcome is not WorktreeReleaseOutcome.NOT_FOUND:
+                if release.untrusted_repo_root is not None:
+                    managed.mark_untrusted(release.untrusted_repo_root)
                 kept.add(managed.claim)
         cls.empty_trash()
         return removed
@@ -1071,8 +1131,8 @@ class ManagedWorktree:
         cls,
         limit: int,
         session_finished: Callable[[Path], bool] | None,
-        broken: BrokenCheckouts | None,
         kept: set[WorktreeClaim],
+        trust_store: TrustedFoldersManager,
     ) -> Iterator[tuple[WorktreeRecord, ManagedWorktree] | None]:
         """The oldest worktree over the limit, its removal marker held until exit.
 
@@ -1082,7 +1142,7 @@ class ManagedWorktree:
         with ExitStack() as removal:
             with worktree_prune_lock():
                 chosen = cls._choose_next_to_prune(
-                    limit, session_finished, broken, kept, removal
+                    limit, session_finished, kept, removal, trust_store
                 )
             yield chosen
 
@@ -1091,9 +1151,9 @@ class ManagedWorktree:
         cls,
         limit: int,
         session_finished: Callable[[Path], bool] | None,
-        broken: BrokenCheckouts | None,
         kept: set[WorktreeClaim],
         removal: ExitStack,
+        trust_store: TrustedFoldersManager,
     ) -> tuple[WorktreeRecord, ManagedWorktree] | None:
         claimed = sorted(
             (
@@ -1115,7 +1175,7 @@ class ManagedWorktree:
             if claim in kept or claim.is_starting():
                 continue
             managed = cls(claim=claim)
-            if broken is not None and broken.known(managed):
+            if managed.marked_unremovable(trust_store):
                 continue
             try:
                 acquired = removal.enter_context(claim.removing())
@@ -1387,6 +1447,28 @@ class ManagedWorktree:
             trust_store=trust_store,
         )
 
+    def forget_orphaned_recovery(self) -> bool:
+        """Drop the recovery record of a removed worktree once no session it
+        names is left to restore it, freeing the name. The snapshot ref
+        stays: it is the work's only trace. False when there is no such
+        record, or a session it names still exists.
+        """
+        with worktree_prune_lock():
+            if self.claim.read() is not None:
+                return False
+            recovery = self.claim.read_recovery()
+            if recovery is None or not recovery.orphaned():
+                return False
+            self.claim.delete_recovery()
+        logger.info(
+            "Freed worktree name %s: no session is left to restore it. Its "
+            "work stays at %s in %s",
+            self.claim.name,
+            recovery.snapshot_ref,
+            recovery.repo_root,
+        )
+        return True
+
     def _discard_retained_snapshot(
         self,
         recovery: WorktreeRecoveryRecord,
@@ -1589,18 +1671,23 @@ class ManagedWorktree:
             try:
                 snapshot = prepared.snapshot()
             except (WorktreeError, OSError) as exc:
+                untrusted = isinstance(exc, UntrustedSnapshotError)
                 logger.warning(
-                    "Keeping worktree %s on branch %s: %s could not be saved (%s)",
+                    "Keeping worktree %s on branch %s: %s could not be saved (%s)%s",
                     root,
                     record.branch,
                     ", ".join(state.reasons) or "its current state",
                     exc,
+                    f" Trust {record.repo_root} to let Vibe clean it up."
+                    if untrusted
+                    else "",
                 )
                 return WorktreeRelease(
                     WorktreeReleaseOutcome.KEPT_DIRTY,
                     root=root,
                     branch=record.branch,
                     reasons=state.reasons,
+                    untrusted_repo_root=record.repo_root if untrusted else None,
                 )
 
         # The snapshot is slow, so a session may have been unarchived meanwhile.
@@ -1615,7 +1702,9 @@ class ManagedWorktree:
 
         recovery = (
             WorktreeRecoveryRecord.new(record, snapshot_ref=snapshot)
-            if snapshot_before_removal and snapshot is not None
+            if snapshot_before_removal
+            and snapshot is not None
+            and _a_session_can_restore(record)
             else None
         )
         if recovery is not None:
@@ -1693,34 +1782,9 @@ def _in_its_checkout(root: Path) -> Path:
     return Path(record.repo_root).resolve() / root.relative_to(managed.root)
 
 
-class BrokenCheckouts:
-    """Managed worktrees whose checkout is not a git repository any more.
-
-    Each is reported once, then skipped by reaps and prunes until its claim or
-    its directory changes: retrying cannot repair it, and every retry logs the
-    same traceback.
-    """
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._known: dict[Path, tuple[object, ...]] = {}
-
-    def known(self, managed: ManagedWorktree) -> bool:
-        with self._lock:
-            seen = self._known.get(managed.claim.directory)
-        return seen is not None and seen == _checkout_signature(managed)
-
-    def record(self, managed: ManagedWorktree, error: BrokenCheckoutError) -> None:
-        with self._lock:
-            self._known[managed.claim.directory] = _checkout_signature(managed)
-        logger.warning(
-            "Skipping worktree %s until it changes: its checkout is broken (%s)",
-            managed.root,
-            error,
-        )
-
-
-def _checkout_signature(managed: ManagedWorktree) -> tuple[object, ...]:
+def _checkout_signature(
+    managed: ManagedWorktree,
+) -> tuple[tuple[int, int, int] | None, ...]:
     def signature(path: Path) -> tuple[int, int, int] | None:
         try:
             stat = path.stat()
@@ -1729,10 +1793,48 @@ def _checkout_signature(managed: ManagedWorktree) -> tuple[object, ...]:
         return (stat.st_ino, stat.st_mtime_ns, stat.st_size)
 
     root = managed.root
+    # The refusal of an untrusted repository's snapshot depends on its Git
+    # config, not on the worktree's contents. Only the repository's own config
+    # files are watched: a filter from global or included config stays until
+    # the repository is trusted.
+    admin = _linked_git_dir(root)
+    configs = (
+        ()
+        if admin is None
+        else (admin.parent.parent / "config", admin / "config.worktree")
+    )
     return (
         signature(managed.claim.directory / RECORD_FILENAME),
         signature(root),
         signature(root / ".git"),
+        *(signature(config) for config in configs),
+    )
+
+
+def _linked_git_dir(root: Path) -> Path | None:
+    """The ``.git/worktrees/<name>`` directory a checkout's ``.git`` file
+    points to, read without running git.
+    """
+    try:
+        text = (root / ".git").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not text.startswith("gitdir:"):
+        return None
+    admin = Path(text.removeprefix("gitdir:").strip())
+    return admin if admin.is_absolute() else (root / admin)
+
+
+def _a_session_can_restore(record: WorktreeRecord) -> bool:
+    """Whether a session may still come back to the worktree and restore it
+    from its recovery record. Not when every session the claim names was
+    deleted: the record would then only reserve the name, and make the
+    folder's leftover cleanup report it claimed; the snapshot ref alone keeps
+    the work. A claim that names none (a session saved nowhere) may still
+    have one.
+    """
+    return not record.session_dirs or any(
+        folder.exists() for folder in record.session_dirs
     )
 
 
@@ -1799,7 +1901,7 @@ def _forget_checkout(
 
 def _delete_trash_entry(entry: Path) -> None:
     try:
-        shutil.rmtree(entry)
+        remove_tree(entry)
     except FileNotFoundError:
         return
     except OSError as exc:

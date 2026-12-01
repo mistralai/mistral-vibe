@@ -7,13 +7,13 @@ use super::bordered::inset_prefix;
 use crate::goal::format::{self, NoticeTone};
 use crate::selection::{fold, Fold};
 use crate::server::{NoticeDetail, NoticeEntry};
-use crate::ui::markdown::LinkedLines;
+use crate::ui::markdown::{self, LinkedLines, Sc};
 use crate::ui::theme;
 
 /// Notices are side-channel signals, not transcript content: each detail kind
 /// is acted on and renders nothing, except a completed hook with output which
 /// mounts a hook message line inside the run's container, and a goal notice,
-/// which paints one line where the goal changed or worked. A fired scheduled
+/// which paints its wrapped line where the goal changed or worked. A fired scheduled
 /// loop annotates its user prompt instead. Client-owned notices (app-server
 /// crash, failed suspend) render their message directly.
 pub(super) fn push_notice(
@@ -47,7 +47,7 @@ pub(super) fn push_notice(
 }
 
 /// A goal notice: glyph and label in the tone's color, then an objective (muted)
-/// or counters (dim foreground), ellipsized to the width.
+/// or counters (dim foreground), wrapped under the label.
 fn push_goal(lines: &mut LinkedLines, detail: &NoticeDetail, message: &str, width: u16) {
     let (glyph, tone, parts) = format::notice_parts(detail, message);
     let color = match tone {
@@ -56,7 +56,8 @@ fn push_goal(lines: &mut LinkedLines, detail: &NoticeDetail, message: &str, widt
         NoticeTone::Warning => theme::warning(),
     };
     let objective = detail.objective.as_deref();
-    let mut pieces = vec![(format!("{glyph} "), theme::text(color))];
+    let mut chars: Vec<Sc> = Vec::new();
+    let mut push = |text: &str, style| chars.extend(text.chars().map(|c| (c, style, None)));
     for (index, part) in parts.iter().enumerate() {
         let style = if Some(part.as_str()) == objective {
             theme::muted_style()
@@ -65,24 +66,26 @@ fn push_goal(lines: &mut LinkedLines, detail: &NoticeDetail, message: &str, widt
         };
         let part = crate::utils::text::single_line(part);
         if index == 0 {
-            pieces.push((part, theme::text(color)));
+            push(&part, theme::text(color));
             continue;
         }
-        pieces.push((" · ".to_owned(), theme::muted_style()));
-        pieces.push((part, style));
+        push(" · ", theme::muted_style());
+        push(&part, style);
     }
-    let mut room = usize::from(width);
-    let mut spans = Vec::new();
-    for (text, style) in pieces {
-        if room == 0 {
-            break;
-        }
-        let text = crate::utils::text::ellipsize(&text, room);
-        room = room.saturating_sub(text.width());
-        spans.push(Span::styled(text, style));
+    let glyph = format!("{glyph} ");
+    let indent = glyph.width();
+    let mut rows = LinkedLines::default();
+    for (row, gap) in markdown::wrap_chars_folded(&chars, usize::from(width).saturating_sub(indent))
+    {
+        rows.push_row(Vec::new(), &row);
+        rows.fold_last(Fold::hung(gap, 0));
     }
+    rows.prefix(|index| match index {
+        0 => Span::styled(glyph.clone(), theme::text(color)),
+        _ => Span::raw(" ".repeat(indent)),
+    });
     lines.push_gap();
-    lines.push(Line::from(spans));
+    lines.append(rows);
 }
 
 /// A hook message line: `{severity icon} [{hook_name}] {content}` — the
@@ -90,21 +93,27 @@ fn push_goal(lines: &mut LinkedLines, detail: &NoticeDetail, message: &str, widt
 /// is gated by `is_hidden_hook_notice`, so a notice reaching here has both its
 /// hook name and content set inside an open container.
 fn push_hook_message(lines: &mut LinkedLines, detail: &NoticeDetail, width: u16, grouped: bool) {
-    let (Some(hook_name), Some(content)) = (detail.hook_name.as_deref(), detail.content.as_deref())
-    else {
-        return;
-    };
     // A hook notice is a tool-group member: the line opening the group carries
     // the group's gap (a pre-tool line renders above its tool row).
     if !grouped {
         lines.push_gap();
     }
+    // The pre-tool container gives the line no margin of its own.
+    lines.append(hook_rows(detail, width));
+}
+
+/// The rows of one hook line, wrapped to `width`, without a gap.
+pub(super) fn hook_rows(detail: &NoticeDetail, width: u16) -> LinkedLines {
+    let mut lines = LinkedLines::default();
+    let (Some(hook_name), Some(content)) = (detail.hook_name.as_deref(), detail.content.as_deref())
+    else {
+        return lines;
+    };
     let (icon, color) = match detail.status.as_deref() {
         Some("ok") => ("✓", theme::success()),
         Some("error") => ("✗", theme::error()),
         _ => ("⚠", theme::warning()),
     };
-    // The pre-tool container gives the line no margin of its own.
     let body = format!("[{hook_name}] {content}");
     let body_width = width.saturating_sub(2) as usize;
     // `.hook-system-content`: `max-height: 3; overflow: hidden`, wrapping inside
@@ -115,12 +124,13 @@ fn push_hook_message(lines: &mut LinkedLines, detail: &NoticeDetail, width: u16,
         .collect();
     let style = theme::muted_style();
     for (index, (row, gap)) in rows.into_iter().enumerate() {
-        let icon_span = if index == 0 {
-            Span::styled(icon, theme::text(color))
+        let lead = if index == 0 {
+            vec![Span::styled(icon, theme::text(color)), Span::raw(" ")]
         } else {
-            Span::raw("  ")
+            vec![Span::raw("  ")]
         };
-        let line = Line::from(vec![icon_span, Span::raw(" "), Span::styled(row, style)]);
-        lines.push_folded(line, Fold::hung(gap, 3));
+        let line = Line::from([lead, vec![Span::styled(row, style)]].concat());
+        lines.push_folded(line, Fold::hung(gap, 2));
     }
+    lines
 }

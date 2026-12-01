@@ -45,6 +45,7 @@ from vibe.core.auth.mcp_oauth import (
     MCPOAuthLoginFailed,
     MCPOAuthPortInUse,
     MCPOAuthTransientRefreshError,
+    StoredOAuthTokens,
     build_oauth_provider,
     delete_oauth_credentials,
     perform_oauth_login,
@@ -996,6 +997,170 @@ class TestRefreshAwareProviderThroughHttpxFlow:
 
         assert provider.context.current_tokens is None
 
+    async def _store_expired_and_rotate_elsewhere(
+        self, memory_keyring: _MemoryKeyring, provider: RefreshAwareOAuthClientProvider
+    ) -> KeyringTokenStorage:
+        storage = KeyringTokenStorage(alias="sentry")
+        client_info = provider.context.client_info
+        assert client_info is not None
+        await storage.set_client_info(client_info)
+        with patch("vibe.core.auth.mcp_oauth.time.time", return_value=1000):
+            await storage.set_tokens(
+                OAuthToken(
+                    access_token="EXPIRED", expires_in=3600, refresh_token="REFRESH"
+                )
+            )
+        # Written straight to the backend, as another process would, bypassing this process's keyring cache.
+        rotated = OAuthToken(
+            access_token="ROTATED", expires_in=3600, refresh_token="NEXT_REFRESH"
+        )
+        memory_keyring.store[(_KEYRING_SERVICE, "mcp-oauth:sentry:tokens")] = (
+            StoredOAuthTokens.from_token(rotated).model_dump_json()
+        )
+        return storage
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_refresh_reads_tokens_another_process_rotated(
+        self, memory_keyring: _MemoryKeyring
+    ) -> None:
+        refresh = respx.post("https://mcp.sentry.dev/token").mock(
+            return_value=httpx.Response(400, json={"error": "invalid_grant"})
+        )
+        mcp_request = respx.get("https://mcp.sentry.dev/mcp").mock(
+            return_value=httpx.Response(200)
+        )
+        provider = self._armed_provider(memory_keyring)
+        await self._store_expired_and_rotate_elsewhere(memory_keyring, provider)
+        provider._initialized = False
+
+        await self._drive_refresh(provider)
+
+        assert not refresh.called
+        assert (
+            mcp_request.calls.last.request.headers["Authorization"] == "Bearer ROTATED"
+        )
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_invalid_grant_uses_tokens_another_process_rotated(
+        self, memory_keyring: _MemoryKeyring
+    ) -> None:
+        respx.post("https://mcp.sentry.dev/token").mock(
+            return_value=httpx.Response(400, json={"error": "invalid_grant"})
+        )
+        mcp_request = respx.get("https://mcp.sentry.dev/mcp").mock(
+            return_value=httpx.Response(200)
+        )
+        provider = self._armed_provider(memory_keyring)
+        storage = await self._store_expired_and_rotate_elsewhere(
+            memory_keyring, provider
+        )
+
+        await self._drive_refresh(provider)
+
+        assert (
+            mcp_request.calls.last.request.headers["Authorization"] == "Bearer ROTATED"
+        )
+        assert (_KEYRING_SERVICE, "mcp-oauth:sentry:tokens") in memory_keyring.store
+        assert await storage.get_client_info() is not None
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_live_invalid_grant_deletes_stored_tokens_but_keeps_client_info(
+        self, memory_keyring: _MemoryKeyring
+    ) -> None:
+        respx.post("https://mcp.sentry.dev/token").mock(
+            return_value=httpx.Response(400, json={"error": "invalid_grant"})
+        )
+        provider = self._armed_provider(memory_keyring)
+        storage = KeyringTokenStorage(alias="sentry")
+        client_info = provider.context.client_info
+        assert client_info is not None
+        await storage.set_client_info(client_info)
+        await storage.set_tokens(
+            OAuthToken(access_token="EXPIRED", expires_in=1, refresh_token="REFRESH")
+        )
+
+        with pytest.raises(MCPOAuthInvalidGrant):
+            await self._drive_refresh(provider)
+
+        assert await storage.get_tokens() is None
+        assert await storage.get_client_info() is not None
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_invalid_grant_keeps_tokens_another_process_writes_after_the_reread(
+        self, memory_keyring: _MemoryKeyring
+    ) -> None:
+        respx.post("https://mcp.sentry.dev/token").mock(
+            return_value=httpx.Response(400, json={"error": "invalid_grant"})
+        )
+        provider = self._armed_provider(memory_keyring)
+        key = (_KEYRING_SERVICE, "mcp-oauth:sentry:tokens")
+        rotated = StoredOAuthTokens.from_token(
+            OAuthToken(access_token="ROTATED", refresh_token="NEXT_REFRESH")
+        ).model_dump_json()
+        read_password = memory_keyring.get_password
+
+        # The re-read lands mid-write (a macOS write is delete then add); the add completes right after.
+        def read_then_other_process_writes(service: str, username: str) -> str | None:
+            value = read_password(service, username)
+            if (service, username) == key:
+                memory_keyring.store[key] = rotated
+            return value
+
+        with patch.object(
+            memory_keyring, "get_password", side_effect=read_then_other_process_writes
+        ):
+            with pytest.raises(MCPOAuthInvalidGrant):
+                await self._drive_refresh(provider)
+
+        assert memory_keyring.store.get(key) == rotated
+        stored = await KeyringTokenStorage(alias="sentry").get_tokens()
+        assert stored is not None
+        assert stored.refresh_token == "NEXT_REFRESH"
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_refresh_uses_client_registration_another_process_wrote(
+        self, memory_keyring: _MemoryKeyring
+    ) -> None:
+        refresh = respx.post("https://mcp.sentry.dev/token").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "access_token": "FRESH",
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "refresh_token": "NEXT_REFRESH",
+                },
+            )
+        )
+        respx.get("https://mcp.sentry.dev/mcp").mock(return_value=httpx.Response(200))
+        provider = self._armed_provider(memory_keyring)
+        storage = KeyringTokenStorage(alias="sentry")
+        old_client_info = provider.context.client_info
+        assert old_client_info is not None
+        await storage.set_client_info(old_client_info)
+        with patch("vibe.core.auth.mcp_oauth.time.time", return_value=1000):
+            await storage.set_tokens(
+                OAuthToken(
+                    access_token="EXPIRED", expires_in=3600, refresh_token="REFRESH"
+                )
+            )
+        # Another process logged in again: a new client registration, bypassing this process's keyring cache.
+        new_client_info = old_client_info.model_copy(update={"client_id": "new-cid"})
+        memory_keyring.store[(_KEYRING_SERVICE, "mcp-oauth:sentry:client_info")] = (
+            new_client_info.model_dump_json()
+        )
+        provider._initialized = False
+
+        await self._drive_refresh(provider)
+
+        form = urllib.parse.parse_qs(refresh.calls.last.request.content.decode())
+        assert form["client_id"] == ["new-cid"]
+
     @respx.mock
     @pytest.mark.asyncio
     async def test_live_server_5xx_is_transient_and_keeps_tokens(
@@ -1250,8 +1415,9 @@ class TestPerformOAuthLogin:
         assert await Fingerprint.load("demo") is None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("stored_access_token", [None, "REVOKED"])
     async def test_full_flow_persists_tokens_and_fingerprint(
-        self, memory_keyring: _MemoryKeyring
+        self, memory_keyring: _MemoryKeyring, stored_access_token: str | None
     ) -> None:
         port = _free_port()
         server_url = "https://mcp.example.com/mcp"
@@ -1259,6 +1425,10 @@ class TestPerformOAuthLogin:
         srv = _oauth_server(
             name="demo", url=server_url, scopes=["read"], redirect_port=port
         )
+        if stored_access_token:
+            await KeyringTokenStorage(alias="demo").set_tokens(
+                OAuthToken(access_token=stored_access_token, expires_in=3600)
+            )
 
         async def on_url(url: str) -> None:
             qs = urllib.parse.urlparse(url).query
@@ -1270,7 +1440,7 @@ class TestPerformOAuthLogin:
             asyncio.get_event_loop().create_task(fire())
 
         async with respx.mock(assert_all_called=False) as router:
-            router.post(server_url).mock(side_effect=_mcp_responses())
+            mcp_route = router.post(server_url).mock(side_effect=_mcp_responses())
             router.get(
                 "https://mcp.example.com/.well-known/oauth-protected-resource"
             ).mock(
@@ -1326,6 +1496,11 @@ class TestPerformOAuthLogin:
 
             await perform_oauth_login(srv, on_url=on_url)
 
+        # The challenged initialize got the token: no second consent risked on tools/list.
+        assert [json.loads(c.request.content)["method"] for c in mcp_route.calls] == [
+            "initialize",
+            "initialize",
+        ]
         storage = KeyringTokenStorage(alias="demo")
         tokens = await storage.get_tokens()
         assert tokens is not None
@@ -1509,6 +1684,58 @@ class TestPerformOAuthLogin:
         assert request.headers["accept"] == "application/json, text/event-stream"
         assert discovered
         assert await Fingerprint.load("demo") is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stored_access_token", [None, "REVOKED"])
+    async def test_an_open_initialize_falls_back_to_tools_list_for_the_challenge(
+        self, memory_keyring: _MemoryKeyring, stored_access_token: str | None
+    ) -> None:
+        server_url = "https://mcp.example.com/mcp"
+        srv = _oauth_server(name="demo", url=server_url, scopes=["read"])
+        if stored_access_token:
+            await KeyringTokenStorage(alias="demo").set_tokens(
+                OAuthToken(access_token=stored_access_token, expires_in=3600)
+            )
+        discovered = False
+
+        async def on_url(_url: str) -> None:
+            pass
+
+        def _open_initialize(request: httpx.Request) -> httpx.Response:
+            if json.loads(request.content)["method"] == "initialize":
+                return httpx.Response(200, headers={"Mcp-Session-Id": "session-1"})
+            return httpx.Response(
+                401,
+                headers={
+                    "WWW-Authenticate": (
+                        "Bearer resource_metadata="
+                        '"https://mcp.example.com'
+                        '/.well-known/oauth-protected-resource"'
+                    )
+                },
+            )
+
+        def _resource_metadata(_request: httpx.Request) -> httpx.Response:
+            nonlocal discovered
+            discovered = True
+            raise httpx.ConnectError("stop here")
+
+        async with respx.mock(assert_all_called=False) as router:
+            post_route = router.post(server_url).mock(side_effect=_open_initialize)
+            router.get(
+                "https://mcp.example.com/.well-known/oauth-protected-resource"
+            ).mock(side_effect=_resource_metadata)
+
+            with pytest.raises(MCPOAuthLoginFailed):
+                await perform_oauth_login(srv, on_url=on_url)
+
+        requests = [call.request for call in post_route.calls]
+        assert [json.loads(r.content)["method"] for r in requests] == [
+            "initialize",
+            "tools/list",
+        ]
+        assert requests[1].headers["mcp-session-id"] == "session-1"
+        assert discovered
 
     @pytest.mark.asyncio
     async def test_probe_without_challenge_fails_instead_of_saving_fingerprint(

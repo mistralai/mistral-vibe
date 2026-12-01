@@ -15,6 +15,7 @@ class AcpCommandKind(StrEnum):
     LEANSTALL = auto()
     UNLEANSTALL = auto()
     DATA_RETENTION = auto()
+    USAGE = auto()
 
 
 @dataclass(frozen=True)
@@ -105,5 +106,10 @@ def _build_commands() -> dict[str, AcpCommand]:
             name="data-retention",
             description="Show data retention information",
             kind=AcpCommandKind.DATA_RETENTION,
+        ),
+        "usage": AcpCommand(
+            name="usage",
+            description="Show Vibe plan usage and when it resets",
+            kind=AcpCommandKind.USAGE,
         ),
     }

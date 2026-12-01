@@ -9,6 +9,7 @@ use crate::core::tools::external::ExternalTool;
 use crate::core::wire::completion::{CompletionCandidate, TokenUsage};
 use crate::core::wire::content::ContentBlock;
 use crate::core::wire::tool::{ProtocolError, ToolResult};
+use crate::core::wire::user_message::TurnInputKind;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -156,7 +157,12 @@ pub(crate) enum WarningCode {
 pub(crate) enum Observation {
     TurnStarted {
         turn_id: String,
+        /// The Turn's input: the user's message, or the context that started it, which is
+        /// empty when notifications are the Turn's only input.
         content: Vec<ContentBlock>,
+        /// Omitted for a user's message.
+        #[serde(default, skip_serializing_if = "TurnInputKind::is_user")]
+        input_kind: TurnInputKind,
     },
     TurnSteeringReceived {
         turn_id: String,

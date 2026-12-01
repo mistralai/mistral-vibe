@@ -2,7 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
-use super::Client;
+use super::{CliAuthMechanism, Client};
 
 impl Client {
     /// Record the replay server's `replay/drained` sentinel for request `id`.
@@ -22,6 +22,18 @@ impl Client {
     /// Record the app-server's pid from its `initialize` response.
     pub fn set_server_pid(&self, pid: u32) {
         self.server_pid.store(pid, Ordering::Relaxed);
+    }
+
+    /// The server-bound CLI auth mechanism, if reported by `initialize` or
+    /// rebound by setup on this connection.
+    pub fn cli_auth_mechanism(&self) -> Option<CliAuthMechanism> {
+        CliAuthMechanism::from_u8(self.cli_auth_mechanism.load(Ordering::Relaxed))
+    }
+
+    /// Record the server-bound CLI auth mechanism for this connection.
+    pub fn set_cli_auth_mechanism(&self, mechanism: CliAuthMechanism) {
+        self.cli_auth_mechanism
+            .store(mechanism as u8, Ordering::Relaxed);
     }
 
     /// Whether a request this client sent still has frames on the way (replay only).

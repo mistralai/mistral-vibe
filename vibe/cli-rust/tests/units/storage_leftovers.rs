@@ -19,15 +19,15 @@ fn snapshot() -> StorageSnapshot {
     let usage: StorageUsage = serde_json::from_value(json!({
         "snapshot": {
             "worktrees": [
-                {"id": "repo-aaaa/old", "path": "/w/repo-aaaa/old", "bytes": 1_000, "sessionIds": [], "repoName": "repo", "branch": "old"},
-                {"id": "repo-aaaa/new", "path": "/w/repo-aaaa/new", "bytes": null, "sessionIds": []},
-                {"id": "repo-aaaa/used", "path": "/w/repo-aaaa/used", "bytes": 9_000, "sessionIds": ["s"]}
+                {"id": "repo-aaaaaaaaaaaa/old", "path": "/w/repo-aaaaaaaaaaaa/old", "bytes": 1_000, "sessionIds": [], "repoName": "repo", "branch": "old"},
+                {"id": "repo-aaaaaaaaaaaa/new", "path": "/w/repo-aaaaaaaaaaaa/new", "bytes": null, "sessionIds": []},
+                {"id": "repo-aaaaaaaaaaaa/used", "path": "/w/repo-aaaaaaaaaaaa/used", "bytes": 9_000, "sessionIds": ["s"]}
             ],
             "leftoverCleanup": {
-                "worktreeIds": ["repo-aaaa/old", "repo-aaaa/new"],
+                "worktreeIds": ["repo-aaaaaaaaaaaa/old", "repo-aaaaaaaaaaaa/new"],
                 "unknownFolders": [
-                    {"id": "repo-aaaa/target", "path": "/w/repo-aaaa/target", "bytes": 300},
-                    {"id": "repo-aaaa/tmp", "path": "/w/repo-aaaa/tmp", "bytes": 20}
+                    {"id": "repo-aaaaaaaaaaaa/target", "path": "/w/repo-aaaaaaaaaaaa/target", "bytes": 300},
+                    {"id": "repo-aaaaaaaaaaaa/tmp", "path": "/w/repo-aaaaaaaaaaaa/tmp", "bytes": 20}
                 ],
                 "reclaimableBytes": 13_200
             }
@@ -52,14 +52,14 @@ fn every_leftover_is_offered_worktrees_first_sized_from_the_snapshot() {
     assert_eq!(
         order,
         [
-            "repo-aaaa/old",
-            "repo-aaaa/new",
-            "repo-aaaa/target",
-            "repo-aaaa/tmp"
+            "repo-aaaaaaaaaaaa/old",
+            "repo-aaaaaaaaaaaa/new",
+            "repo-aaaaaaaaaaaa/target",
+            "repo-aaaaaaaaaaaa/tmp"
         ]
     );
     let items = items(&snapshot);
-    assert_eq!(items[0].path, "/w/repo-aaaa/old");
+    assert_eq!(items[0].path, "/w/repo-aaaaaaaaaaaa/old");
     assert_eq!(items[0].bytes, Some(1_000));
     assert!(items[0].worktree && !items[2].worktree);
     assert!(offered(&snapshot, ReviewKind::Cleanup, None));
@@ -74,7 +74,7 @@ fn every_leftover_is_offered_worktrees_first_sized_from_the_snapshot() {
 fn the_estimate_sums_the_selected_items_and_reads_at_least_for_an_unmeasured_worktree() {
     let snapshot = snapshot();
     let estimate = |ids: &[&str]| review_estimate(&snapshot, ReviewKind::Cleanup, &set(ids));
-    let picked = estimate(&["repo-aaaa/old", "repo-aaaa/target"]);
+    let picked = estimate(&["repo-aaaaaaaaaaaa/old", "repo-aaaaaaaaaaaa/target"]);
     assert_eq!(
         picked,
         Some(Estimate {
@@ -82,7 +82,7 @@ fn the_estimate_sums_the_selected_items_and_reads_at_least_for_an_unmeasured_wor
             at_least: false
         })
     );
-    let unmeasured = estimate(&["repo-aaaa/new", "repo-aaaa/tmp"]);
+    let unmeasured = estimate(&["repo-aaaaaaaaaaaa/new", "repo-aaaaaaaaaaaa/tmp"]);
     assert_eq!(
         unmeasured,
         Some(Estimate {
@@ -90,7 +90,10 @@ fn the_estimate_sums_the_selected_items_and_reads_at_least_for_an_unmeasured_wor
             at_least: true
         })
     );
-    assert_eq!(estimate(&["repo-aaaa/used"]), Some(Estimate::default()));
+    assert_eq!(
+        estimate(&["repo-aaaaaaaaaaaa/used"]),
+        Some(Estimate::default())
+    );
 }
 
 #[test]
@@ -107,29 +110,28 @@ fn the_suggestion_names_worktrees_and_folders() {
     );
     snapshot.leftover_cleanup.worktree_ids.clear();
     assert_eq!(suggestion_text(&snapshot), "Clean up 2 leftover folders");
-    snapshot.leftover_cleanup.worktree_ids = vec!["repo-aaaa/old".into()];
+    snapshot.leftover_cleanup.worktree_ids = vec!["repo-aaaaaaaaaaaa/old".into()];
     snapshot.leftover_cleanup.unknown_folders.clear();
     assert_eq!(suggestion_text(&snapshot), "Clean up 1 leftover worktree");
 }
 
 #[test]
 fn kept_items_are_grouped_by_reason_in_words() {
-    let snapshot = snapshot();
     let answer: StorageLeftoversCleanResponse = serde_json::from_value(json!({
-        "removed": ["repo-aaaa/old"],
+        "removed": ["repo-aaaaaaaaaaaa/old"],
         "kept": [
-            {"id": "repo-aaaa/target", "reason": "in_use"},
-            {"id": "repo-aaaa/tmp", "reason": "in_use"},
-            {"id": "repo-aaaa/new", "reason": "kept_dirty"},
-            {"id": "repo-aaaa/old", "reason": "too_large_to_check"}
+            {"id": "repo-aaaaaaaaaaaa/target", "reason": "in_use"},
+            {"id": "repo-aaaaaaaaaaaa/tmp", "reason": "in_use"},
+            {"id": "repo-aaaaaaaaaaaa/new", "reason": "kept_dirty"},
+            {"id": "repo-aaaaaaaaaaaa/old", "reason": "too_large_to_check"}
         ]
     }))
     .unwrap();
     assert_eq!(
-        kept_text(&answer.kept, &items(&snapshot), ("item", "items")).as_deref(),
-        Some("Kept 4 items: in use (target, tmp), its uncommitted work could not be saved (new), too large to check that nothing uses it (old).")
+        kept_text(&answer.kept, Some(&snapshot()), ("item", "items")).as_deref(),
+        Some("Kept 4 items: in use (target, tmp), its uncommitted work could not be saved (new), too large to check that nothing uses it (repo/old).")
     );
-    assert_eq!(kept_text(&[], &items(&snapshot), ("item", "items")), None);
+    assert_eq!(kept_text(&[], None, ("item", "items")), None);
 }
 
 #[test]
@@ -158,12 +160,12 @@ fn usage(measured_at: u64) -> StorageUsage {
         "snapshot": {
             "measuredAt": measured_at,
             "worktrees": [
-                {"id": "repo-aaaa/old", "path": "/w/repo-aaaa/old", "bytes": 1_000, "sessionIds": []},
-                {"id": "repo-aaaa/kept", "path": "/w/repo-aaaa/kept", "bytes": 50, "sessionIds": []}
+                {"id": "repo-aaaaaaaaaaaa/old", "path": "/w/repo-aaaaaaaaaaaa/old", "bytes": 1_000, "sessionIds": []},
+                {"id": "repo-aaaaaaaaaaaa/kept", "path": "/w/repo-aaaaaaaaaaaa/kept", "bytes": 50, "sessionIds": []}
             ],
             "leftoverCleanup": {
-                "worktreeIds": ["repo-aaaa/old", "repo-aaaa/kept"],
-                "unknownFolders": [{"id": "repo-aaaa/target", "path": "/w/repo-aaaa/target", "bytes": 300}],
+                "worktreeIds": ["repo-aaaaaaaaaaaa/old", "repo-aaaaaaaaaaaa/kept"],
+                "unknownFolders": [{"id": "repo-aaaaaaaaaaaa/target", "path": "/w/repo-aaaaaaaaaaaa/target", "bytes": 300}],
                 "reclaimableBytes": 1_350
             }
         }
@@ -178,8 +180,8 @@ fn rescanned() -> serde_json::Value {
         "complete": true,
         "snapshot": {
             "measuredAt": 2_000,
-            "worktrees": [{"id": "repo-aaaa/kept", "path": "/w/repo-aaaa/kept", "bytes": 50, "sessionIds": []}],
-            "leftoverCleanup": {"worktreeIds": ["repo-aaaa/kept"], "unknownFolders": [], "reclaimableBytes": 50}
+            "worktrees": [{"id": "repo-aaaaaaaaaaaa/kept", "path": "/w/repo-aaaaaaaaaaaa/kept", "bytes": 50, "sessionIds": []}],
+            "leftoverCleanup": {"worktreeIds": ["repo-aaaaaaaaaaaa/kept"], "unknownFolders": [], "reclaimableBytes": 50}
         }
     })
 }
@@ -207,8 +209,8 @@ fn removed(ids: &[&str]) -> Result<StorageLeftoversCleanResponse, String> {
 
 /// What the panel shows once the clean answer and the refresh both arrived, in either order.
 fn after_cleanup(update_first: bool) -> (Vec<String>, u64, u64, String) {
-    let mut app = cleaning(&["repo-aaaa/old", "repo-aaaa/target"]);
-    let answer = removed(&["repo-aaaa/old", "repo-aaaa/target"]);
+    let mut app = cleaning(&["repo-aaaaaaaaaaaa/old", "repo-aaaaaaaaaaaa/target"]);
+    let answer = removed(&["repo-aaaaaaaaaaaa/old", "repo-aaaaaaaaaaaa/target"]);
     if update_first {
         vibe_rs::storage_panel::on_updated(&mut app, &rescanned());
         cleaned(&mut app, answer);
@@ -236,7 +238,7 @@ fn the_clean_answer_and_the_refresh_converge_in_either_order() {
     let answer_first = after_cleanup(false);
     assert_eq!(answer_first, after_cleanup(true));
     let expected = (
-        vec!["repo-aaaa/kept".to_owned()],
+        vec!["repo-aaaaaaaaaaaa/kept".to_owned()],
         50,
         2_000,
         "Clean up 1 leftover worktree  ·  frees about 50 B →".to_owned(),
@@ -246,8 +248,8 @@ fn the_clean_answer_and_the_refresh_converge_in_either_order() {
 
 #[test]
 fn the_clean_answer_alone_recomputes_what_is_left_from_the_remaining_items() {
-    let mut app = cleaning(&["repo-aaaa/target"]);
-    cleaned(&mut app, removed(&["repo-aaaa/target"]));
+    let mut app = cleaning(&["repo-aaaaaaaaaaaa/target"]);
+    cleaned(&mut app, removed(&["repo-aaaaaaaaaaaa/target"]));
     let snapshot = app.storage.usage.snapshot.as_ref().unwrap();
     assert!(snapshot.leftover_cleanup.unknown_folders.is_empty());
     assert_eq!(snapshot.leftover_cleanup.reclaimable_bytes, 1_050);

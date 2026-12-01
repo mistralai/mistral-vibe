@@ -8,6 +8,7 @@ format it there.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Literal
 
@@ -35,19 +36,26 @@ def client_surface(entrypoint: AgentEntrypoint) -> ClientSurface:
 
 
 def with_surface_instructions(
-    instructions: str, *, variant: str | None, surface: ClientSurface
+    instructions: str,
+    *,
+    variant: str | None,
+    surface: ClientSurface,
+    loadable_skills: Collection[str],
 ) -> str:
     """Append ``surface``'s block to the product prompt of ``variant``.
 
     ``variant`` is ``None`` for a behavior no variant names, such as one
-    GrowthBook sends: it takes the default layout.
+    GrowthBook sends: it takes the default layout. ``loadable_skills`` are the
+    names the session's ``skill`` tool can load: the block points only to
+    those, so a session started without a plugin, or without the tool, is
+    never told to load a skill it does not have.
     """
     layout = (
         _DEFAULT_LAYOUT
         if variant is None
         else _VARIANT_LAYOUTS.get(variant, _DEFAULT_LAYOUT)
     )
-    return f"{instructions}\n\n{_surface_block(surface, layout)}"
+    return f"{instructions}\n\n{_surface_block(surface, layout, loadable_skills)}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,7 +65,7 @@ class _VariantLayout:
     ``heading_level`` nests the block in the variant's own outline: inside its
     overridable defaults where it has them, so the block keeps their rank.
     ``carries_response_format`` is whether the variant asks for a response
-    format ("Structure first") and the surface's formatting rules that come
+    format and the surface's formatting rules that come
     with it. A variant that never asked for them does not gain them. Desktop's
     rendering rules describe what the chat panel can show, so every variant
     gets them there.
@@ -106,7 +114,9 @@ _DISPLAY: dict[ClientSurface, str] = {
 }
 
 _RESPONSE_FORMAT_OPENING = (
-    "**Response format.** Structure first. Prose after, if at all."
+    "**Response format.** Default to concise prose. Use structure only when it"
+    " makes the answer easier to read, such as a hierarchy, a comparison or a"
+    " multi-step flow."
 )
 
 _RESPONSE_FORMATS: dict[ClientSurface, str] = {
@@ -130,9 +140,8 @@ _RESPONSE_FORMATS: dict[ClientSurface, str] = {
 _DESKTOP_IDENTITY = """\
 You are running in Vibe Desktop, Mistral Vibe's desktop app, not in the Vibe CLI. When the user asks about Vibe itself (how to do something, a setting, a command), answer for the desktop app:
 
-- Desktop runs the same agent as the CLI, but has no CLI flags and no CLI slash commands such as `/compact`. Do not tell the user to run `vibe` or pass a flag unless they ask about the CLI.
-- The `vibe` skill describes the CLI. Use its facts about config files, skills, agents, hooks, and MCP servers, but not its flags, slash commands, or terminal UI.
-- If you do not know how the desktop app exposes something, say so and give the config file equivalent. Do not invent menus, settings pages, or shortcuts."""
+- Desktop runs the same agent as the CLI, but has no CLI flags, and its composer takes only the `/compact` and `/goal` slash commands. Do not tell the user to run `vibe`, pass a flag, or type another CLI command unless they ask about the CLI.
+{skill_pointers}- If you do not know how the desktop app exposes something, say so and give the config file equivalent. Do not invent menus, settings pages, or shortcuts."""
 
 _DESKTOP_RENDERING = """\
 - Comparison / options → markdown table.
@@ -145,10 +154,36 @@ _DESKTOP_RENDERING = """\
 Diffs, command output, tool calls, and the todo list have their own views. Do not restate them: quote only the lines that matter, and say what changed and why."""
 
 
-def _surface_block(surface: ClientSurface, layout: _VariantLayout) -> str:
+# Each sentence names a skill, and is left out when the session cannot load it.
+_DESKTOP_SKILL_POINTERS = (
+    (
+        "desktop:desktop",
+        "The `desktop:desktop` skill says what the desktop app supports and what it does not; load it before answering how to do something in the app.",
+    ),
+    (
+        "vibe:vibe",
+        "The `vibe:vibe` skill covers what every Vibe app shares: config files, skills, agents, hooks, MCP servers, and plugins.",
+    ),
+)
+
+
+def _desktop_identity(loadable_skills: Collection[str]) -> str:
+    pointers = " ".join(
+        sentence
+        for skill, sentence in _DESKTOP_SKILL_POINTERS
+        if skill in loadable_skills
+    )
+    return _DESKTOP_IDENTITY.format(
+        skill_pointers=f"- {pointers}\n" if pointers else ""
+    )
+
+
+def _surface_block(
+    surface: ClientSurface, layout: _VariantLayout, loadable_skills: Collection[str]
+) -> str:
     sections = [f"{'#' * layout.heading_level} {_HEADINGS[surface]}"]
     if surface == "desktop":
-        sections.append(_DESKTOP_IDENTITY)
+        sections.append(_desktop_identity(loadable_skills))
     sections.append(_DISPLAY[surface])
     if layout.carries_response_format:
         sections.append(_RESPONSE_FORMATS[surface])

@@ -41,6 +41,8 @@ pub(super) fn dispatch(
         MouseTarget::Mcp => mcp::mouse(app, event),
         MouseTarget::Plugins => crate::plugins::mouse(app, event),
         MouseTarget::TrustedFolders => crate::trusted_folders::mouse(app, client, event),
+        MouseTarget::Hooks => crate::hooks::mouse(app, event),
+        MouseTarget::HooksForm => bottom_app_event(app, event, crate::hooks::mouse),
         MouseTarget::Skills => crate::skills_browser::mouse(app, client, event),
         MouseTarget::SkillsBody | MouseTarget::LoopsDetails => {
             bottom_app_event(app, event, |_, _| {})
@@ -72,6 +74,11 @@ pub(super) fn dispatch(
             if confirmed(app, event, |app| &mut app.thinking_picker.list) {
                 let scope = thinking_picker::enter_scope(app);
                 thinking_picker::select(app, client, scope);
+            }
+        }
+        MouseTarget::ModePicker => {
+            if confirmed(app, event, |app| &mut app.mode_picker.list) {
+                crate::mode_picker::select(app, client, crate::config_write::Scope::Saved);
             }
         }
         MouseTarget::SessionsPage | MouseTarget::SessionsPreview => {
@@ -172,6 +179,7 @@ pub(super) fn dispatch(
         // pre-session and routes its own mouse events).
         MouseTarget::Blocked
         | MouseTarget::Completion
+        | MouseTarget::Onboarding
         | MouseTarget::OnboardingThemeList
         | MouseTarget::OnboardingPreview
         | MouseTarget::OnboardingLinks
@@ -185,6 +193,7 @@ pub(crate) fn option_list(app: &mut App, target: MouseTarget) -> Option<&mut dyn
         MouseTarget::ThemePicker => &mut app.theme_picker.list,
         MouseTarget::ModelPicker => &mut app.model_picker.list,
         MouseTarget::ThinkingPicker => &mut app.thinking_picker.list,
+        MouseTarget::ModePicker => &mut app.mode_picker.list,
         MouseTarget::TasksPanel => &mut app.tasks_panel.list,
         MouseTarget::LogLevelPicker => &mut app.log_level_picker.list,
         MouseTarget::ArtifactsModal => &mut app.artifacts_modal.list,
@@ -197,6 +206,7 @@ pub(crate) fn option_list(app: &mut App, target: MouseTarget) -> Option<&mut dyn
             crate::trusted_folders::visible_list(&mut app.trusted_folders)
         }
         MouseTarget::Skills => crate::skills_browser::visible_list(&mut app.skills_browser),
+        MouseTarget::Hooks => &mut app.hooks.list,
         MouseTarget::Config => &mut app.config_screen.list,
         MouseTarget::ConfigEditor => &mut app.config_screen.edit.as_mut()?.list,
         MouseTarget::Question => &mut app.question_app.list,
@@ -355,7 +365,13 @@ fn selection_event(app: &mut App, client: &Arc<Client>, target: MouseTarget, eve
             if target == MouseTarget::Composer && app.subagents.list.focused {
                 crate::subagents::focus_input(app);
             }
-            if target == MouseTarget::Composer {
+            // A press on the prompt's text, the model or the mode takes the keyboard back; the rest of the borders keep navigation mode.
+            let area = app.view.input_area;
+            let text = at.1 > area.y && at.1 + 1 < area.bottom();
+            let label = [app.view.model_area, app.view.mode_area]
+                .iter()
+                .any(|label| label.contains(at.into()));
+            if target == MouseTarget::Composer && (text || label) {
                 crate::rail::leave(app);
             }
             // The inline notice survives a transcript mouse-down
@@ -388,6 +404,17 @@ fn selection_event(app: &mut App, client: &Arc<Client>, target: MouseTarget, eve
                 app.selection.chain = Default::default();
                 model_picker::open(app, client);
                 crate::telemetry::slash_command_clicked(app, "/model", "composer");
+                return;
+            }
+            let on_mode = |at| crate::ui::composer_title::mode_at(app, at);
+            if target == MouseTarget::Composer
+                && !dragged
+                && !matches!(released, Release::Selected)
+                && pressed.is_some_and(on_mode)
+                && on_mode(at)
+            {
+                app.selection.chain = Default::default();
+                crate::mode_picker::open(app);
                 return;
             }
             if target != MouseTarget::Transcript || matches!(released, Release::Selected) {
@@ -456,7 +483,7 @@ pub fn toggle_effect_at(app: &mut App, row: u16) {
         let Some(reveal) = child.transcript.toggle_fold(expanded, &id) else {
             return;
         };
-        child.cache.invalidate_layouts();
+        child.transcript_cache.invalidate_layouts();
         reveal
     } else {
         let Some(reveal) = app.view.transcript.toggle_fold(expanded, &id) else {

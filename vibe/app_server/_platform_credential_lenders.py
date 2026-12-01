@@ -29,6 +29,7 @@ skips it. Either way the next lender is tried.
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -38,6 +39,7 @@ from vibe.app_server._platform_credentials import (
     normalized_uuid,
 )
 from vibe.core.platform_auth import (
+    AuthTelemetry,
     PlatformCredentialIdentity,
     PlatformCredentialRequired,
     PlatformCredentialResult,
@@ -48,6 +50,8 @@ from vibe.observability.logging import logger
 
 # ``ClientAccount`` is a mutable model, so not hashable.
 type AccountKey = tuple[str, str, str]
+
+_MAX_ISSUED_REVISIONS = 64
 
 
 def account_key(account: ClientAccount) -> AccountKey:
@@ -204,9 +208,11 @@ class AccountPlatformCredentialProvider:
         self._own = own
         self._account = account_key(account)
         self._lenders = lenders
-        # Which lender issued the last snapshot, so its rejection reaches the
-        # channel that can refresh that token.
-        self._issued: tuple[str, ConnectionPlatformCredentialProvider] | None = None
+        # Bounded map from issued revision to the exact lender that issued it,
+        # so delayed rejections after rotation still reach the right owner.
+        self._issued_by_revision: OrderedDict[
+            str, ConnectionPlatformCredentialProvider
+        ] = OrderedDict()
         # The ID-token user this session runs as, once known.
         self._user: str | None = None
 
@@ -235,10 +241,9 @@ class AccountPlatformCredentialProvider:
         reason: Literal["http_unauthorized"],
     ) -> PlatformCredentialResult:
         candidates = self._candidates()
-        if self._issued is not None and self._issued[0] == observed.revision:
-            issuer = self._issued[1]
-            if issuer in candidates:
-                candidates = [issuer, *(c for c in candidates if c is not issuer)]
+        issuer = self._issued_by_revision.get(observed.revision)
+        if issuer is not None and issuer in candidates:
+            candidates = [issuer, *(c for c in candidates if c is not issuer)]
         for lender in candidates:
             replaced = await lender.reject(target, observed=observed, reason=reason)
             result = self._checked(lender, replaced)
@@ -277,11 +282,17 @@ class AccountPlatformCredentialProvider:
                 return None
         if owner is not None and self._user is None:
             self._user = owner.user
-        self._issued = (result.revision, lender)
+        self._issued_by_revision[result.revision] = lender
+        self._issued_by_revision.move_to_end(result.revision)
+        while len(self._issued_by_revision) > _MAX_ISSUED_REVISIONS:
+            self._issued_by_revision.popitem(last=False)
         return result
 
     def has_credential(self) -> bool:
         return True
+
+    def auth_telemetry(self) -> AuthTelemetry | None:
+        return self._own.auth_telemetry()
 
     def cached_principal(self) -> str | None:
         candidates = self._candidates()

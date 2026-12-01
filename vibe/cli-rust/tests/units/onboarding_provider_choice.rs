@@ -153,31 +153,22 @@ fn choosing_the_active_provider_warns_for_its_own_shell_key() {
 
 #[test]
 fn backing_out_of_mistral_restores_the_active_providers_warning() {
-    let mut state = shell_key_seeded(Some("process_env"), Some("process_env"));
-    screens::handle_key(&mut state, enter());
-    assert_eq!(
-        state.context.shell_key_override.as_deref(),
-        Some("MISTRAL_API_KEY")
-    );
-    screens::handle_key(&mut state, esc());
-    screens::handle_key(&mut state, down());
-    screens::handle_key(&mut state, enter());
-    assert_eq!(
-        state.context.shell_key_override.as_deref(),
-        Some("LITELLM_API_KEY")
-    );
-}
-
-#[test]
-fn a_choice_without_any_shell_key_warns_on_neither_provider() {
-    let mut state = shell_key_seeded(Some("process_env"), None);
-    screens::handle_key(&mut state, enter());
-    assert_eq!(state.context.shell_key_override, None);
-    screens::handle_key(&mut state, esc());
-    screens::handle_key(&mut state, down());
-    screens::handle_key(&mut state, enter());
-    assert_eq!(
-        state.context.shell_key_override.as_deref(),
-        Some("LITELLM_API_KEY")
-    );
+    for (case, mistral, mistral_warning) in [
+        (
+            "mistral shell key",
+            Some("process_env"),
+            Some("MISTRAL_API_KEY"),
+        ),
+        ("no mistral shell key", None, None),
+    ] {
+        let mut state = shell_key_seeded(Some("process_env"), mistral);
+        screens::handle_key(&mut state, enter());
+        let warning = state.context.shell_key_override.as_deref();
+        assert_eq!(warning, mistral_warning, "{case}");
+        screens::handle_key(&mut state, esc());
+        screens::handle_key(&mut state, down());
+        screens::handle_key(&mut state, enter());
+        let warning = state.context.shell_key_override.as_deref();
+        assert_eq!(warning, Some("LITELLM_API_KEY"), "{case}");
+    }
 }

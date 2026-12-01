@@ -1,0 +1,51 @@
+[
+ {
+  "method": "hooks/list",
+  "params": {
+   "cwd": "<cwd>"
+  }
+ },
+ {
+  "method": "telemetry/record",
+  "params": {
+   "correlateLastRequest": false,
+   "name": "vibe.slash_command_used",
+   "properties": {
+    "command": "hooks",
+    "command_type": "builtin"
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "hooks/save",
+  "params": {
+   "cwd": "<cwd>",
+   "expectedVersion": "v1",
+   "hook": {
+    "command": "make lint-fix",
+    "description": "Lint after each turn",
+    "match": "main",
+    "name": "lint",
+    "strict": false,
+    "type": "post_agent"
+   },
+   "originalName": "lint",
+   "path": "/srv/repo/.vibe/hooks.toml"
+  }
+ },
+ {
+  "method": "telemetry/record",
+  "params": {
+   "correlateLastRequest": false,
+   "name": "vibe.hook.updated",
+   "properties": {
+    "action": "edit",
+    "hook_type": "post_agent",
+    "scope": "project",
+    "status": "success"
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ }
+]

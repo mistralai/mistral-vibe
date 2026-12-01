@@ -18,8 +18,8 @@ class FakePlatformCredentials:
 
     ``principal`` is what ``cached_principal`` knows without network; a
     resolve returns ``unavailable`` when set, else a snapshot naming
-    ``resolved_principal`` (``principal`` by default). ``resolve_delay_s``
-    holds each resolve that long.
+    ``resolved_principal`` (``principal`` by default), or ``switch_to`` after
+    the first resolve. ``resolve_delay_s`` holds each resolve that long.
     """
 
     def __init__(
@@ -30,12 +30,16 @@ class FakePlatformCredentials:
         unavailable: PlatformCredentialRequired | None = None,
         resolved_principal: str | None = None,
         resolve_delay_s: float = 0.0,
+        switch_to: str | None = None,
+        revision: str = "fake-1",
     ) -> None:
         self.principal = principal
         self.signed_in = signed_in
         self.unavailable = unavailable
         self.resolved_principal = resolved_principal
         self.resolve_delay_s = resolve_delay_s
+        self.switch_to = switch_to
+        self.revision = revision
         self.resolved = 0
 
     def __call__(self, _api_key_env_var: str) -> FakePlatformCredentials:
@@ -55,12 +59,15 @@ class FakePlatformCredentials:
             await asyncio.sleep(self.resolve_delay_s)
         if self.unavailable is not None:
             return self.unavailable
+        principal = self.resolved_principal or self.principal
+        if self.switch_to is not None and self.resolved > 1:
+            principal = self.switch_to
         return PlatformCredentialSnapshot(
             kind="oidc_id_token",
-            headers={"Authorization": "Bearer fake-id-token"},
+            headers={"Authorization": f"Bearer fake-id-token:{principal}"},
             cache_namespace="oidc_id_token:fake",
-            revision="fake-1",
-            principal=self.resolved_principal or self.principal,
+            revision=self.revision,
+            principal=principal,
         )
 
     async def reject(self, target: PlatformCredentialTarget, **_: Any) -> Any:

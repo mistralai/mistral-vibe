@@ -12,9 +12,12 @@ import base64
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
+import json
 import os
 from pathlib import Path
 from typing import Any, Final, Literal, Protocol, cast, get_args
+
+from pydantic import TypeAdapter
 
 from mistralai_vibe_local_harness.session_protocol import (
     PublicSession as HarnessPublicSession,
@@ -23,14 +26,21 @@ from mistralai_vibe_local_harness.session_protocol import (
     SessionSnapshot as HarnessSessionSnapshot,
     TokenUsage as HarnessTokenUsage,
 )
-from vibe.app_server._connector_mcp_apps import SessionMcpApps
+from mistralai_vibe_local_harness.vibe._history import history_entry_id, history_window
 from vibe.app_server._error_message_cap import bounded_error_message
 from vibe.app_server._goal_notice_store import with_goal_notices
 from vibe.app_server._harness_errors import raise_unsupported
+from vibe.app_server._local_projects import LocalProject
 from vibe.app_server._loop_prompt import project_loop_preview, project_loop_queue
+from vibe.app_server._mcp_apps import SessionMcpApps
 from vibe.app_server._model import ProtocolModel, validate_backend_wire
+from vibe.app_server._plugin_mention import plugin_hint_indices, public_user_preview
+from vibe.app_server._plugin_owners import SessionPluginOwners
 from vibe.app_server._projector import EventProjector, ProjectedUpdate
-from vibe.app_server._session_backend_port import SessionBackendEvent
+from vibe.app_server._session_backend_port import (
+    SessionBackendError,
+    SessionBackendEvent,
+)
 from vibe.app_server._session_lease_poll import LeaseHolder
 from vibe.app_server._session_message import (
     is_session_message,
@@ -40,7 +50,7 @@ from vibe.app_server._session_message import (
 from vibe.app_server._session_seen_state import SessionSeenState
 from vibe.app_server._skill_invocation import (
     invoked_skill_payloads,
-    public_session_preview,
+    selected_skill_display_names,
     skill_invocation_display_names,
     without_skill_invocation_display,
 )
@@ -86,6 +96,7 @@ from vibe.app_server.models import (
     PublicSession,
     PublicSessionProject,
     PublicSessionState,
+    PublicSessionStatus as VibePublicSessionStatus,
     PublicSessionWorktree,
     PublicTurn,
     PublicTurnQueue,
@@ -96,11 +107,17 @@ from vibe.app_server.models import (
     TurnErrorCode,
 )
 from vibe.app_server.protocol import (
+    SESSION_LIST_CURSOR_INVALID,
+    SESSION_LIST_CURSOR_MISMATCH,
     HistoryEntryAddedParams,
     HistoryEntryUpdatedParams,
+    LocalProjectCloudOwner,
+    ProtocolErrorCode,
     SessionHistoryListParams,
     SessionHistoryListResponse,
     SessionLeaseHolder,
+    SessionListCursorRefusal,
+    SessionListOrder,
     SessionListParams,
     SessionReadParams,
     SessionReadResponse,
@@ -148,6 +165,15 @@ _HARNESS_ERROR_CODES: Final[dict[str, TurnErrorCode]] = {
     "model_unauthorized": TurnErrorCode.INVALID_API_KEY,
     "model_credential_unavailable": TurnErrorCode.CREDENTIAL_UNAVAILABLE,
     "pricing_unavailable": TurnErrorCode.PRICING_UNAVAILABLE,
+    # Target runtime codes. Permanent failures (``completion_rejected``,
+    # ``completion_failed_permanently``) stay unmapped so no retry is offered.
+    "completion_unavailable": TurnErrorCode.BACKEND_ERROR,
+    "completion_failed": TurnErrorCode.BACKEND_ERROR,
+    "completion_timed_out": TurnErrorCode.BACKEND_ERROR,
+    "completion_rate_limited": TurnErrorCode.RATE_LIMIT,
+    "completion_unauthorized": TurnErrorCode.INVALID_API_KEY,
+    "completion_billing_denied": TurnErrorCode.USAGE_LIMIT,
+    "completion_context_too_large": TurnErrorCode.CONTEXT_TOO_LONG,
 }
 
 
@@ -183,11 +209,14 @@ def harness_probe_read_params(params: SessionReadParams) -> HarnessSessionReadPa
 
 
 def _window_and_older(
-    entries: list[dict[str, Any]], history_limit: int
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Split history into the shown window and the entries above it."""
-    window = entries[-history_limit:] if history_limit else []
-    return window, entries[: len(entries) - len(window)]
+    entries: Sequence[dict[str, Any]], history_limit: int
+) -> tuple[list[dict[str, Any]], str | None, bool]:
+    """The shown window, the id of the entry just above it, and whether any
+    entry is above it; a lazily loaded history reads no older chunk.
+    """
+    window = history_window(entries, history_limit)
+    older = len(entries) - len(window)
+    return window, history_entry_id(entries, older - 1) if older else None, older > 0
 
 
 def without_probe(
@@ -201,11 +230,11 @@ def without_probe(
     history = snapshot.state.history
     if len(history.entries) <= history_limit:
         return snapshot
-    kept, older = _window_and_older(history.entries, history_limit)
+    kept, before, _older = _window_and_older(history.entries, history_limit)
     page = history.model_copy(
         update={
             "entries": kept,
-            "cursor": history.cursor.model_copy(update={"before": older[-1]["id"]}),
+            "cursor": history.cursor.model_copy(update={"before": before}),
         }
     )
     return snapshot.model_copy(
@@ -385,7 +414,7 @@ class ProjectedHistory:
     entries: list[PublicHistoryEntry]
     has_older: bool
     apps_linked: bool = False
-    """Whether ``entries`` already link their MCP app routes."""
+    """Whether ``entries`` already link their MCP app routes and plugin owners."""
 
 
 def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-only
@@ -408,6 +437,9 @@ def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-on
     # Required for the same reason: None means the session runs no connector
     # routes here (a subagent, or a session that is not open).
     mcp_apps: SessionMcpApps | None,
+    # Required for the same reason: None means the session names no plugin
+    # owners here (a subagent, or a session that is not open).
+    plugin_owners: SessionPluginOwners | None,
     started_by_session_id: str | None,
     projected_history: ProjectedHistory | None = None,
 ) -> SessionReadResponse:
@@ -418,11 +450,12 @@ def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-on
         has_older = projected_history.has_older
         if projected_history.apps_linked:
             mcp_apps = None
+            plugin_owners = None
     else:
         entries = snapshot.state.history.entries
         history_limit = getattr(snapshot, "history_limit", len(entries))
-        window, older = _window_and_older(entries, history_limit)
-        has_older = bool(older) or snapshot.state.history.cursor.before is not None
+        window, _before, older = _window_and_older(entries, history_limit)
+        has_older = older or snapshot.state.history.cursor.before is not None
         history = (
             [
                 entry
@@ -433,7 +466,11 @@ def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-on
             else projections.project(window, display_roots)
         )
     history = with_app_server_entries(
-        history, has_older=has_older, goal_notices=goal_notices, mcp_apps=mcp_apps
+        history,
+        has_older=has_older,
+        goal_notices=goal_notices,
+        mcp_apps=mcp_apps,
+        plugin_owners=plugin_owners,
     )
     last_event_id = snapshot.watermark if event_id is None else event_id
     harness_retrying = getattr(snapshot.state, "retrying", None)
@@ -491,15 +528,19 @@ def with_app_server_entries(
     has_older: bool,
     goal_notices: Sequence[PublicNoticeEntry],
     mcp_apps: SessionMcpApps | None,
+    plugin_owners: SessionPluginOwners | None,
 ) -> list[PublicHistoryEntry]:
     """A window of the Runtime's history with what the app server adds to it.
 
-    The app server keeps goal notices itself and links MCP app routes to their
-    tool effects; ``has_older`` says whether older history exists.
+    The app server keeps goal notices itself, links MCP app routes to their
+    tool effects and names the plugin of each plugin tool call and skill load;
+    ``has_older`` says whether older history exists.
     """
     history = with_goal_notices(history, goal_notices, complete=not has_older)
     if mcp_apps is not None:
         history = mcp_apps.apply(history)
+    if plugin_owners is not None:
+        history = plugin_owners.apply(history)
     return history
 
 
@@ -581,6 +622,30 @@ def _vibe_token_usage(usage: HarnessTokenUsage | None) -> VibeTokenUsage | None:
     )
 
 
+def public_preview(preview: str) -> str:
+    return project_session_message_preview(
+        project_loop_preview(public_user_preview(preview))
+    )
+
+
+def public_session_status(status: object) -> VibePublicSessionStatus:
+    raw = cast(Any, status)
+    status_type = getattr(raw, "type", None)
+    if status_type == "running":
+        return VibeRunningSessionStatus(active_turn_id=raw.active_turn_id)
+    if status_type == "blocked":
+        return VibeBlockedSessionStatus(
+            active_turn_id=raw.active_turn_id,
+            callback_id=raw.callback_id,
+            reason=raw.callback_kind,
+        )
+    if status_type == "failed":
+        return VibeFailedSessionStatus(message=bounded_error_message(raw.message))
+    if status_type == "archived":
+        return VibeArchivedSessionStatus()
+    return VibeIdleSessionStatus()
+
+
 def public_session(
     session: HarnessPublicSession,
     cwd: str | None,
@@ -593,34 +658,14 @@ def public_session(
     goal: PublicGoal | None = None,
     started_by_session_id: str | None,
 ) -> PublicSession:
-    status = cast(Any, session.status)
-    status_type = getattr(status, "type", None)
-    if status_type == "running":
-        public_status = VibeRunningSessionStatus(active_turn_id=status.active_turn_id)
-    elif status_type == "blocked":
-        public_status = VibeBlockedSessionStatus(
-            active_turn_id=status.active_turn_id,
-            callback_id=status.callback_id,
-            reason=status.callback_kind,
-        )
-    elif status_type == "failed":
-        public_status = VibeFailedSessionStatus(
-            message=bounded_error_message(status.message)
-        )
-    elif status_type == "archived":
-        public_status = VibeArchivedSessionStatus()
-    else:
-        public_status = VibeIdleSessionStatus()
     return PublicSession(
         id=session.id,
         root_session_id=session.root_session_id,
         parent_session_id=session.parent_session_id,
         started_by_session_id=started_by_session_id,
         title=session.title,
-        preview=project_session_message_preview(
-            project_loop_preview(public_session_preview(session.preview))
-        ),
-        status=public_status,
+        preview=public_preview(session.preview),
+        status=public_session_status(session.status),
         created_at=session.created_at,
         updated_at=session.updated_at,
         bumped_at=metadata_bumped_at_ms(metadata),
@@ -644,6 +689,14 @@ def public_session(
             else None
         ),
         owes_reply=metadata is not None and bool(metadata.owed_replies),
+        retried_turn_ids=(
+            list(metadata.retried_turn_ids) if metadata is not None else []
+        ),
+        awaiting_answer=metadata is not None
+        and metadata.awaiting_answer_from is not None,
+        spawned_by_session_id=(
+            metadata.spawned_by_session_id if metadata is not None else None
+        ),
         repository_root=metadata.repository_root if metadata is not None else None,
         checkout_root=metadata.checkout_root if metadata is not None else None,
     )
@@ -676,30 +729,172 @@ def merge_listed_sessions(
     return merged
 
 
-def encode_merged_cursor(session: PublicSession) -> str:
-    """Encode a cursor for the merged list from (updated_at, session_id)."""
-    return base64.b64encode(f"{session.updated_at}:{session.id}".encode()).decode()
-
-
-def merged_cursor_index(merged: list[PublicSession], cursor: str | None) -> int:
-    """Where the page after ``cursor`` starts in the merged list.
-
-    The list is sorted by ``(updated_at, id)`` descending and the cursor names
-    the previous page's last item. No cursor, or a malformed one, starts at 0.
+def claimed_project_stamps(
+    projects: Sequence[LocalProject], account: LocalProjectCloudOwner | None
+) -> frozenset[tuple[str, str | None]]:
+    """The stamps a local project claims its sessions by: its own id, and its
+    cloud backing unless another account made it. Without an account, every
+    backing claims. A merged project's id needs none: the listing restamps its
+    sessions to the project it went into before selecting.
     """
-    if cursor is None:
+    claimed: set[tuple[str, str | None]] = set()
+    for project in projects:
+        claimed.add(("local", project.id))
+        cloud = project.cloud
+        if cloud is None or cloud.state != "backed":
+            continue
+        owner = cloud.owner
+        if (
+            account is None
+            or owner is None
+            or (owner.organization_id, owner.workspace_id, owner.user_id)
+            == (account.organization_id, account.workspace_id, account.user_id)
+        ):
+            claimed.add(("cloud", cloud.project_id))
+    return frozenset(claimed)
+
+
+def select_listed_sessions(
+    merged: Sequence[PublicSession],
+    params: SessionListParams,
+    claimed_projects: frozenset[tuple[str, str | None]] = frozenset(),
+) -> list[PublicSession]:
+    """What a listing keeps of ``merged``, in its order. ``claimed_projects``
+    holds the stamps of the local projects, for ``projectless``.
+    """
+    projects = _project_keys(params.projects)
+    excluded_ids = frozenset(params.exclude_session_ids or ())
+    starters = None if params.started_by is None else frozenset(params.started_by)
+    selected = [
+        session
+        for session in merged
+        if session.id not in excluded_ids
+        and (params.pinned is None or (session.pinned_at is not None) is params.pinned)
+        and (params.unseen is None or session.is_unseen is params.unseen)
+        and (not params.has_cwd or bool(session.cwd))
+        and (starters is None or session.started_by_session_id in starters)
+        and (projects is None or _project_key(session.project) in projects)
+        and not (
+            params.projectless and _project_key(session.project) in claimed_projects
+        )
+    ]
+    if params.order != "updated":
+        selected.sort(
+            key=lambda session: listed_order_key(session, params.order), reverse=True
+        )
+    return selected
+
+
+def sessions_using_folders(
+    sessions: Sequence[PublicSession], folders: Sequence[str]
+) -> list[PublicSession]:
+    """The sessions whose folder is one of ``folders`` or inside one, with links
+    resolved on both sides. Reads the disk: one resolution per distinct folder,
+    about 40-50 ms for 575 distinct folders. Matching paths as written first
+    would not be safe, since a link in any part of a folder can lead inside.
+    """
+    roots = [_resolved_or_as_written(folder) for folder in folders]
+    resolved: dict[str, Path] = {}
+
+    def uses_one(cwd: str) -> bool:
+        if cwd not in resolved:
+            resolved[cwd] = _resolved_or_as_written(cwd)
+        return any(resolved[cwd].is_relative_to(root) for root in roots)
+
+    return [session for session in sessions if session.cwd and uses_one(session.cwd)]
+
+
+def _resolved_or_as_written(folder: str) -> Path:
+    """One folder that cannot be resolved, such as a link loop, one this user
+    cannot read or an unknown user's home, is compared as written rather than
+    failing the listing.
+    """
+    try:
+        return Path(folder).expanduser().resolve()
+    except (OSError, RuntimeError):
+        return Path(folder)
+
+
+def listed_order_key(
+    session: PublicSession, order: SessionListOrder
+) -> tuple[int, int, str]:
+    """A listing is sorted by this, descending."""
+    if order == "bumped":
+        bumped_at = session.bumped_at if session.bumped_at is not None else 0
+        return (bumped_at, session.created_at, session.id)
+    if order == "pinned":
+        pinned_at = session.pinned_at if session.pinned_at is not None else -1
+        return (pinned_at, 0, session.id)
+    return (session.updated_at, 0, session.id)
+
+
+def encode_listed_cursor(session: PublicSession, params: SessionListParams) -> str:
+    """A cursor naming ``session``'s place in a listing sorted by ``params.order``.
+
+    It holds the order alone: its key places a page in any selection sorted by
+    it, so a selection that changed between pages, such as a project that got
+    a cloud backing, goes on where it was.
+    """
+    return base64.urlsafe_b64encode(
+        json.dumps({
+            "order": params.order,
+            "after": listed_order_key(session, params.order),
+        }).encode()
+    ).decode()
+
+
+def listed_cursor_index(
+    selected: Sequence[PublicSession], params: SessionListParams
+) -> int:
+    """Where the page after ``params.cursor`` starts in ``selected``.
+
+    The cursor names the previous page's last item by its sort key, so the walk
+    goes on past it even when that item has left the listing since. A cursor
+    of another order is refused, and so is one this server cannot read.
+    """
+    if params.cursor is None:
         return 0
     try:
-        updated_str, _, cursor_id = base64.b64decode(cursor).decode().partition(":")
-        cursor_updated_at = int(updated_str)
-    except (ValueError, UnicodeDecodeError):
-        return 0
-    for i, session in enumerate(merged):
-        if session.updated_at < cursor_updated_at:
-            return i
-        if session.updated_at == cursor_updated_at and session.id < cursor_id:
-            return i
-    return len(merged)
+        cursor = json.loads(base64.urlsafe_b64decode(params.cursor))
+        first, second, session_id = cursor["after"]
+        after = (int(first), int(second), str(session_id))
+        order = _LISTING_ORDER.validate_python(cursor["order"])
+    except (ValueError, TypeError, KeyError, UnicodeDecodeError) as exc:
+        raise _cursor_refused(
+            SESSION_LIST_CURSOR_INVALID, "That cursor cannot be read."
+        ) from exc
+    if order != params.order:
+        raise _cursor_refused(
+            SESSION_LIST_CURSOR_MISMATCH,
+            f"That cursor walks the {order} order, not {params.order}; list again without it.",
+        )
+    for index, session in enumerate(selected):
+        if listed_order_key(session, params.order) < after:
+            return index
+    return len(selected)
+
+
+_LISTING_ORDER: Final = TypeAdapter(SessionListOrder)
+
+
+def _cursor_refused(
+    reason: SessionListCursorRefusal, message: str
+) -> SessionBackendError:
+    return SessionBackendError(
+        ProtocolErrorCode.INVALID_PARAMS, message, {"reason": reason}
+    )
+
+
+def _project_keys(
+    projects: Sequence[PublicSessionProject] | None,
+) -> frozenset[tuple[str, str | None]] | None:
+    if projects is None:
+        return None
+    return frozenset((project.kind, project.id) for project in projects)
+
+
+def _project_key(project: PublicSessionProject | None) -> tuple[str, str | None] | None:
+    return None if project is None else (project.kind, project.id)
 
 
 def project_scheduled_loop(loop: ScheduledPrompt) -> ScheduledLoop:
@@ -713,6 +908,15 @@ def project_scheduled_loop(loop: ScheduledPrompt) -> ScheduledLoop:
 
 
 _BUDGET_STOP_REASONS: Final = frozenset(get_args(BudgetStopReason))
+# The runtime's reason for an interrupt a client asked for.
+CLIENT_INTERRUPT: Final = "client interrupt"
+# The reason of the interrupt that carries out a "cancel the Turn" approval answer.
+APPROVAL_CANCEL_TURN_REASON: Final = "approval cancel_turn"
+# Interrupts the user asked for. A restart or a disconnect is not one.
+USER_INTERRUPT_REASONS: Final = frozenset({
+    CLIENT_INTERRUPT,
+    APPROVAL_CANCEL_TURN_REASON,
+})
 
 
 def public_turn(turn: object) -> PublicTurn:
@@ -732,6 +936,15 @@ def public_turn(turn: object) -> PublicTurn:
         input_entry_id=getattr(raw, "input_entry_id", None),
         skip_reason=getattr(raw, "skip_reason", None),
         reject_reason=getattr(raw, "reject_reason", None),
+    )
+
+
+def interrupted_by_user(turn: object) -> bool:
+    """Whether a Runtime-format Turn ended on an interrupt the user asked for."""
+    raw = cast(Any, turn)
+    return (
+        str(getattr(raw, "status", "")) == "interrupted"
+        and getattr(raw, "reason", None) in USER_INTERRUPT_REASONS
     )
 
 
@@ -781,14 +994,15 @@ def _project_queued_entry(
             )
         }
     )
+    texts = [
+        block.text if isinstance(block, SessionTextContentBlock) else None
+        for block in entry.content
+    ]
+    display = entry.annotations.vibe_user_display_content
     payloads = invoked_skill_payloads(
-        [
-            block.text if isinstance(block, SessionTextContentBlock) else None
-            for block in entry.content
-        ],
-        display_names,
+        texts, display_names, selected_skill_display_names(display)
     )
-    indices = {index for index, _name in payloads}
+    indices = {index for index, _name in payloads} | plugin_hint_indices(texts, display)
     return entry.model_copy(
         update={
             "content": [
@@ -1075,27 +1289,32 @@ __all__ = [
     "ManualShellEffect",
     "ProjectedHistory",
     "SessionPins",
+    "claimed_project_stamps",
     "display_roots_for",
-    "encode_merged_cursor",
+    "encode_listed_cursor",
     "event_envelope",
     "harness_event_watermark",
     "harness_probe_read_params",
     "is_legacy_stop",
     "lease_holder",
+    "listed_cursor_index",
     "merge_listed_sessions",
-    "merged_cursor_index",
     "metadata_archived_at_ms",
     "metadata_bumped_at_ms",
     "metadata_pinned_at_ms",
     "project_scheduled_loop",
+    "public_preview",
     "public_session",
     "public_session_project",
+    "public_session_status",
     "public_turn",
     "public_turn_queue",
     "published_harness_state",
     "read_response",
     "read_widening_window",
     "retrying_event",
+    "select_listed_sessions",
+    "sessions_using_folders",
     "snapshot_event",
     "stored_session_project",
     "turn_queue_event_envelope",

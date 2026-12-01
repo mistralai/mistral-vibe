@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
-from typing import Any
+import threading
+from typing import Any, cast
 
+from mistralai.vibe.harness.app_server.session.local_record import (
+    LocalSessionEventCursorError,
+)
 import pytest
 
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
@@ -26,13 +30,21 @@ from mistralai_vibe_local_harness.vibe._session_api_events import (
 )
 from tests.app_server._session_api_harness import use_answering_model
 from vibe.app_server import _session_api_follower as feed_module
-from vibe.app_server._session_api_commands import SessionApiCommands
+from vibe.app_server._session_api_commands import (
+    SessionApiCommands,
+    StreamGapTranslation,
+    _runtime_errors,
+    _runtime_stream_gaps,
+)
 from vibe.app_server._session_api_follower import SessionApiFeed
+from vibe.app_server._session_api_session import ApiSessionState
 from vibe.app_server._session_follower import (
     EndedTurn,
+    FollowedSessionState,
     SessionFollower,
     SessionFollowerConsumer,
 )
+from vibe.app_server._target_session_errors import target_stream_gaps
 from vibe.app_server.models import PublicTurn, PublicTurnStatus
 
 _TIMEOUT_S = 5
@@ -42,6 +54,7 @@ class _Recorder(SessionFollowerConsumer):
     def __init__(self) -> None:
         self.turn_ends: list[EndedTurn] = []
         self.resets = 0
+        self.states: list[FollowedSessionState] = []
         self.changed = asyncio.Event()
 
     def turn_ended(self, ended: EndedTurn) -> None:
@@ -50,6 +63,10 @@ class _Recorder(SessionFollowerConsumer):
 
     def history_reset(self) -> None:
         self.resets += 1
+        self.changed.set()
+
+    def state_updated(self, state: FollowedSessionState) -> None:
+        self.states.append(state)
         self.changed.set()
 
 
@@ -62,12 +79,43 @@ def _public_turn(turn: Any) -> PublicTurn:
     )
 
 
-class _Commands:
-    """``SessionApiCommands`` whose reads can be held, and whose stream can fail."""
+class _Transport:
+    """The stream of a Session API transport, as ``_Commands`` serves it."""
 
-    def __init__(self, commands: SessionApiCommands) -> None:
+    def __init__(self, owner: _Commands) -> None:
+        self._owner = owner
+
+    def read_stream(self, params: Any) -> AsyncIterator[Any]:
+        return self._owner.transport_stream(params)
+
+
+class _Commands:
+    """``SessionApiCommands`` whose reads can be held, and whose stream can fail.
+
+    The stream goes through a real ``SessionApiCommands``, so a gap the
+    transport raises is translated as in production: the local runtime's by
+    default, another runtime's with ``stream_gaps``.
+    """
+
+    def __init__(
+        self,
+        commands: SessionApiCommands,
+        *,
+        stream_gaps: StreamGapTranslation | None = None,
+    ) -> None:
         self._commands = commands
         self.transport = self
+        self._api = SessionApiCommands(
+            commands._session,
+            None,
+            transport=cast(Any, _Transport(self)),
+            refusals=_runtime_errors,
+            stream_gaps=stream_gaps or _runtime_stream_gaps,
+            on_target=False,
+        )
+        self.gap_error: Callable[[], Exception] = lambda: SessionApiEventGapError(
+            "fell behind"
+        )
         self.session_id = commands.transport.session_id
         self.hold_reads = False
         self.reading = asyncio.Event()
@@ -100,14 +148,17 @@ class _Commands:
                 await self.answer.wait()
         return read
 
-    async def read_stream(self, params: Any) -> AsyncIterator[Any]:
+    def read_stream(self, params: Any) -> AsyncIterator[Any]:
+        return self._api.read_stream(params)
+
+    async def transport_stream(self, params: Any) -> AsyncIterator[Any]:
         self.streams_after.append(params.after_event_id)
         async for batch in self._commands.transport.read_stream(params):
             if self.mute_streams:
                 continue
             if self.stream_gaps:
                 self.stream_gaps -= 1
-                raise SessionApiEventGapError("fell behind")
+                raise self.gap_error()
             if self.stream_failures:
                 self.stream_failures -= 1
                 raise ConnectionError("stream lost")
@@ -168,7 +219,7 @@ async def test_a_feed_closed_while_it_reads_starts_no_stream(
     commands = _Commands(real)
     commands.hold_reads = True
     follower = SessionFollower(commands.session_id)
-    starting = asyncio.create_task(follower.start(_feed(commands)))
+    starting = follower.start(_feed(commands))
     await asyncio.wait_for(commands.reading.wait(), timeout=_TIMEOUT_S)
 
     # Do
@@ -460,6 +511,82 @@ async def test_a_stream_that_fell_behind_is_picked_up_from_a_new_read(
 
 
 @pytest.mark.asyncio
+async def test_a_rewind_before_the_first_read_answers_is_followed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A Session with an ended Turn, whose follower's first read
+    waits until released.
+    *Do*: Tell the follower of a rewind before the read answers, then let it
+    answer.
+    *Assert*: The follower reads the Session again for the rewind and signals
+    one history reset.
+    """
+    # Prepare
+    host, real = await _session(tmp_path, monkeypatch)
+    await _run_turn(real, "before the open")
+    commands = _Commands(real)
+    commands.hold_reads = True
+    follower = SessionFollower(commands.session_id)
+    recorder = _Recorder()
+    follower.add_consumer(recorder)
+    first_attempt = follower.start(_feed(commands))
+    await asyncio.wait_for(commands.reading.wait(), timeout=_TIMEOUT_S)
+
+    # Do
+    await follower.history_rewound()
+    commands.release.set()
+    await asyncio.wait_for(first_attempt, timeout=_TIMEOUT_S)
+
+    # Assert
+    assert len(commands.read_bookmarks) == 2
+    assert recorder.resets == 1
+    await follower.close()
+    await real.close()
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_target_runtime_stream_gap_is_picked_up_from_a_new_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A followed Session whose transport refuses the stream's
+    cursor once with the target runtime's own cursor error, translated by
+    the target's ``stream_gaps``.
+    *Do*: Run a Turn, then another.
+    *Assert*: The follower reads the Session again instead of resuming the
+    refused cursor, signals one history reset, and reports both Turn ends.
+    """
+    # Prepare
+    monkeypatch.setattr(feed_module, "_RETRY_SECONDS", 30.0)
+    host, real = await _session(tmp_path, monkeypatch)
+    commands = _Commands(real, stream_gaps=target_stream_gaps)
+    commands.gap_error = lambda: LocalSessionEventCursorError(
+        "local:expired:1", commands.session_id
+    )
+    follower = SessionFollower(commands.session_id)
+    recorder = _Recorder()
+    follower.add_consumer(recorder)
+    await follower.start(_feed(commands))
+    commands.stream_gaps = 1
+
+    # Do
+    await _run_turn(real, "while the cursor expires")
+    await _until(recorder, 1)
+    await _run_turn(real, "after the new read")
+    await _until(recorder, 2)
+
+    # Assert
+    assert len(commands.read_bookmarks) == 2
+    assert commands.read_bookmarks[-1] in commands.streams_after
+    assert recorder.resets == 1
+    turn_ids = [ended.turn_id for ended in recorder.turn_ends]
+    assert len(turn_ids) == len(set(turn_ids)) == 2
+    await follower.close()
+    await real.close()
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_a_rewind_whose_caller_is_cancelled_during_the_read_is_followed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -542,6 +669,376 @@ async def test_entries_the_old_stream_brought_after_the_read_are_reported_once(
     assert reported_by_old_stream > 0
     assert commands.streams_after[-1] == commands.read_bookmarks[-1]
     assert len(reported) == len(set(reported))
+    await follower.close()
+    await real.close()
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_the_state_read_at_start_and_on_a_reread_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: An idle Session, its follower's consumer registered first.
+    *Do*: Start the follower, then tell it the Session was rewound, which
+    reads it again.
+    *Assert*: The idle state with no open callback is reported after each read.
+    """
+    # Prepare
+    host, real = await _session(tmp_path, monkeypatch)
+    commands = _Commands(real)
+    follower = SessionFollower(commands.session_id)
+    recorder = _Recorder()
+    follower.add_consumer(recorder)
+    idle = FollowedSessionState(status="idle", open_callback_ids=frozenset())
+
+    # Do
+    await follower.start(_feed(commands))
+    at_start = list(recorder.states)
+    await follower.history_rewound()
+
+    # Assert
+    assert at_start == [idle]
+    assert recorder.states == [idle, idle]
+    await follower.close()
+    await real.close()
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_the_feed_projects_its_read_off_the_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A Session with one answered Turn, and a state reset that
+        records its thread.
+    *Do*: Start a follower on it.
+    *Assert*: The feed's read reset its state, never on the event loop's thread.
+    """
+    # Prepare
+    host, real = await _session(tmp_path, monkeypatch)
+    await _run_turn(real, "first")
+    threads: list[threading.Thread] = []
+    reset = ApiSessionState.reset
+
+    def recording(state: ApiSessionState, *args: Any) -> None:
+        threads.append(threading.current_thread())
+        reset(state, *args)
+
+    monkeypatch.setattr(ApiSessionState, "reset", recording)
+    follower = SessionFollower(real.transport.session_id)
+
+    # Do
+    await follower.start(_feed(_Commands(real)))
+
+    # Assert
+    assert threads
+    assert threading.main_thread() not in threads
+    await follower.close()
+    await real.close()
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_hidden_approval_callbacks_do_not_change_followed_state_while_shown_ones_do(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A Session API follower wired with ``ApprovalPrompts`` and a
+    ``SessionStatesWatch`` listening for ``session/states/changed``.
+    *Do*: Start a turn, open and resolve an auto-approved (hidden) approval
+    callback, then open an approval callback and show it through
+    ``ApprovalPrompts.ask``, then resolve it.
+    *Assert*: The hidden callback never changes ``FollowedSessionState`` and
+    never fires ``session/states/changed``; the shown prompt flips the state
+    to ``blocked`` and fires once on open and once on resolve.
+    """
+    from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+        AnsweredCallbackOutcome,
+        ApprovalCallback as ApiApprovalCallback,
+        CallbackOpenedEvent,
+        CallbackResolvedEvent,
+        TurnStartedEvent,
+        TurnState,
+    )
+    from tests.app_server._session_api_harness import StreamBatches
+    from vibe.app_server._approval_prompts import ApprovalPrompts
+    from vibe.app_server._session_states import SessionStatesWatch
+    from vibe.app_server.approvals import OpenApproval, RuleAnswer
+    from vibe.app_server.approvals._tools import GatedTool, ToolGate
+
+    host, real = await _session(tmp_path, monkeypatch)
+    session_id = real.transport.session_id
+    batches = StreamBatches(session_id)
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+
+    class _InjectedCommands(_Commands):
+        async def transport_stream(self, params: Any) -> AsyncIterator[Any]:
+            self.streams_after.append(params.after_event_id)
+            while True:
+                batch = await queue.get()
+                if batch is None:
+                    return
+                yield batch
+
+    commands = _InjectedCommands(real)
+    prompts = ApprovalPrompts(lambda _sid, _cid: None)
+    follower = SessionFollower(session_id)
+    recorder = _Recorder()
+    follower.add_consumer(recorder)
+
+    watch = SessionStatesWatch()
+    owner = ("u-1", "", "", "c-1")
+    idle = FollowedSessionState(status="idle", open_callback_ids=frozenset())
+    watch.follow(follower, idle, owner)
+    notices = 0
+
+    def on_change() -> None:
+        nonlocal notices
+        notices += 1
+
+    watch.listen(owner, on_change)
+    feed = SessionApiFeed(
+        commands,  # type: ignore[arg-type]
+        display_roots=lambda: (),
+        public_turn=_public_turn,
+        approvals=prompts,
+    )
+    await follower.start(feed)
+
+    # 1. Turn starts -> running (1 notice).
+    await queue.put(
+        batches.batch(TurnStartedEvent(turn=TurnState(id="turn-1", status="running")))
+    )
+    async with asyncio.timeout(_TIMEOUT_S):
+        while notices < 1:
+            await asyncio.sleep(0.01)
+
+    # 2. Hidden (auto-approved) approval opens and resolves -> 0 extra notices.
+    await queue.put(
+        batches.batch(
+            CallbackOpenedEvent(
+                callback=ApiApprovalCallback(
+                    id="auto-cb",
+                    turn_id="turn-1",
+                    tool_call_id="call-1",
+                    name="file_system.read_file",
+                    title="Approve read_file",
+                    input={"path": "a.txt"},
+                )
+            )
+        )
+    )
+    await queue.put(
+        batches.batch(
+            CallbackResolvedEvent(
+                callback_id="auto-cb",
+                outcome=AnsweredCallbackOutcome(
+                    output={"type": "approval", "decision": {"type": "approve"}}
+                ),
+            )
+        )
+    )
+    # Wait for the pump to apply both batches.
+    async with asyncio.timeout(_TIMEOUT_S):
+        while len(recorder.states) < 4:
+            await asyncio.sleep(0.01)
+
+    after_hidden_notices = notices
+    after_hidden_states = list(recorder.states)
+
+    # 3. Visible approval opens and is shown by the gate -> blocked (2nd notice).
+    await queue.put(
+        batches.batch(
+            CallbackOpenedEvent(
+                callback=ApiApprovalCallback(
+                    id="prompt-cb",
+                    turn_id="turn-1",
+                    tool_call_id="call-2",
+                    name="file_system.bash",
+                    title="Approve bash",
+                    input={"command": "echo hi"},
+                )
+            )
+        )
+    )
+    async with asyncio.timeout(_TIMEOUT_S):
+        while len(recorder.states) < 5:
+            await asyncio.sleep(0.01)
+    assert notices == 1
+
+    asking = asyncio.create_task(
+        prompts.ask(
+            OpenApproval(
+                callback_id="prompt-cb",
+                session_id=session_id,
+                turn_id="turn-1",
+                tool_call_id="call-2",
+                tool_id="file_system.bash",
+                arguments={"command": "echo hi"},
+                builtin=True,
+            ),
+            GatedTool(gate=ToolGate.BUILTIN, route="file_system.bash"),
+            RuleAnswer(decision="ask", required_permissions=(), reason="check"),
+            "check",
+        )
+    )
+    async with asyncio.timeout(_TIMEOUT_S):
+        while notices < 2:
+            await asyncio.sleep(0.01)
+    blocked_state = recorder.states[-1]
+
+    # 4. Visible approval resolves -> running again (3rd notice).
+    prompts.forget("prompt-cb")
+    await queue.put(
+        batches.batch(
+            CallbackResolvedEvent(
+                callback_id="prompt-cb",
+                outcome=AnsweredCallbackOutcome(
+                    output={"type": "approval", "decision": {"type": "approve"}}
+                ),
+            )
+        )
+    )
+    async with asyncio.timeout(_TIMEOUT_S):
+        while notices < 3:
+            await asyncio.sleep(0.01)
+    resumed_state = recorder.states[-1]
+
+    # Assert
+    running = FollowedSessionState(status="running", open_callback_ids=frozenset())
+    assert after_hidden_notices == 1
+    assert after_hidden_states == [idle, running, running, running]
+    assert blocked_state == FollowedSessionState(
+        status="blocked", open_callback_ids=frozenset({"prompt-cb"})
+    )
+    assert resumed_state == running
+    assert notices == 3
+
+    asking.cancel()
+    await asyncio.gather(asking, return_exceptions=True)
+    await queue.put(None)
+    await follower.close()
+    await real.close()
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_approval_shown_before_callback_opened_still_updates_followed_state_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A Session API follower wired with ``ApprovalPrompts`` and a
+    ``SessionStatesWatch`` on a running turn.
+    *Do*: ``ApprovalPrompts.ask`` runs before ``CallbackOpenedEvent`` arrives
+    on the follower's stream, then ``CallbackOpenedEvent`` arrives.
+    *Assert*: Before ``CallbackOpenedEvent``, no spurious change fires; once
+    ``CallbackOpenedEvent`` arrives, ``FollowedSessionState`` flips to
+    ``blocked`` with the callback ID and ``session/states/changed`` fires once.
+    """
+    from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+        ApprovalCallback as ApiApprovalCallback,
+        CallbackOpenedEvent,
+        TurnStartedEvent,
+        TurnState,
+    )
+    from tests.app_server._session_api_harness import StreamBatches
+    from vibe.app_server._approval_prompts import ApprovalPrompts
+    from vibe.app_server._session_states import SessionStatesWatch
+    from vibe.app_server.approvals import OpenApproval, RuleAnswer
+    from vibe.app_server.approvals._tools import GatedTool, ToolGate
+
+    host, real = await _session(tmp_path, monkeypatch)
+    session_id = real.transport.session_id
+    batches = StreamBatches(session_id)
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+
+    class _InjectedCommands(_Commands):
+        async def transport_stream(self, params: Any) -> AsyncIterator[Any]:
+            self.streams_after.append(params.after_event_id)
+            while True:
+                batch = await queue.get()
+                if batch is None:
+                    return
+                yield batch
+
+    commands = _InjectedCommands(real)
+    prompts = ApprovalPrompts(lambda _sid, _cid: None)
+    follower = SessionFollower(session_id)
+    recorder = _Recorder()
+    follower.add_consumer(recorder)
+
+    watch = SessionStatesWatch()
+    owner = ("u-1", "", "", "c-1")
+    idle = FollowedSessionState(status="idle", open_callback_ids=frozenset())
+    watch.follow(follower, idle, owner)
+    notices = 0
+
+    def on_change() -> None:
+        nonlocal notices
+        notices += 1
+
+    watch.listen(owner, on_change)
+    feed = SessionApiFeed(
+        commands,  # type: ignore[arg-type]
+        display_roots=lambda: (),
+        public_turn=_public_turn,
+        approvals=prompts,
+    )
+    await follower.start(feed)
+
+    # 1. Turn starts -> running (1 notice).
+    await queue.put(
+        batches.batch(TurnStartedEvent(turn=TurnState(id="turn-1", status="running")))
+    )
+    async with asyncio.timeout(_TIMEOUT_S):
+        while notices < 1:
+            await asyncio.sleep(0.01)
+
+    # 2. Gate shows the prompt BEFORE CallbackOpenedEvent reaches the follower.
+    asking = asyncio.create_task(
+        prompts.ask(
+            OpenApproval(
+                callback_id="prompt-cb",
+                session_id=session_id,
+                turn_id="turn-1",
+                tool_call_id="call-1",
+                tool_id="file_system.bash",
+                arguments={"command": "echo hi"},
+                builtin=True,
+            ),
+            GatedTool(gate=ToolGate.BUILTIN, route="file_system.bash"),
+            RuleAnswer(decision="ask", required_permissions=(), reason="check"),
+            "check",
+        )
+    )
+    await asyncio.sleep(0)
+    assert notices == 1
+
+    # 3. CallbackOpenedEvent arrives -> blocked (2nd notice, once).
+    await queue.put(
+        batches.batch(
+            CallbackOpenedEvent(
+                callback=ApiApprovalCallback(
+                    id="prompt-cb",
+                    turn_id="turn-1",
+                    tool_call_id="call-1",
+                    name="file_system.bash",
+                    title="Approve bash",
+                    input={"command": "echo hi"},
+                )
+            )
+        )
+    )
+    async with asyncio.timeout(_TIMEOUT_S):
+        while notices < 2:
+            await asyncio.sleep(0.01)
+    await asyncio.sleep(0.05)
+
+    assert notices == 2
+    assert recorder.states[-1] == FollowedSessionState(
+        status="blocked", open_callback_ids=frozenset({"prompt-cb"})
+    )
+
+    asking.cancel()
+    await asyncio.gather(asking, return_exceptions=True)
+    await queue.put(None)
     await follower.close()
     await real.close()
     await host.shutdown()

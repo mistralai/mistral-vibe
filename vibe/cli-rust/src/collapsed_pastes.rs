@@ -8,8 +8,6 @@ use serde_json::{json, Value};
 
 /// Bound on remembered collapsed pastes; an older one is sent without a marker.
 pub const MAX_COLLAPSED_PASTES: usize = 64;
-/// The queued entry annotation the app server stores as the message's display content.
-pub const DISPLAY_ANNOTATION: &str = "vibe.userDisplayContent";
 const MARKER: &str = "vibe.collapsed_paste";
 
 /// Texts collapsed in the composer, remembered so the prompts sending them
@@ -36,6 +34,11 @@ impl CollapsedPastes {
     /// Display content marking every occurrence of each remembered paste
     /// `text` holds, if any.
     pub fn display(&self, text: &str) -> Option<Value> {
+        crate::display_content::wrap(self.markers(text))
+    }
+
+    /// One marker per occurrence of each remembered paste `text` holds.
+    pub fn markers(&self, text: &str) -> Vec<Value> {
         let mut found: Vec<(usize, &str, &str)> = self
             .texts
             .iter()
@@ -45,7 +48,7 @@ impl CollapsedPastes {
             .collect();
         found.sort_by_key(|&(start, sent, _)| (start, std::cmp::Reverse(sent.len())));
         let mut end = 0;
-        let markers: Vec<Value> = found
+        found
             .into_iter()
             .filter(|&(start, sent, _)| {
                 let kept = start >= end;
@@ -64,8 +67,7 @@ impl CollapsedPastes {
                     "pasted": paste.chars().count(),
                 })
             })
-            .collect();
-        (!markers.is_empty()).then(|| json!({"version": "1", "host": "vibe", "content": markers}))
+            .collect()
     }
 }
 
@@ -87,20 +89,21 @@ pub fn label(chars: usize) -> String {
     format!("[Pasted {chars} characters]")
 }
 
-/// A sent message's text with its marked pastes collapsed, and where each
-/// placeholder sits so a renderer can color it.
+/// A sent message's text with its marked pastes collapsed, and the spans a
+/// renderer colors: each placeholder, plus each plugin mention once
+/// `display_content::render` adds them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Collapsed {
     pub text: String,
-    /// Byte ranges of the placeholders in `text`, in order.
-    pub placeholders: Vec<Range<usize>>,
+    /// Byte ranges of the colored spans in `text`, in order.
+    pub marks: Vec<Range<usize>>,
 }
 
 impl From<String> for Collapsed {
     fn from(text: String) -> Self {
         Self {
             text,
-            placeholders: Vec::new(),
+            marks: Vec::new(),
         }
     }
 }
@@ -112,7 +115,7 @@ impl From<&str> for Collapsed {
 }
 
 impl Collapsed {
-    /// `prefix` then the first `max_chars` characters, with the placeholders
+    /// `prefix` then the first `max_chars` characters, with the marks
     /// shifted after the prefix and clipped to what is kept.
     pub fn truncated(&self, prefix: &str, max_chars: usize) -> Self {
         let kept = self
@@ -120,38 +123,34 @@ impl Collapsed {
             .char_indices()
             .nth(max_chars)
             .map_or(self.text.len(), |(at, _)| at);
-        let placeholders = self
-            .placeholders
+        let marks = self
+            .marks
             .iter()
             .filter(|range| range.start < kept)
             .map(|range| prefix.len() + range.start..prefix.len() + range.end.min(kept))
             .collect();
         Self {
             text: format!("{prefix}{}", &self.text[..kept]),
-            placeholders,
+            marks,
         }
     }
 
-    /// Each line of the text, cut into `(segment, is_placeholder)` runs.
+    /// Each line of the text, cut into `(segment, is_marked)` runs.
     pub fn lines(&self) -> impl Iterator<Item = Vec<(&str, bool)>> {
         self.text.lines().map(|line| {
             let line_start = line.as_ptr() as usize - self.text.as_ptr() as usize;
-            segments(line, line_start, &self.placeholders)
+            segments(line, line_start, &self.marks)
         })
     }
 }
 
 /// `line`, starting at byte `line_start` of the text, cut into plain and
-/// placeholder segments; a placeholder never spans lines.
-fn segments<'t>(
-    line: &'t str,
-    line_start: usize,
-    placeholders: &[Range<usize>],
-) -> Vec<(&'t str, bool)> {
+/// marked segments; a mark never spans lines.
+fn segments<'t>(line: &'t str, line_start: usize, marks: &[Range<usize>]) -> Vec<(&'t str, bool)> {
     let line_end = line_start + line.len();
     let mut out = Vec::new();
     let mut at = 0;
-    for range in placeholders
+    for range in marks
         .iter()
         .filter(|range| range.start >= line_start && range.end <= line_end)
     {
@@ -188,7 +187,7 @@ pub fn collapse_marked(text: &str, display: Option<&Value>) -> Collapsed {
     out.push_str(&text[at..]);
     Collapsed {
         text: out,
-        placeholders,
+        marks: placeholders,
     }
 }
 

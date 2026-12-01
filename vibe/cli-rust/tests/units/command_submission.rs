@@ -1,67 +1,21 @@
 //! Which submitted inputs exit, get refused while busy, or show a loading line, and what reaches the wire.
 
-use std::sync::Arc;
-
 use crossterm::event::KeyCode;
 use serde_json::Value;
-use tokio::sync::mpsc;
 use vibe_rs::app::{App, Status};
 use vibe_rs::commands::{branch, submission, CommandEvent};
-use vibe_rs::config;
 use vibe_rs::focus::Focus;
 use vibe_rs::post_ready::AccountReads;
-use vibe_rs::server::{Client, HistoryEntry, MessageContent, RpcError};
+use vibe_rs::server::{HistoryEntry, MessageContent, RpcError};
 
 use crate::feedback_support::notice_text;
+use crate::support::wired::Wired;
 use crate::support::{key, settle};
-
-struct Harness {
-    app: App,
-    client: Arc<Client>,
-    frames: mpsc::UnboundedReceiver<Value>,
-    commands: mpsc::Receiver<CommandEvent>,
-}
-
-impl Harness {
-    /// An idle session whose client records every frame it writes.
-    fn ready() -> Self {
-        let mut app = App::default();
-        app.session.session_id = Some("session".into());
-        app.session.status = Status::Ready;
-        let (tx, commands) = mpsc::channel(8);
-        app.command_tx = Some(tx);
-        let (client, frames) = Client::stub_answering();
-        Self {
-            app,
-            client: Arc::new(client),
-            frames,
-            commands,
-        }
-    }
-
-    fn submit(&mut self, text: &str) -> bool {
-        let (config_tx, _config_rx) = mpsc::channel::<config::Loaded>(1);
-        self.app.chat_input.load_full_text(text.to_owned());
-        submission::submit(&mut self.app, &self.client, &config_tx)
-    }
-
-    /// Methods written so far, once spawned requests had a chance to run.
-    async fn sent_methods(&mut self) -> Vec<String> {
-        settle().await;
-        std::iter::from_fn(|| self.frames.try_recv().ok())
-            .filter_map(|frame| frame["method"].as_str().map(str::to_owned))
-            .collect()
-    }
-
-    fn notice(&self) -> Option<&str> {
-        notice_text(&self.app)
-    }
-}
 
 #[tokio::test]
 async fn every_exit_alias_exits_without_starting_a_turn() {
     for alias in ["/exit", "exit", "quit", ":q", ":quit"] {
-        let mut harness = Harness::ready();
+        let mut harness = Wired::ready();
 
         assert!(harness.submit(alias), "{alias:?} exits");
 
@@ -73,7 +27,7 @@ async fn every_exit_alias_exits_without_starting_a_turn() {
 
 #[tokio::test]
 async fn the_fork_alias_branches_the_session_like_branch() {
-    let mut harness = Harness::ready();
+    let mut harness = Wired::ready();
 
     assert!(!harness.submit("/fork"));
 
@@ -111,19 +65,19 @@ async fn branch_forks_at_once_while_busy_but_waits_for_a_running_job() {
         |app| app.queue.paused = true,
     ];
     for make_busy in busy_states {
-        let mut harness = Harness::ready();
+        let mut harness = Wired::ready();
         make_busy(&mut harness.app);
 
         assert!(!harness.submit("/branch"));
 
         assert!(harness.app.chat_input.full_text().is_empty());
-        assert_eq!(harness.notice(), None);
+        assert_eq!(notice_text(&harness.app), None);
         assert!(harness
             .sent_methods()
             .await
             .contains(&"session/fork".to_owned()));
     }
-    let mut harness = Harness::ready();
+    let mut harness = Wired::ready();
     harness.app.compacting = true;
 
     assert!(!harness.submit("/branch"));
@@ -193,15 +147,15 @@ async fn display_settings_run_during_a_turn_and_with_a_paused_queue() {
     ];
     for make_busy in busy_states {
         for command in ["/theme", "/log-level", "/voice", "/proxy-setup"] {
-            let mut harness = Harness::ready();
+            let mut harness = Wired::ready();
             make_busy(&mut harness.app);
 
             assert!(!harness.submit(command));
 
             assert!(harness.app.chat_input.full_text().is_empty(), "{command}");
-            assert_eq!(harness.notice(), None, "{command} is not refused");
+            assert_eq!(notice_text(&harness.app), None, "{command} is not refused");
         }
-        let mut harness = Harness::ready();
+        let mut harness = Wired::ready();
         make_busy(&mut harness.app);
         for (command, open) in [
             ("/theme", (|app| app.theme_picker.open) as fn(&App) -> bool),
@@ -221,17 +175,23 @@ async fn display_settings_run_during_a_turn_and_with_a_paused_queue() {
 async fn integration_changes_wait_for_a_running_turn() {
     // The harness refuses MCP, connector and plugin changes during a turn.
     for command in ["/mcp", "/connectors", "/plugins", "/reload-plugins"] {
-        let mut harness = Harness::ready();
+        let mut harness = Wired::ready();
         harness.app.session.active_turn_id = Some("turn".into());
         harness.app.session.status = Status::Generating {
             since: vibe_rs::clock::now(),
         };
 
-        assert!(!harness.submit(command));
+        harness.app.chat_input.load_full_text(command.to_owned());
+        harness.app.chat_input.cursor = 1;
+        assert!(!submission::submit(
+            &mut harness.app,
+            &harness.client,
+            &harness.config_tx
+        ));
 
         assert_eq!(harness.app.chat_input.full_text(), command);
-        assert!(harness
-            .notice()
+        assert_eq!(harness.app.chat_input.cursor, 1);
+        assert!(notice_text(&harness.app)
             .is_some_and(|text| text.starts_with("Slash commands cannot be queued")));
     }
 }
@@ -244,30 +204,29 @@ async fn settings_wait_for_a_running_job_while_read_only_commands_still_run() {
     ];
     for start_job in jobs {
         for command in ["/theme", "/proxy-setup"] {
-            let mut harness = Harness::ready();
+            let mut harness = Wired::ready();
             start_job(&mut harness.app);
 
             assert!(!harness.submit(command));
 
             assert_eq!(harness.app.chat_input.full_text(), command);
             assert!(!harness.app.theme_picker.open);
-            assert!(harness
-                .notice()
+            assert!(notice_text(&harness.app)
                 .is_some_and(|text| text.starts_with("Slash commands cannot be queued")));
         }
-        let mut harness = Harness::ready();
+        let mut harness = Wired::ready();
         start_job(&mut harness.app);
 
         assert!(!harness.submit("/help"));
 
         assert!(harness.app.chat_input.full_text().is_empty());
-        assert_eq!(harness.notice(), None);
+        assert_eq!(notice_text(&harness.app), None);
     }
 }
 
 #[tokio::test]
 async fn a_command_read_during_a_turn_keeps_the_turn_loading_line() {
-    let mut harness = Harness::ready();
+    let mut harness = Wired::ready();
     harness.app.session.status = Status::Generating {
         since: vibe_rs::clock::now(),
     };
@@ -281,7 +240,7 @@ async fn a_command_read_during_a_turn_keeps_the_turn_loading_line() {
 
 #[tokio::test]
 async fn whoami_shows_a_loading_line_only_while_it_reads_the_identity() {
-    let mut harness = Harness::ready();
+    let mut harness = Wired::ready();
 
     assert!(!harness.submit("/whoami"));
     assert!(
@@ -296,7 +255,7 @@ async fn whoami_shows_a_loading_line_only_while_it_reads_the_identity() {
         Ok(CommandEvent::Whoami { .. })
     ));
 
-    let mut cached = Harness::ready();
+    let mut cached = Wired::ready();
     let model = cached.app.session.startup_config.active_model.clone();
     cached.app.whoami.store(model, AccountReads::default());
     assert!(!cached.submit("/whoami"));
@@ -314,7 +273,7 @@ async fn whoami_shows_a_loading_line_only_while_it_reads_the_identity() {
 
 #[tokio::test]
 async fn escape_on_a_running_shell_command_interrupts_that_command_only() {
-    let mut harness = Harness::ready();
+    let mut harness = Wired::ready();
     assert!(!harness.submit("!sleep 10"));
     let operation_id = harness.app.session.shell_operation_id.clone().unwrap();
     let methods = harness.sent_methods().await;
@@ -323,13 +282,7 @@ async fn escape_on_a_running_shell_command_interrupts_that_command_only() {
 
     assert!(!harness.submit("!echo done"));
     assert_eq!(harness.app.chat_input.full_text(), "!echo done");
-    let (config_tx, _config_rx) = mpsc::channel::<config::Loaded>(1);
-    vibe_rs::input::handle_key(
-        &mut harness.app,
-        &harness.client,
-        &config_tx,
-        key(KeyCode::Esc),
-    );
+    harness.press(KeyCode::Esc);
 
     settle().await;
     let frames: Vec<Value> = std::iter::from_fn(|| harness.frames.try_recv().ok()).collect();

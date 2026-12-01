@@ -18,11 +18,10 @@ from vibe.core.telemetry.send import TelemetryClient
 from vibe.core.telemetry.types import LaunchContext, TelemetryCallType
 
 # One session's request attribution, resolved per completion from its purpose
-# and its iteration within the turn. ``classify`` and ``title`` name the
-# smart-approve risk classifier's completion and the background session title,
-# both issued by the runtime outside a turn's loop.
+# and its iteration within the turn. ``classify`` names the smart-approve risk
+# classifier's completion, which the runtime issues outside a turn's loop.
 type CompletionAttributionSource = Callable[
-    [Literal["agent", "compaction", "classify", "title"], int], dict[str, str]
+    [Literal["agent", "compaction", "classify"], int], dict[str, str]
 ]
 type CompletionAffinitySource = Callable[[], str | None]
 
@@ -33,14 +32,14 @@ type MessageIdSource = Callable[[], str | None]
 
 
 def request_call_type(
-    purpose: Literal["agent", "compaction", "classify", "title"], iteration: int
+    purpose: Literal["agent", "compaction", "classify"], iteration: int
 ) -> TelemetryCallType:
     """Map the runtime's purpose/iteration onto the legacy call-type taxonomy.
 
     Legacy marks the first LLM call of a user turn ``main_call`` and every
     follow-up — tool-driven iterations and compaction — ``secondary_call``. The
-    smart-approve classifier and the background session title answer no user
-    prompt; each gets its own type so request-volume metrics can exclude them.
+    smart-approve classifier answers no user prompt; it gets its own type so
+    request-volume metrics can exclude it.
 
     Both the ``vibe.request_sent`` event and the attribution ridden by the
     provider request itself read this, so the two channels can never disagree
@@ -48,8 +47,6 @@ def request_call_type(
     """
     if purpose == "classify":
         return "smart_approve"
-    if purpose == "title":
-        return "title_generation"
     if purpose == "agent" and iteration == 0:
         return "main_call"
     return "secondary_call"
@@ -71,7 +68,7 @@ def build_completion_attribution(
     """
 
     def attribution(
-        purpose: Literal["agent", "compaction", "classify", "title"], iteration: int
+        purpose: Literal["agent", "compaction", "classify"], iteration: int
     ) -> dict[str, str]:
         metadata = build_request_metadata(
             launch_context=launch_context,
@@ -114,9 +111,7 @@ class CompletionAttributionHolder:
         self._source = source
 
     def metadata(
-        self,
-        purpose: Literal["agent", "compaction", "classify", "title"],
-        iteration: int,
+        self, purpose: Literal["agent", "compaction", "classify"], iteration: int
     ) -> dict[str, str]:
         if self._source is None:
             return {}

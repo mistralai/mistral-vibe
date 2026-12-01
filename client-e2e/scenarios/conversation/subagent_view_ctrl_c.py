@@ -49,7 +49,8 @@ timeline: Timeline = [
     child_session_updated(),
     turn_completed(),
     {"release_after": 6},
-    "\x18",  # Ctrl+X — focus the rail on its agents item
+    "\x18",  # Ctrl+X — navigation mode, on the newest conversation item
+    "\x1b[B",  # Down — the rail's first chip, its agents item
     "\r",  # Enter — open the subagent list on the Main row
     "\x1b[B",  # Down — highlight the child row
     "\r",  # Enter — open the read-only child view

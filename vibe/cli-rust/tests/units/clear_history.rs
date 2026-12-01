@@ -5,7 +5,7 @@ use vibe_rs::commands::clear::{apply_cleared, cleared, new_conversation_text};
 use vibe_rs::commands::CommandEvent;
 use vibe_rs::server::TokenUsage;
 
-use crate::support::stub;
+use crate::support::wired::Wired;
 
 #[test]
 fn clearing_adopts_the_replacement_session() {
@@ -103,18 +103,12 @@ fn a_seed_prompt_names_its_pasted_images_by_path() {
 
 #[tokio::test]
 async fn a_failed_clear_leaves_the_context_gauge_alone() {
-    let mut app = App::default();
-    app.session.session_id = Some("session".into());
-    app.session.status = vibe_rs::app::Status::Ready;
-    app.session.tokens = (12_500, 200_000);
-    app.subagents.main_tokens = app.session.tokens;
-    let (tx, mut commands) = tokio::sync::mpsc::channel(8);
-    app.command_tx = Some(tx);
-    let (config_tx, _config_rx) = tokio::sync::mpsc::channel(1);
+    let mut wired = Wired::refusing();
+    wired.app.session.tokens = (12_500, 200_000);
+    wired.app.subagents.main_tokens = wired.app.session.tokens;
 
-    app.chat_input.load_full_text("/clear".to_owned());
-    vibe_rs::commands::submission::submit(&mut app, &stub(), &config_tx);
-    let event = tokio::time::timeout(std::time::Duration::from_secs(5), commands.recv())
+    wired.submit("/clear");
+    let event = tokio::time::timeout(std::time::Duration::from_secs(5), wired.commands.recv())
         .await
         .expect("the clear answers")
         .expect("an event");
@@ -123,7 +117,7 @@ async fn a_failed_clear_leaves_the_context_gauge_alone() {
         matches!(&event, CommandEvent::Error(text) if text.starts_with("Failed to clear history")),
         "the stub rejects the clear"
     );
-    assert_eq!(app.session.session_id.as_deref(), Some("session"));
-    assert_eq!(app.session.tokens, (12_500, 200_000));
-    assert_eq!(app.subagents.main_tokens, app.session.tokens);
+    assert_eq!(wired.app.session.session_id.as_deref(), Some("session"));
+    assert_eq!(wired.app.session.tokens, (12_500, 200_000));
+    assert_eq!(wired.app.subagents.main_tokens, wired.app.session.tokens);
 }

@@ -7,12 +7,21 @@ public state through ``SessionApiView``, turns the Runtime's state updates into
 Session API events, and sends commands to the Runtime session.
 
 The transport serves the procedures that act on one open session. Creating,
-forking, clearing and cancelling sessions belong to the Host and are refused
-with ``UnsupportedSessionProcedureError``.
+forking, clearing, cancelling and deleting sessions belong to the Host and are
+refused with ``UnsupportedSessionProcedureError``.
+
+Context messages differ from the Session API's description in two ways. This
+Runtime carries a message or context messages, not both: ``message/send`` and
+``turn/steer`` with both are refused with ``UnsupportedSessionProcedureError``.
+And public history shows no entry for context sent alone, even for a Turn it
+starts.
+
+``LocalSessionApiHost`` serves the Host procedures the local Host performs for
+any Session it stores, open or not: ``app_server/catalog/delete``.
 """
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 import hashlib
@@ -24,7 +33,10 @@ from typing import Any, Protocol, cast
 
 from pydantic import JsonValue
 
-from mistralai_vibe_local_harness.protocol import RustHarnessConfig
+from mistralai_vibe_local_harness.protocol import (
+    RustHarnessConfig,
+    RustToolGroupDefinition,
+)
 from mistralai_vibe_local_harness.session_api.app_server.session import (
     ChildSessionProcedureRefusedError,
     SessionCallbackSettledError,
@@ -33,11 +45,17 @@ from mistralai_vibe_local_harness.session_api.app_server.session import (
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     AgentConfig,
+    CallbackOpenedEvent,
+    CallbackResolvedEvent,
+    CallbackResult,
+    ClientToolCallback,
     ClientTransportStreamItem,
     ContentBlock,
     EmbeddedResourceContentBlock,
     ImageContentBlock,
     ResourceLinkContentBlock,
+    Session,
+    SessionCallback,
     SessionModel,
     TextContentBlock,
     TransportStreamEnded,
@@ -50,10 +68,13 @@ from mistralai_vibe_local_harness.session_api.app_server.session.procedures impo
     CallbackResultResponse,
     CallbacksTreeParams,
     CallbacksTreeResponse,
+    CatalogDeleteParams,
+    CatalogDeleteResponse,
     ConfigReadParams,
     ConfigReadResponse,
     ConfigWriteParams,
     ConfigWriteResponse,
+    ContextMessage,
     EventsReadParams,
     MessageSendParams,
     MessageSendResponse,
@@ -81,22 +102,37 @@ from mistralai_vibe_local_harness.session_api.app_server.session.procedures impo
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.transport import (
     SessionCallbackRejectedError,
+    SessionConfigRejectedError as ApiSessionConfigRejectedError,
 )
 from mistralai_vibe_local_harness.session_protocol import (
     JsonObject,
     PublicSessionState,
     SessionReadParams as RuntimeReadParams,
 )
+from mistralai_vibe_local_harness.vibe._declared_tools import (
+    CLIENT_TOOL_CALLBACK_OPENED,
+    CLIENT_TOOL_CALLBACK_RESOLVED,
+    ClientToolsRejectedError,
+    SessionClientTools,
+    tool_groups_from_definitions,
+)
 from mistralai_vibe_local_harness.vibe._errors import (
     HarnessCallbackClosedError,
     HarnessCallbackConflictError,
     HarnessCallbackNotFoundError,
     HarnessCallbackRejectedError,
+    HarnessChildSessionRequiresParentError,
     HarnessContextCompactionError,
     HarnessStaleTurnError,
     HarnessTurnConflictError,
 )
 from mistralai_vibe_local_harness.vibe._fact_recorder import FactRecorder
+from mistralai_vibe_local_harness.vibe._history import (
+    StoredHistoryChunk,
+    chunks_by_digest,
+    rebuilt_history,
+)
+from mistralai_vibe_local_harness.vibe._host import HarnessSessionDeleteResult
 from mistralai_vibe_local_harness.vibe._runtime_config import (
     LocalRuntimeAdapterConfig,
     SessionConfig,
@@ -105,6 +141,7 @@ from mistralai_vibe_local_harness.vibe._session_api_config import (
     agent_config_from_runtime,
     session_config_from_agent_config,
 )
+from mistralai_vibe_local_harness.vibe._session_api_content import split_data_uri
 from mistralai_vibe_local_harness.vibe._session_api_events import (
     SessionApiEventLog,
     SessionApiEventProducer,
@@ -117,24 +154,29 @@ from mistralai_vibe_local_harness.vibe._session_api_extensions import (
     VibeSessionReadResponse,
 )
 from mistralai_vibe_local_harness.vibe._session_api_state import (
+    SessionApiStateError,
     SessionApiView,
     active_callbacks,
     page,
     session_from_public,
 )
 from mistralai_vibe_local_harness.vibe._subagents._models import ChildSessionRecord
+from mistralai_vibe_local_harness.vibe._subagents._paths import (
+    ROOT_AGENT_PATH,
+    agent_path,
+)
 
 logger = logging.getLogger(__name__)
 
 _BACKEND = "mistralai-vibe-local-harness"
 _CALLBACKS_TREE_PROCEDURE = "app_server/session/callbacks/tree"
+_CATALOG_DELETE_PROCEDURE = "app_server/catalog/delete"
 _CONFIG_READ_PROCEDURE = "app_server/session/config/read"
 _CONFIG_WRITE_PROCEDURE = "app_server/session/config/write"
 _EVENTS_READ_PROCEDURE = "app_server/session/events/read"
 _READ_PROCEDURE = "app_server/session/read"
 _FULL_HISTORY = 1_000_000
 """Read the whole public history: Session API positions cover every entry."""
-_ROOT_AGENT_PATH = "/root"
 _PUBLICATION_TIMEOUT_SECONDS = 5.0
 """How long a reply waits for its own events to be published.
 
@@ -148,6 +190,7 @@ _HOST_PROCEDURES = {
     "app_server/session/history/clear": "the Host replaces a cleared session",
     "app_server/session/cancel": "this Runtime has no permanent cancel state",
     "app_server/session/plugin/reload": "plugin reload belongs to the Host",
+    _CATALOG_DELETE_PROCEDURE: "the Host deletes sessions (LocalSessionApiHost)",
 }
 
 
@@ -187,9 +230,17 @@ class RuntimeSession(Protocol):
     @property
     def adapter_config(self) -> LocalRuntimeAdapterConfig | None: ...
 
-    async def apply_config(self, config: SessionConfig) -> None: ...
+    async def apply_config(
+        self,
+        config: SessionConfig,
+        *,
+        client_tools: Sequence[RustToolGroupDefinition] | None = None,
+    ) -> None: ...
 
     async def save_session_api_facts(self) -> None: ...
+
+    @property
+    def client_tools(self) -> SessionClientTools: ...
 
 
 class ChildSessions(Protocol):
@@ -306,6 +357,7 @@ class LocalSessionApiTransport:
             clock=self._clock,
         )
         self._state: PublicSessionState | None = None
+        self._chunks: dict[str, StoredHistoryChunk] = {}
         self._pump: asyncio.Task[None] | None = None
         self._observed_watermark = -1
         self._observed = asyncio.Condition()
@@ -338,6 +390,7 @@ class LocalSessionApiTransport:
         )
         state = subscription.snapshot.state
         self._state = state
+        self._chunks = chunks_by_digest(state.history.entries)
         self._producer.seed(state)
         self._extensions.seed(state)
         self._observed_watermark = subscription.snapshot.watermark
@@ -435,8 +488,8 @@ class LocalSessionApiTransport:
             async for batch in child.read_stream(params):
                 yield batch
             return
-        async for items in self._log.follow_appends(params.after_event_id):
-            yield StreamBatch(events=items)
+        async for batch in self._log.follow_appends(params.after_event_id):
+            yield batch
 
     async def read_with_extensions(
         self, params: SessionReadParams
@@ -479,7 +532,21 @@ class LocalSessionApiTransport:
         session_config = session_config_from_agent_config(
             core, local, current, params.config
         )
-        await self._session.apply_config(session_config)
+        # Compared with the groups the Session offers, not with the saved
+        # configuration: saved tools this build left out are checked again.
+        written_groups = _declared_tool_groups(params.config)
+        declared = (
+            written_groups
+            if tuple(written_groups) != self._session.client_tools.groups
+            or params.config.tools != current.tools
+            else None
+        )
+        try:
+            await self._session.apply_config(session_config, client_tools=declared)
+        except ClientToolsRejectedError as exc:
+            raise _tools_rejected(exc) from exc
+        except HarnessTurnConflictError as exc:
+            raise SessionTurnConflictError(str(exc)) from exc
         self.view.record_agent_config(
             cast(JsonObject, params.config.model_dump(mode="json", by_alias=True))
         )
@@ -520,9 +587,17 @@ class LocalSessionApiTransport:
     def _session_read(
         self, params: SessionReadParams, state: PublicSessionState, last_event_id: str
     ) -> SessionReadResponse:
+        api_state = self.view.session_state(
+            state, history=params.history, turns=params.turns
+        )
         return SessionReadResponse(
-            state=self.view.session_state(
-                state, history=params.history, turns=params.turns
+            state=api_state.model_copy(
+                update={
+                    "active_callbacks": [
+                        *api_state.active_callbacks,
+                        *_client_tool_callbacks(self._session),
+                    ]
+                }
             ),
             last_event_id=last_event_id,
         )
@@ -538,10 +613,12 @@ class LocalSessionApiTransport:
         self, params: SessionHistoryListParams
     ) -> SessionHistoryListResponse:
         state, _ = await self._settled_state()
-        entries = self.view.history_entries(state)
+        rows = self.view.history_rows(state)[0]
         if params.turn_id is not None:
-            entries = [entry for entry in entries if entry.turn_id == params.turn_id]
-        return SessionHistoryListResponse(page=page(entries, params.page))
+            rows = [row for row in rows if row.turn_id == params.turn_id]
+        return SessionHistoryListResponse(
+            page=self.view.history_page(rows, params.page)
+        )
 
     async def _list_turns(
         self, params: SessionTurnsListParams
@@ -553,11 +630,10 @@ class LocalSessionApiTransport:
 
     async def _send_message(self, params: MessageSendParams) -> MessageSendResponse:
         if params.message is None:
-            raise UnsupportedSessionProcedureError(
-                method="app_server/session/message/send",
-                backend=_BACKEND,
-                reason="this Runtime takes no context without a message",
-            )
+            return await self._send_context(params)
+        _refuse_message_with_context(
+            "app_server/session/message/send", params.context_messages
+        )
         cached = _lookup_receipt(self.view, params.idempotency_key)
         if cached is not None:
             return MessageSendResponse.model_validate(cached)
@@ -596,6 +672,66 @@ class LocalSessionApiTransport:
             response,
         )
         return response
+
+    async def _send_context(self, params: MessageSendParams) -> MessageSendResponse:
+        """Steer the running Turn with context alone, or start a Turn for it.
+
+        The context is model-only: public history shows no message for it.
+        """
+        fingerprint = _context_fingerprint(params.context_messages)
+        cached = _lookup_receipt(self.view, params.idempotency_key)
+        if cached is not None:
+            return MessageSendResponse.model_validate(cached)
+        start_saved = (
+            _turn_start_key(params.idempotency_key) in self.view.message_receipts
+        )
+        turn_id = (
+            None if start_saved else await self._steer_running_turn_with_context(params)
+        )
+        steered = turn_id is not None
+        if turn_id is None:
+            try:
+                started = await self._start_runtime_turn(
+                    params.idempotency_key,
+                    fingerprint,
+                    _RuntimeMessage.of(
+                        params.session_id,
+                        _context_blocks(params.context_messages),
+                        idempotency_key=params.idempotency_key,
+                        message_entry_id=None,
+                        as_context=True,
+                    ),
+                )
+            except HarnessTurnConflictError as exc:
+                raise SessionTurnConflictError(str(exc)) from exc
+            turn_id = started.turn.id
+        response = MessageSendResponse(turn_id=turn_id, steered=steered)
+        await self._record_receipt(params.idempotency_key, fingerprint, response)
+        return response
+
+    async def _steer_running_turn_with_context(
+        self, params: MessageSendParams
+    ) -> str | None:
+        """Steer the running Turn with context; return its ID, or None when no Turn runs.
+
+        Context that finds the Turn ended starts a new Turn instead of waiting.
+        """
+        running = self._session.active_turn_id
+        if running is None:
+            return None
+        try:
+            await self._steer_turn(
+                TurnSteerParams(
+                    idempotency_key=params.idempotency_key,
+                    session_id=params.session_id,
+                    expected_turn_id=running,
+                    context_messages=params.context_messages,
+                ),
+                extends_turn=True,
+            )
+        except SessionTurnConflictError:
+            return None
+        return running
 
     async def _record_receipt(
         self, key: str | None, fingerprint: str, response: SessionModel
@@ -642,23 +778,27 @@ class LocalSessionApiTransport:
         return running
 
     async def _start_turn(self, params: TurnStartParams) -> TurnStartResponse:
+        return await self._start_runtime_turn(
+            params.idempotency_key,
+            _fingerprint(params.message, params.message_entry_id),
+            _RuntimeMessage.of(
+                params.session_id,
+                params.message,
+                idempotency_key=params.idempotency_key,
+                message_entry_id=params.message_entry_id,
+            ),
+        )
+
+    async def _start_runtime_turn(
+        self, idempotency_key: str | None, fingerprint: str, message: "_RuntimeMessage"
+    ) -> TurnStartResponse:
         # A retried start returns the first reply. The Runtime's own command
         # receipt would replay it under a new Turn ID that never runs.
-        key = _turn_start_key(params.idempotency_key)
+        key = _turn_start_key(idempotency_key)
         cached = _lookup_receipt(self.view, key)
         if cached is not None:
             return TurnStartResponse.model_validate(cached)
-        result = cast(
-            Any,
-            await self._session.start_turn(
-                _RuntimeMessage.of(
-                    params.session_id,
-                    params.message,
-                    idempotency_key=params.idempotency_key,
-                    message_entry_id=params.message_entry_id,
-                )
-            ),
-        )
+        result = cast(Any, await self._session.start_turn(message))
         _run_after_response(result)
         turn = result.response.turn
         # A client reads the Turn as running once the start returns.
@@ -668,9 +808,7 @@ class LocalSessionApiTransport:
             turn=self._started_turn_state(state, turn.id, turn.started_at),
             last_event_id=last_event_id,
         )
-        await self._record_receipt(
-            key, _fingerprint(params.message, params.message_entry_id), response
-        )
+        await self._record_receipt(key, fingerprint, response)
         return response
 
     def _started_turn_state(
@@ -690,17 +828,41 @@ class LocalSessionApiTransport:
                 return observed
         return TurnState(id=turn_id, status="running", started_at=started_at)
 
-    async def _steer_turn(self, params: TurnSteerParams) -> TurnSteerResponse:
-        try:
-            result = await self._session.steer_turn(
-                _RuntimeMessage.of(
-                    params.session_id,
-                    params.message,
-                    idempotency_key=params.idempotency_key,
-                    message_entry_id=params.message_entry_id,
-                    expected_turn_id=params.expected_turn_id,
-                )
+    async def _steer_turn(
+        self, params: TurnSteerParams, *, extends_turn: bool = False
+    ) -> TurnSteerResponse:
+        """Steer ``expected_turn_id`` with a message, or give it context alone.
+
+        A ``turn/steer`` of context alone never starts or extends a Turn: the
+        running Turn's model reads it, or it waits for the next Turn's start
+        when that Turn does not run. ``extends_turn`` is for a ``message/send``
+        of context alone, which steers (extends) the running Turn instead.
+        """
+        if params.message is not None:
+            _refuse_message_with_context(
+                "app_server/session/turn/steer", params.context_messages
             )
+        message = (
+            _RuntimeMessage.of(
+                params.session_id,
+                params.message,
+                idempotency_key=params.idempotency_key,
+                message_entry_id=params.message_entry_id,
+                expected_turn_id=params.expected_turn_id,
+            )
+            if params.message is not None
+            else _RuntimeMessage.of(
+                params.session_id,
+                _context_blocks(params.context_messages),
+                idempotency_key=params.idempotency_key,
+                message_entry_id=None,
+                expected_turn_id=params.expected_turn_id,
+                as_context=True,
+                extends_turn=extends_turn,
+            )
+        )
+        try:
+            result = await self._session.steer_turn(message)
         except HarnessStaleTurnError as exc:
             raise SessionTurnConflictError(str(exc)) from exc
         _run_after_response(result)
@@ -727,6 +889,12 @@ class LocalSessionApiTransport:
     async def _callback_result(
         self, params: CallbackResultParams
     ) -> CallbackResultResponse:
+        result = params.result
+        if isinstance(result, CallbackResult) and self._session.client_tools.answer(
+            result
+        ):
+            await self._wait_for_runtime_events()
+            return CallbackResultResponse(last_event_id=self._log.last_event_id)
         try:
             result = await self._session.respond_to_callback({
                 "session_id": params.session_id,
@@ -800,7 +968,10 @@ class LocalSessionApiTransport:
     async def _publish(self, raw: JsonObject) -> None:
         match raw.get("type"):
             case "session_state_updated":
-                state = published_runtime_state(cast(dict[str, Any], raw["state"]))
+                state = await self._whole_state(
+                    published_runtime_state(cast(dict[str, Any], raw["state"])),
+                    raw.get("storedHistory"),
+                )
                 self._state = state
                 payloads = self._producer.state_updated(state)
                 items = self._extensions.state_updated(state, payloads)
@@ -812,6 +983,14 @@ class LocalSessionApiTransport:
                 callback = cast(JsonObject, raw.get("callback"))
                 items = self._producer.callback_resolved(callback)
                 self._extensions.callback_resolved(callback)
+            case _ if raw.get("type") == CLIENT_TOOL_CALLBACK_OPENED:
+                items = [
+                    CallbackOpenedEvent(
+                        callback=ClientToolCallback.model_validate(raw["callback"])
+                    )
+                ]
+            case _ if raw.get("type") == CLIENT_TOOL_CALLBACK_RESOLVED:
+                items = [CallbackResolvedEvent.model_validate(_without_type(raw))]
             case _:
                 items = self._extensions.runtime_event(raw)
         await self._log.append(items)
@@ -821,6 +1000,44 @@ class LocalSessionApiTransport:
                 self._observed_watermark = max(self._observed_watermark, watermark)
             self._publications += 1
             self._observed.notify_all()
+
+    async def _whole_state(
+        self, state: PublicSessionState, stored: object
+    ) -> PublicSessionState:
+        """``state`` with the stored chunks its page leaves out, unread.
+
+        Positions and older pages cover the whole history; the update names
+        those chunks by digest, and this transport holds them from its reads.
+        """
+        if not isinstance(stored, Mapping):
+            return state
+        entries = rebuilt_history(state.history.entries, stored, self._chunks)
+        if entries is None:
+            read = await self._session.read(
+                RuntimeReadParams(
+                    session_id=self.session_id, history_limit=_FULL_HISTORY
+                )
+            )
+            self._chunks.update(chunks_by_digest(read.snapshot.state.history.entries))
+            entries = rebuilt_history(state.history.entries, stored, self._chunks)
+        if entries is None:
+            logger.warning(
+                "A state update names stored history this Session does not hold",
+                extra={"session_id": self.session_id},
+            )
+            return state
+        # Only the chunks the latest update names stay held.
+        self._chunks = chunks_by_digest(entries)
+        before = cast(Mapping[str, Any], stored).get("before")
+        history = state.history.model_copy(
+            update={
+                "entries": entries,
+                "cursor": state.history.cursor.model_copy(
+                    update={"before": before if isinstance(before, str) else None}
+                ),
+            }
+        )
+        return state.model_copy(update={"history": history})
 
     async def _settled_state(self) -> tuple[PublicSessionState, str]:
         """The latest state and the bookmark of the last event it includes."""
@@ -937,7 +1154,7 @@ class LocalSessionApiTransport:
         if params.session_id == self.session_id:
             callbacks.extend(
                 await _open_callbacks(
-                    self._session, self.view.tool_calls, agent_path=_ROOT_AGENT_PATH
+                    self._session, self.view.tool_calls, agent_path=ROOT_AGENT_PATH
                 )
             )
             records = (
@@ -954,7 +1171,7 @@ class LocalSessionApiTransport:
                 for record in children.child_session_records(self.session_id)
                 if record.child_session_id == params.session_id
             )
-        for record in sorted(records, key=_agent_path):
+        for record in sorted(records, key=lambda record: agent_path(record.agent_name)):
             child = (
                 None
                 if self._children is None
@@ -965,7 +1182,7 @@ class LocalSessionApiTransport:
                     await _open_callbacks(
                         child,
                         session_api_view_of(child).tool_calls,
-                        agent_path=_agent_path(record),
+                        agent_path=agent_path(record.agent_name),
                     )
                 )
         return CallbacksTreeResponse(session_id=params.session_id, callbacks=callbacks)
@@ -973,26 +1190,88 @@ class LocalSessionApiTransport:
     async def _list_subagents(
         self, params: SubagentsListParams
     ) -> SubagentsListResponse:
-        """This Session's loaded subagents, newest first, in one page."""
+        """This Session's loaded subagents, newest spawned first, a page at a time.
+
+        A subagent that is not loaded runs no Turn and is not listed. The cursor
+        is the spawn position of the previous page's last subagent, so it stays
+        valid when that subagent is unloaded.
+        """
         if params.parent_session_id != self.session_id or self._children is None:
             return SubagentsListResponse(items=[])
-        items: list[SubagentSession] = []
-        for record in reversed(self._children.child_session_records(self.session_id)):
-            child = self._children.live_child(self.session_id, record.child_session_id)
-            if child is None:
-                continue
-            read = await child.read(
-                RuntimeReadParams(session_id=record.child_session_id, history_limit=0)
+        children = self._children
+        after = _spawn_position(params.page.cursor)
+        loaded = [
+            (record, child)
+            for record in sorted(
+                children.child_session_records(self.session_id),
+                key=_spawn_order,
+                reverse=True,
             )
+            if (after is None or _spawn_order(record) < after)
+            and (child := children.live_child(self.session_id, record.child_session_id))
+            is not None
+        ]
+        selected = loaded[: params.page.limit]
+        items: list[SubagentSession] = []
+        for record, child in selected:
+            try:
+                read = await child.read(
+                    RuntimeReadParams(
+                        session_id=record.child_session_id, history_limit=0
+                    )
+                )
+            except Exception:
+                # One failing child read must not fail the whole listing page;
+                # emit a placeholder entry so ``wait`` / ``interrupt`` still
+                # discover the subagent and handle its per-child read failure.
+                logger.warning(
+                    "Could not read subagent Session %s while listing subagents",
+                    record.child_session_id,
+                    exc_info=True,
+                )
+                now = int(time.time() * 1000)
+                session = Session(
+                    id=record.child_session_id,
+                    root_session_id=self.session_id,
+                    parent_session_id=self.session_id,
+                    status="running",
+                    created_at=now,
+                    updated_at=now,
+                )
+            else:
+                session = session_from_public(read.snapshot.state)
             items.append(
                 SubagentSession(
-                    session=session_from_public(read.snapshot.state),
+                    session=session,
                     name=record.agent_name,
                     config_name=record.agent_type,
-                    agent_path=_agent_path(record),
+                    agent_path=agent_path(record.agent_name),
                 )
             )
-        return SubagentsListResponse(items=items)
+        last = selected[-1][0] if len(loaded) > len(selected) else None
+        return SubagentsListResponse(
+            items=items, next_cursor=None if last is None else _spawn_cursor(last)
+        )
+
+
+def _spawn_order(record: ChildSessionRecord) -> tuple[int, str]:
+    # Records saved before admission sequences were kept all read as 0.
+    return (record.admission_sequence, record.child_session_id)
+
+
+def _spawn_cursor(record: ChildSessionRecord) -> str:
+    sequence, session_id = _spawn_order(record)
+    return f"{sequence}:{session_id}"
+
+
+def _spawn_position(cursor: str | None) -> tuple[int, str] | None:
+    """The spawn position a ``subagents/list`` cursor names, or None for none."""
+    if cursor is None:
+        return None
+    sequence, separator, session_id = cursor.partition(":")
+    if not separator or not sequence.isdecimal() or not session_id:
+        raise SessionApiStateError(f"Invalid subagents/list cursor: {cursor!r}")
+    return (int(sequence), session_id)
 
 
 async def _open_callbacks(
@@ -1010,13 +1289,103 @@ async def _open_callbacks(
             agent_path=agent_path,
             callback=callback,
         )
-        for callback in active_callbacks(state, tool_calls)
+        for callback in (
+            *active_callbacks(state, tool_calls),
+            *_client_tool_callbacks(session),
+        )
     ]
 
 
-def _agent_path(record: ChildSessionRecord) -> str:
-    # Subagents are one level deep in this Runtime.
-    return f"{_ROOT_AGENT_PATH}/{record.agent_name}"
+def _declared_tool_groups(config: AgentConfig) -> list[RustToolGroupDefinition]:
+    """The groups that offer ``config.tools``.
+
+    Raises the Session API's ``SessionConfigRejectedError`` naming ``tools``
+    when this Runtime cannot offer them, before anything is applied.
+    """
+    try:
+        return tool_groups_from_definitions(config.tools)
+    except ClientToolsRejectedError as exc:
+        raise _tools_rejected(exc) from exc
+
+
+def _tools_rejected(cause: Exception) -> ApiSessionConfigRejectedError:
+    return ApiSessionConfigRejectedError(
+        f"This Runtime cannot offer the declared tools: {cause}",
+        code="invalid_tools",
+        fields=("tools",),
+    )
+
+
+def _client_tool_callbacks(session: RuntimeSession) -> list[SessionCallback]:
+    """The ``client_tool`` callbacks waiting for the client, oldest first."""
+    return [
+        ClientToolCallback.model_validate(callback)
+        for callback in session.client_tools.open_callbacks()
+    ]
+
+
+def _without_type(raw: JsonObject) -> JsonObject:
+    return {key: value for key, value in raw.items() if key not in {"type", "eventId"}}
+
+
+class SessionDeleter(Protocol):
+    """The Host operation ``LocalSessionApiHost`` serves.
+
+    ``UnifiedHarnessSessionBackendHost`` provides it.
+    """
+
+    async def delete(self, session_id: str) -> HarnessSessionDeleteResult: ...
+
+
+class LocalSessionApiHost:
+    """Serve the Host procedures of the Session API for any Session the Host stores.
+
+    It serves ``app_server/catalog/delete`` over the Host's ``delete`` and
+    refuses every other procedure with ``UnsupportedSessionProcedureError``.
+    The Host refuses a subagent's Session with the Runtime's
+    ``HarnessChildSessionRequiresParentError``, which becomes the cause of the
+    Session API's ``ChildSessionProcedureRefusedError``. An unknown Session and
+    a Session another process holds keep the Runtime's
+    ``HarnessSessionNotFoundError`` and ``HarnessSessionBusyError``, as the
+    Session transport's other procedures do.
+    """
+
+    def __init__(self, host: SessionDeleter) -> None:
+        self._host = host
+
+    async def request[ResultT: SessionModel](
+        self, method: str, params: SessionModel, result_type: type[ResultT]
+    ) -> ResultT:
+        if method != _CATALOG_DELETE_PROCEDURE:
+            raise UnsupportedSessionProcedureError(
+                method=method,
+                backend=_BACKEND,
+                reason="the Host serves only app_server/catalog/delete",
+            )
+        if not isinstance(params, CatalogDeleteParams):
+            # The caller's bug, not a procedure this Host lacks.
+            raise TypeError(
+                f"expected CatalogDeleteParams, got {type(params).__name__}"
+            )
+        response = await self._delete(params)
+        return result_type.model_validate(response.model_dump(by_alias=True))
+
+    async def _delete(self, params: CatalogDeleteParams) -> CatalogDeleteResponse:
+        try:
+            deleted = await self._host.delete(params.session_id)
+        except HarnessChildSessionRequiresParentError as exc:
+            raise ChildSessionProcedureRefusedError(
+                method=_CATALOG_DELETE_PROCEDURE,
+                backend=_BACKEND,
+                reason=(
+                    "delete its root Session, which deletes every subagent Session "
+                    "of its tree"
+                ),
+            ) from exc
+        return CatalogDeleteResponse(
+            session_id=deleted.root_session_id,
+            tree_session_ids=list(deleted.deleted_session_ids),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1068,6 +1437,18 @@ class _RuntimeResourceBlock:
     type: str = "resource"
 
 
+def _refuse_message_with_context(
+    method: str, context_messages: list[ContextMessage]
+) -> None:
+    """Refuse a message sent with context: this Runtime cannot carry both at once."""
+    if context_messages:
+        raise UnsupportedSessionProcedureError(
+            method=method,
+            backend=_BACKEND,
+            reason="this Runtime takes a message or context messages, not both",
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class _RuntimeMessage:
     """Turn input in the shape the Runtime session's command methods read."""
@@ -1079,6 +1460,12 @@ class _RuntimeMessage:
     expected_turn_id: str | None = None
     user_display_content: None = None
     injected: bool = False
+    # ``message`` is model-only context, not a user message.
+    as_context: bool = False
+    # Context sent alone with ``message/send``: it steers (extends) the running
+    # Turn. Otherwise context never extends a Turn, and waits for the next
+    # Turn's start when the Turn it names does not run.
+    extends_turn: bool = False
 
     @classmethod
     def of(
@@ -1089,6 +1476,8 @@ class _RuntimeMessage:
         idempotency_key: str | None,
         message_entry_id: str | None,
         expected_turn_id: str | None = None,
+        as_context: bool = False,
+        extends_turn: bool = False,
     ) -> "_RuntimeMessage":
         return cls(
             session_id=session_id,
@@ -1096,6 +1485,8 @@ class _RuntimeMessage:
             idempotency_key=idempotency_key,
             client_user_message_id=message_entry_id,
             expected_turn_id=expected_turn_id,
+            as_context=as_context,
+            extends_turn=extends_turn,
         )
 
     def model_dump(self, **_kwargs: object) -> dict[str, JsonValue]:
@@ -1108,6 +1499,10 @@ class _RuntimeMessage:
             "message": [
                 cast(JsonValue, asdict(cast(Any, block))) for block in self.message
             ],
+            # A key reused for context and a message, or for context that
+            # extends a Turn and context that does not, conflicts.
+            **({"asContext": True} if self.as_context else {}),
+            **({"extendsTurn": True} if self.extends_turn else {}),
         }
 
 
@@ -1157,8 +1552,8 @@ def _runtime_block(block: ContentBlock) -> object:
 
 def _runtime_image(block: ImageContentBlock) -> _RuntimeImageBlock:
     if block.uri.startswith("data:"):
-        header, _, data = block.uri.partition(",")
-        media_type = block.media_type or header[5:].removesuffix(";base64") or None
+        uri_media_type, data = split_data_uri(block.uri)
+        media_type = block.media_type or uri_media_type or None
         return _RuntimeImageBlock(
             _RuntimeAttachment(_RuntimeInlineSource(data=data), media_type)
         )
@@ -1199,6 +1594,21 @@ def published_runtime_state(value: dict[str, Any]) -> PublicSessionState:
     )
 
 
+def _context_blocks(context_messages: list[ContextMessage]) -> list[ContentBlock]:
+    return [block for item in context_messages for block in item.content]
+
+
+def _context_fingerprint(context_messages: list[ContextMessage]) -> str:
+    return json.dumps(
+        {
+            "contextMessages": [
+                item.model_dump(mode="json", by_alias=True) for item in context_messages
+            ]
+        },
+        sort_keys=True,
+    )
+
+
 def _fingerprint(message: list[ContentBlock], entry_id: str | None) -> str:
     return json.dumps(
         {
@@ -1212,8 +1622,10 @@ def _fingerprint(message: list[ContentBlock], entry_id: str | None) -> str:
 
 
 __all__ = [
+    "LocalSessionApiHost",
     "LocalSessionApiTransport",
     "RuntimeSession",
+    "SessionDeleter",
     "published_runtime_state",
     "session_api_view_of",
 ]

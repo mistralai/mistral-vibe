@@ -113,13 +113,13 @@ fn copy_native(text: &str) -> bool {
 
 /// Pipe `text` into `program`, returning whether it ran and exited successfully.
 fn pipe(program: &str, args: &[&str], text: &str) -> bool {
-    let Ok(mut child) = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+        .stderr(Stdio::null());
+    crate::child_env::strip_std_command(&mut cmd);
+    let Ok(mut child) = cmd.spawn() else {
         return false;
     };
     let wrote = child

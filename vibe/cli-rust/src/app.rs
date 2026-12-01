@@ -220,6 +220,8 @@ pub struct Session {
     pub startup_resume: StartupResume,
     /// The interactive CLI flags, resent on every resume.
     pub agent_config: crate::server::AgentConfig,
+    /// User-facing CLI invocation used when constructing commands that re-launch Vibe.
+    pub invocation: crate::invocation::Invocation,
     /// `--model` / `--thinking`, sent with the startup session only.
     pub start_model: crate::cli::StartModel,
     /// The positional `vibe <prompt>` argument, sent once startup has converged.
@@ -228,6 +230,10 @@ pub struct Session {
     pub trust_prompted: bool,
     /// The `--resume` picker opened during this startup.
     pub resume_picker_shown: bool,
+    /// The launch's classification by the input its startup accepts.
+    pub startup_input: crate::cli::StartupInput,
+    /// Prompts queued before the startup Sessions page wait for its outcome instead of the fallback session.
+    pub held_for_picker: bool,
     /// `vibe.startup` properties held until the first frame is painted.
     pub startup_telemetry: Option<std::collections::BTreeMap<String, Value>>,
     /// Telemetry queued before the session id exists, flushed by `set_session_id`.
@@ -243,6 +249,10 @@ pub struct Session {
     /// Token usage snapshot at attach; the exit summary reports the delta
     /// against it.
     pub usage_baseline: Option<crate::server::TokenUsage>,
+    /// Whether the server has session logging enabled for this session.
+    pub session_log_enabled: bool,
+    /// Whether the current session has been persisted to disk and can be passed to `--resume`.
+    pub session_persisted: bool,
     /// The latest `runtime` value, for views that read it after the event.
     pub runtime: Value,
     /// The session's running background processes, from its latest state.
@@ -298,6 +308,12 @@ pub struct View {
     pub selection_region: Region,
     /// The active model's name on the composer's top border painted last frame, which a click opens `/model` on.
     pub model_area: Rect,
+    /// The thinking level's cells at the end of `model_area`, empty when hidden.
+    pub thinking_area: Rect,
+    /// The mode label on the composer's top border painted last frame, which a click opens the mode picker on.
+    pub mode_area: Rect,
+    /// The working directory in the bottom bar painted last frame, which navigation mode copies.
+    pub footer_cwd_area: Rect,
     /// The context gauge in the bottom bar painted last frame, which a click opens `/context` on.
     pub footer_tokens_area: Rect,
     /// The loading-area row a drag can select, published by whichever screen
@@ -398,6 +414,9 @@ impl Default for View {
             pointer_shape: crate::pointer::Shape::default(),
             selection_region: Region::default(),
             model_area: Rect::default(),
+            thinking_area: Rect::default(),
+            mode_area: Rect::default(),
+            footer_cwd_area: Rect::default(),
             footer_tokens_area: Rect::default(),
             loading_selection_region: Region::default(),
             goal_selection_region: Region::default(),
@@ -450,6 +469,8 @@ pub struct Overlays {
 pub struct Completion {
     /// User-invocable skills, shown as `/name` popup rows.
     pub skills: Vec<crate::skill::Skill>,
+    /// The session's plugins, shown as `@name` popup rows.
+    pub plugins: crate::completion_manager::plugin_entries::Offered,
     /// Files below `cwd`, maintained by a background watcher the handle owns.
     pub files: FileIndexHandle,
     /// Directories listed on demand for `@/`, `@~/`, `@./` and `@../` queries.
@@ -654,6 +675,12 @@ pub struct Rewind {
     pub step: crate::rewind::Step,
     /// The action step's answer, carried into the persistence step.
     pub restore_files: bool,
+    /// The refused rewind's persistence choice, re-sent once its processes are stopped.
+    pub inplace: bool,
+    /// Commands of the background processes that refused the rewind.
+    pub processes: Vec<String>,
+    /// Set from sending a rewind until its answer, even after `q`: the panel takes only `q` and does not reopen meanwhile.
+    pub sending: bool,
     /// Highlighted option in the current step.
     pub list: crate::option_list::OptionList<crate::option_list::SingleAction>,
 }
@@ -842,6 +869,7 @@ pub struct ConnectorAuthApp {
 pub struct App {
     pub credential_client: Option<Arc<crate::server::Client>>,
     pub terminal_notifier: crate::terminal_notifier::TerminalNotifier,
+    pub program_resume: crate::program_resume::ProgramResume,
     pub chat_input: ChatInput,
     pub vim: crate::vim::Vim,
     pub session: Session,
@@ -863,6 +891,7 @@ pub struct App {
     pub model_picker: ModelPicker,
     pub log_level_picker: LogLevelPicker,
     pub thinking_picker: ThinkingPicker,
+    pub mode_picker: crate::mode_picker::ModePicker,
     pub artifacts_modal: ArtifactsModal,
     /// The full-screen Sessions page.
     pub sessions_page: crate::sessions_page::SessionsPage,
@@ -874,6 +903,8 @@ pub struct App {
     pub todo_sidebar: crate::todo_tracker::TodoSidebar,
     /// The status rail on the loading row and its keyboard focus.
     pub rail: crate::rail::Rail,
+    /// Navigation mode's cursor on the conversation.
+    pub session_nav: crate::session_nav::SessionNav,
     /// The background tasks panel the rail's tasks item opens.
     pub tasks_panel: crate::tasks_panel::TasksPanel,
     /// The session goal, its panels and the resume choice.
@@ -885,6 +916,8 @@ pub struct App {
     pub plugins: crate::plugins::State,
     /// The `/trusted-folders` bottom app.
     pub trusted_folders: crate::trusted_folders::State,
+    /// The `/hooks` bottom app.
+    pub hooks: crate::hooks::State,
     pub skills_browser: crate::skills_browser::State,
     /// The `/context` bottom app.
     pub context_app: crate::context_app::State,
@@ -971,6 +1004,7 @@ impl App {
             crate::loops::close(self);
             self.session.taking_back = false;
             self.session.take_back_sent = false;
+            self.session.session_persisted = false;
         }
         // The console's poll task reads the current id on every tick.
         if let Some(session_tx) = &self.debug_console.session_tx {
@@ -1101,7 +1135,14 @@ impl App {
         let expand = !self.view.tools_collapsed;
         let viewed_child = self.subagents.viewed_subagent_id.clone();
         let mut expanded = std::mem::take(&mut self.view.expanded);
-        expanded.clear();
+        let child = viewed_child
+            .as_deref()
+            .and_then(|child_id| self.subagents.transcripts.child(child_id));
+        // A folded question is the user's choice, which neither direction overrides.
+        expanded.retain(|id| {
+            self.view.transcript.opens_unfolded(id)
+                || child.is_some_and(|child| child.transcript.opens_unfolded(id))
+        });
         if expand {
             for id in self.view.transcript.expandable_ids() {
                 expanded.insert(id);
@@ -1120,7 +1161,7 @@ impl App {
             if expand {
                 expanded.extend(child.transcript.expandable_ids());
             }
-            child.cache.invalidate_layouts();
+            child.transcript_cache.invalidate_layouts();
         }
         self.view.expanded = expanded;
         self.view.transcript_cache.invalidate_layouts();

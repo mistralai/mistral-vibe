@@ -179,7 +179,7 @@ fn a_gesture_holds_cell_reports_from_its_press_to_its_end() {
             row,
             modifiers: KeyModifiers::NONE,
         });
-        handle_input_batch(
+        let _ = handle_input_batch(
             app,
             &client,
             &config_tx,

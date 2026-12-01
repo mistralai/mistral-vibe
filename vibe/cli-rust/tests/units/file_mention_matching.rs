@@ -94,21 +94,20 @@ fn tree_with_a_large_early_directory() -> BTreeMap<String, bool> {
 }
 
 #[test]
-fn a_fuzzy_query_reaches_entries_sorted_after_a_large_directory() {
-    let found = matching(&tree_with_a_large_early_directory(), "zebra", 10);
-    assert_eq!(found, vec!["@zebra.txt"]);
-}
-
-#[test]
-fn matching_lists_root_entries_sorted_after_a_large_directory() {
-    let found = matching(&tree_with_a_large_early_directory(), "", 100);
-    assert_eq!(found, vec!["@README.md", "@data/", "@zebra.txt"]);
-}
-
-#[test]
-fn matching_lists_children_sorted_after_a_large_sibling_tree() {
-    let found = matching(&tree_with_a_large_early_directory(), "data/zz/", 100);
-    assert_eq!(found, vec!["@data/zz/last.txt"]);
+fn matching_reaches_entries_sorted_after_a_large_directory() {
+    let index = tree_with_a_large_early_directory();
+    for (case, query, limit, want) in [
+        ("fuzzy query", "zebra", 10, &["@zebra.txt"][..]),
+        (
+            "root listing",
+            "",
+            100,
+            &["@README.md", "@data/", "@zebra.txt"],
+        ),
+        ("children", "data/zz/", 100, &["@data/zz/last.txt"]),
+    ] {
+        assert_eq!(matching(&index, query, limit), want, "{case}");
+    }
 }
 
 #[test]
@@ -186,24 +185,30 @@ fn at_trigger_tokenizes_on_the_last_mention() {
     let mut app = App::default();
     app.chat_input.input = "look at @src/ma".into();
     app.chat_input.cursor = app.chat_input.input.len();
-    assert!(completion_manager::active_is_file(&app));
+    assert!(completion_manager::active_is_at_mention(&app));
 
     app.chat_input.input = "look at @src then more words".into();
     app.chat_input.cursor = app.chat_input.input.len();
-    assert!(!completion_manager::active_is_file(&app), "space closes it");
+    assert!(
+        !completion_manager::active_is_at_mention(&app),
+        "space closes it"
+    );
 
     app.chat_input.input = "no mention here".into();
     app.chat_input.cursor = app.chat_input.input.len();
-    assert!(!completion_manager::active_is_file(&app));
+    assert!(!completion_manager::active_is_at_mention(&app));
 
     app.chat_input.input = "@a@b".into();
     app.chat_input.cursor = app.chat_input.input.len();
-    assert!(completion_manager::active_is_file(&app), "last @ wins");
+    assert!(
+        completion_manager::active_is_at_mention(&app),
+        "last @ wins"
+    );
 
     app.chat_input.input = "/command".into();
     app.chat_input.cursor = app.chat_input.input.len();
     assert!(
-        !completion_manager::active_is_file(&app),
+        !completion_manager::active_is_at_mention(&app),
         "slash is not a file"
     );
 }

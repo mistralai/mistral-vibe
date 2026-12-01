@@ -6,6 +6,21 @@ use tokio::signal;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Which OS signal requested shutdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignalKind {
+    Interrupt,
+    Terminate,
+    Hangup,
+}
+
+impl SignalKind {
+    /// True for signals delivered when the terminal or supervisor ends the process.
+    pub fn is_external_termination(self) -> bool {
+        matches!(self, Self::Terminate | Self::Hangup)
+    }
+}
+
 #[cfg(unix)]
 pub struct ShutdownSignal {
     term: signal::unix::Signal,
@@ -16,11 +31,11 @@ pub struct ShutdownSignal {
 /// Install before the TUI owns the terminal, so failure is a plain startup error.
 #[cfg(unix)]
 pub fn install() -> Result<ShutdownSignal> {
-    use signal::unix::{signal, SignalKind};
+    use signal::unix::{signal, SignalKind as UnixSignalKind};
     Ok(ShutdownSignal {
-        term: signal(SignalKind::terminate()).context("install SIGTERM handler")?,
-        int: signal(SignalKind::interrupt()).context("install SIGINT handler")?,
-        hup: signal(SignalKind::hangup()).context("install SIGHUP handler")?,
+        term: signal(UnixSignalKind::terminate()).context("install SIGTERM handler")?,
+        int: signal(UnixSignalKind::interrupt()).context("install SIGINT handler")?,
+        hup: signal(UnixSignalKind::hangup()).context("install SIGHUP handler")?,
     })
 }
 
@@ -97,20 +112,20 @@ impl Drop for SuspendGuard {
 
 #[cfg(unix)]
 impl ShutdownSignal {
-    pub async fn wait(&mut self) {
+    pub async fn wait(&mut self) -> SignalKind {
         tokio::select! {
-            _ = self.term.recv() => {}
-            _ = self.int.recv() => {}
-            _ = self.hup.recv() => {}
+            _ = self.term.recv() => SignalKind::Terminate,
+            _ = self.int.recv() => SignalKind::Interrupt,
+            _ = self.hup.recv() => SignalKind::Hangup,
         }
     }
 
     /// Like `wait`, but Ctrl+C belongs to a foreground child such as an editor.
-    pub async fn wait_ignoring_interrupt(&mut self) {
+    pub async fn wait_ignoring_interrupt(&mut self) -> SignalKind {
         loop {
             tokio::select! {
-                _ = self.term.recv() => return,
-                _ = self.hup.recv() => return,
+                _ = self.term.recv() => return SignalKind::Terminate,
+                _ = self.hup.recv() => return SignalKind::Hangup,
                 _ = self.int.recv() => {}
             }
         }
@@ -132,13 +147,14 @@ pub fn install() -> Result<ShutdownSignal> {
 
 #[cfg(not(unix))]
 impl ShutdownSignal {
-    pub async fn wait(&mut self) {
+    pub async fn wait(&mut self) -> SignalKind {
         let _ = self.ctrl_c.recv().await;
+        SignalKind::Interrupt
     }
 
     /// Like `wait`, but Ctrl+C belongs to a foreground child such as an editor.
-    pub async fn wait_ignoring_interrupt(&mut self) {
+    pub async fn wait_ignoring_interrupt(&mut self) -> SignalKind {
         while self.ctrl_c.recv().await.is_some() {}
-        std::future::pending::<()>().await;
+        std::future::pending::<SignalKind>().await
     }
 }

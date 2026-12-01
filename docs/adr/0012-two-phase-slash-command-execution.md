@@ -21,7 +21,9 @@ session or its history, and drop the queue with it (`/clear`, `/compact`,
 `/retry` starts its injected turn ahead of the held prompts. The local runtime
 admits an injected `turn/start` past a paused queue, refuses any other direct
 start while the queue holds turns, and resumes the queue once the injected turn
-completes; a failed or interrupted retry leaves it paused. App-server callers
+completes; a failed or interrupted retry leaves it paused. The user may still
+resume the queue while the retry runs: a later failure keeps that release, and
+an interrupt, the user's latest stop, pauses the queue again. App-server callers
 that inject turns on their own, such as goal continuations, keep checking for a
 paused queue first. The target runtime must match this before injected starts
 move to the Session API.

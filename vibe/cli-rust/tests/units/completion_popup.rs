@@ -3,7 +3,7 @@
 use ratatui::buffer::Buffer;
 use ratatui::style::Modifier;
 use vibe_rs::app::App;
-use vibe_rs::completion_manager::{self, CompletionEntry};
+use vibe_rs::completion_manager::{self, CompletionEntry, Origin};
 use vibe_rs::skill::SkillOrigin;
 use vibe_rs::ui::completion_popup;
 
@@ -35,7 +35,7 @@ fn popup(width: u16, deploy_first: bool) -> Buffer {
     let deploy = CompletionEntry {
         label: "/deploy".into(),
         description: "Deploy the app".into(),
-        origin: Some(SkillOrigin::Project),
+        origin: Some(Origin::Skill(SkillOrigin::Project)),
     };
     let model = CompletionEntry {
         label: "/model".into(),

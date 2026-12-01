@@ -5,7 +5,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::mcp::rows::{Row, SourceRow, ToolRow, MANAGE_CONNECTORS_LABEL};
 use crate::mcp::scope::SHARED_ONLY_WARNING;
-use crate::ui::visual_lines::{columns, merge, text, wrap, Sc, VisualLine};
+use crate::ui::visual_lines::{columns, option_lines, text, wrap, Sc, VisualLine};
 use crate::ui::{list_cursor, theme};
 
 /// Wrap every row to `width`, in order, tagging the highlighted row's lines.
@@ -15,19 +15,9 @@ pub fn lines(rows: &[Row], selected: usize, width: usize) -> Vec<VisualLine> {
         _ => None,
     });
     let name_column = names.max().unwrap_or(0).min(width * 2 / 5);
-    let mut out = Vec::new();
-    for (index, row) in rows.iter().enumerate() {
-        let highlighted = index == selected && row.selectable();
-        let chars = styled(row, highlighted, width, name_column);
-        for chars in wrap(&chars, width) {
-            out.push(VisualLine {
-                option: row.selectable().then_some(index),
-                highlighted,
-                spans: merge(&chars),
-            });
-        }
-    }
-    out
+    option_lines(rows, selected, Row::selectable, |row, highlighted| {
+        wrap(&styled(row, highlighted, width, name_column), width)
+    })
 }
 
 /// The styled characters of one row, before wrapping.

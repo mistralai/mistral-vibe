@@ -13,11 +13,11 @@ handshake = {
 }
 
 # The bottom bar is the last terminal row (40); under replay it reads
-# "/test/workdir" from column 1 through column 13.
+# "← sessions · /test/workdir", so "/test/workdir" sits at columns 14-26.
 _ROW = 40
-_PRESS = f"\x1b[<0;1;{_ROW}M"
-_DRAG = f"\x1b[<32;13;{_ROW}M"
-_RELEASE = f"\x1b[<0;13;{_ROW}m"
+_PRESS = f"\x1b[<0;14;{_ROW}M"
+_DRAG = f"\x1b[<32;26;{_ROW}M"
+_RELEASE = f"\x1b[<0;26;{_ROW}m"
 _COMMAND_C = "\x1b[99;9u"
 
 clipboard_contains = ("/test/workdir",)

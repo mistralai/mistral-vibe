@@ -9,7 +9,6 @@ import os
 from types import MappingProxyType
 
 from vibe.utils.keyring import get_api_key_from_keyring
-from vibe.utils.oidc_marker import oidc_enabled
 from vibe.utils.secrets import holding_secrets
 
 
@@ -93,12 +92,22 @@ def uses_cli_oidc_credential(env_key: str) -> bool:
     """Whether ``env_key`` resolves from the CLI OIDC session, never an API key.
 
     Shared by resolution and ``/status``, so the reported source cannot claim
-    an API-key source that resolution never reads.
+    an API-key source that resolution never reads. Respects the persisted
+    setup auth mechanism over the rollout flag.
     """
-    return env_key == "MISTRAL_API_KEY" and oidc_enabled()
+    if env_key != "MISTRAL_API_KEY":
+        return False
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        effective_cli_auth_mechanism,
+    )
+
+    return effective_cli_auth_mechanism() is AuthMechanism.OIDC
 
 
-def resolve_api_key_with_origin(env_key: str) -> tuple[str, ApiKeyOrigin] | None:
+def resolve_api_key_with_origin(
+    env_key: str, *, allow_oidc: bool = True
+) -> tuple[str, ApiKeyOrigin] | None:
     """The key for ``env_key`` and where it was read from, or ``None``.
 
     The one place the precedence lives, so a key and its reported origin can
@@ -106,10 +115,14 @@ def resolve_api_key_with_origin(env_key: str) -> tuple[str, ApiKeyOrigin] | None
     env-wins rule. The keyring read goes through its process-wide cache, so
     asking again after a failed call costs nothing — and happens only when
     neither the session nor the environment holds a value.
+
+    When ``allow_oidc`` is ``False``, the CLI OIDC session is bypassed and
+    API-key sources are resolved directly (used by connections explicitly
+    bound to API-key mode).
     """
     if not env_key:
         return None
-    if uses_cli_oidc_credential(env_key):
+    if allow_oidc and uses_cli_oidc_credential(env_key):
         from vibe.setup.auth._oidc_runtime import stored_oidc_credential
 
         token = stored_oidc_credential()
@@ -126,6 +139,6 @@ def resolve_api_key_with_origin(env_key: str) -> tuple[str, ApiKeyOrigin] | None
     return token, ApiKeyOrigin(source, env_key)
 
 
-def resolve_api_key(env_key: str) -> str | None:
-    resolved = resolve_api_key_with_origin(env_key)
+def resolve_api_key(env_key: str, *, allow_oidc: bool = True) -> str | None:
+    resolved = resolve_api_key_with_origin(env_key, allow_oidc=allow_oidc)
     return resolved[0] if resolved else None

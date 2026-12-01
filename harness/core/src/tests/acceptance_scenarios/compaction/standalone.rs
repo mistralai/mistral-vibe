@@ -26,7 +26,7 @@ fn empty_summary_falls_back_to_a_standalone_request_then_fails_without_losing_ca
         "code": "invalid_compaction_summary",
         "message": "compaction response was empty",
         "retryable": false,
-        "details": null,
+        "details": {"reason": "empty_reply"},
     });
     runtime.apply(
         reasoning_only_completion(&retry),
@@ -85,6 +85,74 @@ fn summary_with_tool_calls_falls_back_to_a_standalone_request() {
         )
         .only_action();
     runtime.finish_turn_with_text(turn_id, &resumed, "done");
+}
+
+/// A standalone summary that calls a tool fails the compaction. `details.reason`
+/// names the rejection, so a Runtime does not read the message.
+#[test]
+fn summary_with_tool_calls_after_the_fallback_fails_with_its_reason() {
+    let turn_id = "turn-summary-tool-call-twice";
+    let request = "request requiring compaction";
+    let mut runtime = runtime_needing_compaction(request);
+    let compaction = start_continued_turn(&mut runtime, turn_id);
+    let retry = runtime
+        .apply(
+            summary_with_tool_call_completion(&compaction, "do not accept this"),
+            running(turn_id).dispatch(standalone_compaction_call("automatic", 0, 2)),
+        )
+        .only_action();
+
+    let error = json!({
+        "code": "invalid_compaction_summary",
+        "message": "compaction response emitted tool calls",
+        "retryable": false,
+        "details": {"reason": "tool_calls"},
+    });
+    runtime.apply(
+        summary_with_tool_call_completion(&retry, "do not accept this either"),
+        failed(turn_id, error.clone())
+            .observe(context_compaction_failed(turn_id, &retry, error.clone()))
+            .observe(turn_failed(turn_id, error)),
+    );
+}
+
+/// A standalone summary with malformed delimiters fails the compaction with its
+/// own `details.reason`: a pair with no closing tag, an empty first block, a
+/// closing tag with no opening tag, and an empty first block before a filled
+/// one, because only the first block is read.
+#[test]
+fn malformed_summary_after_the_fallback_fails_with_its_reason() {
+    let malformed_replies = [
+        "<summary>the response stops before its closing tag",
+        "<summary></summary>",
+        "the response has a closing tag only</summary>",
+        "<summary></summary><summary>a later block is not read</summary>",
+    ];
+    for (index, malformed) in malformed_replies.into_iter().enumerate() {
+        let turn_id = format!("turn-malformed-summary-twice-{index}");
+        let turn_id = turn_id.as_str();
+        let mut runtime = runtime_needing_compaction("request requiring compaction");
+        let compaction = start_continued_turn(&mut runtime, turn_id);
+        let retry = runtime
+            .apply(
+                text_completion(&compaction, malformed),
+                running(turn_id).dispatch(standalone_compaction_call("automatic", 0, 2)),
+            )
+            .only_action();
+
+        let error = json!({
+            "code": "invalid_compaction_summary",
+            "message": "compaction response contained malformed <summary> delimiters",
+            "retryable": false,
+            "details": {"reason": "malformed_delimiters"},
+        });
+        runtime.apply(
+            text_completion(&retry, malformed),
+            failed(turn_id, error.clone())
+                .observe(context_compaction_failed(turn_id, &retry, error.clone()))
+                .observe(turn_failed(turn_id, error)),
+        );
+    }
 }
 
 /// A provider that serves repeated requests from a response cache returns the
@@ -220,7 +288,7 @@ fn manual_compaction_falls_back_after_invalid_summary_then_returns_idle() {
         "code": "invalid_compaction_summary",
         "message": "compaction response was empty",
         "retryable": false,
-        "details": null,
+        "details": {"reason": "empty_reply"},
     });
 
     runtime.apply(

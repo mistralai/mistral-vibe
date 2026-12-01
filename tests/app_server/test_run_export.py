@@ -328,6 +328,38 @@ def test_a_half_written_metadata_file_is_not_copied(tmp_path: Path) -> None:
     (session_dir / METADATA_FILENAME).write_text(json.dumps(_secret_metadata()))
     (session_dir / "tmpk3x9q1.json.tmp").write_text(json.dumps(_secret_metadata()))
     (session_dir / "tmpw81mz0.jsonl.tmp").write_text('{"role": "user"}\n')
+    (session_dir / ".vibe-0123456789abcdef.tmp").write_text(
+        json.dumps(_secret_metadata())
+    )
+    (session_dir / "messages.jsonl").write_text('{"role": "user"}\n')
+    output_dir = tmp_path / "out"
+
+    # Do
+    journal = copy_journal(session_dir, output_dir)
+
+    # Assert
+    copied = output_dir / journal
+    assert {path.name for path in copied.iterdir()} == {
+        METADATA_FILENAME,
+        "messages.jsonl",
+    }
+    assert _files_holding_the_secret(output_dir) == []
+
+
+def test_a_set_aside_unreadable_metadata_file_is_not_copied(tmp_path: Path) -> None:
+    """*Prepare*: A session directory holding, beside its metadata, a set-aside
+    ``meta.json.unreadable-<timestamp>`` file with an unredacted config snapshot.
+    *Do*: Copy the journal.
+    *Assert*: The set-aside file is not copied, so the secret is nowhere in the
+    output directory.
+    """
+    # Prepare
+    session_dir = tmp_path / "session-1"
+    session_dir.mkdir()
+    (session_dir / METADATA_FILENAME).write_text(json.dumps(_secret_metadata()))
+    (session_dir / f"{METADATA_FILENAME}.unreadable-20261123T100000000000Z").write_text(
+        json.dumps(_secret_metadata())
+    )
     (session_dir / "messages.jsonl").write_text('{"role": "user"}\n')
     output_dir = tmp_path / "out"
 

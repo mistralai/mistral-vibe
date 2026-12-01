@@ -5,11 +5,12 @@
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use super::context_bar::{self, percent, Segment};
-use super::{bottom_app, hint_line, theme};
+use super::theme::{self, on_bg};
+use super::{bottom_app, hint_line};
 use crate::app::App;
 use crate::hints;
 use crate::server::{ContextBreakdown, ContextCategoryId};
@@ -36,20 +37,9 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     bottom_app::draw(app, f, area, height, bottom_app::Kind::Context, draw_box);
 }
 
-fn bg() -> Style {
-    Style::default().bg(theme::background())
-}
-
-/// Secondary text: the muted color, plus SGR dim on ANSI themes where blends don't apply.
-fn muted() -> Style {
-    theme::muted_style().bg(theme::background())
-}
-
 /// Primary text, never inheriting a dim from a previous paint.
 fn strong() -> Style {
-    theme::text(theme::foreground())
-        .bg(theme::background())
-        .add_modifier(Modifier::BOLD)
+    on_bg::text().add_modifier(Modifier::BOLD)
 }
 
 fn color_of(segment: Segment) -> Color {
@@ -67,17 +57,8 @@ fn color_of(segment: Segment) -> Color {
 }
 
 fn draw_box(app: &mut App, f: &mut Frame, area: Rect) {
-    f.render_widget(Clear, area);
-    f.buffer_mut().set_style(area, bg());
-    let border = bg().fg(theme::popup_border());
-    let block = Block::default().borders(Borders::ALL).border_style(border);
-    f.render_widget(block, area);
-    let inner = Rect {
-        x: area.x + 2,
-        y: area.y + 1,
-        width: area.width.saturating_sub(4),
-        height: area.height.saturating_sub(2),
-    };
+    super::popup_box::frame(f, area, on_bg::popup_border());
+    let inner = bottom_app::content(area);
     if inner.height < 3 || inner.width < 10 {
         return;
     }
@@ -89,8 +70,13 @@ fn draw_box(app: &mut App, f: &mut Frame, area: Rect) {
             .error
             .as_deref()
             .unwrap_or("Reading context usage…");
-        f.buffer_mut()
-            .set_stringn(inner.x, inner.y, message, inner.width as usize, muted());
+        f.buffer_mut().set_stringn(
+            inner.x,
+            inner.y,
+            message,
+            inner.width as usize,
+            on_bg::muted(),
+        );
         return;
     };
     let mut y = inner.y;
@@ -123,19 +109,16 @@ fn line(f: &mut Frame, area: Rect, y: u16, content: Line<'static>) {
         height: 1,
         ..area
     };
-    f.render_widget(Paragraph::new(content).style(bg()), row);
+    f.render_widget(Paragraph::new(content).style(on_bg::plain()), row);
 }
 
 /// `Context  21%  42.3k of 200k tokens`, or a note before the first model call.
 fn headline(b: &ContextBreakdown) -> Line<'static> {
-    let title = Span::styled(
-        "Context",
-        bg().fg(theme::primary()).add_modifier(Modifier::BOLD),
-    );
+    let title = Span::styled("Context", on_bg::title());
     let window = format_compact_count(b.context_window);
     if !b.measured || b.context_window == 0 {
         let note = format!("   {window} token window · usage appears after the first response");
-        return Line::from(vec![title, Span::styled(note, muted())]);
+        return Line::from(vec![title, Span::styled(note, on_bg::muted())]);
     }
     let used = b.used_tokens.min(b.context_window);
     let pct = format!("   {}%", percent(used, b.context_window));
@@ -146,7 +129,7 @@ fn headline(b: &ContextBreakdown) -> Line<'static> {
     Line::from(vec![
         title,
         Span::styled(pct, strong()),
-        Span::styled(detail, muted()),
+        Span::styled(detail, on_bg::muted()),
     ])
 }
 
@@ -161,7 +144,7 @@ fn draw_gauge(f: &mut Frame, b: &ContextBreakdown, area: Rect) {
         let (left, right) = (slots[cell * 2], slots[cell * 2 + 1]);
         let x = area.x + cell as u16;
         for row in 1..area.height {
-            let style = bg().fg(color_of(left)).bg(color_of(right));
+            let style = on_bg::plain().fg(color_of(left)).bg(color_of(right));
             let symbol = match (left, right) {
                 (Segment::Buffer, Segment::Buffer) => "░",
                 _ if left == right => "█",
@@ -181,7 +164,7 @@ fn draw_gauge(f: &mut Frame, b: &ContextBreakdown, area: Rect) {
     let after = format!("▼ auto-compact at {pct}%");
     let width = after.chars().count() as u16;
     if at + width <= area.right() {
-        buf.set_string(at, area.y, after, muted());
+        buf.set_string(at, area.y, after, on_bg::muted());
         return;
     }
     // Clipped from its start, so the `▼` always lands on the threshold cell.
@@ -190,7 +173,7 @@ fn draw_gauge(f: &mut Frame, b: &ContextBreakdown, area: Rect) {
     let kept = (at + 1 - x) as usize;
     let skipped = before.chars().count() - kept;
     let clipped: String = before.chars().skip(skipped).collect();
-    buf.set_string(x, area.y, clipped, muted());
+    buf.set_string(x, area.y, clipped, on_bg::muted());
 }
 
 /// One row per category, then free space and the buffer: swatch, label, and the
@@ -257,8 +240,10 @@ fn legend_row(
         _ => "██",
     };
     let swatch_style = match segment {
-        Segment::Buffer => bg().fg(color_of(segment)).bg(theme::context_track()),
-        _ => bg().fg(color_of(segment)),
+        Segment::Buffer => on_bg::plain()
+            .fg(color_of(segment))
+            .bg(theme::context_track()),
+        _ => on_bg::plain().fg(color_of(segment)),
     };
     let label = format!(
         " {label:<width$}",
@@ -266,15 +251,12 @@ fn legend_row(
     );
     let mut spans = vec![
         Span::styled(swatch, swatch_style),
-        Span::styled(
-            label,
-            theme::text(theme::foreground()).bg(theme::background()),
-        ),
+        Span::styled(label, on_bg::text()),
     ];
     if !shown {
         spans.push(Span::styled(
             format!("{:>w$}", "—", w = PERCENT_WIDTH as usize),
-            muted(),
+            on_bg::muted(),
         ));
         return Line::from(spans);
     }
@@ -288,7 +270,7 @@ fn legend_row(
     spans.push(Span::styled(pct_text, strong()));
     spans.push(Span::styled(
         format!(" ({} tokens)", format_compact_count(tokens)),
-        muted(),
+        on_bg::muted(),
     ));
     Line::from(spans)
 }

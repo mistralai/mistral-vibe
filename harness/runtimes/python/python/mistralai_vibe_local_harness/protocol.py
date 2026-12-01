@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Annotated, Any, Literal, Self, assert_never
 
 from pydantic import (
+    AfterValidator,
     AliasChoices,
     BaseModel,
     ConfigDict,
@@ -239,6 +240,9 @@ class RustEnabledAgentTools(RustEnabledRuntimeToolFeature):
     idle_message_starts: Literal["direct_children", "none"] = Field(
         default="direct_children", exclude_if=lambda value: value == "direct_children"
     )
+    children_wake_idle_parent: bool = Field(
+        default=False, exclude_if=lambda value: not value
+    )
 
 
 RustAgentToolFeature = Annotated[
@@ -250,6 +254,24 @@ RustRuntimeToolFeature = Annotated[
     RustDisabledRuntimeToolFeature | RustEnabledRuntimeToolFeature,
     Field(discriminator="mode"),
 ]
+
+
+class RustEnabledBackgroundProcesses(RustEnabledRuntimeToolFeature):
+    # The Runtime's policy: a process's end starts a Turn in this idle agent, so Core
+    # tells the model it may end its Turn while processes run.
+    ends_wake_idle_agent: bool = Field(
+        default=False, exclude_if=lambda value: not value
+    )
+
+
+# Not discriminated: an embedder still builds the plain enabled feature, which reads
+# as ``ends_wake_idle_agent`` off. It comes first, so a configuration that leaves the
+# field out reads back as the plain feature.
+RustBackgroundProcessFeature = (
+    RustDisabledRuntimeToolFeature
+    | RustEnabledRuntimeToolFeature
+    | RustEnabledBackgroundProcesses
+)
 
 
 type RustReadFileDocuments = Literal["unsupported", "extracted_text"]
@@ -502,6 +524,12 @@ class RustInstructionsSettings(RustProtocolModel):
     max_threshold_percent: int = Field(ge=1, le=100)
 
 
+class RustCatalogPlacement(RustProtocolModel):
+    """Where requests carry the Session's catalogs."""
+
+    mode: Literal["system_prompt", "instructions"]
+
+
 class RustContextSettings(RustProtocolModel):
     compaction: RustCompactionPolicy
     notifications: RustNotificationSettings = Field(
@@ -521,6 +549,10 @@ class RustContextSettings(RustProtocolModel):
     )
     # The bound on the live instructions; omitted means Core's defaults.
     instructions: RustInstructionsSettings | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # Omitted means the system prompt, Core's default.
+    catalogs: RustCatalogPlacement | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 
@@ -559,6 +591,16 @@ class RustProgrammaticToolSettings(RustProtocolModel):
         return self
 
 
+class RustBashSettings(RustProtocolModel):
+    """How the bash tool is offered beyond its command environment."""
+
+    descriptions: RustRuntimeToolFeature = Field(
+        default_factory=RustDisabledRuntimeToolFeature
+    )
+    """``enabled`` offers the model an optional ``description`` on the bash
+    input, a short line a Host may show the user in place of the command."""
+
+
 class RustToolSettings(RustProtocolModel):
     model_wait: RustModelWaitFeature = Field(
         default_factory=RustDisabledRuntimeToolFeature
@@ -566,7 +608,7 @@ class RustToolSettings(RustProtocolModel):
     max_wait_ms: int = Field(default=3_600_000, gt=0)
     programmatic: RustProgrammaticToolSettings
     subagents: RustAgentToolFeature
-    background_processes: RustRuntimeToolFeature
+    background_processes: RustBackgroundProcessFeature
     file_system: RustFileSystemFeature = Field(
         default_factory=RustEnabledFileSystem,
         exclude_if=lambda value: value == RustEnabledFileSystem(),
@@ -578,6 +620,10 @@ class RustToolSettings(RustProtocolModel):
     )
     large_output: RustLargeOutputPolicy
     bash_timeout: RustBashTimeoutSettings | None = None
+    bash: RustBashSettings = Field(
+        default_factory=RustBashSettings,
+        exclude_if=lambda value: value == RustBashSettings(),
+    )
 
 
 class RustCustomGuidance(RustProtocolModel):
@@ -601,10 +647,27 @@ class RustHarnessSettings(RustProtocolModel):
     prompts: RustPromptSettings = Field(default_factory=RustPromptSettings)
 
 
+def _reject_core_instructions_key(key: str) -> str:
+    """Return `key` unchanged. Raise `ValueError` when it starts with `core.` or `core:`, in any
+    letter case.
+
+    The Session API's `reject_core_instructions_key` holds the same rule; it is not imported here
+    so that a process the Session API does not serve never loads its modules.
+    """
+    if key.lower().startswith(("core.", "core:")):
+        raise ValueError(
+            "instructions keys starting with 'core.' or 'core:', in any letter case, "
+            "are reserved for the harness"
+        )
+    return key
+
+
 # Letters, digits, `.`, `_`, `:` and `-`: a note shows a key in a tag attribute
-# without escaping.
+# without escaping. Keys reserved for the harness are refused.
 RustInstructionsKey = Annotated[
-    str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
+    str,
+    Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$"),
+    AfterValidator(_reject_core_instructions_key),
 ]
 RustInstructionsContent = Annotated[str, Field(pattern=r"\S")]
 
@@ -1176,8 +1239,29 @@ class RustHookToolCall(RustProtocolModel):
     call: RustExternalToolCall
 
 
+# What a Turn's input is: a user's message, or context a `context_input` command sent.
+type RustTurnInputKind = Literal["user", "context"]
+
+
+class RustHookContextMessage(RustProtocolModel):
+    """One message of context a `pre_agent_turn` hook reads, as the model reads it."""
+
+    content: list[RustContentBlock]
+
+
 class RustPreAgentTurnHookInput(RustProtocolModel):
-    user_content: list[RustContentBlock] = Field(min_length=1)
+    # The user's message; empty for a Turn that starts on context.
+    user_content: list[RustContentBlock]
+    # Omitted for a user's message.
+    input_kind: RustTurnInputKind = Field(
+        default="user", exclude_if=lambda value: value == "user"
+    )
+    # Read-only: the context that reaches the model at the Turn's start, in order: the
+    # notifications held for the Turn, the context messages sent before it, then a context
+    # Turn's own context. Omitted when empty. The hook cannot change it.
+    context_messages: list[RustHookContextMessage] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
 
 
 class RustCompletionHookInput(RustProtocolModel):
@@ -1379,7 +1463,13 @@ class RustActionAbandonedObservation(RustProtocolModel):
 class RustTurnStartedObservation(RustProtocolModel):
     type: Literal["turn_started"] = "turn_started"
     turn_id: str
-    content: list[RustContentBlock] = Field(min_length=1)
+    # The user's message, or the context that started the Turn: empty when notifications
+    # are its only input.
+    content: list[RustContentBlock]
+    # Omitted for a user's message.
+    input_kind: RustTurnInputKind = Field(
+        default="user", exclude_if=lambda value: value == "user"
+    )
 
 
 class RustTurnSteeringReceivedObservation(RustProtocolModel):
@@ -1743,6 +1833,22 @@ class RustContextMessageEvent(RustProtocolModel):
     content: list[RustContentBlock] = Field(min_length=1)
 
 
+class RustContextInputEvent(RustProtocolModel):
+    """Context that is a Turn's input. Queued while idle it starts a Turn (pre-agent hooks
+    run, with `input_kind` `context`); steered it extends the running Turn, with no
+    `turn_steered`. Empty content: the input is what waits for the Turn, the notifications
+    and context sent before it (queue), or steering and notifications already waiting
+    (steer); with none, Core rejects it as `invalid_command`.
+    """
+
+    type: Literal["context_input"] = "context_input"
+    turn_id: str = Field(min_length=1)
+    mode: Literal["queue", "steer"]
+    content: list[RustContentBlock] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
+
+
 class RustInstructionsUpsertEvent(RustProtocolModel):
     type: Literal["instructions_upsert"] = "instructions_upsert"
     key: RustInstructionsKey
@@ -1819,7 +1925,10 @@ class RustCompletionFailedEvent(RustProtocolModel):
 
 class RustPreAgentTurnContinue(RustProtocolModel):
     type: Literal["continue"] = "continue"
-    user_content: list[RustContentBlock] = Field(min_length=1)
+    # Non-empty for a user Turn, whose message it replaces. A context Turn keeps its context
+    # whatever the hook answers: content here joins that context, after it, and empty adds
+    # nothing.
+    user_content: list[RustContentBlock]
 
 
 class RustHookSkip(RustProtocolModel):
@@ -1981,6 +2090,7 @@ RustEvent = Annotated[
     RustUserMessageEvent
     | RustAgentMessageEvent
     | RustContextMessageEvent
+    | RustContextInputEvent
     | RustInstructionsUpsertEvent
     | RustInstructionsDeleteEvent
     | RustCompactEvent
@@ -2053,6 +2163,16 @@ RustPendingAction = Annotated[
 ]
 
 
+class RustCommittedTokenUsage(RustProtocolModel):
+    """Committed reply and compaction tokens, summed over a Session (``token_usage``) or one
+    Turn (``turn_token_usage``).
+    """
+
+    input_tokens: int = Field(ge=0)
+    output_tokens: int = Field(ge=0)
+    cached_input_tokens: int = Field(ge=0)
+
+
 class RustSessionInspection(RustProtocolModel):
     has_pending_model_input: bool
     protocol_version: Literal[1]
@@ -2064,6 +2184,10 @@ class RustSessionInspection(RustProtocolModel):
     context_revision: int = Field(ge=0)
     tool_catalog_revision: int = Field(ge=0)
     last_input_id: int = Field(ge=0)
+    token_usage: RustCommittedTokenUsage | None = None
+    context_tokens: int | None = Field(default=None, ge=0)
+    turn_token_usage: RustCommittedTokenUsage | None = None
+    instruction_keys: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_lifecycle(self) -> Self:
@@ -2263,12 +2387,15 @@ __all__ = [
     "RustAsyncToolNotificationSource",
     "RustAudioContentBlock",
     "RustAutomaticCompactionPolicy",
+    "RustBackgroundProcessFeature",
     "RustBackgroundProcessNotificationSource",
+    "RustBashSettings",
     "RustBashTimeoutSettings",
     "RustBlobResourceContents",
     "RustCancelledAgentResult",
     "RustCandidateMessage",
     "RustCapabilitiesChange",
+    "RustCatalogPlacement",
     "RustCommandEnvironment",
     "RustCommandRejection",
     "RustCompactEvent",
@@ -2297,6 +2424,7 @@ __all__ = [
     "RustContentIcon",
     "RustContextCompactedObservation",
     "RustContextCompactionFailedObservation",
+    "RustContextInputEvent",
     "RustContextMessageEvent",
     "RustContextSettings",
     "RustCustomGuidance",
@@ -2309,6 +2437,7 @@ __all__ = [
     "RustDispatchActionDirective",
     "RustEmbeddedResourceContentBlock",
     "RustEnabledAgentTools",
+    "RustEnabledBackgroundProcesses",
     "RustEnabledFileSystem",
     "RustEnabledModelWait",
     "RustEnabledRuntimeToolFeature",
@@ -2341,6 +2470,7 @@ __all__ = [
     "RustHarnessSettings",
     "RustHookCallAction",
     "RustHookCompletedEvent",
+    "RustHookContextMessage",
     "RustHookContinue",
     "RustHookFailedEvent",
     "RustHookPoint",
@@ -2477,6 +2607,7 @@ __all__ = [
     "RustTurn",
     "RustTurnCompletedObservation",
     "RustTurnFailedObservation",
+    "RustTurnInputKind",
     "RustTurnInterruptedObservation",
     "RustTurnSettings",
     "RustTurnStartedObservation",

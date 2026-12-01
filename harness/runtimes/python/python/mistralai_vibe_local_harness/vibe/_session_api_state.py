@@ -17,7 +17,7 @@ Two pieces of memory carry what one state cannot tell:
 ``_session_api_entries`` converts each public entry.
 """
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import compress, count, islice
 from operator import is_not
@@ -34,13 +34,13 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     Page,
     PageRequest,
     ProtocolError,
+    RetryState,
     Session,
     SessionCallback,
     SessionState,
+    SessionTokenUsage,
     Termination,
-    TextContentBlock,
     TurnState,
-    UserInputCallback,
 )
 from mistralai_vibe_local_harness.session_protocol import (
     BlockedSessionStatus,
@@ -54,6 +54,12 @@ from mistralai_vibe_local_harness.session_protocol import (
     RunningSessionStatus,
 )
 from mistralai_vibe_local_harness.vibe._completion_budget import budget_limit_cause
+from mistralai_vibe_local_harness.vibe._history import (
+    HistoryEntries,
+    StoredHistoryChunk,
+    history_scan_backward,
+    history_skeletons,
+)
 from mistralai_vibe_local_harness.vibe._session_api_entries import (
     ENTRY_BUILDERS,
     TOOL_CALL_SUFFIX,
@@ -62,6 +68,7 @@ from mistralai_vibe_local_harness.vibe._session_api_entries import (
     history_position_ids,
     model_tool_call_id,
     optional_str,
+    skeleton_position_ids,
 )
 from mistralai_vibe_local_harness.vibe._storage import SessionApiFactsV1
 
@@ -79,6 +86,28 @@ def unchanged_prefix(before: Sequence[object], after: Sequence[object]) -> int:
     return next(
         compress(count(), map(is_not, before, after)), min(len(before), len(after))
     )
+
+
+def unchanged_history_prefix(
+    before: Sequence[JsonObject], after: Sequence[JsonObject]
+) -> int:
+    """``unchanged_prefix`` of two histories, reading no stored chunk they share.
+
+    The leading stored chunks both hold are the same entries; past them the
+    comparison reads what differs, usually only the tails.
+    """
+    if not (isinstance(before, HistoryEntries) and isinstance(after, HistoryEntries)):
+        return unchanged_prefix(before, after)
+    shared = 0
+    chunks = 0
+    for old, new in zip(before.prefix, after.prefix, strict=False):
+        if old.sha256 != new.sha256:
+            break
+        shared += len(old)
+        chunks += 1
+    if chunks == len(before.prefix) == len(after.prefix):
+        return shared + unchanged_prefix(before.tail, after.tail)
+    return shared + unchanged_prefix(before[shared:], after[shared:])
 
 
 class SessionApiStateError(ValueError):
@@ -190,6 +219,28 @@ class TurnLedger:
         return ledger
 
 
+@dataclass(frozen=True, slots=True)
+class StoredApiEntry:
+    """A Session API entry of a stored history prefix, known from its skeleton.
+
+    It carries what Turn states and paging read; ``SessionApiView.resolved``
+    reads the public entry from ``chunk`` at ``offset`` when the entry itself
+    is needed.
+    """
+
+    id: str
+    index: int
+    turn_id: str | None
+    created_at: int
+    updated_at: int
+    chunk: StoredHistoryChunk
+    offset: int
+
+
+type HistoryRow = HistoryEntry | StoredApiEntry
+"""One Session API history entry, converted or still on disk."""
+
+
 @dataclass
 class TurnIndex:
     """Session API history entries grouped by Turn, as ``turn_states`` reads them.
@@ -198,11 +249,11 @@ class TurnIndex:
     public entry at a time with ``replace``.
     """
 
-    _turns: dict[str, dict[str, HistoryEntry]] = field(default_factory=dict)
+    _turns: dict[str, dict[str, HistoryRow]] = field(default_factory=dict)
     _turn_of: dict[str, str] = field(default_factory=dict)
 
     @classmethod
-    def of(cls, entries: Sequence[HistoryEntry]) -> "TurnIndex":
+    def of(cls, entries: Iterable[HistoryRow]) -> "TurnIndex":
         """The index of ``entries``, which are in position order."""
         index = cls()
         for entry in entries:
@@ -254,7 +305,7 @@ class TurnIndex:
             return None
         return max(entry.updated_at for entry in entries.values())
 
-    def _add(self, entry: HistoryEntry) -> tuple[str, ...]:
+    def _add(self, entry: HistoryRow) -> tuple[str, ...]:
         turn_id = entry.turn_id
         if turn_id is None:
             return ()
@@ -273,7 +324,7 @@ class TurnIndex:
         return (turn_id,)
 
 
-def _position(entry: HistoryEntry) -> int:
+def _position(entry: HistoryRow) -> int:
     return entry.index
 
 
@@ -318,6 +369,13 @@ class SessionApiView:
     _converted: dict[str, _ConvertedEntry] = field(default_factory=dict)
     # The history ``observe`` last read: its entries have their positions.
     _observed: Sequence[JsonObject] = ()
+    # The stored prefix ``observe`` last positioned, by its chunks' identity.
+    _observed_prefix: tuple[StoredHistoryChunk, ...] = ()
+    # The rows of the stored prefix ``history_rows`` last read, by its chunks'
+    # identity: positions never change, so they hold while the prefix does.
+    _stored_rows: tuple[
+        tuple[StoredHistoryChunk, ...], list[StoredApiEntry] | None, bool
+    ] = ((), None, True)
     # ``all_facts`` until a fact changes: the Runtime asks for it on every
     # published state, and most states, such as streamed text, add none.
     _facts: SessionApiFactsV1 | None = None
@@ -366,7 +424,24 @@ class SessionApiView:
         state it publishes, so the facts are ready before the state is saved.
         """
         next_index = self.history_index.next_index
-        entries = tuple(state.history.entries)
+        history = state.history.entries
+        if isinstance(history, HistoryEntries) and history.prefix:
+            # Positions follow history order, so a stored prefix is positioned
+            # from its chunks' skeletons, without reading its entries.
+            if history.prefix != self._observed_prefix:
+                for entry_id, entry_type, *_rest in history_skeletons(
+                    HistoryEntries(history.prefix)
+                ):
+                    for api_id in skeleton_position_ids(entry_id, entry_type):
+                        self.history_index.position(api_id)
+                self._observed_prefix = history.prefix
+                self._observed = ()
+            entries = tuple(history.tail)
+        else:
+            if self._observed_prefix:
+                self._observed_prefix = ()
+                self._observed = ()
+            entries = tuple(history)
         # The Runtime replaces an entry instead of changing it, and a position
         # is never taken back: the entries still the objects the last call
         # read are positioned already.
@@ -498,9 +573,112 @@ class SessionApiView:
         ``observe`` saves its position, so only a fully saved history converts
         the same way on the next read.
         """
+        return self._numbered(state.history.entries)
+
+    def history_rows(self, state: PublicSessionState) -> tuple[list[HistoryRow], bool]:
+        """``numbered_history``, leaving the entries of a stored prefix on disk.
+
+        Each of them is a ``StoredApiEntry`` read from its chunk's skeleton.
+        A history without a stored prefix, or one whose prefix has an entry
+        without a saved position, is converted whole as ``numbered_history``
+        does.
+        """
+        history = state.history.entries
+        if not isinstance(history, HistoryEntries) or not history.prefix:
+            return cast(tuple[list[HistoryRow], bool], self.numbered_history(state))
+        stored, stored_numbered = self._stored_prefix_rows(history.prefix)
+        if stored is None:
+            return cast(tuple[list[HistoryRow], bool], self.numbered_history(state))
+        live, numbered = self._numbered(history.tail)
+        rows: list[HistoryRow] = [*stored, *live]
+        rows.sort(key=_position)
+        return rows, numbered and stored_numbered
+
+    def history_page(
+        self, rows: Sequence[HistoryRow], request: PageRequest
+    ) -> Page[HistoryEntry]:
+        """One page of ``rows``, reading only the stored chunks it reaches."""
+        selected = page(rows, request)
+        return Page(
+            items=self.resolved(selected.items),
+            next_cursor=selected.next_cursor,
+            previous_cursor=selected.previous_cursor,
+        )
+
+    def resolved(self, rows: Iterable[HistoryRow]) -> list[HistoryEntry]:
+        """``rows`` in Session API form, reading each stored chunk they reach
+        once and keeping none of it, so paging back holds no older history.
+        """
+        listed = list(rows)
+        read: dict[int, list[JsonObject]] = {}
+        for row in listed:
+            if isinstance(row, StoredApiEntry) and id(row.chunk) not in read:
+                read[id(row.chunk)] = row.chunk.peek()
+        return [
+            row
+            if not isinstance(row, StoredApiEntry)
+            else self._stored_entry(row, read[id(row.chunk)][row.offset])
+            for row in listed
+        ]
+
+    def _stored_entry(self, row: StoredApiEntry, raw: JsonObject) -> HistoryEntry:
+        entry_id = cast(str, raw["id"])
+        if not self._has_position(raw, entry_id):
+            raise ValueError(f"stored history entry {entry_id} has no position")
+        converted = convert_history_entry(raw, self.history_index, self.tool_calls)
+        return next(entry for entry in converted if entry.id == row.id)
+
+    def _stored_prefix_rows(
+        self, prefix: tuple[StoredHistoryChunk, ...]
+    ) -> tuple[list[StoredApiEntry] | None, bool]:
+        """The rows of a stored prefix, and whether ``numbered_history`` would
+        find every entry of it positioned; None when a shown entry has no
+        position, as only a whole conversion numbers it.
+        """
+        cached_prefix, cached, numbered = self._stored_rows
+        if cached is not None and cached_prefix == prefix:
+            return cached, numbered
+        positions = self.history_index.positions
+        rows: list[StoredApiEntry] = []
+        numbered = True
+        for chunk in prefix:
+            for offset, skeleton in enumerate(chunk.skeleton):
+                entry_id, entry_type, _kind, turn_id, created, updated, _ = skeleton
+                if entry_id is None:
+                    continue
+                api_ids = skeleton_position_ids(entry_id, entry_type)
+                if not api_ids:
+                    numbered = numbered and entry_id in positions
+                    continue
+                for api_id in api_ids:
+                    index = positions.get(api_id)
+                    if index is None:
+                        return None, False
+                    rows.append(
+                        StoredApiEntry(
+                            id=api_id,
+                            index=index,
+                            turn_id=turn_id,
+                            created_at=created,
+                            # A tool call reads as complete when it is made.
+                            updated_at=(
+                                created
+                                if api_id.endswith(TOOL_CALL_SUFFIX)
+                                else updated
+                            ),
+                            chunk=chunk,
+                            offset=offset,
+                        )
+                    )
+        self._stored_rows = (prefix, rows, numbered)
+        return rows, numbered
+
+    def _numbered(
+        self, entries: Iterable[JsonObject]
+    ) -> tuple[list[HistoryEntry], bool]:
         scratch: HistoryIndex | None = None
         converted: list[HistoryEntry] = []
-        for raw in state.history.entries:
+        for raw in entries:
             entry_id = raw.get("id")
             if not isinstance(entry_id, str):
                 continue
@@ -562,16 +740,16 @@ class SessionApiView:
         return entry_id in self.history_index.positions
 
     def turn_states(
-        self, state: PublicSessionState, entries: Sequence[HistoryEntry] | None = None
+        self, state: PublicSessionState, entries: Sequence[HistoryRow] | None = None
     ) -> list[TurnState]:
         """Every Turn the history knows, oldest first.
 
-        ``entries`` is ``history_entries(state)`` when the caller has it already.
+        ``entries`` is ``history_rows(state)`` when the caller has it already.
         Turn outcomes are recorded by ``observe`` only; a read of an older
         state must not change what is saved.
         """
         if entries is None:
-            entries = self.history_entries(state)
+            entries = self.history_rows(state)[0]
         return self.turn_states_of(state, TurnIndex.of(entries))
 
     def turn_states_of(
@@ -623,20 +801,25 @@ class SessionApiView:
         turns: PageRequest | None = None,
     ) -> SessionState:
         entries = (
-            self.history_entries(state)
+            self.history_rows(state)[0]
             if history is not None or turns is not None
             else []
         )
         return SessionState(
             session=session_from_public(state),
             active_turn_id=active_turn_id(state),
-            history=page(entries, history) if history is not None else None,
+            history=(
+                self.history_page(entries, history) if history is not None else None
+            ),
             turns=(
                 page(self.turn_states(state, entries), turns)
                 if turns is not None
                 else None
             ),
             active_callbacks=active_callbacks(state, self.tool_calls),
+            usage=usage_from_public(state),
+            context_tokens=context_from_public(state),
+            retrying=retrying_from_public(state),
         )
 
 
@@ -689,6 +872,91 @@ def session_from_public(state: PublicSessionState) -> Session:
     )
 
 
+def retrying_from_public(state: PublicSessionState) -> RetryState | None:
+    """The model call retry ``state`` waits for, or None while none is pending."""
+    retrying = state.retrying
+    if retrying is None:
+        return None
+    return RetryState(
+        turn_id=retrying.turn_id,
+        call_id=retrying.call_id,
+        category=retrying.category,
+        detail=retrying.detail,
+        retry_at=retrying.retry_at,
+        retry_attempt=max(1, retrying.retry_attempt),
+    )
+
+
+def usage_from_public(state: PublicSessionState) -> SessionTokenUsage | None:
+    """The Session API usage of ``state``, or None before any usage is reported.
+
+    A context reading alone is not reported usage: a compaction without usage
+    leaves the all-zero reading and no token count, as Core counts none.
+    """
+    token_usage = state.session.token_usage
+    if token_usage is None:
+        return None
+    return SessionTokenUsage(
+        input_tokens=token_usage.input_tokens,
+        output_tokens=token_usage.output_tokens,
+        cached_input_tokens=token_usage.cached_input_tokens,
+    )
+
+
+def context_from_public(state: PublicSessionState) -> int | None:
+    """The Session API context size of ``state``: None before any usage is reported,
+    and when the latest reading does not measure the current context, as Core has no
+    measurement then: a reading marked ``context_unmeasured`` (after a reply without
+    usage or reporting no input, or a change of model facts, of the compaction
+    model's window or of image delivery; the Vibe gauge keeps showing it), a reading
+    with no input, the all-zero reading a compaction leaves, or a reading taken before
+    a later rewind. A model change with the same facts keeps the reading. A Session
+    saved by a Vibe that predates the mark keeps the reading of the previous model
+    until its next reply.
+    """
+    session = state.session
+    context_usage = session.context_usage
+    if (
+        session.token_usage is None
+        or context_usage is None
+        or session.context_unmeasured
+    ):
+        return None
+    if context_usage.input_tokens == 0 or _rewound_since_reading(state.history.entries):
+        return None
+    return context_usage.input_tokens + context_usage.output_tokens
+
+
+def _rewound_since_reading(entries: Sequence[JsonObject]) -> bool:
+    """Whether a rewind came after the latest committed reply."""
+    for raw in history_scan_backward(entries):
+        entry_type = raw.get("type")
+        if entry_type == "checkpoint" and raw.get("kind") == "rewind":
+            return True
+        if _committed_reply_entry(raw):
+            return False
+    return False
+
+
+def _committed_reply_entry(raw: JsonObject) -> bool:
+    """Whether ``raw`` is part of a reply the model context kept.
+
+    A model's tool call is the only effect with a ``toolCallId``; a streamed or
+    discarded message or reasoning entry is not committed.
+    """
+    entry_type = raw.get("type")
+    if entry_type == "effect":
+        return raw.get("toolCallId") is not None
+    if entry_type == "reasoning" or (
+        entry_type == "message" and raw.get("role") == "assistant"
+    ):
+        outcome = raw.get("outcome")
+        return raw.get("generationStatus") == "completed" and not (
+            isinstance(outcome, Mapping) and outcome.get("type") == "discarded"
+        )
+    return False
+
+
 def blocked_turn_id(state: PublicSessionState) -> str | None:
     """The Turn waiting on an approval or a user answer, if any."""
     status = state.session.status
@@ -737,14 +1005,6 @@ def session_callback(
             title=optional_str(raw.get("title")) or "Approval required",
             description=optional_str(detail.get("reason")) or "",
             input=cast(JsonValue, effect.get("input")),
-        )
-    if kind == "user_input":
-        # The structured question request has no API field; it travels in
-        # ``vibe.callback_details``.
-        return UserInputCallback(
-            id=callback_id,
-            turn_id=turn_id,
-            message=[TextContentBlock(text=optional_str(raw.get("title")) or "")],
         )
     return None
 

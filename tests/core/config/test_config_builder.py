@@ -467,3 +467,33 @@ async def test_replace_none_means_absent_so_base_wins() -> None:
     config = await builder.build()
     # None is treated as "not provided" by MergeStrategy, so base wins
     assert config.value == "hello"
+
+
+@pytest.mark.asyncio
+async def test_concat_records_every_layer_behind_each_entry() -> None:
+    builder = ConfigBuilder(SampleSchema)
+    builder.add_layer(FakeRawLayer(name="user", data={"tags": ["a", "b"]}))
+    builder.add_layer(FakeRawLayer(name="project", data={"tags": ["b", "b", "c"]}))
+    builder.add_layer(FakeRawLayer(name="untouched", data={"name": "x"}))
+
+    config = await builder.build()
+
+    assert config.tags == ["a", "b", "b", "b", "c"]
+    assert config.entry_origins("tags") == {
+        "a": ("user",),
+        "b": ("user", "project", "project"),
+        "c": ("project",),
+    }
+    assert config.origin_of("tags") == "project"
+    assert config.entry_origins("name") == {}
+
+
+@pytest.mark.asyncio
+async def test_entry_origins_skip_an_untrusted_layer() -> None:
+    builder = ConfigBuilder(SampleSchema)
+    builder.add_layer(FakeRawLayer(name="user", data={"tags": ["a"]}))
+    builder.add_layer(UntrustedFakeRawLayer(name="project", data={"tags": ["a"]}))
+
+    config = await builder.build()
+
+    assert config.entry_origins("tags") == {"a": ("user",)}

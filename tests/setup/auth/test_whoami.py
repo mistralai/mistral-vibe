@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import json
 
 import httpx
 import pytest
 
 from tests.stubs.fake_account_gateway import FakeAccountGateway
+from tests.stubs.fake_platform_credentials import FakePlatformCredentials
 from vibe.app_server.models import AccountPlanKind
 from vibe.core.config import DEFAULT_PROVIDERS, ProviderConfig
 from vibe.core.paths import WHOAMI_CACHE_FILE
@@ -16,6 +18,7 @@ from vibe.setup.auth.whoami import (
     AccountGatewayUnauthorized,
     AccountGatewayUnavailable,
     HttpAccountGateway,
+    SharedAccountGateway,
     WhoAmICache,
     WhoAmIResult,
     fetch_whoami,
@@ -660,3 +663,86 @@ def test_derive_user_plan_delegates_to_resolve() -> None:
         derive_user_plan(WhoAmIResult(plan_type=AccountPlanKind.CHAT, plan_name="TEAM"))
         == "Team"
     )
+
+
+_PLAN = WhoAmIResult(
+    plan_type=AccountPlanKind.CHAT, plan_name="free", prompt_switching_to_pro_plan=False
+)
+
+
+@pytest.mark.asyncio
+async def test_shared_account_reads_of_one_key_send_one_request_until_it_goes_stale() -> (
+    None
+):
+    gateway = FakeAccountGateway(_PLAN)
+    now = 0.0
+    shared = SharedAccountGateway(gateway, reuse_seconds=10, clock=lambda: now)
+
+    burst = await asyncio.gather(
+        *(
+            shared.read(base_url="https://console.test", credentials=_key("k"))
+            for _ in range(5)
+        )
+    )
+    now = 9.0
+    reused = await shared.read(base_url="https://console.test", credentials=_key("k"))
+    other_key = await shared.read(
+        base_url="https://console.test", credentials=_key("j")
+    )
+    now = 11.0
+    stale = await shared.read(base_url="https://console.test", credentials=_key("k"))
+
+    assert burst == [_PLAN] * 5
+    assert reused == other_key == stale == _PLAN
+    assert gateway.calls == [
+        ("https://console.test", "k"),
+        ("https://console.test", "j"),
+        ("https://console.test", "k"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_shared_account_reads_of_two_organizations_with_one_id_token_are_apart() -> (
+    None
+):
+    gateway = FakeAccountGateway(_PLAN)
+    shared = SharedAccountGateway(gateway, clock=lambda: 0.0)
+    team_plan = WhoAmIResult(plan_type=AccountPlanKind.CHAT, plan_name="team")
+
+    first_org = await shared.read(
+        base_url="https://console.test",
+        credentials=FakePlatformCredentials("oidc:v1:user-a:org-1"),
+    )
+    gateway.result = team_plan
+    second_org = await shared.read(
+        base_url="https://console.test",
+        credentials=FakePlatformCredentials("oidc:v1:user-a:org-2"),
+    )
+
+    assert first_org == _PLAN
+    assert second_org == team_plan
+
+
+@pytest.mark.asyncio
+async def test_a_shared_account_read_sends_the_credential_it_is_kept_under(
+    respx_mock,
+) -> None:
+    route = respx_mock.get("https://console.test/api/vibe/account-context").mock(
+        return_value=httpx.Response(200, json=_PLAN.model_dump(mode="json"))
+    )
+    shared = SharedAccountGateway(HttpAccountGateway(), clock=lambda: 0.0)
+
+    # Account B signs in between the read's keying resolve and its request.
+    first = await shared.read(
+        base_url="https://console.test",
+        credentials=FakePlatformCredentials("oidc:v1:a", switch_to="oidc:v1:b"),
+    )
+    again = await shared.read(
+        base_url="https://console.test",
+        credentials=FakePlatformCredentials("oidc:v1:a"),
+    )
+
+    assert first == again == _PLAN
+    assert [call.request.headers["Authorization"] for call in route.calls] == [
+        "Bearer fake-id-token:oidc:v1:a"
+    ]

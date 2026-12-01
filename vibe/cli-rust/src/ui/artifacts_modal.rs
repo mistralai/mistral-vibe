@@ -68,13 +68,6 @@ pub fn draw_rows(app: &mut App, f: &mut Frame, content: Rect) {
         let line = Line::from(pr_row::spans(prs[i], columns, i == selected));
         f.buffer_mut().set_line(row.x, row.y, &line, row.width);
     }
-    if scrolls {
-        let bar = Rect {
-            x: content.right() - 1,
-            width: 1,
-            ..content
-        };
-        let (total, visible) = (total as u16, options.height);
-        scrollbar::draw(app, f, target, bar, total, visible, offset as u16);
-    }
+    let x = content.right().saturating_sub(1);
+    scrollbar::column(app, f, target, x, content, total, offset);
 }

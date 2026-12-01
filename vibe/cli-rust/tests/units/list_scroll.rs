@@ -15,18 +15,15 @@ fn moves_the_least_to_show_the_highlight() {
 }
 
 #[test]
-fn the_first_option_brings_the_top_of_the_list() {
-    assert_eq!(follow(4, 3, 8, 2..3, is_option), 0);
-}
-
-#[test]
-fn an_option_brings_its_section_header() {
-    assert_eq!(follow(6, 3, 12, 6..7, is_option), 5);
-}
-
-#[test]
-fn the_last_option_brings_the_trailing_lines() {
-    assert_eq!(follow(0, 3, 8, 6..7, is_option), 5);
+fn an_option_brings_its_non_selectable_neighbours() {
+    for (case, offset, total, highlight, want) in [
+        ("first option: top of the list", 4, 8, 2..3, 0),
+        ("option: its section header", 6, 12, 6..7, 5),
+        ("last option: trailing lines", 0, 8, 6..7, 5),
+    ] {
+        let top = follow(offset, 3, total, highlight, is_option);
+        assert_eq!(top, want, "{case}");
+    }
 }
 
 #[test]

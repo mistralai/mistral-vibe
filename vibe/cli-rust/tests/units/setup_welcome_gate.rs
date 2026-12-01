@@ -18,21 +18,14 @@ fn welcome(done: bool) -> OnboardingState {
 }
 
 #[test]
-fn a_pending_boot_holds_the_enter_that_would_advance() {
-    assert!(holds_welcome_enter(
-        true,
-        &welcome(true),
-        &key(KeyCode::Enter)
-    ));
-}
-
-#[test]
-fn a_landed_boot_lets_the_welcome_enter_through() {
-    assert!(!holds_welcome_enter(
-        false,
-        &welcome(true),
-        &key(KeyCode::Enter)
-    ));
+fn the_welcome_enter_is_held_only_while_the_boot_is_pending() {
+    for (case, pending, holds) in [
+        ("pending boot holds it", true, true),
+        ("landed boot lets it through", false, false),
+    ] {
+        let held = holds_welcome_enter(pending, &welcome(true), &key(KeyCode::Enter));
+        assert_eq!(held, holds, "{case}");
+    }
 }
 
 #[test]

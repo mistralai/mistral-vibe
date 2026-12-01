@@ -260,6 +260,82 @@ async def test_forbidden_response_does_not_reject_the_credential() -> None:
 
 
 @pytest.mark.asyncio
+async def test_post_side_effecting_request_is_not_replayed_on_401_even_if_provider_refreshes() -> (
+    None
+):
+    """Side-effecting POST requests must never be automatically replayed on 401,
+    even when ``reject()`` succeeds and returns a replacement token.
+    """
+    calls: list[str] = []
+    first_snapshot = PlatformCredentialSnapshot(
+        kind="oidc_id_token",
+        headers={"Authorization": "Bearer expired-token"},
+        cache_namespace="oidc_id_token:cli",
+        revision="rev-1",
+    )
+    refreshed_snapshot = PlatformCredentialSnapshot(
+        kind="oidc_id_token",
+        headers={"Authorization": "Bearer fresh-token"},
+        cache_namespace="oidc_id_token:cli",
+        revision="rev-2",
+    )
+    credentials = AsyncMock(spec=PlatformCredentialProvider)
+    credentials.resolve.return_value = first_snapshot
+    credentials.reject.return_value = refreshed_snapshot
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        calls.append(request.headers["Authorization"])
+        return httpx2.Response(401)
+
+    async with MistralPlatformHTTPClient(
+        base_url="https://api.mistral.ai/v1",
+        credentials=credentials,
+        transport=httpx2.MockTransport(handler),
+    ) as client:
+        response = await client.post("chat/completions", json={"model": "test"})
+
+    assert response.status_code == 401
+    assert calls == ["Bearer expired-token"]
+    credentials.reject.assert_awaited_once_with(
+        PlatformCredentialTarget(base_url="https://api.mistral.ai/v1"),
+        observed=first_snapshot.identity,
+        reason="http_unauthorized",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [httpx2.ConnectError("network down"), httpx2.ReadTimeout("timed out")],
+    ids=["network-error", "timeout"],
+)
+async def test_network_error_or_timeout_does_not_reject_the_credential(
+    error: httpx2.RequestError,
+) -> None:
+    snapshot = PlatformCredentialSnapshot(
+        kind="oidc_id_token",
+        headers={"Authorization": "Bearer good-token"},
+        cache_namespace="oidc_id_token:cli",
+        revision="rev-1",
+    )
+    credentials = AsyncMock(spec=PlatformCredentialProvider)
+    credentials.resolve.return_value = snapshot
+
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        raise error
+
+    async with MistralPlatformHTTPClient(
+        base_url="https://api.mistral.ai/v1",
+        credentials=credentials,
+        transport=httpx2.MockTransport(handler),
+    ) as client:
+        with pytest.raises(type(error)):
+            await client.post("chat/completions", json={"model": "test"})
+
+    credentials.reject.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_accepts_an_enterprise_platform_base_url() -> None:
     seen: list[httpx2.Request] = []
 

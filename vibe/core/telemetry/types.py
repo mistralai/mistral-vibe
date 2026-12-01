@@ -6,6 +6,11 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict
 
 from vibe.core.experiments.active import ExperimentSurface
+from vibe.core.platform_auth import (
+    TelemetryAuthMechanism,
+    TelemetryAuthMechanismSource,
+    TelemetryCredentialSource,
+)
 from vibe.utils import AgentEntrypoint
 from vibe.utils.terminal import TerminalEmulator
 
@@ -40,10 +45,17 @@ class LaunchContext(BaseModel):
 
 # ``smart_approve`` marks the smart-approve tool-gate risk classifier's own
 # completion; ``title_generation`` and ``worktree_title`` mark background naming
-# completions. All three are utility calls that never answer a user prompt, so
-# request-volume metrics can exclude them from model-turn counting.
+# completions; ``follow_up`` marks the composer's next-prompt suggestion, the
+# same label the cloud suggestion uses so the data marts count both together.
+# All are utility calls that never answer a user prompt, so request-volume
+# metrics can exclude them from model-turn counting.
 TelemetryCallType = Literal[
-    "main_call", "secondary_call", "smart_approve", "title_generation", "worktree_title"
+    "main_call",
+    "secondary_call",
+    "smart_approve",
+    "title_generation",
+    "worktree_title",
+    "follow_up",
 ]
 
 
@@ -93,6 +105,14 @@ class TelemetryBaseMetadata(BaseModel):
     # (harness). Set statically per client so it rides every event regardless of
     # Mistral key / experiments state, unlike ``experiment_attributes.harness``.
     harness_backend: ExperimentSurface | None = None
+    # First-party Mistral auth state on the connection/client sending this event:
+    # ``auth_mechanism`` ("oidc" | "api_key"), ``auth_mechanism_source``
+    # ("explicit" | "inferred" | "default" | "unknown", CLI connections only),
+    # and ``credential_source`` ("cli_oidc" | "desktop_oidc" | "os_keyring" |
+    # "vibe_home_env_file" | "process_env" | "session"). Never carries secrets.
+    auth_mechanism: TelemetryAuthMechanism | None = None
+    auth_mechanism_source: TelemetryAuthMechanismSource | None = None
+    credential_source: TelemetryCredentialSource | None = None
 
 
 class TelemetryRequestMetadata(TelemetryBaseMetadata):

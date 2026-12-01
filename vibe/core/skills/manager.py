@@ -46,6 +46,8 @@ class _ParsedSkillFile:
     prompt: str
     openai_allows_implicit_invocation: bool
     issues: tuple[SkillConfigIssue, ...]
+    # Kept with the file's stamp: repointing a link changes the inode it stats.
+    skill_dir: Path
 
 
 type _FileStamp = tuple[int, int, int] | None
@@ -113,6 +115,7 @@ def _read_skill_file(skill_path: Path) -> _ParsedSkillFile:
         prompt=body.strip(),
         openai_allows_implicit_invocation=allows_implicit_invocation,
         issues=issues,
+        skill_dir=skill_path.parent.resolve(),
     )
 
 
@@ -509,6 +512,7 @@ class SkillManager:
                 scope=scope,
                 registry=registry,
                 model_invocable=parsed.openai_allows_implicit_invocation,
+                skill_dir=parsed.skill_dir,
             )
         except Exception as e:
             logger.warning("Failed to parse skill at %s: %s", skill_file, e)

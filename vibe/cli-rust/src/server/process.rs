@@ -1,7 +1,7 @@
 //! Async JSON-RPC client over the Vibe app-server stdio transport.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, Result};
@@ -52,6 +52,12 @@ impl RequestFailure {
     pub fn is_not_found(&self) -> bool {
         matches!(self, Self::Rpc(error) if error.code.as_str() == Some("not_found"))
     }
+
+    /// The callback is settled or unknown, so no answer can reach it.
+    pub fn is_callback_gone(&self) -> bool {
+        self.is_not_found()
+            || matches!(self, Self::Rpc(error) if error.code.as_str() == Some("callback_closed"))
+    }
 }
 
 impl std::fmt::Display for RequestFailure {
@@ -68,6 +74,39 @@ impl std::fmt::Display for RequestFailure {
 
 impl std::error::Error for RequestFailure {}
 
+/// The CLI auth mechanism the server bound to this connection (from
+/// `initialize.cliAuthMechanism` and updated on explicit `setup/*` switches).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CliAuthMechanism {
+    ApiKey = 1,
+    Oidc = 2,
+}
+
+impl CliAuthMechanism {
+    pub fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "api_key" => Some(Self::ApiKey),
+            "oidc" => Some(Self::Oidc),
+            other => {
+                tracing::debug!(
+                    cli_auth_mechanism = other,
+                    "ignoring unrecognized cliAuthMechanism value"
+                );
+                None
+            }
+        }
+    }
+
+    fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::ApiKey),
+            2 => Some(Self::Oidc),
+            _ => None,
+        }
+    }
+}
+
 /// Handle to a running app-server, with cloneable senders for requests.
 pub struct Client {
     next_id: Arc<AtomicU64>,
@@ -81,6 +120,8 @@ pub struct Client {
     replay_drained: AtomicU64,
     /// The app-server's own pid, from `initialize`'s `processId`; 0 before it.
     server_pid: AtomicU32,
+    /// Server-bound CLI auth mechanism: 0 unset, 1 `api_key`, 2 `oidc`.
+    cli_auth_mechanism: AtomicU8,
 }
 
 /// How to launch the backend; defaults to `uv run --quiet --python
@@ -93,8 +134,10 @@ pub struct Launch {
 }
 
 /// Params always passed to the app-server, whatever program launches it, so a
-/// wheel install and a source checkout run the same backend.
-pub const DEFAULT_APP_SERVER_ARGS: &[&str] = &[];
+/// wheel install and a source checkout run the same backend. `--cli-plugins`
+/// loads the CLI's own built-in plugin (`vibe-cli`), which other clients of the
+/// app server do not get.
+pub const DEFAULT_APP_SERVER_ARGS: &[&str] = &["--cli-plugins"];
 
 /// uv python request forcing a GIL build of a supported CPython: uv may select a
 /// free-threaded build, for which the locked dependencies ship no wheels.

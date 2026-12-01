@@ -3,8 +3,8 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
 
+use crate::common::self_exec::self_command;
 use vibe_rs::clipboard::{Clipboard, SystemClipboard};
 
 const PASSTHROUGH: &str = "\x1bPtmux;\x1b\x1b]52;c;aGVsbG8=\x07\x1b\\";
@@ -28,13 +28,7 @@ fn copy_in_tmux(answers: &[(&str, String)]) -> (String, String) {
         log.display()
     );
     write_script(&bin.path().join("tmux"), &script);
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--ignored",
-            "--exact",
-            &test_name!("helper_tmux_copy"),
-            "--nocapture",
-        ])
+    let output = self_command(&test_name!("helper_tmux_copy"))
         .env("PATH", bin.path())
         .env("SSH_TTY", "test-ssh-session")
         .env("TMUX", "/tmp/tmux-test/default,1,0")

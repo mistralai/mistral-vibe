@@ -1,5 +1,5 @@
 use super::*;
-use crate::core::{BackgroundProcessMode, CommandEnvironment};
+use crate::core::{BackgroundProcessMode, BashDescriptions, CommandEnvironment};
 
 ///
 /// *Prepare*: A fresh Core session receives one user message without configured hooks.
@@ -103,7 +103,7 @@ fn command_environments_change_model_tools_without_changing_the_runtime_route() 
         });
         let mut harness_config = config();
         harness_config.settings.tools.command_environment = environment;
-        harness_config.settings.tools.background_processes = BackgroundProcessMode::Enabled;
+        harness_config.settings.tools.background_processes = BackgroundProcessMode::ENABLED;
         let mut runtime = SynchronousRuntime::new(harness_config);
         let first_completion = runtime.start_turn(&turn_id, "run a command twice");
 
@@ -185,6 +185,162 @@ fn command_environments_change_model_tools_without_changing_the_runtime_route() 
         assert_eq!(direct_action["call"]["name"], "file_system.bash");
         assert_eq!(program_action["call"]["name"], "file_system.bash");
     }
+}
+
+///
+/// *Prepare*: One session with bash descriptions disabled and one with them enabled.
+/// *Do*: Read each model catalog, then dispatch direct and programmatic bash calls with and without a description.
+/// *Assert*: Only the enabled catalog offers an optional `description`; Core sends a supplied one to the Runtime as is and runs a call without it.
+///
+#[test]
+fn bash_descriptions_are_optional_and_reach_the_runtime() {
+    // Prepare
+    let described = json!({"command": "pwd", "description": "Show the current directory"});
+    let plain = json!({"command": "pwd"});
+    let bash_input = |completion: &Value| -> Value {
+        completion["model_input"]["tool_catalog"]["tools"]
+            .as_array()
+            .expect("the first completion replaces the tool catalog")
+            .iter()
+            .find(|tool| tool["name"] == "bash")
+            .expect("bash is direct")["parameters"]
+            .clone()
+    };
+    let mut disabled = SynchronousRuntime::new(config());
+    let disabled_completion = disabled.start_turn("turn-bash-disabled", "show the directory");
+    let mut harness_config = config();
+    harness_config.settings.tools.bash.descriptions = BashDescriptions::Enabled;
+    let mut enabled = SynchronousRuntime::new(harness_config);
+    let turn_id = "turn-bash-enabled";
+    let first_completion = enabled.start_turn(turn_id, "show the directory twice");
+
+    // Do
+    let direct_calls = vec![
+        tool_call("described", "bash", described.clone()),
+        tool_call("plain", "bash", plain.clone()),
+    ];
+    let direct_actions = enabled
+        .complete_with_tool_calls(
+            turn_id,
+            &first_completion,
+            &direct_calls,
+            [
+                runtime_tool("file_system.bash", described.clone()),
+                runtime_tool("file_system.bash", plain.clone()),
+            ],
+        )
+        .actions();
+
+    // Assert
+    let disabled_input = bash_input(&disabled_completion);
+    assert!(disabled_input["properties"].get("description").is_none());
+    let enabled_input = bash_input(&first_completion);
+    assert_eq!(enabled_input["properties"]["description"]["type"], "string");
+    assert!(
+        !enabled_input["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("description"))
+    );
+    assert_eq!(
+        direct_actions[0]["call"]["arguments"]["description"],
+        "Show the current directory"
+    );
+    assert!(
+        direct_actions[1]["call"]["arguments"]
+            .get("description")
+            .is_none()
+    );
+    assert_eq!(direct_actions[1]["call"]["arguments"]["command"], "pwd");
+}
+
+///
+/// *Prepare*: A session that started with bash descriptions disabled finishes a turn.
+/// *Do*: Enable descriptions between turns, then start a turn whose bash call has one.
+/// *Assert*: The next completion carries the new catalog, and the call reaches the Runtime with its description.
+///
+#[test]
+fn enabling_bash_descriptions_between_turns_replaces_the_catalog() {
+    // Prepare
+    let harness_config = config();
+    let mut runtime = SynchronousRuntime::new(harness_config.clone());
+    let first = runtime.start_turn("turn-before", "say hi");
+    runtime.finish_turn_with_text("turn-before", &first, "hi");
+    let mut enabled = harness_config.settings;
+    enabled.tools.bash.descriptions = BashDescriptions::Enabled;
+
+    // Do
+    runtime.reconfigure_settings(
+        enabled,
+        completed("turn-before", vec![json!({"type": "text", "text": "hi"})]),
+    );
+    let completion = runtime
+        .apply(
+            user_message("turn-after", "show the directory", "queue"),
+            running("turn-after")
+                .dispatch(llm_call(0))
+                .observe(turn_started("turn-after", "show the directory")),
+        )
+        .only_action();
+    let arguments = json!({"command": "pwd", "description": "Show the current directory"});
+    let action = runtime
+        .complete_with_tool_calls(
+            "turn-after",
+            &completion,
+            &[tool_call("described", "bash", arguments.clone())],
+            [runtime_tool("file_system.bash", arguments)],
+        )
+        .only_action();
+
+    // Assert
+    let bash = completion["model_input"]["tool_catalog"]["tools"]
+        .as_array()
+        .expect("the changed settings replace the tool catalog")
+        .iter()
+        .find(|tool| tool["name"] == "bash")
+        .expect("bash is direct");
+    assert_eq!(
+        bash["parameters"]["properties"]["description"]["type"],
+        "string"
+    );
+    assert_eq!(
+        action["call"]["arguments"]["description"],
+        "Show the current directory"
+    );
+}
+
+///
+/// *Prepare*: A session with bash descriptions enabled.
+/// *Do*: Dispatch a TypeScript program that calls bash with a description.
+/// *Assert*: The programmatic Runtime action keeps the description.
+///
+#[test]
+fn programmatic_bash_keeps_its_description() {
+    // Prepare
+    let mut harness_config = config();
+    harness_config.settings.tools.bash.descriptions = BashDescriptions::Enabled;
+    let mut runtime = SynchronousRuntime::new(harness_config);
+    let turn_id = "turn-programmatic-bash-description";
+    let completion = runtime.start_turn(turn_id, "show the directory");
+    let arguments = json!({"command": "pwd", "description": "Show the current directory"});
+    let source = "async function main() { return tools.file_system.bash({ command: 'pwd', description: 'Show the current directory' }); }";
+
+    // Do
+    let action = runtime
+        .complete_with_typescript_program(
+            turn_id,
+            &completion,
+            "programmatic-bash",
+            source,
+            [runtime_tool("file_system.bash", arguments.clone())],
+        )
+        .only_action();
+
+    // Assert
+    assert_eq!(
+        action["call"]["arguments"]["description"],
+        "Show the current directory"
+    );
 }
 
 ///

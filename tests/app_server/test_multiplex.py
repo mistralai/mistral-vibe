@@ -8,7 +8,12 @@ from typing import Any
 
 import pytest
 
-from vibe.app_server.multiplex import ChannelOpen, ChannelServer, serve_multiplexed
+from vibe.app_server.multiplex import (
+    ChannelOpen,
+    ChannelServer,
+    _SeenChannelIds,
+    serve_multiplexed,
+)
 from vibe.app_server.transport import JsonRpcTransport, memory_transport_pair
 from vibe.observability.logging import StructuredLogFormatter, logger
 
@@ -187,6 +192,33 @@ async def test_late_frames_never_reopen_a_closed_channel() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_channel_whose_first_frame_comes_after_a_higher_ones_opens() -> None:
+    async with running_channels() as (client, messages, opened):
+        for channel in ("2", "1"):
+            frame = {"channelId": channel, "message": {"id": 1}}
+            await client.send(frame)
+            assert await anext(messages) == frame
+        assert len(opened) == 2
+
+
+@pytest.mark.asyncio
+async def test_late_frames_never_reopen_a_closed_channel_opened_out_of_order() -> None:
+    async with running_channels() as (client, messages, opened):
+        for channel in ("3", "2"):
+            await client.send({"channelId": channel, "message": {"id": 1}})
+            await anext(messages)
+            await client.send({"channelId": channel, "message": None})
+            assert await anext(messages) == {"channelId": channel, "message": None}
+        # Channel 1 never opened: its id stays free while 2 and 3 are closed.
+        for channel in ("3", "2"):
+            await client.send({"channelId": channel, "message": {"id": 2}})
+        healthy = {"channelId": "1", "message": {"id": 3}}
+        await client.send(healthy)
+        assert await anext(messages) == healthy
+        assert len(opened) == 3
+
+
+@pytest.mark.asyncio
 async def test_server_failure_closes_only_its_channel_with_the_reason() -> None:
     client, transport = memory_transport_pair()
 
@@ -260,13 +292,34 @@ async def test_channel_setup_failure_keeps_the_process_serving() -> None:
 
 
 @pytest.mark.asyncio
-async def test_closing_an_unknown_channel_is_ignored() -> None:
+async def test_closing_a_channel_that_never_sent_is_acknowledged() -> None:
     async with running_channels() as (client, messages, opened):
         await client.send({"channelId": "5", "message": None})
+        assert await anext(messages) == {"channelId": "5", "message": None}
         frame = {"channelId": "6", "message": {"id": 1}}
         await client.send(frame)
         assert await anext(messages) == frame
+        await client.send({"channelId": "5", "message": {"id": 2}})
+        await client.send(frame)
+        assert await anext(messages) == frame
         assert len(opened) == 1
+
+
+def test_ids_long_missing_are_given_up_within_the_bound(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    seen = _SeenChannelIds()
+    bound = _SeenChannelIds.MAX_SEEN_ABOVE
+    for channel_id in range(3, bound + 4):
+        seen.add(channel_id)
+
+    assert seen.has(1)
+    assert seen.has(2)
+    assert seen.has(bound + 3)
+    assert not seen.has(bound + 4)
+    assert seen.all_seen_up_to == bound + 3
+    assert seen.seen_above == set()
+    assert "1-2" in caplog.text
 
 
 @pytest.mark.asyncio

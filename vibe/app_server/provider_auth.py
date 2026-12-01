@@ -28,6 +28,8 @@ class ProviderAuthKind(StrEnum):
     API_KEY = "api_key"
     NONE = "none"
     GOOGLE_ADC = "google_adc"
+    CREDENTIAL_COMMAND = "credential_command"
+    AWS_ENVIRONMENT = "aws_environment"
 
 
 class ProviderCredentialSourceKind(StrEnum):

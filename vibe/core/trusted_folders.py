@@ -5,14 +5,12 @@ from contextlib import ExitStack, contextmanager, suppress
 from copy import copy
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import lru_cache
 import os
 from pathlib import Path
 import shutil
 import tempfile
-import time
 import tomllib
-
-import tomli_w
 
 from vibe.core.paths import (
     AGENTS_MD_FILENAME,
@@ -20,8 +18,9 @@ from vibe.core.paths import (
     TRUSTED_FOLDERS_FILE,
     find_local_config_dirs,
 )
-from vibe.core.utils.file_lock import acquire_file_lock, release_file_lock
+from vibe.core.utils.file_lock import file_lock
 from vibe.observability.logging import logger
+from vibe.utils.toml_writer import dump_toml
 
 
 class WorkspaceTrustDecision(StrEnum):
@@ -357,10 +356,12 @@ class TrustedFoldersManager:
             _write_lists(self._file_path, *on_disk)
         self._trusted[:], self._untrusted[:] = on_disk
 
-    def _closest_decision(self, path: Path) -> tuple[bool, Path] | None:
+    def _closest_decision(
+        self, path: Path, *, resolved: bool = False
+    ) -> tuple[bool, Path] | None:
         """``(trusted, ancestor)`` for the closest decision, ``None`` if undecided."""
-        current = Path(self._normalize_path(path))
-        if is_in_scratch_dir(current):
+        current = path if resolved else Path(self._normalize_path(path))
+        if _resolved_in_scratch_dir(current):
             return False, current
         while True:
             s = str(current)
@@ -372,9 +373,13 @@ class TrustedFoldersManager:
                 return None
             current = current.parent
 
-    def is_trusted(self, path: Path) -> bool | None:
-        """Tri-state closest decision; ``None`` when no ancestor has one."""
-        match self._closest_decision(path):
+    def is_trusted(self, path: Path, *, resolved: bool = False) -> bool | None:
+        """Tri-state closest decision; ``None`` when no ancestor has one.
+
+        ``resolved``: *path* is already absolute and resolved, so it is not
+        resolved again.
+        """
+        match self._closest_decision(path, resolved=resolved):
             case (trusted, _):
                 return trusted
             case None:
@@ -382,7 +387,7 @@ class TrustedFoldersManager:
 
     def trust_status(self, path: Path) -> WorkspaceTrustStatus:
         current = Path(self._normalize_path(path))
-        if is_in_scratch_dir(current):
+        if _resolved_in_scratch_dir(current):
             return WorkspaceTrustStatus.UNTRUSTED
         while True:
             s = str(current)
@@ -417,12 +422,17 @@ class TrustedFoldersManager:
 
 def is_in_scratch_dir(path: Path) -> bool:
     # A scratch folder holds what its projectless session wrote, so no decision trusts it.
-    return (
-        path
-        .expanduser()
-        .resolve()
-        .is_relative_to(SCRATCH_DIR.path.expanduser().resolve())
-    )
+    return _resolved_in_scratch_dir(path.expanduser().resolve())
+
+
+def _resolved_in_scratch_dir(resolved: Path) -> bool:
+    # Only the scratch root is cached: a symlink in the checked path can move.
+    return resolved.is_relative_to(_resolved_scratch_root(SCRATCH_DIR.path))
+
+
+@lru_cache(maxsize=8)
+def _resolved_scratch_root(scratch_root: Path) -> Path:
+    return scratch_root.expanduser().resolve()
 
 
 def _move(
@@ -480,7 +490,6 @@ def _try_lock(stack: ExitStack, path: Path) -> bool:
 
 
 _LOCK_WAIT_SECONDS = 5.0
-_LOCK_RETRY_SECONDS = 0.01
 
 
 @contextmanager
@@ -492,23 +501,18 @@ def _locked(path: Path) -> Iterator[None]:
     refuses.
     """
     target = path.resolve()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + _LOCK_WAIT_SECONDS
-    with target.with_name(f".{target.name}.lock").open("a+b") as handle:
-        while True:
-            try:
-                acquire_file_lock(handle)
-                break
-            except BlockingIOError as exc:
-                if time.monotonic() >= deadline:
-                    raise BlockingIOError(
-                        f"{target} is locked by another Vibe process"
-                    ) from exc
-            time.sleep(_LOCK_RETRY_SECONDS)
+    with ExitStack() as stack:
         try:
-            yield
-        finally:
-            release_file_lock(handle)
+            stack.enter_context(
+                file_lock(
+                    target.with_name(f".{target.name}.lock"), timeout=_LOCK_WAIT_SECONDS
+                )
+            )
+        except TimeoutError as exc:
+            raise BlockingIOError(
+                f"{target} is locked by another Vibe process"
+            ) from exc
+        yield
 
 
 def _write_lists(path: Path, trusted: list[str], untrusted: list[str]) -> None:
@@ -523,7 +527,7 @@ def _write_lists(path: Path, trusted: list[str], untrusted: list[str]) -> None:
     fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
     try:
         with os.fdopen(fd, "wb") as f:
-            tomli_w.dump({"trusted": trusted, "untrusted": untrusted}, f)
+            dump_toml({"trusted": trusted, "untrusted": untrusted}, f)
             # On disk before the swap, so a crash never leaves an empty store.
             f.flush()
             os.fsync(f.fileno())

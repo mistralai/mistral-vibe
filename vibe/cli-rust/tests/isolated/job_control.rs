@@ -6,18 +6,14 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::common::self_exec::self_command;
 use vibe_rs::job_control;
 
 /// Each round races the stop against a spawn loop; before the lock a stop caught a vfork child and never completed.
 #[test]
 fn job_stop_completes_while_another_thread_spawns() {
     for round in 0..50 {
-        let mut helper = Command::new(std::env::current_exe().expect("test executable"))
-            .args([
-                "--ignored",
-                "--exact",
-                &test_name!("helper_stop_while_spawning"),
-            ])
+        let mut helper = self_command(&test_name!("helper_stop_while_spawning"))
             .stdout(Stdio::null())
             .process_group(0)
             .spawn()

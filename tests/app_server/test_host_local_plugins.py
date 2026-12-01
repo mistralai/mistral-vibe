@@ -13,6 +13,10 @@ import pytest
 from tests.stubs.process_services import fake_process_services
 from vibe.app_server._dispatch import RequestFailure
 from vibe.app_server._host import HostRequestHandler
+from vibe.app_server._plugins import (
+    packaged_builtin_plugin_roots,
+    packaged_cli_plugin_root,
+)
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._runtime import HarnessProcess
 from vibe.app_server._session_backend_port import (
@@ -23,6 +27,7 @@ from vibe.app_server._session_backend_port import (
 from vibe.app_server.connector_catalog import ConnectorCatalogService
 from vibe.app_server.protocol import (
     LocalPluginSummary,
+    PluginsLocalDetailsResponse,
     PluginsLocalListResponse,
     PluginsLocalSetEnabledResponse,
     ProtocolErrorCode,
@@ -122,6 +127,41 @@ async def test_lists_a_global_plugin_with_what_it_provides(config_dir: Path) -> 
 
 
 @pytest.mark.asyncio
+async def test_a_plugins_page_reads_what_its_folder_brings(config_dir: Path) -> None:
+    """``plugins/local/details``: the page reads its package as the row does."""
+    _mount_with_connectors(
+        config_dir / "plugins" / "productivity", {"slack": ["send_message"]}
+    )
+    handler = _handler()
+    [plugin] = (await _list(handler)).plugins
+
+    result = await handler.dispatch("plugins/local/details", {"name": "productivity"})
+    contents = cast(PluginsLocalDetailsResponse, result.response).contents
+
+    assert contents is not None
+    assert contents.version == plugin.version == "1.0.0"
+    assert contents.author == plugin.author
+    assert contents.components == plugin.components
+    assert contents.connectors == plugin.connectors
+    assert contents.unsupported_parts == plugin.unsupported_parts == []
+
+
+def test_a_preview_reached_through_a_symlink_reads(tmp_path: Path) -> None:
+    """A symlinked ``~/.vibe``: the resolver keeps the real path."""
+    from vibe.app_server._local_plugins_controller import _read_preview
+
+    package = _mount(tmp_path / "real" / "productivity")
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path / "real")
+
+    plugin = _read_preview(link / "productivity")
+
+    assert plugin is not None
+    assert plugin.descriptor.name == "productivity"
+    assert package.exists()
+
+
+@pytest.mark.asyncio
 async def test_lists_a_plugins_starter_prompt_for_try_in_chat(config_dir: Path) -> None:
     _mount(
         config_dir / "plugins" / "productivity",
@@ -154,6 +194,21 @@ async def test_lists_built_in_plugins_from_the_roots_the_host_was_given(
     listed = await _list(_handler([builtins]))
 
     assert [(p.name, p.scope) for p in listed.plugins] == [("productivity", "builtin")]
+
+
+@pytest.mark.asyncio
+async def test_the_plugins_vibe_ships_list_with_a_capitalized_name_and_an_icon() -> (
+    None
+):
+    roots = [*packaged_builtin_plugin_roots(), packaged_cli_plugin_root()]
+    listed = await _list(_handler(roots))
+
+    assert {"vibe", "vibe-cli"} <= {plugin.name for plugin in listed.plugins}
+    for plugin in listed.plugins:
+        assert plugin.display_name is not None, plugin.name
+        assert plugin.display_name[0].isupper(), plugin.name
+        # Desktop's bundled-plugins.test.ts validates each icon itself.
+        assert plugin.icon is not None, plugin.name
 
 
 @pytest.mark.asyncio
@@ -370,8 +425,9 @@ async def test_turning_a_plugin_on_turns_off_an_off_by_default_one_it_collides_w
     assert cast(PluginsLocalSetEnabledResponse, result.response).turned_off == [
         "reports"
     ]
+    # Off by default: turning it off only removes the user's "on".
     assert _user_enabled(config_dir) == ["reports-old"]
-    assert _user_disabled(config_dir) == ["reports"]
+    assert _user_disabled(config_dir) == []
 
 
 @pytest.mark.asyncio
@@ -453,10 +509,9 @@ async def test_an_off_by_default_plugin_starts_off_and_turns_on(
     assert on_config == (["computer-use"], [])
     assert [p.name for p in resolution.plugins] == ["computer-use"]
     assert turned_off.enabled is False
-    assert (_user_enabled(config_dir), _user_disabled(config_dir)) == (
-        [],
-        ["computer-use"],
-    )
+    # Off by default: turning it off only removes the user's "on", so a
+    # project that turns it on keeps it on.
+    assert (_user_enabled(config_dir), _user_disabled(config_dir)) == ([], [])
 
 
 @pytest.mark.asyncio
@@ -477,9 +532,12 @@ async def test_an_off_by_default_plugin_stays_out_of_sessions(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_a_plugin_another_layer_turns_on_can_still_be_turned_off(
+async def test_an_off_by_default_plugin_a_project_turns_on_is_locked_there(
     tmp_path: Path, config_dir: Path
 ) -> None:
+    """Turning it off only removes the user's "on", which the project's keeps
+    out: the switch cannot change it, so it says so rather than lie.
+    """
     project = tmp_path / "repo"
     _mount(
         project / ".vibe" / "plugins" / "computer-use",
@@ -493,11 +551,13 @@ async def test_a_plugin_another_layer_turns_on_can_still_be_turned_off(
     location = {"projectRoot": str(project), "trustWorkspace": True}
 
     [listed] = (await _list(handler, **location)).plugins
-    turned_off = await _toggle(handler, name="computer-use", enabled=False, **location)
+    with pytest.raises(RequestFailure) as caught:
+        await _toggle(handler, name="computer-use", enabled=False, **location)
 
-    assert (listed.enabled, listed.locked) == (True, False)
-    assert (turned_off.enabled, turned_off.locked) == (False, False)
-    assert _user_disabled(config_dir) == ["computer-use"]
+    assert (listed.enabled, listed.locked) == (True, True)
+    assert caught.value.code is ProtocolErrorCode.INVALID_PARAMS
+    assert cast(dict[str, Any], caught.value.data)["reason"] == "locked"
+    assert _user_disabled(config_dir) == []
 
 
 @pytest.mark.asyncio

@@ -13,20 +13,18 @@ import pytest
 import pytest_asyncio
 
 from mistralai_vibe_local_harness.protocol import (
-    RustCompletionFinishReason,
-    RustCompletionResult,
     RustCompletionResultToolCallPart,
     RustCompletionSucceededEvent,
     RustTextContentBlock,
-    RustTokenUsage,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     HistoryEntryAddedEvent,
     MessageHistoryEntry,
+    RetryState,
+    SessionRetryUpdatedEvent,
 )
 from mistralai_vibe_local_harness.vibe import _local_actions
 from mistralai_vibe_local_harness.vibe._session_api_extensions import (
-    RETRYING_UPDATED,
     TOOL_CLASSIFICATION,
 )
 from tests.app_server._session_api_harness import (
@@ -34,6 +32,7 @@ from tests.app_server._session_api_harness import (
     StreamBatches,
     api_adapter,
     forwarding,
+    model_answer,
     publish,
 )
 from tests.stubs.subagent_programs import spawn_only
@@ -57,8 +56,6 @@ from vibe.app_server.protocol import (
     TurnStartParams,
 )
 
-USAGE = RustTokenUsage(input_tokens=10, output_tokens=5, total_tokens=15)
-
 
 class _RootSpawnsHeldChild:
     """The root spawns subagent "researcher", which answers only once released."""
@@ -72,27 +69,16 @@ class _RootSpawnsHeldChild:
     ) -> RustCompletionSucceededEvent:
         if action.turn_id is not None and action.turn_id.startswith("child-"):
             await self.release.wait()
-            return _answer(action, [RustTextContentBlock(text="child done")])
+            return model_answer(action, [RustTextContentBlock(text="child done")])
         self.root_completions += 1
         if self.root_completions > 1:
-            return _answer(action, [RustTextContentBlock(text="done")])
+            return model_answer(action, [RustTextContentBlock(text="done")])
         spawn = RustCompletionResultToolCallPart(
             id="program-1",
             name="run_typescript",
             arguments_json=json.dumps({"code": spawn_only("researcher", "Look")}),
         )
-        return _answer(action, [spawn], finish_reason="tool_call")
-
-
-def _answer(
-    action: Any, parts: list[Any], *, finish_reason: RustCompletionFinishReason = "stop"
-) -> RustCompletionSucceededEvent:
-    return RustCompletionSucceededEvent(
-        action_id=action.action_id,
-        result=RustCompletionResult(
-            parts=parts, finish_reason=finish_reason, usage=USAGE
-        ),
-    )
+        return model_answer(action, [spawn], finish_reason="tool_call")
 
 
 @pytest_asyncio.fixture
@@ -236,23 +222,28 @@ async def test_a_subagent_retry_notifies_under_its_own_id_and_updates_only_its_r
     adapter = root.adapter
     child_id = (await _spawn_child(root)).child_id
     batches = StreamBatches(child_id)
-    retry = {
-        "turnId": "child-turn-1",
-        "category": "rate_limited",
-        "detail": "HTTP 429",
-        "retryAt": 1,
-        "retryAttempt": 1,
-    }
+    api_path = adapter._api_path
+    assert api_path is not None
+    child_turn_id = api_path._states[child_id]._active_turn_id()
+    assert child_turn_id is not None
+    retry = RetryState(
+        turn_id=child_turn_id,
+        call_id="child-call-1",
+        category="rate_limited",
+        detail="HTTP 429",
+        retry_at=1,
+        retry_attempt=1,
+    )
 
     # Do
     started = await publish(
         adapter,
-        batches.batch(extensions=[(RETRYING_UPDATED, {"retrying": retry})]),
+        batches.batch(SessionRetryUpdatedEvent(retrying=retry)),
         session_id=child_id,
     )
     cleared = await publish(
         adapter,
-        batches.batch(extensions=[(RETRYING_UPDATED, {"retrying": None})]),
+        batches.batch(SessionRetryUpdatedEvent(retrying=None)),
         session_id=child_id,
     )
 

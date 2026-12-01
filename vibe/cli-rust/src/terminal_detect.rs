@@ -105,6 +105,11 @@ pub fn is_ssh(env: &dyn EnvSource) -> bool {
     env.get("SSH_CONNECTION").is_some() || env.get("SSH_TTY").is_some()
 }
 
+/// A WSL shell, whose clipboard is the Windows host's.
+pub fn is_wsl(env: &dyn EnvSource) -> bool {
+    env.present("WSL_DISTRO_NAME") || env.present("WSL_INTEROP")
+}
+
 /// VS Code-env paths mention Cursor when it hosts the terminal.
 fn is_cursor(env: &dyn EnvSource) -> bool {
     [

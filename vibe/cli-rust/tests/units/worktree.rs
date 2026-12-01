@@ -10,6 +10,8 @@ use vibe_rs::server::{PublicSession, PublicSessionState, WorktreeInput};
 use vibe_rs::startup::resume_params;
 use vibe_rs::worktree::{track, track_entry, track_patch, track_state, WorktreeInfo};
 
+use crate::support::session_state;
+
 fn demo_worktree(created: bool) -> WorktreeInfo {
     WorktreeInfo {
         name: "demo".into(),
@@ -20,26 +22,9 @@ fn demo_worktree(created: bool) -> WorktreeInfo {
 }
 
 fn state_with(history: Vec<Value>, cwd: Option<&str>) -> PublicSessionState {
-    PublicSessionState {
-        event_id: 1,
-        session: PublicSession {
-            id: "s1".into(),
-            title: None,
-            cwd: cwd.map(str::to_owned),
-            worktree: None,
-            token_usage: None,
-            goal: None,
-            status: None,
-            loops: Vec::new(),
-        },
-        history: Some(history),
-        history_before_cursor: None,
-        turns: None,
-        child_sessions: Vec::new(),
-        background_processes: Vec::new(),
-        turn_queue: None,
-        retrying: None,
-    }
+    let mut state = session_state("s1", history);
+    state.session.cwd = cwd.map(str::to_owned);
+    state
 }
 
 #[test]

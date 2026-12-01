@@ -35,7 +35,8 @@ handshake = {
 request_methods = frozenset({"session/resume", "session/read"})
 
 timeline: Timeline = [
-    "\x18",  # Ctrl+X — focus the rail on its agents item, seeded by the resume
+    "\x18",  # Ctrl+X — navigation mode, on the newest conversation item
+    "\x1b[B",  # Down — the rail's first chip, its agents item
     "\r",  # Enter — open the subagent list on the Main row
     "\x1b[B",  # Down — highlight the kept child row
     "\r",  # Enter — open its read-only view

@@ -47,5 +47,5 @@ timeline: Timeline = [
 screen_contains = (
     'Deleted "Rebase PR 71711 on the OIDC session work". Freed about 2.1 GB.',
     'Deleted "Add Vibe scopes to the ALBE OIDC config". Freed about 236 MB.',
-    "Kept 1 worktree: in use (scopes).",
+    "Kept 1 worktree: in use (dashboard/scopes).",
 )

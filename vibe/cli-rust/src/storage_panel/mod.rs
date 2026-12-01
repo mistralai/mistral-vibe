@@ -52,6 +52,8 @@ pub struct State {
     deleting: Option<delete::Pending>,
     /// A leftover cleanup waiting for the server's answer.
     cleanup: Option<leftovers::Pending>,
+    /// A single archive or unarchive waiting for the server's answer: the session's id.
+    acting: Option<String>,
     /// A scan runs: the numbers shown are about to be replaced.
     pub refreshing: bool,
     /// The newest scan whose result arrived: a late refresh answer naming it or an older one is ignored.
@@ -150,6 +152,10 @@ pub fn open(app: &mut App, client: &Arc<Client>) {
     if app.storage.open || app.storage.loading {
         return;
     }
+    if pending(app) {
+        let message = "Storage is still working on the last action…";
+        return crate::notices::inline(app, Severity::Information, message);
+    }
     app.storage.loading = true;
     request::read(app, client);
 }
@@ -206,9 +212,22 @@ fn show(app: &mut App, client: &Arc<Client>, usage: StorageUsage) {
     );
 }
 
+/// Hide the panel; the busy line goes too unless an action still waits for its answer.
 pub fn close(app: &mut App) {
     app.storage.open = false;
     app.storage.confirm = None;
+    if !pending(app) {
+        app.storage.busy = None;
+    }
+}
+
+/// An action still waits for its answer: its rows land in the conversation even with the panel closed.
+pub fn pending(app: &App) -> bool {
+    let state = &app.storage;
+    state.bulk.is_some()
+        || state.deleting.is_some()
+        || state.cleanup.is_some()
+        || state.acting.is_some()
 }
 
 pub(crate) fn refresh(app: &App, client: &Arc<Client>, params: StorageRefreshParams) {

@@ -27,7 +27,7 @@ LEFT = "\x1b[D"
 TASKS = ["kubectl get jobs -n orkl -w", "uv run python watch_pdfs.py"]
 DOWN = "\x1b[B"
 
-# 38 lines: a window shows the last 10; color codes and a redrawn progress line are cleaned.
+# 38 lines: a window shows the last 11; color codes and a redrawn progress line are cleaned.
 _OUTPUT = "".join(f"scanning invoices/batch-{index:02}.pdf\n" for index in range(1, 37))
 _OUTPUT += "\x1b[32mindexed 36 PDFs\x1b[0m\nprogress 10%\rprogress 100%\n"
 _OUTPUT_BYTES = _OUTPUT.encode()

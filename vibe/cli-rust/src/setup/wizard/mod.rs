@@ -176,7 +176,7 @@ pub enum Action {
     Cancel,
     SelectTheme(usize),
     SubmitApiKey(String),
-    CompleteOidc,
+    CompleteOidc(Option<crate::server::CliAuthMechanism>),
     StartBrowserSignIn,
     RetrySignIn,
     /// Switch to the API key screen, cancelling any in-flight sign-in flow

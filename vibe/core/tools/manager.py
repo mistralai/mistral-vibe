@@ -117,7 +117,9 @@ class ToolManager:
         self._local_managed_shell_runtime_enabled = local_managed_shell_runtime_enabled
         self._mcp_registry = mcp_registry
         self._connector_registry = connector_registry
-        self._instances: dict[str, BaseTool] = {}
+        # Each instance with the widened roots it was built with.
+        self._instances: dict[str, tuple[BaseTool, tuple[Path, ...]]] = {}
+        self._widened_roots: Callable[[], Sequence[Path]] = tuple
         self._lock = threading.Lock()
         self._mcp_integrated = False
 
@@ -452,6 +454,10 @@ class ToolManager:
         merged_dict = {**default_config.model_dump(), **(user_overrides or {})}
         if permission_override is not None:
             merged_dict["permission"] = permission_override.value
+        if extra := merged_dict.get("allowlist_extra"):
+            merged_dict["allowlist"] = list(
+                dict.fromkeys([*merged_dict.get("allowlist", []), *extra])
+            )
         return config_class.model_validate(merged_dict)
 
     def move_to(self, cwd: Path, workspace_roots: Sequence[Path]) -> None:
@@ -474,6 +480,14 @@ class ToolManager:
             )
             self._instances.clear()
 
+    def follow_widened_roots(self, roots: Callable[[], Sequence[Path]]) -> None:
+        """Make the roots ``roots`` returns writable too, without opening them
+        as projects; read each time a tool is built.
+        """
+        with self._lock:
+            self._widened_roots = roots
+            self._instances.clear()
+
     def get(self, tool_name: str) -> BaseTool:
         """Get a tool instance, creating it lazily on first call.
 
@@ -487,14 +501,27 @@ class ToolManager:
                 f"Available: {list(available.keys())}"
             )
         tool_class = available[tool_name]
+        widened = tuple(self._widened_roots())
         cached = self._instances.get(tool_name)
-        if cached is not None and type(cached) is tool_class:
-            return cached
+        if (
+            cached is not None
+            and type(cached[0]) is tool_class
+            and cached[1] == widened
+        ):
+            return cached[0]
+        harness_files = self._harness_files
+        if widened:
+            harness_files = replace(
+                harness_files,
+                writable_roots=tuple(
+                    dedup_paths([*harness_files.writable_roots, *widened])
+                ),
+            )
         instance = tool_class.from_config(
             lambda: self.get_tool_config(tool_name),
             cwd=self._cwd,
-            harness_files=self._harness_files,
+            harness_files=harness_files,
             scratchpad_dir=self._scratchpad_dir,
         )
-        self._instances[tool_name] = instance
+        self._instances[tool_name] = (instance, widened)
         return instance

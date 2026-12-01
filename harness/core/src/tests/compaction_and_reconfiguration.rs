@@ -615,7 +615,7 @@ fn reconfiguration_updates_caches_and_rejects_atomically() {
 fn command_environment_reconfiguration_replaces_prompt_and_tool_catalog() {
     // Prepare
     let mut base_config = config();
-    base_config.settings.tools.background_processes = BackgroundProcessMode::Enabled;
+    base_config.settings.tools.background_processes = BackgroundProcessMode::ENABLED;
     let mut settings = serde_json::to_value(&base_config.settings).unwrap();
     settings["tools"]["command_environment"] = json!({"mode": "powershell"});
     let mut session = HarnessSession::create(base_config).expect("session creates");

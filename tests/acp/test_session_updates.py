@@ -17,6 +17,7 @@ from acp.schema import (
     ToolCallStart,
     UserMessageChunk,
 )
+import pytest
 
 from vibe.acp.session_updates import (
     _TOOL_KINDS,
@@ -48,6 +49,11 @@ from vibe.app_server.models import (
     FileSearchEffectInput,
     FileSearchEffectMatch,
     FileSearchEffectOutput,
+    FileWriteEffectDetail,
+    FileWriteEffectInput,
+    HookNoticeDetail,
+    HookScope,
+    HookSeverity,
     IdleSessionStatus,
     JsonPatchOperation,
     PublicCheckpointEntry,
@@ -83,6 +89,10 @@ from vibe.app_server.models import (
     WebSearchEffectSource,
 )
 from vibe.utils.tool_presentation import ToolEffectKind
+
+type FileEffectDetail = (
+    FileEditEffectDetail | FileWriteEffectDetail | FileReadEffectDetail
+)
 
 
 class _EntryFields(TypedDict):
@@ -641,6 +651,107 @@ def test_failed_shell_effect_without_streamed_output_keeps_the_error_text() -> N
     assert texts == ["Command failed: 'false'"]
 
 
+_FAILED_FILE_EFFECTS: list[tuple[FileEffectDetail, str]] = [
+    (
+        FileEditEffectDetail(
+            tool_name="search_replace",
+            input=FileEditEffectInput(
+                file_path="app.py", old_string="old", new_string="new"
+            ),
+            display=_display("Editing app.py"),
+        ),
+        "Search text not found in app.py",
+    ),
+    (
+        FileWriteEffectDetail(
+            tool_name="write_file",
+            input=FileWriteEffectInput(file_path="app.py", content="new"),
+            display=_display("Writing app.py"),
+        ),
+        "File app.py already exists",
+    ),
+    (
+        FileReadEffectDetail(
+            tool_name="read_file",
+            input=FileReadEffectInput(file_path="app.py"),
+            display=_display("Reading app.py"),
+        ),
+        "File not found: app.py",
+    ),
+]
+_FAILED_FILE_EFFECT_IDS = ["search_replace", "write_file", "read_file"]
+
+
+@pytest.mark.parametrize(
+    ("detail", "error"), _FAILED_FILE_EFFECTS, ids=_FAILED_FILE_EFFECT_IDS
+)
+def test_failed_file_effect_reports_its_error_on_the_file(
+    detail: FileEffectDetail, error: str
+) -> None:
+    running = PublicEffectEntry(
+        **_entry_fields("file-1", PublicEntryGenerationStatus.IN_PROGRESS),
+        title=detail.tool_name,
+        detail=detail,
+        state=RunningEffectState(),
+    )
+    failed = running.model_copy(
+        update={
+            "generation_status": PublicEntryGenerationStatus.COMPLETED,
+            "updated_at": 3_000,
+            "state": FailedEffectState(
+                error=PublicError(message=error),
+                display=EffectResultDisplay(success=False, message=error),
+            ),
+        }
+    )
+
+    start = replay_history_entry(running)[0]
+    progress = session_updates_for_event(
+        HistoryEntryUpdated(
+            previous=running,
+            entry=failed,
+            patch=[JsonPatchOperation(op="replace", path="/state", value=None)],
+        )
+    )[0]
+
+    file_path = str(Path("app.py").resolve())
+    assert isinstance(start, ToolCallStart)
+    assert start.locations is not None
+    assert [location.path for location in start.locations] == [file_path]
+    assert isinstance(progress, ToolCallProgress)
+    assert progress.status == "failed"
+    assert progress.content is not None
+    assert _content_texts(progress.content) == [error]
+    assert progress.locations is not None
+    assert [location.path for location in progress.locations] == [file_path]
+
+
+@pytest.mark.parametrize(
+    ("detail", "error"), _FAILED_FILE_EFFECTS, ids=_FAILED_FILE_EFFECT_IDS
+)
+def test_replayed_failed_file_effect_shows_its_error_once(
+    detail: FileEffectDetail, error: str
+) -> None:
+    # A session loaded from history keeps the tool's error as its output too.
+    failed = PublicEffectEntry(
+        **_entry_fields("file-2", PublicEntryGenerationStatus.COMPLETED),
+        title=detail.tool_name,
+        detail=detail,
+        state=FailedEffectState(
+            error=PublicError(message=error),
+            output_text=error,
+            display=EffectResultDisplay(success=False, message=error),
+        ),
+    )
+
+    start = replay_history_entry(failed)[0]
+
+    assert isinstance(start, ToolCallStart)
+    assert start.status == "failed"
+    assert start.content is not None
+    assert _content_texts(start.content) == [error]
+
+
 def test_file_effects_and_todos_keep_rich_acp_semantics() -> None:
     edit = PublicEffectEntry(
         **_entry_fields("edit-effect", PublicEntryGenerationStatus.COMPLETED),
@@ -1119,6 +1230,61 @@ def test_checkpoints_and_session_titles_use_public_identity_and_metadata() -> No
     assert live_notice_updates == []
     assert isinstance(live_title, SessionInfoUpdate)
     assert live_title.title == "New title"
+
+
+def _hook_notice(entry_id: str, detail: HookNoticeDetail) -> PublicNoticeEntry:
+    return PublicNoticeEntry(
+        **_entry_fields(entry_id, PublicEntryGenerationStatus.COMPLETED),
+        level="info",
+        message="Hook notice",
+        detail=detail,
+    )
+
+
+def test_completed_hook_output_reaches_the_client_live_and_on_replay() -> None:
+    notice = _hook_notice(
+        "hook-1",
+        HookNoticeDetail(
+            kind="hook_completed",
+            scope=HookScope.POST_TOOL,
+            tool_call_id="call-1",
+            hook_name="lint",
+            status=HookSeverity.WARNING,
+            content="2 warnings in main.py",
+        ),
+    )
+    state = PublicSessionState(
+        event_id=0, session=_session(None, 2_000), history=[notice]
+    )
+
+    live = session_updates_for_event(HistoryEntryAdded(notice))
+    replayed = replay_session_updates(state)
+
+    expected = AgentThoughtChunk(
+        session_update="agent_thought_chunk",
+        content=AcpTextContentBlock(type="text", text="[lint] 2 warnings in main.py"),
+        message_id="hook-1",
+    )
+    assert live == [expected]
+    assert replayed == [expected]
+
+
+def test_hook_lifecycle_notices_without_output_stay_hidden() -> None:
+    notices = [
+        _hook_notice("run-start", HookNoticeDetail(kind="hook_run_started")),
+        _hook_notice("start", HookNoticeDetail(kind="hook_started", hook_name="lint")),
+        _hook_notice(
+            "silent",
+            HookNoticeDetail(
+                kind="hook_completed", hook_name="lint", status=HookSeverity.OK
+            ),
+        ),
+        _hook_notice("run-end", HookNoticeDetail(kind="hook_run_completed")),
+    ]
+
+    for notice in notices:
+        assert session_updates_for_event(HistoryEntryAdded(notice)) == []
+        assert replay_history_entry(notice) == []
 
 
 def test_live_session_update_falls_back_to_preview_when_untitled() -> None:

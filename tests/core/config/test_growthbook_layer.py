@@ -379,6 +379,19 @@ async def test_ignores_registry_skills_off_variant() -> None:
     assert data.model_dump() == {}
 
 
+@pytest.mark.parametrize(("variant", "expected"), [(True, True), ("off", None)])
+@pytest.mark.asyncio
+async def test_maps_the_bash_descriptions_experiment_to_its_config_field(
+    variant: object, expected: bool | None
+) -> None:
+    layer = GrowthbookLayer()
+    layer.set_variants({ExperimentName.BASH_DESCRIPTIONS.value: variant})
+
+    data = await layer.load()
+
+    assert data.model_dump().get("experimental_enable_bash_descriptions") == expected
+
+
 @pytest.mark.asyncio
 async def test_smart_approve_off_variant_maps_nothing() -> None:
     layer = GrowthbookLayer()

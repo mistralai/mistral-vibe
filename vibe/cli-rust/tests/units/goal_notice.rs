@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use vibe_rs::goal::format::{notice_parts, NoticeTone};
 use vibe_rs::server::NoticeDetail;
 
+use crate::common::entries;
 use crate::support::live;
 
 fn notice(id: &str, turn: Option<&str>, detail: Value) -> Value {
@@ -30,8 +31,7 @@ fn parts(event: &str, objective: Option<&str>) -> (&'static str, NoticeTone, Str
 }
 
 fn assistant(id: &str, turn: &str) -> Value {
-    json!({"id": id, "type": "message", "role": "assistant", "turnId": turn,
-        "content": [{"type": "text", "text": "working"}]})
+    entries::assistant(id, "working").turn(turn).json()
 }
 
 #[test]
@@ -149,8 +149,7 @@ fn other_goal_notices_stay_where_they_arrive() {
 }
 
 fn user(id: &str, turn: &str) -> Value {
-    json!({"id": id, "type": "message", "role": "user", "turnId": turn,
-        "content": [{"type": "text", "text": "next"}]})
+    entries::user(id, "next").turn(turn).json()
 }
 
 fn ids(entries: &[Value]) -> Vec<String> {
@@ -208,4 +207,50 @@ fn a_non_stop_notice_with_a_turn_appends() {
         notice("n1", Some("t1"), goal_detail("resumed")),
     ];
     assert_eq!(ids(&entries), ["a1", "u2", "n1"]);
+}
+
+fn hook_line(id: &str, scope: &str, turn: &str) -> Value {
+    notice(
+        id,
+        Some(turn),
+        json!({"kind": "hook_completed", "scope": scope, "hookName": "guard",
+               "content": "Checked"}),
+    )
+}
+
+fn hook_run(id: &str, kind: &str, scope: &str, turn: &str) -> Value {
+    notice(id, Some(turn), json!({"kind": kind, "scope": scope}))
+}
+
+#[test]
+fn a_late_continuation_notice_skips_the_pre_agent_hook_lines_naming_its_turn() {
+    let entries = [
+        assistant("a1", "t1"),
+        hook_run("r", "hook_run_started", "pre_agent", "t2"),
+        hook_line("h", "pre_agent", "t2"),
+        hook_run("c", "hook_run_completed", "pre_agent", "t2"),
+        user("u2", "t2"),
+        assistant("a2", "t2"),
+        notice("n2", Some("t2"), goal_detail("continued")),
+    ];
+    let shown = ids(&entries);
+    let at = |id: &str| shown.iter().position(|shown| shown == id).unwrap();
+    assert!(at("n2") > at("u2"), "{shown:?}");
+    assert_eq!(at("n2") + 1, at("a2"), "{shown:?}");
+}
+
+#[test]
+fn a_late_stop_notice_follows_its_turn_before_the_next_turns_pre_agent_hooks() {
+    let entries = [
+        assistant("a1", "t1"),
+        hook_line("p", "post_agent", "t1"),
+        hook_run("r", "hook_run_started", "pre_agent", "t2"),
+        hook_line("h", "pre_agent", "t2"),
+        user("u2", "t2"),
+        notice("n1", Some("t1"), goal_detail("completed")),
+    ];
+    let shown = ids(&entries);
+    let at = |id: &str| shown.iter().position(|shown| shown == id).unwrap();
+    assert!(at("a1") < at("n1") && at("n1") < at("u2"), "{shown:?}");
+    assert!(!shown[at("n1")..].contains(&"p".to_owned()), "{shown:?}");
 }

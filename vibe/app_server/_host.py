@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -18,6 +18,7 @@ from vibe.app_server._connection_protocol import ClientInfo
 from vibe.app_server._dispatch import DispatchResult, RequestFailure, method_not_found
 from vibe.app_server._experiments_service import ExperimentsService
 from vibe.app_server._history_projection import project_message_history
+from vibe.app_server._hooks_editor import HOOKS_METHODS, HooksEditor
 from vibe.app_server._local_plugins_controller import (
     LOCAL_PLUGIN_METHODS,
     ConnectorCatalogReader,
@@ -36,11 +37,7 @@ from vibe.app_server._model import ProtocolModel, validate_wire
 from vibe.app_server._model_catalog_service import ModelCatalogKey, ModelCatalogService
 from vibe.app_server._open_sessions import OpenSessions
 from vibe.app_server._org_config_service import OrgConfigService
-from vibe.app_server._project_links import (
-    ProjectLinksController,
-    ProjectLinksError,
-    ProjectLinksInvalidRequest,
-)
+from vibe.app_server._project_links import PROJECT_LINK_METHODS, ProjectLinksController
 from vibe.app_server._projection import (
     project_config_view,
     project_selection,
@@ -74,16 +71,6 @@ from vibe.app_server.protocol import (
     ConfigSchemaReadParams,
     ConfigSchemaReadResponse,
     EmptyResponse,
-    ProjectLinkMutationResponse,
-    ProjectLinksInspectRootParams,
-    ProjectLinksInspectRootResponse,
-    ProjectLinksListParams,
-    ProjectLinksListResponse,
-    ProjectLinksResolveRootParams,
-    ProjectLinksResolveRootResponse,
-    ProjectLinksSaveParams,
-    ProjectLinksUnlinkParams,
-    ProjectLinksUnlinkResponse,
     ProtocolErrorCode,
     SessionDeleteParams,
     SessionHistoryGetParams,
@@ -148,8 +135,10 @@ from vibe.core.git.worktree import (
     WorktreeRepository,
 )
 from vibe.core.hooks.config import load_hooks_from_fs
+from vibe.core.hooks.models import RuntimeHookDefinition
 from vibe.core.platform_auth import PlatformCredentialFactory
 from vibe.core.platform_auth._mistral import api_key_credentials
+from vibe.core.plugins.unsupported import UnsupportedPart
 from vibe.core.session.artifacts import sanitize_artifacts_in_raw_metadata
 from vibe.core.session.saved_sessions import (
     delete_saved_session,
@@ -162,6 +151,7 @@ from vibe.core.telemetry.send import TelemetryClient
 from vibe.core.trusted_folders import TrustedFoldersManager
 from vibe.core.types import LLMMessage, SessionMetadata
 from vibe.observability.logging import logger
+from vibe.setup.auth._auth_mechanism import AuthMechanism
 
 _HOST_METHODS = frozenset({
     "agents/list",
@@ -169,11 +159,7 @@ _HOST_METHODS = frozenset({
     "config/schema",
     "config/telemetry/read",
     "config/telemetry/update",
-    "projectLinks/inspectRoot",
-    "projectLinks/list",
-    "projectLinks/resolveRoot",
-    "projectLinks/save",
-    "projectLinks/unlink",
+    *PROJECT_LINK_METHODS,
     *LOCAL_PROJECT_METHODS,
     "session/delete",
     "session/history/list",
@@ -189,6 +175,7 @@ _HOST_METHODS = frozenset({
     "skills/list",
     *LOCAL_SKILL_METHODS,
     *LOCAL_PLUGIN_METHODS,
+    *HOOKS_METHODS,
     "workspace/trust/decision",
     *TRUST_FOLDER_METHODS,
     "workspace/trust/untrustedConfig",
@@ -243,6 +230,7 @@ class HostRequestHandler:
             connector_catalog,
             self._credentials,
         )
+        self._hooks = HooksEditor(self._harness_files.for_session, self._plugin_hooks)
         self._missing_layers = MissingLayerFetches(
             org_config, experiments, model_catalog, self._credentials
         )
@@ -262,6 +250,9 @@ class HostRequestHandler:
         session_id: str | None = None,
         worktree_trust_store: TrustedFoldersManager | None = None,
         client_info: ClientInfo | None = None,
+        supported_plugin_parts: frozenset[UnsupportedPart] = frozenset(),
+        on_auth_mechanism_selected: Callable[[AuthMechanism], AuthMechanism | None]
+        | None = None,
     ) -> DispatchResult:
         try:
             response = await self._dispatch(
@@ -270,6 +261,8 @@ class HostRequestHandler:
                 session_id=session_id,
                 client_info=client_info,
                 worktree_trust_store=worktree_trust_store,
+                supported_plugin_parts=supported_plugin_parts,
+                on_auth_mechanism_selected=on_auth_mechanism_selected,
             )
         except USER_CONFIG_ERRORS as exc:
             # The picker reads load the same config a session start does, so they
@@ -288,10 +281,6 @@ class HostRequestHandler:
             raise RequestFailure(ProtocolErrorCode.INVALID_PARAMS, str(exc)) from exc
         except GitError as exc:
             raise RequestFailure(ProtocolErrorCode.INVALID_PARAMS, str(exc)) from exc
-        except ProjectLinksInvalidRequest as exc:
-            raise RequestFailure(ProtocolErrorCode.INVALID_PARAMS, str(exc)) from exc
-        except ProjectLinksError as exc:
-            raise RequestFailure(ProtocolErrorCode.INTERNAL_ERROR, str(exc)) from exc
         except FileNotFoundError as exc:
             raise RequestFailure(ProtocolErrorCode.NOT_FOUND, str(exc)) from exc
         return DispatchResult(response)
@@ -304,6 +293,9 @@ class HostRequestHandler:
         session_id: str | None = None,
         worktree_trust_store: TrustedFoldersManager | None = None,
         client_info: ClientInfo | None = None,
+        supported_plugin_parts: frozenset[UnsupportedPart] = frozenset(),
+        on_auth_mechanism_selected: Callable[[AuthMechanism], AuthMechanism | None]
+        | None = None,
     ) -> ProtocolModel:
         match method:
             case "config/schema":
@@ -341,15 +333,24 @@ class HostRequestHandler:
             case _ if method in LOCAL_SKILL_METHODS:
                 response = await self._local_skills.dispatch(method, raw_params)
             case _ if method in LOCAL_PLUGIN_METHODS:
-                response = await self._local_plugins.dispatch(method, raw_params)
+                response = await self._local_plugins.dispatch(
+                    method, raw_params, supported=supported_plugin_parts
+                )
             case _ if method in LOCAL_PROJECT_METHODS:
                 response = await self._local_projects.dispatch(method, raw_params)
+            case _ if method in HOOKS_METHODS:
+                response = await self._hooks.dispatch(method, raw_params)
+            case _ if method in PROJECT_LINK_METHODS:
+                response = await self._project_links.dispatch(method, raw_params)
             case _ if method.startswith("setup/"):
                 # The server rejects pre-initialize requests, so a live
                 # setup call always carries the handshake's client info.
                 assert client_info is not None
                 response = await self._setup.dispatch(
-                    method, raw_params, client_info=client_info
+                    method,
+                    raw_params,
+                    client_info=client_info,
+                    on_auth_mechanism_selected=on_auth_mechanism_selected,
                 )
             case _ if method.startswith("session/"):
                 response = await self._dispatch_session(method, raw_params)
@@ -360,8 +361,6 @@ class HostRequestHandler:
                     session_id=session_id,
                     worktree_trust_store=worktree_trust_store,
                 )
-            case _ if method.startswith("projectLinks/"):
-                response = await self._dispatch_project_links(method, raw_params)
             case _:
                 raise method_not_found(method)
         return response
@@ -545,44 +544,6 @@ class HostRequestHandler:
             mcp_servers_enabled=mcp_servers_enabled,
         )
 
-    async def _dispatch_project_links(
-        self, method: str, raw_params: dict[str, Any]
-    ) -> ProtocolModel:
-        match method:
-            case "projectLinks/list":
-                validate_wire(ProjectLinksListParams, raw_params)
-                response: ProtocolModel = ProjectLinksListResponse.model_validate(
-                    await self._project_links.list_links()
-                )
-            case "projectLinks/resolveRoot":
-                params = validate_wire(ProjectLinksResolveRootParams, raw_params)
-                response = ProjectLinksResolveRootResponse.model_validate(
-                    await self._project_links.resolve_root(params.root_path)
-                )
-            case "projectLinks/inspectRoot":
-                params = validate_wire(ProjectLinksInspectRootParams, raw_params)
-                response = ProjectLinksInspectRootResponse.model_validate(
-                    await self._project_links.inspect_root(params.root_path)
-                )
-            case "projectLinks/save":
-                params = validate_wire(ProjectLinksSaveParams, raw_params)
-                response = ProjectLinkMutationResponse.model_validate(
-                    await self._project_links.save(
-                        params.root_path,
-                        params.project_id,
-                        params.project_name,
-                        params.expected_github_repo_url,
-                    )
-                )
-            case "projectLinks/unlink":
-                params = validate_wire(ProjectLinksUnlinkParams, raw_params)
-                response = ProjectLinksUnlinkResponse.model_validate(
-                    await self._project_links.unlink(params.root_path)
-                )
-            case _:
-                raise method_not_found(method)
-        return response
-
     async def _dispatch_workspace(
         self,
         method: str,
@@ -688,15 +649,7 @@ class HostRequestHandler:
         self, params: SessionReadParams, config: VibeConfigSchema
     ) -> SessionReadResponse:
         messages, metadata = self._load_session(params.session_id, config)
-        public = build_stored_public_state(
-            params.session_id,
-            messages,
-            metadata,
-            history_limit=params.history_limit,
-            turns_limit=params.turns_limit,
-            include_history=params.include_history,
-            include_turns=params.include_turns,
-        )
+        public = build_stored_public_state(messages, metadata, params)
         return SessionReadResponse(state=public, last_event_id=public.event_id)
 
     def _history_list(
@@ -881,6 +834,19 @@ class HostRequestHandler:
         if project_root is None:
             return self._user_config_files()
         return self._session_files(str(project_root))
+
+    async def _plugin_hooks(
+        self, session_files: HarnessFilesManager
+    ) -> tuple[RuntimeHookDefinition, ...]:
+        """The hooks the plugins a session with *session_files* loads ship."""
+        from vibe.app_server._plugins import resolve_plugin_hooks
+
+        return await resolve_plugin_hooks(
+            session_files,
+            config_orchestrator=await self._load_orchestrator(session_files),
+            builtin_plugin_roots=self._resolved_builtin_plugin_roots(),
+            credentials=self._credentials,
+        )
 
     def _resolved_builtin_plugin_roots(self) -> list[Path]:
         from vibe.app_server._plugins import packaged_builtin_plugin_roots
@@ -1120,8 +1086,9 @@ def worktree_remove_response(
             )
         else:
             # The plain call keeps its historical contract: snapshot-then-remove,
-            # no holder discount. Desktop removes a deleted session's worktree
-            # this way, and the caller's own session was never passed before.
+            # no holder discount; the caller's own session was never passed
+            # before. A deleted session's worktrees are removed by the server
+            # itself on delete (``_worktree_deletion``), not through this call.
             release = managed.release(trust_store=trust_store)
     except (GitError, OSError) as e:
         logger.warning(

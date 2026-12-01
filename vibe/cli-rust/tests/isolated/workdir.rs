@@ -56,16 +56,20 @@ fn vibe_cwd_maps_to_workdir() {
 
 #[test]
 fn workdir_must_exist() {
-    let path = test_path("missing");
+    let file = test_path("file");
+    std::fs::write(&file, b"not a directory").expect("create test file");
+    for path in [test_path("missing"), file.clone()] {
+        let error = cli_with_workdir(&path).change_workdir().unwrap_err();
 
-    let error = cli_with_workdir(&path).change_workdir().unwrap_err();
-
-    assert!(
-        error
-            .to_string()
-            .contains("--workdir does not exist or is not a directory"),
-        "{error:#}"
-    );
+        assert!(
+            error
+                .to_string()
+                .contains("--workdir does not exist or is not a directory"),
+            "{}: {error:#}",
+            path.display()
+        );
+    }
+    std::fs::remove_file(file).expect("remove test file");
 }
 
 #[test]

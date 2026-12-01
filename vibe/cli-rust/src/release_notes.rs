@@ -46,7 +46,8 @@ impl State {
             Some(rendered) if rendered.0 == query && rendered.1 == width => rendered,
             _ => {
                 let text = whats_new::release_notes(&self.entries, &query);
-                let mut linked = markdown::command_result_linked(&text, width);
+                let body = width.saturating_sub(markdown::PAD as u16);
+                let mut linked = markdown::command_result_linked(&text, body);
                 let leading = linked
                     .lines()
                     .iter()

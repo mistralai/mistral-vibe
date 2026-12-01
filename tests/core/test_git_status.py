@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+import subprocess
 
 from git import Repo
 import pytest
@@ -148,6 +149,33 @@ def test_reports_no_commits_on_an_unborn_branch(
     with GitRepo.open(tmp_path) as checkout:
         assert checkout.branch() == "main"
         assert not checkout.has_commits()
+
+
+@pytest.mark.parametrize("git_cli_repo", ["files", "reftable"], indirect=True)
+@pytest.mark.parametrize("born", [True, False])
+def test_reads_commits_from_disk_as_git_does(
+    tmp_path: Path, git_cli_repo: Repo, born: bool
+) -> None:
+    if born:
+        git_cli_repo.git.commit("--allow-empty", "-m", "initial")
+        git_cli_repo.git.pack_refs("--all")
+
+    with GitRepo.open(tmp_path) as checkout:
+        assert checkout.has_commits_on_disk() is born
+
+
+def test_reads_commits_from_disk_without_starting_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _init_repo(tmp_path)
+
+    with GitRepo.open(tmp_path) as checkout:
+
+        def no_git(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("git started")
+
+        monkeypatch.setattr(subprocess, "Popen", no_git)
+        assert checkout.has_commits_on_disk()
 
 
 def test_reports_commits_without_reading_the_head_commit(tmp_path: Path) -> None:

@@ -12,6 +12,7 @@ from vibe.app_server._session_backend_port import (
     SessionBackendEvent,
     SessionBackendHost,
 )
+from vibe.app_server._session_hosts import NO_SESSION_HOSTS
 from vibe.app_server.events import SessionUpdated
 from vibe.app_server.models import IdleSessionStatus, PublicSession
 from vibe.app_server.protocol import ClientCapabilities, SessionUpdatedParams
@@ -36,6 +37,7 @@ def _attached_server(
         ),
         oidc_tenants=process_services.oidc_tenants,
         platform_credential_lenders=process_services.platform_credential_lenders,
+        session_hosts=NO_SESSION_HOSTS,
     )
     # A session is attached and its client finished the handshake.
     server._client_capabilities = ClientCapabilities(

@@ -412,6 +412,35 @@ def test_effective_config_keeps_a_command_outside_mcp_servers() -> None:
     assert dumped["tools"]["custom"]["command"] == "make test --verbose"
 
 
+def test_effective_config_keeps_only_the_program_of_a_credential_command() -> None:
+    """*Prepare*: A provider whose credential command carries a secret
+    argument.
+    *Do*: Build the effective-config response.
+    *Assert*: The command keeps its program and loses its arguments, as an MCP
+    server's command does.
+    """
+    # Prepare
+    config = VibeConfigSchema.model_validate({
+        "providers": [
+            {
+                "name": "custom",
+                "api_base": "https://example.invalid/v1",
+                "credential_command": ["printf", "sk-live-SECRET"],
+            }
+        ]
+    })
+
+    # Do
+    dumped: dict[str, Any] = effective_config_response(
+        config, bypass_tool_permissions=False
+    ).config
+
+    # Assert
+    assert "SECRET" not in str(dumped)
+    provider = next(p for p in dumped["providers"] if p["name"] == "custom")
+    assert provider["credential_command"] == ["printf", "<redacted>"]
+
+
 @pytest.mark.asyncio
 async def test_build_field_wires_edits_the_catalog_filter_model_threshold() -> None:
     """A threshold the catalog filter sets is the model's own: the row edits
@@ -601,3 +630,25 @@ def test_the_config_schema_and_the_effective_config_leave_out_the_vibebot_ceilin
     ):
         assert key not in properties
         assert key not in effective.config
+
+
+def test_the_client_key_passphrase_is_redacted_and_hidden_from_settings() -> None:
+    # Prepare
+    config = VibeConfigSchema.model_validate({
+        "client_cert": "/certs/client.pem",
+        "client_key": "/certs/client.key",
+        "client_key_passphrase": "hunter2",
+    })
+
+    # Do
+    dumped: dict[str, Any] = effective_config_response(
+        config, bypass_tool_permissions=False
+    ).config
+    wires = build_field_wires(config, {})
+
+    # Assert
+    assert "hunter2" not in str(dumped)
+    assert dumped["client_cert"] == "/certs/client.pem"
+    assert dumped["client_key_passphrase"] == "<redacted>"
+    assert "client_key_passphrase" not in {wire.name for wire in wires}
+    assert "hunter2" not in str(wires)

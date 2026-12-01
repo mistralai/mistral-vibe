@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+import errno
+import os
 from pathlib import Path
+import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -19,6 +23,7 @@ from vibe.core.git.worktree import (
 import vibe.core.git.worktree.copy_on_write as copy_on_write
 from vibe.core.git.worktree.copy_on_write import (
     CopyOnWriteOutcome,
+    _linux,
     _refreshes,
     evict_unused,
     refresh,
@@ -27,9 +32,22 @@ from vibe.core.git.worktree.copy_on_write import (
 from vibe.core.git.worktree.record import WorktreeClaim
 from vibe.core.trusted_folders import trusted_folders_manager
 
-# The suite mocks sys.platform to linux; host_platform restores the real one.
-macos = pytest.mark.skipif(sys.platform != "darwin", reason="APFS clonefile")
 pytestmark = pytest.mark.usefixtures("host_platform")
+
+
+def _can_clone_here() -> bool:
+    return sys.platform in {"darwin", "linux"} and copy_on_write._clones_supported()
+
+
+@pytest.fixture
+def require_native_cow(host_platform: str, config_dir: Path) -> None:
+    del host_platform, config_dir
+    if not _can_clone_here():
+        pytest.skip("Volume does not support copy-on-write cloning")
+
+
+native_cow = pytest.mark.usefixtures("require_native_cow")
+linux_only = pytest.mark.skipif(sys.platform != "linux", reason="Linux only")
 
 
 @pytest.fixture
@@ -42,8 +60,17 @@ def repo(tmp_path: Path) -> Iterator[Path]:
         (origin / "src").mkdir()
         for index in range(50):
             (origin / "src" / f"f{index}.txt").write_text(f"file {index}\n")
+        script = origin / "src" / "run.sh"
+        script.write_text("#!/bin/sh\necho ok\n")
+        os.chmod(script, 0o755)
+        os.symlink("f0.txt", origin / "src" / "link.txt")
         (origin / ".gitignore").write_text("node_modules/\n")
-        source.index.add([".gitignore", *(f"src/f{i}.txt" for i in range(50))])
+        source.index.add([
+            ".gitignore",
+            "src/run.sh",
+            "src/link.txt",
+            *(f"src/f{i}.txt" for i in range(50)),
+        ])
         source.index.commit("initial")
     root = tmp_path / "repo"
     Repo.clone_from(str(origin), str(root)).close()
@@ -79,7 +106,12 @@ def _create(repo: Path, name: str) -> PreparedWorktree:
     return prepared
 
 
-@macos
+def _fake_ficlone(dest_fd: int, src_fd: int) -> None:
+    data = os.pread(src_fd, os.fstat(src_fd).st_size, 0)
+    os.pwrite(dest_fd, data, 0)
+
+
+@native_cow
 def test_the_second_worktree_is_cloned_from_the_template_built_after_the_first(
     repo: Path,
 ) -> None:
@@ -90,11 +122,10 @@ def test_the_second_worktree_is_cloned_from_the_template_built_after_the_first(
     assert second.copy_on_write is CopyOnWriteOutcome.CLONED
     assert _git(second.root, "status", "--porcelain", "--untracked-files=all") == ""
     assert (second.root / "src" / "f7.txt").read_text() == "file 7\n"
-    # The template's ignored files are removed before anything clones them.
     assert not (second.root / "node_modules").exists()
 
 
-@macos
+@native_cow
 def test_a_cloned_worktree_sees_a_same_size_edit(repo: Path) -> None:
     _create(repo, "first")
     cloned = _create(repo, "second")
@@ -105,7 +136,7 @@ def test_a_cloned_worktree_sees_a_same_size_edit(repo: Path) -> None:
     assert _git(cloned.root, "status", "--porcelain") == "M src/f1.txt"
 
 
-@macos
+@native_cow
 def test_the_stat_setting_stays_in_the_cloned_worktree(repo: Path) -> None:
     _create(repo, "first")
     cloned = _create(repo, "second")
@@ -121,7 +152,7 @@ def test_the_stat_setting_stays_in_the_cloned_worktree(repo: Path) -> None:
     )
 
 
-@macos
+@native_cow
 def test_a_worktree_on_another_commit_gets_that_commit(repo: Path) -> None:
     _create(repo, "first")
     (repo / "src" / "f3.txt").write_text("changed on main\n")
@@ -137,7 +168,7 @@ def test_a_worktree_on_another_commit_gets_that_commit(repo: Path) -> None:
     assert _git(forked.root, "status", "--porcelain", "--untracked-files=all") == ""
 
 
-@macos
+@native_cow
 def test_an_untrusted_repository_is_not_cloned_or_changed(tmp_path: Path) -> None:
     root = tmp_path / "plain"
     with Repo.init(root, initial_branch="main") as plain:
@@ -158,7 +189,7 @@ def test_an_untrusted_repository_is_not_cloned_or_changed(tmp_path: Path) -> Non
     )
 
 
-@macos
+@native_cow
 def test_a_repository_with_core_worktree_set_keeps_its_config(repo: Path) -> None:
     _git(repo, "config", "core.worktree", str(repo))
 
@@ -188,14 +219,16 @@ def test_the_flag_off_creates_as_before(repo: Path) -> None:
     assert not _templates()
 
 
-@macos
 def test_a_volume_that_cannot_clone_leaves_the_repository_unchanged(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def no_clones(source: Path, destination: Path) -> None:
-        raise OSError(45, "Operation not supported", str(source))
+    backend = copy_on_write._backend()
+    if backend is not None:
 
-    monkeypatch.setattr(copy_on_write, "_clone", no_clones)
+        def no_clones(scratch: Path) -> None:
+            raise OSError(errno.EOPNOTSUPP, "Operation not supported", str(scratch))
+
+        monkeypatch.setattr(backend, "probe", no_clones)
 
     created = _create(repo, "wt")
 
@@ -204,7 +237,7 @@ def test_a_volume_that_cannot_clone_leaves_the_repository_unchanged(
     assert not _templates()
 
 
-@macos
+@native_cow
 def test_the_template_goes_with_the_last_worktree_of_its_repository(repo: Path) -> None:
     first = _create(repo, "first")
     second = _create(repo, "second")
@@ -214,7 +247,6 @@ def test_the_template_goes_with_the_last_worktree_of_its_repository(repo: Path) 
     for created in (first, second):
         managed = ManagedWorktree.at(created.root)
         assert managed is not None
-        # A session would have taken and released the worktree by now.
         managed.claim.finish_starting()
         release = managed.release()
         assert release.outcome is WorktreeReleaseOutcome.REMOVED
@@ -225,7 +257,7 @@ def test_the_template_goes_with_the_last_worktree_of_its_repository(repo: Path) 
     assert "templates" not in _git(repo, "worktree", "list")
 
 
-@macos
+@native_cow
 def test_concurrent_creations_all_see_that_the_volume_clones() -> None:
     results: list[bool] = []
     start = threading.Barrier(16)
@@ -244,14 +276,13 @@ def test_concurrent_creations_all_see_that_the_volume_clones() -> None:
     assert not any(templates_root().iterdir())
 
 
-@macos
+@native_cow
 def test_a_template_evicted_by_a_process_that_died_is_deleted_by_the_next_sweep(
     repo: Path,
 ) -> None:
     _create(repo, "first")
     _create(repo, "second")
 
-    # Eviction moved the template aside, then the process died before the sweep.
     evict_unused(set())
     assert not _templates()
     assert any(WorktreeClaim.trash_root().iterdir())
@@ -261,7 +292,7 @@ def test_a_template_evicted_by_a_process_that_died_is_deleted_by_the_next_sweep(
     assert not any(WorktreeClaim.trash_root().iterdir())
 
 
-@macos
+@native_cow
 def test_an_error_while_checking_eligibility_falls_back_to_a_normal_checkout(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -277,7 +308,7 @@ def test_an_error_while_checking_eligibility_falls_back_to_a_normal_checkout(
     assert (created.root / "src" / "f1.txt").read_text() == "file 1\n"
 
 
-@macos
+@native_cow
 def test_eviction_keeps_the_lock_a_waiting_refresh_holds(repo: Path) -> None:
     """A refresh blocked on the lock rebuilds the template after eviction
     returns. Eviction finds templates through their lock files, so deleting the
@@ -291,3 +322,275 @@ def test_eviction_keeps_the_lock_a_waiting_refresh_holds(repo: Path) -> None:
 
     assert lock.is_file()
     assert not _templates()
+
+
+@linux_only
+def test_linux_reflink_clones_tree_preserving_mode_symlinks_and_mtime(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_linux, "_ioctl_ficlone", _fake_ficlone)
+    monkeypatch.setattr(_linux, "_filesystem_magic", lambda _p: 0x58465342)
+
+    first = _create(repo, "first")
+    second = _create(repo, "second")
+
+    assert first.copy_on_write is CopyOnWriteOutcome.TEMPLATE_PENDING
+    assert second.copy_on_write is CopyOnWriteOutcome.CLONED
+    assert _git(second.root, "status", "--porcelain", "--untracked-files=all") == ""
+    assert (second.root / "src" / "f7.txt").read_text() == "file 7\n"
+    assert stat.S_IMODE((second.root / "src" / "run.sh").lstat().st_mode) == 0o755
+    assert os.readlink(second.root / "src" / "link.txt") == "f0.txt"
+
+    template = templates_root() / second.root.parent.name
+    assert (second.root / "src" / "f7.txt").lstat().st_mtime_ns == (
+        template / "src" / "f7.txt"
+    ).lstat().st_mtime_ns
+
+    (second.root / "src" / "f1.txt").write_text("file 2\n")
+    assert _git(second.root, "status", "--porcelain") == "M src/f1.txt"
+
+
+@linux_only
+def test_linux_reflink_fork_onto_newer_commit(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_linux, "_ioctl_ficlone", _fake_ficlone)
+    monkeypatch.setattr(_linux, "_filesystem_magic", lambda _p: 0x58465342)
+
+    _create(repo, "first")
+    (repo / "src" / "f3.txt").write_text("changed on main\n")
+    _git(repo, "-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qam", "next")
+    head = _git(repo, "rev-parse", "HEAD")
+
+    with WorktreeRepository.open(repo, copy_on_write=True) as repository:
+        forked = repository.prepare_fork(suggested_name="fork")
+
+    assert forked.copy_on_write is CopyOnWriteOutcome.CLONED
+    assert _git(forked.root, "rev-parse", "HEAD") == head
+    assert (forked.root / "src" / "f3.txt").read_text() == "changed on main\n"
+    assert _git(forked.root, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+@linux_only
+def test_linux_btrfs_subvolume_snapshot_replaces_target_and_keeps_git_pointer(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subvol_inodes: set[int] = set()
+    destroyed: list[Path] = []
+
+    def create_subvol(path: Path) -> None:
+        path.mkdir()
+        subvol_inodes.add(path.lstat().st_ino)
+
+    def create_snap(source: Path, destination: Path) -> None:
+        assert source.lstat().st_ino in subvol_inodes
+        shutil.copytree(source, destination, symlinks=True)
+        subvol_inodes.add(destination.lstat().st_ino)
+
+    def is_subvol(path: Path) -> bool:
+        try:
+            return path.lstat().st_ino in subvol_inodes
+        except OSError:
+            return False
+
+    def destroy_subvol(path: Path) -> bool:
+        ino = path.lstat().st_ino
+        if ino not in subvol_inodes:
+            return False
+        shutil.rmtree(path)
+        subvol_inodes.discard(ino)
+        destroyed.append(path)
+        return True
+
+    monkeypatch.setattr(_linux, "_ioctl_ficlone", _fake_ficlone)
+    monkeypatch.setattr(
+        _linux, "_filesystem_magic", lambda _p: _linux._BTRFS_SUPER_MAGIC
+    )
+    monkeypatch.setattr(_linux, "_btrfs_create_subvolume", create_subvol)
+    monkeypatch.setattr(_linux, "_btrfs_create_snapshot", create_snap)
+    monkeypatch.setattr(_linux, "_is_btrfs_subvolume", is_subvol)
+    monkeypatch.setattr(_linux, "_btrfs_destroy_subvolume", destroy_subvol)
+
+    first = _create(repo, "first")
+    second = _create(repo, "second")
+
+    assert first.copy_on_write is CopyOnWriteOutcome.TEMPLATE_PENDING
+    assert second.copy_on_write is CopyOnWriteOutcome.CLONED
+    assert second.root.lstat().st_ino in subvol_inodes
+    assert _git(second.root, "status", "--porcelain", "--untracked-files=all") == ""
+    assert (second.root / "src" / "f7.txt").read_text() == "file 7\n"
+
+    template = templates_root() / second.root.parent.name
+    assert (second.root / ".git").read_text() != (template / ".git").read_text()
+
+    managed = ManagedWorktree.at(second.root)
+    assert managed is not None
+    managed.claim.finish_starting()
+    release = managed.release()
+    assert release.outcome is WorktreeReleaseOutcome.REMOVED
+    ManagedWorktree.empty_trash()
+    assert not second.root.exists()
+    assert any(path.parent == WorktreeClaim.trash_root() for path in destroyed)
+
+
+@linux_only
+def test_linux_btrfs_snapshot_falls_back_to_reflink_when_subvol_probe_fails(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_subvol(_path: Path) -> None:
+        raise OSError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(_linux, "_ioctl_ficlone", _fake_ficlone)
+    monkeypatch.setattr(
+        _linux, "_filesystem_magic", lambda _p: _linux._BTRFS_SUPER_MAGIC
+    )
+    monkeypatch.setattr(_linux, "_btrfs_create_subvolume", fail_subvol)
+
+    assert copy_on_write._detect_strategy() is _linux._REFLINK
+
+    first = _create(repo, "first")
+    second = _create(repo, "second")
+
+    assert first.copy_on_write is CopyOnWriteOutcome.TEMPLATE_PENDING
+    assert second.copy_on_write is CopyOnWriteOutcome.CLONED
+    assert _git(second.root, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+@linux_only
+def test_linux_btrfs_snapshot_failure_restores_target_and_falls_back(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subvolumes: set[Path] = set()
+
+    def create_subvol(path: Path) -> None:
+        path.mkdir()
+        subvolumes.add(path.resolve())
+
+    def fail_snap_after_probe(source: Path, destination: Path) -> None:
+        if ".probe-" in str(destination):
+            shutil.copytree(source, destination, symlinks=True)
+            subvolumes.add(destination.resolve())
+            return
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    def is_subvol(path: Path) -> bool:
+        return path.resolve() in subvolumes
+
+    def destroy_subvol(path: Path) -> bool:
+        resolved = path.resolve()
+        if resolved not in subvolumes:
+            return False
+        shutil.rmtree(path)
+        subvolumes.discard(resolved)
+        return True
+
+    monkeypatch.setattr(_linux, "_ioctl_ficlone", _fake_ficlone)
+    monkeypatch.setattr(
+        _linux, "_filesystem_magic", lambda _p: _linux._BTRFS_SUPER_MAGIC
+    )
+    monkeypatch.setattr(_linux, "_btrfs_create_subvolume", create_subvol)
+    monkeypatch.setattr(_linux, "_btrfs_create_snapshot", fail_snap_after_probe)
+    monkeypatch.setattr(_linux, "_is_btrfs_subvolume", is_subvol)
+    monkeypatch.setattr(_linux, "_btrfs_destroy_subvolume", destroy_subvol)
+
+    _create(repo, "first")
+    second = _create(repo, "second")
+
+    assert second.copy_on_write is CopyOnWriteOutcome.FAILED
+    assert _git(second.root, "status", "--porcelain", "--untracked-files=all") == ""
+    assert (second.root / "src" / "f7.txt").read_text() == "file 7\n"
+
+
+@linux_only
+def test_linux_reflink_clears_partial_cp_leftovers_before_python_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    template = tmp_path / "template"
+    target = tmp_path / "target"
+    (template / "ro" / "nested").mkdir(parents=True)
+    (template / "ro" / "nested" / "a.txt").write_text("hello\n")
+    (template / ".git").write_text("gitdir: /template\n")
+    target.mkdir()
+    (target / ".git").write_text("gitdir: /target\n")
+
+    def partial_cp(src: Path, dst: Path) -> bool:
+        del src
+        (dst / "ro" / "nested").mkdir(parents=True)
+        (dst / "ro" / "nested" / "stale.txt").write_text("stale\n")
+        os.chmod(dst / "ro" / "nested", 0o555)
+        os.chmod(dst / "ro", 0o555)
+        return False
+
+    monkeypatch.setattr(_linux, "_clone_tree_cp", partial_cp)
+    monkeypatch.setattr(_linux, "_ioctl_ficlone", _fake_ficlone)
+
+    _linux._clone_tree(template, target)
+
+    assert (target / ".git").read_text() == "gitdir: /target\n"
+    assert (target / "ro" / "nested" / "a.txt").read_text() == "hello\n"
+    assert not (target / "ro" / "nested" / "stale.txt").exists()
+
+
+@linux_only
+def test_linux_index_clone_falls_back_to_copy_when_repo_fs_lacks_ficlone(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_clone_file = _linux._clone_file
+
+    def clone_file_except_index(source: Path, destination: Path) -> None:
+        if source.name == "index":
+            raise OSError(errno.EOPNOTSUPP, "Operation not supported", str(source))
+        real_clone_file(source, destination)
+
+    monkeypatch.setattr(_linux, "_ioctl_ficlone", _fake_ficlone)
+    monkeypatch.setattr(_linux, "_clone_file", clone_file_except_index)
+    monkeypatch.setattr(_linux, "_filesystem_magic", lambda _p: 0x58465342)
+
+    first = _create(repo, "first")
+    second = _create(repo, "second")
+
+    assert first.copy_on_write is CopyOnWriteOutcome.TEMPLATE_PENDING
+    assert second.copy_on_write is CopyOnWriteOutcome.CLONED
+    assert _git(second.root, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+@linux_only
+def test_linux_btrfs_probe_cleanup_error_still_falls_back_to_reflink(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created_subvols: list[Path] = []
+
+    def create_subvol(path: Path) -> None:
+        path.mkdir()
+        created_subvols.append(path)
+
+    def create_snap(source: Path, destination: Path) -> None:
+        del source
+        destination.mkdir()
+        created_subvols.append(destination)
+
+    def fail_remove(path: Path) -> None:
+        raise OSError(errno.EPERM, "Operation not permitted", str(path))
+
+    real_rmtree = shutil.rmtree
+
+    def rmtree_refuses_subvols(
+        path: Path | str, *args: object, **kwargs: object
+    ) -> None:
+        p = Path(path)
+        if any(subvol == p or subvol.is_relative_to(p) for subvol in created_subvols):
+            if kwargs.get("ignore_errors"):
+                return
+            raise OSError(errno.EPERM, "Operation not permitted", str(p))
+        real_rmtree(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(_linux, "_ioctl_ficlone", _fake_ficlone)
+    monkeypatch.setattr(
+        _linux, "_filesystem_magic", lambda _p: _linux._BTRFS_SUPER_MAGIC
+    )
+    monkeypatch.setattr(_linux, "_btrfs_create_subvolume", create_subvol)
+    monkeypatch.setattr(_linux, "_btrfs_create_snapshot", create_snap)
+    monkeypatch.setattr(_linux, "remove_tree", fail_remove)
+    monkeypatch.setattr(shutil, "rmtree", rmtree_refuses_subvols)
+
+    assert copy_on_write._detect_strategy() is _linux._REFLINK

@@ -8,6 +8,7 @@ use vibe_rs::server::PublicSessionState;
 use vibe_rs::sessions_page::actions::{self, Event};
 use vibe_rs::sessions_page::{keys, leases};
 
+use crate::common::entries::assistant;
 use crate::feedback_support::{errors, notice, warnings};
 use crate::support::{stub, with_page};
 
@@ -155,12 +156,7 @@ fn state() -> PublicSessionState {
     serde_json::from_value(json!({
         "eventId": 1,
         "session": {"id": "busy", "cwd": "/work/other"},
-        "history": [{
-            "id": "m1",
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "text", "text": "Saved work"}],
-        }],
+        "history": [assistant("m1", "Saved work").json()],
     }))
     .unwrap()
 }
@@ -203,7 +199,7 @@ async fn a_switch_answered_after_its_cancel_puts_the_conversation_back() {
     let trusted = vibe_rs::trust_gate::Outcome::Trusted;
     actions::after_trust_open(&mut app, &stub(), "busy".into(), 0, trusted);
     assert!(vibe_rs::sessions_page::switching(&app));
-    vibe_rs::sessions_page::close(&mut app);
+    vibe_rs::sessions_page::close(&mut app, &stub());
     actions::apply_event(&mut app, &stub(), Event::Opened(0, Ok(Box::new(state()))));
     assert!(!vibe_rs::sessions_page::switching(&app));
     assert!(!app.view.command_loading);

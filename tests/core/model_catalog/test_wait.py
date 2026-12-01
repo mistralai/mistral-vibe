@@ -11,7 +11,7 @@ from vibe.core.config.layers.model_catalog import apply_model_catalog
 from vibe.core.config.vibe_schema import DEFAULT_ACTIVE_MODEL_CONFIG
 from vibe.core.model_catalog import parse_model_catalog_response
 import vibe.core.model_catalog.wait as wait_module
-from vibe.core.model_catalog.wait import model_catalog_wait, model_catalog_wait_needed
+from vibe.core.model_catalog.wait import model_catalog_fetch, model_catalog_wait_needed
 import vibe.core.platform_auth._mistral as platform_mistral
 
 
@@ -60,16 +60,15 @@ async def test_a_fetch_slower_than_the_cap_is_given_up_on(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(wait_module, "MODEL_CATALOG_WAIT_CAP_SECONDS", 0.01)
-    task = asyncio.create_task(asyncio.sleep(3600))
-    wait = model_catalog_wait(task)
+    fetch = model_catalog_fetch(asyncio.sleep(3600), holds_start=True)
 
-    await wait.wait()
+    await fetch.wait()
 
-    assert not task.done()
-    assert wait.done is True
-    task.cancel()
+    assert not fetch.task.done()
+    assert fetch.waiting is False
+    fetch.cancel()
     with contextlib.suppress(asyncio.CancelledError):
-        await task
+        await fetch.task
 
 
 @pytest.mark.asyncio

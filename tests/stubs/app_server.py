@@ -21,12 +21,15 @@ from vibe.app_server.protocol import (
     ClientCapabilities,
     ClientInfo,
     Notification,
+    SessionBotApprovalParams,
     SessionPeerArchiveParams,
     SessionPeerArchiveResponse,
     SessionPeerListParams,
     SessionPeerListResponse,
     SessionPeerMarkSeenParams,
     SessionPeerMarkSeenResponse,
+    SessionPeerPinParams,
+    SessionPeerPinResponse,
     SessionPeerReadParams,
     SessionPeerReadResponse,
     SessionPeerRenameParams,
@@ -35,6 +38,7 @@ from vibe.app_server.protocol import (
     SessionPeerRestoreResponse,
     SessionPeerSendParams,
     SessionPeerSendResponse,
+    SessionPeerWaitingParams,
     SessionSpawnParams,
     SessionSpawnResponse,
 )
@@ -91,6 +95,12 @@ class FakeSessionBackendServices:
     ) -> SessionPeerSendResponse:
         raise SessionPeerError("This client cannot reach other sessions")
 
+    async def report_bot_approval(self, params: SessionBotApprovalParams) -> None:
+        return None
+
+    async def tell_peer_session_waiting(self, params: SessionPeerWaitingParams) -> None:
+        raise SessionPeerError("This client cannot reach other sessions")
+
     async def archive_peer_sessions(
         self, params: SessionPeerArchiveParams
     ) -> SessionPeerArchiveResponse:
@@ -109,6 +119,11 @@ class FakeSessionBackendServices:
     async def mark_peer_sessions_seen(
         self, params: SessionPeerMarkSeenParams
     ) -> SessionPeerMarkSeenResponse:
+        raise SessionPeerError("This client cannot reach other sessions")
+
+    async def pin_peer_sessions(
+        self, params: SessionPeerPinParams
+    ) -> SessionPeerPinResponse:
         raise SessionPeerError("This client cannot reach other sessions")
 
 

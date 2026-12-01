@@ -35,7 +35,7 @@ fn file_detection_uses_only_text_before_the_caret() {
     ] {
         let app = composer(before, after);
         assert_eq!(
-            completion_manager::active_is_file(&app),
+            completion_manager::active_is_at_mention(&app),
             expected,
             "{before}|{after}"
         );

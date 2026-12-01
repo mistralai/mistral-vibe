@@ -37,6 +37,7 @@ _GENERIC_WIRES: dict[str, WireFormat] = {
     "openai-responses": WireFormat.OPENAI_RESPONSES,
     "anthropic": WireFormat.ANTHROPIC,
     "vertex-anthropic": WireFormat.ANTHROPIC,
+    "bedrock-anthropic": WireFormat.ANTHROPIC,
 }
 
 

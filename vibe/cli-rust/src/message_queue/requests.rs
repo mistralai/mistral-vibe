@@ -5,23 +5,20 @@ use std::sync::Arc;
 use serde_json::json;
 
 use super::prompt::{entry, prepare, request};
-use super::{drop_item, merge_edit_images, replacement, QueueEvent, QueueItem};
+use super::{drop_item, merge_edit_images, replacement, Prompt, QueueEvent, QueueItem};
 use crate::app::{App, Status};
 use crate::commands::submission::new_message_id;
-use crate::server::{method, Client, ImageAttachment, TurnEnqueueParams, TurnQueueRemoveParams};
+use crate::display_content;
+use crate::server::{method, Client, TurnEnqueueParams, TurnQueueRemoveParams};
 use crate::transcript::local;
 
 /// Mount a prompt as queued, then let the server decide when it becomes a turn.
-pub fn enqueue_prompt(app: &mut App, client: &Arc<Client>, text: String) {
-    enqueue_prompt_with_images(app, client, text, Vec::new());
-}
-
-pub(super) fn enqueue_prompt_with_images(
-    app: &mut App,
-    client: &Arc<Client>,
-    text: String,
-    images: Vec<ImageAttachment>,
-) {
+pub fn enqueue_prompt(app: &mut App, client: &Arc<Client>, prompt: impl Into<Prompt>) {
+    let Prompt {
+        text,
+        images,
+        plugins,
+    } = prompt.into();
     let images = app.chat_input.pasted_images.attach(&text, images);
     let message_id = new_message_id();
     // Idle with nothing queued: the server promotes this prompt straight away.
@@ -41,7 +38,8 @@ pub(super) fn enqueue_prompt_with_images(
             !optimistic,
         );
     }
-    if let Some(display) = app.chat_input.collapsed_pastes.display(&text) {
+    if let Some(display) = display_content::build(&app.chat_input.collapsed_pastes, &text, &plugins)
+    {
         app.view.transcript.patch_local(&message_id, |entry| {
             entry["userDisplayContent"] = display;
         });
@@ -63,8 +61,11 @@ pub(super) fn enqueue_prompt_with_images(
         queue_item_id,
         message_id: message_id.clone(),
         server_message_id: server_message_id.clone(),
-        text: text.clone(),
-        images,
+        prompt: Prompt {
+            text: text.clone(),
+            images,
+            plugins,
+        },
         mentions: None,
         // Unsent until the enqueue or replace containing this content lands.
         sent: false,
@@ -87,10 +88,26 @@ pub fn flush_pending(app: &mut App, client: &Arc<Client>) {
         .items
         .iter()
         .filter(|item| !item.sent && item.message_id == item.server_message_id)
-        .map(|item| (item.message_id.clone(), item.text.clone()))
+        .map(|item| (item.message_id.clone(), item.prompt.text.clone()))
         .collect();
     for (message_id, text) in unsent {
         send(app, client, message_id, text);
+    }
+}
+
+/// Take the prompts no session has seen yet, so a session switch can carry them over.
+pub fn take_held(app: &mut App) -> Vec<QueueItem> {
+    let (held, kept) = std::mem::take(&mut app.queue.items)
+        .into_iter()
+        .partition(|item| !item.ever_sent);
+    app.queue.items = kept;
+    held
+}
+
+/// Enqueue prompts taken by `take_held` on the current session.
+pub fn requeue(app: &mut App, client: &Arc<Client>, held: Vec<QueueItem>) {
+    for item in held {
+        enqueue_prompt(app, client, item.prompt);
     }
 }
 
@@ -185,11 +202,12 @@ fn send(app: &mut App, client: &Arc<Client>, message_id: String, text: String) {
         return;
     }
     app.session.incomplete_stream_retries = 0;
-    let existing_images = if let Some(index) = app.queue.position(&message_id) {
+    let (existing_images, plugins) = if let Some(index) = app.queue.position(&message_id) {
         app.queue.items[index].mark_sent();
-        app.queue.items[index].images.clone()
+        let prompt = &app.queue.items[index].prompt;
+        (prompt.images.clone(), prompt.plugins.clone())
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     if matches!(app.session.status, Status::Ready) && !app.compacting {
         app.set_status(Status::Generating {
@@ -207,7 +225,13 @@ fn send(app: &mut App, client: &Arc<Client>, message_id: String, text: String) {
                 let params = TurnEnqueueParams {
                     idempotency_key: message_id.clone(),
                     session_id: session_id.clone(),
-                    entries: vec![entry(message_id.clone(), &prepared, &text, &pastes)],
+                    entries: vec![entry(
+                        message_id.clone(),
+                        &prepared,
+                        &text,
+                        &pastes,
+                        &plugins,
+                    )],
                 };
                 match serde_json::to_value(params) {
                     Ok(value) => match client.request(method::TURN_ENQUEUE, value).await {

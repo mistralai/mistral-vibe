@@ -27,6 +27,8 @@ class Measured:
     complete: bool = True
     # No file counted its allocated size for want of a private one.
     private: bool = True
+    # A file with several hard links: it may count in another folder instead.
+    hard_links: bool = False
 
     def add(self, other: Measured) -> None:
         self.bytes += other.bytes
@@ -34,6 +36,7 @@ class Measured:
         self.newest_mtime_ms = max(self.newest_mtime_ms, other.newest_mtime_ms)
         self.complete = self.complete and other.complete
         self.private = self.private and other.private
+        self.hard_links = self.hard_links or other.hard_links
 
 
 @dataclass(slots=True)
@@ -153,6 +156,7 @@ def measure_file(path: Path, seen: SeenFiles) -> Measured:
         result.skipped += 1
         return result
     result.newest_mtime_ms = int(stat.st_mtime * 1000)
+    result.hard_links = stat.st_nlink > 1
     if stat.st_nlink > 1 and stat.st_ino and not seen.first(stat.st_dev, stat.st_ino):
         return result
     result.private = False

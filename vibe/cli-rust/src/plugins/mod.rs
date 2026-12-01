@@ -15,7 +15,7 @@ use crate::commands::submission::new_message_id;
 use crate::option_list::{OptionList, SingleAction};
 use crate::search_field::{self, Press, Search};
 use crate::selection::RegionId;
-use crate::server::{Client, PluginCatalogState};
+use crate::server::{Client, PluginCatalogEntry, PluginCatalogState};
 use crate::transcript::local;
 use rows::Row;
 
@@ -44,6 +44,8 @@ pub struct State {
     pub list_area: Rect,
     /// A reload is in flight; further ones are dropped so diffs never interleave.
     pub reloading: bool,
+    /// Reloads answered so far: the `@` popup reads the plugins again after one.
+    pub reloads: u64,
 }
 
 impl State {
@@ -66,6 +68,20 @@ pub fn show(app: &mut App, client: &Arc<Client>) {
     request::spawn(app, client, |client, session_id| async move {
         Event::Read(request::read(&client, &session_id).await)
     });
+}
+
+/// The plugins a mention reaches, as the server says; none from a backend
+/// without plugins, `Err` when the read failed.
+pub async fn mentionable(
+    client: &Client,
+    session_id: &str,
+) -> Result<Vec<PluginCatalogEntry>, String> {
+    let catalog = request::read(client, session_id).await?;
+    let plugins = catalog.map(|catalog| catalog.plugins).unwrap_or_default();
+    Ok(plugins
+        .into_iter()
+        .filter(|entry| entry.mentionable)
+        .collect())
 }
 
 /// `/reload-plugins` and the browser's `r`: re-pin, then report what moved; one at a time.
@@ -94,6 +110,7 @@ pub fn apply_event(app: &mut App, event: Event) {
         }
         Event::Reloaded(result) => {
             app.plugins.reloading = false;
+            app.plugins.reloads = app.plugins.reloads.wrapping_add(1);
             match result {
                 Ok(None) => add_status(app, NO_PLUGIN_BACKEND),
                 Ok(Some((changes, catalog))) => {
@@ -125,6 +142,7 @@ fn open(app: &mut App, catalog: PluginCatalogState) {
 fn fresh(app: &App) -> State {
     State {
         reloading: app.plugins.reloading,
+        reloads: app.plugins.reloads,
         ..State::default()
     }
 }

@@ -13,12 +13,14 @@ the relative density between categories matters.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import json
 import os
 from pathlib import Path
 import threading
+import weakref
 
 from mistralai_vibe_local_harness.protocol import (
     RustAssistantMessage,
@@ -48,6 +50,8 @@ _SAVED_SIZES_FILENAME = "context-breakdown.json"
 _CHILD_TURN_SEPARATOR = ":turn:"
 # The Core's model-facing name for the Runtime's skill loader.
 _SKILL_TOOL = "skill"
+# Within the SIGTERM deadline the app server's close runs under.
+_FLUSH_TIMEOUT_S = 2.0
 _CATEGORY_ORDER = (
     ContextCategoryId.SYSTEM,
     ContextCategoryId.TOOLS,
@@ -76,8 +80,16 @@ class ModelRequestLog:
     The root and its subagents share one sink, which the Runtime may call off
     the event loop. A child's calls are keyed by the child session ID, the
     root's by the session the adapter bound. Only sizes are kept, never the
-    payload. Each recording is also written next to the session's store, so a
+    payload. Each recording is also saved next to the session's store, so a
     reopened session still has the split of the call its saved usage measured.
+
+    Saving never blocks the caller: on the event loop it runs in the loop's
+    default executor, elsewhere in the calling thread. Per session, saves land
+    in order and the newest wins; recordings made while one is being written
+    collapse into the newest. A save still queued when the process exits lands
+    only if the default executor is shut down first, which ``asyncio.run``
+    does, or if :meth:`flush` ran: a session's close calls it, as the app
+    server's SIGTERM path ends with ``os._exit``.
     """
 
     def __init__(self) -> None:
@@ -85,6 +97,13 @@ class ModelRequestLog:
         self._latest: dict[str, PayloadSizes] = {}
         self._root_session_id: str | None = None
         self._sessions_dir: Path | None = None
+        self._tool_sizes: dict[
+            tuple[int, ...], tuple[tuple[weakref.ref[RustToolDefinition], ...], int]
+        ] = {}
+        self._unsaved: dict[str, PayloadSizes] = {}
+        self._saving: set[str] = set()
+        # The savers this log runs in its event loop's default executor.
+        self._saves: set[asyncio.Future[None]] = set()
 
     def bind(self, root_session_id: str, sessions_dir: Path | None) -> None:
         """Key the root's calls by ``root_session_id``; persist under
@@ -95,16 +114,85 @@ class ModelRequestLog:
             self._sessions_dir = sessions_dir
 
     def record(self, request: ModelRequest) -> None:
-        sizes = payload_sizes(request.messages, request.tools)
         child, separator, _ = request.turn_id.rpartition(_CHILD_TURN_SEPARATOR)
         with self._lock:
             session_id = child if separator else self._root_session_id
             if session_id is None:
                 return
+        sizes = replace(
+            message_sizes(request.messages), tools=self._tool_size(request.tools)
+        )
+        with self._lock:
             self._latest[session_id] = sizes
             sessions_dir = self._sessions_dir
-        if sessions_dir is not None:
-            _write_sizes(sessions_dir / session_id, sizes)
+            if sessions_dir is None:
+                return
+            self._unsaved[session_id] = sizes
+            if session_id in self._saving:
+                return
+            self._saving.add(session_id)
+        self._start_saving(session_id, sessions_dir / session_id)
+
+    def _tool_size(self, tools: tuple[RustToolDefinition, ...]) -> int:
+        # Weak references: a remembered catalogue keeps no tool alive, and one
+        # that died cannot match a new catalogue reusing its ids. A dead
+        # catalogue is dropped when a new one is remembered.
+        key = tuple(map(id, tools))
+        with self._lock:
+            measured = self._tool_sizes.get(key)
+            if measured is not None and _alive_as(measured[0], tools):
+                return measured[1]
+        size = tool_characters(tools)
+        with self._lock:
+            self._tool_sizes = {
+                kept: entry
+                for kept, entry in self._tool_sizes.items()
+                if all(ref() is not None for ref in entry[0])
+            }
+            self._tool_sizes[key] = (tuple(map(weakref.ref, tools)), size)
+        return size
+
+    def _start_saving(self, session_id: str, session_dir: Path) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._save_unsaved(session_id, session_dir)
+            return
+        # Submitted now rather than from a task, so a cancel cannot drop it.
+        save = loop.run_in_executor(None, self._save_unsaved, session_id, session_dir)
+        self._saves.add(save)
+        save.add_done_callback(self._saves.discard)
+
+    def _save_unsaved(self, session_id: str, session_dir: Path) -> None:
+        # One saver per session at a time writes the newest sizes until none
+        # are left, so an older split never lands after a newer one.
+        while True:
+            with self._lock:
+                sizes = self._unsaved.pop(session_id, None)
+                if sizes is None:
+                    self._saving.discard(session_id)
+                    return
+            try:
+                _write_sizes(session_dir, sizes)
+            except Exception:
+                # ``_write_sizes`` absorbs disk errors: anything else is a bug.
+                logger.warning("Could not save the context breakdown", exc_info=True)
+
+    async def flush(self, timeout_s: float = _FLUSH_TIMEOUT_S) -> None:
+        """Wait until every split recorded on the event loop is saved.
+
+        Every unsaved split already has a saver running or queued: writing it
+        here instead could land it before an older one still being written.
+        Awaiting their futures holds no executor worker the savers need.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
+        while saves := set(self._saves):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                logger.warning("Context breakdown saves still running at close")
+                return
+            await asyncio.wait(saves, timeout=remaining)
 
     def latest(self, session_id: str) -> PayloadSizes | None:
         """The newest sizes this process recorded for ``session_id``."""
@@ -118,6 +206,12 @@ class ModelRequestLog:
         if sessions_dir is None:
             return None
         return _read_sizes(sessions_dir / session_id)
+
+
+def _alive_as(
+    refs: Sequence[weakref.ref[RustToolDefinition]], tools: Sequence[RustToolDefinition]
+) -> bool:
+    return all(ref() is tool for ref, tool in zip(refs, tools, strict=True))
 
 
 def _write_sizes(session_dir: Path, sizes: PayloadSizes) -> None:
@@ -155,6 +249,10 @@ def payload_sizes(
     the ``skill`` tool and the bodies a client inlined into a user message;
     everything else is the conversation, tool calls and results included.
     """
+    return replace(message_sizes(messages), tools=tool_characters(tools))
+
+
+def message_sizes(messages: Iterable[RustMessage]) -> PayloadSizes:
     system = skills = conversation = 0
     for message in messages:
         if isinstance(message, RustSystemMessage):
@@ -172,14 +270,15 @@ def payload_sizes(
             )
             skills += inlined
             conversation += _text_characters(message.content) - inlined
-    tool_characters = sum(
+    return PayloadSizes(system=system, skills=skills, conversation=conversation)
+
+
+def tool_characters(tools: Iterable[RustToolDefinition]) -> int:
+    return sum(
         len(tool.name)
         + len(tool.description)
         + len(json.dumps(tool.parameters, separators=(",", ":")))
         for tool in tools
-    )
-    return PayloadSizes(
-        system=system, tools=tool_characters, skills=skills, conversation=conversation
     )
 
 

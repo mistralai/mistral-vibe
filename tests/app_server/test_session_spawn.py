@@ -9,12 +9,9 @@ import pytest
 from vibe.app_server._host import HostRequestHandler
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._session_backend_port import SessionBackendHost
-from vibe.app_server._session_peers import SessionPeerError
+from vibe.app_server._session_hosts import NO_SESSION_HOSTS, SessionHosts
 from vibe.app_server._session_spawn import SessionSpawnError
 from vibe.app_server.protocol import (
-    SESSION_PEER_READ_METHOD,
-    SESSION_PEER_RENAME_METHOD,
-    SESSION_PEER_SEND_METHOD,
     SESSION_SPAWN_METHOD,
     ClientCapabilities,
     JsonRpcErrorResponse,
@@ -22,16 +19,13 @@ from vibe.app_server.protocol import (
     ProtocolError,
     ProtocolErrorCode,
     SessionMessageSender,
-    SessionPeerMarkSeenParams,
-    SessionPeerReadParams,
-    SessionPeerReadResponse,
-    SessionPeerRenameParams,
-    SessionPeerRenameResponse,
-    SessionPeerRestoreParams,
     SessionPeerSendParams,
+    SessionPeerSendResponse,
+    SessionPeerWaitingParams,
     SessionSpawnNewWorktree,
     SessionSpawnParams,
     SessionSpawnResponse,
+    SessionWaitingForUser,
 )
 from vibe.app_server.server import AppServer
 from vibe.app_server.transport import JsonRpcTransport, memory_transport_pair
@@ -54,7 +48,9 @@ def _attached_server(
     session_spawn: bool = True,
     session_peers: bool = False,
     session_peer_rename: bool = False,
+    session_peer_pin: bool = False,
     process_services: ProcessServices,
+    session_hosts: SessionHosts = NO_SESSION_HOSTS,
 ) -> tuple[AppServer, AsyncIterator[dict[str, Any]]]:
     client_transport, server_transport = memory_transport_pair()
     server = AppServer(
@@ -69,12 +65,14 @@ def _attached_server(
             experiments=process_services.experiments,
             model_catalog=process_services.model_catalog,
         ),
+        session_hosts=session_hosts,
     )
     # A session is attached and its client finished the handshake.
     server._client_capabilities = ClientCapabilities(
         session_spawn=session_spawn,
         session_peers=session_peers,
         session_peer_rename=session_peer_rename,
+        session_peer_pin=session_peer_pin,
     )
     server._connection_attached = True
     return server, _messages(client_transport)
@@ -249,270 +247,6 @@ async def test_an_answer_after_the_tool_gave_up_is_dropped(
     assert server._unanswered_client_requests == {}
 
 
-_SEND = SessionPeerSendParams(
-    target_session_id="other",
-    text="Rebase",
-    idempotency_key="k-1",
-    sender=SessionMessageSender(session_id="me"),
-)
-
-
-@pytest.mark.asyncio
-async def test_a_peer_read_asks_the_client_and_returns_its_answer(
-    process_services: ProcessServices,
-) -> None:
-    server, messages = _attached_server(
-        session_peers=True, process_services=process_services
-    )
-
-    reading = asyncio.create_task(
-        server.read_peer_session(
-            SessionPeerReadParams(
-                target_session_id="other", limit=5, max_message_chars=4000
-            )
-        )
-    )
-    request = await _next(messages)
-
-    assert request["method"] == SESSION_PEER_READ_METHOD
-    assert request["params"] == {
-        "targetSessionId": "other",
-        "limit": 5,
-        "includeToolCalls": False,
-        "maxMessageChars": 4000,
-    }
-    await server._handle_response(
-        JsonRpcSuccessResponse(
-            id=request["id"],
-            result={
-                "sessionId": "other",
-                "status": "waiting_for_user",
-                "statusDetail": "Approve bash",
-                "messages": [{"role": "assistant", "text": "May I run it?"}],
-            },
-        )
-    )
-    answer = await reading
-    assert isinstance(answer, SessionPeerReadResponse)
-    assert answer.status == "waiting_for_user"
-    assert server._client_requests == {}
-
-
-@pytest.mark.asyncio
-async def test_a_client_that_hosts_no_peers_is_never_asked(
-    process_services: ProcessServices,
-) -> None:
-    server, _ = _attached_server(session_peers=False, process_services=process_services)
-
-    with pytest.raises(SessionPeerError, match="cannot reach other sessions"):
-        await server.send_to_peer_session(_SEND)
-    assert server._client_requests == {}
-
-
-@pytest.mark.asyncio
-async def test_a_client_that_hosts_peers_but_not_restore_is_never_asked_to_restore(
-    process_services: ProcessServices,
-) -> None:
-    server, _ = _attached_server(session_peers=True, process_services=process_services)
-
-    with pytest.raises(SessionPeerError, match="cannot restore sessions"):
-        await server.restore_peer_sessions(
-            SessionPeerRestoreParams(session_ids=["other"])
-        )
-    assert server._client_requests == {}
-
-
-@pytest.mark.asyncio
-async def test_a_client_that_hosts_peers_but_not_mark_seen_is_never_asked_to_mark(
-    process_services: ProcessServices,
-) -> None:
-    server, _ = _attached_server(session_peers=True, process_services=process_services)
-
-    with pytest.raises(SessionPeerError, match="cannot mark sessions as seen"):
-        await server.mark_peer_sessions_seen(
-            SessionPeerMarkSeenParams(session_ids=["other"])
-        )
-    assert server._client_requests == {}
-
-
-@pytest.mark.asyncio
-async def test_a_peer_refusal_fails_the_request_not_the_connection(
-    process_services: ProcessServices,
-) -> None:
-    server, messages = _attached_server(
-        session_peers=True, process_services=process_services
-    )
-
-    sending = asyncio.create_task(server.send_to_peer_session(_SEND))
-    request = await _next(messages)
-    assert request["method"] == SESSION_PEER_SEND_METHOD
-    await server._handle_response(
-        JsonRpcErrorResponse(
-            id=request["id"],
-            error=ProtocolError(
-                code=ProtocolErrorCode.INVALID_PARAMS,
-                message="No session other in this project",
-            ),
-        )
-    )
-
-    with pytest.raises(SessionPeerError, match="No session other"):
-        await sending
-
-
-@pytest.mark.asyncio
-async def test_a_pending_send_fails_as_unknown_when_the_client_goes_away(
-    process_services: ProcessServices,
-) -> None:
-    server, messages = _attached_server(
-        session_peers=True, process_services=process_services
-    )
-
-    sending = asyncio.create_task(server.send_to_peer_session(_SEND))
-    await _next(messages)
-    server._abandon_client_requests("The client disconnected")
-
-    with pytest.raises(SessionPeerError, match="may or may not have been sent"):
-        await sending
-
-
-@pytest.mark.asyncio
-async def test_a_send_the_client_refused_past_its_deadline_is_reported_as_not_sent(
-    process_services: ProcessServices,
-) -> None:
-    server, messages = _attached_server(
-        session_peers=True, process_services=process_services
-    )
-
-    sending = asyncio.create_task(
-        server.send_to_peer_session(
-            _SEND.model_copy(update={"deliver_within_ms": 20_000})
-        )
-    )
-    request = await _next(messages)
-    assert request["params"]["deliverWithinMs"] == 20_000
-    await server._handle_response(
-        JsonRpcErrorResponse(
-            id=request["id"],
-            error=ProtocolError(
-                code=ProtocolErrorCode.CONFLICT,
-                message="Not delivered in time",
-                data={"reason": "not_delivered_in_time"},
-            ),
-        )
-    )
-
-    with pytest.raises(SessionPeerError, match="was not sent") as refused:
-        await sending
-    assert refused.value.reason == "not_delivered_in_time"
-    assert "may or may not" not in str(refused.value)
-
-
-_RENAME = SessionPeerRenameParams(session_id="other", title=" New title ")
-
-
-@pytest.mark.asyncio
-async def test_peer_rename_wire_contract_returns_the_authoritative_title(
-    process_services: ProcessServices,
-) -> None:
-    server, messages = _attached_server(
-        session_peers=True, session_peer_rename=True, process_services=process_services
-    )
-    renaming = asyncio.create_task(server.rename_peer_session(_RENAME))
-    request = await _next(messages)
-    assert request["method"] == SESSION_PEER_RENAME_METHOD
-    assert request["params"] == {"sessionId": "other", "title": "New title"}
-    await server._handle_response(
-        JsonRpcSuccessResponse(
-            id=request["id"],
-            result={
-                "sessionId": "other",
-                "title": "Authoritative title",
-                "url": "/code/other",
-            },
-        )
-    )
-    assert await renaming == SessionPeerRenameResponse(
-        session_id="other", title="Authoritative title", url="/code/other"
-    )
-    assert server._client_requests == {}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("peers", "rename", "error"),
-    [(True, False, "cannot rename"), (False, True, "cannot reach")],
-)
-async def test_peer_rename_requires_both_client_capabilities(
-    process_services: ProcessServices, peers: bool, rename: bool, error: str
-) -> None:
-    server, _ = _attached_server(
-        session_peers=peers,
-        session_peer_rename=rename,
-        process_services=process_services,
-    )
-    with pytest.raises(SessionPeerError, match=error):
-        await server.rename_peer_session(_RENAME)
-    assert server._client_requests == {}
-
-
-@pytest.mark.asyncio
-async def test_peer_rename_refusal_preserves_the_connection(
-    process_services: ProcessServices,
-) -> None:
-    server, messages = _attached_server(
-        session_peers=True, session_peer_rename=True, process_services=process_services
-    )
-    renaming = asyncio.create_task(server.rename_peer_session(_RENAME))
-    request = await _next(messages)
-    await server._handle_response(
-        JsonRpcErrorResponse(
-            id=request["id"],
-            error=ProtocolError(
-                code=ProtocolErrorCode.INVALID_PARAMS,
-                message="No session other in this project",
-            ),
-        )
-    )
-    with pytest.raises(SessionPeerError, match="No session other"):
-        await renaming
-    assert server._connection_attached and server._client_requests == {}
-
-
-@pytest.mark.asyncio
-async def test_a_pending_rename_has_unknown_outcome_on_disconnect(
-    process_services: ProcessServices,
-) -> None:
-    server, messages = _attached_server(
-        session_peers=True, session_peer_rename=True, process_services=process_services
-    )
-    renaming = asyncio.create_task(server.rename_peer_session(_RENAME))
-    await _next(messages)
-    server._abandon_client_requests("The client disconnected")
-    with pytest.raises(
-        SessionPeerError, match="before confirming; the rename may have been applied"
-    ):
-        await renaming
-    assert server._client_requests == {}
-
-
-@pytest.mark.asyncio
-async def test_a_malformed_rename_response_fails_only_the_request(
-    process_services: ProcessServices,
-) -> None:
-    server, messages = _attached_server(
-        session_peers=True, session_peer_rename=True, process_services=process_services
-    )
-    renaming = asyncio.create_task(server.rename_peer_session(_RENAME))
-    request = await _next(messages)
-    await server._handle_response(
-        JsonRpcSuccessResponse(id=request["id"], result={"sessionId": "other"})
-    )
-    with pytest.raises(SessionPeerError):
-        await renaming
-    assert server._connection_attached and server._client_requests == {}
-
-
 def test_old_clients_do_not_advertise_peer_rename() -> None:
     assert not ClientCapabilities.model_validate({
         "sessionPeers": True
@@ -521,3 +255,39 @@ def test_old_clients_do_not_advertise_peer_rename() -> None:
         "sessionPeers": True,
         "sessionPeerRename": True,
     }).session_peer_rename
+
+
+@pytest.mark.asyncio
+async def test_a_wait_reaches_a_peer_as_a_report_that_starts_a_turn_owing_nothing(
+    process_services: ProcessServices, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server, _ = _attached_server(session_peers=True, process_services=process_services)
+    sent: list[SessionPeerSendParams] = []
+
+    async def send(params: SessionPeerSendParams) -> SessionPeerSendResponse:
+        sent.append(params)
+        return SessionPeerSendResponse(
+            session_id=params.target_session_id, queued=False
+        )
+
+    monkeypatch.setattr(server, "send_to_peer_session", send)
+
+    await server.tell_peer_session_waiting(
+        SessionPeerWaitingParams(
+            target_session_id="other",
+            sender=SessionMessageSender(session_id="me"),
+            turn_id="turn-1",
+            waiting=SessionWaitingForUser(kind="question", summary="Which base?"),
+            hops=2,
+            idempotency_key="k-1",
+        )
+    )
+
+    [params] = sent
+    assert (params.target_session_id, params.delivery, params.report) == (
+        "other",
+        "start_turn",
+        True,
+    )
+    assert params.hops == 2 and params.idempotency_key == "k-1"
+    assert "Which base?" in params.text and "question" in params.text

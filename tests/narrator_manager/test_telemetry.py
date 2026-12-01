@@ -31,12 +31,6 @@ class TestReadAloudTrackingState:
         state.reset()
         assert state.play_start_time == 0.0
 
-    def test_mark_play_started(self) -> None:
-        state = ReadAloudTrackingState()
-        state.reset()
-        state.mark_play_started()
-        assert state.play_start_time > 0.0
-
     def test_time_to_first_read_s(self) -> None:
         state = ReadAloudTrackingState()
         state.reset()

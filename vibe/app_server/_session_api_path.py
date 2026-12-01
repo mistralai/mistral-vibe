@@ -18,13 +18,17 @@ from dataclasses import dataclass
 import logging
 from typing import TYPE_CHECKING, Any, cast
 
-from pydantic import TypeAdapter
+from pydantic import JsonValue, TypeAdapter
 
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+    CallbackOpenedEvent,
+    CallbackResolvedEvent,
+    ClientToolCallback,
     HistoryEntry,
     Page,
     PageRequest as ApiPageRequest,
     ToolResultHistoryEntry,
+    TreeCallback,
     TurnState,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
@@ -42,6 +46,7 @@ from mistralai_vibe_local_harness.session_api.app_server.session.procedures impo
     SessionTurnsListResponse as ApiTurnsListResponse,
 )
 from mistralai_vibe_local_harness.session_protocol import (
+    JsonObject,
     PublicSessionState as HarnessPublicSessionState,
     PublicTurn as HarnessPublicTurn,
     SessionReadParams as HarnessSessionReadParams,
@@ -52,20 +57,31 @@ from mistralai_vibe_local_harness.vibe._session_api_extensions import (
     NOTICE,
     SUBAGENT_REGISTERED,
     TOOL_CLASSIFICATION,
+    StreamBatch,
     VibeExtensionEvent,
     VibeSessionReadResponse,
 )
+from vibe.app_server._approval_prompts import APPROVAL_SHOWN, ApprovalPrompts
 from vibe.app_server._harness_errors import harness_call
+from vibe.app_server._provided_tools import USER_QUESTION
 from vibe.app_server._session_api_commands import SessionApiCommands
 from vibe.app_server._session_api_follower import SessionApiFeed
-from vibe.app_server._session_api_projection import ApiHistoryProjection
+from vibe.app_server._session_api_projection import (
+    ApiHistoryProjection,
+    ReadProjections,
+    may_be_question,
+    question_callback_id,
+)
 from vibe.app_server._session_api_session import (
     ApiSessionState,
     AppliedBatch,
+    context_reading,
+    context_size,
     final_answer,
     runtime_turn,
 )
 from vibe.app_server._session_api_streams import SessionApiStreams, SessionBatch
+from vibe.app_server._session_api_subagents import SessionApiSubagents
 from vibe.app_server._session_backend_port import (
     SessionBackendEvent,
     SessionBackendResult,
@@ -80,12 +96,19 @@ from vibe.app_server._session_projection import (
     with_app_server_entries,
     with_callbacks_in_history,
 )
+from vibe.app_server._time import now_ms
 from vibe.app_server._unified_history_projection import (
     with_approval_display,
     with_available_path_scopes,
 )
+from vibe.app_server.approvals import ApprovalGate, ApprovalLine, SessionMode
+from vibe.app_server.approvals._rules import ResolverApprovalRules
+from vibe.app_server.approvals._tools import ToolMode
+from vibe.app_server.approvals.policy import ConversationFacts
+from vibe.app_server.approvals.session_api import open_approval
 from vibe.app_server.events import unchanged_prefix
 from vibe.app_server.models import (
+    ApprovalCallbackOutput,
     PublicCallbackEntry,
     PublicEntryGenerationStatus,
     PublicHistoryEntry,
@@ -107,6 +130,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_CALLBACK_READ_ATTEMPTS = 20
+_CALLBACK_READ_WAIT_SECONDS = 0.05
+"""How long a read waits for a callback the Runtime lists but has not published."""
+
 _HARNESS_TURN: TypeAdapter[HarnessPublicTurn] = TypeAdapter(HarnessPublicTurn)
 
 
@@ -116,11 +143,6 @@ class ApiHistoryWindow:
 
     history: list[PublicHistoryEntry]
     history_before_cursor: str | None
-
-
-def _history_limit(params: SessionReadParams) -> int:
-    history = params.history
-    return history.limit if history is not None else HISTORY_PAGE_WINDOW
 
 
 class SessionApiPath:
@@ -133,6 +155,7 @@ class SessionApiPath:
         self.commands = commands
         self._streams: SessionApiStreams | None = None
         self._states: dict[str, ApiSessionState] = {}
+        self._event_floor_raised = False
         # Cleared while a compaction reply is on its way, so the client gets
         # the reply before the compaction's updates.
         self._events_released = asyncio.Event()
@@ -152,6 +175,26 @@ class SessionApiPath:
         # Whether a root question was resolved since the last live update: the
         # client then holds the resolution's copy, which the next update links.
         self._question_resolved = False
+        # Set when the approval gate decides approvals; it starts with the first
+        # event stream.
+        self._approvals = (
+            ApprovalPrompts(self._show_approval)
+            if commands.approvals is not None
+            else None
+        )
+        self._gate: ApprovalGate | None = None
+        self._subagents: SessionApiSubagents | None = None
+        self._read_projections = ReadProjections()
+
+    async def subagents(self) -> SessionApiSubagents:
+        """The waits and stops of the root's subagents, through the Session API."""
+        commands = self.commands
+        await commands.ensure_open()
+        if self._subagents is None:
+            self._subagents = SessionApiSubagents(
+                commands.transport, self._adapter.session_id, refusals=commands.refusals
+            )
+        return self._subagents
 
     async def read(self, params: SessionReadParams) -> SessionReadResponse:
         """Read the root Session through the Session API.
@@ -162,10 +205,21 @@ class SessionApiPath:
         """
         adapter = self._adapter
         await self.commands.ensure_open()
-        read, extensions = await self._read(adapter.session_id, _history_limit(params))
+        if not self._event_floor_raised:
+            await self._raise_event_floor()
+        read, extensions = await self._read(adapter.session_id, params.history_limit)
         cursor = await self._read_cursor(read.last_event_id)
-        state = ApiSessionState(adapter.session_id, adapter._session_display_roots())
-        state.reset(read, extensions)
+        context_usage, reading_kept, reading_position = self._followed_context_usage()
+        state = ApiSessionState(
+            adapter.session_id,
+            adapter._session_display_roots(),
+            context_usage=context_usage,
+            reading_kept=reading_kept,
+            reading_position=reading_position,
+            approvals=self._approvals,
+            read_projections=self._read_projections,
+        )
+        await asyncio.to_thread(state.reset, read, extensions)
         response = self._read_response(state, read, event_id=cursor)
         return response.model_copy(
             update={"state": adapter._state_with_child_summaries(response.state)}
@@ -177,18 +231,26 @@ class SessionApiPath:
         The starting state comes from ``session/read`` and ``vibe/session/read``
         taken at the same moment; the streams follow from that read's bookmark.
 
-        The client event IDs start from the Runtime's projection watermark, as
-        on the direct path. The API's bookmarks are opaque and restart when the
+        The client event IDs start from the adapter's event floor, as on the
+        direct path. The API's bookmarks are opaque and restart when the
         Session opens again, so they cannot keep the numbering above what a
         client saw from an earlier attachment.
         """
         adapter = self._adapter
         await self.commands.ensure_open()
-        history_limit = _history_limit(params)
-        await self._raise_event_floor_to_runtime_watermark()
-        read, extensions = await self._read(adapter.session_id, history_limit)
-        state = ApiSessionState(adapter.session_id, adapter._session_display_roots())
-        state.reset(read, extensions)
+        await self._raise_event_floor()
+        read, extensions = await self._read(adapter.session_id, params.history_limit)
+        context_usage, reading_kept, reading_position = self._followed_context_usage()
+        state = ApiSessionState(
+            adapter.session_id,
+            adapter._session_display_roots(),
+            context_usage=context_usage,
+            reading_kept=reading_kept,
+            reading_position=reading_position,
+            approvals=self._approvals,
+            read_projections=self._read_projections,
+        )
+        await asyncio.to_thread(state.reset, read, extensions)
         self._states = {adapter.session_id: state}
         adapter._publish_startup_notices()
         runtime = self._runtime_state(state)
@@ -201,8 +263,10 @@ class SessionApiPath:
         await streams.start(read.last_event_id)
         streams.mark_baseline(adapter.session_id, read.last_event_id)
         self._streams = streams
+        await self._start_gate()
         for child_id, (child_read, child_extensions) in streams.child_reads().items():
-            self._adopt_child(child_id, child_read, child_extensions)
+            await adapter._event_id_ceilings.load(child_id)
+            await self._adopt_child(child_id, child_read, child_extensions)
             streams.mark_baseline(child_id, child_read.last_event_id)
         snapshot = snapshot.model_copy(
             update={"state": adapter._state_with_child_summaries(snapshot.state)}
@@ -235,12 +299,17 @@ class SessionApiPath:
         states = dict(self._states) if adapter._events_subscribed else {}
         callbacks: list[PublicCallbackEntry] = []
         for item in tree.callbacks:
+            # The tool bridge answers these, but for the root's questions to
+            # the user; a client is never sent one.
+            if item.callback.kind == "client_tool" and not (
+                item.session_id == adapter.session_id
+                and item.callback.name == USER_QUESTION
+            ):
+                continue
             state = states.get(item.session_id)
             if state is None:
                 try:
-                    read, extensions = await self._read_page(
-                        item.session_id, HISTORY_PAGE_WINDOW
-                    )
+                    state = await self._read_state_with(item)
                 except Exception:
                     if item.session_id == adapter.session_id:
                         raise
@@ -251,10 +320,6 @@ class SessionApiPath:
                         exc_info=True,
                     )
                     continue
-                state = ApiSessionState(
-                    item.session_id, adapter._session_display_roots()
-                )
-                state.reset(read, extensions)
                 states[item.session_id] = state
             raw = state.open_callback_entry(item.callback)
             if raw is None:
@@ -265,6 +330,85 @@ class SessionApiPath:
                     with_available_path_scopes(with_approval_display(callback))
                 )
         return callbacks
+
+    async def question_api_id(self, session_id: str, callback_id: str) -> str | None:
+        """The API callback ID of the root's question clients know as ``callback_id``.
+
+        Taken from the followed state, which keeps settled questions too, so a
+        repeated answer reaches the Runtime under the same ID; else from
+        ``callbacks/tree`` for an open question. None for any other callback,
+        whose answer goes on as it is.
+        """
+        adapter = self._adapter
+        if session_id != adapter.session_id:
+            return None
+        state = self._states.get(session_id)
+        known = state.question_api_id(callback_id) if state is not None else None
+        if known is not None or not may_be_question(callback_id):
+            return known
+        await self.commands.ensure_open()
+        tree = await self.commands.transport.request(
+            "app_server/session/callbacks/tree",
+            CallbacksTreeParams(session_id=session_id),
+            CallbacksTreeResponse,
+        )
+        return next(
+            (
+                item.callback.id
+                for item in tree.callbacks
+                if item.session_id == session_id
+                and isinstance(item.callback, ClientToolCallback)
+                and item.callback.name == USER_QUESTION
+                and question_callback_id(
+                    item.callback.turn_id, item.callback.tool_call_id
+                )
+                == callback_id
+            ),
+            None,
+        )
+
+    def answering_question(
+        self, session_id: str, api_callback_id: str, output: JsonValue
+    ) -> bool:
+        """Note the client's answer to the root's question ``api_callback_id``.
+
+        False when the question already took a different answer.
+        """
+        state = self._states.get(session_id)
+        return state is None or state.answering(api_callback_id, output)
+
+    def answer_refused(
+        self, session_id: str, api_callback_id: str, output: JsonValue
+    ) -> None:
+        """Forget the client's answer ``output`` the runtime did not take."""
+        state = self._states.get(session_id)
+        if state is not None:
+            state.answer_refused(api_callback_id, output)
+
+    async def _read_state_with(self, item: TreeCallback) -> ApiSessionState:
+        """The state of a Session no stream follows here, once it shows ``item``.
+
+        The Runtime lists a callback in ``callbacks/tree`` as soon as it holds
+        it, and saves it before its Session's events bring it, so a read in
+        between lacks it. The read is taken again, briefly, until it shows the
+        callback; past that the last read stands.
+        """
+        attempts = _CALLBACK_READ_ATTEMPTS
+        while True:
+            read, extensions = await self._read_page(
+                item.session_id, HISTORY_PAGE_WINDOW
+            )
+            state = ApiSessionState(
+                item.session_id,
+                self._adapter._session_display_roots(),
+                approvals=self._approvals,
+                root=item.session_id == self._adapter.session_id,
+            )
+            await asyncio.to_thread(state.reset, read, extensions)
+            attempts -= 1
+            if state.holds_callback(item.callback.id) or attempts == 0:
+                return state
+            await asyncio.sleep(_CALLBACK_READ_WAIT_SECONDS)
 
     async def flush_events(self) -> None:
         """Wait until the stream published the last event the Session has now.
@@ -302,6 +446,7 @@ class SessionApiPath:
             has_older=has_older,
             goal_notices=adapter._goal_notices.notices,
             mcp_apps=adapter._mcp_apps,
+            plugin_owners=adapter._plugin_owners,
         )
         return ApiHistoryWindow(
             history=history,
@@ -361,6 +506,16 @@ class SessionApiPath:
             turns.append(turn)
         return turns
 
+    async def read_title(self) -> str | None:
+        """The root's title, read with ``session/read``."""
+        await self.commands.ensure_open()
+        read = await self.commands.transport.request(
+            "app_server/session/read",
+            ApiSessionReadParams(session_id=self._adapter.session_id),
+            ApiSessionReadResponse,
+        )
+        return read.state.session.title
+
     async def _session_created_at(self, session_id: str) -> int:
         read = await self.commands.transport.request(
             "app_server/session/read",
@@ -405,16 +560,19 @@ class SessionApiPath:
                 )
         except BaseException:
             self._pretranslated.clear()
-            adapter._defer_event_flush = False
+            adapter._release_event_hold()
             self._events_released.set()
             raise
         state = adapter._translated_state if followed else None
         if state is None:
             read, extensions = await self._read(adapter.session_id, HISTORY_PAGE_WINDOW)
             compacted = ApiSessionState(
-                adapter.session_id, adapter._session_display_roots()
+                adapter.session_id,
+                adapter._session_display_roots(),
+                approvals=self._approvals,
+                read_projections=self._read_projections,
             )
-            compacted.reset(read, extensions)
+            await asyncio.to_thread(compacted.reset, read, extensions)
             state = self._read_response(compacted, read).state
         after_response, on_response_abandoned = adapter._release_events_after_reply(
             None, None, on_release=self._events_released.set
@@ -441,6 +599,8 @@ class SessionApiPath:
         if state is None:
             return
         read, extensions = await self._read(adapter.session_id, HISTORY_PAGE_WINDOW)
+        # This is the followed state, which stream batches change on the loop,
+        # so it resets on the loop too.
         state.reset(read, extensions)
         previous = adapter._translated_state
         if previous is not None:
@@ -453,6 +613,40 @@ class SessionApiPath:
                 }
             )
 
+    def _followed_context_usage(self) -> tuple[JsonObject | None, bool, int | None]:
+        """The context reading the followed root state shows, whether a read
+        keeps it, and the history position of the newest entry it accounts for.
+
+        The API gives no context size after a rewind or a change of model facts,
+        while the Runtime's own state keeps its last reading unless a
+        compaction reset it. A new read's state starts from this one to keep it
+        too, including when the compaction sits outside the read's page. The
+        position lets that read reset the reading for a compaction this state
+        has not seen, for example one that ran while no stream followed it.
+        """
+        state = self._states.get(self._adapter.session_id)
+        if state is not None:
+            return state.context_usage, state.reading_kept, state.reading_position
+        # A reopened Session: the reading the gauge showed when it was saved.
+        metadata = self._adapter._metadata
+        if metadata is None or metadata.context_tokens is None:
+            return None, True, None
+        return (
+            context_reading(metadata.context_tokens),
+            True,
+            metadata.context_tokens_position,
+        )
+
+    def shown_context(self) -> tuple[int, int | None] | None:
+        """The context size the followed root state shows, if any, and the
+        history position of the newest entry it accounts for.
+        """
+        state = self._states.get(self._adapter.session_id)
+        usage = state.context_usage if state is not None else None
+        if state is None or usage is None:
+            return None
+        return context_size(usage), state.reading_position
+
     def follower_feed(self) -> SessionApiFeed:
         """The Session follower's own stream of the root Session."""
         adapter = self._adapter
@@ -460,7 +654,100 @@ class SessionApiPath:
             self.commands,
             display_roots=adapter._session_display_roots,
             public_turn=public_turn,
+            approvals=self._approvals,
+            read_projections=self._read_projections,
         )
+
+    def answer_approval(self, callback_id: str, output: ApprovalCallbackOutput) -> bool:
+        """Pass the client's answer to the gate; False if it did not ask."""
+        return self._approvals is not None and self._approvals.answer(
+            callback_id, output
+        )
+
+    async def close(self) -> None:
+        """Stop deciding approvals; open ones wait for the next attach."""
+        if self._gate is not None:
+            await self._gate.close()
+            self._gate = None
+
+    async def _start_gate(self) -> None:
+        """Start the approval gate once, with the approvals still open."""
+        transport = self.commands.approvals
+        if transport is None or self._approvals is None:
+            return
+        adapter = self._adapter
+        if self._gate is None:
+            self._gate = ApprovalGate(
+                root_session_id=adapter.session_id,
+                transport=transport,
+                rules=ResolverApprovalRules(
+                    adapter._context.permissions,
+                    # Subagents are off, and nothing provides tools.
+                    profile_resolver=lambda _: None,
+                    builtin_modes=lambda: cast(
+                        Mapping[str, ToolMode], adapter._adapter_config.tool_modes
+                    ),
+                    provided_modes=lambda: {},
+                    provided_default=lambda: adapter._adapter_config.provided_tool_mode,
+                    # Only a tool call policy reads them, and none runs.
+                    roots=lambda: ((), ()),
+                ),
+                prompts=self._approvals,
+                mode=SessionMode(
+                    bypass=lambda: adapter._adapter_config.bypass_approval,
+                    smart_approve=lambda: False,
+                    can_ask_user=lambda: adapter._scheduled_loops_enabled,
+                ),
+                record=_log_approval,
+                facts=lambda _: ConversationFacts(None, ()),
+            )
+        try:
+            await self._gate.attach()
+        except Exception:
+            logger.warning(
+                "Could not read the open approvals of Session %s",
+                adapter.session_id,
+                exc_info=True,
+            )
+
+    def _show_approval(self, session_id: str, callback_id: str) -> None:
+        """Show a prompt the gate asked about, in stream order."""
+        streams = self._streams
+        if streams is None:
+            return
+        streams.add(
+            SessionBatch(
+                session_id,
+                StreamBatch(
+                    events=(
+                        VibeExtensionEvent(
+                            event_id=f"{callback_id}:{APPROVAL_SHOWN}",
+                            emitted_at=now_ms(),
+                            session_id=session_id,
+                            type=APPROVAL_SHOWN,
+                            data={"callbackId": callback_id},
+                        ),
+                    )
+                ),
+            )
+        )
+
+    def _gate_batch(self, session_batch: SessionBatch) -> None:
+        """Pass the approvals a batch opened and closed to the gate."""
+        gate, approvals = self._gate, self._approvals
+        if gate is None or approvals is None:
+            return
+        for item in session_batch.batch.events:
+            match getattr(item, "payload", None):
+                case CallbackOpenedEvent(callback=callback):
+                    approval = open_approval(session_batch.session_id, callback)
+                    if approval is not None:
+                        gate.opened(approval)
+                case CallbackResolvedEvent(callback_id=callback_id):
+                    gate.resolved(callback_id)
+                    approvals.forget(callback_id)
+                case _:
+                    pass
 
     def release_events(self) -> None:
         """Let the stream go on, as the adapter shuts down."""
@@ -497,8 +784,9 @@ class SessionApiPath:
         finally:
             await cast(Any, reader).aclose()
 
-    async def _raise_event_floor_to_runtime_watermark(self) -> None:
-        """Keep the client event IDs at or above the Runtime's watermark.
+    async def _raise_event_floor(self) -> None:
+        """Keep the client event IDs at or above the adapter's event floor:
+        the Runtime's watermark and the IDs earlier app servers streamed.
 
         A direct Runtime read: the Session API carries no counter that
         survives a reopen.
@@ -507,25 +795,65 @@ class SessionApiPath:
         runtime = await adapter._session.read(
             HarnessSessionReadParams(session_id=adapter.session_id, history_limit=0)
         )
-        adapter._event_id = max(adapter._event_id, runtime.snapshot.watermark)
+        await adapter._event_id_ceilings.load(adapter.session_id)
+        adapter._event_id = max(
+            adapter._event_id,
+            adapter._event_floor(adapter.session_id, runtime.snapshot.watermark),
+        )
+        self._event_floor_raised = True
 
     async def _read(
         self, session_id: str, history_limit: int
     ) -> tuple[ApiSessionReadResponse, VibeSessionReadResponse]:
-        """A read of the latest ``history_limit`` entries, without splitting a tool.
+        """A read of the latest ``history_limit`` entries, as the direct path counts them.
 
-        A tool is a call and a result, next to each other
-        (``_with_lone_result_call``).
+        The direct path counts a tool's call and result as one entry, the API
+        as two (``_filled_page``).
         """
         read, extensions = await self._read_page(session_id, history_limit)
         history = read.state.history
         if history is None:
             return read, extensions
-        widened = await self._with_lone_result_call(session_id, history)
-        if widened is history:
+        filled = await self._filled_page(session_id, history, history_limit)
+        if filled is history:
             return read, extensions
-        state = read.state.model_copy(update={"history": widened})
+        state = read.state.model_copy(update={"history": filled})
         return read.model_copy(update={"state": state}), extensions
+
+    async def _filled_page(
+        self, session_id: str, history: Page[HistoryEntry], limit: int
+    ) -> Page[HistoryEntry]:
+        """``history``, widened to the latest ``limit`` tools, messages and
+        other entries, counting a tool's result with its call.
+
+        A missing entry is at most two API entries, so one older read usually
+        fills the page; what it brings past the limit is cut off. A cut page
+        keeps the cursor it was read from only to say older entries exist:
+        nothing pages from it. With parallel calls, a kept result whose call
+        was cut belongs to an entry past the limit and projects to nothing.
+        The page cursor stays valid while entries are appended, so the older
+        reads continue the same page however the Session moved on.
+        """
+        page = history
+        while (
+            page.next_cursor is not None
+            and (missing := limit - _counted_entries(page.items)) > 0
+        ):
+            older = await self._history_page(
+                session_id,
+                ApiPageRequest(
+                    limit=2 * missing, direction="backward", cursor=page.next_cursor
+                ),
+            )
+            items = _latest_entries([*page.items, *older.items], limit)
+            cut = len(items) < len(page.items) + len(older.items)
+            page = page.model_copy(
+                update={
+                    "items": items,
+                    "next_cursor": page.next_cursor if cut else older.next_cursor,
+                }
+            )
+        return page
 
     async def _with_lone_result_call(
         self, session_id: str, history: Page[HistoryEntry]
@@ -626,10 +954,11 @@ class SessionApiPath:
     def _linked_history(
         self, state: ApiSessionState, client_state: PublicSessionState
     ) -> list[PublicHistoryEntry]:
-        """The root's history with its MCP app routes linked, for a live update.
+        """The root's history with its MCP app routes and plugin owners linked.
 
         An entry links the same route each time (``SessionMcpApps`` keeps the
-        first lookup), so the entries no event replaced since the last update
+        first lookup) and the same plugin once named (``SessionPluginOwners``),
+        so the entries no event replaced since the last update
         keep their linked copies. An entry the client holds as a settled
         callback takes the client's copy here too, as
         ``_with_settled_callbacks_kept`` does afterwards, so that later updates
@@ -640,7 +969,9 @@ class SessionApiPath:
         history, unchanged = projection.take_history()
         source, linked = self._linked
         start = unchanged if source is projection else 0
-        linked = [*linked[:start], *self._adapter._mcp_apps.apply(history[start:])]
+        adapter = self._adapter
+        changed = adapter._plugin_owners.apply(adapter._mcp_apps.apply(history[start:]))
+        linked = [*linked[:start], *changed]
         # A resolution sent since the last update can name any entry; otherwise
         # only the changed entries can need the client's copy.
         if self._question_resolved:
@@ -656,15 +987,20 @@ class SessionApiPath:
         self._linked = (projection, linked)
         return list(linked)
 
-    def _adopt_child(
+    async def _adopt_child(
         self,
         child_id: str,
         read: ApiSessionReadResponse,
         extensions: VibeSessionReadResponse,
     ) -> None:
         adapter = self._adapter
-        state = ApiSessionState(child_id, adapter._session_display_roots())
-        state.reset(read, extensions)
+        state = ApiSessionState(
+            child_id,
+            adapter._session_display_roots(),
+            approvals=self._approvals,
+            root=False,
+        )
+        await asyncio.to_thread(state.reset, read, extensions)
         self._states[child_id] = state
         adapter._child_states[child_id] = self._child_public_state(state)
 
@@ -696,6 +1032,7 @@ class SessionApiPath:
                     await adapter._settle_host_event()
                     continue
                 session_batch = cast(SessionBatch, item["batch"])
+                self._acknowledge_dropped(streams, session_batch)
                 pretranslated = self._pretranslated.pop(
                     session_batch.batch.events[-1].event_id, None
                 )
@@ -715,6 +1052,22 @@ class SessionApiPath:
             await streams.close()
             self._resolve_reads(list(self._pending_reads))
             await adapter._finish_event_stream()
+
+    def _acknowledge_dropped(
+        self, streams: SessionApiStreams, session_batch: SessionBatch
+    ) -> None:
+        """Count the live output the Runtime dropped before this batch as published.
+
+        A Turn's end drops its retry events, which a read or a reply may name
+        as its bookmark. Such a bookmark is behind this batch, so it takes the
+        client event ID from before the batch, and its event is not replayed.
+        """
+        dropped = session_batch.batch.dropped_event_ids
+        if not dropped:
+            return
+        streams.observed(session_batch.session_id, dropped)
+        if session_batch.session_id == self._adapter.session_id:
+            self._resolve_reads(dropped)
 
     def _resolve_reads(self, event_ids: Sequence[str]) -> None:
         for event_id in event_ids:
@@ -749,7 +1102,18 @@ class SessionApiPath:
         if state is None:
             return
         applied = state.apply(session_batch.batch)
+        self._gate_batch(session_batch)
         root = session_batch.session_id == adapter.session_id
+        if root:
+            # The tool result that settles a question becomes its settled
+            # callback in history, often in the batch that resolves it: the
+            # resolution's copy goes in first, so that entry reads as delivered.
+            for callback in applied.resolved_callbacks:
+                if (
+                    cast(Mapping[str, Any], callback["detail"]).get("kind")
+                    == "user_input"
+                ):
+                    adapter._merge_callback_entry(callback)
         previous = adapter._translated_state
         if previous is None:
             raise RuntimeError("Unified event stream has no translated state")
@@ -880,10 +1244,15 @@ class SessionApiPath:
         """
         adapter = self._adapter
         child_read = await streams.add_child(child_id)
-        previous = adapter._translated_state
-        if child_read is None or previous is None:
+        if child_read is None:
             return []
-        self._adopt_child(child_id, *child_read)
+        await adapter._event_id_ceilings.load(child_id)
+        await self._adopt_child(child_id, *child_read)
+        # Read after the adoption: other writers can change it while the
+        # child's read projects in a thread.
+        previous = adapter._translated_state
+        if previous is None:
+            return []
         streams.mark_baseline(child_id, child_read[0].last_event_id)
         current = adapter._state_with_child_summaries(previous)
         translated, current = adapter._child_summary_events(previous, current)
@@ -897,6 +1266,31 @@ class SessionApiPath:
                 or []
             )
         return translated
+
+
+async def _log_approval(line: ApprovalLine) -> None:
+    logger.debug("Approval decided: %s", line)
+
+
+def _counted_entries(items: Sequence[HistoryEntry]) -> int:
+    """How many entries the direct path counts in ``items``.
+
+    A tool result is part of its call's entry there.
+    """
+    return sum(not isinstance(entry, ToolResultHistoryEntry) for entry in items)
+
+
+def _latest_entries(items: Sequence[HistoryEntry], limit: int) -> list[HistoryEntry]:
+    """``items``, newest first, down to the ``limit``-th entry the direct path counts."""
+    newest_first = sorted(items, key=lambda entry: entry.index, reverse=True)
+    counted = 0
+    for position, entry in enumerate(newest_first):
+        if isinstance(entry, ToolResultHistoryEntry):
+            continue
+        counted += 1
+        if counted == limit:
+            return newest_first[: position + 1]
+    return newest_first
 
 
 def _starts_with_a_lone_result(history: Page[HistoryEntry]) -> bool:

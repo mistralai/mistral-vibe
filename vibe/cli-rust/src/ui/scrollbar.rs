@@ -73,6 +73,23 @@ pub fn draw(
     );
 }
 
+/// A scrollbar in column `x` beside `rows` once `total` lines overflow them, scrolled to `offset`.
+pub fn column(
+    app: &mut App,
+    f: &mut Frame,
+    target: MouseTarget,
+    x: u16,
+    rows: Rect,
+    total: usize,
+    offset: usize,
+) {
+    let window = usize::from(rows.height);
+    if total > window {
+        let bar = Rect::new(x, rows.y, 1, rows.height);
+        draw_large(app, f, target, bar, total, window, offset);
+    }
+}
+
 /// Draw a scrollbar whose document can exceed `u16` rows.
 pub fn draw_large(
     app: &mut App,

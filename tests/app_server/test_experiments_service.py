@@ -197,7 +197,9 @@ async def test_an_eval_for_an_account_signed_out_during_its_fetch_is_not_held(
     signed_in[0] = False
     client.release.set()
 
-    with pytest.raises(ExperimentsEvalFailedError):
+    with pytest.raises(
+        ExperimentsEvalFailedError, match="Signed in to another account"
+    ):
         await pending
     signed_in[0] = True
     assert service._cache.cached(key) is None

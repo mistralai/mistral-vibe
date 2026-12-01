@@ -1,26 +1,40 @@
-//! macOS clipboard-image ingestion and composer token insertion.
+//! Clipboard-image paste on macOS, Linux, Windows and WSL, and composer token insertion.
 
-use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use tempfile::Builder;
 
 use crate::app::{App, Severity, Status};
 use crate::ui::notice;
 use crate::{chat_input, paste_files, paste_path};
 
+mod clipboard;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+mod parse;
+mod powershell;
+mod process;
 mod store;
+#[cfg(not(target_os = "macos"))]
+mod windows;
 
+pub use clipboard::{is_wsl, linux_contents, linux_tool, read_clipboard, LinuxContent, LinuxTool};
+pub use parse::{file_url_path, powershell_clip, uri_list, wsl_path, Clip};
+pub use powershell::encoded_script;
 pub use store::{clipboard_image_path, write_clipboard_image};
 
 pub const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
-pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+/// Providers refuse a base64-encoded image over 10 MiB, and base64 grows it by 4/3.
+pub const MAX_ENCODED_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_IMAGE_BYTES: usize = MAX_ENCODED_IMAGE_BYTES / 4 * 3;
 pub const MAX_IN_FLIGHT: usize = 8;
+#[cfg(unix)]
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+const READ_FAILED: &str = "Could not read the clipboard. Try again.";
+const NO_TOOL: &str = "Install wl-clipboard (Wayland) or xclip (X11) to paste clipboard images.";
 
 #[derive(Default)]
 pub struct State {
@@ -39,9 +53,18 @@ pub enum Event {
     },
     TooLarge(usize),
     Failed,
+    NoTool {
+        notify: bool,
+    },
+    /// The clipboard tool failed, e.g. while another app held the clipboard.
+    ReadFailed {
+        notify: bool,
+    },
     Pasted {
         path: PathBuf,
     },
+    /// The clipboard text, pasted when the key also pastes text and no image was found.
+    Text(String),
     ImageFiles(Vec<PathBuf>),
     Probed {
         start: usize,
@@ -51,18 +74,50 @@ pub enum Event {
 }
 
 pub fn is_supported() -> bool {
-    cfg!(target_os = "macos")
+    cfg!(any(
+        target_os = "macos",
+        windows,
+        target_os = "linux",
+        target_os = "freebsd"
+    ))
 }
 
+/// Ctrl+V, Alt+V or Ctrl+Alt+V, for terminals that keep Ctrl+V for their own paste; on Windows also Shift+Insert.
 pub fn is_paste_image_key(key: &KeyEvent, supported: bool) -> bool {
-    supported && key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('v')
+    let v = key.code == KeyCode::Char('v')
+        && [
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ]
+        .contains(&key.modifiers);
+    supported && (v || (cfg!(windows) && is_shift_insert(key)))
 }
 
-pub fn request(app: &mut App, notify_when_empty: bool) {
+/// Whether the key pastes the clipboard text when it holds no image.
+pub fn pastes_text(key: &KeyEvent) -> bool {
+    let env = crate::terminal_detect::Env;
+    let local_linux = cfg!(all(unix, not(target_os = "macos")))
+        && !crate::terminal_detect::is_ssh(&env)
+        && !is_wsl();
+    pastes_text_on(key, cfg!(windows), local_linux)
+}
+
+/// Plain Ctrl+V reaches the app instead of the terminal's paste on Windows and on a local Linux desktop.
+pub fn pastes_text_on(key: &KeyEvent, windows: bool, local_linux: bool) -> bool {
+    let ctrl_v = key.code == KeyCode::Char('v') && key.modifiers == KeyModifiers::CONTROL;
+    (ctrl_v && (windows || local_linux)) || (windows && is_shift_insert(key))
+}
+
+fn is_shift_insert(key: &KeyEvent) -> bool {
+    key.code == KeyCode::Insert && key.modifiers == KeyModifiers::SHIFT
+}
+
+pub fn request(app: &mut App, notify_when_empty: bool, text: bool) {
     if is_supported() {
         paste_files::spawn_job(
             app,
-            move || read_and_store(notify_when_empty),
+            move || read_and_store(notify_when_empty, text),
             Event::Failed,
         );
     }
@@ -87,7 +142,14 @@ pub fn apply_event(app: &mut App, event: Event) {
         Event::Failed => {
             crate::notices::inline(app, Severity::Error, "Failed to save pasted image to disk.")
         }
+        Event::NoTool { notify: false } => {}
+        Event::NoTool { notify: true } => notice::show_sticky(app, Severity::Warning, NO_TOOL),
+        Event::ReadFailed { notify: false } => {}
+        Event::ReadFailed { notify: true } => {
+            notice::show_sticky(app, Severity::Warning, READ_FAILED)
+        }
         Event::Pasted { path } => paste_files::apply_image_files(app, vec![path]),
+        Event::Text(text) => crate::input::handle_paste(app, text),
         Event::ImageFiles(paths) => paste_files::apply_image_files(app, paths),
         Event::Probed { start, raw, paths } => paste_files::apply_probed(app, start, &raw, paths),
     }
@@ -107,18 +169,26 @@ pub(crate) fn rejects_images(app: &mut App) -> bool {
     true
 }
 
-// Finder copies also carry the file icon as an image, so file URLs win.
-fn read_and_store(notify: bool) -> Event {
-    let files = paste_files::read_clipboard_files();
-    if !files.is_empty() {
-        let images = paste_files::image_files(files);
-        return match images.is_empty() {
-            true => Event::Empty { notify },
-            false => Event::ImageFiles(images),
-        };
-    }
-    let Some(data) = read_clipboard_image() else {
-        return Event::Empty { notify };
+fn read_and_store(notify: bool, text: bool) -> Event {
+    clip_event(read_clipboard(text), notify, text)
+}
+
+/// The event for what the clipboard held; copied files without an image paste as their paths when `text` is set.
+pub fn clip_event(clip: Clip, notify: bool, text: bool) -> Event {
+    let data = match clip {
+        Clip::Files(files) => {
+            let images = paste_files::image_files(files.clone());
+            return match (images.is_empty(), text) {
+                (false, _) => Event::ImageFiles(images),
+                (true, true) => Event::Text(paths_text(&files)),
+                (true, false) => Event::Empty { notify },
+            };
+        }
+        Clip::Text(text) if !text.trim().is_empty() => return Event::Text(text),
+        Clip::NoTool => return Event::NoTool { notify },
+        Clip::Failed => return Event::ReadFailed { notify },
+        Clip::Text(_) | Clip::Empty => return Event::Empty { notify },
+        Clip::Image(data) => data,
     };
     if data.len() > MAX_IMAGE_BYTES {
         return Event::TooLarge(data.len());
@@ -132,78 +202,9 @@ fn read_and_store(notify: bool) -> Event {
     }
 }
 
-pub fn read_clipboard_image() -> Option<Vec<u8>> {
-    if !is_supported() {
-        return None;
-    }
-    read_macos().filter(|data| data.starts_with(PNG_MAGIC))
-}
-
-fn read_macos() -> Option<Vec<u8>> {
-    if let Some(data) = read_macos_class("PNGf") {
-        return Some(data);
-    }
-    let tiff = read_macos_class("TIFF")?;
-    convert_to_png_via_sips(&tiff)
-}
-
-fn read_macos_class(four_cc: &str) -> Option<Vec<u8>> {
-    let mut file = Builder::new().suffix(".bin").tempfile().ok()?;
-    file.flush().ok()?;
-    let path = applescript_string(file.path());
-    let script = format!(
-        "set targetFile to POSIX file \"{path}\"\ntry\n    set imgData to the clipboard as «class {four_cc}»\non error\n    return\nend try\nset fh to open for access targetFile with write permission\nset eof of fh to 0\nwrite imgData to fh\nclose access fh\n"
-    );
-    let mut command = Command::new("osascript");
-    command.args(["-e", &script]);
-    if !run_with_timeout(&mut command, Stdio::null()) {
-        return None;
-    }
-    fs::read(file.path()).ok().filter(|data| !data.is_empty())
-}
-
-fn convert_to_png_via_sips(data: &[u8]) -> Option<Vec<u8>> {
-    let mut source = Builder::new().suffix(".tiff").tempfile().ok()?;
-    source.write_all(data).ok()?;
-    source.flush().ok()?;
-    let output = Builder::new().suffix(".png").tempfile().ok()?;
-    let output_path = output.into_temp_path();
-    fs::remove_file(&output_path).ok()?;
-    let mut command = Command::new("sips");
-    command.args([
-        "-s",
-        "format",
-        "png",
-        source.path().to_str()?,
-        "--out",
-        output_path.to_str()?,
-    ]);
-    if !run_with_timeout(&mut command, Stdio::null()) {
-        return None;
-    }
-    fs::read(&output_path)
-        .ok()
-        .filter(|bytes| bytes.starts_with(PNG_MAGIC))
-}
-
-pub(crate) fn run_with_timeout(command: &mut Command, stdout: Stdio) -> bool {
-    let Ok(mut child) = command.stdout(stdout).stderr(Stdio::null()).spawn() else {
-        return false;
-    };
-    let deadline = crate::clock::real_now() + READ_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if crate::clock::real_now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10))
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-        }
-    }
+fn paths_text(files: &[PathBuf]) -> String {
+    let paths: Vec<_> = files.iter().map(|path| path.to_string_lossy()).collect();
+    paths.join("\n")
 }
 
 /// Insert an image token at the caret, spaced from its neighbours, and return its byte span.
@@ -222,12 +223,6 @@ pub fn insert_image_token(
     let start = *cursor + insertion.find(token).unwrap_or_default();
     crate::utils::input_edit::insert(input, cursor, &insertion);
     (start, start + token.len())
-}
-
-fn applescript_string(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
 }
 
 fn natural_size(bytes: usize) -> String {

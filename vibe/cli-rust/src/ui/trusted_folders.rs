@@ -7,7 +7,7 @@ use ratatui::Frame;
 use super::browser_box::{self, draw_frame};
 use super::theme;
 use super::trusted_folders_add as adding;
-use super::visual_lines::{merge, text, wrap_indented, VisualLine};
+use super::visual_lines::{option_lines, text, wrap_indented, VisualLine};
 use crate::app::App;
 use crate::mouse::MouseTarget;
 use crate::trusted_folders::rows::{self, Row};
@@ -35,12 +35,12 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
 /// Folder rows stay on one line, clipped; headings and notes wrap.
 fn lay_out(app: &App, width: usize) -> Vec<VisualLine> {
     let state = &app.trusted_folders;
-    let mut out = Vec::new();
-    for (index, row) in rows::rows(state).iter().enumerate() {
-        let highlighted = index == state.list.selected() && row.selectable();
+    let rows = rows::rows(state);
+    let selected = state.list.selected();
+    option_lines(&rows, selected, Row::selectable, |row, highlighted| {
         let (base, dim) = super::list_cursor::styles(highlighted);
         let disabled = base.fg(theme::muted());
-        let wrapped = match row {
+        match row {
             Row::Entry(..) => {
                 let path = rows::path(state, row).unwrap_or_default();
                 let mut chars = text(&format!("  {}", rows::label(&path)), base);
@@ -54,15 +54,8 @@ fn lay_out(app: &App, width: usize) -> Vec<VisualLine> {
             }
             Row::Note(note) => wrap_indented(&format!("  {note}"), disabled, width),
             Row::Blank => vec![Vec::new()],
-        };
-        let option = row.selectable().then_some(index);
-        out.extend(wrapped.into_iter().map(|chars| VisualLine {
-            option,
-            highlighted,
-            spans: merge(&chars),
-        }));
-    }
-    out
+        }
+    })
 }
 
 fn draw_box(app: &mut App, f: &mut Frame, area: Rect, lines: &[VisualLine]) {

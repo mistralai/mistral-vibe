@@ -1,7 +1,7 @@
 //! `vibe.startup` as a real startup sends it; separate binary for the process-global clock and VIBE_HOME.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -22,23 +22,16 @@ use vibe_rs::update_notifier::cache::{
 use vibe_rs::utils::cache_store;
 use vibe_rs::utils::startup_cache::StartupConfig;
 
-/// Guards VIBE_HOME, which is process-global across this binary's tests.
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
 struct Startup {
     app: App,
     client: Arc<Client>,
     telemetry: mpsc::Receiver<TelemetryEvent>,
     _home: tempfile::TempDir,
-    _guard: MutexGuard<'static, ()>,
 }
 
 impl Startup {
     /// A starting app whose first frame is already painted.
     fn painted() -> Self {
-        let guard = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let home = tempfile::tempdir().unwrap();
         std::env::set_var("VIBE_HOME", home.path());
         let _clock = StartupRecorder::new();
@@ -51,7 +44,6 @@ impl Startup {
             client: Arc::new(Client::stub()),
             telemetry,
             _home: home,
-            _guard: guard,
         }
     }
 

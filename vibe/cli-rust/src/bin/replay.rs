@@ -576,6 +576,7 @@ fn main() {
                 send_event(&writer_tx, &event_id, event);
             }
         }
+        let listed = matches!(handshake.get(method), Some(Value::Array(_)));
         let response = match method {
             AGENT_UPDATE => switch_response(
                 &handshake,
@@ -608,8 +609,11 @@ fn main() {
         {
             clear_missing_key_errors(&mut handshake);
         }
-        // Check for a canned error response (e.g. unauthorized on session/start).
-        if let Some(err) = resolve_error(&handshake, method, msg.get("params")) {
+        // A canned error (e.g. unauthorized on session/start), or the one a listed answer gives this call.
+        let error = resolve_error(&handshake, method, msg.get("params")).or(listed
+            .then(|| response.as_ref().and_then(|r| r.get("error")))
+            .flatten());
+        if let Some(err) = error {
             send(
                 &writer_tx,
                 json!({"jsonrpc": "2.0", "id": id, "error": err}),

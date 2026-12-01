@@ -1,9 +1,9 @@
 # vibe-rs build/run helpers for vibe/cli-rust/; run from this dir so `uv run vibe-app-server` resolves.
 M = --manifest-path vibe/cli-rust/Cargo.toml
 BIN = vibe/cli-rust/target/release/vibe-rs
-# Extra cargo flags, e.g. CARGO_BUILD_FLAGS=--no-default-features to drop `voice` and its ALSA dependency.
+# Extra cargo flags, e.g. CARGO_BUILD_FLAGS=--no-default-features to drop `voice`.
 CARGO_BUILD_FLAGS ?=
-# Cargo flags for the tested binary; defaults to --no-default-features to match CI (voice off) so goldens compare against the same feature set.
+# Cargo flags for the tested binary: without `voice`, as CI tests it (no audio devices), so goldens compare against the same feature set.
 TEST_CARGO_FLAGS ?= --no-default-features
 export VIBE_APP_SERVER_CWD = .
 
@@ -15,7 +15,7 @@ export VIBE_APP_SERVER_CWD = .
 # VIBE_APP_SERVER_CWD); the guard only activates when that checkout exists.
 HARNESS_SRC ?=
 HARNESS_EDITABLE = $(if $(HARNESS_SRC),$(if $(wildcard $(HARNESS_SRC)/pyproject.toml),--with-editable $(HARNESS_SRC) ,),)
-start run release profile-stress: export VIBE_APP_SERVER_CMD = uv run --quiet --python cpython>=3.12+gil $(HARNESS_EDITABLE)vibe-app-server
+start run release profile-stress: export VIBE_APP_SERVER_CMD = uv run --quiet --python cpython>=3.12+gil $(HARNESS_EDITABLE)vibe-app-server --cli-plugins
 
 # Set QUIET=1 for quiet test output: nextest prints only failures and the
 # summary, and the golden pytest run gets -q.
@@ -64,8 +64,9 @@ lint:           ## Clippy, warnings as errors
 fmt_check:      ## Check formatting without writing
 	cargo fmt $(M) --check
 
-lint_test: fmt_check ## Format check + clippy in the CI configuration
+lint_test: fmt_check ## Format check + clippy in the CI configuration, with and without `voice`
 	cargo clippy $(M) --all-targets $(TEST_CARGO_FLAGS) -- -D warnings
+	cargo clippy $(M) --all-targets -- -D warnings
 
 check: fmt lint ## Format + lint
 	cargo check $(M) $(CARGO_BUILD_FLAGS)

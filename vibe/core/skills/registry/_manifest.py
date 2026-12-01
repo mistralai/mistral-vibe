@@ -7,12 +7,12 @@ import tomllib
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pydantic_core import ErrorDetails
-import tomli_w
 
 from vibe.core.config.harness_files import get_harness_files_manager
 from vibe.core.paths import VIBE_HOME
 from vibe.core.skills.models import ManifestEntry
 from vibe.observability.logging import logger
+from vibe.utils.toml_writer import dump_toml
 
 
 class SkillManifest(BaseModel):
@@ -121,7 +121,7 @@ async def save(path: Path, manifest: SkillManifest) -> None:
 def _save(path: Path, manifest: SkillManifest) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("wb") as f:
-        tomli_w.dump(manifest.model_dump(), f)
+        dump_toml(manifest.model_dump(), f)
 
 
 def load_sync(path: Path) -> SkillManifest:

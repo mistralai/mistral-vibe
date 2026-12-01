@@ -3,16 +3,35 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import StrEnum, auto
 from pathlib import Path
 from typing import Protocol
 
 
 @dataclass(frozen=True, slots=True)
 class ImportDiscoverySummary:
-    """Fast project and session counts for a source harness."""
+    """Counts of the projects and sessions an import would bring in."""
 
     project_count: int
     session_count: int
+
+
+class ImportSkipReason(StrEnum):
+    FOLDER_MISSING = auto()
+    UNREADABLE = auto()
+
+
+@dataclass(frozen=True, slots=True)
+class SkippedImportSession:
+    source_session_id: str
+    source_cwd: Path
+    reason: ImportSkipReason
+
+
+@dataclass(frozen=True, slots=True)
+class ImportRunResult:
+    imported_session_count: int
+    skipped_sessions: list[SkippedImportSession]
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,4 +58,4 @@ class ImportHarnessPort(Protocol):
 
     def discover(self) -> ImportDiscoverySummary: ...
 
-    async def run(self) -> None: ...
+    async def run(self) -> ImportRunResult: ...
