@@ -1,4 +1,4 @@
-"""While a turn runs the input box's model is not a link: hovering and clicking it leave /model closed."""
+"""While a turn runs the input box's model is still a link: clicking it opens /model, like the typed command."""
 
 from __future__ import annotations
 
@@ -20,5 +20,5 @@ timeline: Timeline = [
     _CLICK,
 ]
 
-screen_contains = ("Working on it.",)
-screen_excludes = ("Select Model",)
+screen_contains = ("Working on it.", "Select Model")
+screen_excludes = ("Slash commands cannot be queued",)

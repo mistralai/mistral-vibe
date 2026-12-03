@@ -73,16 +73,18 @@ fn input_classification_distinguishes_bash_skill_and_prompt() {
 
 #[test]
 fn removed_commands_are_reported_instead_of_sent() {
-    for (value, name) in [
-        ("/teleport", "/teleport"),
-        ("/Teleport fix the tests", "/teleport"),
-        ("/remote-project", "/remote-project"),
+    for (value, name, version) in [
+        ("/teleport", "/teleport", "3.1.1"),
+        ("/Teleport fix the tests", "/teleport", "3.1.1"),
+        ("/remote-project", "/remote-project", "3.1.1"),
+        ("/leanstall", "/leanstall", "3.2.1"),
+        ("/unleanstall", "/unleanstall", "3.2.1"),
     ] {
         assert_eq!(
             classify(value, &[]),
             ClassifiedInput::RemovedCommand {
                 command: name,
-                version: "3.1.1"
+                version
             },
             "{value:?}"
         );

@@ -6,6 +6,7 @@ use crate::core::features::skills;
 use crate::core::features::subagents;
 #[cfg(test)]
 use crate::core::prompt::PromptSettings;
+use crate::core::tools::resolved::offers_discovery;
 
 pub(crate) fn configuration_update_changes_system_prompt(
     current: &HarnessConfig,
@@ -55,18 +56,17 @@ pub(crate) fn generated_system_prompt(
 }
 
 /// The base sections (generic prompt and use-case instructions), then the
-/// catalogs. Size checks use it in every mode, so
+/// catalogs, the connector inventory last. Size checks use it in every mode, so
 /// a configuration fits the same budgets wherever its catalogs go.
 pub(crate) fn budgeted_system_prompt(
     config: &HarnessConfig,
     tool_group_inventory_prompt_section: &str,
 ) -> String {
     let mut sections = base_sections(config);
-    sections.extend(
-        catalogs::render(config, tool_group_inventory_prompt_section)
-            .into_iter()
-            .filter_map(|(_, catalog)| catalog),
-    );
+    sections.extend(catalogs::render_for_system_prompt(
+        config,
+        tool_group_inventory_prompt_section,
+    ));
     sections.join("\n\n")
 }
 
@@ -83,12 +83,15 @@ fn base_sections(config: &HarnessConfig) -> Vec<String> {
 fn build_generic_system_prompt(config: &HarnessConfig) -> String {
     let prompts = &config.settings.prompts;
     let programmatic = config.settings.tools.programmatic.is_enabled();
+    let discovery = offers_discovery(config);
     let skill_mode = config.settings.tools.skills;
     // Name the `skill` tool only when the Session exposes it.
     let skills_on = skill_mode.exposes(config.skills());
-    let mut sections = prompts.guidance.sections(skills_on, programmatic);
-    if programmatic {
+    let mut sections = prompts.guidance.sections(skills_on, discovery);
+    if discovery {
         sections.push(prompts.programs.tool_use.clone());
+    } else if programmatic {
+        sections.push(prompts.programs.tool_use_without_discovery.clone());
     }
     if config.settings.tools.background_processes.is_enabled() {
         let command_profile = config
@@ -361,9 +364,9 @@ mod tests {
             .expect("knowledge folders");
         assert!(tool_use < current_time);
         assert!(current_time < product_instructions);
-        assert!(product_instructions < connector_inventory);
-        assert!(connector_inventory < skill_catalog);
+        assert!(product_instructions < skill_catalog);
         assert!(skill_catalog < knowledge_folders);
+        assert!(knowledge_folders < connector_inventory);
         assert!(system_prompt.contains("<available-knowledge-folders>"));
         assert!(system_prompt.contains("</available-knowledge-folders>"));
         assert!(

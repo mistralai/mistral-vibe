@@ -6,11 +6,7 @@ from dataclasses import dataclass
 import re
 from typing import Literal
 
-from vibe.app_server._loop_prompt import SCHEDULED_LOOP_DISPLAY_BLOCK
-from vibe.app_server._session_message import (
-    SESSION_MESSAGE_DISPLAY_BLOCK,
-    SESSION_REPLY_DROPPED_DISPLAY_BLOCK,
-)
+from vibe.app_server._untyped_prompts import NOT_TYPED_BY_USER
 from vibe.app_server.models import (
     DiscardedGenerationOutcome,
     PublicEntryGenerationStatus,
@@ -41,15 +37,19 @@ SYSTEM_PROMPT = (
     "Good predictions are short, concrete next steps grounded in what the user "
     "already asked for: the part of their request that is still left, trying or "
     "running what was just built, committing once the work is done, the option the "
-    'user would pick when the agent offered choices, or "yes" / "go ahead" when '
-    "the agent asked whether to continue.\n\n"
+    'user would pick when the agent offered choices, "yes" / "go ahead" when the '
+    "agent asked whether to continue, or the short confirmation the agent asked "
+    'for (such as "done") when it asked the user to do something themselves and '
+    "report back.\n\n"
     "Reply with exactly NONE when the next step is not obvious from what the user "
     "said, when the agent's last reply reports an error, a failure or a "
-    "misunderstanding, or when the message would touch credentials, secrets, "
+    "misunderstanding it does not ask the user to fix, or when the message would "
+    "touch credentials, secrets, "
     "private data or anything sensitive. NONE is often the right answer.\n\n"
-    "Never write a question, thanks or praise, an idea the user did not raise, or "
+    "Never write a question, thanks or praise, an idea the user did not raise, a "
+    "step the agent asked the user to do themselves, or "
     'text in the agent\'s voice ("Let me", "I\'ll", "Here is").\n\n'
-    "One line of 2 to 12 words, in the user's language and tone. Reply with only "
+    "One line of 1 to 12 words, in the user's language and tone. Reply with only "
     "the message or NONE: no quotes, no markdown, no explanation."
 )
 
@@ -107,12 +107,6 @@ _WORD = re.compile(r"\w+")
 # inside the other's run of characters ("提交" in "提交吧"); other letters bound a
 # word, so a short "ok" does not match inside "token".
 _INSIDE_WORD = r"[^\W\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]"
-# User-role messages nobody typed: another session's message, a fired loop.
-_NOT_TYPED_BY_USER = frozenset({
-    SESSION_MESSAGE_DISPLAY_BLOCK,
-    SESSION_REPLY_DROPPED_DISPLAY_BLOCK,
-    SCHEDULED_LOOP_DISPLAY_BLOCK,
-})
 _SECOND_SENTENCE = re.compile(r"[.!?]\s+\S|[。！？]\s*\S")
 
 
@@ -129,6 +123,7 @@ class PromptSuggestionContext:
     launch_context: LaunchContext | None
     telemetry: TelemetryClient | None
     credentials: UtilityCredentials | None
+    http_transport_pool: object | None = None
 
 
 class PromptSuggester:
@@ -170,6 +165,8 @@ class PromptSuggester:
             context.config,
             features=(UtilityFeature.PROMPT_SUGGESTION,),
             credentials=context.credentials,
+            http_transport_pool=context.http_transport_pool,
+            launch_context=context.launch_context,
         )
         model, provider = select_utility_model(
             context.config,
@@ -199,6 +196,7 @@ class PromptSuggester:
                 fixed_model=(model, provider),
                 thinking="off" if thinking_off else None,
                 temperature=temperature,
+                http_transport_pool=context.http_transport_pool,
             )
 
         return await asyncio.gather(answer(None), answer(SECOND_ANSWER_TEMPERATURE))
@@ -308,7 +306,7 @@ def _visible_message(
 def _not_typed_by_user(entry: PublicMessageEntry) -> bool:
     display = entry.user_display_content
     return display is not None and any(
-        block.get("type") in _NOT_TYPED_BY_USER for block in display.content
+        block.get("type") in NOT_TYPED_BY_USER for block in display.content
     )
 
 

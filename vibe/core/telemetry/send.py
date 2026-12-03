@@ -57,13 +57,10 @@ type SubagentOperation = Literal[
 ]
 type SubagentOutcome = Literal["success", "failure", "timeout"]
 type SubagentProfileSource = Literal["generic", "vibe_profile"]
-# What moved the session to another mode: the user, uninstalling the agent it
-# ran, the org config disabling its mode, or a move (a worktree) to a folder
-# without its mode. Resuming a session whose saved mode is gone is not a move:
-# it starts in the default mode.
-type AgentModeTrigger = Literal[
-    "user", "agent_uninstalled", "org_policy", "agent_unavailable"
-]
+# What moved the session to another mode: the user, the org config disabling its
+# mode, or a move (a worktree) to a folder without its mode. Resuming a session
+# whose saved mode is gone is not a move: it starts in the default mode.
+type AgentModeTrigger = Literal["user", "org_policy", "agent_unavailable"]
 
 type DrivePathForm = Literal["backslash", "forward_slash", "git_bash"]
 type ShellRepeatKind = Literal["exact", "path_respelled"]
@@ -265,15 +262,24 @@ def send_unified_tool_call_finished(  # noqa: PLR0913
     error_code: str | None = None,
     error_reason: str | None = None,
     shell_call: ShellCallQuality | None = None,
+    approval_reason: str | None = None,
+    grant_scope_kind: str | None = None,
+    session_id: str | None = None,
+    parent_session_id: str | None = None,
 ) -> None:
-    """Record one terminal ordinary (non-subagent) Unified tool call.
+    """Record a terminal Unified tool call, excluding subagent operations.
 
     The harness runs tool calls in Core, so they never pass through the legacy
     ``ResolvedToolCall`` path. Hand-build the ``vibe.tool_call_finished``
     payload with the legacy loop's property names, sourcing name/status/file
     counts from the reconciled effect and ``decision``/``approval_type``/
     ``approval_source`` from the effect state. A shell call adds
-    ``shell_call``'s fields; never its command or output.
+    ``shell_call``'s fields; never its command or output. ``approval_reason``
+    says why the call ran, was blocked or reached the user, and
+    ``grant_scope_kind`` which kind of remembered answer let it run
+    (``GrantScopeKind`` values, comma-joined when several; ``exact_call`` when
+    the Runtime remembered the exact call): enums only, never the call's
+    arguments.
     """
     payload: dict[str, Any] = {
         "tool_name": tool_name,
@@ -290,6 +296,8 @@ def send_unified_tool_call_finished(  # noqa: PLR0913
         "message_id": message_id,
         "error_code": error_code,
         "error_reason": error_reason,
+        "approval_reason": approval_reason,
+        "grant_scope_kind": grant_scope_kind,
     }
     if shell_call is not None:
         payload |= {
@@ -300,6 +308,9 @@ def send_unified_tool_call_finished(  # noqa: PLR0913
             "is_exit_nonzero": shell_call.is_exit_nonzero,
             "repeat_kind": shell_call.repeat_kind,
         }
+    if session_id is not None:
+        payload["session_id"] = session_id
+        payload["parent_session_id"] = parent_session_id
     client.send_telemetry_event("vibe.tool_call_finished", payload)
 
 
@@ -616,7 +627,7 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
         }
         self.send_telemetry_event("vibe.approval_policy.selected", payload)
 
-    def send_tool_approval_resolved(
+    def send_tool_approval_resolved(  # noqa: PLR0913 - one keyword per event property
         self,
         *,
         tool_name: str,
@@ -628,6 +639,10 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
         is_subagent: bool,
         has_feedback: bool,
         message_id: str | None,
+        prompt_source: str | None = None,
+        has_remember_option: bool | None = None,
+        grant_scope_kind: str | None = None,
+        classifier_risk_level: str | None = None,
     ) -> None:
         """Record the user's answer to one tool approval prompt.
 
@@ -636,7 +651,12 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
         the answer cancelled, or how long the user took. ``has_feedback`` stands
         for the free-text reason, which is never sent. ``agent_profile_name`` and
         ``approval_policy`` are None for a subagent's prompt, which runs under
-        the subagent's profile.
+        the subagent's profile. ``prompt_source`` is why the gate asked,
+        ``has_remember_option`` whether the prompt offered an answer that outlives the
+        call, ``grant_scope_kind`` the kind of call a remembering answer covers
+        (``GrantScopeKind`` values, comma-joined when several), and
+        ``classifier_risk_level`` the smart approve classifier's level when it
+        ran: enums only.
         """
         payload = {
             "tool_name": tool_name,
@@ -648,8 +668,47 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
             "is_subagent": is_subagent,
             "has_feedback": has_feedback,
             "message_id": message_id,
+            "prompt_source": prompt_source,
+            "has_remember_option": has_remember_option,
+            "grant_scope_kind": grant_scope_kind,
+            "classifier_risk_level": classifier_risk_level,
         }
         self.send_telemetry_event("vibe.tool_approval.resolved", payload)
+
+    def send_tool_approval_list_viewed(
+        self, *, session_count: int, permanent_count: int
+    ) -> None:
+        """Record that the remembered-approvals list was opened."""
+        self.send_telemetry_event(
+            "vibe.tool_approval.list.viewed",
+            {"session_count": session_count, "permanent_count": permanent_count},
+        )
+
+    def send_tool_approval_revoked(
+        self,
+        *,
+        target: str,
+        lifetime: str | None,
+        revoked_count: int,
+        failed_count: int,
+        scope_kinds: list[str],
+        failure_reason: str | None,
+    ) -> None:
+        """Record one request to revoke remembered approvals.
+
+        Scope kinds only: a scope's subject names commands and paths.
+        """
+        self.send_telemetry_event(
+            "vibe.tool_approval.revoked",
+            {
+                "target": target,
+                "lifetime": lifetime,
+                "revoked_count": revoked_count,
+                "failed_count": failed_count,
+                "scope_kinds": scope_kinds,
+                "failure_reason": failure_reason,
+            },
+        )
 
     def send_turn_failed(
         self, *, error_code: str | None, http_status: int | None, message_id: str | None

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import re
 import secrets
+
+_SUFFIX_PATTERN = re.compile(r"^[0-9a-f]{12}$")
 
 
 def generate_session_id(*, suffix: str | None = None) -> str:
@@ -24,4 +27,16 @@ def extract_suffix(session_id: str) -> str:
     return session_id.rsplit("-", 1)[-1]
 
 
-__all__ = ["extract_suffix", "generate_session_id"]
+def generate_fork_session_id(source_session_id: str) -> str:
+    """Generate a fork's session ID that keeps *source_session_id*'s suffix.
+
+    Analytics group a session with its forks by this suffix. A source ID
+    without a 12-hex suffix (imported or legacy) gets a fresh one.
+    """
+    suffix = extract_suffix(source_session_id)
+    return generate_session_id(
+        suffix=suffix if _SUFFIX_PATTERN.fullmatch(suffix) else None
+    )
+
+
+__all__ = ["extract_suffix", "generate_fork_session_id", "generate_session_id"]

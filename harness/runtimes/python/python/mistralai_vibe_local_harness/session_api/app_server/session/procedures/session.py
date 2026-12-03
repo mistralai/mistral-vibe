@@ -3,9 +3,17 @@
 from collections.abc import Sequence
 from typing import Annotated, Literal, Self, cast
 
-from pydantic import Discriminator, Field, JsonValue, Tag, field_validator, model_validator
+from pydantic import (
+    ConfigDict,
+    Discriminator,
+    Field,
+    JsonValue,
+    Tag,
+    field_validator,
+    model_validator,
+)
 
-from ....session_values import REQUEST_CONTEXT, EncryptedValue, sealed_variant
+from ....session_values import EXPERIMENTAL, REQUEST_CONTEXT, EncryptedValue, sealed_variant
 from ..models.base import SessionModel
 from ..models.callbacks import CallbackResult, EncryptedCallbackResult, TreeCallback
 from ..models.common import (
@@ -23,6 +31,7 @@ from ..models.configuration import (
     InstructionsContent,
     InstructionsKey,
     KeyedInstructions,
+    PartialAgentConfig,
 )
 from ..models.content import ContentBlock, TextContentBlock, refuse_unsupported_blocks
 from ..models.events import EventBatch
@@ -437,10 +446,51 @@ class SessionStartResponse(SessionModel):
 
 
 class SessionForkParams(SessionModel):
-    idempotency_key: str | None = None
-    source_session_id: SessionId
-    agent_config: AgentConfig | None = None
-    after_turn_id: TurnId | None = None
+    """Fork a Session: copy its conversation, through an ended Turn, into a new Session.
+
+    The fork copies whole Turns of the source, through `after_turn_id`, into a new Session;
+    the source does not change. A running Turn is never copied, and the source is not
+    interrupted. A refusal creates nothing: `SessionForkRejectedError` when the source
+    cannot be forked there (its `code` says why), `SessionTurnActiveError` when
+    `after_turn_id` is omitted while a compaction during the running Turn has merged the
+    ended Turns with it, or while the source's conversation was saved before Turns were
+    labelled (retry once it ends), `SessionConfigRejectedError` when the fork
+    cannot take `agent_config` (`immutable_field`, `invalid_workdir`, `context_does_not_fit`
+    or `invalid_config`), and `ChildSessionProcedureRefusedError` when the source is a
+    subagent's Session."""
+
+    idempotency_key: str | None = Field(
+        default=None,
+        description=(
+            "Reusing a key returns the fork the first call created, or the refusal its "
+            "creation ended with, whatever the rest of the request says; a repeat after the "
+            "first call stopped before creating the fork creates it as the repeat asks. A "
+            "refusal of the cut or of `agent_config` keeps no key. Use a new key for a new fork."
+        ),
+    )
+    source_session_id: SessionId = Field(description="The Session to fork.")
+    agent_config: PartialAgentConfig | None = Field(
+        default=None,
+        json_schema_extra=EXPERIMENTAL,
+        description=(
+            "Experimental: a minor release may change or remove it. "
+            "Changes to the source's configuration for the fork: the given fields replace the "
+            "source's values, and the keys given in `completion` and `compactionCompletion` "
+            "replace those keys only. When omitted, the fork has the source's configuration. "
+            "A host refuses a field it cannot change on a running Session with "
+            "`immutable_field`, a `workdir` that is not an absolute path to a directory with "
+            "`invalid_workdir`, a model the copied context does not fit with "
+            "`context_does_not_fit`, and a configuration that cannot run with "
+            "`invalid_config`."
+        ),
+    )
+    after_turn_id: TurnId | None = Field(
+        default=None,
+        description=(
+            "The last Turn the fork copies, included; it must have ended. When omitted, the "
+            "fork copies through the source's last ended Turn."
+        ),
+    )
 
 
 class SessionForkResponse(SessionModel):
@@ -894,7 +944,11 @@ class BackgroundProcessOutputParams(SessionModel):
 
     A streaming procedure, like `app_server/session/events/read`. The stream ends after the chunk
     whose `ended` is true, or with an error if the Runtime closes before the process ends.
+
+    This model is experimental: a minor release can change it without a compatibility path.
     """
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
 
     session_id: SessionId
     process_id: str
@@ -908,7 +962,12 @@ class BackgroundProcessOutputParams(SessionModel):
 
 
 class BackgroundProcessOutputChunk(SessionModel):
-    """One chunk of a background process's output, as raw bytes."""
+    """One chunk of a background process's output, as raw bytes.
+
+    This model is experimental: a minor release can change it without a compatibility path.
+    """
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
 
     output_base64: str = Field(description="The output bytes, base64-encoded and not decoded.")
     cursor: str = Field(
@@ -931,7 +990,11 @@ class BackgroundProcessStopParams(SessionModel):
     """Stop one background process.
 
     A retry with the same `idempotencyKey` gets the first result.
+
+    This model is experimental: a minor release can change it without a compatibility path.
     """
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
 
     idempotency_key: str | None = None
     session_id: SessionId
@@ -939,7 +1002,12 @@ class BackgroundProcessStopParams(SessionModel):
 
 
 class BackgroundProcessStopResponse(SessionModel):
-    """The process once it has ended. A process that had already ended is returned as it is."""
+    """The process once it has ended. A process that had already ended is returned as it is.
+
+    This model is experimental: a minor release can change it without a compatibility path.
+    """
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
 
     process: BackgroundProcess
     last_event_id: EventId

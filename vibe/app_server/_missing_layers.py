@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Coroutine
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from vibe.app_server._cached_layers import apply_cached_layers
@@ -28,12 +29,13 @@ from vibe.app_server._experiments_service import (
 )
 from vibe.app_server._launch_context import client_launch_context
 from vibe.app_server._model_catalog_service import ModelCatalogKey
+from vibe.app_server._session_config_cache import (
+    BuiltSessionConfig,
+    SessionConfigCache,
+    SessionConfigKey,
+)
 from vibe.core.config.default_orchestrator import build_default_orchestrator
 from vibe.core.experiments import wait as experiments_wait
-from vibe.core.experiments.cache import (
-    load_cached_eval_response,
-    store_cached_eval_response,
-)
 from vibe.core.experiments.wait import experiments_eval_runs
 from vibe.core.model_catalog import wait as model_catalog_wait
 from vibe.core.telemetry.send import credential_cache_key_is_current
@@ -59,14 +61,55 @@ class MissingLayerFetches:
         experiments: ExperimentsService,
         model_catalog: ModelCatalogService,
         credentials: PlatformCredentialFactory | None = None,
+        *,
+        session_configs: SessionConfigCache,
     ) -> None:
         self._org_config = org_config
         self._experiments = experiments
         self._model_catalog = model_catalog
         self._credentials = credentials
+        self._session_configs = session_configs
         # Holds each task so it is not collected mid-flight, and lets a
         # concurrent read for the same credential wait on it, not refetch.
         self._tasks: dict[tuple[str, str], asyncio.Task[Any]] = {}
+
+    async def _load_built(
+        self, harness_files: HarnessFilesManager
+    ) -> BuiltSessionConfig:
+        async def build() -> BuiltSessionConfig:
+            orchestrator = await build_default_orchestrator(harness_files=harness_files)
+            pre_org_config = orchestrator.config
+            org_key, tried, failure = await apply_cached_layers(
+                orchestrator,
+                self._org_config,
+                self._credentials,
+                model_catalog=self._model_catalog,
+                experiments=self._experiments,
+            )
+            return BuiltSessionConfig(
+                orchestrator,
+                pre_org_config=pre_org_config,
+                org_config_key=org_key,
+                org_config_tried=tried,
+                org_config_failure=failure,
+            )
+
+        cwd = (harness_files.cwd or Path.cwd()).expanduser().resolve()
+        return await self._session_configs.get(
+            SessionConfigKey.of(
+                cwd,
+                {},
+                org_config=True,
+                harness_files=harness_files,
+                credentials=self._credentials,
+            ),
+            harness_files,
+            self._org_config,
+            build,
+            self._credentials,
+            experiments=self._experiments,
+            model_catalog=self._model_catalog,
+        )
 
     async def load(
         self, harness_files: HarnessFilesManager, client_info: ClientInfo
@@ -74,27 +117,17 @@ class MissingLayerFetches:
         """The config a session started now would be built from, fetching
         what nothing is cached for.
         """
-        orchestrator = await build_default_orchestrator(harness_files=harness_files)
-        org_key, _, _ = await apply_cached_layers(
-            orchestrator,
-            self._org_config,
-            self._credentials,
-            model_catalog=self._model_catalog,
-        )
+        built = await self._load_built(harness_files)
         if not await self._fetch_missing(
-            orchestrator.config, org_key, harness_files, client_info
+            built.config_orchestrator.config,
+            built.org_config_key,
+            harness_files,
+            client_info,
         ):
-            return orchestrator
+            return built.config_orchestrator
         # Rebuilt rather than re-applied: the org config's cache key is read
         # from the config before the org config applies.
-        orchestrator = await build_default_orchestrator(harness_files=harness_files)
-        await apply_cached_layers(
-            orchestrator,
-            self._org_config,
-            self._credentials,
-            model_catalog=self._model_catalog,
-        )
-        return orchestrator
+        return (await self._load_built(harness_files)).config_orchestrator
 
     async def _fetch_missing(
         self,
@@ -119,7 +152,10 @@ class MissingLayerFetches:
                 "org_config",
                 cache_key,
                 lambda: _fetch_org_config(
-                    harness_files, self._org_config, self._credentials
+                    harness_files,
+                    self._org_config,
+                    self._experiments,
+                    self._credentials,
                 ),
             )
 
@@ -141,7 +177,7 @@ class MissingLayerFetches:
                 cache_key, fetch_config, credentials
             ):
                 return
-            if not _experiments_missing(fetch_config, credentials):
+            if not self._experiments_missing(fetch_config):
                 return
             key = await ExperimentsKey.of(
                 fetch_config, launch_context, credentials=credentials
@@ -152,13 +188,14 @@ class MissingLayerFetches:
                 held = await self._experiments.evaluate(key)
             except ExperimentsEvalFailedError:
                 return
+            if not credential_cache_key_is_current(
+                cache_key, fetch_config, credentials
+            ):
+                return
             # The read answers from the disk cache; an eval held from before
             # the cache was cleared is not written there by a fetch.
-            store_cached_eval_response(
-                fetch_config,
-                held.response,
-                fetched_for=key.credential,
-                credentials=credentials,
+            self._experiments.persist_cached_eval(
+                fetch_config, key, held.response, credentials=credentials
             )
 
         async def fetch_model_catalog() -> None:
@@ -178,7 +215,7 @@ class MissingLayerFetches:
         # Decided on the read's config, then again in the task on the org
         # config, which can turn either source on or off.
         fetches: list[tuple[asyncio.Task[None], float]] = []
-        if org is not None or _experiments_missing(config, self._credentials):
+        if org is not None or self._experiments_missing(config):
             task = self._task("experiments", cache_key, fetch_experiments)
             fetches.append((task, experiments_wait.EVAL_WAIT_CAP_SECONDS))
         if org is not None or await self._model_catalog_missing(config):
@@ -192,6 +229,13 @@ class MissingLayerFetches:
             *(asyncio.wait({task}, timeout=limit) for task, limit in fetches)
         )
         return True
+
+    def _experiments_missing(self, config: VibeConfigSchema) -> bool:
+        return (
+            experiments_eval_runs(config, self._credentials)
+            and self._experiments.cached_eval_response(config, self._credentials)
+            is None
+        )
 
     async def _model_catalog_missing(self, config: VibeConfigSchema) -> bool:
         key = ModelCatalogKey.current(config, self._credentials)
@@ -213,24 +257,16 @@ class MissingLayerFetches:
             del self._tasks[key]
 
 
-def _experiments_missing(
-    config: VibeConfigSchema, credentials: PlatformCredentialFactory | None
-) -> bool:
-    return (
-        experiments_eval_runs(config, credentials)
-        and load_cached_eval_response(config, credentials) is None
-    )
-
-
 async def _fetch_org_config(
     harness_files: HarnessFilesManager,
     org_config: OrgConfigService,
+    experiments: ExperimentsService,
     credentials: PlatformCredentialFactory | None,
 ) -> VibeConfigSchema:
     """Fill the process's org config; returns the config it applies to."""
     orchestrator = await build_default_orchestrator(harness_files=harness_files)
     org_key, _, _ = await apply_cached_layers(
-        orchestrator, None, credentials, model_catalog=None
+        orchestrator, None, credentials, model_catalog=None, experiments=experiments
     )
     failure = await org_config.ensure(org_key)
     if failure is not None:
@@ -239,7 +275,13 @@ async def _fetch_org_config(
             failure.outcome.value,
         )
         return orchestrator.config
-    await apply_cached_layers(orchestrator, org_config, credentials, model_catalog=None)
+    await apply_cached_layers(
+        orchestrator,
+        org_config,
+        credentials,
+        model_catalog=None,
+        experiments=experiments,
+    )
     return orchestrator.config
 
 

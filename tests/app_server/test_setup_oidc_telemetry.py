@@ -192,9 +192,18 @@ def sign_in_events(requests):
 async def test_onboarding_events_follow_real_service_without_polling(
     oidc_analytics, monkeypatch, outcome, has_api_key
 ):
+    from vibe.core.config import (
+        EnvValueOrigin,
+        forget_env_value_origin,
+        record_env_value_origin,
+    )
+
     service, store, callbacks, requests, sessions, set_nonce = oidc_analytics
     if has_api_key:
         monkeypatch.setenv("MISTRAL_API_KEY", "synthetic-api-key")
+        record_env_value_origin(
+            "MISTRAL_API_KEY", "synthetic-api-key", EnvValueOrigin.VIBE_HOME_ENV_FILE
+        )
     config = build_test_vibe_config(enable_telemetry=True)
 
     async def factory(info):
@@ -303,6 +312,7 @@ async def test_onboarding_events_follow_real_service_without_polling(
             assert "authorization_url" not in properties
         assert all(session.is_closed for session in sessions)
     finally:
+        forget_env_value_origin("MISTRAL_API_KEY")
         await handler.close()
 
 
@@ -338,6 +348,7 @@ async def test_host_telemetry_uses_initialize_identity(monkeypatch, process_serv
         worktrees=process_services.worktrees,
         experiments=process_services.experiments,
         model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
     )
     monkeypatch.setattr(
         handler, "_load_config", lambda cwd: asyncio.sleep(0, result=config)
@@ -725,7 +736,7 @@ async def test_success_never_falls_back_to_ambient_api_key_when_oidc_unavailable
             config_getter=lambda: config,
             launch_context=_launch_context(info),
             credentials=lambda env_var: ApiKeyPlatformCredentialProvider(
-                env_var, cli_oidc=False, bypass_oidc=True
+                env_var, bypass_oidc=True
             ),
         )
 

@@ -68,7 +68,11 @@ def _write_user_config(config_dir: Path, **fields: Any) -> None:
 
 
 async def _config(
-    catalog_filter: object | None, *, config_dir: Path | None = None, **user_fields: Any
+    catalog_filter: object | None,
+    *,
+    config_dir: Path | None = None,
+    catalog: ModelCatalogResponse | None = None,
+    **user_fields: Any,
 ) -> VibeConfigSchema:
     """The config on the example catalog and *catalog_filter*.
 
@@ -81,7 +85,7 @@ async def _config(
         growthbook.set_variants({
             ExperimentName.MODEL_CATALOG_FILTER.value: catalog_filter
         })
-    await apply_model_catalog(orchestrator, _catalog())
+    await apply_model_catalog(orchestrator, catalog or _catalog())
     # Written once the catalog is in the stack, like a session sees it.
     if config_dir is not None:
         _write_user_config(config_dir, **{"active_model": "", **user_fields})
@@ -134,17 +138,156 @@ async def test_a_full_user_model_under_a_hidden_id_stays(config_dir: Path) -> No
 
 
 @pytest.mark.asyncio
-async def test_a_user_setting_on_a_hidden_model_is_ignored(config_dir: Path) -> None:
+@pytest.mark.parametrize("key", [_FLASH, "glm-flash"], ids=["id", "catalog-alias"])
+@pytest.mark.parametrize("as_list", [False, True], ids=["models-table", "models-list"])
+async def test_a_user_setting_on_a_hidden_model_is_set_aside_quietly(
+    config_dir: Path, caplog: pytest.LogCaptureFixture, key: str, as_list: bool
+) -> None:
+    """Only the log says why: the user cannot act on a model the filter hides."""
+    settings = {key: {"temperature": 0.3}, _GLM: {"temperature": 0.4}}
+    models: Any = (
+        [{"name": name, **fields} for name, fields in settings.items()]
+        if as_list
+        else settings
+    )
+    with caplog.at_level(logging.WARNING):
+        config = await _config({"hide": [_FLASH]}, config_dir=config_dir, models=models)
+
+    assert _FLASH not in config.models
+    assert key not in config.models
+    assert config.models[_GLM].temperature == 0.4
+    assert config.validation_warnings == ()
+    assert config.missing_model_warnings == ()
+    assert (
+        f"settings for '{key}' in user-toml set aside, the filter hides it"
+        in caplog.text
+    )
+
+
+def test_a_model_two_layers_complete_under_a_hidden_id_is_kept() -> None:
+    catalog = {"models": {_FLASH: {"name": _FLASH, "provider": "mistral"}}}
+    user = {"models": {_FLASH: {"name": "local-flash", "temperature": 0.3}}}
+    project = {"models": {_FLASH: {"provider": "llamacpp"}}}
+
+    layers = _catalog_filter.without_settings_on_hidden_models(
+        [("model_catalog", catalog), ("user", user), ("project", project)],
+        [("model_catalog", {"models": {}}), ("user", user), ("project", project)],
+    )
+
+    assert dict(layers)["user"] == user
+    assert dict(layers)["project"] == project
+
+
+@pytest.mark.asyncio
+async def test_a_pin_on_a_hidden_model_with_settings_gives_one_notice(
+    config_dir: Path,
+) -> None:
     config = await _config(
         {"hide": [_FLASH]},
         config_dir=config_dir,
-        models=[{"name": _FLASH, "thinking": "low"}],
+        active_model=_FLASH,
+        models={_FLASH: {"temperature": 0.3}},
     )
 
-    assert _FLASH not in config.models
     assert config.validation_warnings == (
-        f"Settings for model '{_FLASH}' are ignored: no such model is available.",
+        f"Model '{_FLASH}' is not available — running '{_LARGE.upper()}'. "
+        "Pick another model to stop this notice.",
     )
+
+
+@pytest.mark.asyncio
+async def test_a_setting_on_an_alias_shared_with_a_hidden_model_applies_to_the_other(
+    config_dir: Path,
+) -> None:
+    catalog = parse_model_catalog_response({
+        "models": [_entry(_GLM, aliases=["glm"]), _entry(_FLASH, aliases=["glm"])]
+    })
+    assert catalog is not None
+
+    config = await _config(
+        {"hide": [_FLASH]},
+        config_dir=config_dir,
+        catalog=catalog,
+        models={"glm": {"temperature": 0.3}},
+    )
+
+    assert config.models[_GLM].temperature == 0.3
+    assert config.validation_warnings == ()
+
+
+@pytest.mark.asyncio
+async def test_a_setting_on_a_hidden_models_alias_named_like_a_builtin_is_set_aside(
+    config_dir: Path,
+) -> None:
+    """The catalog replaces the built-in models: its alias of a built-in's name
+    names the catalog model.
+    """
+    builtin = "mistral-medium-3.5"
+    assert builtin in {model.alias for model in DEFAULT_MODELS}
+    catalog = parse_model_catalog_response({
+        "models": [_entry(_LARGE), _entry(_FLASH, aliases=[builtin])]
+    })
+    assert catalog is not None
+
+    config = await _config(
+        {"hide": [_FLASH]},
+        config_dir=config_dir,
+        catalog=catalog,
+        models={builtin: {"temperature": 0.3}},
+    )
+
+    assert builtin not in config.models
+    assert config.validation_warnings == ()
+
+
+@pytest.mark.asyncio
+async def test_a_setting_named_like_a_builtin_applies_to_it_when_every_model_is_hidden(
+    config_dir: Path,
+) -> None:
+    """Hiding every catalog model brings the built-in models back: a name the
+    hidden model shared with one of them names the built-in again.
+    """
+    builtin = "mistral-medium-3.5"
+    catalog = parse_model_catalog_response({
+        "models": [_entry(_LARGE), _entry(_FLASH, aliases=[builtin])]
+    })
+    assert catalog is not None
+
+    config = await _config(
+        {"hide": [_FLASH, _LARGE]},
+        config_dir=config_dir,
+        catalog=catalog,
+        models={builtin: {"temperature": 0.3}},
+    )
+
+    assert config.models[builtin].temperature == 0.3
+    assert config.validation_warnings == ()
+
+
+@pytest.mark.asyncio
+async def test_a_user_setting_on_an_unknown_model_still_warns(config_dir: Path) -> None:
+    config = await _config(
+        {"hide": [_FLASH]},
+        config_dir=config_dir,
+        models={"zai-glm-5-3-flsh": {"temperature": 0.3}},
+    )
+
+    assert config.validation_warnings == (
+        "Settings for model 'zai-glm-5-3-flsh' are ignored: no such model is"
+        " available.",
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_user_setting_applies_again_once_its_model_is_shown(
+    config_dir: Path,
+) -> None:
+    config = await _config(
+        {"hide": [_GLM]}, config_dir=config_dir, models={_FLASH: {"temperature": 0.3}}
+    )
+
+    assert config.models[_FLASH].temperature == 0.3
+    assert config.validation_warnings == ()
 
 
 @pytest.mark.asyncio

@@ -1,6 +1,7 @@
 //! The box `/plugins` and `/skills` share: frame, option list, lines.
 
 use ratatui::layout::Rect;
+use ratatui::style::Style;
 use ratatui::text::Span;
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
@@ -68,7 +69,7 @@ pub(crate) fn draw_frame(f: &mut Frame, area: Rect, title: &str) {
 }
 
 /// Columns between the title and the first tab, and between tabs.
-const TAB_GAP: u16 = 2;
+pub(crate) const TAB_GAP: u16 = 2;
 
 /// Tabs after the title, each padded by a space: the open one a filled pill, the others plain, their counts dimmed; the open one alone when all do not fit. Each tab's area, for clicks.
 pub(crate) fn draw_tabs<T: Copy + PartialEq>(
@@ -98,25 +99,30 @@ pub(crate) fn draw_tabs<T: Copy + PartialEq>(
     areas
 }
 
-/// ` Name count `: the open tab on the cursor bar, as a highlighted row; another tab's name plain; each count dimmed.
 fn draw_tab(f: &mut Frame, x: u16, y: u16, label: &Label, open: bool) {
-    let (name, count) = match open {
+    let count = label.count.map(|number| number.to_string());
+    let right = f.area().right();
+    super::runs::draw(
+        f,
+        x,
+        y,
+        right,
+        &tab_spans(label.name, count.as_deref(), open),
+    );
+}
+
+/// ` name suffix `: the open tab on the cursor bar, as a highlighted row; another tab's name plain; the suffix (a count, a `✓`) dimmed.
+pub(crate) fn tab_spans(name: &str, suffix: Option<&str>, open: bool) -> Vec<(String, Style)> {
+    let (name_style, suffix_style) = match open {
         true => list_cursor::styles(true),
-        false => {
-            let plain = theme::on_bg::text();
-            (plain, theme::on_bg::muted())
-        }
+        false => (theme::on_bg::text(), theme::on_bg::muted()),
     };
-    let buffer = f.buffer_mut();
-    let head = format!(" {}", label.name);
-    let tail = label
-        .count
-        .map(|number| format!(" {number}"))
-        .unwrap_or_default();
-    let width = |text: &str| text.width() as u16;
-    buffer.set_string(x, y, &head, name);
-    buffer.set_string(x + width(&head), y, &tail, count);
-    buffer.set_string(x + width(&head) + width(&tail), y, " ", name);
+    let mut spans = vec![(format!(" {name}"), name_style)];
+    if let Some(suffix) = suffix {
+        spans.push((format!(" {suffix}"), suffix_style));
+    }
+    spans.push((" ".to_owned(), name_style));
+    spans
 }
 
 /// One option line, clipped to the option column so wide glyphs never reach the border.

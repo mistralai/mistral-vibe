@@ -1,7 +1,7 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use crate::core::wire::content::ContentBlock;
+use super::CheckpointContent;
 use crate::core::wire::tool::{ProtocolError, StructuredContent, ToolResult};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -87,7 +87,7 @@ impl<'de> Deserialize<'de> for CheckpointStructuredContent {
 pub(in crate::core::checkpoint::v1) enum CheckpointToolResult {
     Success {
         #[serde(default)]
-        content: Vec<ContentBlock>,
+        content: CheckpointContent,
         #[serde(
             default,
             skip_serializing_if = "CheckpointStructuredContent::is_absent"
@@ -98,7 +98,7 @@ pub(in crate::core::checkpoint::v1) enum CheckpointToolResult {
     },
     Failure {
         #[serde(default)]
-        content: Vec<ContentBlock>,
+        content: CheckpointContent,
         #[serde(
             default,
             skip_serializing_if = "CheckpointStructuredContent::is_absent"
@@ -118,7 +118,7 @@ impl CheckpointToolResult {
                 structured_content,
                 meta,
             } => Self::Success {
-                content: content.clone(),
+                content: CheckpointContent::capture(content),
                 structured_content: CheckpointStructuredContent::capture(structured_content),
                 meta: meta.clone(),
             },
@@ -128,7 +128,7 @@ impl CheckpointToolResult {
                 meta,
                 error,
             } => Self::Failure {
-                content: content.clone(),
+                content: CheckpointContent::capture(content),
                 structured_content: CheckpointStructuredContent::capture(structured_content),
                 meta: meta.clone(),
                 error: CheckpointProtocolError::capture(error),
@@ -136,14 +136,18 @@ impl CheckpointToolResult {
         }
     }
 
-    pub(in crate::core::checkpoint::v1) fn restore(self) -> ToolResult {
-        match self {
+    /// `container` names the result in a refusal.
+    pub(in crate::core::checkpoint::v1) fn restore(
+        self,
+        container: &str,
+    ) -> Result<ToolResult, String> {
+        Ok(match self {
             Self::Success {
                 content,
                 structured_content,
                 meta,
             } => ToolResult::Success {
-                content,
+                content: content.restore(container)?,
                 structured_content: structured_content.restore(),
                 meta,
             },
@@ -153,11 +157,11 @@ impl CheckpointToolResult {
                 meta,
                 error,
             } => ToolResult::Failure {
-                content,
+                content: content.restore(container)?,
                 structured_content: structured_content.restore(),
                 meta,
                 error: error.restore(),
             },
-        }
+        })
     }
 }

@@ -283,7 +283,8 @@ def _usage(context_tokens: int | None) -> SessionUsageUpdatedEvent:
 def _checkpoint(kind: str, index: int) -> HistoryEntryAddedEvent:
     """A checkpoint as the local runtime sends it: a rewind is a ``custom``
     one that names its kind in an annotation, and a ``compaction_started``
-    one is a compaction still generating, before its outcome is known.
+    one is a compaction still generating, before its outcome is known. A
+    ``failed_target_compaction`` is a failure as the target runtime records it.
     """
     annotations: dict[str, JsonValue] = {}
     details: JsonValue = None
@@ -297,6 +298,9 @@ def _checkpoint(kind: str, index: int) -> HistoryEntryAddedEvent:
         case "failed_compaction":
             api_kind = "compaction"
             details = {"error": {"code": "model_stream_failed"}}
+        case "failed_target_compaction":
+            api_kind = "compaction"
+            details = {"outcome": "failed", "code": "model_stream_failed"}
         case _:
             api_kind = "custom"
             annotations["vibe.checkpointKind"] = kind
@@ -366,6 +370,7 @@ def _context_tokens(state: ApiSessionState) -> int | None:
         ("rewind", 150),
         ("model_change", 150),
         ("failed_compaction", 150),
+        ("failed_target_compaction", 150),
         # A compaction resets it to the all-zero reading.
         ("compaction", 0),
     ],
@@ -1261,3 +1266,49 @@ async def test_a_failing_on_shown_listener_does_not_abort_approval_prompt() -> N
     )
     answer = await asking
     assert answer.choice == "approve"
+
+
+def test_session_api_open_question_callback_tolerates_unknown_fields() -> None:
+    from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+        CallbackOpenedEvent,
+        ClientToolCallback,
+    )
+    from vibe.app_server._session_api_session import ApiSessionState
+    from vibe.app_server.models import (
+        PublicCallbackEntry,
+        UserInputCallbackDetail,
+        validate_history_entry,
+    )
+
+    batches, call = _question_batches()
+    state = ApiSessionState("session-1", [Path("/work")])
+    question = ClientToolCallback(
+        id="api-question-1",
+        turn_id="turn-1",
+        tool_call_id="question-1",
+        name="ui.ask_user_question",
+        input={
+            "questions": [
+                {
+                    "question": "Enqueue the PR?",
+                    "context": "CI is green.",
+                    "options": [{"label": "Yes", "recommended": True}, {"label": "No"}],
+                }
+            ],
+            "futureRequestField": True,
+        },
+    )
+    state.apply(
+        batches.batch(
+            TurnStartedEvent(turn=TurnState(id="turn-1", status="running")),
+            HistoryEntryAddedEvent(entry=call),
+            CallbackOpenedEvent(callback=question),
+        )
+    )
+
+    raw = state.open_callback_entry(question)
+    assert raw is not None
+    callback = validate_history_entry(raw)
+    assert isinstance(callback, PublicCallbackEntry)
+    assert isinstance(callback.detail, UserInputCallbackDetail)
+    assert callback.detail.request.questions[0].question == "Enqueue the PR?"

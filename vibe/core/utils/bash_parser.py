@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Collection
 from functools import lru_cache
 
-from tree_sitter import Language, Node, Parser
+from tree_sitter import Language, Node, Parser, Tree
 import tree_sitter_bash as tsbash
 
 
@@ -15,6 +15,29 @@ def bash_parser() -> Parser:
     padded delimiter line where bash does not.
     """
     return Parser(Language(tsbash.language()))
+
+
+# Larger commands are parsed afresh: their trees are too big to keep for the
+# whole process.
+_CACHED_SOURCE_BYTES = 16 * 1024
+
+
+def parse_bash(source: bytes) -> Tree:
+    """``source`` parsed once when small: a permission check reads one command
+    several ways.
+    """
+    if len(source) > _CACHED_SOURCE_BYTES:
+        return _parse(source)
+    return _parse_cached(source)
+
+
+@lru_cache(maxsize=128)
+def _parse_cached(source: bytes) -> Tree:
+    return _parse(source)
+
+
+def _parse(source: bytes) -> Tree:
+    return bash_parser().parse(source)
 
 
 def walk(root: Node, *, skip: Collection[str] = ()) -> list[Node]:

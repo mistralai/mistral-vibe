@@ -120,14 +120,14 @@ fn look() -> Look {
 
 /// The `Look` for an XTVERSION reply; no reply gets whole cells, which every terminal draws, Terminal.app included.
 fn look_for_reply(reply: &str) -> Look {
-    const NATIVE: [&str; 4] = ["ghostty ", "kitty(", "WezTerm ", "rex "];
     if reply.is_empty() {
-        Look::Cells
-    } else if NATIVE.iter().any(|name| reply.starts_with(name)) {
-        Look::Glyphs(&UPPER)
-    } else {
-        Look::Glyphs(&UPPER_STANDARD)
+        return Look::Cells;
     }
+    let terminal = terminal_detect::from_xtversion(reply, &terminal_detect::Env);
+    look_for(
+        terminal.unwrap_or(terminal_detect::UNKNOWN),
+        reply.starts_with("rex "),
+    )
 }
 
 /// The `Look` for a `terminal_detect` value; `rex` marks Rex, which has none.

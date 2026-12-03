@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from acp.schema import LogoutResponse
 from dotenv import dotenv_values
 import keyring
 from keyring.errors import KeyringError
@@ -385,3 +386,33 @@ class TestACPAuthSignOut:
 
         with pytest.raises(InvalidRequestError, match=AuthStateKind.SIGNED_OUT.value):
             await acp_agent_loop.ext_method("auth/signOut", {})
+
+
+class TestACPLogout:
+    @pytest.mark.asyncio
+    async def test_signs_out_dotenv_key(
+        self, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv(DEFAULT_MISTRAL_API_ENV_KEY, raising=False)
+        write_env_file(config_dir, f"{DEFAULT_MISTRAL_API_ENV_KEY}=file-key\n")
+        acp_agent_loop = build_acp_agent_loop(build_mistral_provider())
+
+        response = await acp_agent_loop.logout()
+
+        assert response == LogoutResponse()
+        assert DEFAULT_MISTRAL_API_ENV_KEY not in dotenv_values(config_dir / ".env")
+        status = await acp_agent_loop.ext_method("auth/status", {})
+        assert status["authenticated"] is False
+        assert status["authState"] == AuthStateKind.SIGNED_OUT.value
+
+    @pytest.mark.asyncio
+    async def test_refuses_key_from_editor_environment(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(DEFAULT_MISTRAL_API_ENV_KEY, "process-key")
+        acp_agent_loop = build_acp_agent_loop(build_mistral_provider())
+
+        with pytest.raises(InvalidRequestError, match=AuthStateKind.PROCESS_ENV.value):
+            await acp_agent_loop.logout()
+
+        assert os.environ[DEFAULT_MISTRAL_API_ENV_KEY] == "process-key"

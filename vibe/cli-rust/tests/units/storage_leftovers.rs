@@ -139,11 +139,21 @@ fn the_clean_request_and_answer_match_the_app_server_protocol() {
     assert_eq!(method::STORAGE_LEFTOVERS_CLEAN, "storage/leftovers/clean");
     let params = StorageLeftoversCleanParams {
         worktree_ids: vec!["w".into()],
+        broken_worktree_ids: vec![],
         folder_ids: vec![],
     };
     assert_eq!(
         serde_json::to_value(params).unwrap(),
         json!({"worktreeIds": ["w"], "folderIds": []})
+    );
+    let broken_params = StorageLeftoversCleanParams {
+        worktree_ids: vec![],
+        broken_worktree_ids: vec!["b".into()],
+        folder_ids: vec![],
+    };
+    assert_eq!(
+        serde_json::to_value(broken_params).unwrap(),
+        json!({"worktreeIds": [], "brokenWorktreeIds": ["b"], "folderIds": []})
     );
     let older: StorageLeftoversCleanResponse = vibe_rs::utils::json::read(&json!({}));
     assert!(older.removed.is_empty() && older.kept.is_empty());

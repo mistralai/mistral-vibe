@@ -1,6 +1,6 @@
 [project]
 name = "mistral-vibe"
-version = "3.2.0"
+version = "3.2.1"
 description = "Minimal CLI coding agent by Mistral"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -28,7 +28,7 @@ classifiers = [
     "Topic :: Utilities",
 ]
 dependencies = [
-    "agent-client-protocol==0.11.0",
+    "agent-client-protocol==1.0.0",
     "annotated-types==0.7.0",
     "anyio==4.15.1",
     "attrs==26.1.0",
@@ -45,6 +45,7 @@ dependencies = [
     "croniter==6.2.4",
     "cryptography==50.0.0",
     "eval-type-backport==0.3.1",
+    "filelock==4.2.1",
     "gitdb==4.0.12",
     "gitpython==3.2.1",
     "giturlparse==0.15.0",
@@ -74,7 +75,8 @@ dependencies = [
     "mcp-types==2.3.0",
     "miniaudio==1.73",
     "mistralai==3.5.0",
-    "mistralai-vibe-harness==0.1.28",
+    "mistralai-otel-observability==0.5.2",
+    "mistralai-vibe-harness==0.1.33",
     "more-itertools==11.0.2",
     "opentelemetry-api==1.45.1",
     "opentelemetry-exporter-http-transport==0.66b1",

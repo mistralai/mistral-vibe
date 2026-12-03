@@ -182,7 +182,11 @@ class BackgroundProcess(SessionModel):
 
     `orphaned` means the Runtime lost track of the process, for example after a restart, and
     cannot say how it ended. `exitCode` is set only for `completed` and `failed`.
+
+    This model is experimental: a minor release can change it without a compatibility path.
     """
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
 
     process_id: str
     command: str
@@ -270,7 +274,9 @@ class SessionState(SessionModel):
     background_processes: list[BackgroundProcess] = Field(
         default_factory=list,
         exclude_if=lambda processes: not processes,
+        json_schema_extra=EXPERIMENTAL,
         description=(
+            "Experimental: a minor release may change or remove it. "
             "The Session's background processes, ordered by `startedAt` then `processId`: the "
             "running ones and the most recently finished ones. Absent means the same as empty. "
             "`background_processes_updated` replaces the list on each change. Only a Host that "

@@ -128,12 +128,17 @@ class SessionTelemetry:
         error_code: str | None = None,
         error_reason: str | None = None,
         shell_call: ShellCallQuality | None = None,
+        approval_reason: str | None = None,
+        grant_scope_kind: str | None = None,
+        model: str | None = None,
+        session_id: str | None = None,
+        parent_session_id: str | None = None,
     ) -> None:
         send_unified_tool_call_finished(
             self._client,
             tool_name=tool_name,
             status=status,
-            model=self._model,
+            model=self._model if model is None else model,
             agent_profile_name=agent_profile_name,
             approval_policy=approval_policy,
             nb_files_created=nb_files_created,
@@ -146,6 +151,10 @@ class SessionTelemetry:
             error_code=error_code,
             error_reason=error_reason,
             shell_call=shell_call,
+            approval_reason=approval_reason,
+            grant_scope_kind=grant_scope_kind,
+            session_id=session_id,
+            parent_session_id=parent_session_id,
         )
 
     def record_subagent_tool_call_finished(
@@ -173,17 +182,27 @@ class SessionTelemetry:
         nb_context_tokens_before: int,
         auto_compact_threshold: int,
         status: Literal["success", "failure", "cancelled"],
+        session_id: str | None = None,
+        parent_session_id: str | None = None,
     ) -> None:
         self._client.send_auto_compact_triggered(
             nb_context_tokens_before=nb_context_tokens_before,
             auto_compact_threshold=auto_compact_threshold,
             status=status,
+            session_id=session_id,
+            parent_session_id=parent_session_id,
         )
 
     def record_compaction_failed(
-        self, *, reason: Literal["tool_call", "empty_summary"]
+        self,
+        *,
+        reason: Literal["tool_call", "empty_summary"],
+        session_id: str | None = None,
+        parent_session_id: str | None = None,
     ) -> None:
-        self._client.send_compaction_failed(reason=reason)
+        self._client.send_compaction_failed(
+            reason=reason, session_id=session_id, parent_session_id=parent_session_id
+        )
 
     def record_artifact_detected(
         self,

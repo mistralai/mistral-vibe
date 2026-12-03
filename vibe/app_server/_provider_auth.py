@@ -179,21 +179,22 @@ def probe_keyring(env_var: str) -> SourceProbe:
 def probe_cli_oidc() -> SourceProbe:
     """Inspect the CLI OIDC sign-in, distinguishing signed out from unreadable.
 
-    ``read_stored_oidc_credential`` answers the non-secret marker when a
-    sign-in matching the configured issuer, client, and audience is stored,
-    and ``None`` when none is. Unreadable storage and an invalid OIDC
-    configuration report the sign-in unavailable: signing in would hit the
-    same error, so it is not "signed out". Resolution reads the same session
-    but treats either error as no credential.
+    ``read_stored_oidc_tokens`` answers the matching stored session when one
+    exists for the configured issuer, client, and audience, and ``None`` when
+    none is stored. Unreadable storage and an invalid OIDC configuration
+    report the sign-in unavailable: signing in would hit the same error, so it
+    is not "signed out". Resolution reads the same session but treats either
+    error as no credential.
     """
     from vibe.setup.auth._oidc_config import OidcError
     from vibe.setup.auth._oidc_credentials import OidcStorageError
-    from vibe.setup.auth._oidc_runtime import read_stored_oidc_credential
+    from vibe.setup.auth._oidc_runtime import read_stored_oidc_tokens
 
     try:
-        return SourceProbe(value=read_stored_oidc_credential())
+        tokens = read_stored_oidc_tokens()
     except (OidcError, OidcStorageError):
         return SourceProbe(unavailable=True)
+    return SourceProbe(value="cli_oidc" if tokens is not None else None)
 
 
 def _auth_kind(provider: ProviderConfig) -> ProviderAuthKind:

@@ -1,6 +1,9 @@
 use super::*;
+use rstest::rstest;
+
+use super::super::{CompactionPhase, CompactionProjection, CompactionProjectionFit};
 use crate::core::prompt::PromptSettings;
-use crate::core::wire::content::ResourceContents;
+use crate::core::wire::content::{MetaObject, ResourceContents, TextContent};
 use crate::core::wire::message::{
     AssistantPart, AssistantSemanticPart, InstructionsNote, ToolArguments, ToolOutcome,
 };
@@ -776,4 +779,590 @@ fn instructions_shrink_the_user_carry() {
         carried_without - carried_with >= instructions_share - 20,
         "{carried_without} {carried_with} {instructions_share}"
     );
+}
+
+fn meta_object(value: serde_json::Value) -> MetaObject {
+    MetaObject(
+        value
+            .as_object()
+            .expect("meta must be a JSON object")
+            .clone(),
+    )
+}
+
+fn text_block_with_meta(text: impl Into<String>, meta: Option<MetaObject>) -> ContentBlock {
+    let mut block = TextContent::new(text);
+    block.meta = meta;
+    ContentBlock::Text(block)
+}
+
+fn omitted_block(text: impl Into<String>) -> ContentBlock {
+    text_block_with_meta(
+        text,
+        Some(meta_object(serde_json::json!({ "core.omitFromCut": true }))),
+    )
+}
+
+fn identity_meta() -> MetaObject {
+    meta_object(serde_json::json!({
+        "client.inputId": "session-1/cmd-1",
+        "client_message_id": "user-1",
+        "client.fromSession": { "sessionId": "starter-1", "role": "starter" },
+    }))
+}
+
+fn single_cut_text(stored: &StoredMessage) -> (&TextContent, bool) {
+    let Message::User { content, context } = &stored.message else {
+        panic!("expected a user message, got {stored:?}");
+    };
+    let [ContentBlock::Text(block)] = content.as_slice() else {
+        panic!("expected a single text block, got {content:?}");
+    };
+    (block, *context)
+}
+
+#[rstest]
+#[case::regular(false)]
+#[case::context(true)]
+fn a_cut_carried_message_keeps_its_block_meta_and_context(#[case] context: bool) {
+    let image_cost = budget(None).image_cost;
+    let request = StoredMessage::visible(Message::User {
+        content: vec![text_block_with_meta(
+            format!("Fix the parser {}", "a".repeat(4_000)),
+            Some(identity_meta()),
+        )],
+        context,
+    });
+
+    let carried = collect_user_messages(
+        std::slice::from_ref(&request),
+        64,
+        ImageDeliveryMode::Native,
+        image_cost,
+    )
+    .expect("the carry is collected");
+
+    let [cut] = carried.as_slice() else {
+        panic!("one carried message, got {carried:?}");
+    };
+    let (block, kept_context) = single_cut_text(cut);
+    assert_ne!(cut.message, request.message, "the message is cut");
+    assert!(block.text.starts_with("Fix the parser"), "{}", block.text);
+    assert!(block.text.contains(TRUNCATION_MARKER_END), "{}", block.text);
+    assert_eq!(block.meta, Some(identity_meta()));
+    assert_eq!(kept_context, context);
+}
+
+#[rstest]
+#[case::after_user_block(
+    vec![
+        text_block_with_meta(format!("Fix the parser {}", "a".repeat(4_000)), Some(identity_meta())),
+        omitted_block("OMITTED_BLOCK_PAYLOAD"),
+    ],
+    "Fix the parser",
+    None,
+)]
+#[case::before_user_block(
+    vec![
+        omitted_block("OMITTED_BLOCK_PAYLOAD"),
+        text_block_with_meta(format!("Fix the parser {}", "a".repeat(4_000)), Some(identity_meta())),
+    ],
+    "Fix the parser",
+    None,
+)]
+#[case::between_user_blocks(
+    vec![
+        text_block_with_meta("First part", Some(identity_meta())),
+        omitted_block(format!("OMITTED_BLOCK_PAYLOAD {}", "x".repeat(4_000))),
+        text_block_with_meta("final part", None),
+    ],
+    "First part",
+    Some("final part"),
+)]
+fn a_cut_carried_message_omits_marked_blocks(
+    #[case] content: Vec<ContentBlock>,
+    #[case] expected_prefix: &str,
+    #[case] expected_suffix: Option<&str>,
+) {
+    let image_cost = budget(None).image_cost;
+    let request = StoredMessage::visible(Message::User {
+        content,
+        context: false,
+    });
+
+    let carried = collect_user_messages(
+        std::slice::from_ref(&request),
+        64,
+        ImageDeliveryMode::Native,
+        image_cost,
+    )
+    .expect("the carry is collected");
+
+    let [cut] = carried.as_slice() else {
+        panic!("one carried message, got {carried:?}");
+    };
+    let (block, kept_context) = single_cut_text(cut);
+    assert!(!kept_context);
+    assert!(
+        !block.text.contains("OMITTED_BLOCK_PAYLOAD"),
+        "{}",
+        block.text
+    );
+    assert!(block.text.starts_with(expected_prefix), "{}", block.text);
+    if let Some(suffix) = expected_suffix {
+        assert!(block.text.ends_with(suffix), "{}", block.text);
+    }
+    assert_eq!(block.meta, Some(identity_meta()));
+}
+
+#[rstest]
+#[case::identity_on_second_block(
+    vec![
+        text_block_with_meta(format!("Prepended rewrite {}", "a".repeat(2_000)), None),
+        text_block_with_meta(format!("Original request {}", "b".repeat(2_000)), Some(identity_meta())),
+    ],
+    Some(identity_meta()),
+)]
+#[case::first_seen_key_wins_across_retained_blocks(
+    vec![
+        text_block_with_meta(
+            format!("First block {}", "a".repeat(2_000)),
+            Some(meta_object(serde_json::json!({
+                "shared": "from-first",
+                "onlyFirst": 1,
+            }))),
+        ),
+        omitted_block("OMITTED_BLOCK_PAYLOAD"),
+        text_block_with_meta(
+            format!("Second block {}", "b".repeat(2_000)),
+            Some(meta_object(serde_json::json!({
+                "shared": "from-second",
+                "client.inputId": "session-1/cmd-2",
+            }))),
+        ),
+    ],
+    Some(meta_object(serde_json::json!({
+        "shared": "from-first",
+        "onlyFirst": 1,
+        "client.inputId": "session-1/cmd-2",
+    }))),
+)]
+#[case::no_retained_meta_returns_none(
+    vec![
+        text_block_with_meta(format!("Plain user text {}", "a".repeat(4_000)), None),
+        omitted_block("OMITTED_BLOCK_PAYLOAD"),
+    ],
+    None,
+)]
+fn a_cut_carried_message_merges_retained_block_meta(
+    #[case] content: Vec<ContentBlock>,
+    #[case] expected_meta: Option<MetaObject>,
+) {
+    let image_cost = budget(None).image_cost;
+    let request = StoredMessage::visible(Message::User {
+        content,
+        context: false,
+    });
+
+    let carried = collect_user_messages(
+        std::slice::from_ref(&request),
+        64,
+        ImageDeliveryMode::Native,
+        image_cost,
+    )
+    .expect("the carry is collected");
+
+    let [cut] = carried.as_slice() else {
+        panic!("one carried message, got {carried:?}");
+    };
+    let (block, _) = single_cut_text(cut);
+    assert_eq!(block.meta, expected_meta);
+}
+
+#[test]
+fn a_cut_carried_message_keeps_blocks_with_omit_from_cut_false() {
+    let image_cost = budget(None).image_cost;
+    let kept_meta = meta_object(serde_json::json!({ "core.omitFromCut": false }));
+    let request = StoredMessage::visible(Message::User {
+        content: vec![
+            text_block_with_meta("Keep this prefix", Some(kept_meta.clone())),
+            text_block_with_meta("a".repeat(4_000), None),
+        ],
+        context: false,
+    });
+
+    let carried = collect_user_messages(
+        std::slice::from_ref(&request),
+        64,
+        ImageDeliveryMode::Native,
+        image_cost,
+    )
+    .expect("the carry is collected");
+
+    let [cut] = carried.as_slice() else {
+        panic!("one carried message, got {carried:?}");
+    };
+    let (block, _) = single_cut_text(cut);
+    assert!(block.text.starts_with("Keep this prefix"), "{}", block.text);
+    assert_eq!(block.meta, Some(kept_meta));
+}
+
+#[test]
+fn omitted_block_overflow_still_carries_older_fitting_user_message() {
+    let image_cost = budget(None).image_cost;
+    let older = user("First, inspect the parser");
+    let newer = StoredMessage::visible(Message::User {
+        content: vec![
+            text_block_with_meta("Then fix the bug", Some(identity_meta())),
+            omitted_block("x".repeat(4_000)),
+        ],
+        context: false,
+    });
+
+    let carried = collect_user_messages(
+        &[older.clone(), newer],
+        64,
+        ImageDeliveryMode::Native,
+        image_cost,
+    )
+    .expect("the carry is collected");
+
+    assert_eq!(carried.len(), 2, "expected both messages, got {carried:?}");
+    assert_eq!(carried[0], older);
+    let (block, kept_context) = single_cut_text(&carried[1]);
+    assert!(!kept_context);
+    assert_eq!(block.text, "Then fix the bug");
+    assert_eq!(block.meta, Some(identity_meta()));
+}
+
+#[test]
+fn omitted_only_user_message_falls_back_to_unfiltered_blocks_and_stays_in_context() {
+    let image_cost = budget(None).image_cost;
+    let omitted_meta = meta_object(serde_json::json!({
+        "core.omitFromCut": true,
+        "client.inputId": "only-omitted",
+    }));
+    let omitted_only = StoredMessage::visible(Message::User {
+        content: vec![text_block_with_meta(
+            format!("Only omitted text {}", "a".repeat(4_000)),
+            Some(omitted_meta.clone()),
+        )],
+        context: false,
+    });
+
+    let carried = collect_user_messages(
+        std::slice::from_ref(&omitted_only),
+        64,
+        ImageDeliveryMode::Native,
+        image_cost,
+    )
+    .expect("the carry is collected");
+
+    let [cut] = carried.as_slice() else {
+        panic!("omitted-only message must still be carried, got {carried:?}");
+    };
+    let (block, _) = single_cut_text(cut);
+    assert!(
+        block.text.starts_with("Only omitted text"),
+        "{}",
+        block.text
+    );
+    assert!(block.text.contains(TRUNCATION_MARKER_END), "{}", block.text);
+    assert_eq!(block.meta, Some(omitted_meta.clone()));
+
+    let canonical = vec![
+        system("agent system prompt"),
+        omitted_only,
+        reply("Understood.", &[]),
+    ];
+    let full_size = size(&[
+        canonical[0].clone(),
+        canonical[1].clone(),
+        canonical[2].clone(),
+        prompt_message(""),
+    ]);
+    let short_size = size(&[
+        canonical[0].clone(),
+        user("Only omitted text"),
+        canonical[2].clone(),
+        prompt_message(""),
+    ]);
+    let threshold = short_size + (full_size - short_size) / 2;
+    let fit = CompactionProjection::initial(
+        &canonical,
+        system("agent system prompt"),
+        "",
+        &[],
+        budget(Some(threshold)),
+        &prompts(),
+    )
+    .expect("projection fits");
+
+    let CompactionProjectionFit::Fitted(projection) = fit else {
+        panic!("expected fitted projection");
+    };
+    assert_eq!(*projection.phase(), CompactionPhase::InContext);
+    let (projected_block, _) = single_cut_text(&projection.model_messages()[1]);
+    assert!(
+        projected_block.text.starts_with("Only omitted text"),
+        "{}",
+        projected_block.text
+    );
+    assert_eq!(projected_block.meta, Some(omitted_meta));
+}
+
+#[test]
+fn image_with_omitted_block_is_not_cut_and_newest_stays_whole() {
+    let image_cost = budget(None).image_cost;
+    let request = StoredMessage::visible(Message::User {
+        content: vec![
+            ContentBlock::text("Inspect this screenshot"),
+            ContentBlock::image("aW1hZ2U=", "image/png"),
+            omitted_block("x".repeat(4_000)),
+        ],
+        context: false,
+    });
+
+    let carried = collect_user_messages(
+        std::slice::from_ref(&request),
+        64,
+        ImageDeliveryMode::Native,
+        image_cost,
+    )
+    .expect("the carry is collected");
+
+    assert_eq!(carried, vec![request.clone()]);
+
+    let history = vec![system("agent system prompt"), request, reply("Seen.", &[])];
+    let fitted =
+        fit_latest_user_message_to_budget(&history, &[], 64, ImageDeliveryMode::Native, image_cost)
+            .expect("fit completes");
+    assert_eq!(fitted, None);
+}
+
+#[rstest]
+#[case::regular(false)]
+#[case::context(true)]
+fn fit_latest_user_message_to_budget_preserves_meta_context_and_omits_marked_blocks(
+    #[case] context: bool,
+) {
+    let image_cost = budget(None).image_cost;
+    let request = StoredMessage::visible(Message::User {
+        content: vec![
+            text_block_with_meta(format!("Fix the parser {}", "a".repeat(4_000)), None),
+            omitted_block("OMITTED_BLOCK_PAYLOAD"),
+            text_block_with_meta("Keep trailing note", Some(identity_meta())),
+        ],
+        context,
+    });
+    let messages = vec![system("agent system prompt"), request, reply("Done.", &[])];
+    let full_size = size(&messages);
+    let short_size = size(&[
+        messages[0].clone(),
+        user("Fix the parser"),
+        messages[2].clone(),
+    ]);
+    let threshold = short_size + (full_size - short_size) / 4;
+
+    let fitted = fit_latest_user_message_to_budget(
+        &messages,
+        &[],
+        threshold,
+        ImageDeliveryMode::Native,
+        image_cost,
+    )
+    .expect("fit succeeds")
+    .expect("user message fits after cut");
+
+    let (block, kept_context) = single_cut_text(&fitted[1]);
+    assert_eq!(kept_context, context);
+    assert!(
+        !block.text.contains("OMITTED_BLOCK_PAYLOAD"),
+        "{}",
+        block.text
+    );
+    assert!(block.text.starts_with("Fix the parser"), "{}", block.text);
+    assert!(block.text.ends_with("Keep trailing note"), "{}", block.text);
+    assert_eq!(block.meta, Some(identity_meta()));
+}
+
+#[rstest]
+#[case::two_empty_retained_blocks(vec![
+    ContentBlock::text(""),
+    ContentBlock::text(""),
+    omitted_block(format!("Only real text {}", "a".repeat(4_000))),
+])]
+#[case::whitespace_only_retained_block(vec![
+    ContentBlock::text("   \t  "),
+    omitted_block(format!("Only real text {}", "a".repeat(4_000))),
+])]
+fn empty_or_whitespace_retained_blocks_fall_back_to_all_blocks(#[case] content: Vec<ContentBlock>) {
+    let image_cost = budget(None).image_cost;
+    let request = StoredMessage::visible(Message::User {
+        content,
+        context: false,
+    });
+
+    let carried = collect_user_messages(
+        std::slice::from_ref(&request),
+        64,
+        ImageDeliveryMode::Native,
+        image_cost,
+    )
+    .expect("the carry is collected");
+
+    let [cut] = carried.as_slice() else {
+        panic!("expected one carried message, got {carried:?}");
+    };
+    let (block, _) = single_cut_text(cut);
+    assert!(
+        block.text.contains("Only real text"),
+        "expected fallback to unfiltered blocks, got {:?}",
+        block.text
+    );
+    assert!(block.text.contains(TRUNCATION_MARKER_END), "{}", block.text);
+}
+
+#[test]
+fn whitespace_only_unmarked_message_keeps_existing_cut_behavior() {
+    let image_cost = budget(None).image_cost;
+    let request = user(" ".repeat(4_000));
+
+    let carried = collect_user_messages(
+        std::slice::from_ref(&request),
+        64,
+        ImageDeliveryMode::Native,
+        image_cost,
+    )
+    .expect("the carry is collected");
+
+    let [cut] = carried.as_slice() else {
+        panic!("expected one carried message, got {carried:?}");
+    };
+    let (block, _) = single_cut_text(cut);
+    assert!(block.text.contains(TRUNCATION_MARKER_END), "{}", block.text);
+}
+
+#[test]
+fn unmarked_multi_block_overflow_stops_carrying_older_messages() {
+    let image_cost = budget(None).image_cost;
+    let older = user("Older request");
+    let newer = StoredMessage::visible(Message::User {
+        content: (0..12)
+            .map(|index| ContentBlock::text(format!("p{index}")))
+            .collect(),
+        context: false,
+    });
+    let joined = StoredMessage::visible(Message::user_text(
+        (0..12)
+            .map(|index| format!("p{index}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    ));
+    let whole_cost =
+        estimate_user_message_tokens(&newer, ImageDeliveryMode::Native, image_cost).unwrap();
+    let joined_cost =
+        estimate_user_message_tokens(&joined, ImageDeliveryMode::Native, image_cost).unwrap();
+    let older_cost =
+        estimate_user_message_tokens(&older, ImageDeliveryMode::Native, image_cost).unwrap();
+    let max_tokens = whole_cost - 1;
+    assert!(
+        joined_cost + older_cost <= max_tokens,
+        "test setup requires joined + older ({} + {}) <= budget ({max_tokens}) < whole ({whole_cost})",
+        joined_cost,
+        older_cost
+    );
+
+    let carried = collect_user_messages(
+        &[older, newer],
+        max_tokens,
+        ImageDeliveryMode::Native,
+        image_cost,
+    )
+    .expect("the carry is collected");
+
+    assert_eq!(
+        carried.len(),
+        1,
+        "unmarked overflow must stop carry, got {carried:?}"
+    );
+    let (block, _) = single_cut_text(&carried[0]);
+    assert_eq!(block.text, text(&joined));
+}
+
+#[test]
+fn omitted_only_cut_updates_remaining_budget_for_older_messages() {
+    let image_cost = budget(None).image_cost;
+    let oldest = user("Oldest message that exceeds remaining budget");
+    let middle = user("Middle message that fits");
+    let newest_plain = user("Newest short");
+    let newest = StoredMessage::visible(Message::User {
+        content: vec![
+            ContentBlock::text("Newest short"),
+            omitted_block("x".repeat(4_000)),
+        ],
+        context: false,
+    });
+    let newest_cut_cost =
+        estimate_user_message_tokens(&newest_plain, ImageDeliveryMode::Native, image_cost).unwrap();
+    let middle_cost =
+        estimate_user_message_tokens(&middle, ImageDeliveryMode::Native, image_cost).unwrap();
+    let max_tokens = newest_cut_cost + middle_cost;
+
+    let carried = collect_user_messages(
+        &[oldest, middle.clone(), newest],
+        max_tokens,
+        ImageDeliveryMode::Native,
+        image_cost,
+    )
+    .expect("the carry is collected");
+
+    assert_eq!(carried, vec![middle, newest_plain]);
+}
+
+#[test]
+fn fallback_to_all_blocks_on_omitted_only_overflow_stops_carry() {
+    let image_cost = budget(None).image_cost;
+    let older = user("Older request");
+    let newer = StoredMessage::visible(Message::User {
+        content: (0..12)
+            .map(|index| omitted_block(format!("o{index}")))
+            .collect(),
+        context: false,
+    });
+    let joined = StoredMessage::visible(Message::user_text(
+        (0..12)
+            .map(|index| format!("o{index}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    ));
+    let whole_cost =
+        estimate_user_message_tokens(&newer, ImageDeliveryMode::Native, image_cost).unwrap();
+    let joined_cost =
+        estimate_user_message_tokens(&joined, ImageDeliveryMode::Native, image_cost).unwrap();
+    let older_cost =
+        estimate_user_message_tokens(&older, ImageDeliveryMode::Native, image_cost).unwrap();
+    let max_tokens = whole_cost - 1;
+    assert!(
+        joined_cost + older_cost <= max_tokens,
+        "test setup requires joined + older ({} + {}) <= budget ({max_tokens}) < whole ({whole_cost})",
+        joined_cost,
+        older_cost
+    );
+
+    let carried = collect_user_messages(
+        &[older, newer],
+        max_tokens,
+        ImageDeliveryMode::Native,
+        image_cost,
+    )
+    .expect("the carry is collected");
+
+    assert_eq!(
+        carried.len(),
+        1,
+        "fallback to all blocks must stop carry, got {carried:?}"
+    );
+    let (block, _) = single_cut_text(&carried[0]);
+    assert_eq!(block.text, text(&joined));
 }

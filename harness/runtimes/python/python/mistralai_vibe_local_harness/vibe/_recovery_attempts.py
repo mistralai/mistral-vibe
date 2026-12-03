@@ -29,8 +29,11 @@ def interrupted_turn_id(stored: StoredSession) -> str | None:
 
 
 def recovery_attempts(session_root: Path, turn_id: str) -> int:
+    path = session_root / _FILE_NAME
+    if not path.is_file():
+        return 0
     try:
-        document = json.loads((session_root / _FILE_NAME).read_bytes())
+        document = json.loads(path.read_bytes())
     except FileNotFoundError:
         return 0
     except (OSError, ValueError):

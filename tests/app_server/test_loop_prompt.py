@@ -97,3 +97,21 @@ def test_instruction_text_in_an_ordinary_message_is_not_hidden() -> None:
         source="turn_start",
     )
     assert project_loop_message(entry) == entry
+
+
+def test_the_harness_knows_vibes_loop_instructions_block() -> None:
+    """*Prepare*: Vibe's `/loop` instructions, as the app server appends them.
+    *Do*: Ask the Harness whether the block is Vibe's loop instructions.
+    *Assert*: It is, so smart approve reads the `/loop` message as the user's
+        words only.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from mistralai_vibe_local_harness.vibe._projection import (
+        is_loop_command,
+        is_loop_instructions,
+    )
+
+    assert is_loop_instructions(LOOP_INSTRUCTIONS)
+    assert not is_loop_instructions("/loop 5m check the CI")
+    for text in ("/loop 5m check the CI", "/LOOP whenever needed", "lint it"):
+        assert is_loop_command(text) == is_loop_prompt(text)

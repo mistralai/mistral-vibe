@@ -144,8 +144,8 @@ class UserInputCallback(BaseSessionCallback):
     @classmethod
     def _refuse_unsupported_blocks(cls, message: list[ContentBlock]) -> list[ContentBlock]:
         try:
-            # An older reader reads audio, so this guard keeps it.
-            return refuse_unsupported_blocks(message, refuse_audio=False)
+            # An older reader reads audio and SVG images, so this guard keeps them.
+            return refuse_unsupported_blocks(message, refuse_unsupported_media=False)
         except ValueError as error:
             raise PydanticCustomError(
                 UNSUPPORTED_CONTENT_ERROR, "{reason}", {"reason": str(error)}
@@ -333,7 +333,7 @@ class CallbackResult(SessionModel):
             return None
         # Audio fails the call when the answer reaches the Turn, as it did before, so an
         # accepted answer in a Workflow history still reads on replay.
-        return refuse_unsupported_blocks(content, refuse_audio=False)
+        return refuse_unsupported_blocks(content, refuse_unsupported_media=False)
 
 
 class EncryptedCallbackResult(SessionModel):

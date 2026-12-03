@@ -118,6 +118,14 @@ pub struct QueuedPrompt {
 }
 
 /// Text chat input state: the input buffer, caret, keyboard selection, and history.
+/// Column remembered across consecutive Up/Down moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerticalColumn {
+    pub cursor: usize,
+    pub input_len: usize,
+    pub column: usize,
+}
+
 #[derive(Default)]
 pub struct ChatInput {
     pub input: String,
@@ -137,6 +145,8 @@ pub struct ChatInput {
     /// Whether the caret has moved since a history entry was loaded. Once moved,
     /// Up/Down edit text instead of history.
     pub cursor_moved_since_load: bool,
+    /// Column Up/Down aim at while only they move the caret; cleared on any other move or edit.
+    pub vertical_column: Option<VerticalColumn>,
     /// Input history recalled with Up/Down, persisted to `$VIBE_HOME/vibehistory`.
     pub history: HistoryManager,
     pub edit_history: crate::edit_history::EditHistory,
@@ -171,7 +181,7 @@ impl ChatInput {
 #[derive(Default)]
 pub struct Session {
     pub session_id: Option<String>,
-    /// The in-progress turn's id (from `turn/started`), needed to interrupt it.
+    /// The in-progress turn's id (from `turn/started`), needed to interrupt it. Write it only through `App::set_active_turn`.
     pub active_turn_id: Option<String>,
     /// An interrupt before any answer: once the turn completes, rewind it and refill the input.
     pub taking_back: bool,
@@ -270,8 +280,8 @@ pub struct View {
     pub scroll: u16,
     /// Desired scroll-up offset; the rendered `scroll` eases toward this each frame.
     pub scroll_target: u16,
-    /// Document height of the last overflowing frame; growth is added to the
-    /// scroll offset while scrolled up, so streaming never moves the viewport.
+    /// Document height of the last frame (the viewport's when it fit); growth is added
+    /// to the scroll offset while scrolled up, so streaming never moves the viewport.
     pub last_total: u16,
     /// Per-entry render-height cache, so scrolling and streaming don't re-wrap the whole transcript.
     pub transcript_cache: TranscriptCache,
@@ -459,6 +469,8 @@ impl Default for View {
 pub struct Overlays {
     /// Active inline notice: a confirmation fades on its timer, a refusal stays until the next key.
     pub notice: Option<Notice>,
+    /// Shown under `notice` until the running turn ends: a pick saved for the next turn.
+    pub next_turn: Option<Notice>,
     /// When the last unhandled Escape landed, so a second one within
     /// `DOUBLE_ESC_DELAY` clears the input or enters rewind mode.
     pub last_escape: Option<UiInstant>,
@@ -571,8 +583,6 @@ pub struct Agents {
     pub refused: Option<String>,
     /// Whether a `session/approvalPolicy/update` is in flight.
     pub switch_active: bool,
-    /// Whether `/leanstall` or `/unleanstall` is in flight; input is rejected until it finishes.
-    pub installing: bool,
     /// When the prompt spinner is due, or `None` once fired or cancelled.
     pub spinner_at: Option<UiInstant>,
     /// Whether the spinner has replaced the prompt marker.
@@ -589,6 +599,8 @@ pub struct ModelOption {
     /// The model's configured thinking level and the levels it offers.
     pub thinking: String,
     pub thinking_levels: Vec<String>,
+    /// The provider key Vibe cannot resolve; a pick asks for it first.
+    pub missing_api_key: Option<crate::server::MissingApiKey>,
 }
 
 /// `/model` picker state (a bottom-app).
@@ -667,6 +679,8 @@ pub struct Rewind {
     pub open: bool,
     /// History entry id of the highlighted user message, or `None` when none is.
     pub entry_id: Option<String>,
+    /// Walking back waits on an older history page.
+    pub older: bool,
     /// Text of the highlighted user message, shown in the panel title.
     pub preview: crate::collapsed_pastes::Collapsed,
     /// Whether rewinding here would restore files (`session/rewind/read`).
@@ -715,6 +729,8 @@ pub struct QuestionApp {
     pub other_unlocked: bool,
     /// Per-frame screen geometry of the free-text field, to map a click to the caret.
     pub other_field: Option<crate::question_app::OtherField>,
+    /// Per-frame screen area of every visible question tab, for clicks.
+    pub tab_areas: Vec<(usize, Rect)>,
     /// When the app opened, so buffered keys cannot answer it instantly.
     pub mount_time: Option<UiInstant>,
 }
@@ -885,6 +901,7 @@ pub struct App {
     pub voice_app: crate::voice_app::VoiceApp,
     pub branch_app: crate::branch_app::BranchApp,
     pub proxy_setup: crate::proxy_setup::ProxySetupApp,
+    pub provider_key: crate::provider_key::ProviderKeyApp,
     pub config_screen: ConfigScreen,
     pub release_notes: crate::release_notes::State,
     pub theme_picker: ThemePicker,
@@ -927,6 +944,8 @@ pub struct App {
     pub trust: TrustFolders,
     /// The server-gated rating prompt shown beside the loading area.
     pub feedback: Feedback,
+    /// Occasional tips shown while waiting on a long turn or after a reply.
+    pub user_hints: crate::user_hints::UserHints,
     /// Narrator read-aloud state and its turn summary tracker.
     pub narrator: Narrator,
     /// The app server's accepted prompt queue and its selection/edit mode.
@@ -966,8 +985,10 @@ pub struct App {
     pub shown_config_warnings: HashSet<String>,
     /// The startup warnings box, filled until the first turn.
     pub startup_notices: crate::notices::StartupNotices,
-    /// The last key was Ctrl+X over the tmux `mouse off` warning, so `h` now hides it.
+    /// The last key was Ctrl+X over a tmux warning, so `h` now hides it.
     pub tmux_hint_armed: bool,
+    /// The tmux Shift+Enter warning in the startup box, which names the config lines missing at startup.
+    pub tmux_keys_hint: Option<String>,
     /// The `/debug` console: a right-docked live view of the session logs.
     pub debug_console: crate::debug_console::DebugConsole,
     /// The popup previewing the file a hovered transcript link points to.
@@ -1017,10 +1038,19 @@ impl App {
         }
     }
 
+    /// Track `turn` as the running one, or none; the transcript keeps the groups of its running calls live.
+    pub fn set_active_turn(&mut self, turn: Option<String>) {
+        self.view.transcript.set_active_turn(turn.clone());
+        self.session.active_turn_id = turn;
+    }
+
     /// Transition status; entering `Generating` resets the spinner, re-entering keeps the original start.
     pub fn set_status(&mut self, status: Status) {
         if !matches!(status, Status::Ready) {
             self.session.deferred_completion = None;
+        }
+        if !matches!(status, Status::Generating { .. }) {
+            self.user_hints.clear_working();
         }
         if matches!(status, Status::Generating { .. }) {
             self.terminal_notifier.clear_outcome();
@@ -1038,6 +1068,15 @@ impl App {
     /// Restart the spinner and its timer for a new job.
     pub fn restart_loading(&mut self) {
         self.view.loading = LoadingAnim::default();
+    }
+
+    /// Surface a working tip if the running turn's delay elapsed while the UI is calm.
+    pub fn on_working_hint_due(&mut self) {
+        let now = crate::clock::now();
+        let ctx = crate::user_hints::context(self);
+        let calm = crate::ui::user_hint::can_show_initial(self)
+            && matches!(self.session.status, Status::Generating { .. });
+        self.user_hints.on_working_due(now, ctx, calm);
     }
 
     /// True once state the replay harness cannot see has landed: startup
@@ -1161,10 +1200,10 @@ impl App {
             if expand {
                 expanded.extend(child.transcript.expandable_ids());
             }
-            child.transcript_cache.invalidate_layouts();
+            child.transcript_cache.invalidate_layout();
         }
         self.view.expanded = expanded;
-        self.view.transcript_cache.invalidate_layouts();
+        self.view.transcript_cache.invalidate_layout();
         self.view.scroll_anchor = crate::utils::scroll::bulk_toggle_anchor(
             self.view.scroll_target,
             &self.view.entry_rows,
@@ -1195,7 +1234,7 @@ impl App {
             }
         }
         self.view.expanded = expanded;
-        self.view.transcript_cache.invalidate_layouts();
+        self.view.transcript_cache.invalidate_layout();
     }
 
     fn start_recording(&mut self) {

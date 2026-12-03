@@ -55,6 +55,7 @@ def _server(process_services: ProcessServices) -> AppServer:
             worktrees=process_services.worktrees,
             experiments=process_services.experiments,
             model_catalog=process_services.model_catalog,
+            session_configs=process_services.session_configs,
         ),
         storage_usage=process_services.storage_usage,
         session_hosts=NO_SESSION_HOSTS,

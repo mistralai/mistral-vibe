@@ -260,6 +260,10 @@ impl EventLoop {
                     crate::feedback::hide_expired(&mut self.app);
                     state.redraw_pending = true;
                 }
+                _ = clock::sleep_until(self.app.user_hints.working_deadline()) => {
+                    self.app.on_working_hint_due();
+                    state.redraw_pending = true;
+                }
                 _ = clock::sleep_until_real(self.app.subagents.refresh_at) => {
                     // One fetch per 50ms window, even while updates stream.
                     crate::subagents::start_refresh(&mut self.app, &self.client);

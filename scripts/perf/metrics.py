@@ -140,6 +140,12 @@ def compute(run: Path, busy_skip_s: float = BUSY_SKIP_S) -> dict[str, Any]:  # n
         round(cpu / m["active_mean"] / minutes, 2) if m["active_mean"] > 0 else None
     )
     m["server_cpu_pct"] = round(100 * cpu / (hi - lo))
+    kids = [
+        int(r["kids_n"])
+        for r in ps_a
+        if lo <= r["t"] <= hi and r.get("kids_n") is not None
+    ]
+    m["kids_n_peak"] = max(kids) if kids else None
 
     tags_a = sorted({
         str(r["tag"])

@@ -35,10 +35,9 @@ fn fenced_app(code: &str) -> App {
     let height = markdown::render(&text, WIDTH).len() as u16;
     app.view
         .transcript_cache
-        .ensure_context(WIDTH, WIDTH, 0, false, false);
+        .ensure_context(WIDTH, 0, false, false);
     app.view.transcript_cache.store_layout(
         app.view.transcript.revision(),
-        WIDTH,
         height,
         vec![LayoutEntry {
             index: 0,

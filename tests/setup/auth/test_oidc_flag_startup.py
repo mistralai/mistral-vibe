@@ -7,13 +7,21 @@ import pytest
 
 from tests.conftest import build_test_vibe_config
 from vibe.core.platform_auth import (
-    ApiKeyPlatformCredentialProvider,
     MistralPlatformHTTPClient,
+    PlatformCredentialRequired,
+    PlatformCredentialSnapshot,
+    PlatformCredentialTarget,
 )
-from vibe.setup.auth._oidc_config import OidcConfig, OidcError
+from vibe.core.platform_auth._mistral import default_platform_credentials
+from vibe.setup.auth._cli_oidc_platform_credentials import (
+    CliOidcPlatformCredentialProvider,
+)
+from vibe.setup.auth._oidc_config import OidcConfig
 from vibe.setup.auth._oidc_credentials import OidcCredentialStore, OidcTenant
-from vibe.setup.auth._oidc_runtime import oidc_headers
+from vibe.setup.auth._oidc_tenant import OidcTenantResolver
 from vibe.utils.http import VibeAsyncHTTPClient
+
+_API = PlatformCredentialTarget(base_url="https://api.mistral.ai")
 
 
 @pytest.fixture
@@ -78,7 +86,7 @@ async def test_flag_alone_matches_production_defaults_and_discovers_tenant(
     assert provider.api_base == f"{config.audience}/v1"
     async with MistralPlatformHTTPClient(
         base_url=provider.api_base,
-        credentials=ApiKeyPlatformCredentialProvider("MISTRAL_API_KEY"),
+        credentials=default_platform_credentials("MISTRAL_API_KEY"),
     ) as client:
         await client.get("users/me")
     request = discovery[-1]
@@ -93,21 +101,36 @@ async def test_flag_alone_matches_production_defaults_and_discovers_tenant(
 
 @pytest.mark.asyncio
 async def test_concurrent_requests_discover_workspace_once(tokens, discovery):
-    results = await asyncio.gather(
-        *(oidc_headers("https://api.mistral.ai") for _ in range(4))
+    provider = CliOidcPlatformCredentialProvider(OidcTenantResolver())
+    results = await asyncio.gather(*(provider.resolve(_API) for _ in range(4)))
+    assert all(
+        isinstance(value, PlatformCredentialSnapshot)
+        and value.headers["x-external-organization-id"] == "org-a"
+        for value in results
     )
-    assert all(value["x-external-organization-id"] == "org-a" for value in results)
     assert len(discovery) == 1
 
 
 @pytest.mark.asyncio
-async def test_discovered_tenant_is_stored_with_the_session(tokens, discovery, stored):
-    await oidc_headers("https://api.mistral.ai")
+async def test_discovered_tenant_is_stored_and_survives_restart(
+    tokens, discovery, stored
+):
+    first_provider = CliOidcPlatformCredentialProvider(OidcTenantResolver())
+    first = await first_provider.resolve(_API)
+    assert isinstance(first, PlatformCredentialSnapshot)
     assert stored[0].tenant == OidcTenant(
         selection="", organization_id="org-a", workspace_id="workspace-a"
     )
-    # Later requests read it from the stored session: no second discovery.
-    await oidc_headers("https://api.mistral.ai")
+    # A fresh provider with an empty resolver simulates an app-server restart:
+    # both cached_principal() and resolve() reuse the persisted tenant without
+    # a second discovery request.
+    restarted = CliOidcPlatformCredentialProvider(OidcTenantResolver())
+    assert restarted.cached_principal() == first.principal
+    second = await restarted.resolve(_API)
+    assert isinstance(second, PlatformCredentialSnapshot)
+    assert second.headers["x-external-organization-id"] == "org-a"
+    assert second.headers["x-external-workspace-id"] == "workspace-a"
+    assert second.principal == first.principal
     assert len(discovery) == 1
 
 
@@ -116,16 +139,20 @@ async def test_workspace_override_resolves_its_organization(
     monkeypatch, tokens, discovery
 ):
     monkeypatch.setenv("VIBE_CLI_OIDC_WORKSPACE_ID", "workspace-b")
-    headers = await oidc_headers("https://api.mistral.ai")
-    assert headers["x-external-organization-id"] == "org-b"
-    assert headers["x-external-workspace-id"] == "workspace-b"
+    provider = CliOidcPlatformCredentialProvider(OidcTenantResolver())
+    resolved = await provider.resolve(_API)
+    assert isinstance(resolved, PlatformCredentialSnapshot)
+    assert resolved.headers["x-external-organization-id"] == "org-b"
+    assert resolved.headers["x-external-workspace-id"] == "workspace-b"
 
 
 @pytest.mark.asyncio
 async def test_explicit_organization_bypasses_discovery(monkeypatch, tokens, discovery):
     monkeypatch.setenv("VIBE_CLI_OIDC_ORGANIZATION_ID", "explicit-org")
-    headers = await oidc_headers("https://api.mistral.ai")
-    assert headers["x-external-organization-id"] == "explicit-org"
+    provider = CliOidcPlatformCredentialProvider(OidcTenantResolver())
+    resolved = await provider.resolve(_API)
+    assert isinstance(resolved, PlatformCredentialSnapshot)
+    assert resolved.headers["x-external-organization-id"] == "explicit-org"
     assert discovery == []
 
 
@@ -134,8 +161,9 @@ async def test_missing_selected_workspace_does_not_choose_another(
     monkeypatch, tokens, discovery
 ):
     monkeypatch.setenv("VIBE_CLI_OIDC_WORKSPACE_ID", "missing-workspace")
-    with pytest.raises(OidcError, match="No accessible"):
-        await oidc_headers("https://api.mistral.ai")
+    provider = CliOidcPlatformCredentialProvider(OidcTenantResolver())
+    resolved = await provider.resolve(_API)
+    assert resolved == PlatformCredentialRequired(reason="reauthentication_required")
 
 
 @pytest.mark.asyncio
@@ -151,8 +179,9 @@ async def test_empty_workspace_list_does_not_send_tenant_request(
         )
 
     monkeypatch.setattr(VibeAsyncHTTPClient, "__init__", init)
-    with pytest.raises(OidcError, match="No accessible"):
-        await oidc_headers("https://api.mistral.ai")
+    provider = CliOidcPlatformCredentialProvider(OidcTenantResolver())
+    resolved = await provider.resolve(_API)
+    assert resolved == PlatformCredentialRequired(reason="reauthentication_required")
     assert stored[0].tenant is None
 
 
@@ -179,9 +208,11 @@ async def test_workspace_override_searches_next_page(monkeypatch, tokens, discov
         self._transport = httpx2.MockTransport(reply)
 
     monkeypatch.setattr(VibeAsyncHTTPClient, "__init__", init)
-    headers = await oidc_headers("https://api.mistral.ai")
-    assert headers["x-external-workspace-id"] == "chosen"
-    assert headers["x-external-organization-id"] == "chosen-org"
+    provider = CliOidcPlatformCredentialProvider(OidcTenantResolver())
+    resolved = await provider.resolve(_API)
+    assert isinstance(resolved, PlatformCredentialSnapshot)
+    assert resolved.headers["x-external-workspace-id"] == "chosen"
+    assert resolved.headers["x-external-organization-id"] == "chosen-org"
     assert offsets == [0, 100]
 
 
@@ -198,7 +229,8 @@ async def test_discovery_failure_is_safe_and_not_cached(
         )
 
     monkeypatch.setattr(VibeAsyncHTTPClient, "__init__", init)
-    with pytest.raises(OidcError) as caught:
-        await oidc_headers("https://api.mistral.ai")
-    assert "token-secret" not in str(caught.value)
+    provider = CliOidcPlatformCredentialProvider(OidcTenantResolver())
+    resolved = await provider.resolve(_API)
+    assert isinstance(resolved, PlatformCredentialRequired)
+    assert "token-secret" not in repr(resolved)
     assert stored[0].tenant is None

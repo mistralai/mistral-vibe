@@ -13,6 +13,7 @@ down.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import logging
 import os
 from typing import TYPE_CHECKING, Any
@@ -21,12 +22,18 @@ from vibe.app_server import _left_turns
 from vibe.app_server._dispatch import RequestFailure
 from vibe.app_server._execution import cancel_tasks
 from vibe.app_server._platform_credential_lenders import AccountKey, account_key
+from vibe.app_server._scheduled_loop_registry import (
+    LoopHandoffProbe,
+    keeps_open_for_loops,
+)
 from vibe.app_server._session_backend_port import (
     SessionBackend,
+    SessionBackendActiveWork,
     SessionBackendClientWidening,
     SessionBackendError,
     SessionBackendHostClientLoss,
     SessionBackendLeftTurnEnd,
+    SessionBackendParkedWork,
     SessionBackendScheduledWork,
     SessionBackendTreeTurnWork,
     SessionBackendTurnEndActions,
@@ -59,21 +66,38 @@ class ParkedChannel:
     closes one to delete or archive it).
     """
 
-    def __init__(self, server: AppServer, *, server_resumed: bool) -> None:
+    def __init__(
+        self,
+        server: AppServer,
+        *,
+        server_resumed: bool,
+        loop_handoff: LoopHandoffProbe | Callable[[], bool] | bool = False,
+    ) -> None:
         self.server = server
         self.server_resumed = server_resumed
+        self._loop_handoff = loop_handoff
         # With ``server_resumed``, once the turn it was parked for ended, turns its
         # loops start are the loops' work, not that turn carrying on.
         self._turn_over = not _has_turn_work(server._root)
 
     def keeps_running(self) -> bool:
         root = self.server._root
+        handoff = (
+            self._loop_handoff.available_now
+            if isinstance(self._loop_handoff, LoopHandoffProbe)
+            else self._loop_handoff
+        )
         return (
             self.runs_turn()
             or _keeps_open_for_turn_end_actions(root)
             or (
                 self.server_resumed
-                and (_has_tree_turn_work(root) or _has_scheduled_loops(root))
+                and (
+                    _has_tree_turn_work(root)
+                    or _has_tree_active_work(root)
+                    or _has_parked_work(root)
+                    or keeps_open_for_loops(root, loop_handoff_available=handoff)
+                )
             )
         )
 
@@ -94,6 +118,8 @@ class ParkedChannel:
         return isinstance(root, SessionBackendLeftTurnEnd) and root.ended_left_turn
 
     async def stop(self) -> None:
+        if isinstance(self._loop_handoff, LoopHandoffProbe):
+            await self._loop_handoff.stop()
         await self.server._close_root()
 
     def owner(self) -> tuple[str, str, str, str] | None:
@@ -103,9 +129,14 @@ class ParkedChannel:
         return self.server._root
 
     async def answer_held(
-        self, session_id: str, method: str, params: dict[str, Any]
+        self,
+        session_id: str,
+        method: str,
+        params: dict[str, Any],
+        *,
+        owner: tuple[str, str, str, str] | None = None,
     ) -> dict[str, Any] | None:
-        return await self.server.answer_held(session_id, method, params)
+        return await self.server.answer_held(session_id, method, params, owner=owner)
 
 
 def _has_turn_work(root: SessionBackend | None) -> bool:
@@ -128,12 +159,18 @@ def _has_tree_turn_work(root: SessionBackend | None) -> bool:
     return _has_turn_work(root)
 
 
+def _has_tree_active_work(root: SessionBackend | None) -> bool:
+    return isinstance(root, SessionBackendActiveWork) and root.has_tree_active_work
+
+
+def _has_parked_work(root: SessionBackend | None) -> bool:
+    return isinstance(root, SessionBackendParkedWork) and (
+        root.has_active_goal or root.has_owed_reply
+    )
+
+
 def _runs_loop_turn(root: SessionBackend | None) -> bool:
     return isinstance(root, SessionBackendScheduledWork) and root.runs_loop_turn
-
-
-def _has_scheduled_loops(root: SessionBackend | None) -> bool:
-    return isinstance(root, SessionBackendScheduledWork) and root.has_scheduled_loops
 
 
 async def close_parked_for_delete(open_sessions: OpenSessions, session_id: str) -> None:
@@ -149,12 +186,19 @@ async def close_parked_for_delete(open_sessions: OpenSessions, session_id: str) 
     )
 
 
-def park_running_session(server: AppServer, open_sessions: OpenSessions) -> bool:
+def park_running_session(
+    server: AppServer,
+    open_sessions: OpenSessions,
+    *,
+    loop_handoff: LoopHandoffProbe | Callable[[], bool] | bool = False,
+) -> bool:
     root = server._root
     if root is None:
         return False
     parked = ParkedChannel(
-        server, server_resumed=server._left_turn_session == root.session_id
+        server,
+        server_resumed=server._left_turn_session == root.session_id,
+        loop_handoff=loop_handoff,
     )
     if not parked.keeps_running():
         return False
@@ -246,7 +290,7 @@ async def attach_parked(
             open_sessions.take_parked(session_id)
             break
     try:
-        await _take_over(server, root, params)
+        await _take_over(server, holder, root, params)
     except BaseException:
         open_sessions.park(params.session_id, parked)
         raise
@@ -276,6 +320,8 @@ async def attach_parked(
         server._session_backend_host.mark_client_reconnected()
     if watches_artifacts:
         server._subscribe_artifacts()
+    if isinstance(parked._loop_handoff, LoopHandoffProbe):
+        await parked._loop_handoff.stop()
     try:
         await holder._session_backend_host.shutdown()
     except Exception:
@@ -284,8 +330,12 @@ async def attach_parked(
 
 
 async def _take_over(
-    server: AppServer, root: SessionBackend, params: SessionResumeParams
+    server: AppServer,
+    holder: AppServer,
+    root: SessionBackend,
+    params: SessionResumeParams,
 ) -> None:
+    await holder._held_requests_drained.wait()
     # Widen first: a failed widening must leave the turn running. A later
     # failure keeps the widening, in memory only, until the session closes.
     if isinstance(root, SessionBackendClientWidening):
@@ -384,10 +434,13 @@ async def _closed_if_idle(
 
 
 def _idle_for_loops(parked: ParkedSession) -> bool:
+    root = parked.root()
     return (
         isinstance(parked, ParkedChannel)
         and parked.server_resumed
-        and not _has_tree_turn_work(parked.root())
+        and not _has_tree_turn_work(root)
+        and not _has_tree_active_work(root)
+        and not _has_parked_work(root)
     )
 
 

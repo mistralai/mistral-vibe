@@ -1,21 +1,22 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from uuid import uuid4
 
 from acp import Client, PromptResponse
-from acp.helpers import ContentBlock, update_available_commands
 from acp.schema import (
     AgentMessageChunk,
     AvailableCommand,
     AvailableCommandInput,
+    AvailableCommandsUpdate,
     TextContentBlock,
     UnstructuredCommandInput,
     UserMessageChunk,
 )
 
+from vibe.acp._schema import ContentBlock
 from vibe.acp.commands.registry import AcpCommand, AcpCommandKind
 from vibe.acp.exceptions import from_app_server_error
 from vibe.acp.session import AcpSession
@@ -28,6 +29,7 @@ from vibe.acp.utils import (
 from vibe.app_server.models import (
     AccountBudgetView,
     AccountPlanKind,
+    AccountPlanView,
     AccountStatus,
     AccountView,
     turn_retryable,
@@ -40,8 +42,6 @@ _NOTHING_TO_RETRY_MESSAGE = "No failed or interrupted response to retry."
 _USAGE_READ_FAILED_MESSAGE = "Couldn't read your Vibe plan usage. Try again later."
 _FULL_ALLOWANCE_PERCENT = 100
 
-type SendConfigOptions = Callable[[AcpSession], Awaitable[None]]
-
 
 @dataclass(frozen=True)
 class RetryTurn:
@@ -53,11 +53,9 @@ class AcpCommandController:
     def __init__(
         self,
         client: Callable[[], Client],
-        send_config_options: SendConfigOptions,
         dollar_skills: Callable[[], bool] = lambda: False,
     ) -> None:
         self._client = client
-        self._send_config_options = send_config_options
         # T3 Code lists only `$`-prefixed commands as skills and sends `$name`.
         self._dollar_skills = dollar_skills
 
@@ -81,7 +79,8 @@ class AcpCommandController:
         )
         commands.sort(key=lambda command: command.name)
         await self._client().session_update(
-            session_id=session.id, update=update_available_commands(commands)
+            session_id=session.id,
+            update=AvailableCommandsUpdate(available_commands=commands),
         )
 
     def dollar_skill_to_slash(
@@ -148,10 +147,6 @@ class AcpCommandController:
                 response = await self._proxy_setup(session, arguments)
             case AcpCommandKind.RETRY:
                 response = await self._retry(session, arguments)
-            case AcpCommandKind.LEANSTALL:
-                response = await self._set_lean(session, installed=True)
-            case AcpCommandKind.UNLEANSTALL:
-                response = await self._set_lean(session, installed=False)
             case AcpCommandKind.DATA_RETENTION:
                 response = await self._reply(session, DATA_RETENTION_MESSAGE)
             case AcpCommandKind.USAGE:
@@ -358,19 +353,6 @@ class AcpCommandController:
     async def reply_nothing_to_retry(self, session: AcpSession) -> PromptResponse:
         return await self._reply(session, _NOTHING_TO_RETRY_MESSAGE)
 
-    async def _set_lean(
-        self, session: AcpSession, *, installed: bool
-    ) -> PromptResponse:
-        try:
-            await session.app_server.resources.agents.set_installed(
-                "lean", installed=installed
-            )
-        except AppServerResponseError as exc:
-            return await self._reply(session, f"Error: {exc.error.message}")
-        await self._send_config_options(session)
-        action = "installed" if installed else "uninstalled"
-        return await self._reply(session, f"Lean agent {action}.")
-
     async def _usage(self, session: AcpSession) -> PromptResponse:
         try:
             account = await session.app_server.resources.account.read()
@@ -407,9 +389,32 @@ def _usage_message(account: AccountView) -> str:
         return _budget_message(account.budget)
     if account.status in {AccountStatus.MISSING_KEY, AccountStatus.UNAUTHORIZED}:
         return "Sign in to Mistral to see your Vibe plan usage."
-    if account.plan is not None and account.plan.kind is AccountPlanKind.API:
+    plan = account.plan
+    if plan is None:
+        return "No Vibe plan usage to show. It needs a Vibe plan and a Mistral model."
+    return _plan_without_budget_message(plan, account.status)
+
+
+def _plan_without_budget_message(plan: AccountPlanView, status: AccountStatus) -> str:
+    if plan.kind is AccountPlanKind.API:
         return "Your API key is billed per use, so there is no Vibe plan usage to show."
-    return "No Vibe plan usage to show. It needs a Vibe plan and a Mistral model."
+    if plan.kind is AccountPlanKind.MISTRAL_CODE:
+        return "Codestral keys have no Vibe plan usage to show."
+    # The app server reports a known plan as unavailable only when the active model is not Mistral.
+    if status is AccountStatus.UNAVAILABLE:
+        return (
+            "Vibe plan usage only counts Mistral models. "
+            "Switch to a Mistral model to see it."
+        )
+    if _is_team_plan(plan):
+        return "Couldn't read your Team plan usage. Your admin can see it."
+    return "Couldn't read your Vibe plan usage. Try again in a moment."
+
+
+def _is_team_plan(plan: AccountPlanView) -> bool:
+    return any(
+        (value or "").strip().upper() == "TEAM" for value in (plan.name, plan.title)
+    )
 
 
 def _budget_message(budget: AccountBudgetView) -> str:

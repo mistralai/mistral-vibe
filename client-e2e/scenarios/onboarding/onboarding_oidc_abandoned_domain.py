@@ -29,6 +29,6 @@ timeline: Timeline = [
     "m",
     "\x1b",
     "\r",
-    "\x1b[A\r",
+    "\r",
     advance(2000),
 ]

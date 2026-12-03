@@ -2278,7 +2278,9 @@ async def test_peer_rename_execution_honors_default_and_explicit_permissions(
     peers = _FakePeers()
     prompts = []
 
-    async def request_approval(action, _reason, _required):
+    async def request_approval(
+        action, _reason, _required, *, can_remember=True, gate="ask"
+    ):
         prompts.append(action)
         return ApprovalGrant.ONCE
 

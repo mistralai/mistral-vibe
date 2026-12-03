@@ -80,10 +80,11 @@ pub fn cleared(
 fn reset_transcript(app: &mut App) {
     app.view.transcript.clear();
     crate::notices::clear(app);
+    app.user_hints.on_session_reset();
     app.todo_tracker.clear();
     crate::goal::adopt(app, None, false);
     app.queue.clear();
-    app.view.transcript_cache.invalidate_layouts();
+    app.view.transcript_cache.invalidate_layout();
     app.view.scroll = 0;
     app.view.scroll_target = 0;
 }
@@ -93,7 +94,8 @@ pub fn apply_cleared(app: &mut App, state: &PublicSessionState) {
     reset_transcript(app);
     app.terminal_notifier.set_default_title("");
     crate::background_work::adopt_session(app, state);
-    app.session.active_turn_id = None;
+    app.set_active_turn(None);
+    crate::thinking_picker::turn_ended(app);
     // A cleared context drops the previous session's subagent views.
     crate::subagents::reset_views(app);
     crate::subagents::refresh(app);

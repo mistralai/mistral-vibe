@@ -14,6 +14,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from vibe.core.git.worktree import parse_gitdir_pointer
+
 _PNPM_STATE = Path("node_modules") / ".modules.yaml"
 
 
@@ -47,15 +49,15 @@ class Signals:
 
 def git_admin_dir(worktree: Path) -> Path | None:
     """The folder named by the ``gitdir:`` line of the worktree's ``.git`` file."""
-    try:
-        text = (worktree / ".git").read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    resolved = parse_gitdir_pointer(worktree / ".git")
+    if resolved is None:
         return None
-    for line in text.splitlines():
-        if line.startswith("gitdir:"):
-            target = Path(line.removeprefix("gitdir:").strip())
-            return target if target.is_absolute() else (worktree / target)
-    return None
+    try:
+        if resolved == worktree.resolve() or not resolved.is_dir():
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return resolved
 
 
 def worktree_signals(

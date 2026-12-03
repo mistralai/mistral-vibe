@@ -85,6 +85,7 @@ def _gh_pull_request_fields(number: str, *, cursor: str | None, required: bool) 
     merge_queue = _GH_MERGE_QUEUE_FIELD if cursor is None else ""
     return f"""
       title state isDraft{merge_queue} headRefName baseRefName author {{ login }}
+      headRepository {{ nameWithOwner }}
       createdAt closedAt mergedAt mergeCommit {{ oid }}
       mergeStateStatus reviewDecision
       commits(last: 1) {{ nodes {{ commit {{
@@ -265,6 +266,9 @@ class PullRequestSnapshot:
     target_branch: str
     author: str
     is_in_merge_queue: bool = False
+    # The GitHub ``owner/repo`` the PR's branch lives in, which a fork's PR
+    # does not share with its base; ``None`` when the provider does not say.
+    source_repository: str | None = None
     created_at: str | None = None
     closed_at: str | None = None
     merged_at: str | None = None
@@ -367,6 +371,13 @@ def _gh_status_context_outcome(state: object) -> CheckOutcome:
     if state in {"FAILURE", "ERROR"}:
         return "fail"
     return "pending"
+
+
+def _head_repository(value: object) -> str | None:
+    if not isinstance(value, dict):
+        return None
+    name = value.get("nameWithOwner")
+    return name if isinstance(name, str) and name else None
 
 
 def _gh_merge_status(merge_state_status: object) -> MergeWireStatus | None:
@@ -704,6 +715,7 @@ def parse_github_pull_request(payload: object, checked_at: str) -> PullRequestSn
         source_branch=_opt_str("headRefName") or "",
         target_branch=_opt_str("baseRefName") or "",
         author=author if isinstance(author, str) else "",
+        source_repository=_head_repository(pull_request.get("headRepository")),
         created_at=_opt_str("createdAt"),
         closed_at=_opt_str("closedAt"),
         merged_at=_opt_str("mergedAt"),

@@ -214,6 +214,10 @@ class TargetObservations:
         if session_id != root_session_id:
             self._root_ids[session_id] = root_session_id
 
+    def root_of(self, session_id: str) -> str:
+        """The root Session of ``session_id``: itself, unless it is a subagent."""
+        return self._root_ids.get(session_id, session_id)
+
     def forget(
         self, session_id: str, queue: TargetObservationQueue | None = None
     ) -> bool:
@@ -378,7 +382,7 @@ class TargetObservations:
             root.queue.record(record)
 
     def _root(self, session_id: str) -> _Root | None:
-        opens = self._roots.get(self._root_ids.get(session_id, session_id))
+        opens = self._roots.get(self.root_of(session_id))
         return opens[-1] if opens else None
 
     def _host_context(self, root: _Root) -> dict[str, str]:

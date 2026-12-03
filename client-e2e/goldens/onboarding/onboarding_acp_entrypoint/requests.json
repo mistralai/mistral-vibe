@@ -7,6 +7,7 @@
      "approval",
      "user_input"
     ],
+    "childSessionEvents": true,
     "clientTools": [],
     "disabledNotifications": []
    },

@@ -122,9 +122,14 @@ impl PendingInput {
     }
 
     pub(crate) fn has_steering(&self) -> bool {
-        self.entries
-            .iter()
-            .any(|entry| matches!(entry, PendingEntry::Steering(_)))
+        self.steering().next().is_some()
+    }
+
+    pub(crate) fn steering(&self) -> impl Iterator<Item = &StoredMessage> {
+        self.entries.iter().filter_map(|entry| match entry {
+            PendingEntry::Steering(message) => Some(message),
+            PendingEntry::Notification(_) => None,
+        })
     }
 
     pub(crate) fn entries(&self) -> &[PendingEntry] {

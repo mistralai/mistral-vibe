@@ -13,13 +13,13 @@ fn runtime(safety: &str) -> Value {
             "config": {
                 "theme": "ansi-dark",
                 "activeModel": {"displayName": "Medium", "thinking": "off"},
-                "defaultAgent": "lean",
+                "defaultAgent": "reviewer",
                 "defaultApprovalPolicy": "audit",
             },
             "activeAgent": {"name": "default", "displayName": "Default"},
             "agents": [
                 {"name": "default", "displayName": "Default"},
-                {"name": "lean", "displayName": "Lean"},
+                {"name": "reviewer", "displayName": "Reviewer"},
                 {"name": "explore", "displayName": "Explore", "agentType": "subagent"},
             ],
             "activeApprovalPolicy": {"name": "ask", "displayName": "Ask", "safety": "neutral"},
@@ -40,7 +40,7 @@ fn config_with(server_version: &str, cached_at: i64) -> StartupConfig {
 #[test]
 fn projects_the_defaults_the_agents_and_the_cycleable_policies() {
     let config = StartupConfig::from_runtime("1.0.0", &runtime("safe")).unwrap();
-    assert_eq!(config.default_agent, "lean");
+    assert_eq!(config.default_agent, "reviewer");
     assert_eq!(config.agents.len(), 3);
     assert_eq!(config.agents[2].agent_type, AgentType::Subagent);
     assert_eq!(config.default_approval_policy, "audit");

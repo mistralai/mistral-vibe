@@ -131,7 +131,9 @@ class SessionApiApprovalTransport:
         return UnlistedSubagent()
 
 
-def open_approval(session_id: str, callback: object) -> OpenApproval | None:
+def open_approval(
+    session_id: str, callback: object, *, opened_at_ms: int | None = None
+) -> OpenApproval | None:
     """The gate's view of one open callback, or None for any other kind.
 
     An approval with no Turn or no tool ID cannot be a permission-checked call,
@@ -152,6 +154,7 @@ def open_approval(session_id: str, callback: object) -> OpenApproval | None:
         # A builtin approval carries no model-visible name; a provided one does.
         builtin=callback.tool_kind == "builtin"
         or (callback.tool_kind is None and callback.name is None),
+        opened_at_ms=opened_at_ms,
     )
 
 

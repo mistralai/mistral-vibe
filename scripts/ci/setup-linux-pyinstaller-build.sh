@@ -31,8 +31,18 @@ fi
 patchelf_tarball="$(mktemp)"
 trap 'rm -f "${patchelf_tarball}"' EXIT
 
-curl -sL "https://github.com/NixOS/patchelf/releases/download/${patchelf_version}/patchelf-${patchelf_version}-${arch}.tar.gz" \
-  -o "${patchelf_tarball}"
+# GitHub can answer a release download with a non-standard 618 (its signed asset
+# URL expired), which curl's --retry treats as permanent, and the manylinux curl
+# (7.61) predates --retry-all-errors: retry the whole request instead.
+patchelf_url="https://github.com/NixOS/patchelf/releases/download/${patchelf_version}/patchelf-${patchelf_version}-${arch}.tar.gz"
+for attempt in 1 2 3 4; do
+  curl --fail --silent --show-error --location -o "${patchelf_tarball}" "${patchelf_url}" && break
+  if (( attempt == 4 )); then
+    echo "Downloading ${patchelf_url} failed after ${attempt} attempts." >&2
+    exit 1
+  fi
+  sleep $((attempt * 5))
+done
 
 echo "${expected_sha256}  ${patchelf_tarball}" | sha256sum -c -
 

@@ -82,6 +82,10 @@ class ModelCatalogKey:
     credentials: PlatformCredentialProvider = field(compare=False, repr=False)
 
     @property
+    def principal(self) -> str:
+        return self.credential
+
+    @property
     def disk_key(self) -> str:
         # The default endpoint keeps the bare key that existing caches hold.
         api_base = self.api_base.rstrip("/")

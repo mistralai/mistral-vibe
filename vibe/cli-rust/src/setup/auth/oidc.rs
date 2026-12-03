@@ -18,6 +18,8 @@ pub const SETUP_OIDC_START: &str = "setup/oidc-start";
 pub const SETUP_OIDC_POLL: &str = "setup/oidc-poll";
 pub const SETUP_OIDC_CANCEL: &str = "setup/oidc-cancel";
 pub const FLOW_TIMEOUT: Duration = Duration::from_secs(300);
+pub const MAX_DEVICE_FLOW_TIMEOUT: Duration = Duration::from_secs(1800);
+const DEVICE_DEADLINE_GRACE: Duration = Duration::from_secs(30);
 pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -25,6 +27,8 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 #[serde(rename_all = "camelCase")]
 pub struct OidcStart {
     pub attempt_id: String,
+    #[serde(default)]
+    pub flow: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
@@ -43,11 +47,27 @@ pub struct OidcPoll {
     pub authorization_url: Option<String>,
     pub detail: Option<String>,
     #[serde(default)]
+    pub verification_uri: Option<String>,
+    #[serde(default)]
+    pub verification_uri_complete: Option<String>,
+    #[serde(default)]
+    pub user_code: Option<String>,
+    #[serde(default)]
+    pub expires_in: Option<u64>,
+    #[serde(default)]
     pub cli_auth_mechanism: Option<String>,
 }
 
 pub async fn start(client: &Client) -> Result<OidcStart, SetupError> {
-    let value = call(client, SETUP_OIDC_START, json!({})).await?;
+    start_with_flow(client, None).await
+}
+
+pub async fn start_with_flow(client: &Client, flow: Option<&str>) -> Result<OidcStart, SetupError> {
+    let params = match flow {
+        Some(flow) => json!({"flow": flow}),
+        None => json!({}),
+    };
+    let value = call(client, SETUP_OIDC_START, params).await?;
     serde_json::from_value(value).map_err(|error| SetupError::Failed(error.to_string()))
 }
 
@@ -83,15 +103,19 @@ async fn run(
         .await
         .map_err(|_| "Browser sign-in expired.".to_owned())?
         .map_err(error_message)?;
+    let is_device_flow = response.flow.as_deref() == Some("device");
     let mut attempt = Attempt {
         client,
         id: Some(response.attempt_id),
     };
+    if is_device_flow {
+        emit(tx, SignInEvent::DeviceFlowStarted).await?;
+    }
     let stopping = tokio::select! {
         biased;
         work = &mut cancel => work.ok(),
-        result = timeout_at(deadline, authenticate(&mut attempt, tx, busy)) => {
-            let cli_auth_mechanism = result.map_err(|_| "Browser sign-in expired.".to_owned())??;
+        result = authenticate(&mut attempt, tx, busy, deadline, is_device_flow) => {
+            let cli_auth_mechanism = result?;
             return emit(tx, SignInEvent::OidcCompleted { cli_auth_mechanism }).await;
         }
     };
@@ -103,27 +127,58 @@ async fn authenticate(
     attempt: &mut Attempt,
     tx: &mpsc::Sender<SignInEvent>,
     busy: &mut Option<Work>,
+    mut deadline: Instant,
+    mut is_device_flow: bool,
 ) -> Result<Option<CliAuthMechanism>, String> {
-    let mut opened = false;
+    let mut prompted = false;
     loop {
-        let result = poll(
-            &attempt.client,
-            attempt.id.as_deref().expect("active attempt"),
+        let result = timeout_at(
+            deadline,
+            poll(
+                &attempt.client,
+                attempt.id.as_deref().expect("active attempt"),
+            ),
         )
         .await
+        .map_err(|_| expired_message(is_device_flow))?
         .map_err(error_message)?;
-        if let Some(url) = result.authorization_url.filter(|_| !opened) {
-            emit(
-                tx,
-                SignInEvent::Started {
-                    sign_in_url: url.clone(),
-                },
-            )
-            .await?;
-            status(tx, SignInStatus::OpeningBrowser).await?;
-            crate::external_url::open(&url);
-            status(tx, SignInStatus::Waiting).await?;
-            opened = true;
+        if !prompted {
+            if let (Some(uri), Some(code)) =
+                (result.verification_uri.as_ref(), result.user_code.as_ref())
+            {
+                is_device_flow = true;
+                if let Some(secs) = result.expires_in {
+                    let bounded =
+                        Duration::from_secs(secs.clamp(30, MAX_DEVICE_FLOW_TIMEOUT.as_secs()));
+                    deadline = Instant::from_std(crate::clock::real_now())
+                        + bounded
+                        + DEVICE_DEADLINE_GRACE;
+                }
+                emit(
+                    tx,
+                    SignInEvent::DeviceCodeReady {
+                        verification_uri: uri.clone(),
+                        verification_uri_complete: result.verification_uri_complete.clone(),
+                        user_code: code.clone(),
+                    },
+                )
+                .await?;
+                status(tx, SignInStatus::Waiting).await?;
+                prompted = true;
+            } else if let Some(url) = result.authorization_url {
+                is_device_flow = false;
+                emit(
+                    tx,
+                    SignInEvent::Started {
+                        sign_in_url: url.clone(),
+                    },
+                )
+                .await?;
+                status(tx, SignInStatus::OpeningBrowser).await?;
+                crate::external_url::open(&url);
+                status(tx, SignInStatus::Waiting).await?;
+                prompted = true;
+            }
         }
         match result.status {
             OidcStatus::Waiting => {}
@@ -142,7 +197,17 @@ async fn authenticate(
             }
         }
         busy.take();
-        crate::clock::sleep_real(POLL_INTERVAL).await;
+        timeout_at(deadline, crate::clock::sleep_real(POLL_INTERVAL))
+            .await
+            .map_err(|_| expired_message(is_device_flow))?;
+    }
+}
+
+fn expired_message(is_device_flow: bool) -> String {
+    if is_device_flow {
+        "Device sign-in expired.".to_owned()
+    } else {
+        "Browser sign-in expired.".to_owned()
     }
 }
 

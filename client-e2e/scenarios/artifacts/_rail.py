@@ -10,6 +10,11 @@ OPEN_PRS = [CTRL_X, "p"]
 # The rail sits right above the input box and the bar; SGR rows are 1-indexed.
 RAIL_ROW = ROWS - 6
 FOOTER = "/test/workdir".ljust(COLUMNS - len("ctx        0/600k")) + "ctx        0/600k"
+# Back on the rail, navigation mode leads the cwd and the context gauge with their letters.
+NAV_FOOTER = (
+    "w /test/workdir".ljust(COLUMNS - len("x ctx        0/600k"))
+    + "x ctx        0/600k"
+)
 
 
 def chip_column(chip: str) -> int:

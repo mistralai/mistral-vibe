@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 from acp import Client
-from acp.helpers import tool_terminal_ref
-from acp.schema import EnvVariable, ToolCallProgress
+from acp.schema import EnvVariable, TerminalToolCallContent, ToolCallProgress
 
 from vibe.app_server.client_tools import ClientToolHandler
 from vibe.app_server.protocol import (
@@ -80,7 +79,7 @@ class AcpClientToolHandler(ClientToolHandler):
                     tool_call_id=params.tool_call_id,
                     kind="execute",
                     status="in_progress",
-                    content=[tool_terminal_ref(response.terminal_id)],
+                    content=[TerminalToolCallContent(terminal_id=response.terminal_id)],
                 ),
             )
         return ClientToolTerminalCreateResponse(terminal_id=response.terminal_id)

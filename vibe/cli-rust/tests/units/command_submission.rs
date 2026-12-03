@@ -198,30 +198,24 @@ async fn integration_changes_wait_for_a_running_turn() {
 
 #[tokio::test]
 async fn settings_wait_for_a_running_job_while_read_only_commands_still_run() {
-    let jobs: [fn(&mut App); 2] = [
-        |app| app.compacting = true,
-        |app| app.agents.installing = true,
-    ];
-    for start_job in jobs {
-        for command in ["/theme", "/proxy-setup"] {
-            let mut harness = Wired::ready();
-            start_job(&mut harness.app);
-
-            assert!(!harness.submit(command));
-
-            assert_eq!(harness.app.chat_input.full_text(), command);
-            assert!(!harness.app.theme_picker.open);
-            assert!(notice_text(&harness.app)
-                .is_some_and(|text| text.starts_with("Slash commands cannot be queued")));
-        }
+    for command in ["/theme", "/proxy-setup"] {
         let mut harness = Wired::ready();
-        start_job(&mut harness.app);
+        harness.app.compacting = true;
 
-        assert!(!harness.submit("/help"));
+        assert!(!harness.submit(command));
 
-        assert!(harness.app.chat_input.full_text().is_empty());
-        assert_eq!(notice_text(&harness.app), None);
+        assert_eq!(harness.app.chat_input.full_text(), command);
+        assert!(!harness.app.theme_picker.open);
+        assert!(notice_text(&harness.app)
+            .is_some_and(|text| text.starts_with("Slash commands cannot be queued")));
     }
+    let mut harness = Wired::ready();
+    harness.app.compacting = true;
+
+    assert!(!harness.submit("/help"));
+
+    assert!(harness.app.chat_input.full_text().is_empty());
+    assert_eq!(notice_text(&harness.app), None);
 }
 
 #[tokio::test]

@@ -15,19 +15,15 @@ human; no failure path runs the tool without someone deciding it may.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 import hashlib
 import json
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
-from mistralai_vibe_local_harness.protocol import (
-    RustMessage,
-    RustTextContentBlock,
-    RustToolMessage,
-    RustUserMessage,
-)
 from mistralai_vibe_local_harness.session_protocol import JsonObject
+
+if TYPE_CHECKING:
+    from mistralai_vibe_local_harness.vibe._permissions import PushHold
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,10 +57,13 @@ class ToolPolicyRules:
     shell_read_allowlisted: bool = False
     """Whether the Host matched the shell line to its read-only allowlist."""
     secret_dump: str | None = None
-    """What the call prints, or a file read returns, whole that often holds
-    secrets; ``None`` when nothing."""
+    """Full predicate describing what the call prints, changes, or reads that
+    often holds secrets — completing ``"This command ..."`` or ``"This ..."``
+    (for example ``"prints all of ..."``, ``"changes ..."``,
+    ``"reads all of ..."``); ``None`` when nothing."""
     powershell: bool = False
     """The shell line is PowerShell, which main's whole-line scan cannot read."""
+    push_hold: PushHold | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +73,8 @@ class ToolPolicyFacts:
     last_user_message: str | None
     answers_since_user_message: tuple[str, ...]
     """Answers to ``ask_user_question`` since the last user message."""
+    delegated: bool = False
+    """The request is a brief a parent or starter session wrote for its user."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,48 +129,6 @@ def call_key(tool_name: str, arguments: JsonObject) -> tuple[str, str]:
     return tool_name, hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def conversation_facts(messages: Sequence[RustMessage]) -> ToolPolicyFacts:
-    return ToolPolicyFacts(
-        last_user_message=recent_user_message(messages),
-        answers_since_user_message=tuple(recent_clarifications(messages)),
-    )
-
-
-_CLARIFICATION_TOOL_NAME = "ask_user_question"
-
-
-def recent_user_message(messages: Sequence[RustMessage]) -> str | None:
-    for message in reversed(messages):
-        if isinstance(message, RustUserMessage):
-            return _content_text(message.content) or None
-    return None
-
-
-def recent_clarifications(messages: Sequence[RustMessage]) -> list[str]:
-    """Clarification answers the user gave since the last user message.
-
-    Only answers to the clarification tool are included; arbitrary tool results
-    and assistant free text never are.
-    """
-    answers: list[str] = []
-    for message in messages:
-        if isinstance(message, RustUserMessage):
-            answers = []
-        elif (
-            isinstance(message, RustToolMessage)
-            and message.name == _CLARIFICATION_TOOL_NAME
-        ):
-            if text := _content_text(message.content):
-                answers.append(text)
-    return answers
-
-
-def _content_text(content: Sequence[object]) -> str:
-    return "\n".join(
-        block.text for block in content if isinstance(block, RustTextContentBlock)
-    )
-
-
 __all__ = [
     "ToolPolicy",
     "ToolPolicyAllow",
@@ -181,7 +140,4 @@ __all__ = [
     "ToolPolicyRules",
     "ToolPolicySettlement",
     "call_key",
-    "conversation_facts",
-    "recent_clarifications",
-    "recent_user_message",
 ]

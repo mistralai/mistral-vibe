@@ -207,7 +207,10 @@ fn approval_character_shortcuts_require_no_modifiers() {
     let alt_three = KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT);
 
     assert_eq!(approval::key_action(&enter), Some(KeyAction::Submit));
-    assert_eq!(approval::key_action(&bare_y), Some(KeyAction::Choose(0)));
+    assert_eq!(
+        approval::key_action(&bare_y),
+        Some(KeyAction::Decide(ApprovalDecisionType::Approve))
+    );
     assert_eq!(approval::key_action(&ctrl_y), None);
     assert_eq!(approval::key_action(&alt_three), None);
 }

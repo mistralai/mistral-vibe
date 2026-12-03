@@ -21,6 +21,7 @@ use crate::core::tools::execution::external_call::{
 use crate::core::tools::external::{
     ExternalTool, ExternalToolCall, ToolOrigin, effect_id_for_operation,
 };
+use crate::core::tools::result::model_visible_content_block;
 use crate::core::wire::content::ContentBlock;
 use crate::core::wire::tool::{StructuredContent, ToolResult};
 
@@ -959,6 +960,9 @@ fn validate_pending_hook(
     Ok(())
 }
 
+/// The value a program's tool call resolves to. The program's output reaches
+/// the model, so a content fallback holds only what the model may see: no
+/// block whose audience excludes the assistant, and no annotations or `_meta`.
 fn programmatic_tool_result_value(
     structured_content: &StructuredContent,
     content: &[ContentBlock],
@@ -969,6 +973,11 @@ fn programmatic_tool_result_value(
     {
         return value.clone();
     }
+    let content: Vec<ContentBlock> = content
+        .iter()
+        .cloned()
+        .filter_map(model_visible_content_block)
+        .collect();
     let text = content
         .iter()
         .map(|block| match block {

@@ -328,3 +328,62 @@ def test_answers_to_server_calls_are_held_until_they_finish(tmp_path: Path) -> N
         assert not server._answers
 
     asyncio.run(scenario())
+
+
+def test_metrics_compute_exposes_kids_n_peak_and_report_renders_it(
+    tmp_path: Path,
+) -> None:
+    from scripts.perf import metrics
+
+    (tmp_path / "meta.jsonl").write_text(
+        "\n".join(
+            json.dumps(r)
+            for r in [
+                {"event": "catalogue_ready", "tag": "A", "t": 0.0},
+                {"event": "quit", "t": 150.0},
+            ]
+        )
+        + "\n"
+    )
+    (tmp_path / "actors.jsonl").write_text("")
+    (tmp_path / "model.jsonl").write_text("")
+    (tmp_path / "user.jsonl").write_text("")
+    (tmp_path / "ps.jsonl").write_text(
+        "\n".join(
+            json.dumps(r)
+            for r in [
+                {
+                    "phase": "A",
+                    "t": 100.0,
+                    "pid": 1,
+                    "cputime": "0:01.00",
+                    "load": 2.0,
+                    "kids_n": 2,
+                },
+                {
+                    "phase": "A",
+                    "t": 110.0,
+                    "pid": 1,
+                    "cputime": "0:02.00",
+                    "load": 2.0,
+                    "kids_n": 7,
+                },
+                {
+                    "phase": "A",
+                    "t": 120.0,
+                    "pid": 1,
+                    "cputime": "0:03.00",
+                    "load": 2.0,
+                    "kids_n": 3,
+                },
+            ]
+        )
+        + "\n"
+    )
+
+    computed = metrics.compute(tmp_path)
+
+    assert computed["kids_n_peak"] == 7
+    table = report.compare_table("a", [{"kids_n_peak": 30}], "b", [{"kids_n_peak": 3}])
+    assert "peak child processes" in table
+    assert "-90%" in table

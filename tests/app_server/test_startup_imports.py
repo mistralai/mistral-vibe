@@ -86,14 +86,15 @@ class Writer:
         pass
 
 asyncio.run(serve_stdio(reader=Reader(), writer=Writer()))
+from vibe.app_server._loop_schedule import ScheduledLoopSchedule
 from vibe.app_server._unified_scheduled_loops import UnifiedScheduledLoops
 from pathlib import Path
 async def first_use():
     loops = UnifiedScheduledLoops(Path("unused.json"), persistent=lambda: False)
-    interval = await loops.create_interval(30, "fixture interval")
+    interval = await loops.create_schedule(ScheduledLoopSchedule(interval_seconds=30, cron=None), "fixture interval")
     assert interval.interval_seconds == 30
     assert "croniter" not in sys.modules
-    cron = await loops.create_cron("0 9 * * *", "fixture calendar")
+    cron = await loops.create_schedule(ScheduledLoopSchedule(interval_seconds=None, cron="0 9 * * *"), "fixture calendar")
     assert cron.cron == "0 9 * * *"
     assert "croniter" in sys.modules
 asyncio.run(first_use())

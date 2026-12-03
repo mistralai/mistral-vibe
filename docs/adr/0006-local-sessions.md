@@ -3,8 +3,11 @@
 ## Decision
 
 Execution restoration uses Runtime-private durable state. Public snapshots and
-events are projections, never restore formats. The future-turn queue is
-currently process-local; session durability does not persist queued prompts.
+events are projections, never restore formats. The prompt queue belongs to
+the app server (see [0020](0020-runtime-access-through-the-session-api.md)), not to
+a Runtime. It is kept while the Session is open: closing the Session, or
+stopping the process, drops it. Queued prompts are not part of execution
+restoration.
 
 Compaction preserves session identity and the complete public transcript,
 appending a checkpoint while replacing model context. Rewind explicitly

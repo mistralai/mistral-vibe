@@ -251,7 +251,7 @@ impl CheckpointToolExecutionState {
                 let stage = ExternalCallStage::AwaitingPostHook {
                     hook_action_id: hook_action_id(&call.action_id, HookPoint::PostToolCall),
                     hook_binding_ids,
-                    result: result.restore(),
+                    result: result.restore("post-tool hook result content")?,
                     duration_ms,
                 };
                 Ok(ToolExecutionState::Direct(PendingExternalCall {
@@ -271,7 +271,7 @@ impl CheckpointToolExecutionState {
                 Ok(ToolExecutionState::AwaitingLargeOutputWrite {
                     action_id: action_id::filesystem("write", origin, model_call_id),
                     source,
-                    pending: pending.restore(),
+                    pending: pending.restore()?,
                 })
             }
             Self::Completed { result } => Ok(ToolExecutionState::Completed {
@@ -346,18 +346,19 @@ impl CheckpointPendingLargeOutputWrite {
         })
     }
 
-    fn restore(self) -> PendingWrite {
-        PendingWrite::restore(
+    fn restore(self) -> Result<PendingWrite, String> {
+        Ok(PendingWrite::restore(
             self.relative_path,
             self.serialized,
-            self.original_result.restore(),
+            self.original_result
+                .restore("pending large-output write result content")?,
             self.tool_name,
             CharacterLimits {
                 max_output: self.max_output_characters,
                 model_visible_output: self.model_visible_output_characters,
             },
             self.type_definition,
-        )
+        ))
     }
 }
 

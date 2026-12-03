@@ -4,6 +4,12 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from vibe.app_server._model import validate_wire
+from vibe.app_server._setup_oidc import (
+    OidcAttemptParams,
+    OidcPollResponse,
+    OidcStartParams,
+    OidcStartResponse,
+)
 from vibe.app_server.client import AppServerClient
 from vibe.app_server.client_tools import ClientToolHandler
 from vibe.app_server.models import (
@@ -35,6 +41,7 @@ from vibe.app_server.protocol import (
     WorkspaceTrustStatusParams,
     WorkspaceTrustStatusResponse,
 )
+from vibe.setup.auth._oidc_config import OidcFlowPreference
 
 if TYPE_CHECKING:
     from vibe.app_server.session import AppServerSession
@@ -256,6 +263,37 @@ class AppServerHost:
                 WorkspaceTrustDecisionParams(decision=decision, cwd=cwd),
             ),
         )
+
+    async def oidc_start(
+        self, *, flow: OidcFlowPreference | None = None
+    ) -> OidcStartResponse:
+        self._require_host()
+        return validate_wire(
+            OidcStartResponse,
+            await self._client.request("setup/oidc-start", OidcStartParams(flow=flow)),
+        )
+
+    async def oidc_poll(self, attempt_id: str) -> OidcPollResponse:
+        self._require_host()
+        return validate_wire(
+            OidcPollResponse,
+            await self._client.request(
+                "setup/oidc-poll", OidcAttemptParams(attempt_id=attempt_id)
+            ),
+        )
+
+    async def oidc_cancel(self, attempt_id: str) -> None:
+        self._require_host()
+        validate_wire(
+            EmptyResponse,
+            await self._client.request(
+                "setup/oidc-cancel", OidcAttemptParams(attempt_id=attempt_id)
+            ),
+        )
+
+    async def oidc_clear(self) -> None:
+        self._require_host()
+        validate_wire(EmptyResponse, await self._client.request("setup/oidc-clear", {}))
 
     async def close(self) -> None:
         if self._transferred:

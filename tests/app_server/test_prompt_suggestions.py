@@ -27,6 +27,7 @@ from vibe.app_server._prompt_suggestions import (
     suggestion_request,
 )
 from vibe.app_server._session_message import session_message_display
+from vibe.app_server._untyped_prompts import SUBSCRIPTION_EVENT_DISPLAY_BLOCK
 from vibe.app_server.models import (
     CommittedGenerationOutcome,
     CompletedEffectState,
@@ -237,8 +238,19 @@ def test_input_is_none_after_an_unanswered_user_message() -> None:
             SessionMessageSender(session_id="other", title="Child")
         ),
         scheduled_loop_display("loop-1", 0),
+        UserDisplayContent(
+            version="1",
+            host="vibe",
+            content=[
+                {
+                    "type": SUBSCRIPTION_EVENT_DISPLAY_BLOCK,
+                    "externalKey": "github.com/o/r/pull/1",
+                    "eventKind": "check_failed",
+                }
+            ],
+        ),
     ],
-    ids=["session message", "scheduled loop"],
+    ids=["session message", "scheduled loop", "auto-fix event"],
 )
 def test_input_skips_user_messages_nobody_typed(display: UserDisplayContent) -> None:
     # Prepare
@@ -306,6 +318,8 @@ def test_input_keeps_the_start_of_requests_and_the_end_of_the_reply() -> None:
         ("x" * (MAX_SUGGESTION_CHARS + 1), None),
         ("Open README.md and bump v1.2", "Open README.md and bump v1.2"),
         ("Sure, go ahead", "Sure, go ahead"),
+        ("done", "done"),
+        ("c'est fait", "c'est fait"),
         ("好的，提交吧", "好的，提交吧"),
         ("nothing", None),
         ("(none)", None),
@@ -384,10 +398,22 @@ async def test_suggest_probes_for_a_fast_model_before_choosing_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Prepare
-    calls: list[str] = []
+    from vibe.core.telemetry.types import LaunchContext
 
-    async def record_probe(_config: object, *, features: object, **_: object) -> None:
+    launch_context = LaunchContext(
+        agent_entrypoint="desktop",
+        agent_version="3.2.0",
+        client_name="vibe-desktop",
+        client_version="1.2.3",
+    )
+    calls: list[str] = []
+    seen_launch_contexts: list[object] = []
+
+    async def record_probe(
+        _config: object, *, features: object, launch_context: object = None, **_: object
+    ) -> None:
         calls.append(f"probe {features}")
+        seen_launch_contexts.append(launch_context)
 
     def record_selection(
         config: VibeConfigSchema, **kwargs: Any
@@ -403,14 +429,24 @@ async def test_suggest_probes_for_a_fast_model_before_choosing_one(
     FakeUtilityCompletion("Add a regression test", "Add a regression test").install(
         monkeypatch
     )
+    suggester = PromptSuggester(
+        lambda: PromptSuggestionContext(
+            config=build_test_vibe_config(),
+            session_id="s1",
+            launch_context=launch_context,
+            telemetry=None,
+            credentials=None,
+        )
+    )
 
     # Do
-    await _suggester().suggest(
+    await suggester.suggest(
         [_user("fix the bug"), _assistant("Fixed.")], from_session_start=True
     )
 
     # Assert
     assert calls == [f"probe {(UtilityFeature.PROMPT_SUGGESTION,)}", "select"]
+    assert seen_launch_contexts == [launch_context]
 
 
 @pytest.mark.asyncio
@@ -484,6 +520,7 @@ def test_request_wraps_each_part_so_the_model_tells_them_apart() -> None:
         ("可以，提交吧", "先别提交", False),
         ("提交", "提交吧", True),
         ("Yes, go ahead", "yes", True),
+        ("done", "Done.", True),
         ("Fix the token refresh", "ok", False),
         ("Add the algorithm", "go", False),
     ],

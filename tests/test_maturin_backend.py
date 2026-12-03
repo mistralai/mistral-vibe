@@ -913,18 +913,25 @@ def test_stage_harness_rejects_bundled_runtime_without_sources(
 
 
 _LOCK_PROBE = """
-import fcntl
+import os
 import sys
 
 with open(sys.argv[1], "a+b") as handle:
     try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         sys.exit(1)
 """
 
 
-@pytest.mark.skipif(os.name == "nt", reason="flock probe is POSIX-only")
 def test_build_lock_excludes_other_processes_while_held(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -935,9 +942,13 @@ def test_build_lock_excludes_other_processes_while_held(
     probe = [sys.executable, "-c", _LOCK_PROBE, str(lock_path)]
 
     with backend._exclusive_build_lock():
+        # The probe locks byte 0 without writing: on Windows the build lock
+        # covers that byte of an empty file, past its end.
+        assert lock_path.stat().st_size == 0
         assert subprocess.run(probe).returncode == 1
 
     assert subprocess.run(probe).returncode == 0
+    assert lock_path.read_bytes() == b""
 
 
 def test_windows_build_lock_uses_byte_range_locking(
@@ -967,7 +978,7 @@ def test_windows_build_lock_uses_byte_range_locking(
         (FakeMsvcrt.LK_NBLCK, 1),
         (FakeMsvcrt.LK_UNLCK, 1),
     ]
-    assert (tmp_path / "build" / backend._BUILD_LOCK_NAME).read_bytes() == b"\0"
+    assert (tmp_path / "build" / backend._BUILD_LOCK_NAME).read_bytes() == b""
 
 
 def test_windows_build_lock_retries_only_on_contention(
@@ -1004,40 +1015,6 @@ def test_windows_build_lock_retries_only_on_contention(
         with backend._exclusive_build_lock():
             pass
     assert broken.attempts == 1
-
-
-def test_windows_build_lock_waits_when_seed_hits_locked_byte(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    backend = _load_backend(monkeypatch)
-    monkeypatch.setattr(backend.os, "name", "nt")
-    monkeypatch.setattr(backend, "_BUILD_ROOT", tmp_path / "build")
-    monkeypatch.setattr(backend.time, "sleep", lambda _seconds: None)
-
-    class FakeMsvcrt:
-        LK_NBLCK = 1
-        LK_UNLCK = 2
-
-        def __init__(self) -> None:
-            self.attempts = 0
-
-        def locking(self, fd: int, mode: int, nbytes: int) -> None:
-            if mode == self.LK_NBLCK:
-                self.attempts += 1
-                if self.attempts == 1:
-                    raise PermissionError(13, "locked")
-
-    def locked_write(fd: int, data: bytes) -> int:
-        raise PermissionError(13, "locked")
-
-    fake_msvcrt = FakeMsvcrt()
-    monkeypatch.setattr(backend, "msvcrt", fake_msvcrt, raising=False)
-    with monkeypatch.context() as patch:
-        patch.setattr(backend.os, "write", locked_write)
-        with backend._exclusive_build_lock():
-            pass
-
-    assert fake_msvcrt.attempts == 2
 
 
 def test_wheel_staging_restores_editable_runtime(

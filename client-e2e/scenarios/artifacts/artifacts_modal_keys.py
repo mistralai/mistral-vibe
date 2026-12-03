@@ -25,7 +25,7 @@ handshake = {
 request_methods = {"artifacts/list", "artifacts/sync", "artifacts/markViewed"}
 
 # Ctrl+C closed the window without arming the quit confirmation.
-screen_contains = ("● 30 PRs",)
+screen_contains = ("p 30 PRs",)
 screen_excludes = ("Pull Requests", "again to quit")
 
 timeline: Timeline = [

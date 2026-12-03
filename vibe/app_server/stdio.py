@@ -68,8 +68,11 @@ async def _serve(
     tune_gc: bool,
     startup_started_at: float | None = None,
 ) -> None:
+    from vibe._experimental_harness import require_experimental_harness
     from vibe.app_server._process_services import ProcessServices, StartupTiming
     from vibe.app_server._serving import serve_with
+
+    require_experimental_harness()
 
     if tune_gc:
         from vibe.app_server._gc_tuning import tune_gc_for_serving

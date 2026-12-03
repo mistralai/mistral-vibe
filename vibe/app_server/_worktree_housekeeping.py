@@ -18,9 +18,10 @@ from typing import Any
 
 from vibe.app_server._background_worker import BackgroundWorker
 from vibe.app_server._worktree_cleanup import worktree_jobs
+from vibe.app_server._worktree_finished import configured_session_root
 from vibe.core.git.worktree import ManagedWorktree
 from vibe.core.git.worktree.record import CLAIMS_DIR_NAME, TRASH_DIR_NAME
-from vibe.core.paths import WORKTREES_DIR
+from vibe.core.paths import SESSION_LOG_DIR, WORKTREES_DIR
 from vibe.core.trusted_folders import TrustedFoldersManager, trusted_folders_manager
 from vibe.observability.logging import logger
 
@@ -33,6 +34,7 @@ STARTUP_SWEEP_DELAY_S = 45.0
 class _Prune:
     limit: int
     trust: dict[str, list[str]]
+    session_roots: list[str]
     future: Future[int] = field(default_factory=Future)
 
 
@@ -46,6 +48,7 @@ class WorktreeHousekeeping:
         self._worker = worker
         self._trust_store = trust_store or trusted_folders_manager
         self._lock = threading.Lock()
+        self._extra_session_roots: set[Path] = set()
         self._running: _Prune | None = None
         self._next: _Prune | None = None
         self._used = False
@@ -55,6 +58,11 @@ class WorktreeHousekeeping:
         ) = None
         self._startup_sweep_cancelled = False
         worker.add_jobs(_JOBS, after_restart=self.sweep, is_idle=self._is_worker_idle)
+
+    def add_session_root(self, root: Path) -> None:
+        resolved = root.expanduser().resolve()
+        with self._lock:
+            self._extra_session_roots.add(resolved)
 
     def _is_worker_idle(self, _worker: BackgroundWorker) -> bool:
         with self._lock:
@@ -153,12 +161,17 @@ class WorktreeHousekeeping:
         was made, and a burst of requests costs two prunes, not one each.
         """
         trust = self._trust(trust_store)
+        roots = self._session_roots()
         with self._lock:
             self._used = True
             if self._next is None:
-                self._next = _Prune(limit, trust)
+                self._next = _Prune(limit, trust, roots)
             else:
-                self._next.limit, self._next.trust = limit, trust
+                self._next.limit, self._next.trust, self._next.session_roots = (
+                    limit,
+                    trust,
+                    roots,
+                )
             prune = self._next
             start = self._running is None
         if start:
@@ -184,7 +197,12 @@ class WorktreeHousekeeping:
             self._next = None
             self._running = prune
         job = self._worker.submit(
-            "worktrees.prune", {"limit": prune.limit, "trust": prune.trust}
+            "worktrees.prune",
+            {
+                "limit": prune.limit,
+                "trust": prune.trust,
+                "session_roots": prune.session_roots,
+            },
         )
 
         def settle(done: Future[Any]) -> None:
@@ -206,9 +224,22 @@ class WorktreeHousekeeping:
     def _post(
         self, job: str, args: dict[str, Any], trust_store: TrustedFoldersManager | None
     ) -> None:
+        roots = self._session_roots()
         with self._lock:
             self._used = True
-        self._worker.post(job, {**args, "trust": self._trust(trust_store)})
+        self._worker.post(
+            job, {**args, "trust": self._trust(trust_store), "session_roots": roots}
+        )
+
+    def _session_roots(self) -> list[str]:
+        with self._lock:
+            extra = sorted(self._extra_session_roots)
+        unique: dict[Path, None] = {SESSION_LOG_DIR.path.resolve(): None}
+        if configured := configured_session_root():
+            unique.setdefault(configured, None)
+        for root in extra:
+            unique.setdefault(root, None)
+        return [str(root) for root in unique]
 
     def _trust(self, trust_store: TrustedFoldersManager | None) -> dict[str, list[str]]:
         # Persisted decisions only: a session's temporary grant never

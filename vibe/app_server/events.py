@@ -33,6 +33,7 @@ from vibe.app_server.protocol import (
     MCPAuthRequiredParams,
     Notification,
     PublicSessionArtifact,
+    PublicSubscription,
     ServerErrorParams,
     ServerWarningParams,
     SessionCompactedParams,
@@ -40,6 +41,7 @@ from vibe.app_server.protocol import (
     SessionSnapshotParams,
     SessionUpdatedParams,
     StatsUpdatedParams,
+    SubscriptionsUpdatedParams,
     TurnCompletedParams,
     TurnQueueUpdatedParams,
     TurnRetryingParams,
@@ -152,6 +154,16 @@ class ArtifactUpdated:
     artifact: PublicSessionArtifact
 
 
+@dataclass(frozen=True, slots=True)
+class SubscriptionsUpdated:
+    """The session's subscriptions changed: one was turned on or off, paused,
+    or delivered an event.
+    """
+
+    available: bool
+    subscriptions: list[PublicSubscription]
+
+
 type AppServerEvent = (
     HistoryEntryAdded
     | HistoryEntryUpdated
@@ -172,6 +184,7 @@ type AppServerEvent = (
     | ConnectorAuthorizationRequiredEvent
     | ArtifactCreated
     | ArtifactUpdated
+    | SubscriptionsUpdated
 )
 
 _STREAMING_TEXT_PATHS = {"/content/0/text", "/text", "/state/outputText"}
@@ -347,6 +360,7 @@ type _KnownEventParams = (
     | TurnStartedParams
     | ArtifactCreatedParams
     | ArtifactUpdatedParams
+    | SubscriptionsUpdatedParams
 )
 
 
@@ -542,6 +556,8 @@ class ClientProjection:
                 event = ArtifactCreated(params.artifact)
             case ArtifactUpdatedParams():
                 event = ArtifactUpdated(params.artifact)
+            case SubscriptionsUpdatedParams():
+                event = SubscriptionsUpdated(params.available, params.subscriptions)
             case SessionCompactedParams() | SessionContextClearedParams():
                 raise AssertionError("Session handoffs are reduced before events")
         return event
@@ -764,6 +780,8 @@ def _parse_event_params(notification: Notification) -> _KnownEventParams:
             params = validate_wire(ArtifactCreatedParams, notification.params)
         case "artifacts/updated":
             params = validate_wire(ArtifactUpdatedParams, notification.params)
+        case "subscriptions/updated":
+            params = validate_wire(SubscriptionsUpdatedParams, notification.params)
         case _:
             raise UnknownNotificationError(
                 f"Unknown app-server notification: {notification.method}"

@@ -25,6 +25,13 @@ class ModelRequirementView(ProtocolModel):
     kind: Literal["higher_plan"]
 
 
+class MissingApiKeyView(ProtocolModel):
+    # The provider to name in `setup/store-credential`, and the variable the
+    # key is stored under.
+    provider: str
+    env_var: str
+
+
 class ModelConfigView(ProtocolModel):
     name: str
     alias: str
@@ -50,6 +57,9 @@ class ModelConfigView(ProtocolModel):
     # Set when the user's plan cannot run the model: listed so the picker can
     # upsell it, but a turn on it is refused. None from an older server (ADR 0014).
     requires: ModelRequirementView | None = None
+    # Set while the model's provider key cannot be resolved: the picker asks
+    # for it before switching. None from an older server (ADR 0014).
+    missing_api_key: MissingApiKeyView | None = None
 
 
 class TranscribeModelConfigView(ProtocolModel):
@@ -116,6 +126,8 @@ class ConfigView(ProtocolModel):
     enable_mouse_capture: bool = True
     # Preserve the pinned prompt when reading an older app-server response (ADR 0014).
     enable_sticky_prompt: bool = True
+    # Preserve user tips when reading an older app-server response (ADR 0014).
+    enable_user_hints: bool = True
     # Keep every turn's details shown when reading an older app-server response (ADR 0014).
     collapse_turn_details: bool = False
     # Preserve @ file completion when reading an older app-server response (ADR 0014).

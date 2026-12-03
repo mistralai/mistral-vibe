@@ -15,6 +15,9 @@ use crate::tty_query;
 const OS_APPEARANCE_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(super) fn detect_terminal_dark() -> Option<bool> {
+    if crate::tmux::inside() {
+        return detect_terminal_dark_in_tmux_from(tty_query::open()?);
+    }
     if tty_query::in_multiplexer() {
         return None;
     }
@@ -26,6 +29,16 @@ pub fn detect_terminal_dark_from(mut tty: File) -> Option<bool> {
         &mut tty,
         OSC11_QUERY,
         is_complete_osc11_response,
+    )?)
+}
+
+/// tmux answers OSC 11 with the attached terminal's background, and DA1 ends the wait when it knows none.
+pub fn detect_terminal_dark_in_tmux_from(mut tty: File) -> Option<bool> {
+    let query = [OSC11_QUERY, crate::terminal_probe::DA1].concat();
+    classify_osc11_response(&tty_query::query(
+        &mut tty,
+        &query,
+        crate::terminal_probe::is_answered,
     )?)
 }
 

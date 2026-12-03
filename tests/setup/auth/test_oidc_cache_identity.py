@@ -26,20 +26,36 @@ from vibe.core.experiments.models import EvalResponse
 from vibe.core.identity_cache import IdentityCache
 from vibe.core.model_catalog import cache as model_cache
 from vibe.core.model_catalog.models import ModelCatalogResponse
-from vibe.core.platform_auth import ApiKeyPlatformCredentialProvider
+from vibe.core.platform_auth import PlatformCredentialSnapshot, PlatformCredentialTarget
+from vibe.core.platform_auth._mistral import default_platform_credentials
 from vibe.core.telemetry.send import mistral_credential_cache_key
 from vibe.core.utils.remote_cache import Cached
-from vibe.setup.auth import _oidc_runtime
+from vibe.setup.auth import _oidc_runtime, _oidc_tenant
+from vibe.setup.auth._cli_oidc_platform_credentials import (
+    CliOidcPlatformCredentialProvider,
+    clear_default_cli_tenant_resolver,
+)
 from vibe.setup.auth._oidc_config import OidcConfig, OidcError
 from vibe.setup.auth._oidc_credentials import (
     OidcCredentialStore,
-    OidcTenant,
+    OidcTenant as StoredOidcTenant,
     OidcTokens,
 )
+from vibe.setup.auth._oidc_tenant import OidcTenant, OidcTenantResolver
+
+
+def _cached_key() -> str | None:
+    return mistral_credential_cache_key(build_test_vibe_config())
 
 
 @pytest.fixture
 def credentials(monkeypatch, tmp_path):
+    from vibe.core.config import (
+        EnvValueOrigin,
+        forget_env_value_origin,
+        record_env_value_origin,
+    )
+
     for name in list(os.environ):
         if name.startswith("VIBE_CLI_OIDC_"):
             monkeypatch.delenv(name)
@@ -47,6 +63,9 @@ def credentials(monkeypatch, tmp_path):
     monkeypatch.setenv("VIBE_CLI_OIDC_ORGANIZATION_ID", "organization-a")
     monkeypatch.setenv("VIBE_CLI_OIDC_WORKSPACE_ID", "workspace-a")
     monkeypatch.setenv("MISTRAL_API_KEY", "ignored-api-key")
+    record_env_value_origin(
+        "MISTRAL_API_KEY", "ignored-api-key", EnvValueOrigin.VIBE_HOME_ENV_FILE
+    )
     config = OidcConfig.from_env()
     tokens = OidcTokens(
         issuer=config.issuer,
@@ -65,8 +84,8 @@ def credentials(monkeypatch, tmp_path):
         OidcCredentialStore, "_save", lambda self, value: current.__setitem__(0, value)
     )
     monkeypatch.setattr(
-        _oidc_runtime,
-        "_discover_workspace",
+        _oidc_tenant,
+        "discover_tenant",
         AsyncMock(side_effect=AssertionError("cache lookup must not discover tenant")),
     )
     monkeypatch.setattr(
@@ -80,7 +99,10 @@ def credentials(monkeypatch, tmp_path):
         (eval_cache, "EXPERIMENT_EVAL_CACHE_FILE"),
     ):
         monkeypatch.setattr(module, name, SimpleNamespace(path=tmp_path / name))
-    return current
+    try:
+        yield current
+    finally:
+        forget_env_value_origin("MISTRAL_API_KEY")
 
 
 def _switch(credentials, monkeypatch, field):
@@ -110,24 +132,24 @@ def _switch(credentials, monkeypatch, field):
     "field", ["subject", "issuer", "client_id", "audience", "organization", "workspace"]
 )
 def test_oidc_cache_identity_is_scoped_and_anonymous(credentials, monkeypatch, field):
-    first = _oidc_runtime.stored_oidc_cache_key()
+    first = _cached_key()
     assert first is not None
-    assert first.startswith("cli-oidc:v1:")
+    assert first.startswith("oidc:v1:")
     for private in ("subject-a", "organization-a", "workspace-a", "id-secret"):
         assert private not in first
     _switch(credentials, monkeypatch, field)
-    assert _oidc_runtime.stored_oidc_cache_key() not in {None, first}
+    assert _cached_key() not in {None, first}
 
 
 def test_token_rotation_preserves_identity_for_explicit_tenant(credentials):
-    first = _oidc_runtime.stored_oidc_cache_key()
+    first = _cached_key()
     credentials[0] = credentials[0].model_copy(
         update={
             "id_token": SecretStr("rotated-id-secret"),
             "access_token": SecretStr("rotated-access-secret"),
         }
     )
-    assert _oidc_runtime.stored_oidc_cache_key() == first
+    assert _cached_key() == first
 
 
 @pytest.mark.parametrize("field", ["subject", "issuer", "organization", "workspace"])
@@ -178,7 +200,7 @@ def test_managed_policy_write_skips_replaced_session_identity(
         OrgConfigKey(
             old_key,
             base_url=config.vibe_base_url,
-            credentials=ApiKeyPlatformCredentialProvider("MISTRAL_API_KEY"),
+            credentials=default_platform_credentials("MISTRAL_API_KEY"),
         ),
         Cached('theme = "nord"', stored_at=time.time()),
     )
@@ -210,7 +232,7 @@ def test_unsafe_identity_bypasses_shared_caches_without_api_key_fallback(
     else:
         credentials[0] = credentials[0].model_copy(update={"subject": ""})
     config = build_test_vibe_config(enable_telemetry=True)
-    assert _oidc_runtime.stored_oidc_cache_key() is None
+    assert _cached_key() is None
     assert mistral_credential_cache_key(config) is None
     assert (
         ModelCatalogKey.current(build_test_vibe_config(enable_model_catalog=True), None)
@@ -222,45 +244,65 @@ def test_unsafe_identity_bypasses_shared_caches_without_api_key_fallback(
     assert list(tmp_path.iterdir()) == []
 
 
-def test_discovered_tenant_is_stored_for_its_workspace_selection(
+@pytest.mark.asyncio
+async def test_discovered_tenant_is_stored_for_its_workspace_selection(
     credentials, monkeypatch
 ):
-    explicit = _oidc_runtime.stored_oidc_cache_key()
+    explicit = _cached_key()
     monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID")
-    assert _oidc_runtime.stored_oidc_cache_key() is None
+    assert _cached_key() is None
     discover = AsyncMock(
-        return_value=_oidc_runtime._Workspace(
-            id="workspace-a", organization_id="organization-a"
+        return_value=OidcTenant(
+            organization_id="organization-a", workspace_id="workspace-a"
         )
     )
-    monkeypatch.setattr(_oidc_runtime, "_discover_workspace", discover)
-    _oidc_runtime._tenant_headers(OidcConfig.from_env(), "id-secret")
-    assert credentials[0].tenant == OidcTenant(
+    monkeypatch.setattr(_oidc_tenant, "discover_tenant", discover)
+    monkeypatch.setattr(
+        _oidc_runtime,
+        "_resolve_id_token",
+        lambda: credentials[0].id_token.get_secret_value(),
+    )
+    resolved = await default_platform_credentials("MISTRAL_API_KEY").resolve(
+        PlatformCredentialTarget("https://api.mistral.ai")
+    )
+    assert isinstance(resolved, PlatformCredentialSnapshot)
+    assert credentials[0].tenant == StoredOidcTenant(
         selection="workspace-a",
         organization_id="organization-a",
         workspace_id="workspace-a",
     )
-    assert _oidc_runtime.stored_oidc_cache_key() == explicit
+    # Survives clearing the in-memory resolver (simulating restart).
+    clear_default_cli_tenant_resolver()
+    assert _cached_key() == explicit
     discover.assert_awaited_once()
     monkeypatch.setenv("VIBE_CLI_OIDC_WORKSPACE_ID", "workspace-b")
-    assert _oidc_runtime.stored_oidc_cache_key() is None
+    assert _cached_key() is None
     monkeypatch.setenv("VIBE_CLI_OIDC_WORKSPACE_ID", "workspace-a")
-    assert _oidc_runtime.stored_oidc_cache_key() == explicit
+    assert _cached_key() == explicit
 
 
-def test_stored_tenant_survives_id_token_refresh(credentials, monkeypatch):
+@pytest.mark.asyncio
+async def test_stored_tenant_survives_id_token_refresh(credentials, monkeypatch):
     """Fengyu's review: the key must not vanish when the ID token rotates, or a
     /reload right after a refresh drops the org config.
     """
     monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID")
     discover = AsyncMock(
-        return_value=_oidc_runtime._Workspace(
-            id="workspace-a", organization_id="organization-a"
+        return_value=OidcTenant(
+            organization_id="organization-a", workspace_id="workspace-a"
         )
     )
-    monkeypatch.setattr(_oidc_runtime, "_discover_workspace", discover)
-    _oidc_runtime._tenant_headers(OidcConfig.from_env(), "id-secret")
-    before = _oidc_runtime.stored_oidc_cache_key()
+    monkeypatch.setattr(_oidc_tenant, "discover_tenant", discover)
+    monkeypatch.setattr(
+        _oidc_runtime,
+        "_resolve_id_token",
+        lambda: credentials[0].id_token.get_secret_value(),
+    )
+    first = await default_platform_credentials("MISTRAL_API_KEY").resolve(
+        PlatformCredentialTarget("https://api.mistral.ai")
+    )
+    assert isinstance(first, PlatformCredentialSnapshot)
+    before = _cached_key()
     assert before is not None
     previous = credentials[0]
     rotated = previous.model_copy(
@@ -269,37 +311,53 @@ def test_stored_tenant_survives_id_token_refresh(credentials, monkeypatch):
     # What a refresh saves: new token material, the tenant carried over.
     assert OidcCredentialStore()._save_if_current(rotated, expected=previous)
     assert credentials[0].id_token.get_secret_value() == "rotated-id"
-    assert _oidc_runtime.stored_oidc_cache_key() == before
-    _oidc_runtime._tenant_headers(OidcConfig.from_env(), "rotated-id")
+    clear_default_cli_tenant_resolver()
+    assert _cached_key() == before
+    second = await CliOidcPlatformCredentialProvider(OidcTenantResolver()).resolve(
+        PlatformCredentialTarget("https://api.mistral.ai")
+    )
+    assert isinstance(second, PlatformCredentialSnapshot)
+    assert second.principal == before
     discover.assert_awaited_once()
 
 
-def test_tenant_is_not_saved_over_another_signed_in_identity(credentials, monkeypatch):
+@pytest.mark.asyncio
+async def test_tenant_is_not_saved_over_another_signed_in_identity(
+    credentials, monkeypatch
+):
     monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID")
     signed_in = credentials[0]
 
-    async def discover(config, token, selection):
+    async def discover(audience, token, selection):
+        del audience, token, selection
         # Another account signs in while discovery runs.
         credentials[0] = signed_in.model_copy(
             update={"subject": "subject-b", "id_token": SecretStr("id-b")}
         )
-        return _oidc_runtime._Workspace(
-            id="workspace-a", organization_id="organization-a"
-        )
+        return OidcTenant(organization_id="organization-a", workspace_id="workspace-a")
 
-    monkeypatch.setattr(_oidc_runtime, "_discover_workspace", discover)
-    headers = _oidc_runtime._tenant_headers(OidcConfig.from_env(), "id-secret")
-    assert headers["x-external-organization-id"] == "organization-a"
+    monkeypatch.setattr(_oidc_tenant, "discover_tenant", discover)
+    monkeypatch.setattr(_oidc_runtime, "_resolve_id_token", lambda: "id-secret")
+    resolved = await default_platform_credentials("MISTRAL_API_KEY").resolve(
+        PlatformCredentialTarget("https://api.mistral.ai")
+    )
+    assert isinstance(resolved, PlatformCredentialSnapshot)
+    assert resolved.headers["x-external-organization-id"] == "organization-a"
     assert credentials[0].subject == "subject-b"
     assert credentials[0].tenant is None
-    assert _oidc_runtime.stored_oidc_cache_key() is None
+    assert _cached_key() is None
 
 
 def _connector_service(path, fetch):
     """A channel's catalog service over a fresh process's catalog."""
+    from vibe.setup.auth.whoami import HttpAccountGateway, SharedAccountGateway
+
     return connector_catalog.ConnectorCatalogService(
         connector_catalog.SharedConnectorCatalog(
-            identity=IdentityCache(), cache_path=path, fetch_bootstrap=fetch
+            identity=IdentityCache(),
+            account_reads=SharedAccountGateway(HttpAccountGateway()),
+            cache_path=path,
+            fetch_bootstrap=fetch,
         ),
         implicit_source_enabled=True,
     )
@@ -313,7 +371,7 @@ async def test_connector_cache_isolates_oidc_identity_in_memory_and_new_service(
     config = build_test_vibe_config(enable_connectors=True)
     orchestrator = FakeConfigOrchestrator(config)
     path = tmp_path / "connectors.json"
-    first_identity = _oidc_runtime.stored_oidc_cache_key()
+    first_identity = _cached_key()
     private_a = {
         "connectors": [
             {
@@ -330,7 +388,7 @@ async def test_connector_cache_isolates_oidc_identity_in_memory_and_new_service(
     async def answer_for_signed_in_identity(*_):
         # Answers for the identity signed in, as the service does. Fetches for
         # the new identity wait until the reads below have found nothing cached.
-        if _oidc_runtime.stored_oidc_cache_key() == first_identity:
+        if _cached_key() == first_identity:
             return private_a
         await new_identity_answers.wait()
         return {"connectors": []}
@@ -362,7 +420,12 @@ async def test_unresolved_connector_tenant_fetches_without_cache_access(
     monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID")
     monkeypatch.setattr(
         _oidc_runtime,
-        "oidc_headers",
+        "_resolve_id_token",
+        lambda: credentials[0].id_token.get_secret_value(),
+    )
+    monkeypatch.setattr(
+        _oidc_tenant,
+        "discover_tenant",
         AsyncMock(side_effect=OidcError("OIDC workspace discovery failed")),
     )
     config = build_test_vibe_config(enable_connectors=True)
@@ -398,16 +461,16 @@ async def test_first_bootstrap_discovery_publishes_resolved_cache_identity(
         build_test_vibe_config(enable_connectors=True)
     )
     discover = AsyncMock(
-        return_value=_oidc_runtime._Workspace(
-            id="workspace-a", organization_id="organization-a"
+        return_value=OidcTenant(
+            organization_id="organization-a", workspace_id="workspace-a"
         )
     )
-    monkeypatch.setattr(_oidc_runtime, "_discover_workspace", discover)
-
-    async def headers(url):
-        return _oidc_runtime._tenant_headers(OidcConfig.from_env(), "id-secret")
-
-    monkeypatch.setattr(_oidc_runtime, "oidc_headers", headers)
+    monkeypatch.setattr(_oidc_tenant, "discover_tenant", discover)
+    monkeypatch.setattr(
+        _oidc_runtime,
+        "_resolve_id_token",
+        lambda: credentials[0].id_token.get_secret_value(),
+    )
     fetch = AsyncMock(return_value={"connectors": []})
     path = tmp_path / "connectors.json"
     service = _connector_service(path, fetch)
@@ -542,7 +605,13 @@ async def test_session_experiment_fetch_skips_cache_after_oidc_switch(
         )
         key = await ExperimentsKey.of(config, launch)
         assert key is not None
-        service = ExperimentsService(client_factory=lambda _url: MagicMock())
+        from vibe.setup.auth.whoami import HttpAccountGateway, SharedAccountGateway
+
+        service = ExperimentsService(
+            identity=IdentityCache(),
+            account_reads=SharedAccountGateway(HttpAccountGateway()),
+            client_factory=lambda _url: MagicMock(),
+        )
         try:
             # Nor is it held for the sessions of the account it started under.
             with pytest.raises(ExperimentsEvalFailedError):
@@ -557,10 +626,10 @@ async def test_disabled_remote_features_do_not_discover_oidc_tenant(
     credentials, monkeypatch
 ):
     monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID")
-    headers = AsyncMock(
+    discover = AsyncMock(
         side_effect=AssertionError("disabled feature must not discover")
     )
-    monkeypatch.setattr(_oidc_runtime, "oidc_headers", headers)
+    monkeypatch.setattr(_oidc_tenant, "discover_tenant", discover)
     assert (
         await ModelCatalogKey.of(
             build_test_vibe_config(enable_model_catalog=False), None
@@ -580,7 +649,7 @@ async def test_disabled_remote_features_do_not_discover_oidc_tenant(
         launch_context=None,
         harness=ExperimentSurface.UNIFIED,
     )
-    headers.assert_not_awaited()
+    discover.assert_not_awaited()
 
 
 def test_disabled_oidc_preserves_api_key_cache_keys(credentials, monkeypatch):
@@ -598,7 +667,6 @@ def test_disabled_oidc_preserves_api_key_cache_keys(credentials, monkeypatch):
     assert first == connector_catalog.connector_cache_fingerprint(
         "api-key", "https://api.mistral.ai/"
     )
-    assert _oidc_runtime.stored_oidc_cache_key() is None
 
 
 @pytest.mark.asyncio
@@ -610,16 +678,16 @@ async def test_a_warm_up_discovers_the_tenant_and_caches_under_it(
         build_test_vibe_config(enable_connectors=True)
     )
     discover = AsyncMock(
-        return_value=_oidc_runtime._Workspace(
-            id="workspace-a", organization_id="organization-a"
+        return_value=OidcTenant(
+            organization_id="organization-a", workspace_id="workspace-a"
         )
     )
-    monkeypatch.setattr(_oidc_runtime, "_discover_workspace", discover)
-
-    async def headers(url):
-        return _oidc_runtime._tenant_headers(OidcConfig.from_env(), "id-secret")
-
-    monkeypatch.setattr(_oidc_runtime, "oidc_headers", headers)
+    monkeypatch.setattr(_oidc_tenant, "discover_tenant", discover)
+    monkeypatch.setattr(
+        _oidc_runtime,
+        "_resolve_id_token",
+        lambda: credentials[0].id_token.get_secret_value(),
+    )
     fetch = AsyncMock(return_value={"connectors": []})
     path = tmp_path / "connectors.json"
     service = _connector_service(path, fetch)
@@ -639,8 +707,8 @@ async def test_a_turn_boundary_follow_never_discovers_the_tenant(
 ):
     monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID")
     monkeypatch.setattr(
-        _oidc_runtime,
-        "oidc_headers",
+        _oidc_tenant,
+        "discover_tenant",
         AsyncMock(side_effect=AssertionError("a follow must not discover")),
     )
     orchestrator = FakeConfigOrchestrator(

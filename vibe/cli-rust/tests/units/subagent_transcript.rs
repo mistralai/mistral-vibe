@@ -400,12 +400,9 @@ fn toggling_tools_collapses_the_viewed_children_group_cache() {
     vibe_rs::subagents::show_subagent_chat(&mut app, "a");
     {
         let child = app.subagents.transcripts.child_mut("a").unwrap();
-        child
-            .transcript_cache
-            .ensure_context(40, 40, 0, false, false);
+        child.transcript_cache.ensure_context(40, 0, false, false);
         child.transcript_cache.store_layout(
             child.transcript.revision(),
-            40,
             3,
             vec![vibe_rs::utils::transcript_cache::LayoutEntry {
                 index: 0,
@@ -423,7 +420,7 @@ fn toggling_tools_collapses_the_viewed_children_group_cache() {
     assert!(
         child
             .transcript_cache
-            .layout(child.transcript.revision(), 40)
+            .layout(child.transcript.revision())
             .is_none(),
         "a collapse must not keep the cached expanded layout"
     );
@@ -478,12 +475,9 @@ fn copying_a_child_view_selection_extracts_the_child_transcript() {
     vibe_rs::subagents::show_subagent_chat(&mut app, "a");
     {
         let child = app.subagents.transcripts.child_mut("a").unwrap();
-        child
-            .transcript_cache
-            .ensure_context(40, 40, 0, false, false);
+        child.transcript_cache.ensure_context(40, 0, false, false);
         child.transcript_cache.store_layout(
             child.transcript.revision(),
-            40,
             5,
             vec![vibe_rs::utils::transcript_cache::LayoutEntry {
                 index: 0,

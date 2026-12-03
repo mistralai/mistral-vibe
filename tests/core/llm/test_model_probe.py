@@ -22,6 +22,7 @@ from vibe.core.llm.model_probe import CompletionProbeSource, ModelAvailabilityCa
 from vibe.core.llm.utility_credentials import UtilityCredentials
 from vibe.core.paths import UTILITY_MODEL_CACHE_FILE
 from vibe.core.platform_auth._mistral import api_key_credentials
+from vibe.core.telemetry.types import LaunchContext
 from vibe.core.types import Backend
 from vibe.utils import http
 
@@ -48,7 +49,13 @@ def _stub_probe(
     calls: list[str] = []
 
     async def fake_probe(
-        *, provider: Any, model: Any, timeout_seconds: float, credentials: Any = None
+        *,
+        provider: Any,
+        model: Any,
+        timeout_seconds: float,
+        credentials: Any = None,
+        http_transport_pool: Any = None,
+        launch_context: Any = None,
     ):
         calls.append(model.name)
         return verdicts.pop(0)
@@ -63,6 +70,8 @@ class _RecordingSource:
     def __init__(self, verdicts: dict[str, bool]) -> None:
         self.verdicts = verdicts
         self.asked: list[list[str]] = []
+        self.pools: list[object | None] = []
+        self.launch_contexts: list[LaunchContext | None] = []
 
     async def check(
         self,
@@ -71,12 +80,45 @@ class _RecordingSource:
         models: Any,
         timeout_seconds: float,
         credentials: Any = None,
+        http_transport_pool: object | None = None,
+        launch_context: LaunchContext | None = None,
     ):
         self.asked.append([model.name for model in models])
+        self.pools.append(http_transport_pool)
+        self.launch_contexts.append(launch_context)
         return {name: v for name, v in self.verdicts.items() if name in self.asked[-1]}
 
 
 class TestEnsureFirstAvailable:
+    @pytest.mark.asyncio
+    async def test_forwards_http_transport_pool_to_any_source(self) -> None:
+        source = _RecordingSource({_MODEL.name: True})
+        cache = ModelAvailabilityCache(source)
+        pool = object()
+
+        await cache.ensure_first_available(
+            provider=_provider(), models=[_MODEL], http_transport_pool=pool
+        )
+
+        assert source.pools == [pool]
+
+    @pytest.mark.asyncio
+    async def test_forwards_launch_context_to_any_source(self) -> None:
+        source = _RecordingSource({_MODEL.name: True})
+        cache = ModelAvailabilityCache(source)
+        launch_context = LaunchContext(
+            agent_entrypoint="cli",
+            agent_version="3.2.0",
+            client_name="vibe_tui",
+            client_version="3.2.0",
+        )
+
+        await cache.ensure_first_available(
+            provider=_provider(), models=[_MODEL], launch_context=launch_context
+        )
+
+        assert source.launch_contexts == [launch_context]
+
     @pytest.mark.asyncio
     async def test_asks_once_and_then_serves_the_answer(self) -> None:
         source = _RecordingSource({_MODEL.name: True})
@@ -292,9 +334,37 @@ class TestProbeVerdicts:
         )
         [request] = completion.requests
         assert request.metadata is not None
-        assert request.metadata["call_type"] == "secondary_call"
+        assert request.metadata["call_type"] == "model_probe"
         assert request.config.max_tokens == 1
         assert request.config.retry_max_elapsed_time_s == 0
+
+    @pytest.mark.asyncio
+    async def test_the_probe_forwards_launch_context(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        completion = FakeUtilityCompletion("pong").install(monkeypatch)
+        launch_context = LaunchContext(
+            agent_entrypoint="desktop",
+            agent_version="3.2.0",
+            client_name="vibe-desktop",
+            client_version="1.2.3",
+        )
+
+        assert (
+            await _REAL_PROBE(
+                provider=_provider(),
+                model=_MODEL,
+                timeout_seconds=1.0,
+                launch_context=launch_context,
+            )
+            is True
+        )
+        [request] = completion.requests
+        assert request.metadata is not None
+        assert request.metadata["call_type"] == "model_probe"
+        assert request.metadata["agent_entrypoint"] == "desktop"
+        assert request.metadata["client_name"] == "vibe-desktop"
+        assert request.metadata["client_version"] == "1.2.3"
 
     @pytest.mark.asyncio
     async def test_the_probe_follows_the_process_trust_store(
@@ -362,6 +432,8 @@ class TestBudget:
             model: Any,
             timeout_seconds: float,
             credentials: Any = None,
+            http_transport_pool: Any = None,
+            launch_context: Any = None,
         ):
             given.append(timeout_seconds)
             await asyncio.sleep(0.2)

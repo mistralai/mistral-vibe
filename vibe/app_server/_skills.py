@@ -36,6 +36,7 @@ if TYPE_CHECKING:
         SandboxSessionSkills,
         SandboxSkillLocation,
     )
+    from vibe.app_server._workspace_assets import WorkspaceAssetsCache
     from vibe.core.config import VibeConfigSchema
     from vibe.core.config.harness_files import HarnessFilesManager
 
@@ -152,6 +153,7 @@ def discover_session_skills(
     skill_tool_available: bool,
     sandbox: SandboxSessionSkills | None = None,
     session_pins: Sequence[ManifestEntry] = (),
+    workspace_assets: WorkspaceAssetsCache | None = None,
 ) -> tuple[list[ConfigIssue], SkillProjection]:
     """Project the session's skills.
 
@@ -183,6 +185,7 @@ def discover_session_skills(
         plugin_skills=plugin_skills,
         plugin_contexts=contexts,
         locate=None if sandbox is None else sandbox.locate,
+        workspace_assets=workspace_assets,
     )
     projection = replace(projection, shadowed=manager.shadowed)
     if skill_tool_available:
@@ -257,13 +260,23 @@ def project_model_invocable_plugin_contexts(
     return tuple(projected)
 
 
-def _payload(skill: SkillInfo, location: SandboxSkillLocation | None = None) -> str:
+def _payload(
+    skill: SkillInfo,
+    location: SandboxSkillLocation | None = None,
+    *,
+    workspace_assets: WorkspaceAssetsCache | None = None,
+) -> str:
     """Render the body the Runtime serves, file sample included."""
     if location is not None:
         return render_skill_result(
             skill, list(location.files), base_dir=location.base_dir
         ).content
-    return render_skill_result(skill, sample_skill_files(skill.skill_dir)).content
+    files = (
+        workspace_assets.sample_skill_files(skill.skill_dir)
+        if workspace_assets is not None
+        else sample_skill_files(skill.skill_dir)
+    )
+    return render_skill_result(skill, files).content
 
 
 def project_core_skills(  # noqa: PLR0912, PLR0915 - host and sandbox halves of one pass
@@ -272,6 +285,7 @@ def project_core_skills(  # noqa: PLR0912, PLR0915 - host and sandbox halves of 
     plugin_skills: Mapping[str, SkillInfo],
     plugin_contexts: Iterable[RustPluginContextDefinition],
     locate: Callable[[SkillInfo], SandboxSkillLocation | None] | None = None,
+    workspace_assets: WorkspaceAssetsCache | None = None,
 ) -> SkillProjection:
     """Project root and plugin skills into Core definitions and payloads.
 
@@ -299,7 +313,11 @@ def project_core_skills(  # noqa: PLR0912, PLR0915 - host and sandbox halves of 
         )
         skill = plugin_skills.get(definition.name)
         if skill is not None:
-            payload = _payload(skill, None if locate is None else locate(skill))
+            payload = _payload(
+                skill,
+                None if locate is None else locate(skill),
+                workspace_assets=workspace_assets,
+            )
             payloads[definition.name] = payload
             model_payloads[definition.name] = payload
             catalogue.append(skill.model_copy(update={"name": definition.name}))
@@ -316,7 +334,7 @@ def project_core_skills(  # noqa: PLR0912, PLR0915 - host and sandbox halves of 
             claimed.add(location.path)
         elif skill.skill_path is not None:
             claimed.add(str(_resolved(skill.skill_path)))
-        payloads[name] = _payload(skill, location)
+        payloads[name] = _payload(skill, location, workspace_assets=workspace_assets)
         catalogue.append(skill.model_copy(update={"name": name}))
 
     for name, skill in root_skills.items():
@@ -345,7 +363,7 @@ def project_core_skills(  # noqa: PLR0912, PLR0915 - host and sandbox halves of 
         if definition is None:
             continue
         claimed.add(resolved)
-        payload = _payload(skill, location)
+        payload = _payload(skill, location, workspace_assets=workspace_assets)
         payloads[name] = payload
         if skill.model_invocable:
             definitions.append(definition)

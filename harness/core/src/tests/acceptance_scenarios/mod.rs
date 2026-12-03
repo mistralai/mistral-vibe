@@ -28,6 +28,7 @@ mod recovery;
 mod repeated_tool_failure;
 mod rewind;
 mod runtime_driver;
+mod source_images;
 mod steering;
 mod token_usage;
 mod tool_argument_validation;

@@ -14,12 +14,11 @@ use crate::core::tools::execution::external_call::{
     ApprovalName, ExternalCallStage, PendingExternalCall,
 };
 use crate::core::tools::external::{ExternalToolCall, ToolOrigin};
-use crate::core::wire::content::ContentBlock;
 use crate::core::wire::tool::ToolCall;
 
 use super::schema::{
-    CheckpointExternalTool, CheckpointProgramFunction, CheckpointProgrammaticName,
-    CheckpointToolResult,
+    CheckpointContent, CheckpointExternalTool, CheckpointProgramFunction,
+    CheckpointProgrammaticName, CheckpointToolResult,
 };
 use super::tool::{
     capture_external_tool_call, restore_external_tool_call, validate_external_tool_identity,
@@ -179,7 +178,7 @@ impl CheckpointProgramOperation {
                 function: CheckpointProgramFunction::capture(function),
                 execution: CheckpointProgramExternalExecution::Resolved {
                     value: value.clone(),
-                    content: content.clone(),
+                    content: CheckpointContent::capture(content),
                 },
             },
             ProgramOperationRecord::ExternalRejected {
@@ -192,7 +191,7 @@ impl CheckpointProgramOperation {
                 function: CheckpointProgramFunction::capture(function),
                 execution: CheckpointProgramExternalExecution::Rejected {
                     error: error.clone(),
-                    content: content.clone(),
+                    content: CheckpointContent::capture(content),
                 },
             },
         })
@@ -257,11 +256,11 @@ enum CheckpointProgramExternalExecution {
     },
     Resolved {
         value: Value,
-        content: Vec<ContentBlock>,
+        content: CheckpointContent,
     },
     Rejected {
         error: Value,
-        content: Vec<ContentBlock>,
+        content: CheckpointContent,
     },
 }
 
@@ -399,7 +398,7 @@ impl CheckpointProgramExternalExecution {
                 let stage = ExternalCallStage::AwaitingPostHook {
                     hook_action_id: hook_action_id(&call.action_id, HookPoint::PostToolCall),
                     hook_binding_ids,
-                    result: result.restore(),
+                    result: result.restore("program post-tool hook result content")?,
                     duration_ms,
                 };
                 (PendingExternalCall { call, stage }, None)
@@ -409,7 +408,7 @@ impl CheckpointProgramExternalExecution {
                     id,
                     function,
                     value,
-                    content,
+                    content: content.restore("resolved program call content")?,
                 });
             }
             Self::Rejected { error, content } => {
@@ -417,7 +416,7 @@ impl CheckpointProgramExternalExecution {
                     id,
                     function,
                     error,
-                    content,
+                    content: content.restore("rejected program call content")?,
                 });
             }
         };

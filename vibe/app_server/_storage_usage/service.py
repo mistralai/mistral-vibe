@@ -26,6 +26,7 @@ from vibe.app_server._model import ProtocolModel
 from vibe.app_server._storage_usage import cleanup, deletion, files, live
 from vibe.app_server._storage_usage.compat import parse_snapshot
 from vibe.app_server._storage_usage.removal import finished_worktrees, wait_until_gone
+from vibe.app_server._storage_usage.rules import persisted_trust
 from vibe.app_server._storage_usage.scan import (
     CACHE_VERSION,
     SCAN_JOB,
@@ -53,6 +54,7 @@ from vibe.app_server.protocol import (
     StorageUsageSnapshot,
     StorageUsageStatus,
     StorageUsageUpdatedParams,
+    StorageWorktreeUsage,
 )
 from vibe.core.paths import SESSION_LOG_DIR, VIBE_HOME, WORKTREES_DIR
 from vibe.core.trusted_folders import TrustedFoldersManager
@@ -114,6 +116,7 @@ class StorageUsageService:
         home: Callable[[], Path] = lambda: VIBE_HOME.path,
         worktrees_root: Callable[[], Path] = lambda: WORKTREES_DIR.path,
         default_session_root: Callable[[], Path] = lambda: SESSION_LOG_DIR.path,
+        trust_store: Callable[[], TrustedFoldersManager] = persisted_trust,
         clock_ms: Callable[[], int] = now_ms,
         time_limit_s: float = TIME_LIMIT_S,
         scan_margin_s: float = SCAN_MARGIN_S,
@@ -124,6 +127,7 @@ class StorageUsageService:
         self._home = home
         self._worktrees_root = worktrees_root
         self._default_session_root = default_session_root
+        self._trust_store = trust_store
         self._clock_ms = clock_ms
         self._time_limit_s = time_limit_s
         self._scan_margin_s = scan_margin_s
@@ -232,7 +236,9 @@ class StorageUsageService:
         snapshot = cached.snapshot.model_copy(
             update={
                 "sessions": sessions,
-                "leftover_cleanup": self._offer(cached.snapshot.leftover_cleanup),
+                "leftover_cleanup": self._offer(
+                    cached.snapshot.leftover_cleanup, cached.snapshot.worktrees
+                ),
                 "archive_suggestion": live.archive_suggestion(
                     cached.snapshot, open_ids, cached.never_suggested, now
                 ),
@@ -248,15 +254,18 @@ class StorageUsageService:
             stale=files.stale_marker_ms(home) > snapshot.scan_started_at,
         )
 
-    def _offer(self, offer: StorageLeftoverCleanup) -> StorageLeftoverCleanup:
-        """``offer`` with each folder a cleanup could not verify marked
-        ``unverified`` and left out of ``reclaimable_bytes``, while its top
-        folder's mtime is unchanged; a changed one is forgotten.
+    def _offer(
+        self, offer: StorageLeftoverCleanup, worktrees: list[StorageWorktreeUsage]
+    ) -> StorageLeftoverCleanup:
+        """``offer`` with each folder or unmanaged worktree a cleanup could not
+        verify marked unverified and left out of ``reclaimable_bytes``, while
+        its top folder's mtime is unchanged; a changed one is forgotten.
         """
         unverified = self._unverified
         if not unverified:
             return offer
         folders: list[StorageLeftoverFolder] = []
+        unverified_worktrees: list[str] = []
         marked = 0
         changed: set[str] = set()
         for folder in offer.unknown_folders:
@@ -268,6 +277,17 @@ class StorageUsageService:
             if mtime is not None:
                 changed.add(folder.id)
             folders.append(folder)
+        worktrees_by_id = {row.id: row for row in worktrees}
+        for worktree_id in offer.worktree_ids:
+            mtime = unverified.get(worktree_id)
+            if mtime is None:
+                continue
+            row = worktrees_by_id.get(worktree_id)
+            if row is not None and _mtime_ns(Path(row.path)) == mtime:
+                unverified_worktrees.append(worktree_id)
+                marked += row.bytes or 0
+            else:
+                changed.add(worktree_id)
         if changed:
             with self._unverified_lock:
                 self._unverified = {
@@ -275,12 +295,17 @@ class StorageUsageService:
                     for key, value in self._unverified.items()
                     if key not in changed
                 }
-        if not marked and folders == offer.unknown_folders:
+        if (
+            not marked
+            and folders == offer.unknown_folders
+            and unverified_worktrees == offer.unverified_worktree_ids
+        ):
             return offer
         return offer.model_copy(
             update={
+                "unverified_worktree_ids": unverified_worktrees,
                 "unknown_folders": folders,
-                "reclaimable_bytes": offer.reclaimable_bytes - marked,
+                "reclaimable_bytes": max(offer.reclaimable_bytes - marked, 0),
             }
         )
 
@@ -372,14 +397,20 @@ class StorageUsageService:
         paths = self._paths()
         progress = cleanup.CleanProgress()
         try:
+            effective_trust = (
+                trust_store
+                if trust_store is not None
+                else await asyncio.to_thread(self._trust_store)
+            )
             response = await asyncio.to_thread(
                 cleanup.clean,
                 cleanup.CleanRequest(
                     worktrees_root=paths.worktrees_root,
                     session_roots=paths.session_roots,
                     worktree_ids=tuple(params.worktree_ids),
+                    broken_worktree_ids=tuple(params.broken_worktree_ids),
                     folder_ids=tuple(params.folder_ids),
-                    trust_store=trust_store,
+                    trust_store=effective_trust,
                 ),
                 progress,
             )
@@ -616,6 +647,9 @@ class StorageUsageService:
             None if self._cached is None else self._cached.document
         )
         paths = self._paths()
+        trusted_folders = await asyncio.to_thread(
+            lambda: self._trust_store().persisted_decisions()
+        )
         request = ScanRequest(
             home=paths.home,
             worktrees_root=paths.worktrees_root,
@@ -626,6 +660,7 @@ class StorageUsageService:
             allow_daily_full=not ask.wait_for,
             previous=previous,
             submitted_at=time.time(),
+            trusted_folders=trusted_folders,
         )
         try:
             # Bounds the lock's hold: the budget starts when the worker picks
@@ -773,7 +808,11 @@ def _partial_clean(
     removed = list(dict.fromkeys(progress.removed))
     kept = list(progress.kept)
     decided = set(removed) | {item.id for item in kept}
-    for item in dict.fromkeys([*params.worktree_ids, *params.folder_ids]):
+    for item in dict.fromkeys([
+        *params.worktree_ids,
+        *params.broken_worktree_ids,
+        *params.folder_ids,
+    ]):
         if item not in decided:
             kept.append(StorageLeftoverKept(id=item, reason="error"))
     return StorageLeftoversCleanResponse(removed=removed, kept=kept)

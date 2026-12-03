@@ -11,6 +11,7 @@ fn aliases_resolve_to_their_canonical_command() {
         ("/clean", "/clear"),
         ("/continue", "/resume"),
         ("/connectors", "/mcp"),
+        ("/effort", "/thinking"),
         ("/fork", "/branch"),
         (":q", "/exit"),
         (":quit", "/exit"),
@@ -24,6 +25,7 @@ fn command_words_are_case_insensitive_and_trimmed() {
     assert_eq!(parse("/HELP"), Some("/help"));
     assert_eq!(parse("  /Model  "), Some("/model"));
     assert_eq!(parse("/Connectors"), Some("/mcp"));
+    assert_eq!(parse("/EFFORT"), Some("/thinking"));
     assert_eq!(parse("/FORK"), Some("/branch"));
 }
 
@@ -41,6 +43,7 @@ fn slash_commands_keep_their_arguments() {
     assert_eq!(parse("/exit now"), Some("/exit"));
     assert_eq!(argument_hint(Some('/'), "clear "), Some("[prompt]"));
     assert_eq!(argument_hint(Some('/'), "new "), Some("[prompt]"));
+    assert_eq!(argument_hint(Some('/'), "effort "), Some("[level]"));
 }
 
 #[test]
@@ -89,13 +92,13 @@ fn commands_a_turn_never_reads_run_while_busy_and_the_others_wait_for_idle() {
         "/branch",
         "/fork",
         "/skills",
+        "/model",
+        "/thinking",
     ] {
         assert!(is_side_channel(command), "{command} runs while busy");
     }
     for command in [
         "/config",
-        "/model",
-        "/thinking",
         "/resume",
         "/clear",
         "/compact",
@@ -119,6 +122,8 @@ fn side_channel_settings_wait_for_running_jobs() {
         "/proxy-setup",
         "/branch",
         "/skills",
+        "/model",
+        "/thinking",
     ] {
         assert!(waits_for_jobs(command), "{command} waits for jobs");
     }

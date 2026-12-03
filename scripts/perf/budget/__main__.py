@@ -10,12 +10,16 @@ import argparse
 import json
 from pathlib import Path
 import sys
+from typing import Any
 
 from scripts.perf.budget.check import (
     MIN_UPDATE_RUNS,
+    Violation,
     check,
+    dropped_gates,
     load_budgets,
     render,
+    run_globs,
     summary,
     updated_limits,
 )
@@ -58,14 +62,26 @@ def main(argv: list[str] | None = None) -> int:
         "--runs", type=int, default=1, help="run: how many runs (the worst one counts)"
     )
     args = parser.parse_args(argv)
+    try:
+        budgets = load_budgets(args.budgets) if args.budgets.exists() else {}
+    except (OSError, ValueError) as error:
+        print(f"cannot read {args.budgets}: {error}", file=sys.stderr)
+        return 2
 
     if args.command == "check":
         if not args.reports:
             parser.error("check needs a report")
         reports = []
         for path in args.reports:
-            loaded = json.loads(path.read_text())
-            reports.extend(loaded if isinstance(loaded, list) else [loaded])
+            try:
+                loaded = json.loads(path.read_text())
+                read = loaded if isinstance(loaded, list) else [loaded]
+                for report in read:
+                    _check_shape(report)
+            except (OSError, ValueError) as error:
+                print(f"cannot read {path}: {error}", file=sys.stderr)
+                return 2
+            reports.extend(read)
     else:
         reports = [
             run_workload(
@@ -82,22 +98,35 @@ def main(argv: list[str] | None = None) -> int:
                 json.dumps(reports if len(reports) > 1 else reports[0], indent=1)
             )
 
-    budgets = load_budgets(args.budgets) if args.budgets.exists() else {}
     if args.update:
-        limits, kept = updated_limits(reports, budgets)
-        args.budgets.write_text(render(budgets, limits))
-        updated = [f"{r}/{p}" for r, phases in limits.items() for p in phases]
+        update = updated_limits(reports, budgets)
+        if dropped := dropped_gates(budgets, update):
+            for phase in dropped:
+                print(
+                    f"Not updated: {phase} has an outside:bytes_written limit and"
+                    " these reports measured none (no /proc/<pid>/io, e.g. on"
+                    " macOS). Recalibrate from the CI lanes' reports (see the"
+                    " README).",
+                    file=sys.stderr,
+                )
+            return 2
+        args.budgets.write_text(render(budgets, update))
+        updated = [
+            *(f"{r}/{p}" for r, phases in update.phases.items() for p in phases),
+            *(f"{r}/run" for r in update.run),
+        ]
         print(f"Updated {args.budgets}: {', '.join(updated) or 'no phase'}.")
-        for phase in kept:
+        for phase in update.kept:
             print(
-                f"Not updated: {phase}; it needs {MIN_UPDATE_RUNS} runs that settled"
-                " with no failed request.",
+                f"Not updated: {phase}; it needs {MIN_UPDATE_RUNS} runs that settled,"
+                " had no failed request and saw what their runtime expects (in every"
+                " phase, for the run).",
                 file=sys.stderr,
             )
-        return 1 if kept else 0
+        return 1 if update.kept else 0
 
     violations = [v for report in reports for v in check(report, budgets)]
-    text = summary(reports, violations)
+    text = summary(reports, violations, run_globs(budgets))
     if args.summary:
         args.summary.write_text(text + "\n")
     print(text)
@@ -108,15 +137,52 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"\n{report.get('runtime', 'local')}: {sources or 'sources not recorded'}"
         )
-    if violations:
+    return _verdict(reports, violations, args.budgets)
+
+
+def _verdict(
+    reports: list[dict[str, Any]], violations: list[Violation], budgets: Path
+) -> int:
+    """Say what to do about the reports' outcome; 1 when any failed."""
+    stopped = [report for report in reports if report.get("stopped")]
+    for report in stopped:
+        # The phases it never reached fail as missing: no number to raise.
+        workload = (
+            f"{report.get('runtime', 'local')} workload"
+            if len(reports) > 1
+            else "workload"
+        )
         print(
-            f"\n{len(violations)} budget(s) exceeded. If the extra work is intended, raise the number in "
-            f"{args.budgets.relative_to(Path.cwd()) if args.budgets.is_relative_to(Path.cwd()) else args.budgets} "
-            "(or run with --update) so reviewers see it.",
+            f"\nThe {workload} stopped early ({report['stopped']}): no budget was"
+            " compared for the phases after it.",
+            file=sys.stderr,
+        )
+    if stopped:
+        return 1
+    if violations:
+        shown = (
+            budgets.relative_to(Path.cwd())
+            if budgets.is_relative_to(Path.cwd())
+            else budgets
+        )
+        print(
+            f"\n{len(violations)} budget(s) exceeded. If the extra work is intended,"
+            f" raise the number in {shown} (or recalibrate from the CI lanes' reports,"
+            " see the README) so reviewers see it.",
             file=sys.stderr,
         )
         return 1
     return 0
+
+
+def _check_shape(report: object) -> None:
+    phases = report.get("phases") if isinstance(report, dict) else None
+    if not isinstance(phases, dict):
+        raise ValueError("not a budget report: no phases")
+    for name, phase in phases.items():
+        after = phase.get("after") if isinstance(phase, dict) else None
+        if not isinstance(after, dict) or not isinstance(after.get("counts"), dict):
+            raise ValueError(f"phase {name} has no counts")
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ use crate::core::step_protocol::Outcome;
 use crate::core::step_protocol::configuration_update;
 use crate::core::step_protocol::{DeterminismContext, HarnessCommand};
 use crate::core::turn::{ReportedToolResult, TurnEvent, dispatch};
+use crate::core::wire::content::validate_image_sources;
 use crate::core::wire::tool::{ProtocolError, StructuredContent, ToolResult};
 
 /// Classifies one Step Protocol command and delegates turn lifecycle events.
@@ -20,6 +21,7 @@ pub(crate) fn reduce(
     determinism: DeterminismContext,
 ) -> Result<Outcome, CoreError> {
     validate_correlation(state, &command)?;
+    validate_image_sources(command.content_blocks())?;
 
     match command {
         HarnessCommand::ApprovalCompleted {

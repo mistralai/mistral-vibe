@@ -43,6 +43,9 @@ class ProjectConfigLayer(BaseTomlConfigLayer):
         copied._state = copy.deepcopy(self._state, memo)
         return copied
 
+    def rebind_trust_store(self, trust_store: TrustedFoldersManager) -> None:
+        self._trust_store = trust_store
+
     @property
     def config_file_path(self) -> Path | None:
         return self._config_file_path

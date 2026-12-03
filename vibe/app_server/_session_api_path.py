@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 from typing import TYPE_CHECKING, Any, cast
+from uuid import uuid4
 
 from pydantic import JsonValue, TypeAdapter
 
@@ -25,6 +26,7 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     CallbackResolvedEvent,
     ClientToolCallback,
     HistoryEntry,
+    HistoryEntryCompletedEvent,
     Page,
     PageRequest as ApiPageRequest,
     ToolResultHistoryEntry,
@@ -57,6 +59,7 @@ from mistralai_vibe_local_harness.vibe._session_api_extensions import (
     NOTICE,
     SUBAGENT_REGISTERED,
     TOOL_CLASSIFICATION,
+    TOOL_GATE,
     StreamBatch,
     VibeExtensionEvent,
     VibeSessionReadResponse,
@@ -80,8 +83,16 @@ from vibe.app_server._session_api_session import (
     final_answer,
     runtime_turn,
 )
-from vibe.app_server._session_api_streams import SessionApiStreams, SessionBatch
-from vibe.app_server._session_api_subagents import SessionApiSubagents
+from vibe.app_server._session_api_streams import (
+    SessionApiStreams,
+    SessionBatch,
+    SessionRead,
+)
+from vibe.app_server._session_api_subagents import (
+    RELIST_SECONDS,
+    STREAM_RETRY_SECONDS,
+    SessionApiSubagents,
+)
 from vibe.app_server._session_backend_port import (
     SessionBackendEvent,
     SessionBackendResult,
@@ -126,15 +137,21 @@ from vibe.app_server.protocol import (
 if TYPE_CHECKING:
     from vibe.app_server._unified_harness_backend_adapter import (
         UnifiedHarnessBackendAdapter,
+        _ShellTelemetry,
     )
 
 logger = logging.getLogger(__name__)
 
 _CALLBACK_READ_ATTEMPTS = 20
+_SPAWN_TOOL = "agents.spawn"
+"""The program call that starts a subagent, as the root's history names it."""
 _CALLBACK_READ_WAIT_SECONDS = 0.05
 """How long a read waits for a callback the Runtime lists but has not published."""
 
 _HARNESS_TURN: TypeAdapter[HarnessPublicTurn] = TypeAdapter(HarnessPublicTurn)
+_SUBAGENTS_RELIST = "vibe.subagents_relist"
+"""The app server's own root batch that lists a target Session's subagents
+again; it never leaves the app server."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +160,33 @@ class ApiHistoryWindow:
 
     history: list[PublicHistoryEntry]
     history_before_cursor: str | None
+
+
+@dataclass(slots=True)
+class _ChildTelemetry:
+    shell: _ShellTelemetry
+    recorded: set[str] = field(default_factory=set)
+    messages: dict[str, str] = field(default_factory=dict)
+    last_message: str | None = None
+
+    def observe_message(self, entry: JsonObject) -> None:
+        if entry.get("type") != "message" or entry.get("role") != "user":
+            return
+        message_id = entry.get("id")
+        if not isinstance(message_id, str) or not message_id:
+            return
+        self.last_message = message_id
+        turn_id = entry.get("turnId")
+        if isinstance(turn_id, str):
+            self.messages[turn_id] = message_id
+
+    def message_id(self, entry: JsonObject) -> str | None:
+        turn_id = entry.get("turnId")
+        return (
+            self.messages.get(turn_id, self.last_message)
+            if isinstance(turn_id, str)
+            else self.last_message
+        )
 
 
 class SessionApiPath:
@@ -155,6 +199,7 @@ class SessionApiPath:
         self.commands = commands
         self._streams: SessionApiStreams | None = None
         self._states: dict[str, ApiSessionState] = {}
+        self._child_telemetry: dict[str, _ChildTelemetry] = {}
         self._event_floor_raised = False
         # Cleared while a compaction reply is on its way, so the client gets
         # the reply before the compaction's updates.
@@ -183,6 +228,15 @@ class SessionApiPath:
             else None
         )
         self._gate: ApprovalGate | None = None
+        # A target Session's spawn whose subagents could not be listed yet:
+        # the next root batch lists them again, or ``_relist_later``'s batch
+        # when no root batch comes first.
+        self._spawn_unlisted = False
+        self._relist: asyncio.TimerHandle | None = None
+        self._relist_delay = STREAM_RETRY_SECONDS
+        # The failure last logged for each Session listing or following
+        # failed for, until a list and its follows succeed.
+        self._relist_failures: dict[str, str] = {}
         self._subagents: SessionApiSubagents | None = None
         self._read_projections = ReadProjections()
 
@@ -263,11 +317,16 @@ class SessionApiPath:
         await streams.start(read.last_event_id)
         streams.mark_baseline(adapter.session_id, read.last_event_id)
         self._streams = streams
-        await self._start_gate()
         for child_id, (child_read, child_extensions) in streams.child_reads().items():
             await adapter._event_id_ceilings.load(child_id)
             await self._adopt_child(child_id, child_read, child_extensions)
             streams.mark_baseline(child_id, child_read.last_event_id)
+        adapter._hold_open_callbacks(
+            raw
+            for open_state in self._states.values()
+            for raw in open_state.open_callback_entries()
+        )
+        await self._start_gate()
         snapshot = snapshot.model_copy(
             update={"state": adapter._state_with_child_summaries(snapshot.state)}
         )
@@ -562,6 +621,7 @@ class SessionApiPath:
             self._pretranslated.clear()
             adapter._release_event_hold()
             self._events_released.set()
+            adapter._wake_prompt_queue()
             raise
         state = adapter._translated_state if followed else None
         if state is None:
@@ -658,6 +718,18 @@ class SessionApiPath:
             read_projections=self._read_projections,
         )
 
+    @property
+    def uses_approval_gate(self) -> bool:
+        return self._approvals is not None
+
+    def callback_tool_call_id(self, session_id: str, callback_id: str) -> str | None:
+        state = self._states.get(session_id)
+        return state.callback_tool_call_id(callback_id) if state is not None else None
+
+    def _callback_opened_at(self, session_id: str, callback_id: str) -> int | None:
+        state = self._states.get(session_id)
+        return state.callback_opened_at(callback_id) if state is not None else None
+
     def answer_approval(self, callback_id: str, output: ApprovalCallbackOutput) -> bool:
         """Pass the client's answer to the gate; False if it did not ask."""
         return self._approvals is not None and self._approvals.answer(
@@ -666,6 +738,11 @@ class SessionApiPath:
 
     async def close(self) -> None:
         """Stop deciding approvals; open ones wait for the next attach."""
+        if self._relist is not None:
+            self._relist.cancel()
+            self._relist = None
+        self._relist_delay = STREAM_RETRY_SECONDS
+        self._relist_failures.clear()
         if self._gate is not None:
             await self._gate.close()
             self._gate = None
@@ -681,8 +758,10 @@ class SessionApiPath:
                 root_session_id=adapter.session_id,
                 transport=transport,
                 rules=ResolverApprovalRules(
-                    adapter._context.permissions,
-                    # Subagents are off, and nothing provides tools.
+                    # The current context's: a move to another folder replaces it.
+                    lambda: adapter._context.permissions,
+                    # No subagent profile is declared yet, so a subagent's
+                    # calls follow the root's rules; nothing provides tools.
                     profile_resolver=lambda _: None,
                     builtin_modes=lambda: cast(
                         Mapping[str, ToolMode], adapter._adapter_config.tool_modes
@@ -691,6 +770,7 @@ class SessionApiPath:
                     provided_default=lambda: adapter._adapter_config.provided_tool_mode,
                     # Only a tool call policy reads them, and none runs.
                     roots=lambda: ((), ()),
+                    remembered_approvals=lambda: adapter._remembered_approvals,
                 ),
                 prompts=self._approvals,
                 mode=SessionMode(
@@ -700,6 +780,9 @@ class SessionApiPath:
                 ),
                 record=_log_approval,
                 facts=lambda _: ConversationFacts(None, ()),
+                timeouts=adapter._approval_timeout_state,
+                on_timeout=adapter._record_gate_approval_timed_out,
+                opened_at_lookup=self._callback_opened_at,
             )
         try:
             await self._gate.attach()
@@ -709,6 +792,19 @@ class SessionApiPath:
                 adapter.session_id,
                 exc_info=True,
             )
+
+    def _gate_open_approvals(
+        self, session_id: str, read: ApiSessionReadResponse
+    ) -> None:
+        """Pass the approvals a subagent's read finds open to the gate: its
+        stream, which follows from the read, brings only later ones.
+        """
+        if self._gate is None:
+            return
+        for callback in read.state.active_callbacks:
+            approval = open_approval(session_id, callback)
+            if approval is not None:
+                self._gate.opened(approval)
 
     def _show_approval(self, session_id: str, callback_id: str) -> None:
         """Show a prompt the gate asked about, in stream order."""
@@ -740,7 +836,9 @@ class SessionApiPath:
         for item in session_batch.batch.events:
             match getattr(item, "payload", None):
                 case CallbackOpenedEvent(callback=callback):
-                    approval = open_approval(session_batch.session_id, callback)
+                    approval = open_approval(
+                        session_batch.session_id, callback, opened_at_ms=item.emitted_at
+                    )
                     if approval is not None:
                         gate.opened(approval)
                 case CallbackResolvedEvent(callback_id=callback_id):
@@ -756,6 +854,7 @@ class SessionApiPath:
     def forget_child(self, child_id: str) -> None:
         """Drop a stopped subagent's state: the Harness has unloaded it."""
         self._states.pop(child_id, None)
+        self._child_telemetry.pop(child_id, None)
 
     async def _pretranslate_batches(
         self, streams: SessionApiStreams, after_event_id: str, last_event_id: str
@@ -1003,6 +1102,42 @@ class SessionApiPath:
         await asyncio.to_thread(state.reset, read, extensions)
         self._states[child_id] = state
         adapter._child_states[child_id] = self._child_public_state(state)
+        from vibe.app_server._unified_harness_backend_adapter import (
+            _entry_effect_id,
+            _ShellTelemetry,
+            _terminal_compaction_effect,
+            _terminal_tool_effect,
+        )
+
+        telemetry = self._child_telemetry.setdefault(
+            child_id, _ChildTelemetry(_ShellTelemetry())
+        )
+        for entry in state.history_projection.raw_entries:
+            telemetry.observe_message(entry)
+            if (
+                _terminal_tool_effect(entry) is not None
+                or _terminal_compaction_effect(entry) is not None
+            ):
+                effect_id = _entry_effect_id(entry) or entry.get("id")
+                if isinstance(effect_id, str):
+                    try:
+                        metadata = self.commands.transport._take_execution_metadata(
+                            child_id, effect_id
+                        )
+                    except Exception:
+                        logger.debug(
+                            "Child execution metadata lookup failed", exc_info=True
+                        )
+                        metadata = None
+                    if metadata is not None:
+                        self._record_child_telemetry(
+                            state, [entry], {effect_id: metadata}
+                        )
+                        continue
+                    telemetry.recorded.add(effect_id)
+                    telemetry.shell.quality(
+                        entry, adapter._context.permissions.command_environment
+                    )
 
     def _child_public_state(self, state: ApiSessionState) -> PublicSessionState:
         return self._adapter._child_read_state(
@@ -1022,8 +1157,8 @@ class SessionApiPath:
         that Session's state as a whole before its events are published.
         """
         adapter = self._adapter
-        await adapter._mark_events_subscribed()
         try:
+            await adapter._mark_events_subscribed()
             async for item in adapter._with_host_events(
                 _batches_as_events(streams, self._events_released)
             ):
@@ -1101,6 +1236,9 @@ class SessionApiPath:
         state = self._states.get(session_batch.session_id)
         if state is None:
             return
+        # A move changes the folder paths are shown from: entries shown before
+        # it are shown again from the new one, as a read shows them.
+        state.history_projection.set_display_roots(adapter._session_display_roots())
         applied = state.apply(session_batch.batch)
         self._gate_batch(session_batch)
         root = session_batch.session_id == adapter.session_id
@@ -1114,23 +1252,33 @@ class SessionApiPath:
                     == "user_input"
                 ):
                     adapter._merge_callback_entry(callback)
-        previous = adapter._translated_state
-        if previous is None:
-            raise RuntimeError("Unified event stream has no translated state")
-        if root:
-            translated, current = await self._root_update(state, applied, previous)
-            # Only a question's resolution joins the client's history.
-            self._question_resolved |= any(
-                cast(Mapping[str, Any], callback["detail"]).get("kind") == "user_input"
-                for callback in applied.resolved_callbacks
-            )
-        else:
-            translated, current = await self._child_update(state, previous)
-        adapter._translated_state = current
-        if root and applied.turn_terminated:
-            adapter._settle_configuration_at_turn_end()
-        async for backend_event in adapter._with_turn_start_effects(translated):
-            yield backend_event
+        if applied.state_changed:
+            previous = adapter._translated_state
+            if previous is None:
+                raise RuntimeError("Unified event stream has no translated state")
+            if root:
+                translated, current = await self._root_update(state, applied, previous)
+                # Only a question's resolution joins the client's history.
+                self._question_resolved |= any(
+                    cast(Mapping[str, Any], callback["detail"]).get("kind")
+                    == "user_input"
+                    for callback in applied.resolved_callbacks
+                )
+            else:
+                self._record_child_telemetry(
+                    state,
+                    [
+                        change.raw
+                        for change in applied.history_changes
+                        if change.raw is not None
+                    ],
+                )
+                translated, current = await self._child_update(state, previous)
+            adapter._translated_state = current
+            if root and applied.turn_terminated:
+                adapter._settle_configuration_at_turn_end()
+            async for backend_event in adapter._with_turn_start_effects(translated):
+                yield backend_event
         for kind, callbacks in (
             ("callback_requested", applied.opened_callbacks),
             ("callback_resolved", applied.resolved_callbacks),
@@ -1140,11 +1288,10 @@ class SessionApiPath:
                     adapter._callback_events({"type": kind, "callback": callback}) or []
                 ):
                     yield backend_event
-        for signal in applied.signals:
-            for backend_event in await self._signal_events(
-                streams, session_batch.session_id, signal
-            ):
-                yield backend_event
+        for backend_event in await self._closing_events(
+            streams, session_batch, applied.signals
+        ):
+            yield backend_event
 
     async def _root_update(
         self,
@@ -1185,6 +1332,110 @@ class SessionApiPath:
             current = await adapter._observe_goal_turns(previous, current)
         current = _with_settled_callbacks_kept(previous, current)
         return adapter._translate_snapshot_update(previous, current)
+
+    def _record_child_telemetry(
+        self,
+        state: ApiSessionState,
+        entries: Sequence[JsonObject],
+        execution_metadata: Mapping[str, tuple[str | None, int | None, int | None]]
+        | None = None,
+    ) -> None:
+        for entry in entries:
+            try:
+                self._emit_child_telemetry(state, [entry], execution_metadata)
+            except Exception:
+                logger.debug("Child telemetry recording failed", exc_info=True)
+
+    def _emit_child_telemetry(
+        self,
+        state: ApiSessionState,
+        entries: Sequence[JsonObject],
+        execution_metadata: Mapping[str, tuple[str | None, int | None, int | None]]
+        | None,
+    ) -> None:
+        from vibe.app_server._unified_harness_backend_adapter import (
+            _terminal_compaction_effect,
+            _terminal_tool_effect,
+        )
+
+        telemetry = self._child_telemetry.get(state.session_id)
+        if telemetry is None:
+            return
+        tools = []
+        compactions = []
+        for entry in entries:
+            telemetry.observe_message(entry)
+            tool = _terminal_tool_effect(entry)
+            if tool is not None and tool.effect_id not in telemetry.recorded:
+                telemetry.recorded.add(tool.effect_id)
+                metadata = (
+                    execution_metadata.get(tool.effect_id)
+                    if execution_metadata is not None
+                    else self.commands.transport._take_execution_metadata(
+                        state.session_id, tool.effect_id
+                    )
+                )
+                tools.append((
+                    metadata[0] if metadata is not None else None,
+                    telemetry.message_id(entry),
+                    tool,
+                    telemetry.shell.quality(
+                        entry, self._adapter._context.permissions.command_environment
+                    ),
+                ))
+            compaction = _terminal_compaction_effect(entry)
+            if (
+                compaction is not None
+                and compaction.checkpoint_id not in telemetry.recorded
+            ):
+                telemetry.recorded.add(compaction.checkpoint_id)
+                metadata = (
+                    execution_metadata.get(compaction.checkpoint_id)
+                    if execution_metadata is not None
+                    else self.commands.transport._take_execution_metadata(
+                        state.session_id, compaction.checkpoint_id
+                    )
+                )
+                compactions.append((compaction, metadata))
+        if not tools and not compactions:
+            return
+        parent_id = state.runtime_state().session.parent_session_id
+        if parent_id is None:
+            return
+        session_id = state.session_id
+        service = self._adapter._session_telemetry
+
+        for model, message_id, tool, shell in tools:
+            if isinstance(model, str) and model:
+                service.record_tool_call_finished(
+                    **tool.properties(),
+                    agent_profile_name=None,
+                    model=model,
+                    message_id=message_id,
+                    shell_call=shell,
+                    session_id=session_id,
+                    parent_session_id=parent_id,
+                )
+        for compaction, metadata in compactions:
+            if (
+                compaction.trigger == "automatic"
+                and metadata is not None
+                and metadata[1] is not None
+                and metadata[2] is not None
+            ):
+                service.record_auto_compact_triggered(
+                    nb_context_tokens_before=metadata[2],
+                    auto_compact_threshold=metadata[1],
+                    status="success" if compaction.succeeded else "failure",
+                    session_id=session_id,
+                    parent_session_id=parent_id,
+                )
+            if not compaction.succeeded and compaction.reason is not None:
+                service.record_compaction_failed(
+                    reason=compaction.reason,
+                    session_id=session_id,
+                    parent_session_id=parent_id,
+                )
 
     async def _child_update(
         self, state: ApiSessionState, root_state: PublicSessionState
@@ -1228,11 +1479,121 @@ class SessionApiPath:
                 events.append(authorization)
         elif signal.type == TOOL_CLASSIFICATION:
             adapter._emit_classification_telemetry(data)
+        elif signal.type == TOOL_GATE:
+            adapter._record_gate(session_id, data)
         elif signal.type == SUBAGENT_REGISTERED and root:
             child_id = data.get("sessionId")
             if isinstance(child_id, str):
                 events.extend(await self._subagent_registered(streams, child_id))
         return events
+
+    async def _closing_events(
+        self,
+        streams: SessionApiStreams,
+        session_batch: SessionBatch,
+        signals: Sequence[VibeExtensionEvent],
+    ) -> list[SessionBackendEvent]:
+        """The client events a batch ends with: its ``vibe.*`` items', then
+        those of the subagents a target Session's spawn in it started.
+        """
+        events: list[SessionBackendEvent] = []
+        for signal in signals:
+            events.extend(
+                await self._signal_events(streams, session_batch.session_id, signal)
+            )
+        if (
+            session_batch.session_id == self._adapter.session_id
+            and self.commands.on_target
+            and (self._spawn_unlisted or _spawned(session_batch.batch))
+        ):
+            events.extend(await self._follow_spawned(streams))
+        return events
+
+    async def _follow_spawned(
+        self, streams: SessionApiStreams
+    ) -> list[SessionBackendEvent]:
+        """Follow the subagents a target Session's spawn started.
+
+        The Session API has no event for a new subagent: the root's history
+        has the spawn's result, and ``subagents/list`` lists the subagent once
+        that result completes. So the root's subagents are listed after each
+        successful spawn result, and again when that list, or following one of
+        them, fails: at the next root batch, or ``_relist_later``'s.
+        """
+        try:
+            child_ids = await streams.unfollowed_children()
+        except Exception as exc:
+            self._relist_later(
+                exc,
+                "Could not list the subagents of Session %s",
+                self._adapter.session_id,
+            )
+            return []
+        self._spawn_unlisted = False
+        events: list[SessionBackendEvent] = []
+        for child_id in child_ids:
+            try:
+                events.extend(await self._subagent_registered(streams, child_id))
+            except Exception as exc:
+                # Not followed (see ``add_child``): listed again later.
+                self._relist_later(
+                    exc, "Could not follow subagent Session %s", child_id
+                )
+        if not self._spawn_unlisted:
+            self._relist_delay = STREAM_RETRY_SECONDS
+            self._relist_failures.clear()
+            if self._relist is not None:
+                self._relist.cancel()
+                self._relist = None
+        return events
+
+    def _relist_later(self, error: Exception, failure: str, session_id: str) -> None:
+        """Log ``failure`` and list the root's subagents again after a delay,
+        from a root batch of the app server's own: the root may send none for
+        long, such as while its model waits for the subagent it just started,
+        which then could not get its approvals answered. The delay doubles
+        while that fails, up to ``RELIST_SECONDS``, as a subagent wait's list
+        retries do; a Session's failure is a warning only when it changed.
+        """
+        described = f"{type(error).__name__}: {error}"
+        repeated = self._relist_failures.get(session_id) == described
+        self._relist_failures[session_id] = described
+        logger.log(
+            logging.DEBUG if repeated else logging.WARNING,
+            failure,
+            session_id,
+            exc_info=error,
+        )
+        self._spawn_unlisted = True
+        if self._relist is not None:
+            return
+        delay = self._relist_delay
+        self._relist_delay = min(delay * 2, RELIST_SECONDS)
+        root_id = self._adapter.session_id
+
+        def relist() -> None:
+            self._relist = None
+            streams = self._streams
+            if streams is None:
+                return
+            streams.add(
+                SessionBatch(
+                    root_id,
+                    StreamBatch(
+                        events=(
+                            VibeExtensionEvent(
+                                event_id=f"{uuid4()}:{_SUBAGENTS_RELIST}",
+                                emitted_at=now_ms(),
+                                session_id=root_id,
+                                type=_SUBAGENTS_RELIST,
+                                data={},
+                            ),
+                        )
+                    ),
+                )
+            )
+
+        self._relist = asyncio.get_running_loop().call_later(delay, relist)
 
     async def _subagent_registered(
         self, streams: SessionApiStreams, child_id: str
@@ -1243,11 +1604,20 @@ class SessionApiPath:
         are sent from the read.
         """
         adapter = self._adapter
-        child_read = await streams.add_child(child_id)
+
+        async def adopt(child_read: SessionRead) -> None:
+            try:
+                await adapter._event_id_ceilings.load(child_id)
+                await self._adopt_child(child_id, *child_read)
+            except BaseException:
+                # Not followed: a later call reads and adopts it again.
+                self.forget_child(child_id)
+                raise
+            self._gate_open_approvals(child_id, child_read[0])
+
+        child_read = await streams.add_child(child_id, adopt)
         if child_read is None:
             return []
-        await adapter._event_id_ceilings.load(child_id)
-        await self._adopt_child(child_id, *child_read)
         # Read after the adoption: other writers can change it while the
         # child's read projects in a thread.
         previous = adapter._translated_state
@@ -1266,6 +1636,22 @@ class SessionApiPath:
                 or []
             )
         return translated
+
+
+def _spawned(batch: StreamBatch) -> bool:
+    """Whether ``batch`` completes the result of a subagent spawn that
+    succeeded: a failed one (a name already taken) leaves no running subagent
+    to follow.
+    """
+    return any(
+        isinstance(
+            payload := getattr(item, "payload", None), HistoryEntryCompletedEvent
+        )
+        and isinstance(payload.entry, ToolResultHistoryEntry)
+        and payload.entry.name == _SPAWN_TOOL
+        and payload.entry.error is None
+        for item in batch.events
+    )
 
 
 async def _log_approval(line: ApprovalLine) -> None:

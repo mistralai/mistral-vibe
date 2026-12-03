@@ -2,8 +2,8 @@
 
 Every first-party caller (account, identity, experiments, telemetry, org
 config, model catalog) takes a ``PlatformCredentialFactory``: the connection's
-selection (``vibe.app_server._credential_selection``), or the API key by
-default. None of them reads an API key itself.
+selection (``vibe.app_server._credential_selection``), or the process default
+(``default_platform_credentials``). None of them reads an API key itself.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ import asyncio
 from collections.abc import AsyncIterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import httpx2
 
@@ -24,6 +24,7 @@ from vibe.core.platform_auth._credentials_port import (
     PlatformCredentialRequired,
     PlatformCredentialSnapshot,
     PlatformCredentialTarget,
+    TelemetryAuthMechanismSource,
 )
 from vibe.utils.http import VibeAsyncHTTPClient, build_ssl_context
 
@@ -38,6 +39,37 @@ OIDC_PRINCIPAL_PREFIX = "oidc:v1:"
 
 def api_key_credentials(env_var: str) -> PlatformCredentialProvider:
     return ApiKeyPlatformCredentialProvider(env_var)
+
+
+def default_platform_credentials(env_var: str) -> PlatformCredentialProvider:
+    """The process's default Mistral credential when no connection selected one.
+
+    Resolves the effective CLI auth mechanism and its telemetry source when
+    ``env_var`` is Mistral's key variable: uses
+    ``CliOidcPlatformCredentialProvider`` in OIDC mode and
+    ``ApiKeyPlatformCredentialProvider`` otherwise.
+    """
+    if (env_var or "MISTRAL_API_KEY") != "MISTRAL_API_KEY":
+        return ApiKeyPlatformCredentialProvider(env_var)
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        resolve_cli_auth_mechanism,
+    )
+
+    resolved = resolve_cli_auth_mechanism()
+    mechanism_source = cast(TelemetryAuthMechanismSource, resolved.source.value)
+    if resolved.mechanism is AuthMechanism.OIDC:
+        from vibe.setup.auth._cli_oidc_platform_credentials import (
+            CliOidcPlatformCredentialProvider,
+            default_cli_tenant_resolver,
+        )
+
+        return CliOidcPlatformCredentialProvider(
+            default_cli_tenant_resolver(), mechanism_source=mechanism_source
+        )
+    return ApiKeyPlatformCredentialProvider(
+        env_var, bypass_oidc=True, mechanism_source=mechanism_source
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,7 +99,9 @@ def mistral_credentials(
         provider = config.get_mistral_provider()
         if provider is None:
             return None
-        selected = (credentials or api_key_credentials)(provider.api_key_env_var)
+        selected = (credentials or default_platform_credentials)(
+            provider.api_key_env_var
+        )
         if isinstance(selected, CachedPrincipal) and not selected.has_credential():
             return None
     except Exception:
@@ -97,9 +131,7 @@ async def resolve_principal(
 
 
 def is_user_principal(key: str) -> bool:
-    from vibe.utils.oidc_marker import OIDC_CACHE_KEY_PREFIX
-
-    return key.startswith((OIDC_PRINCIPAL_PREFIX, OIDC_CACHE_KEY_PREFIX))
+    return key.startswith(OIDC_PRINCIPAL_PREFIX)
 
 
 def may_cache_under(key: str | None, *, fetched_for: str | None) -> bool:
@@ -171,7 +203,11 @@ async def credential_request(
     snapshot = await resolve_snapshot(credentials, url)
     if isinstance(snapshot, PlatformCredentialRequired):
         raise PlatformCredentialUnavailable(snapshot)
-    request_headers = {**(headers or {}), **snapshot.headers}
+    auth_keys = {k.lower() for k in snapshot.headers}
+    request_headers = {
+        **{k: v for k, v in (headers or {}).items() if k.lower() not in auth_keys},
+        **snapshot.headers,
+    }
     request_kwargs: dict[str, object] = {"headers": request_headers, **kwargs}
     if timeout is not None:
         request_kwargs["timeout"] = timeout
@@ -249,6 +285,7 @@ __all__ = [
     "api_key_credentials",
     "credential_request",
     "credential_stream",
+    "default_platform_credentials",
     "fetched_for_current_account",
     "is_user_principal",
     "may_cache_under",

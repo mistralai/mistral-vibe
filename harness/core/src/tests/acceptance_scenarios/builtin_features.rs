@@ -423,6 +423,142 @@ fn disabled_sleep_removes_self_sleep() {
     );
 }
 
+/// *Prepare*: A Session with programmatic tool calling and no tool function besides `tools.self`.
+/// *Do*: Start a Turn, then call `search_tool_functions` anyway.
+/// *Assert*: The model gets `run_typescript` without the discovery tool, guidance or description pointer, and the call still runs.
+#[test]
+fn nothing_to_discover_offers_no_search_tool() {
+    let turn_id = "nothing-to-discover";
+    let mut runtime = SynchronousRuntime::new(nothing_to_discover_config());
+    let completion = runtime.start_turn(turn_id, "work");
+
+    assert_eq!(catalog_names(&completion), ["run_typescript"]);
+    assert!(
+        !completion["model_input"]["tool_catalog"]
+            .to_string()
+            .contains("search_tool_functions")
+    );
+    let system = system_text(&completion);
+    for absent in ["search_tool_functions", "### Searchable connector groups"] {
+        assert!(
+            !system.contains(absent),
+            "system prompt mentions {absent:?}"
+        );
+    }
+    assert!(system.contains("## Using tool functions via run_typescript"));
+    assert!(system.contains("## Current time"));
+
+    let next = complete_with_empty_search(&mut runtime, turn_id, &completion, "search-1", 1);
+    runtime.finish_turn_with_text(turn_id, &next, "done");
+}
+
+/// *Prepare*: A checkpoint saved before `search_tool_functions` became optional, mid-Turn after an empty search, with its model call issued.
+/// *Do*: Restore it in a Session with nothing to discover, and answer the issued call with another search.
+/// *Assert*: The checkpoint restores unchanged, the search runs, and the Turn completes.
+#[test]
+fn frozen_checkpoint_with_a_search_resumes_mid_turn() {
+    let fixture = optional_discovery_fixture("active-after-search.json");
+    let actions: Value = serde_json::from_str(&optional_discovery_fixture("actions.json")).unwrap();
+    let pending = actions["model_call_pending"].clone();
+    let mut runtime = SynchronousRuntime::from_checkpoint(
+        nothing_to_discover_config(),
+        &fixture,
+        vec![pending.clone()],
+    );
+    assert_eq!(
+        runtime.checkpoint_value(),
+        serde_json::from_str::<Value>(&fixture).unwrap()
+    );
+
+    let next = complete_with_empty_search(&mut runtime, "old-search", &pending, "search-2", 2);
+    runtime.finish_turn_with_text("old-search", &next, "done");
+}
+
+/// *Prepare*: An idle checkpoint saved before `search_tool_functions` became optional, whose history holds a search call.
+/// *Do*: Restore it in a Session with nothing to discover and start a Turn.
+/// *Assert*: The model gets the history with the old call, `run_typescript` alone, and a system prompt without discovery.
+#[test]
+fn frozen_checkpoint_with_a_search_starts_a_new_turn() {
+    let fixture = optional_discovery_fixture("idle-after-search.json");
+    let mut runtime =
+        SynchronousRuntime::from_checkpoint(nothing_to_discover_config(), &fixture, Vec::new());
+    let turn_id = "after-restore";
+
+    let completion = runtime
+        .apply(
+            user_message(turn_id, "again", "queue"),
+            running(turn_id)
+                .dispatch(llm_call(0))
+                .observe(turn_started(turn_id, "again")),
+        )
+        .only_action();
+
+    assert_eq!(catalog_names(&completion), ["run_typescript"]);
+    assert!(!system_text(&completion).contains("search_tool_functions"));
+    let history = completion["model_input"]["messages"]["messages"].to_string();
+    assert!(history.contains("\"name\":\"search_tool_functions\""));
+    runtime.finish_turn_with_text(turn_id, &completion, "done");
+}
+
+fn nothing_to_discover_config() -> HarnessConfig {
+    with_tools(
+        config(),
+        json!({
+            "file_system": {"mode": "disabled"},
+            "command_environment": {"mode": "disabled"},
+            "subagents": {"mode": "disabled"},
+        }),
+    )
+}
+
+fn optional_discovery_fixture(name: &str) -> String {
+    std::fs::read_to_string(format!(
+        "{}/tests/fixtures/checkpoints/before-optional-discovery/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("optional discovery fixture exists")
+}
+
+fn complete_with_empty_search(
+    runtime: &mut SynchronousRuntime,
+    turn_id: &str,
+    completion: &Value,
+    call_id: &str,
+    iteration: u64,
+) -> Value {
+    let calls = vec![tool_call(
+        call_id,
+        "search_tool_functions",
+        json!({"mode": "best_match", "query": "city"}),
+    )];
+    let text = "---\nmode: best_match\nrelevantFunctionCount: 0\nrelatedFunctionCount: 0\nrelatedConnectorCount: 0\nrelevantConnectorNoticeCount: 0\n---\n\nNo matching tool functions found for query \"city\". If no other connector applies, continue without a tool function.";
+    runtime
+        .apply(
+            tool_call_completion(action_id(completion), calls.clone()),
+            running(turn_id)
+                .dispatch(llm_call(iteration))
+                .observe(assistant_tool_calls_committed(turn_id, completion, &calls))
+                .observe(core_tool_execution_started(turn_id, call_id))
+                .observe(json!({
+                    "type": "tool_discovery_finished",
+                    "turn_id": turn_id,
+                    "call_id": call_id,
+                    "summary": {
+                        "kind": "best_match",
+                        "tool_count": 0,
+                        "connector_notice_count": 0,
+                        "group_namespaces": [],
+                    },
+                }))
+                .observe(tool_execution_finished(
+                    turn_id,
+                    call_id,
+                    json!({"type": "success", "content": [{"type": "text", "text": text}]}),
+                )),
+        )
+        .only_action()
+}
+
 /// *Prepare*: An idle Session.
 /// *Do*: Reconfigure each built-in feature switch.
 /// *Assert*: Core rejects every change and keeps its state.

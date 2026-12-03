@@ -136,6 +136,7 @@ async def test_a_server_closing_itself_mid_read_ends_its_serving_cleanly(
             worktrees=process_services.worktrees,
             experiments=process_services.experiments,
             model_catalog=process_services.model_catalog,
+            session_configs=process_services.session_configs,
         ),
         session_hosts=NO_SESSION_HOSTS,
     )
@@ -177,6 +178,7 @@ def _server_over(
             worktrees=services.worktrees,
             experiments=services.experiments,
             model_catalog=services.model_catalog,
+            session_configs=services.session_configs,
         ),
         session_hosts=NO_SESSION_HOSTS,
     )

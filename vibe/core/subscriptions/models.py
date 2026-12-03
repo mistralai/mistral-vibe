@@ -12,6 +12,7 @@ __all__ = [
     "GuardVerdict",
     "LedgerEntry",
     "LedgerOutcome",
+    "PauseReason",
     "Source",
     "Subscription",
     "SubscriptionEvent",
@@ -23,10 +24,14 @@ SubscriptionSource = Literal["github_pull_request"]
 SubscriptionState = Literal["active", "paused", "ended"]
 LedgerOutcome = Literal["delivered", "skipped_untrusted"]
 GuardVerdict = Literal["deliver", "skip_untrusted", "pause"]
+PauseReason = Literal[
+    "budget_exhausted", "checkout_mismatch", "superseded", "store_corrupt"
+]
 
 
 class LedgerEntry(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    # A field a newer build adds is ignored, not read as a corrupt store.
+    model_config = ConfigDict(extra="ignore")
 
     outcome: LedgerOutcome
     at: float = Field(allow_inf_nan=False)
@@ -39,7 +44,7 @@ class Subscription(BaseModel):
     event is handled once however often its source reports it.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     id: str
     source: SubscriptionSource
@@ -50,9 +55,15 @@ class Subscription(BaseModel):
     enabled: bool = True
     state: SubscriptionState = "active"
     pause_reason: str | None = None
-    # Wake-ups since the user last took a turn.
-    budget_used: int = Field(default=0, ge=0)
     ledger: dict[str, LedgerEntry] = Field(default_factory=dict)
+
+    @property
+    def is_evaluated(self) -> bool:
+        # A checkout pause lifts on the first read that finds the checkout back
+        # on the PR's branch and clean, so its PR is still read and evaluated.
+        return self.enabled and (
+            self.state == "active" or self.pause_reason == "checkout_mismatch"
+        )
 
 
 @dataclass(frozen=True)

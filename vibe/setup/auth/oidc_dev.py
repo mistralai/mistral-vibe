@@ -5,14 +5,12 @@ import asyncio
 import json
 import sys
 
-from vibe.setup.auth._auth_mechanism import AuthMechanism, effective_cli_auth_mechanism
+from vibe.setup.auth._auth_mechanism import has_configured_cli_oidc
 from vibe.setup.auth._oidc_config import OidcError, require_oidc_enabled
 
 
 async def _run(command: str) -> None:
-    allow_flag_off = (
-        command == "clear" and effective_cli_auth_mechanism() is AuthMechanism.OIDC
-    )
+    allow_flag_off = command == "clear" and has_configured_cli_oidc()
     if not allow_flag_off:
         require_oidc_enabled()
     from vibe.setup.auth._oidc_service import OidcService

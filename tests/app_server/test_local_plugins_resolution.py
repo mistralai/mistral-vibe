@@ -83,6 +83,7 @@ def _handler(builtin_roots: list[Path] | None = None) -> HostRequestHandler:
         worktrees=services.worktrees,
         experiments=services.experiments,
         model_catalog=services.model_catalog,
+        session_configs=services.session_configs,
     )
 
 

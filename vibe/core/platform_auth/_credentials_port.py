@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
-import os
 from types import MappingProxyType
 from typing import Literal, Protocol, runtime_checkable
 from urllib.parse import unquote_to_bytes, urlsplit, urlunsplit
@@ -77,33 +76,22 @@ def is_mistral_platform_host(api_base: str) -> bool:
     return destination_allowed(config, api_base)
 
 
-def has_explicit_shell_api_key(env_var: str) -> bool:
-    """Whether ``env_var`` is explicitly set in the shell environment (excluding
-    values Vibe injected from ``$VIBE_HOME/.env`` or the OS keyring).
-    """
-    if not env_var or not os.environ.get(env_var):
-        return False
-    from vibe.core.config import env_value_origin
-
-    return env_value_origin(env_var) is None
-
-
 def conflicting_oidc_api_key(
     env_var: str,
     *,
     selected: PlatformCredentialProvider,
     run_keys: Mapping[str, str] | None,
 ) -> ConflictingAuthMechanismError | None:
-    """Return ``ConflictingAuthMechanismError`` when a per-run or explicit shell
+    """Return ``ConflictingAuthMechanismError`` when an explicit per-run
     Mistral key conflicts with an OIDC-configured connection, else ``None``.
 
     Shared by session start (``_runtime.py``) and model credential resolution
     (``_provider_credentials.py``) so both layers agree on what counts as a
-    conflict:
-    - Any non-API-key (OIDC) connection rejects an explicit per-run
-      ``credentials`` override for the Mistral key.
-    - A CLI OIDC connection (``CliOidcPlatformCredentialProvider`` — never
-      Desktop) also rejects an explicit shell env ``MISTRAL_API_KEY=...``.
+    conflict: any non-API-key (OIDC) connection rejects an explicit per-run
+    ``credentials`` override for the Mistral key. An explicit shell/editor
+    ``MISTRAL_API_KEY`` env var instead overrides persisted OIDC at CLI/ACP
+    mechanism resolution time (``effective_cli_auth_mechanism``), while Desktop
+    and already OIDC-bound connections ignore ambient shell env.
     """
     from vibe.core.platform_auth._api_key import ApiKeyPlatformCredentialProvider
 
@@ -111,14 +99,6 @@ def conflicting_oidc_api_key(
         return None
     conflict_env_var = env_var or "MISTRAL_API_KEY"
     if run_keys and run_keys.get(conflict_env_var):
-        return ConflictingAuthMechanismError(conflict_env_var)
-    from vibe.setup.auth._cli_oidc_platform_credentials import (
-        CliOidcPlatformCredentialProvider,
-    )
-
-    if isinstance(
-        selected, CliOidcPlatformCredentialProvider
-    ) and has_explicit_shell_api_key(conflict_env_var):
         return ConflictingAuthMechanismError(conflict_env_var)
     return None
 
@@ -325,6 +305,5 @@ __all__ = [
     "TelemetryAuthMechanismSource",
     "TelemetryCredentialSource",
     "conflicting_oidc_api_key",
-    "has_explicit_shell_api_key",
     "is_mistral_platform_host",
 ]

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import JsonValue
 
@@ -103,7 +103,24 @@ class SessionBackendClientOwner(Protocol):
 
 
 @runtime_checkable
+class SessionBackendLeftTurns(Protocol):
+    def left_turns_pending(self) -> Literal["listing"] | frozenset[str] | None: ...
+
+
+@runtime_checkable
 class SessionBackendPlatformCredentials(Protocol):
     def platform_credentials(
         self, api_key_env_var: str
     ) -> PlatformCredentialProvider: ...
+
+
+@runtime_checkable
+class SessionBackendHeldRouting(Protocol):
+    async def route_held_request(
+        self, session_id: str, method: str, params: dict[str, Any]
+    ) -> dict[str, Any] | None: ...
+
+
+@runtime_checkable
+class SessionBackendLoopNotifications(Protocol):
+    def notify_scheduled_loops_changed(self, session_id: str) -> None: ...

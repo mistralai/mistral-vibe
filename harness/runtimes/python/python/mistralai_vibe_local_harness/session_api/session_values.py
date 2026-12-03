@@ -3,6 +3,7 @@
 import builtins
 import re
 from dataclasses import dataclass
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Annotated, Final, Literal, Self, get_args
 
 from pydantic import (
@@ -50,6 +51,17 @@ def reject_core_instructions_key(key: str) -> str:
             "are reserved for the harness"
         )
     return key
+
+
+def require_absolute_skill_path(path: str) -> str:
+    """Return `path` unchanged. Raise `ValueError` unless it is an absolute POSIX or Windows path.
+
+    The path names a file in the sandbox or on the client's machine, not on the host running
+    this code, so both path styles are checked whatever the host's operating system."""
+
+    if not (PurePosixPath(path).is_absolute() or PureWindowsPath(path).is_absolute()):
+        raise ValueError("skill path must be absolute")
+    return path
 
 
 INSTRUCTIONS_CONTENT_PATTERN = r"\S"
@@ -136,7 +148,11 @@ class SessionModel(ForwardCompatibleModel):
 EXPERIMENTAL: Final[dict[str, JsonValue]] = {"x-experimental": True}
 """Marks a model or field as experimental, as its ``json_schema_extra``.
 
-A minor release can change or remove a model or field that carries the mark, without a
+One value of a closed set is marked as its own type alias,
+``Annotated[Literal["value"], Field(json_schema_extra=EXPERIMENTAL)]``, joined to the set's
+other values with ``|`` (see ``RepeatedToolFailureStopReason``).
+
+A minor release can change or remove a model, field or value that carries the mark, without a
 compatibility path. The Session API schema shows the mark as ``x-experimental``, and the public
 contract snapshot (``scripts/public_contract.py``) does not record what carries it.
 """
@@ -191,9 +207,15 @@ class ProtocolError(SessionModel):
     details: JsonValue = None
 
 
-type CompletedStopReason = Literal[
-    "iteration_limit", "skipped", "rejected", "output_limit", "repeated_tool_failure"
+type RepeatedToolFailureStopReason = Annotated[
+    Literal["repeated_tool_failure"], Field(json_schema_extra=EXPERIMENTAL)
 ]
+"""Experimental: a minor release may change or remove it, with the identical-failure limit
+(`maxIdenticalToolFailures`) that produces it."""
+type CompletedStopReason = (
+    Literal["iteration_limit", "skipped", "rejected", "output_limit"]
+    | RepeatedToolFailureStopReason
+)
 
 
 class CompletedTermination(SessionModel):

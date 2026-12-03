@@ -348,6 +348,8 @@ pub mod event {
     pub const SLASH_COMMAND_USED: &str = "vibe.slash_command_used";
     pub const MODEL_SELECTION_OPENED: &str = "vibe.model_selection.opened";
     pub const MODEL_SELECTION_SELECTED: &str = "vibe.model_selection.selected";
+    pub const API_KEY_OPENED: &str = "vibe.api_key.opened";
+    pub const API_KEY_DONE: &str = "vibe.api_key.done";
     pub const AT_MENTION_INSERTED: &str = "vibe.at_mention_inserted";
     pub const USER_COPIED_TEXT: &str = "vibe.user_copied_text";
     pub const USER_CANCELLED_ACTION: &str = "vibe.user_cancelled_action";

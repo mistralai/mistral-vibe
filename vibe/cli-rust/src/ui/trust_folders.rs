@@ -5,7 +5,7 @@ use ratatui::widgets::{Block, Borders};
 use ratatui::Frame;
 
 use super::theme;
-use super::trust_folders_layout::{build, CONTENT_MAX};
+use super::trust_folders_layout::{build, decision_rows, CONTENT_MAX};
 use super::trust_folders_paint::paint;
 use crate::app::App;
 use crate::selection::{Region, ScrollTarget};
@@ -39,7 +39,11 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     }
     // Inline apps keep one decorated row above and below the dialog region.
     let region = Rect::new(area.x, area.y + 1, area.width, area.height - 2);
-    let scroll_viewport = usize::from(region.height.saturating_sub(4)).min(CONTENT_MAX);
+    // Short terminals shrink the scroll region first so the options stay on screen.
+    let decision = decision_rows(&app.trust, content_width).len();
+    let scroll_viewport = usize::from(region.height.saturating_sub(4))
+        .saturating_sub(decision)
+        .min(CONTENT_MAX);
     let layout = build(&app.trust, content_width, scroll_viewport);
     // Only the draw knows how tall the wrapped content is, so it owns the bounds.
     app.trust.scroll_max = layout.scroll_max;

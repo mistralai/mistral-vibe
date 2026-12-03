@@ -188,3 +188,220 @@ fn the_review_row_of_an_unverified_folder_says_why() {
         .unwrap();
     assert!(!target.contains("too large to check"), "{target}");
 }
+
+#[test]
+fn an_unverified_worktree_is_unchecked_by_default_and_excluded_from_suggestion_count() {
+    let usage: StorageUsage = serde_json::from_value(json!({"snapshot": {
+        "worktrees": [
+            {"id": "b/old", "path": "/w/b/old", "bytes": 10 * MB, "sessionIds": [], "repoName": "repo"},
+            {"id": "b/huge", "path": "/w/b/huge", "bytes": 500 * MB, "sessionIds": [], "repoName": "repo", "managed": false}
+        ],
+        "leftoverCleanup": {
+            "worktreeIds": ["b/old", "b/huge"],
+            "unverifiedWorktreeIds": ["b/huge"],
+            "unknownFolders": [],
+            "reclaimableBytes": 10 * MB
+        }
+    }}))
+    .unwrap();
+    let snapshot = usage.snapshot.as_ref().unwrap();
+    let all = items(snapshot);
+    assert!(!all[0].unverified);
+    assert!(!all[0].unmanaged);
+    assert!(all[1].unverified);
+    assert!(all[1].unmanaged);
+    assert_eq!(suggestion_text(snapshot), "Clean up 1 leftover worktree");
+    let client = Arc::new(Client::stub());
+    let mut app = review_from(&client, usage);
+    assert!(app.storage.review.selected.contains("b/old"));
+    assert!(!app.storage.review.selected.contains("b/huge"));
+    let screen = rows(&render(120, 30, |f| app.draw(f)));
+    let huge = screen
+        .iter()
+        .find(|line| line.contains("/w/b/huge"))
+        .expect("the unmanaged worktree row");
+    assert!(huge.contains("not created by Vibe"), "{huge}");
+    assert!(huge.contains("too large to check"), "{huge}");
+}
+
+#[test]
+fn an_unverified_worktree_alone_uses_item_wording() {
+    let usage: StorageUsage = serde_json::from_value(json!({"snapshot": {
+        "worktrees": [
+            {"id": "b/huge", "path": "/w/b/huge", "bytes": 500 * MB, "sessionIds": [], "repoName": "repo", "managed": false}
+        ],
+        "leftoverCleanup": {
+            "worktreeIds": ["b/huge"],
+            "unverifiedWorktreeIds": ["b/huge"],
+            "unknownFolders": [],
+            "reclaimableBytes": 0
+        }
+    }}))
+    .unwrap();
+    assert_eq!(
+        suggestion_text(usage.snapshot.as_ref().unwrap()),
+        "1 item too large to check"
+    );
+}
+
+#[test]
+fn broken_worktrees_are_unchecked_tagged_and_removed_when_selected() {
+    let broken_usage: StorageUsage = serde_json::from_value(json!({"snapshot": {
+        "worktrees": [
+            {"id": "b/old", "path": "/w/b/old", "bytes": 10 * MB, "sessionIds": [], "repoName": "repo"},
+            {"id": "b/broken", "path": "/w/b/broken", "bytes": 25 * MB, "sessionIds": [], "repoName": "repo"}
+        ],
+        "leftoverCleanup": {
+            "worktreeIds": ["b/old"],
+            "brokenWorktreeIds": ["b/broken"],
+            "unknownFolders": [],
+            "reclaimableBytes": 10 * MB
+        }
+    }}))
+    .unwrap();
+    let snap = broken_usage.snapshot.as_ref().unwrap();
+    assert_eq!(
+        entry(&broken_usage),
+        "Clean up 1 leftover worktree  ·  frees about 10 MB →"
+    );
+    assert_eq!(suggested_estimate(snap, ReviewKind::Cleanup).bytes, 10 * MB);
+
+    let client = Arc::new(Client::stub());
+    let mut app = review_from(&client, broken_usage);
+    assert_eq!(app.storage.review.order, ["b/old", "b/broken"]);
+    assert!(app.storage.review.selected.contains("b/old"));
+    assert!(!app.storage.review.selected.contains("b/broken"));
+
+    let screen = rows(&render(140, 30, |f| app.draw(f)));
+    assert!(screen.iter().any(|l| l.contains("Broken worktrees")));
+    assert!(screen.iter().any(|l| l.contains("without saving to git")));
+    let broken_row = screen
+        .iter()
+        .find(|l| l.contains("/w/b/broken"))
+        .expect("broken row");
+    assert!(broken_row.contains("[ ]"), "{broken_row}");
+    assert!(
+        broken_row.contains("broken · not saved to git"),
+        "{broken_row}"
+    );
+
+    handle_key(&mut app, &client, key(KeyCode::Down));
+    handle_key(&mut app, &client, key(KeyCode::Char(' ')));
+    assert!(app.storage.review.selected.contains("b/broken"));
+    let params = leftovers::begin(&mut app).expect("clean params");
+    assert_eq!(params.worktree_ids, ["b/old"]);
+    assert_eq!(params.broken_worktree_ids, ["b/broken"]);
+}
+
+#[test]
+fn broken_worktrees_alone_get_a_review_entry_without_a_size() {
+    let broken_only: StorageUsage = serde_json::from_value(json!({"snapshot": {
+        "worktrees": [{"id": "b/broken", "path": "/w/b/broken", "bytes": 25 * MB, "sessionIds": [], "repoName": "repo"}],
+        "leftoverCleanup": {
+            "worktreeIds": [],
+            "brokenWorktreeIds": ["b/broken"],
+            "unknownFolders": [],
+            "reclaimableBytes": 0
+        }
+    }}))
+    .unwrap();
+    assert!(leftovers::offered(broken_only.snapshot.as_ref().unwrap()));
+    assert_eq!(
+        entry(&broken_only),
+        "1 broken worktree to review  ·  review →"
+    );
+
+    let mixed: StorageUsage = serde_json::from_value(json!({"snapshot": {
+        "worktrees": [{"id": "b/broken", "path": "/w/b/broken", "bytes": 25 * MB, "sessionIds": [], "repoName": "repo"}],
+        "leftoverCleanup": {
+            "worktreeIds": [],
+            "brokenWorktreeIds": ["b/broken"],
+            "unknownFolders": [{"id": "b/big", "path": "/w/b/big", "bytes": 900 * MB, "unverified": true}],
+            "reclaimableBytes": 0
+        }
+    }}))
+    .unwrap();
+    assert_eq!(entry(&mixed), "2 items to review in worktrees  ·  review →");
+}
+
+#[test]
+fn deleting_a_session_drops_its_removed_broken_worktree_from_leftover_cleanup() {
+    let usage: StorageUsage = serde_json::from_value(json!({"snapshot": {
+        "measuredAt": 1_000,
+        "sessions": [
+            {"sessionId": "s1", "title": "Old", "archived": true, "historyBytes": 10, "deleteBytes": 10}
+        ],
+        "worktrees": [
+            {"id": "b/broken", "path": "/w/b/broken", "bytes": 25 * MB, "sessionIds": ["s1"], "repoName": "repo"}
+        ],
+        "leftoverCleanup": {
+            "worktreeIds": [],
+            "brokenWorktreeIds": ["b/broken"],
+            "unknownFolders": [],
+            "reclaimableBytes": 0
+        }
+    }}))
+    .unwrap();
+    let mut app = App::default();
+    app.storage.open = true;
+    app.storage.usage = usage;
+    let _ = vibe_rs::storage_panel::delete::begin(&mut app, Some(("s1".into(), "Old".into())));
+    let answer: vibe_rs::server::StorageSessionsDeleteResponse = serde_json::from_value(json!({
+        "removed": ["s1"],
+        "kept": [],
+        "removedWorktreeIds": ["b/broken"],
+        "keptWorktrees": [],
+        "freedBytes": 25 * MB
+    }))
+    .unwrap();
+    vibe_rs::storage_panel::delete::deleted(&mut app, Ok(answer));
+
+    let snap = app.storage.usage.snapshot.as_ref().unwrap();
+    assert!(snap.leftover_cleanup.broken_worktree_ids.is_empty());
+    assert!(!leftovers::offered(snap));
+}
+
+#[test]
+fn refreshing_an_open_review_deselects_and_reorders_a_newly_broken_worktree() {
+    let initial: StorageUsage = serde_json::from_value(json!({"snapshot": {
+        "measuredAt": 1_000,
+        "worktrees": [
+            {"id": "b/first", "path": "/w/b/first", "bytes": 10 * MB, "sessionIds": [], "repoName": "repo"},
+            {"id": "b/second", "path": "/w/b/second", "bytes": 20 * MB, "sessionIds": [], "repoName": "repo"}
+        ],
+        "leftoverCleanup": {
+            "worktreeIds": ["b/first", "b/second"],
+            "brokenWorktreeIds": [],
+            "unknownFolders": [],
+            "reclaimableBytes": 30 * MB
+        }
+    }}))
+    .unwrap();
+    let client = Arc::new(Client::stub());
+    let mut app = review_from(&client, initial);
+    assert_eq!(app.storage.review.order, ["b/first", "b/second"]);
+    assert!(app.storage.review.selected.contains("b/first"));
+
+    let updated: StorageUsage = serde_json::from_value(json!({"snapshot": {
+        "measuredAt": 2_000,
+        "worktrees": [
+            {"id": "b/first", "path": "/w/b/first", "bytes": 10 * MB, "sessionIds": [], "repoName": "repo"},
+            {"id": "b/second", "path": "/w/b/second", "bytes": 20 * MB, "sessionIds": [], "repoName": "repo"}
+        ],
+        "leftoverCleanup": {
+            "worktreeIds": ["b/second"],
+            "brokenWorktreeIds": ["b/first"],
+            "unknownFolders": [],
+            "reclaimableBytes": 20 * MB
+        }
+    }}))
+    .unwrap();
+    vibe_rs::storage_panel::replace(&mut app, updated);
+
+    assert_eq!(app.storage.review.order, ["b/second", "b/first"]);
+    assert!(app.storage.review.selected.contains("b/second"));
+    assert!(
+        !app.storage.review.selected.contains("b/first"),
+        "newly broken worktree must be deselected on refresh"
+    );
+}

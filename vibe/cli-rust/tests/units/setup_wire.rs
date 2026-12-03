@@ -55,9 +55,29 @@ fn store_credential_params_match_the_server_payload() {
         provider: "mistral",
         api_key: "sk-mock-key",
         custom_domain: true,
+        cwd: Some("/work/project"),
     })
     .expect("serializes");
     assert_eq!(params, fixture()["storeCredentialParams"]);
+}
+
+#[test]
+fn store_credential_params_leave_out_an_absent_cwd() {
+    // The wizard sends no `cwd`; an older server's strict params would
+    // reject the field, even as `null`.
+    let params = serde_json::to_value(StoreCredential {
+        provider: "mistral",
+        api_key: "sk-mock-key",
+        custom_domain: true,
+        cwd: None,
+    })
+    .expect("serializes");
+    let mut expected = fixture()["storeCredentialParams"].clone();
+    expected
+        .as_object_mut()
+        .expect("params object")
+        .remove("cwd");
+    assert_eq!(params, expected);
 }
 
 #[test]

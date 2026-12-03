@@ -154,7 +154,7 @@ class OidcTenantResolver:
 
     def __init__(
         self,
-        discover: TenantDiscovery = discover_tenant,
+        discover: TenantDiscovery | None = None,
         *,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -176,6 +176,12 @@ class OidcTenantResolver:
             return OidcTenant(selection.organization_id, selection.workspace_id or None)
         with self._lock:
             return self._cache.get((audience, principal, selection))
+
+    def snapshot(self) -> OidcTenantResolver:
+        copy = OidcTenantResolver(discover=self._discover, clock=self._clock)
+        with self._lock:
+            copy._cache = dict(self._cache)
+        return copy
 
     async def resolve(
         self, audience: str, principal: str, id_token: str, selection: TenantSelection
@@ -209,11 +215,10 @@ class OidcTenantResolver:
         id_token: str,
     ) -> OidcTenant:
         audience, _principal, selection = key
+        discover = self._discover if self._discover is not None else discover_tenant
         try:
             async with asyncio.timeout(_DISCOVERY_TIMEOUT_S):
-                tenant = await self._discover(
-                    audience, id_token, selection.workspace_id
-                )
+                tenant = await discover(audience, id_token, selection.workspace_id)
         except OidcError as exc:
             self._settle(key, flight, started, id_token, failure=exc)
             raise
@@ -224,7 +229,9 @@ class OidcTenantResolver:
             # A refusal (403, 404) or an answer this client cannot read fails
             # the same way again; only no answer at all may pass later.
             error = (
-                OidcDiscoveryFailed(message) if _unanswered(exc) else OidcError(message)
+                OidcDiscoveryFailed(message)
+                if is_transient_oidc_error(exc)
+                else OidcError(message)
             )
             self._settle(key, flight, started, id_token, failure=error)
             raise error from None
@@ -295,10 +302,10 @@ _RETRYABLE_CLIENT_STATUSES = frozenset({
 })
 
 
-def _unanswered(error: Exception) -> bool:
-    """Whether discovery got no answer it could act on: a timeout, a network
-    error, a connection the server dropped mid-response, or a platform that
-    was down or busy.
+def is_transient_oidc_error(error: Exception) -> bool:
+    """Whether an OIDC HTTP call got no answer it could act on: a timeout, a
+    network error, a connection the server dropped mid-response, or a platform
+    that was down or busy.
     """
     # Not every transport error: a bad proxy or URL fails the same way again.
     if isinstance(
@@ -349,5 +356,6 @@ __all__ = [
     "OidcUnauthorized",
     "TenantSelection",
     "discover_tenant",
+    "is_transient_oidc_error",
     "tenant_principal",
 ]

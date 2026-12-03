@@ -239,6 +239,10 @@ class RuntimeSession(Protocol):
 
     async def save_session_api_facts(self) -> None: ...
 
+    def _take_execution_metadata(
+        self, entry_id: str
+    ) -> tuple[str | None, int | None, int | None] | None: ...
+
     @property
     def client_tools(self) -> SessionClientTools: ...
 
@@ -1094,6 +1098,27 @@ class LocalSessionApiTransport:
                     target,
                     _PUBLICATION_TIMEOUT_SECONDS,
                 )
+
+    def _take_execution_metadata(
+        self, session_id: str, entry_id: str
+    ) -> tuple[str | None, int | None, int | None] | None:
+        """Pop local execution model, threshold and context-token facts, not wire data.
+
+        A bounded recent window survives child close while this transport stays open;
+        absent or evicted facts return None and are never reconstructed from config.
+        """
+        session = self._session
+        if session_id != self.session_id:
+            child = self._child_transports.get(session_id)
+            if child is not None:
+                session = child._session
+            elif self._children is not None:
+                session = self._children.live_child(self.session_id, session_id)
+            else:
+                return None
+            if session is None:
+                return None
+        return session._take_execution_metadata(entry_id)
 
     async def _child_transport(
         self, session_id: str, method: str

@@ -9,7 +9,7 @@ use tokio::task::AbortHandle;
 
 use crate::app::App;
 use crate::audio_player::{self, wav, AudioError};
-use crate::credentials::resolve_local_api_key;
+use crate::credentials::{resolve_local_api_key, RequestCredential};
 use crate::telemetry::{self, bmap, event};
 use crate::tts::{self, SpeechConfig};
 use crate::turn_summary::{Event, NarratorState};
@@ -148,34 +148,28 @@ async fn speak_summary(
     let env_var = cfg.api_key_env_var.clone();
     let uses_oidc = env_var == "MISTRAL_API_KEY"
         && crate::credentials::oidc::uses_oidc_for_client(credential_client);
-    let (available, api_key) = if uses_oidc {
+    let (available, credential) = if uses_oidc {
         let available = crate::work::spawn_blocking(audio_player::check_available)
             .await
             .map_err(|e| AudioError::backend(e.to_string()))?;
-        (
-            available,
-            Some(crate::credentials::oidc::API_KEY_MARKER.into()),
-        )
+        (available, RequestCredential::Oidc)
     } else {
-        crate::work::spawn_blocking(move || {
+        let (available, api_key) = crate::work::spawn_blocking(move || {
             (
                 audio_player::check_available(),
                 resolve_local_api_key(&env_var),
             )
         })
         .await
-        .map_err(|e| AudioError::backend(e.to_string()))?
+        .map_err(|e| AudioError::backend(e.to_string()))?;
+        (
+            available,
+            RequestCredential::ApiKey(api_key.unwrap_or_default()),
+        )
     };
     available?;
     let metadata = tts::audio_request_metadata(session_id);
-    let audio = tts::speak(
-        cfg,
-        credential_client,
-        &api_key.unwrap_or_default(),
-        text,
-        metadata,
-    )
-    .await?;
+    let audio = tts::speak(cfg, credential_client, &credential, text, metadata).await?;
     let pcm = wav::decode_wav(&audio).map_err(AudioError::decode)?;
     let done = audio_player::play(pcm, stop).await?;
     let _ = tx.send(Event::Speaking { id }.into()).await;

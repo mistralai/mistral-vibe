@@ -87,6 +87,7 @@ async def test_a_picker_config_read_refreshes_an_old_model_catalog(
         worktrees=services.worktrees,
         experiments=services.experiments,
         model_catalog=services.model_catalog,
+        session_configs=services.session_configs,
     )
     key = await ModelCatalogKey.of(
         build_test_vibe_config(enable_model_catalog=True), None
@@ -137,6 +138,7 @@ async def test_a_picker_read_refreshes_a_catalog_locking_a_model_after_30s(
         worktrees=services.worktrees,
         experiments=services.experiments,
         model_catalog=services.model_catalog,
+        session_configs=services.session_configs,
     )
     key = await ModelCatalogKey.of(
         build_test_vibe_config(enable_model_catalog=True), None
@@ -187,6 +189,7 @@ async def test_a_host_picker_opening_fetches_a_recent_catalog_locking_a_model(
         worktrees=services.worktrees,
         experiments=services.experiments,
         model_catalog=services.model_catalog,
+        session_configs=services.session_configs,
     )
     key = await ModelCatalogKey.of(
         build_test_vibe_config(enable_model_catalog=True), None

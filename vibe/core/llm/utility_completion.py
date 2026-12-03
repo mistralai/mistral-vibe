@@ -96,6 +96,8 @@ async def ensure_utility_models_probed(
     features: tuple[UtilityFeature, ...] = tuple(UtilityFeature),
     timeout_seconds: float | None = None,
     credentials: UtilityCredentials | None = None,
+    http_transport_pool: object | None = None,
+    launch_context: LaunchContext | None = None,
 ) -> None:
     """Learn whether a fast model is served, before routes are derived.
 
@@ -109,7 +111,12 @@ async def ensure_utility_models_probed(
         # Caps a source that overruns its budget.
         async with asyncio.timeout(budget * 2):
             await _ensure_probed(
-                config, features=features, budget=budget, credentials=credentials
+                config,
+                features=features,
+                budget=budget,
+                credentials=credentials,
+                http_transport_pool=http_transport_pool,
+                launch_context=launch_context,
             )
     except Exception:
         logger.warning(
@@ -125,6 +132,8 @@ async def _ensure_probed(
     features: tuple[UtilityFeature, ...],
     budget: float,
     credentials: UtilityCredentials | None,
+    http_transport_pool: object | None = None,
+    launch_context: LaunchContext | None = None,
 ) -> None:
     if all(config.get_utility_model(feature) for feature in features):
         return
@@ -139,6 +148,8 @@ async def _ensure_probed(
         models=candidates,
         timeout_seconds=budget,
         credentials=credentials,
+        http_transport_pool=http_transport_pool,
+        launch_context=launch_context,
     )
 
 
@@ -161,6 +172,7 @@ async def run_utility_completion(  # noqa: PLR0913 - one concern per keyword, al
     use_model_temperature: bool = False,
     temperature: float | None = None,
     thinking: ThinkingLevel | None = None,
+    http_transport_pool: object | None = None,
 ) -> str | None:
     """Run a single completion for a background nicety.
 
@@ -232,7 +244,9 @@ async def run_utility_completion(  # noqa: PLR0913 - one concern per keyword, al
             launch_context=launch_context, session_id=session_id, call_type=call_type
         ).model_dump(exclude_none=True),
         transport=replace(
-            CompletionTransport.from_config(config),
+            CompletionTransport.from_config(
+                config, http_transport_pool=http_transport_pool
+            ),
             timeout_s=request_timeout_seconds,
             retry_budget_s=retry_budget_seconds,
         ),

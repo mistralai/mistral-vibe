@@ -1,4 +1,4 @@
-//! The composer's top border names the active model; a plain click on it opens `/model`, busy turns, drags and double clicks do not.
+//! The composer's top border names the active model; a plain click on it opens `/model`, also mid-turn; compactions, drags and double clicks do not.
 
 use crossterm::event::{MouseButton, MouseEventKind};
 use ratatui::buffer::Buffer;
@@ -126,11 +126,26 @@ fn a_click_on_the_mode_or_the_border_does_not_open_the_picker() {
 }
 
 #[test]
-fn the_model_is_neither_clickable_nor_hovered_while_a_turn_runs() {
+fn a_click_on_the_model_opens_the_picker_while_a_turn_or_a_shell_command_runs() {
+    for shell in [false, true] {
+        let (mut app, (x, y)) = composer();
+        app.set_status(Status::Generating {
+            since: vibe_rs::clock::now(),
+        });
+        if shell {
+            app.session.shell_operation_id = Some("shell-1".into());
+        }
+
+        click(&mut app, x + 2, y);
+
+        assert!(app.model_picker.open, "shell: {shell}");
+    }
+}
+
+#[test]
+fn the_model_is_neither_clickable_nor_hovered_while_a_compaction_runs() {
     let (mut app, at) = composer();
-    app.set_status(Status::Generating {
-        since: vibe_rs::clock::now(),
-    });
+    app.compacting = true;
 
     assert_inert(&mut app, at);
 }
@@ -139,14 +154,6 @@ fn the_model_is_neither_clickable_nor_hovered_while_a_turn_runs() {
 fn the_model_is_neither_clickable_nor_hovered_while_the_session_starts() {
     let (mut app, at) = composer();
     app.set_status(Status::Starting);
-
-    assert_inert(&mut app, at);
-}
-
-#[test]
-fn the_model_is_neither_clickable_nor_hovered_while_a_shell_command_runs() {
-    let (mut app, at) = composer();
-    app.session.shell_operation_id = Some("shell-1".into());
 
     assert_inert(&mut app, at);
 }

@@ -25,15 +25,17 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
-import hashlib
-import json
+from dataclasses import dataclass, field, replace
 import logging
 from typing import Literal, Protocol
 
 from pydantic import JsonValue
 
 from vibe.app_server._approval_permissions import available_path_scopes
+from vibe.app_server._approval_timeout import (
+    ApprovalTimeoutState,
+    approval_timeout_reason,
+)
 from vibe.app_server._unified_goal import APPROVAL_CANCEL_TURN_REASON
 from vibe.app_server.approvals._tools import (
     GatedTool,
@@ -51,6 +53,7 @@ from vibe.app_server.approvals.policy import (
     Deny,
     GatedCall,
     PolicyAnswer,
+    PushHold,
     RuleOutcome,
     Settlement,
     ToolCallPolicy,
@@ -117,6 +120,7 @@ class OpenApproval:
     arguments: Mapping[str, JsonValue]
     builtin: bool
     """Whether the runtime runs the tool itself, from the callback's ``tool_kind``."""
+    opened_at_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,10 +137,14 @@ class RuleAnswer:
     shell_read_allowlisted: bool = False
     secret_dump: str | None = None
     powershell: bool = False
+    push_hold: PushHold | None = None
     grantable: bool = True
     """False when nothing the rules said can scope a grant: the rules failed, or
     the tool is unknown. A "for this Session" or "always" answer then releases
     this call only."""
+    remembered_by: frozenset[str] = frozenset()
+    """The sessions whose user approved this exact call earlier, as the
+    Session's permission store keeps them, where a revoke reaches them."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,6 +214,21 @@ class ApprovalRules(Protocol):
         """Keep a "for this Session" grant, or write an "always" one to the config."""
         ...
 
+    async def remember_call(
+        self,
+        session_id: str,
+        route: str,
+        arguments: Mapping[str, JsonValue],
+        *,
+        grant_follows: bool,
+    ) -> None:
+        """Remember the exact call ``session_id``'s user approved for the session
+        or for good, so later rules name the session in ``remembered_by``. With
+        ``grant_follows``, the answer's ``grant`` comes next, and the call is
+        listed with it as one remembered approval.
+        """
+        ...
+
     def builtin_mode(self, route: str) -> ToolMode:
         """The live mode of a builtin, from the Session's tool permissions."""
         ...
@@ -266,12 +289,6 @@ class _Decided:
     grant: _PendingGrant | None = None
 
 
-def _call_key(approval: OpenApproval) -> tuple[str, str]:
-    """One exact call, byte for byte."""
-    payload = json.dumps(dict(approval.arguments), sort_keys=True, ensure_ascii=False)
-    return approval.tool_id, hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
 @dataclass(slots=True)
 class ApprovalGate:
     """Decides the approvals of one root Session on the target runtime."""
@@ -284,6 +301,10 @@ class ApprovalGate:
     record: ApprovalRecorder
     facts: FactsReader
     policy: ToolCallPolicy | None = None
+    timeouts: ApprovalTimeoutState | None = None
+    on_timeout: Callable[[OpenApproval, bool], None] | None = None
+    opened_at_lookup: Callable[[str, str], int | None] | None = None
+    timeout_retry_delay_s: float = 5.0
     _prompt_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _profiles: dict[str, ListedSubagent] = field(default_factory=dict)
     _tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
@@ -291,10 +312,6 @@ class ApprovalGate:
     """Approvals whose answer or interrupt is on its way: the runtime closes
     them as a result, and their record and settlement must still follow."""
     _sessions: set[str] = field(default_factory=set)
-    _approved_calls: set[tuple[str, str]] = field(default_factory=set)
-    """Exact calls the user approved for the session or for good. A grant in
-    the rules may cover more than the call it was given for, so only these
-    reach the policy as granted."""
 
     def opened(self, approval: OpenApproval) -> None:
         """Take one approval the runtime opened; decide it in the background."""
@@ -324,6 +341,12 @@ class ApprovalGate:
     async def attach(self) -> None:
         """Pick up the approvals still open when the gate starts, after a restart."""
         for approval in await self.transport.open_approvals(self.root_session_id):
+            if approval.opened_at_ms is None and self.opened_at_lookup is not None:
+                opened_at = self.opened_at_lookup(
+                    approval.session_id, approval.callback_id
+                )
+                if opened_at is not None:
+                    approval = replace(approval, opened_at_ms=opened_at)
             self.opened(approval)
 
     async def close(self) -> None:
@@ -358,10 +381,14 @@ class ApprovalGate:
 
     async def _deliver(self, approval: OpenApproval, decided: _Decided) -> None:
         self._answering.add(approval.callback_id)
-        if decided.interrupt_turn:
-            await self._cancel_turn(approval)
-        elif decided.output is not None:
-            await self._answer(approval, decided.output)
+        try:
+            if decided.interrupt_turn:
+                await self._cancel_turn(approval)
+            elif decided.output is not None:
+                await self._answer(approval, decided.output)
+        except BaseException:
+            self._answering.discard(approval.callback_id)
+            raise
         if decided.grant is not None:
             try:
                 await self.rules.grant(
@@ -375,6 +402,22 @@ class ApprovalGate:
                 logger.warning(
                     "Grant for %s not saved", approval.tool_call_id, exc_info=True
                 )
+
+    async def _remember_call(
+        self, approval: OpenApproval, tool: GatedTool, *, grant_follows: bool
+    ) -> None:
+        try:
+            await self.rules.remember_call(
+                approval.session_id,
+                tool.route,
+                approval.arguments,
+                grant_follows=grant_follows,
+            )
+        except Exception:
+            # The answer still reaches the runtime; the next call asks again.
+            logger.warning(
+                "Approved call %s not remembered", approval.tool_call_id, exc_info=True
+            )
 
     async def _finish(self, approval: OpenApproval, decided: _Decided) -> None:
         if decided.line is not None:
@@ -474,15 +517,12 @@ class ApprovalGate:
     ) -> _Decided | None:
         assert self.policy is not None
         call = self._gated_call(approval)
+        memorable = rules.push_hold is None or rules.push_hold.can_remember
         allowed_by: Literal["rules", "session_grant"] | None = None
-        if rules.decision == "allow":
-            # This very call approved for the session first, even when the
-            # rules alone allow it too: only that approval covers its holds.
-            allowed_by = (
-                "session_grant"
-                if _call_key(approval) in self._approved_calls
-                else "rules"
-            )
+        if memorable and approval.session_id in rules.remembered_by:
+            allowed_by = "session_grant"
+        elif rules.decision == "allow":
+            allowed_by = "rules"
         writable, project = self.rules.roots
         outcome = RuleOutcome(
             allowed_by=allowed_by,
@@ -493,6 +533,7 @@ class ApprovalGate:
             shell_read_allowlisted=rules.shell_read_allowlisted,
             secret_dump=rules.secret_dump,
             powershell=rules.powershell,
+            push_hold=rules.push_hold,
         )
         try:
             answer = await self.policy.decide(
@@ -546,48 +587,59 @@ class ApprovalGate:
         # Rules an earlier answer turned to "allow" while this call waited.
         allowed: tuple[RuleAnswer, str | None] | None = None
         decided: _Decided | None = None
+        pending_timeout: tuple[int | None, tuple[str, bool] | None, int] | None = None
+        wait_started_ms = self.timeouts.now_ms() if self.timeouts is not None else None
         async with self._prompt_lock:
-            # An answer to an earlier prompt may have granted this call meanwhile.
-            if (
-                tool.gate is not ToolGate.UNKNOWN
-                and rules.decision == "ask"
-                and rules.grantable
-            ):
-                subagent = await self._profile(approval.session_id)
-                if not isinstance(subagent, UnlistedSubagent):
-                    profile = subagent.profile if subagent is not None else None
-                    again = await self._rules(tool, approval, profile)
-                    if again.decision == "allow" and not self._uses_policy():
-                        return _Decided(
-                            _ALLOW_ONCE,
-                            line.make("execute", "always", "config"),
-                            Settlement("allowed", "user", None),
-                        )
-                    if again.decision == "allow":
-                        allowed = (again, profile)
-                    elif again.decision == "deny":
-                        return _Decided(
-                            _deny(
-                                again.reason
-                                or "Tool execution denied by approval policy"
-                            ),
-                            line.make("skip", "never", "never"),
-                            Settlement("denied", "policy", None),
-                        )
-                    else:
-                        rules = again
+            waited_ms = (
+                max(0, self.timeouts.now_ms() - wait_started_ms)
+                if self.timeouts is not None and wait_started_ms is not None
+                else 0
+            )
+            uses_policy = self._uses_policy()
+            early, allowed, rules = await self._recheck_rules(
+                approval, tool, rules, line, uses_policy=uses_policy
+            )
+            if early is not None:
+                return early
             if allowed is None:
-                answer = await self.prompts.ask(approval, tool, rules, reason)
-                decided = self._from_user_answer(tool, rules, answer, line)
-                if decided.settlement is not None and decided.settlement.grant in {
-                    "session",
-                    "always",
-                }:
-                    self._approved_calls.add(_call_key(approval))
-                # Answer the runtime and save any grant while holding the prompt
-                # lock: a refused answer grants nothing, and parallel calls waiting
-                # on the lock re-check the rules only after the grant is saved.
-                await self._deliver(approval, decided)
+                if not uses_policy and rules.push_hold is not None:
+                    rules = replace(rules, push_hold=None)
+                effective_opened_at_ms = (
+                    approval.opened_at_ms + waited_ms
+                    if approval.opened_at_ms is not None
+                    else None
+                )
+                plan = (
+                    self.timeouts.remaining_for(effective_opened_at_ms)
+                    if self.timeouts is not None
+                    else None
+                )
+                if plan is not None and plan[0] <= 0.0:
+                    assert self.timeouts is not None
+                    generation = self.timeouts.activity_generation
+                    self.timeouts.record_timeout()
+                    pending_timeout = (effective_opened_at_ms, None, generation)
+                else:
+                    decided, expired = await self._prompt_for_answer(
+                        approval,
+                        tool,
+                        rules,
+                        reason,
+                        line,
+                        effective_opened_at_ms=effective_opened_at_ms,
+                    )
+                    if expired is not None:
+                        assert self.timeouts is not None
+                        self._mark_expired(approval.callback_id, expired[0])
+                        generation = self.timeouts.activity_generation
+                        self.timeouts.record_timeout()
+                        pending_timeout = (effective_opened_at_ms, expired, generation)
+                    elif self.timeouts is not None:
+                        self.timeouts.record_user_activity()
+        if pending_timeout is not None:
+            return await self._deliver_timeout(
+                approval, tool, rules, reason, line, *pending_timeout
+            )
         if allowed is not None:
             # The rules allow it now, which the policy still guards (a
             # protected write, a secret print): it decides again, outside the
@@ -596,6 +648,176 @@ class ApprovalGate:
         if decided is not None:
             await self._finish(approval, decided)
         return None
+
+    async def _deliver_timeout(
+        self,
+        approval: OpenApproval,
+        tool: GatedTool,
+        rules: RuleAnswer,
+        reason: str | None,
+        line: _LineFor,
+        opened_at_ms: int | None,
+        fixed_timeout: tuple[str, bool] | None,
+        generation: int,
+    ) -> _Decided | None:
+        assert self.timeouts is not None
+        committed = False
+        try:
+            while True:
+                if fixed_timeout is not None:
+                    timeout_reason, fast_failed = fixed_timeout
+                else:
+                    plan = self.timeouts.remaining_for(opened_at_ms)
+                    if plan is None or plan[0] > 0.0:
+                        self.timeouts.undo_timeout(generation)
+                        committed = True
+                        return await self._ask_user(approval, tool, rules, reason)
+                    _, timeout, fast_failed = plan
+                    timeout_reason = approval_timeout_reason(
+                        timeout, fast_failed=fast_failed
+                    )
+                decided = _Decided(
+                    _deny(timeout_reason),
+                    line.make("skip", "ask", "user"),
+                    Settlement("denied", "timeout", None),
+                )
+                try:
+                    await self._deliver(approval, decided)
+                except AnswerRejectedError:
+                    raise
+                except Exception:
+                    logger.warning(
+                        "Approval timeout delivery failed for %s; retrying",
+                        approval.callback_id,
+                        exc_info=True,
+                    )
+                    await asyncio.sleep(self.timeout_retry_delay_s)
+                    continue
+                committed = True
+                if self.on_timeout is not None:
+                    self.on_timeout(approval, fast_failed)
+                await self._finish(approval, decided)
+                return None
+        finally:
+            if not committed:
+                self.timeouts.undo_timeout(generation)
+
+    async def _recheck_rules(
+        self,
+        approval: OpenApproval,
+        tool: GatedTool,
+        rules: RuleAnswer,
+        line: _LineFor,
+        *,
+        uses_policy: bool,
+    ) -> tuple[_Decided | None, tuple[RuleAnswer, str | None] | None, RuleAnswer]:
+        recheck_memorable_allow = (
+            uses_policy
+            and rules.decision == "allow"
+            and rules.push_hold is not None
+            and rules.push_hold.can_remember
+        )
+        if tool.gate is ToolGate.UNKNOWN or not (
+            (rules.decision == "ask" and rules.grantable) or recheck_memorable_allow
+        ):
+            return None, None, rules
+        subagent = await self._profile(approval.session_id)
+        if isinstance(subagent, UnlistedSubagent):
+            return None, None, rules
+        profile = subagent.profile if subagent is not None else None
+        again = await self._rules(tool, approval, profile)
+        if again.decision == "deny":
+            early = _Decided(
+                _deny(again.reason or "Tool execution denied by approval policy"),
+                line.make("skip", "never", "never"),
+                Settlement("denied", "policy", None),
+            )
+            return early, None, rules
+        if not uses_policy:
+            early = (
+                _Decided(
+                    _ALLOW_ONCE,
+                    line.make("execute", "always", "config"),
+                    Settlement("allowed", "user", None),
+                )
+                if again.decision == "allow"
+                else None
+            )
+            return early, None, again
+        remembered = approval.session_id in again.remembered_by and (
+            again.push_hold is None or again.push_hold.can_remember
+        )
+        allowed = (
+            (again, profile)
+            if remembered or (rules.decision == "ask" and again.decision == "allow")
+            else None
+        )
+        return None, allowed, again
+
+    async def _deliver_user_answer(
+        self,
+        approval: OpenApproval,
+        tool: GatedTool,
+        rules: RuleAnswer,
+        answer: UserAnswer,
+        line: _LineFor,
+    ) -> _Decided:
+        decided = self._from_user_answer(tool, rules, answer, line)
+        grant = None if decided.settlement is None else decided.settlement.grant
+        remembers = (
+            grant in {"session", "always"}
+            if rules.push_hold is None
+            else rules.push_hold.can_remember and grant == "session"
+        )
+        if remembers:
+            await self._remember_call(
+                approval, tool, grant_follows=decided.grant is not None
+            )
+        # Answer the runtime and save any grant while holding the prompt
+        # lock: a refused answer grants nothing, and parallel calls waiting
+        # on the lock re-check the rules only after the grant is saved.
+        try:
+            await self._deliver(approval, decided)
+        except BaseException:
+            if remembers and decided.grant is not None:
+                # No grant follows: the remembered call is listed alone,
+                # so a revoke still reaches it.
+                await self._remember_call(approval, tool, grant_follows=False)
+            raise
+        return decided
+
+    async def _prompt_for_answer(
+        self,
+        approval: OpenApproval,
+        tool: GatedTool,
+        rules: RuleAnswer,
+        reason: str | None,
+        line: _LineFor,
+        *,
+        effective_opened_at_ms: int | None = None,
+    ) -> tuple[_Decided | None, tuple[str, bool] | None]:
+        if self.timeouts is None:
+            answer = await self.prompts.ask(approval, tool, rules, reason)
+            decided = await self._deliver_user_answer(
+                approval, tool, rules, answer, line
+            )
+            return decided, None
+        outcome = await self.timeouts.wait_for_answer(
+            self.prompts.ask(approval, tool, rules, reason),
+            opened_at_ms=effective_opened_at_ms,
+        )
+        if outcome[0] == "answered":
+            decided = await self._deliver_user_answer(
+                approval, tool, rules, outcome[1], line
+            )
+            return decided, None
+        _, timeout_reason, fast_failed = outcome
+        return None, (timeout_reason, fast_failed)
+
+    def _mark_expired(self, callback_id: str, reason: str) -> None:
+        mark_expired = getattr(self.prompts, "mark_expired", None)
+        if callable(mark_expired):
+            mark_expired(callback_id, reason)
 
     def _from_user_answer(
         self, tool: GatedTool, rules: RuleAnswer, answer: UserAnswer, line: _LineFor
@@ -628,7 +850,7 @@ class ApprovalGate:
                 scoped_permissions(rules.required_permissions, answer.path_scope),
                 permanent=grant == "always",
             )
-            if grant != "once" and rules.grantable
+            if grant != "once" and rules.grantable and rules.push_hold is None
             else None
         )
         return _Decided(

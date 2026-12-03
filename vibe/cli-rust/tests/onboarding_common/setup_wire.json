@@ -23,6 +23,7 @@
   "storeCredentialParams": {
     "apiKey": "sk-mock-key",
     "customDomain": true,
+    "cwd": "/work/project",
     "provider": "mistral"
   },
   "submitChoicesParams": {

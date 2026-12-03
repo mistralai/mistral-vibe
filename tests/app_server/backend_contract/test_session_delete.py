@@ -611,14 +611,26 @@ async def test_a_metadata_write_past_its_check_lands_before_the_delete(
     try:
         params = SessionDeleteParams(session_id=session.session_id)
         adapter: Any = None
+        lock_acquired = asyncio.Event()
+        delete_with_probe = UnifiedHarnessBackendHostAdapter.delete
+
+        async def wait_for_lock(
+            host: UnifiedHarnessBackendHostAdapter, p: SessionDeleteParams
+        ) -> Any:
+            probe.adapters.append(host._adapters[p.session_id])
+            await lock_acquired.wait()
+            return await delete_with_probe(host, p)
+
+        monkeypatch.setattr(UnifiedHarnessBackendHostAdapter, "delete", wait_for_lock)
         async with contextlib.AsyncExitStack() as held:
             sent = asyncio.create_task(
                 connection.client.request("session/delete", params)
             )
             while not probe.adapters:
                 await asyncio.sleep(0)
-            [adapter] = probe.adapters
+            adapter = probe.adapters[0]
             await held.enter_async_context(adapter._metadata_lock)
+            lock_acquired.set()
 
             # Do
             with contextlib.suppress(TimeoutError):

@@ -226,6 +226,7 @@ def test_an_acquire_during_a_probe_waits_for_it_and_never_fails(
     # Prepare
     leases = tmp_path / "active"
     leases.mkdir()
+    (leases / ".registry").write_bytes(b"\0")
     (leases / "s1.lock").write_bytes(b"\0")
     probing = threading.Event()
     resume = threading.Event()
@@ -290,6 +291,7 @@ def test_an_unheld_lease_file_is_not_open_and_is_kept(tmp_path: Path) -> None:
     # Prepare
     leases = tmp_path / "active"
     leases.mkdir()
+    (leases / ".registry").write_bytes(b"\0")
     (leases / "crashed.lock").write_bytes(b"\0")
 
     # Do
@@ -313,7 +315,7 @@ def test_a_store_whose_lease_directory_cannot_be_locked_counts_every_lease_held(
     # Prepare
     leases = tmp_path / "active"
     leases.mkdir()
-    for name in ("a.lock", "b.lock", "a.lock.json"):
+    for name in (".registry", "a.lock", "b.lock", "a.lock.json"):
         (leases / name).write_bytes(b"\0")
 
     def refuse(_file: object, *, blocking: bool = False) -> None:

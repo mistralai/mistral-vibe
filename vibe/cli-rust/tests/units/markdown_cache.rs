@@ -172,16 +172,16 @@ fn newer_revision_removes_stale_prepared_markdown() {
 fn transcript_geometry_reuses_the_prewrapped_verdict() {
     let mut cache = TranscriptCache::default();
     let computes = Cell::new(0);
-    cache.ensure_context(80, 79, 2, false, false);
+    cache.ensure_context(80, 2, false, false);
 
-    let first = cache.geometry(0, 1, 80, || {
+    let first = cache.geometry(0, 1, || {
         computes.set(computes.get() + 1);
         EntryGeometry {
             height: 12,
             prewrapped: true,
         }
     });
-    let hit = cache.geometry(0, 1, 80, || {
+    let hit = cache.geometry(0, 1, || {
         computes.set(computes.get() + 1);
         EntryGeometry {
             height: 99,
@@ -206,17 +206,17 @@ fn transcript_geometry_is_invalidated_by_width_theme_queue_copy_and_raw() {
         }
     };
 
-    cache.ensure_context(80, 79, 2, false, false);
-    assert_eq!(cache.geometry(0, 1, 80, geometry).height, 12);
-    assert_eq!(cache.geometry(0, 1, 80, geometry).height, 12);
-    cache.ensure_context(79, 78, 2, false, false);
-    assert_eq!(cache.geometry(0, 1, 79, geometry).height, 12);
-    cache.ensure_context(79, 78, 3, false, false);
-    assert_eq!(cache.geometry(0, 1, 79, geometry).height, 12);
-    cache.ensure_context(79, 78, 3, true, false);
-    assert_eq!(cache.geometry(0, 1, 79, geometry).height, 12);
-    cache.ensure_context(79, 78, 3, true, true);
-    assert_eq!(cache.geometry(0, 1, 79, geometry).height, 12);
+    cache.ensure_context(80, 2, false, false);
+    assert_eq!(cache.geometry(0, 1, geometry).height, 12);
+    assert_eq!(cache.geometry(0, 1, geometry).height, 12);
+    cache.ensure_context(79, 2, false, false);
+    assert_eq!(cache.geometry(0, 1, geometry).height, 12);
+    cache.ensure_context(79, 3, false, false);
+    assert_eq!(cache.geometry(0, 1, geometry).height, 12);
+    cache.ensure_context(79, 3, true, false);
+    assert_eq!(cache.geometry(0, 1, geometry).height, 12);
+    cache.ensure_context(79, 3, true, true);
+    assert_eq!(cache.geometry(0, 1, geometry).height, 12);
 
     assert_eq!(computes.get(), 5);
 }

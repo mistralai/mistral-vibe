@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 import dataclasses
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import tomllib
-from typing import TYPE_CHECKING
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Protocol
 
 from pydantic import ValidationError
 
@@ -304,6 +307,79 @@ def refuse_profile_shell_timeouts_over_the_users(
     refuse_profile_shell_timeouts(profile.name, profile.overrides, lower)
 
 
+@dataclass(frozen=True, slots=True)
+class CachedAgentDiscovery:
+    discovered: Mapping[str, AgentProfile]
+    policies: Mapping[str, AgentProfile]
+    failures: tuple[AgentLoadFailure, ...]
+    issues: tuple[AgentFileIssue, ...]
+
+
+type AgentFilesFingerprint = tuple[tuple[Path, int, int, int, int, int], ...]
+type ValidationConfigFingerprint = tuple[tuple[str, str | None], ...]
+
+
+class AgentDiscoveryCache(Protocol):
+    def get_agents(
+        self,
+        search_paths: tuple[Path, ...],
+        project_dirs: frozenset[Path],
+        files_fingerprint: AgentFilesFingerprint,
+        config_fingerprint: ValidationConfigFingerprint,
+        loader: Callable[[], CachedAgentDiscovery],
+        *,
+        should_cache: Callable[[CachedAgentDiscovery], bool] | None = None,
+    ) -> CachedAgentDiscovery: ...
+
+
+def _scan_agent_dir_stats(base: Path) -> list[tuple[Path, int, int, int, int, int]]:
+    entries: list[tuple[Path, int, int, int, int, int]] = []
+    case_insensitive = os.name == "nt"
+    try:
+        with os.scandir(base) as children:
+            for child in children:
+                name = child.name.casefold() if case_insensitive else child.name
+                if not name.endswith(".toml"):
+                    continue
+                try:
+                    if not child.is_file():
+                        continue
+                    st = child.stat()
+                except OSError:
+                    continue
+                entries.append((
+                    Path(child.path),
+                    st.st_dev,
+                    st.st_ino,
+                    st.st_mtime_ns,
+                    st.st_ctime_ns,
+                    st.st_size,
+                ))
+    except OSError:
+        return []
+    return entries
+
+
+def _agent_files_fingerprint(search_paths: tuple[Path, ...]) -> AgentFilesFingerprint:
+    entries: list[tuple[Path, int, int, int, int, int]] = []
+    for base in search_paths:
+        entries.extend(_scan_agent_dir_stats(base))
+    entries.sort(key=lambda item: item[0])
+    return tuple(entries)
+
+
+def _validation_config_fingerprint(
+    orchestrator: ConfigOrchestrator[VibeConfigSchema],
+) -> ValidationConfigFingerprint:
+    return tuple(
+        (
+            layer.name,
+            None if layer.name == AgentProfileLayer.NAME else layer.fingerprint,
+        )
+        for layer in orchestrator.layers
+    )
+
+
 class AgentRegistry:
     """Discovers and parses agent-profile definitions from the filesystem.
 
@@ -318,15 +394,50 @@ class AgentRegistry:
         self,
         orchestrator: ConfigOrchestrator[VibeConfigSchema],
         harness_files: HarnessFilesManager,
+        *,
+        agent_cache: AgentDiscoveryCache | None = None,
     ) -> None:
         self._orchestrator = orchestrator
         self._harness_files = harness_files
         self.search_paths = self._compute_search_paths()
-        self._migrate()
         self.failures: tuple[AgentLoadFailure, ...] = ()
         self.issues: tuple[AgentFileIssue, ...] = ()
         self.policies: dict[str, AgentProfile] = dict(BUILTIN_APPROVAL_POLICIES)
-        self.discovered = self._discover()
+        self._had_io_error = False
+        if agent_cache is None:
+            self._migrate()
+            self.discovered = self._discover()
+            return
+        search_tuple = tuple(self.search_paths)
+        project_dirs = frozenset(self._project_scoped_dirs())
+        files_fp = _agent_files_fingerprint(search_tuple)
+        config_fp: ValidationConfigFingerprint = (
+            _validation_config_fingerprint(orchestrator) if files_fp else ()
+        )
+
+        def load() -> CachedAgentDiscovery:
+            self._had_io_error = False
+            self._migrate()
+            discovered = self._discover()
+            return CachedAgentDiscovery(
+                discovered=MappingProxyType(discovered),
+                policies=MappingProxyType(dict(self.policies)),
+                failures=self.failures,
+                issues=self.issues,
+            )
+
+        cached = agent_cache.get_agents(
+            search_tuple,
+            project_dirs,
+            files_fp,
+            config_fp,
+            load,
+            should_cache=lambda _: not self._had_io_error,
+        )
+        self.discovered = dict(cached.discovered)
+        self.policies = dict(cached.policies)
+        self.failures = cached.failures
+        self.issues = cached.issues
 
     def _compute_search_paths(self) -> list[Path]:
         mgr = self._harness_files
@@ -477,6 +588,8 @@ class AgentRegistry:
                 return dataclasses.replace(agent, config_error=problems)
             return agent
         except Exception as e:
+            if isinstance(e, OSError):
+                self._had_io_error = True
             logger.warning("Failed to load agent at %s: %s", agent_file, e)
             _record_failure(failures, loaded, agent_file, _reason(e))
             return None

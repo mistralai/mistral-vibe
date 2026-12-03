@@ -9,7 +9,12 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from vibe.core.subscriptions import LedgerEntry, LedgerOutcome, Subscription
+from vibe.core.subscriptions import (
+    LedgerEntry,
+    LedgerOutcome,
+    PauseReason,
+    Subscription,
+)
 from vibe.utils.io import atomic_replace, file_write_lock, read_safe_async
 
 __all__ = [
@@ -29,7 +34,8 @@ class SubscriptionStoreError(RuntimeError):
 
 
 class _StoredSubscriptionsV1(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    # As the index: what a newer build adds is ignored, not read as corrupt.
+    model_config = ConfigDict(extra="ignore")
 
     format: Literal["vibe.subscriptions/v1"] = "vibe.subscriptions/v1"
     subscriptions: list[Subscription]
@@ -75,7 +81,7 @@ def _pruned(
 
 
 def _forked(subscription: Subscription) -> Subscription:
-    update: dict[str, object] = {"enabled": False, "budget_used": 0}
+    update: dict[str, object] = {"enabled": False}
     if subscription.state == "paused":
         update |= {"state": "active", "pause_reason": None}
     return subscription.model_copy(update=update)
@@ -150,6 +156,49 @@ class SessionSubscriptions:
             await self._commit(subscriptions)
             return subscription.model_copy(deep=True)
 
+    def find(self, external_key: str) -> Subscription | None:
+        return next(
+            (
+                subscription.model_copy(deep=True)
+                for subscription in self._subscriptions
+                if subscription.external_key == external_key
+            ),
+            None,
+        )
+
+    async def pause(
+        self, subscription_id: str, reason: PauseReason
+    ) -> Subscription | None:
+        return await self._update(
+            subscription_id,
+            lambda subscription: subscription.model_copy(
+                update={"state": "paused", "pause_reason": reason}
+            ),
+        )
+
+    async def resume(self, subscription_id: str) -> Subscription | None:
+        return await self._update(
+            subscription_id,
+            lambda subscription: subscription.model_copy(
+                update={"state": "active", "pause_reason": None}
+            ),
+        )
+
+    async def set_enabled(
+        self, subscription_id: str, enabled: bool
+    ) -> Subscription | None:
+        """Turn a subscription on or off. Turning it on is the user taking
+        charge again: it resumes, whatever paused it.
+        """
+        return await self._update(
+            subscription_id,
+            lambda subscription: subscription.model_copy(
+                update={"enabled": True, "state": "active", "pause_reason": None}
+                if enabled
+                else {"enabled": False}
+            ),
+        )
+
     async def record(
         self,
         subscription_id: str,
@@ -159,7 +208,7 @@ class SessionSubscriptions:
         live: Callable[[str], bool] | None = None,
         now: float | None = None,
     ) -> Subscription | None:
-        """Note what was done with an event; a delivery spends the budget.
+        """Note what was done with an event.
 
         ``live`` tells, from the read the event came from, which ledger keys
         may still come back (``Source.is_live``); the others are dropped.
@@ -178,9 +227,7 @@ class SessionSubscriptions:
                 update={
                     "ledger": _pruned(
                         {**subscription.ledger, dedupe_key: entry}, dedupe_key, live
-                    ),
-                    "budget_used": subscription.budget_used
-                    + (1 if outcome == "delivered" else 0),
+                    )
                 },
                 deep=True,
             )
@@ -190,15 +237,42 @@ class SessionSubscriptions:
             ])
             return recorded.model_copy(deep=True)
 
+    async def _update(
+        self, subscription_id: str, change: Callable[[Subscription], Subscription]
+    ) -> Subscription | None:
+        async with self._lock:
+            current = next(
+                (item for item in self._subscriptions if item.id == subscription_id),
+                None,
+            )
+            if current is None:
+                return None
+            changed = change(current)
+            if changed != current:
+                await self._commit([
+                    changed if item.id == subscription_id else item
+                    for item in self._subscriptions
+                ])
+            return changed.model_copy(deep=True)
+
     async def copy_from_fork(self, parent_path: Path) -> None:
         """Start a fork with its parent's subscriptions, disabled: the parent
         keeps answering for the PR until the user turns the fork's on. The
-        fork is a new session: the parent's wake budget and pauses stay with
-        the parent.
+        fork is a new session: the parent's pauses stay with the parent.
         """
         await self.replace([
             _forked(subscription)
             for subscription in read_stored_subscriptions(parent_path)
+        ])
+
+    async def carry_over(self, source_path: Path, owned: Callable[[str], bool]) -> None:
+        """Start a session that replaces its source on screen (/clear, a rewind)
+        with the source's subscriptions as they stand: to the user it is the
+        same session. A PR the source does not own is copied as a fork's is.
+        """
+        await self.replace([
+            subscription if owned(subscription.external_key) else _forked(subscription)
+            for subscription in read_stored_subscriptions(source_path)
         ])
 
     async def persist(self) -> None:

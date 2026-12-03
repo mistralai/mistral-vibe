@@ -102,12 +102,11 @@ pub fn selection_fg() -> Color {
     selection_fg_of(active())
 }
 
-/// `theme`'s `$screen-selection-foreground`.
+/// `theme`'s `$screen-selection-foreground`; black on ANSI themes, whose light selection colors wash out white text.
 pub fn selection_fg_of(theme: &Theme) -> Color {
-    match (theme.background == Color::Reset, theme.dark) {
-        (true, true) => Color::Black,
-        (true, false) => Color::White,
-        (false, _) => theme.foreground,
+    match theme.background == Color::Reset {
+        true => Color::Black,
+        false => theme.foreground,
     }
 }
 

@@ -84,17 +84,19 @@ pub(crate) fn dispatch(
             start_program_execution(context, call, determinism, accepted_results)
         }
     };
-    Some(match result {
-        Ok(outcome) => Ok(outcome),
-        Err(error) => invalid_tool_call_outcome(error.detail().to_string()),
-    })
+    Some(Ok(result.unwrap_or_else(model_visible_failure)))
 }
 
-fn invalid_tool_call_outcome(reason: String) -> Result<(ProgramOutcome, Vec<Action>), CoreError> {
-    Ok((
+/// Turns any error from starting a program into an `InvalidToolCall` result
+/// that the model reads, so the Turn goes on. This includes Core invariant
+/// errors, not only sandbox failures. Narrowing it to sandbox errors is a
+/// separate change.
+fn model_visible_failure(error: CoreError) -> (ProgramOutcome, Vec<Action>) {
+    (
         ProgramOutcome::Completed(Box::new(CompletedProgramResult {
-            result: invalid_tool_call_result(reason),
+            result: invalid_tool_call_result(error.detail().to_string()),
+            calls: None,
         })),
         Vec::new(),
-    ))
+    )
 }

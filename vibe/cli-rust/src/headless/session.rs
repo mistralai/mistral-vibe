@@ -62,7 +62,7 @@ pub(super) async fn run_session(
         &options.session
     };
     let started = within_startup_deadline(STARTUP_TIMEOUT, async {
-        initialize(&client).await.context("initialize")?;
+        initialize(&client).await?;
         Ok(open_session(&client, &options, cwd.clone(), first).await)
     })
     .await;
@@ -117,10 +117,7 @@ pub(super) async fn run_session(
         )
         .await
     {
-        return WorkEnd::Failed(
-            RunOutcome::InfrastructureFailure,
-            format!("session/ready/wait: {error:#}"),
-        );
+        return WorkEnd::Failed(RunOutcome::InfrastructureFailure, format!("{error:#}"));
     }
 
     let usage_baseline =
@@ -143,10 +140,7 @@ pub(super) async fn run_session(
     let config = match pre_turn::read_effective_config(&client, &session_id).await {
         Ok(config) => Some(config),
         Err(error) => {
-            pre_turn::report_warning(
-                &options.output,
-                &format!("config/effective/read failed: {error:#}"),
-            );
+            pre_turn::report_warning(&options.output, &format!("{error:#}"));
             None
         }
     };
@@ -179,10 +173,7 @@ pub(super) async fn run_session(
             .await;
             WorkEnd::Turn(end)
         }
-        Err(error) => WorkEnd::Failed(
-            RunOutcome::InfrastructureFailure,
-            format!("turn/start: {error:#}"),
-        ),
+        Err(error) => WorkEnd::Failed(RunOutcome::InfrastructureFailure, format!("{error:#}")),
     }
 }
 
@@ -202,10 +193,7 @@ async fn start_turn(client: &Arc<Client>, prompt: &str, session_id: &str) -> Res
         mention_stats: None,
     };
     let value = serde_json::to_value(&params)?;
-    let turn_response = client
-        .request(method::TURN_START, value)
-        .await
-        .context("turn/start")?;
+    let turn_response = client.request(method::TURN_START, value).await?;
     turn_id_from(&turn_response)
 }
 
@@ -224,10 +212,7 @@ async fn initialize(client: &Arc<Client>) -> Result<()> {
         },
     };
     let value = serde_json::to_value(&init)?;
-    client
-        .request(method::INITIALIZE, value)
-        .await
-        .context("initialize")?;
+    client.request(method::INITIALIZE, value).await?;
     client
         .notify(method::INITIALIZED, json!({}))
         .await

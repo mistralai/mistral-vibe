@@ -9,7 +9,7 @@ from tree_sitter import Node
 
 from vibe.core.tools.arity import known_session_pattern_arity
 from vibe.core.tools.builtins._shell_command_policy import has_option_guardrails
-from vibe.core.utils.bash_parser import bash_parser, walk
+from vibe.core.utils.bash_parser import parse_bash, walk
 
 _SUPPORTED_COMMAND_PARTS = {
     "command_name",
@@ -105,7 +105,7 @@ def _unquoted_word(node: Node, word: Node) -> bool:
 
 def shell_read_commands(command: str) -> list[str]:
     """Commands as written, including operands the approval analyzer omits."""
-    root = bash_parser().parse(command.encode("utf-8")).root_node
+    root = parse_bash(command.encode("utf-8")).root_node
     return [node_text(node) for node in walk(root) if node.type == "command"]
 
 
@@ -130,7 +130,7 @@ def _glob_positions(node: Node) -> frozenset[int]:
 
 def shell_arguments(command: str, tokens: list[str] | None = None) -> list[str]:
     """Annotate each decoded occurrence before authoritative path-role binding."""
-    root = bash_parser().parse(command.encode("utf-8")).root_node
+    root = parse_bash(command.encode("utf-8")).root_node
     arguments: list[str] = []
     hung = {
         word.id
@@ -286,7 +286,7 @@ def redirect_writes(
     root; to any other POSIX shell those are relative paths.
     """
     source = command.encode("utf-8")
-    root = bash_parser().parse(source).root_node
+    root = parse_bash(source).root_node
     faithful = not root.has_error and not continues_code_line(source, root)
     writes: list[RedirectWrite] = []
     for node in walk(root):
@@ -443,7 +443,19 @@ def shell_move(command: Node) -> tuple[str, list[Node]] | None:
     if name_node is None:
         return None
     name = _unquoted(node_text(name_node))
-    if name in {"builtin", "command"} and arguments:
+    while name in {"builtin", "command"} and arguments:
+        allowed_flags = {"-p"} if name == "command" else set()
+        while arguments:
+            arg = _unquoted(node_text(arguments[0]))
+            if arg == "--":
+                arguments = arguments[1:]
+                break
+            if arg in allowed_flags:
+                arguments = arguments[1:]
+                continue
+            break
+        if not arguments:
+            return None
         name, arguments = _unquoted(node_text(arguments[0])), arguments[1:]
     return (name, arguments) if name in MOVES else None
 
@@ -749,7 +761,7 @@ def _read_command(node: Node) -> _CommandRead:
 
 def analyze_shell_command(command: str) -> ShellPermissionAnalysis:
     """Extract commands and fail closed on syntax the policy cannot model."""
-    tree = bash_parser().parse(command.encode("utf-8"))
+    tree = parse_bash(command.encode("utf-8"))
     commands: list[str] = []
     approval_reasons: set[str] = set()
     invalidates_scope = False

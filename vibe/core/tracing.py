@@ -17,12 +17,12 @@ from vibe.core.config import (
     OtelSpanExporterConfig,
 )
 from vibe.core.config._defaults import PUBLIC_REGIONAL_MISTRAL_API_HOSTS
-from vibe.utils.api_keys import resolve_api_key
+from vibe.utils.api_keys import resolve_api_key, uses_cli_oidc_credential
 from vibe.utils.http import get_server_url_from_api_base
-from vibe.utils.oidc_marker import is_oidc_authorization
 
 if TYPE_CHECKING:
     from opentelemetry import trace
+    from opentelemetry.sdk.trace.export import SpanExporter
 
     from vibe.core.config import ProviderConfig, VibeConfigSchema
 
@@ -75,6 +75,16 @@ def build_otel_span_exporter_config(
         traces_export_path,
     )
 
+    if uses_cli_oidc_credential(api_key_env):
+        from vibe.setup.auth._oidc_runtime import has_stored_oidc_session
+
+        if not has_stored_oidc_session():
+            logger.warning(
+                "OTEL tracing enabled but CLI OIDC session is missing; skipping."
+            )
+            return None
+        return OtelSpanExporterConfig(endpoint=endpoint, use_cli_oidc=True)
+
     if not (api_key := resolve_api_key(api_key_env)):
         logger.warning("OTEL tracing enabled but %s is not set; skipping.", api_key_env)
         return None
@@ -82,6 +92,37 @@ def build_otel_span_exporter_config(
     return OtelSpanExporterConfig(
         endpoint=endpoint, headers={"Authorization": f"Bearer {api_key}"}
     )
+
+
+def build_span_exporter(
+    exporter_cfg: OtelSpanExporterConfig, redaction: OtelRedactionMode
+) -> SpanExporter:
+    """The OTLP span exporter to ``exporter_cfg``, redacted per ``redaction``."""
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+
+    exporter_kwargs = exporter_cfg.model_dump(exclude={"use_cli_oidc"})
+    if exporter_cfg.use_cli_oidc:
+        from vibe.setup.auth._oidc_otel import OidcOTelTransport
+
+        exporter: SpanExporter = OTLPSpanExporter(
+            **exporter_kwargs, _transport=OidcOTelTransport()
+        )
+    else:
+        exporter = OTLPSpanExporter(**exporter_kwargs)
+    if redaction is not OtelRedactionMode.NONE:
+        from mistralai.extra.observability import (
+            AttributeRedactionPolicy,
+            RedactingSpanExporter,
+            default_redaction_policy,
+        )
+
+        policy = (
+            AttributeRedactionPolicy()
+            if redaction is OtelRedactionMode.STRICT
+            else default_redaction_policy()
+        )
+        exporter = RedactingSpanExporter(exporter, policy)
+    return exporter
 
 
 def setup_tracing(config: VibeConfigSchema) -> None:
@@ -95,38 +136,18 @@ def setup_tracing(config: VibeConfigSchema) -> None:
         return
 
     from opentelemetry import trace
-    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
     from opentelemetry.sdk.resources import Resource
     from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
     resource = Resource.create({
         "service.name": VIBE_AGENT_NAME,
         "service.version": __version__,
     })
-    if is_oidc_authorization((exporter_cfg.headers or {}).get("Authorization")):
-        from vibe.setup.auth._oidc_otel import OidcOTelTransport
-
-        exporter: SpanExporter = OTLPSpanExporter(
-            **exporter_cfg.model_dump(), _transport=OidcOTelTransport()
-        )
-    else:
-        exporter = OTLPSpanExporter(**exporter_cfg.model_dump())
-    if config.otel_redaction is not OtelRedactionMode.NONE:
-        from mistralai.extra.observability import (
-            AttributeRedactionPolicy,
-            RedactingSpanExporter,
-            default_redaction_policy,
-        )
-
-        policy = (
-            AttributeRedactionPolicy()
-            if config.otel_redaction is OtelRedactionMode.STRICT
-            else default_redaction_policy()
-        )
-        exporter = RedactingSpanExporter(exporter, policy)
     provider = TracerProvider(resource=resource)
-    provider.add_span_processor(BatchSpanProcessor(exporter))
+    provider.add_span_processor(
+        BatchSpanProcessor(build_span_exporter(exporter_cfg, config.otel_redaction))
+    )
     trace.set_tracer_provider(provider)
     atexit.register(provider.shutdown)
 

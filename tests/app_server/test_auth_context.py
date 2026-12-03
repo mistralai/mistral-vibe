@@ -6,6 +6,7 @@ import pytest
 import tomli_w
 
 from vibe.app_server._auth_context import OnboardingContextReader
+from vibe.app_server._session_config_cache import SessionConfigCache
 from vibe.core.config.harness_files import (
     init_harness_files_manager,
     reset_harness_files_manager,
@@ -19,7 +20,9 @@ from vibe.setup.auth.onboarding_context import (
 def _reader() -> OnboardingContextReader:
     # org_config=None: a reader on local config only, like a test process that
     # never fetched managed config.
-    return OnboardingContextReader(org_config=None)
+    return OnboardingContextReader(
+        org_config=None, session_configs=SessionConfigCache()
+    )
 
 
 @pytest.mark.asyncio

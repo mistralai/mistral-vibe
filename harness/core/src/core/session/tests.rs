@@ -1219,3 +1219,288 @@ fn a_move_whose_instructions_leave_no_room_for_a_summary_is_refused() {
         "{error}"
     );
 }
+
+fn queue_turn(turn_id: &str, text: &str) -> HarnessCommand {
+    HarnessCommand::UserMessage {
+        turn_id: turn_id.to_string(),
+        content: vec![ContentBlock::text(text)],
+        mode: UserMessageMode::Queue,
+        output_type: None,
+    }
+}
+
+fn steer(turn_id: &str, text: &str) -> HarnessCommand {
+    HarnessCommand::UserMessage {
+        turn_id: turn_id.to_string(),
+        content: vec![ContentBlock::text(text)],
+        mode: UserMessageMode::Steer,
+        output_type: None,
+    }
+}
+
+fn process_notification(id: &str) -> HarnessCommand {
+    use crate::core::features::notifications::{
+        Notification, NotificationLevel, NotificationSource, ProcessTerminalStatus,
+    };
+    HarnessCommand::Notification {
+        notification: Notification {
+            id: id.to_string(),
+            source: NotificationSource::BackgroundProcess {
+                process_id: "process".to_string(),
+                status: ProcessTerminalStatus::Completed,
+                exit_code: None,
+            },
+            level: NotificationLevel::Info,
+            message: "done".to_string(),
+            content: Vec::new(),
+        },
+    }
+}
+
+fn stop_completion(action_id: String, text: &str) -> HarnessCommand {
+    use crate::core::wire::completion::{
+        CompletionFinishReason, CompletionResult, CompletionResultPart,
+    };
+    HarnessCommand::CompletionSucceeded {
+        action_id,
+        result: CompletionResult {
+            parts: vec![CompletionResultPart::Content(ContentBlock::text(text))],
+            finish_reason: CompletionFinishReason::Stop,
+            usage: crate::core::testing::test_usage(),
+        },
+    }
+}
+
+fn dispatched_completion(result: HarnessApplyResult) -> (String, ModelMessageUpdate) {
+    let HarnessApplyResult::Accepted { transition } = result else {
+        panic!("expected accepted transition, got {result:?}");
+    };
+    let HarnessNextAction::Actions { directives } = transition.next else {
+        panic!("expected dispatched actions, got {:?}", transition.next);
+    };
+    let [
+        HarnessActionDirective::Dispatch {
+            action:
+                Action::Completion {
+                    effect_id,
+                    model_input,
+                    ..
+                },
+        },
+    ] = directives.as_slice()
+    else {
+        panic!("expected a single completion dispatch, got {directives:?}");
+    };
+    (effect_id.clone(), model_input.messages.clone())
+}
+
+///
+/// *Prepare*: A Turn whose first completion is out, then context, a steer, a notification and
+/// more context, all admitted before the model's next call.
+/// *Do*: Read `pending_model_input()`, complete the first completion, and then finish the Turn.
+/// *Assert*: Nothing is pending while idle; during the Turn `pending_model_input()` is read-only
+/// and matches the exact order Core appends to the next completion (modulo the notification);
+/// committing drains it and finishing the Turn leaves it empty.
+///
+#[test]
+fn pending_model_input_matches_commit_order_and_drains_on_commit_and_finish() {
+    // Prepare
+    let mut session = HarnessSession::create(crate::core::testing::config()).unwrap();
+    assert!(session.pending_model_input().is_empty());
+
+    let (first_action_id, _) =
+        dispatched_completion(session.apply(input(1, queue_turn("turn-1", "tidy the docs"))));
+    for (input_id, command) in [
+        (2, context_message("alone")),
+        (3, steer("turn-1", "only the README")),
+        (4, process_notification("process-done")),
+        (5, context_message("after the steer")),
+    ] {
+        let result = session.apply(input(input_id, command));
+        assert!(
+            matches!(result, HarnessApplyResult::Accepted { .. }),
+            "{result:?}"
+        );
+    }
+    let before = session.inspect();
+
+    // Do
+    let pending = session.pending_model_input();
+
+    // Assert read-only & expected pending messages before commit
+    assert_eq!(
+        pending,
+        vec![
+            Message::User {
+                content: vec![ContentBlock::text("alone")],
+                context: true,
+            },
+            Message::user_text("only the README"),
+            Message::User {
+                content: vec![ContentBlock::text("after the steer")],
+                context: true,
+            },
+        ]
+    );
+    assert_eq!(
+        serde_json::to_value(session.inspect()).unwrap(),
+        serde_json::to_value(before).unwrap()
+    );
+
+    // Complete the first completion -> commits pending input in order and dispatches second completion
+    let (second_action_id, next_messages) = dispatched_completion(
+        session.apply(input(6, stop_completion(first_action_id, "First reply."))),
+    );
+    assert!(session.pending_model_input().is_empty());
+
+    let ModelMessageUpdate::Append { messages, .. } = next_messages else {
+        panic!("expected appended model messages on second completion, got {next_messages:?}");
+    };
+    assert_eq!(messages.len(), 5, "{messages:?}");
+    assert!(matches!(messages[0], Message::Assistant { .. }));
+    assert_eq!(messages[1], pending[0]);
+    assert_eq!(messages[2], pending[1]);
+    assert!(matches!(
+        &messages[3],
+        Message::User { content, .. } if content.iter().any(|block| matches!(
+            block,
+            ContentBlock::Text(text) if text.text.contains("process")
+        ))
+    ));
+    assert_eq!(messages[4], pending[2]);
+
+    // Queue context that does not extend the Turn, then finish -> finish_turn drains it
+    let late = session.apply(input(7, context_message("late context")));
+    assert!(
+        matches!(late, HarnessApplyResult::Accepted { .. }),
+        "{late:?}"
+    );
+    assert_eq!(
+        session.pending_model_input(),
+        vec![Message::User {
+            content: vec![ContentBlock::text("late context")],
+            context: true,
+        }]
+    );
+    assert!(session.state.has_pending_model_input());
+
+    let finished = session.apply(input(8, stop_completion(second_action_id, "Done.")));
+    assert!(
+        matches!(finished, HarnessApplyResult::Accepted { .. }),
+        "{finished:?}"
+    );
+    assert!(session.state.active().is_none());
+    assert!(session.pending_model_input().is_empty());
+    assert!(!session.state.has_pending_model_input());
+}
+
+#[test]
+fn pending_model_input_drains_context_and_steering_on_interrupt() {
+    let mut session = HarnessSession::create(crate::core::testing::config()).unwrap();
+    let _ = dispatched_completion(session.apply(input(1, queue_turn("turn-1", "tidy the docs"))));
+    for (input_id, command) in [
+        (2, context_message("before steer")),
+        (3, steer("turn-1", "only the README")),
+        (4, context_message("after steer")),
+    ] {
+        let result = session.apply(input(input_id, command));
+        assert!(
+            matches!(result, HarnessApplyResult::Accepted { .. }),
+            "{result:?}"
+        );
+    }
+    assert_eq!(session.pending_model_input().len(), 3);
+    assert!(session.state.has_pending_model_input());
+
+    let interrupted = session.apply(input(
+        5,
+        HarnessCommand::Interrupt {
+            expected_turn_id: "turn-1".to_string(),
+            reason: Some("cancelled".to_string()),
+        },
+    ));
+    assert!(
+        matches!(interrupted, HarnessApplyResult::Accepted { .. }),
+        "{interrupted:?}"
+    );
+    assert!(session.state.active().is_none());
+    assert!(session.pending_model_input().is_empty());
+    assert!(!session.state.has_pending_model_input());
+
+    let _ = dispatched_completion(session.apply(input(6, queue_turn("turn-2", "fresh start"))));
+    assert!(session.pending_model_input().is_empty());
+}
+
+#[test]
+fn pending_model_input_is_empty_for_idle_session_with_queued_notification() {
+    let mut session = HarnessSession::create(crate::core::testing::config()).unwrap();
+    let result = session.apply(input(1, process_notification("idle-done")));
+    assert!(
+        matches!(result, HarnessApplyResult::Accepted { .. }),
+        "{result:?}"
+    );
+
+    assert!(session.state.has_pending_model_input());
+    assert!(session.pending_model_input().is_empty());
+}
+
+#[test]
+fn pending_model_input_tracks_context_buffered_during_pre_agent_hook_and_drains_on_commit() {
+    use crate::core::hooks::{HookPoint, HookResult, PreAgentTurnOutput};
+
+    let mut config = crate::core::testing::config();
+    crate::core::testing::add_always_hook(&mut config, HookPoint::PreAgentTurn);
+    let mut session = HarnessSession::create(config).unwrap();
+
+    let started = session.apply(input(1, queue_turn("turn-1", "tidy the docs")));
+    let HarnessApplyResult::Accepted { transition } = started else {
+        panic!("expected turn start to be accepted, got {started:?}");
+    };
+    let HarnessNextAction::Actions { directives } = transition.next else {
+        panic!("expected hook dispatch, got {:?}", transition.next);
+    };
+    let [
+        HarnessActionDirective::Dispatch {
+            action: Action::Hook { effect_id, .. },
+        },
+    ] = directives.as_slice()
+    else {
+        panic!("expected a single pre-agent hook dispatch, got {directives:?}");
+    };
+    let hook_action_id = effect_id.clone();
+
+    assert!(session.pending_model_input().is_empty());
+
+    let accepted = session.apply(input(2, context_message("hook context")));
+    assert!(
+        matches!(accepted, HarnessApplyResult::Accepted { .. }),
+        "{accepted:?}"
+    );
+    let expected_context = Message::User {
+        content: vec![ContentBlock::text("hook context")],
+        context: true,
+    };
+    assert_eq!(
+        session.pending_model_input(),
+        vec![expected_context.clone()]
+    );
+
+    let (_, model_messages) = dispatched_completion(session.apply(input(
+        3,
+        HarnessCommand::HookCompleted {
+            action_id: hook_action_id,
+            result: HookResult::PreAgentTurn(PreAgentTurnOutput::Continue {
+                user_content: vec![ContentBlock::text("tidy the docs")],
+            }),
+        },
+    )));
+    assert!(session.pending_model_input().is_empty());
+
+    let ModelMessageUpdate::Replace { messages, .. } = model_messages else {
+        panic!("expected full model input on first completion, got {model_messages:?}");
+    };
+    assert_eq!(
+        &messages[messages.len() - 2..],
+        &[expected_context, Message::user_text("tidy the docs")]
+    );
+}

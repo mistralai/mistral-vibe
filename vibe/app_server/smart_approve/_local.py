@@ -17,6 +17,7 @@ from vibe.app_server.approvals.policy import (
     ConversationFacts,
     Deny,
     GatedCall,
+    PushHold,
     RuleOutcome,
     Settlement,
 )
@@ -62,10 +63,16 @@ class LocalToolPolicy:
                 shell_read_allowlisted=rules.shell_read_allowlisted,
                 secret_dump=rules.secret_dump,
                 powershell=rules.powershell,
+                push_hold=(
+                    PushHold(rules.push_hold.reason, rules.push_hold.can_remember)
+                    if rules.push_hold is not None
+                    else None
+                ),
             ),
             ConversationFacts(
                 last_user_message=facts.last_user_message,
                 answers_since_user_message=facts.answers_since_user_message,
+                delegated=facts.delegated,
             ),
         )
         match answer.decision:

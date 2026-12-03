@@ -1,7 +1,7 @@
 //! First-party audio credential swaps through a fake app-server.
 
 use serde_json::json;
-use vibe_rs::credentials::{oidc, resolve_api_key, resolve_api_key_for_client};
+use vibe_rs::credentials::{oidc, resolve_api_key, resolve_request_credential, RequestCredential};
 use vibe_rs::server::CliAuthMechanism;
 use vibe_rs::setup::wizard::{actions, Action, OnboardingState};
 
@@ -73,15 +73,15 @@ async fn rust_audio_uses_server_oidc_headers_instead_of_saved_key() {
     std::env::set_var("VIBE_CLI_OIDC_ENABLED", "true");
     std::env::set_var("MISTRAL_API_KEY", "ignored-api-key");
     assert_eq!(
-        resolve_api_key("MISTRAL_API_KEY").as_deref(),
-        Some(oidc::API_KEY_MARKER)
+        resolve_request_credential("MISTRAL_API_KEY", None),
+        Some(RequestCredential::Oidc)
     );
     let (client, _child) = fake_server::spawn(&test_name!("headers_server")).await;
     for url in [
         "https://api.mistral.ai/v1/audio/speech",
         "wss://api.mistral.ai/v1/audio/transcriptions/realtime",
     ] {
-        let headers = oidc::headers(Some(&client), url, oidc::API_KEY_MARKER)
+        let headers = oidc::headers(Some(&client), url, &RequestCredential::Oidc)
             .await
             .unwrap();
         assert_eq!(headers["Authorization"], "Bearer id-token");
@@ -106,12 +106,12 @@ async fn oidc_failure_never_falls_back_to_api_key() {
     assert!(oidc::headers(
         Some(&client),
         "https://api.mistral.ai",
-        oidc::API_KEY_MARKER
+        &RequestCredential::Oidc
     )
     .await
     .is_err());
     assert!(
-        oidc::headers(None, "https://api.mistral.ai", oidc::API_KEY_MARKER)
+        oidc::headers(None, "https://api.mistral.ai", &RequestCredential::Oidc)
             .await
             .is_err()
     );
@@ -126,7 +126,7 @@ async fn audio_says_update_or_sign_in_after_a_refused_refresh() {
     let error = oidc::headers(
         Some(&client),
         "https://api.mistral.ai",
-        oidc::API_KEY_MARKER,
+        &RequestCredential::Oidc,
     )
     .await
     .unwrap_err();
@@ -138,7 +138,7 @@ async fn audio_says_update_or_sign_in_after_a_refused_refresh() {
     let error = oidc::headers(
         Some(&rejected),
         "https://api.mistral.ai",
-        oidc::API_KEY_MARKER,
+        &RequestCredential::Oidc,
     )
     .await
     .unwrap_err();
@@ -157,9 +157,13 @@ async fn api_key_mode_and_custom_providers_do_not_call_oidc_rpc() {
         resolve_api_key("MISTRAL_API_KEY").as_deref(),
         Some("api-key")
     );
-    let headers = oidc::headers(None, "https://api.mistral.ai", "api-key")
-        .await
-        .unwrap();
+    let headers = oidc::headers(
+        None,
+        "https://api.mistral.ai",
+        &RequestCredential::ApiKey("api-key".into()),
+    )
+    .await
+    .unwrap();
     assert_eq!(headers["Authorization"], "Bearer api-key");
     std::env::set_var("VIBE_CLI_OIDC_ENABLED", "true");
     std::env::set_var("CUSTOM_API_KEY", "custom-key");
@@ -201,7 +205,7 @@ async fn tts_posts_resolved_oidc_headers_and_receives_audio() {
     let audio = vibe_rs::tts::speak(
         &cfg,
         Some(&client),
-        oidc::API_KEY_MARKER,
+        &RequestCredential::Oidc,
         "hello",
         json!({}),
     )
@@ -258,7 +262,7 @@ async fn transcription_handshake_sends_resolved_oidc_headers() {
     assert!(vibe_rs::voice::transcribe::transcribe(
         &cfg,
         Some(&client),
-        oidc::API_KEY_MARKER,
+        &RequestCredential::Oidc,
         16000,
         chunks_rx,
         &events
@@ -330,8 +334,8 @@ async fn initialize_binds_mechanism_and_setup_rebinds_connection_state() {
         .unwrap();
     assert_eq!(client.cli_auth_mechanism(), Some(CliAuthMechanism::Oidc));
     assert_eq!(
-        resolve_api_key_for_client("MISTRAL_API_KEY", Some(&client)).as_deref(),
-        Some(oidc::API_KEY_MARKER)
+        resolve_request_credential("MISTRAL_API_KEY", Some(&client)),
+        Some(RequestCredential::Oidc)
     );
 
     // Explicit Mistral API-key setup on the same connection rebinds it to ApiKey.
@@ -347,8 +351,8 @@ async fn initialize_binds_mechanism_and_setup_rebinds_connection_state() {
     assert!(matches!(close, Some(actions::Close::Completed { .. })));
     assert_eq!(client.cli_auth_mechanism(), Some(CliAuthMechanism::ApiKey));
     assert_eq!(
-        resolve_api_key_for_client("MISTRAL_API_KEY", Some(&client)).as_deref(),
-        Some("ambient-api-key")
+        resolve_request_credential("MISTRAL_API_KEY", Some(&client)),
+        Some(RequestCredential::ApiKey("ambient-api-key".into()))
     );
 
     // Explicit OIDC completion on the same connection rebinds it back to Oidc
@@ -365,8 +369,8 @@ async fn initialize_binds_mechanism_and_setup_rebinds_connection_state() {
     assert!(matches!(close, Some(actions::Close::Completed { .. })));
     assert_eq!(client.cli_auth_mechanism(), Some(CliAuthMechanism::Oidc));
     assert_eq!(
-        resolve_api_key_for_client("MISTRAL_API_KEY", Some(&client)).as_deref(),
-        Some(oidc::API_KEY_MARKER)
+        resolve_request_credential("MISTRAL_API_KEY", Some(&client)),
+        Some(RequestCredential::Oidc)
     );
 }
 
@@ -418,7 +422,7 @@ async fn api_key_bound_connection_ignores_oidc_flag_for_audio_resolution() {
         .unwrap();
     assert_eq!(client.cli_auth_mechanism(), Some(CliAuthMechanism::ApiKey));
     assert_eq!(
-        resolve_api_key_for_client("MISTRAL_API_KEY", Some(&client)).as_deref(),
-        Some("persisted-api-key")
+        resolve_request_credential("MISTRAL_API_KEY", Some(&client)),
+        Some(RequestCredential::ApiKey("persisted-api-key".into()))
     );
 }

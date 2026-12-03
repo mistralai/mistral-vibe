@@ -23,7 +23,6 @@ pub enum CommandEvent {
     Skills(Box<crate::skills_browser::Event>),
     /// The `/context` breakdown read, with the generation it was requested at.
     Context(Box<(u64, crate::context_app::Event)>),
-    Leanstall(Box<super::leanstall::Event>),
     /// A content command's markdown body.
     Result(String),
     /// An action outcome, mounted as a `✓` row.

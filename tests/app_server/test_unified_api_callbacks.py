@@ -39,6 +39,7 @@ from mistralai_vibe_local_harness.session_api.app_server.session.procedures impo
     CallbacksTreeResponse,
 )
 from mistralai_vibe_local_harness.vibe import _local_actions
+from mistralai_vibe_local_harness.vibe._session_api_extensions import CALLBACK_DETAILS
 from tests.app_server._session_api_harness import (
     StreamBatches,
     api_adapter,
@@ -65,6 +66,7 @@ from vibe.app_server.events import (
 from vibe.app_server.models import (
     AnsweredCallbackState,
     ApprovalCallbackDetail,
+    ApprovalGate,
     BlockedSessionStatus,
     FailedSessionStatus,
     IdleSessionStatus,
@@ -152,6 +154,62 @@ async def test_a_snapshot_sent_while_a_callback_is_open_still_lists_it(
     assert [callback.callback_id for callback in snapshot.state.active_callbacks] == [
         "approval-call-1"
     ]
+
+
+@pytest.mark.asyncio
+async def test_an_approval_offers_only_the_answers_its_runtime_lists(
+    tmp_path: Path, process_services: ProcessServices
+) -> None:
+    """*Prepare*: A real adapter on the Session API path.
+    *Do*: Publish an approval whose details list no remembered answer, and one
+        this build does not know.
+    *Assert*: The callback offers the answers it listed that this build knows,
+        and says nothing would be remembered.
+    """
+    # Prepare
+    async with api_adapter(tmp_path, process_services=process_services) as harness:
+        adapter = harness.adapter
+        batches = StreamBatches(adapter.session_id)
+
+        # Do
+        await publish(
+            adapter,
+            batches.batch(
+                TurnStartedEvent(turn=TurnState(id="turn-1", status="blocked")),
+                CallbackOpenedEvent(
+                    callback=ApiApprovalCallback(
+                        id="approval-call-1",
+                        turn_id="turn-1",
+                        tool_call_id="call-1",
+                        name="file_system.bash",
+                        title="Approve file_system.bash",
+                        description="This changes ~/.zshrc.",
+                        input={"command": COMMAND},
+                    )
+                ),
+                extensions=[
+                    (
+                        CALLBACK_DETAILS,
+                        {
+                            "callbackId": "approval-call-1",
+                            "choices": ["approve", "deny", "cancel_turn", "later"],
+                            "gate": "classify",
+                        },
+                    )
+                ],
+            ),
+        )
+
+    # Assert
+    [callback] = adapter._open_callbacks.values()
+    assert isinstance(callback.detail, ApprovalCallbackDetail)
+    assert [choice.value for choice in callback.detail.choices] == [
+        "approve",
+        "deny",
+        "cancel_turn",
+    ]
+    assert callback.detail.grant_scopes == {}
+    assert callback.detail.gate is ApprovalGate.CLASSIFY
 
 
 @pytest.mark.asyncio
@@ -1050,3 +1108,149 @@ def _translated(adapter: Any) -> PublicSessionState:
     state = adapter._translated_state
     assert state is not None
     return state
+
+
+def _blocking_completion(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    """Model calls that wait until the returned event is set."""
+    release = asyncio.Event()
+
+    async def execute_completion(
+        action: Any, _messages: Any, _tools: Any, _config: Any, **_kwargs: Any
+    ) -> RustCompletionSucceededEvent:
+        await release.wait()
+        return RustCompletionSucceededEvent(
+            action_id=action.action_id,
+            result=RustCompletionResult(
+                parts=[RustTextContentBlock(text="done")],
+                finish_reason="stop",
+                usage=USAGE,
+            ),
+        )
+
+    monkeypatch.setattr(_local_actions, "execute_completion", execute_completion)
+    return release
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("relative", "decision", "refused"),
+    [
+        (".config/gh/hosts.yml", "approve_for_session", True),
+        ("notes/todo.md", "approve_for_session", False),
+    ],
+)
+async def test_an_approval_open_before_attaching_is_answered_as_its_prompt_showed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    relative: str,
+    decision: str,
+    refused: bool,
+) -> None:
+    """*Prepare*: A Session API runtime holding a smart approve prompt for a
+        read outside the workspace open, and an adapter that attaches only
+        then, as after an app-server restart.
+    *Do*: Answer the prompt for the session.
+    *Assert*: A read of a credential store, whose prompt offers no remembering,
+        is refused; an ordinary read is accepted and its grant recorded. A
+        callback held for a child that ended while detached is dropped.
+    """
+    from vibe.app_server._session_backend_port import SessionBackendError
+    from vibe.app_server._unified_permissions import GrantRecord
+    from vibe.permissions import PathGrantScope, path_grant_pattern
+
+    # Prepare
+    release = _blocking_completion(monkeypatch)
+    target = str(Path.home() / relative)
+    async with (
+        api_adapter(tmp_path, process_services=process_services) as harness,
+        forwarding(harness) as forwarded,
+    ):
+        adapter = harness.adapter
+        await adapter.start_turn(
+            TurnStartParams(
+                session_id=adapter.session_id, message=[TextContentBlock(text="Go")]
+            )
+        )
+        session = harness.runtime_session
+        turn_id = session.active_turn_id
+        assert turn_id is not None
+        approval = asyncio.create_task(
+            session._request_approval(
+                RustRuntimeBuiltinToolCallAction(
+                    action_id="approval-action",
+                    turn_id=turn_id,
+                    call_id="approval-call",
+                    call=RustRuntimeBuiltinToolCall(
+                        name="file_system.read_file", arguments={"path": target}
+                    ),
+                ),
+                "Smart approve could not confirm this call is safe.",
+                (
+                    {
+                        "scope": "outside_directory",
+                        "invocationPattern": target,
+                        "sessionPattern": path_grant_pattern(
+                            target, PathGrantScope.EXACT
+                        ),
+                        "label": f"outside workdir ({target})",
+                        "pathScopeRoot": str(Path(target).parent),
+                        "readsOnly": True,
+                    },
+                ),
+                gate="classify",
+            )
+        )
+        await until(
+            lambda: any(isinstance(item.event, CallbackRequested) for item in forwarded)
+        )
+        [held] = adapter._open_callbacks.values()
+        adapter._open_callbacks.clear()
+        adapter._open_callbacks[("ended-child", held.id)] = held
+        await adapter.subscribe(SessionReadParams(session_id=adapter.session_id))
+        [open_approval] = await adapter.read_open_callbacks()
+        assert ("ended-child", held.id) not in adapter._open_callbacks
+        granted: list[Any] = []
+
+        async def record(
+            builtin: str, permissions: Any, *, permanent: bool
+        ) -> GrantRecord:
+            granted.append((builtin, permissions, permanent))
+            return GrantRecord()
+
+        monkeypatch.setattr(adapter._context.permissions, "grant", record)
+
+        # Do
+        answer = adapter.respond_to_callback(
+            CallbackResultParams(
+                session_id=adapter.session_id,
+                result=CallbackResult(
+                    callback_id=open_approval.callback_id,
+                    output={"decision": {"type": decision}},
+                ),
+            )
+        )
+        if refused:
+            with pytest.raises(SessionBackendError):
+                await answer
+        else:
+            answered = await answer
+            assert (await asyncio.wait_for(approval, timeout=5)).approved
+            remembered = answered.response.remembered
+            assert remembered is not None
+            assert remembered.tool_name == "file_system.read_file"
+        release.set()
+
+    # Assert
+    if refused:
+        assert granted == []
+    else:
+        [(builtin, permissions, permanent)] = granted
+        assert (builtin, permanent) == ("file_system.read_file", False)
+        assert [p.session_pattern for p in permissions] == [
+            path_grant_pattern(
+                str(Path(target).parent),
+                PathGrantScope.DIRECTORY_RECURSIVE,
+                reads_only=True,
+            )
+        ]

@@ -68,7 +68,7 @@ class TestConcat:
             MergeStrategy.CONCAT.apply([1], "b")
 
     def test_empty_mapping_override_coalesces_to_base(self) -> None:
-        # An empty TOML table (e.g. `[installed_agents]`) deserializes to {}.
+        # An empty TOML table (e.g. `[enabled_agents]`) deserializes to {}.
         assert MergeStrategy.CONCAT.apply([1, 2], {}) == [1, 2]
 
     def test_empty_mapping_base_coalesces_to_override(self) -> None:

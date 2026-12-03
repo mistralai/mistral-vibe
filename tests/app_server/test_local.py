@@ -527,6 +527,7 @@ async def test_passive_host_lists_linked_worktrees(
         worktrees=process_services.worktrees,
         experiments=process_services.experiments,
         model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
     )
 
     result = await handler.dispatch(
@@ -580,6 +581,7 @@ async def test_passive_host_prunes_over_the_worktree_limit_in_the_worker(
         worktrees=process_services.worktrees,
         experiments=process_services.experiments,
         model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
     )
 
     # Do
@@ -606,6 +608,7 @@ async def test_passive_host_updates_worktree_limit(
         worktrees=process_services.worktrees,
         experiments=process_services.experiments,
         model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
     )
 
     result = await handler.dispatch(
@@ -631,6 +634,7 @@ async def test_passive_host_updates_auto_worktree(
         worktrees=process_services.worktrees,
         experiments=process_services.experiments,
         model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
     )
 
     result = await handler.dispatch(
@@ -661,6 +665,7 @@ async def test_passive_host_reports_the_repository_counterpart(
         worktrees=process_services.worktrees,
         experiments=process_services.experiments,
         model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
     )
 
     result = await handler.dispatch(
@@ -693,6 +698,7 @@ async def test_passive_host_reports_the_counterpart_of_a_retained_worktree(
         worktrees=process_services.worktrees,
         experiments=process_services.experiments,
         model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
     )
 
     result = await handler.dispatch(
@@ -728,6 +734,7 @@ async def test_retained_worktree_listing_ignores_a_repository_above_its_leftover
         worktrees=process_services.worktrees,
         experiments=process_services.experiments,
         model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
     )
 
     result = await handler.dispatch(
@@ -762,6 +769,7 @@ async def test_passive_host_reports_no_counterpart_outside_the_main_checkout(
         worktrees=process_services.worktrees,
         experiments=process_services.experiments,
         model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
     )
 
     result = await handler.dispatch(
@@ -795,6 +803,7 @@ async def test_passive_host_lists_no_worktrees_without_git(
         worktrees=process_services.worktrees,
         experiments=process_services.experiments,
         model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
     )
 
     result = await handler.dispatch(
@@ -826,6 +835,7 @@ async def test_passive_host_reads_the_main_checkout(
         worktrees=process_services.worktrees,
         experiments=process_services.experiments,
         model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
     )
 
     result = await handler.dispatch(
@@ -869,6 +879,7 @@ async def test_passive_host_reads_the_worktree_holding_the_session(
         worktrees=process_services.worktrees,
         experiments=process_services.experiments,
         model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
     )
 
     result = await handler.dispatch(
@@ -918,6 +929,7 @@ async def test_passive_host_keeps_an_unreadable_repository_as_the_holder(
         worktrees=process_services.worktrees,
         experiments=process_services.experiments,
         model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
     )
 
     result = await handler.dispatch(
@@ -952,6 +964,7 @@ async def test_passive_host_reads_the_branch_of_a_worktree_the_listing_skips(
         worktrees=process_services.worktrees,
         experiments=process_services.experiments,
         model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
     )
 
     result = await handler.dispatch(
@@ -981,6 +994,7 @@ async def test_passive_host_leaves_out_a_path_git_knows_nothing_about(
         worktrees=process_services.worktrees,
         experiments=process_services.experiments,
         model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
     )
 
     result = await handler.dispatch(
@@ -1004,6 +1018,7 @@ async def test_passive_host_lists_no_worktrees_for_non_git_root(
         worktrees=process_services.worktrees,
         experiments=process_services.experiments,
         model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
     )
 
     result = await handler.dispatch(
@@ -1040,9 +1055,9 @@ async def test_config_load_is_bound_to_harness_cwd(
     loaded = await runtime.build_default_orchestrator(harness_files=harness_files)
     assert loaded.config.default_approval_policy == "ask"
 
-    monkeypatch.setenv("VIBE_DEFAULT_AGENT", "lean")
+    monkeypatch.setenv("VIBE_DEFAULT_AGENT", "reviewer")
     loaded = await runtime.build_default_orchestrator(harness_files=harness_files)
-    assert loaded.config.default_agent == "lean"
+    assert loaded.config.default_agent == "reviewer"
 
 
 def test_experimental_harness_process_selects_the_unified_harness_host(
@@ -1107,27 +1122,69 @@ def test_default_process_selects_the_unified_harness_host(
     assert host.harness_kind == selected.harness_kind
 
 
-def test_a_host_that_cannot_take_builtin_hooks_fails_startup(
+@pytest.mark.asyncio
+async def test_a_host_that_cannot_take_builtin_hooks_fails_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``serve_stdio`` must still abort startup with ``ExperimentalHarnessUnavailableError``
+    when the Unified Harness host cannot accept builtin hooks, even though per-channel
+    Hosts are instantiated lazily.
+    """
+    from vibe import _experimental_harness
+    from vibe.app_server import stdio
+
+    def without_registry(*_args: object, **_kwargs: object) -> object:
+        return SimpleNamespace()  # no configure_hook_handlers
+
+    monkeypatch.setattr(
+        _experimental_harness, "create_experimental_harness_host", without_registry
+    )
+
+    class _UnusedStream:
+        def readline(self) -> bytes:
+            return b""
+
+        def write(self, _data: bytes) -> int:
+            return len(_data)
+
+        def flush(self) -> None:
+            pass
+
+    with pytest.raises(
+        _experimental_harness.ExperimentalHarnessUnavailableError
+    ) as excinfo:
+        await stdio.serve_stdio(
+            reader=_UnusedStream(), writer=_UnusedStream(), multiplex=True
+        )
+
+    message = str(excinfo.value)
+    assert "configure_hook_handlers" in message
+    assert "--legacy-harness" not in message
+
+
+def test_a_host_that_cannot_take_builtin_hooks_fails_on_local_host_init(
     monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
 ) -> None:
-    """A Host created but failing before the builtin-hook registry is
-    configured (a harness version without ``configure_hook_handlers``) must
-    abort startup with the actionable error — and must not leave the unified
-    host assigned, which would hand out the unified adapter while the process
-    reports a failed startup.
+    """A local Host created lazily but failing before the builtin-hook registry
+    is configured (a harness version without ``configure_hook_handlers``) must
+    raise the actionable error and leave ``_experimental_harness_host`` unset.
     """
     from vibe._experimental_harness import ExperimentalHarnessUnavailableError
 
-    def without_registry() -> object:
+    def without_registry(*_args: object, **_kwargs: object) -> object:
         return SimpleNamespace()  # no configure_hook_handlers
 
     monkeypatch.setattr(runtime, "create_experimental_harness_host", without_registry)
 
-    with pytest.raises(ExperimentalHarnessUnavailableError) as excinfo:
-        runtime.HarnessProcess(
-            HarnessFilesManager(sources=()), services=process_services
-        )
+    process = runtime.HarnessProcess(
+        HarnessFilesManager(sources=()), services=process_services
+    )
+    assert process._experimental_harness_host is None
 
+    with pytest.raises(ExperimentalHarnessUnavailableError) as excinfo:
+        process._local_harness_host()
+
+    assert process._experimental_harness_host is None
     message = str(excinfo.value)
     assert "configure_hook_handlers" in message
     assert "--legacy-harness" not in message

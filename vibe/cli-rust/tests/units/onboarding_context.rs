@@ -14,6 +14,15 @@ fn an_unchanged_context_matches_the_launch_snapshot() {
 }
 
 #[test]
+fn a_snapshot_with_sign_in_urls_derived_from_the_console_never_matches() {
+    let snapshot = OnboardingContext {
+        sign_in_urls_derived: true,
+        ..OnboardingContext::default()
+    };
+    assert!(!matches_launch_snapshot(&snapshot.clone(), &snapshot));
+}
+
+#[test]
 fn a_custom_domain_or_url_change_leaves_the_launch_snapshot() {
     let snapshot = OnboardingContext::default();
 

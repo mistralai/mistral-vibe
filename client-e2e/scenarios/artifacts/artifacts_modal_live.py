@@ -33,7 +33,7 @@ request_methods = {"artifacts/list", "artifacts/sync", "artifacts/markViewed"}
 
 # Enter after the live PR still opens the older PR the highlight was on.
 expected_actions = [Action("open_url", "https://github.com/mistral-ai/vibe/pull/123")]
-screen_contains = ("● 3 PRs",)
+screen_contains = ("p 3 PRs",)
 
 timeline: Timeline = [
     "open the PR\r",

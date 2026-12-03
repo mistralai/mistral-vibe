@@ -75,6 +75,10 @@ class OrgConfigKey:
     credentials: PlatformCredentialProvider = field(compare=False, repr=False)
 
     @property
+    def principal(self) -> str:
+        return self.cache_key
+
+    @property
     def disk_key(self) -> str:
         # The default endpoint keeps the bare key that existing caches hold.
         base_url = self.base_url.rstrip("/")

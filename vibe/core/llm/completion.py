@@ -5,7 +5,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from vibe.core.llm.reasoning import profile_thinking, written_reasoning_levels
 from vibe.core.types import FileImageSource, InlineImageSource, LLMMessage, Role
@@ -54,9 +54,12 @@ class CompletionTransport:
     stream_idle_timeout_s: float | None
     enable_system_trust_store: bool
     client_certificate: ClientCertificate | None = None
+    http_transport_pool: object | None = None
 
     @classmethod
-    def from_config(cls, config: VibeConfigSchema) -> CompletionTransport:
+    def from_config(
+        cls, config: VibeConfigSchema, *, http_transport_pool: object | None = None
+    ) -> CompletionTransport:
         """The limits the session's own completions run with."""
         return cls(
             timeout_s=config.api_timeout,
@@ -64,6 +67,7 @@ class CompletionTransport:
             stream_idle_timeout_s=config.api_stream_idle_timeout or None,
             enable_system_trust_store=config.enable_system_trust_store,
             client_certificate=config.tls_client_certificate(),
+            http_transport_pool=http_transport_pool,
         )
 
 
@@ -149,6 +153,7 @@ async def complete_once(  # noqa: PLR0913 - one request knob each, all keyword-o
         enable_system_trust_store=transport.enable_system_trust_store,
         completion_budget=budget,
         client_certificate=harness_client_certificate(transport.client_certificate),
+        http_transport_pool=cast(Any, transport.http_transport_pool),
     )
     compiled = _compile_reasoning(model, config)
     route = LocalModelRoute(

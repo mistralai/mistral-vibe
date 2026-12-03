@@ -13,13 +13,20 @@
 //!   `r` grows to `max(r × REFUSAL_GROWTH, window ÷ refused estimate)`, and the
 //!   check that sent the request runs again. The growth floor makes repeated
 //!   refusals converge even when the window itself is a guess.
+//! - A Host's refusal (below) counts bytes, not tokens, so its request can be
+//!   far below the window by estimate: two large images and a short text, as
+//!   an image costs a fixed number of tokens. `r` grows by the same rule all the
+//!   same, and stays that high until the next accepted reply measures it again.
+//!   The compaction that follows can then leave out more than the Host needed,
+//!   or fail the Turn when the summary and the current Turn do not fit.
 //! - When the model facts or the effective image delivery change, `r` goes
 //!   back to 1, and the last reported size and any exact count are cleared:
 //!   they measured requests under the old facts.
 //!
 //! The provider adapter in each Runtime recognises its provider's refusal and
-//! reports it under [`CONTEXT_OVERFLOW`]. Core reads only that code: it never
-//! matches provider messages.
+//! reports it under [`CONTEXT_OVERFLOW`]. A Host that cannot carry a request
+//! that large to the model refuses it under the same code, before sending it.
+//! Core reads only that code: it never matches provider messages.
 //!
 //! Estimate × `r` stands in for the request's real input token count, which
 //! Core cannot count itself. [`ExactRequestTokens`] is the room for that

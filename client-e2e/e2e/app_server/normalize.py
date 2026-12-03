@@ -89,6 +89,11 @@ def _normalize_request(request: Request, replacement_keys: dict[str, str]) -> Re
         request.method == "config/read" or request.method.startswith("hooks/")
     ) and isinstance(params.get("cwd"), str):
         params["cwd"] = "<cwd>"
+    # A key stored from a session names that session's folder.
+    if request.method == "setup/store-credential" and isinstance(
+        params.get("cwd"), str
+    ):
+        params["cwd"] = "<cwd>"
     # The trusted-folder add view starts on the checkout and resolves against it.
     if request.method.startswith("workspace/trust/folders/") and isinstance(
         cwd := params.get("cwd"), str

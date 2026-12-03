@@ -15,9 +15,13 @@ fn attached_in(cwd: &str) -> App {
     app
 }
 
+fn from() -> Option<String> {
+    Some("/work/origin".into())
+}
+
 fn moved(ticket: u64, cwd: &str) -> Event {
     let state = json!({ "state": { "session": { "cwd": cwd } } });
-    Event::new("session".into(), ticket, cwd.into(), Ok(state))
+    Event::new("session".into(), ticket, cwd.into(), from(), Ok(state))
 }
 
 fn failed(ticket: u64, target: &str) -> Event {
@@ -26,7 +30,7 @@ fn failed(ticket: u64, target: &str) -> Event {
         message: "Relocation failed".into(),
         data: None,
     };
-    Event::new("session".into(), ticket, target.into(), Err(error))
+    Event::new("session".into(), ticket, target.into(), from(), Err(error))
 }
 
 #[test]
@@ -67,4 +71,17 @@ fn an_answer_for_a_session_switched_away_from_is_dropped() {
     app.session.cd_ticket = 1;
     apply_event(&mut app, moved(1, "/work/a"));
     assert_eq!(app.session.cwd.as_deref(), Some("/work/origin"));
+}
+
+#[test]
+fn a_cwd_announced_before_the_answer_still_moves_the_index_and_cd_back() {
+    let mut app = attached_in("/work/origin");
+    app.session.cd_ticket = 1;
+    // A live move publishes the session's new `/cwd` before it answers.
+    let patch = json!([{ "op": "replace", "path": "/cwd", "value": "/work/a" }]);
+    vibe_rs::worktree::track_patch(&mut app, &patch);
+    apply_event(&mut app, moved(1, "/work/a"));
+    let root = app.completion.files.parked_root.as_deref();
+    assert_eq!(root, Some("/work/a".as_ref()));
+    assert_eq!(app.session.previous_cwd.as_deref(), Some("/work/origin"));
 }

@@ -182,7 +182,7 @@ fn an_open_thought_sits_in_a_tool_border() {
         false,
     );
     app.view.transcript.set_show_reasoning(true);
-    app.view.transcript_cache.invalidate_layouts();
+    app.view.transcript_cache.invalidate_layout();
     navigate(&mut app);
     press(&mut app, KeyCode::Up);
     press(&mut app, KeyCode::Right);

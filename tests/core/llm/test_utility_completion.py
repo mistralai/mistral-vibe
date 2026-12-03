@@ -562,9 +562,20 @@ class _RecordingSource:
     def __init__(self, verdicts: dict[str, bool] | None = None) -> None:
         self.verdicts = verdicts or {}
         self.asked: list[list[str]] = []
+        self.launch_contexts: list[LaunchContext | None] = []
 
-    async def check(self, *, provider, models, timeout_seconds, credentials=None):
+    async def check(
+        self,
+        *,
+        provider,
+        models,
+        timeout_seconds,
+        credentials=None,
+        http_transport_pool=None,
+        launch_context=None,
+    ):
         self.asked.append([model.name for model in models])
+        self.launch_contexts.append(launch_context)
         return self.verdicts
 
 
@@ -614,6 +625,25 @@ class TestEnsureUtilityModelsProbed:
         )
 
         assert source.asked == [[FAST_MODEL_CANDIDATES[1].name]]
+
+    @pytest.mark.asyncio
+    async def test_forwards_launch_context_to_the_availability_source(
+        self, monkeypatch
+    ) -> None:
+        source = _RecordingSource({FAST_MODEL_CANDIDATES[0].name: True})
+        _install_source(monkeypatch, source)
+        launch_context = LaunchContext(
+            agent_entrypoint="cli",
+            agent_version="3.2.0",
+            client_name="vibe_tui",
+            client_version="3.2.0",
+        )
+
+        await ensure_utility_models_probed(
+            _custom_front_config(), launch_context=launch_context
+        )
+
+        assert source.launch_contexts == [launch_context]
 
     @pytest.mark.asyncio
     async def test_asks_nothing_when_every_feature_names_a_model(

@@ -112,20 +112,20 @@ fn noisy_png(width: u32, height: u32) -> String {
 }
 
 const OMITTED_NOTE: &str =
-    "[Image omitted: it could not be shrunk to 2000 px and 5 MB. Crop or convert it.]";
+    "[Image omitted: it could not be shrunk to 1540 px and 5 MB. Crop or convert it.]";
 
 ///
 /// *Prepare*: A Session is created with a tool result whose image is over
-/// 2000 px on a side: some providers refuse a request that holds it, and it
+/// 1540 px on a side: some providers refuse a request that holds it, and it
 /// would stay in history.
 /// *Do*: Queue a turn.
-/// *Assert*: The model gets the image shrunk to 2000 px on its longest side,
+/// *Assert*: The model gets the image shrunk to 1540 px on its longest side,
 /// with its aspect ratio: a PNG as a PNG, a JPEG photo as a JPEG.
 ///
 #[rstest]
-#[case(ImageFormat::Png, "image/png", (1000, 9000), (222, 2000))]
-#[case(ImageFormat::Jpeg, "image/jpeg", (4000, 1000), (2000, 500))]
-fn a_large_tool_image_is_shrunk_to_2000_px(
+#[case(ImageFormat::Png, "image/png", (1000, 9000), (171, 1540))]
+#[case(ImageFormat::Jpeg, "image/jpeg", (4000, 1000), (1540, 385))]
+fn a_large_tool_image_is_shrunk_to_1540_px(
     #[case] format: ImageFormat,
     #[case] mime_type: &str,
     #[case] size: (u32, u32),
@@ -148,7 +148,7 @@ fn a_large_tool_image_is_shrunk_to_2000_px(
 }
 
 ///
-/// *Prepare*: A Session is created with a tool result whose 1600x1600 PNG
+/// *Prepare*: A Session is created with a tool result whose 1500x1500 PNG
 /// of noise holds more than 5 MB of base64 data.
 /// *Do*: Queue a turn.
 /// *Assert*: The model gets it as a JPEG of the same size, within 5 MB.
@@ -156,7 +156,7 @@ fn a_large_tool_image_is_shrunk_to_2000_px(
 #[test]
 fn an_image_over_5_mb_becomes_a_smaller_jpeg() {
     // Prepare
-    let data = noisy_png(1600, 1600);
+    let data = noisy_png(1500, 1500);
     assert!(data.len() > 5 * 1024 * 1024, "the test image is over 5 MB");
 
     // Do
@@ -166,7 +166,7 @@ fn an_image_over_5_mb_becomes_a_smaller_jpeg() {
     let [block] = blocks.as_slice() else {
         panic!("the tool result holds one block: {blocks:?}");
     };
-    assert_eq!(image_shape(block), ("image/jpeg".to_string(), 1600, 1600));
+    assert_eq!(image_shape(block), ("image/jpeg".to_string(), 1500, 1500));
     let sent = block["data"].as_str().expect("the image has data");
     assert!(sent.len() <= 5 * 1024 * 1024);
 }
@@ -176,7 +176,7 @@ fn an_image_over_5_mb_becomes_a_smaller_jpeg() {
 /// has an EXIF orientation that turns it a quarter clockwise, as a phone
 /// photo held upright.
 /// *Do*: Queue a turn.
-/// *Assert*: The model gets the photo upright, 500x2000 px: the normalized
+/// *Assert*: The model gets the photo upright, 385x1540 px: the normalized
 /// copy carries no orientation, so Core turns the pixels.
 ///
 #[test]
@@ -197,19 +197,19 @@ fn a_large_jpeg_is_turned_upright() {
     let [block] = blocks.as_slice() else {
         panic!("the tool result holds one block: {blocks:?}");
     };
-    assert_eq!(image_shape(block), ("image/jpeg".to_string(), 500, 2000));
+    assert_eq!(image_shape(block), ("image/jpeg".to_string(), 385, 1540));
 }
 
 ///
-/// *Prepare*: A Session is created with a tool result whose 1000x2000 PNG is
+/// *Prepare*: A Session is created with a tool result whose 1000x1540 PNG is
 /// at the limit.
 /// *Do*: Queue a turn.
 /// *Assert*: The model gets the image unchanged.
 ///
 #[test]
-fn an_image_at_2000_px_is_unchanged() {
+fn an_image_at_1540_px_is_unchanged() {
     // Prepare
-    let image = image_block(&encoded_image(1000, 2000, ImageFormat::Png), "image/png");
+    let image = image_block(&encoded_image(1000, 1540, ImageFormat::Png), "image/png");
 
     // Do
     let blocks = tool_result_after_import(image.clone());
@@ -251,7 +251,7 @@ fn with_read_file_images() -> HarnessConfig {
 /// *Prepare*: A turn whose model reads a 1000x9000 PNG file with `read_file`.
 /// *Do*: The Runtime returns the image.
 /// *Assert*: Core commits the result as the Runtime sent it; the next model
-/// input appends the tool message with the image shrunk to 222x2000 px, and
+/// input appends the tool message with the image shrunk to 171x1540 px, and
 /// the exported conversation holds that normalized image.
 ///
 #[test]
@@ -306,7 +306,7 @@ fn an_image_read_during_a_turn_enters_history_normalized() {
         .as_array()
         .expect("completion action has model messages");
     let sent = &messages.last().expect("the tool message is appended")["content"][1];
-    assert_eq!(image_shape(sent), ("image/png".to_string(), 222, 2000));
+    assert_eq!(image_shape(sent), ("image/png".to_string(), 171, 1540));
     runtime.finish_turn_with_text(turn_id, &next_completion, "a long page");
     let conversation = runtime.export_conversation(json!({"mode": "forked", "turns": "all"}));
     let kept = conversation["messages"]
@@ -359,7 +359,7 @@ fn image_sizes(action: &Value) -> Vec<(String, u32, u32)> {
 /// tool result: every request of that Session was refused.
 /// *Do*: Restore it and queue a turn.
 /// *Assert*: The first completion replaces the model messages with the image
-/// shrunk to 222x2000 px, so the Session works again.
+/// shrunk to 171x1540 px, so the Session works again.
 ///
 #[test]
 fn a_restored_session_with_a_large_image_works_again() {
@@ -389,7 +389,7 @@ fn a_restored_session_with_a_large_image_works_again() {
 
     // Assert
     assert_eq!(action["model_input"]["messages"]["type"], "replace");
-    assert_eq!(image_sizes(&action), [("image/png".to_string(), 222, 2000)]);
+    assert_eq!(image_sizes(&action), [("image/png".to_string(), 171, 1540)]);
 }
 
 ///
@@ -398,7 +398,7 @@ fn a_restored_session_with_a_large_image_works_again() {
 /// copy of it.
 /// *Do*: Restore it, and resend the pending summary request as a Runtime that
 /// lost its model input does.
-/// *Assert*: The summary request carries the image shrunk to 222x2000 px.
+/// *Assert*: The summary request carries the image shrunk to 171x1540 px.
 ///
 #[test]
 fn a_compaction_restored_with_a_large_image_sends_it_normalized() {
@@ -442,7 +442,7 @@ fn a_compaction_restored_with_a_large_image_sends_it_normalized() {
         .only_action();
 
     // Assert
-    assert_eq!(image_sizes(&resent), [("image/png".to_string(), 222, 2000)]);
+    assert_eq!(image_sizes(&resent), [("image/png".to_string(), 171, 1540)]);
 }
 
 ///

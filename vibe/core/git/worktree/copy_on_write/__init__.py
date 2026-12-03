@@ -102,7 +102,9 @@ def populate(git: GitRepo, bucket: str, target: Path) -> CopyOnWriteOutcome:
     if not eligible or strategy is None:
         return CopyOnWriteOutcome.UNSUPPORTED
     template = _Template(bucket)
-    with template.locked(blocking=False) as held:
+    # Shared: clones only read the template, so parallel creations all clone;
+    # a refresh's exclusive lock still keeps them off a template it rewrites.
+    with template.locked(blocking=False, shared=True) as held:
         if not held or not template.ready:
             return CopyOnWriteOutcome.TEMPLATE_PENDING
         try:
@@ -160,6 +162,12 @@ def refresh(
             return
         ref = git.remote_default_branch_ref() or "HEAD"
         commit = git.run("rev-parse", "--verify", f"{ref}^{{commit}}") or ""
+        # Checked under a shared lock first: the refresh every creation
+        # schedules usually finds the template current, and an exclusive lock
+        # for that check would send parallel creations to a full checkout.
+        with template.locked(blocking=True, shared=True):
+            if template.ready and _head(git, template.path) == commit:
+                return
         with template.locked(blocking=True):
             if template.ready and _head(git, template.path) == commit:
                 return
@@ -281,11 +289,11 @@ class _Template:
         self._marker.unlink(missing_ok=True)
 
     @contextmanager
-    def locked(self, *, blocking: bool) -> Iterator[bool]:
+    def locked(self, *, blocking: bool, shared: bool = False) -> Iterator[bool]:
         self._lock.parent.mkdir(parents=True, exist_ok=True)
         with self._lock.open("a+b") as file:
             try:
-                acquire_file_lock(file, blocking=blocking)
+                acquire_file_lock(file, blocking=blocking, shared=shared)
             except BlockingIOError:
                 yield False
                 return

@@ -74,15 +74,6 @@ expression: reviewable_snapshot(request)
                   "- Treat `/workspace` as the project root.",
                   "- Use the configured Acme tools and skills when relevant.",
                   "",
-                  "### Searchable connector groups",
-                  "",
-                  "- file_system",
-                  "- self",
-                  "- process",
-                  "- acmeCalendar",
-                  "",
-                  "Here are tools that are NOT available in `run_typescript` and `search_tool_functions`, call them directly: `askUser`, `skill`",
-                  "",
                   "<available-skills>",
                   "  <skill>",
                   "    <name>code-review</name>",
@@ -131,7 +122,16 @@ expression: reviewable_snapshot(request)
                   "    <path>/plugins/acme.tools</path>",
                   "    <tool-namespace>acmeCalendar</tool-namespace>",
                   "  </plugin>",
-                  "</available-plugins>"
+                  "</available-plugins>",
+                  "",
+                  "### Searchable connector groups",
+                  "",
+                  "- file_system",
+                  "- self",
+                  "- process",
+                  "- acmeCalendar",
+                  "",
+                  "Here are tools that are NOT available in `run_typescript` and `search_tool_functions`, call them directly: `askUser`, `skill`"
                 ]
               }
             }

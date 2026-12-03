@@ -23,7 +23,7 @@ fn session_pick_writes_session_only() {
 
 #[test]
 fn a_rejected_write_shows_the_servers_reason() {
-    let reason = "The 'lean' agent runs tools.bash with max_timeout_seconds 1200";
+    let reason = "The 'reviewer' agent runs tools.bash with max_timeout_seconds 1200";
     let response = json!({"rejected": true, "reason": reason, "failures": []});
     assert_eq!(
         mutation_error(&response),

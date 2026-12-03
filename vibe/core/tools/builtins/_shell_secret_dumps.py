@@ -1,59 +1,50 @@
-"""Whether a POSIX shell command prints, or a file read returns, a whole file
-that often holds secrets.
+"""Whether a POSIX shell line prints or changes a file that often holds
+secrets, or a file read or PowerShell line returns one whole: the closed-world
+rule for the secret-print hold.
 
-Shell startup files, git config, credential files and Vibe's own ``.env`` often
-hold API keys or tokens. A command that prints one of them whole puts those keys
-in the transcript, so a guard sends it to the user. Reading these files is otherwise
-ordinary, so the answer fails closed in one direction only: every mention of
-such a file must sit where it clearly selects lines or fields (a ``grep`` with
-a real pattern, ``head -n 20``, ``sed -n '1,40p'``) or only names the file
-(``ls``, ``wc``, ``test -f``). Any other mention, and any line the parser cannot
-read, counts as a print of the whole file.
+Covered files are shell startup files, git config (including worktree config),
+``.git-credentials`` and ``.netrc``, Vibe's ``.env``, its logs and prompt
+history in ``VIBE_HOME``, and the user's sensitive patterns (templates such as
+``.env.example`` hold no secrets). A line that mentions one anywhere is held,
+unless the whole line is literal (``literal_line``), read-allowlist shaped, and
+every command mentioning a covered file names it only, selects bounded parts of
+it (``grep``/``rg``/``git grep`` with an explicit alnum-requiring pattern,
+``head``/``tail`` <= 50 lines, ``sed -n`` <= 50 lines or ``/re/p``, or flat
+field-picking ``jq``), copies it safely as a lone command, or loads it via an
+allowlisted ``source``/``.`` or lone ``--env-file`` command.
 
-What uses a file without printing it is harmless too: a copy that does not
-target the terminal, an ``--env-file`` option, and a ``source`` on a line that
-neither traces nor prints the environment. Templates such as ``.env.example``
-hold no secrets. In ``.git-credentials`` and ``.netrc`` every line is a
-credential, so only naming them is harmless. Vibe's logs and prompt history
-count, in its ``VIBE_HOME``.
-
-A quoted heredoc's body is literal text, not a mention, only when ``cat``
-prints it to the terminal or drops it, on a line that passes one gate: no
-command on it runs, in command position behind any runner or wrapper
-(``env``, ``command``, ``builtin``, ``timeout``…), ``exec``, ``eval``,
-``trap``, ``source``, ``.``, a shell or another language's interpreter; and
-every word on the line is literal (``literal_line``). Every other body
-is judged as written.
-
-Only mentions spelled in the command are read: literally, quoted, escaped, as
-``$HOME``, in brace expansions or unquoted globs, or in literal shell code. A
-path the shell builds at run time (``~/.zsh${E}rc``, ``find -exec``) is the
-classifier's to judge.
-
-Git also prints credentials from its config when a remote URL embeds them, so a
-command that prints remote URLs counts when the config it reads holds one.
+``.git-credentials`` and ``.netrc`` may only be named. Git prints credentials
+without naming a file via credentialed remote URLs or whole-config listings.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 import fnmatch
 import itertools
 import math
 from pathlib import Path, PurePath, PurePosixPath
 import posixpath
 import re
+import shlex
 from typing import Literal, NamedTuple
 
 from tree_sitter import Node
 
 from vibe.core.tools.builtins._shell_command_policy import (
     GIT_INCLUDE_SECTIONS,
-    GitConfigEntry,
+    ONLY_READING_COMMANDS_POSIX,
     git_config_location,
+    git_reads_only,
     read_git_config,
+    reads_only,
 )
-from vibe.core.tools.builtins._shell_literal_words import literal_line, program_chain
+from vibe.core.tools.builtins._shell_literal_words import (
+    decoded_word,
+    literal_line,
+    parsed_line,
+    program_chain,
+)
 from vibe.core.tools.builtins._shell_permission_analysis import (
     GLOB,
     HOME_EXPANSION,
@@ -69,361 +60,221 @@ from vibe.core.tools.builtins._shell_permission_analysis import (
     statement_redirects,
     stdin_heredocs,
 )
+from vibe.core.tools.builtins._shell_read_allowlist import (
+    ALLOWLIST_SHAPES,
+    command_reads_only,
+    harmless_redirect,
+    line_structure,
+    program_words,
+)
+from vibe.core.tools.secret_files import SECRET_FILE_SUFFIXES, suffix_names
 from vibe.core.tools.utils import matches_sensitive_pattern
 from vibe.core.utils.bash_parser import bash_parser, walk
 from vibe.utils.vibe_home import get_vibe_home
 
-_SECRET_FILE = re.compile(
-    r"(?<![\w.-])(?:\.(?:zshrc|zshenv|zprofile|zlogin|bashrc|bash_profile|"
-    r"bash_login|profile|gitconfig)|\.git/config(?:\.worktree)?|"
-    r"\.git/worktrees/[^/\s'\"]+/config\.worktree|"
-    r"\.config/git/config|\.vibe/(?:\.env|logs|vibehistory))"
-    r"(?![\w.-])",
-    re.IGNORECASE,
-)
-# Every line of these is a whole credential, so only naming them is harmless.
-_CREDENTIAL_STORE = re.compile(
-    r"(?<![\w.-])\.(?:git-credentials|netrc)(?![\w.-])", re.IGNORECASE
-)
+_NAMING_ONLY = frozenset({(".git-credentials",), (".netrc",)})
+_SECRET_SUFFIXES = (*SECRET_FILE_SUFFIXES, (".vibe", "logs"), (".vibe", "vibehistory"))
+_SECRET_FILE = suffix_names(s for s in _SECRET_SUFFIXES if s not in _NAMING_ONLY)
+_CREDENTIAL_STORE = suffix_names(sorted(_NAMING_ONLY))
 _TEMPLATE_SUFFIX = re.compile(r"\.(?:example|sample|template|dist)$", re.IGNORECASE)
-_SECRET_SUFFIXES = (
-    *(
-        (name,)
-        for name in (
-            ".zshrc",
-            ".zshenv",
-            ".zprofile",
-            ".zlogin",
-            ".bashrc",
-            ".bash_profile",
-            ".bash_login",
-            ".profile",
-            ".gitconfig",
-            ".git-credentials",
-            ".netrc",
-        )
-    ),
-    (".git", "config"),
-    (".git", "config.worktree"),
-    # ``*`` stands for any worktree's name.
-    (".git", "worktrees", "*", "config.worktree"),
-    (".config", "git", "config"),
-    (".vibe", ".env"),
-    (".vibe", "logs"),
-    (".vibe", "vibehistory"),
-)
-# A line that moves into a directory holding one of the files may reach it by
-# its bare name (``cd .git && cat config``).
 _CD_INTO_SECRET_DIRECTORY = re.compile(
     r"\b(?:cd|pushd)(?:\s+-\S*)*\s+[^\s;&|]*(?<![\w.-])"
-    r"(?:\.git(?:/worktrees/[^\s;&|/]+)?|\.config(?:/git)?|\.vibe)/?"
+    r"(?:\.git(?:/worktrees/[^\s;&|/]+)?|\.config(?:/git)?|\.vibe|\.claude|\.codex)/?"
     r"(?=[\s;&|)]|$)",
     re.IGNORECASE,
 )
 _SECRET_BASENAME = re.compile(
-    r"(?<![\w./-])(?:\./)?(?:git/config|config(?:\.worktree)?|\.env)(?![\w.-])",
+    r"(?<![\w./-])(?:\./)?(?:git/config|worktrees/[^/\s'\"]+/config\.worktree|"
+    r"config(?:\.worktree)?|\.env|vibehistory|logs|\.credentials\.json|auth\.json)(?![\w.-])",
+    re.IGNORECASE,
+)
+_SECRET_BASENAME_SUFFIXES = (
+    ("config",),
+    ("config.worktree",),
+    (".env",),
+    ("vibehistory",),
+    ("logs",),
+    ("git", "config"),
+    ("worktrees", "*", "config.worktree"),
+    (".credentials.json",),
+    ("auth.json",),
+)
+_SECRET_DIRECTORY = re.compile(
+    r"(?:^|/)(?:\.git(?:/worktrees(?:/[^/\s'\"]+)?)?|\.config(?:/git)?|\.vibe(?:/logs(?:/.*)?)?|\.claude|\.codex)$",
+    re.IGNORECASE,
+)
+_SECRET_CD_SUBTREE = re.compile(
+    r"(?:^|/)(?:\.git(?:/.*)?|\.config(?:/.*)?|\.vibe(?:/(?!worktrees(?:/|$)).*)?|\.claude(?:/.*)?|\.codex(?:/.*)?)$",
     re.IGNORECASE,
 )
 _VIBE_HOME_PREFIX = re.compile(r"^(?:\$VIBE_HOME\b|\$\{VIBE_HOME\})")
 _PATH_DELIMITERS = frozenset(" \t\n'\"`()<>|&;=,\\[]")
 _GLOB_FILLER = re.compile(r"[*?]")
-# A directory to place a relative name in when the real one is unknown:
-# patterns such as ``**/.env`` match a name only below some directory.
 _SOMEWHERE = "/unknown"
 _DRIVE = re.compile(r"[A-Za-z]:[\\/]")
 _HOME_PREFIX = re.compile(rf"^(?:~|{HOME_EXPANSION.pattern})")
-# ``_PATH_SPLIT`` cuts a Windows path at its drive's colon.
 _DRIVE_WORD = re.compile(r"(?<![\w.$-])[A-Za-z]:[\\/][^\s'\"`()<>|&;,]*")
 _PATH_SPLIT = re.compile(r"[\s'\"`()<>|&;=,:\\]+")
-_BRACES = re.compile(r"\{([^{}]*,[^{}]*)\}")
+_BRACES = re.compile(
+    r"\{([^{}]*,[^{}]*|(?:[\x21-\x7a\x7c\x7e]\.\.[\x21-\x7a\x7c\x7e]|-?\d+\.\.-?\d+)(?:\.\.-?\d+)?)\}"
+)
 _MAX_BRACE_FORMS = 64
+_MAX_UNICODE = 0x10FFFF
+_ANSI_C_STRING = re.compile(r"\$'((?:\\.|[^'\\])*)'")
+_ANSI_C_ESCAPE = re.compile(
+    r"\\(?:x([0-9A-Fa-f]{1,2})|u([0-9A-Fa-f]{1,4})|U([0-9A-Fa-f]{1,8})|([0-7]{1,3})|(.))"
+)
+_ANSI_C_SIMPLE = dict(zip("abefnrtv\\'\"E", "\a\b\x1b\f\n\r\t\v\\'\"\x1b", strict=True))
 
-_WRITE_OPERATORS = frozenset({">", ">>", ">|", "&>", "&>>"})
+_WRITE_OPERATORS = frozenset("> >> >| &> &>>".split())
 _SUBSTITUTIONS = frozenset({"command_substitution", "process_substitution"})
+_WRITE_ONLY = frozenset("chmod chown rm tee touch truncate unlink".split())
+_MASK_COMMAND = b"ls"
+_RUNS_CODE = SHELLS | {"eval", "fish"}
+_SOURCES = frozenset({"source", "."})
+_DISALLOWED_OTHER = _RUNS_CODE | {"exec", "trap", *_SOURCES}
+_INTERPRETER = re.compile(r"(python|pypy)[\d.]*|node(js)?|deno|bun|ruby|perl|php")
 
-# Commands whose output is the names they are given, or nothing at all.
-_NAMING = frozenset({
-    "[",
-    "basename",
-    "cd",
-    "cksum",
-    "dirname",
-    "du",
-    "echo",
-    "file",
-    "find",
-    "ls",
-    "md5sum",
-    "printf",
-    "readlink",
-    "realpath",
-    "rm",
-    "rmdir",
-    "sha1sum",
-    "sha256sum",
-    "sha512sum",
-    "shasum",
-    "stat",
-    "test",
-    "unlink",
-    "wc",
-})
-# Options with which a naming command reads a file's content and may print
-# it, or keeps a name where a later command can open it (``printf -v``).
-_CHECKSUM_READS = re.compile(r"--check\b|-[A-Za-z]*c")
+_NAMING = frozenset(
+    "[ basename cd cksum dirname du file find ls md5sum readlink realpath "
+    "sha1sum sha224sum sha256sum sha384sum sha512sum shasum stat test wc".split()
+)
+_TEST_SHAPES = frozenset(
+    "test_command unary_expression test_operator [ ] [[ ]] ~".split()
+)
+_FILE_TEST_OPERATORS = frozenset(
+    "-a -b -c -d -e -f -g -G -h -k -L -N -O -p -r -s -S -u -w -x".split()
+)
 _READS_CONTENT = {
-    "printf": re.compile(r"-v"),
     "du": re.compile(r"--(?:files0-from|exclude-from)\b|-[A-Za-z]*X"),
     "file": re.compile(r"--(?:files-from|magic-file)\b|-[A-Za-z]*[fm]"),
     "wc": re.compile(r"--files0-from\b"),
-    # Any test but those that only match names, types, times and sizes.
     "find": re.compile(
         r"-(?!(?:i?name|i?path|i?wholename|i?regex|type|x?type|maxdepth|mindepth"
-        r"|print0?|not|o|a|or|and|prune|empty|size|[acm]time|[acm]min|depth"
-        r"|xdev|mount)$)"
+        r"|print0?|not|o|a|or|and|prune|empty|size|[acm]time|[acm]min|depth|xdev|mount)$)"
     ),
     **dict.fromkeys(
-        ("rm", "rmdir", "unlink"),
-        re.compile(r"-(?![rRfd]+$|-force$|-recursive$|-dir$)"),
-    ),
-    **dict.fromkeys(
-        ("cksum", "md5sum", "sha1sum", "sha256sum", "sha512sum", "shasum"),
-        _CHECKSUM_READS,
+        "cksum md5sum sha1sum sha224sum sha256sum sha384sum sha512sum shasum".split(),
+        re.compile(r"--check\b|-[A-Za-z]*c"),
     ),
 }
-# Commands that place a file elsewhere and print nothing of it, unless the
-# place is the terminal or the line reads it there.
-_COPIES = frozenset({"cp", "install", "ln", "mv"})
-_TARGET_OPTIONS = frozenset({"-t", "--target-directory"})
-_SPECIAL_ROOTS = ("/dev/", "/proc/")
+
+_COPIES = frozenset("cp install ln mv".split())
 _TERMINAL = re.compile(
-    r"-|/dev/(?:stdout|stderr|console|tty\w*|pts(?:/.*)?|fd(?:/.*)?)"
-    r"|/proc/[^/]+/fd(?:/.*)?"
+    r"-|/dev/(?:stdout|stderr|console|tty\w*|pts(?:/.*)?|fd(?:/.*)?)|/proc/[^/]+/fd(?:/.*)?"
 )
+
 _ENV_FILE_OPTIONS = frozenset({"--env-file", "--env-files"})
-# Commands whose operands are files they print some of: after a ``cd`` into a
-# secret directory, only their operands and ``<`` targets name files there.
-_READERS = frozenset({
-    "awk",
-    "base64",
-    "bat",
-    "cat",
-    "cp",
-    "cut",
-    "diff",
-    "egrep",
-    "fgrep",
-    "gawk",
-    "grep",
-    "head",
-    "hexdump",
-    "install",
-    "jq",
-    "less",
-    "ln",
-    "more",
-    "mv",
-    "nl",
-    "od",
-    "rg",
-    "sed",
-    "sort",
-    "strings",
-    "tac",
-    "tail",
-    "uniq",
-    "xxd",
-})
-_SOURCES = frozenset({"source", "."})
-_TRACE_CLUSTER = re.compile(r"-[A-Za-z]*[xv][A-Za-z]*")
-_TRACE_OPTIONS = frozenset({"xtrace", "verbose"})
-_REVEALERS = frozenset({"env", "printenv", "set", "export", "declare", "typeset"})
-_LISTERS = frozenset({"alias", "compgen"})
-_AWK = re.compile(r"[gmn]?awk")
-_CODE_RUNNER = re.compile(
-    r"(?:python|pypy)[\d.]*|node(?:js)?|deno|bun|ruby|perl|php|bash|sh|zsh|dash|ksh|fish"
+_ENV_FILE_PROGRAMS = frozenset("bun deno docker docker-compose node podman uv".split())
+_ENV_PKG_FORBIDDEN = frozenset(
+    "dlx env exec explore node printenv x -exec --exec".split()
 )
-_CODE_OPTION = re.compile(r"-[A-Za-z]*[ceEpr]|--eval(?:=.*)?|--print|-")
-_ENVIRONMENT_FILE = re.compile(r"/proc/[^/\s'\"]+/environ\b")
-# Inline code of another language that reads its whole environment or a value.
-_ENVIRONMENT_CODE = re.compile(
-    r"process\.env|os\.environ|getenv|\bENV(?:\[|\.)|Deno\.env|\$_ENV|printenv"
+_ENV_PKG_SHELL = re.compile(
+    r"(?:^|/|=)(?:env|printenv|sh|bash|zsh|dash|ash|ksh|fish|node|python[\d.]*)$"
 )
-_DECLARATIONS = frozenset({"declare", "typeset"})
-_JQ_FLAGS = frozenset("acCejMrsS")
-_JQ_LONG_FLAGS = frozenset({
-    "--ascii-output",
-    "--color-output",
-    "--compact-output",
-    "--exit-status",
-    "--join-output",
-    "--monochrome-output",
-    "--raw-output",
-    "--raw-output0",
-    "--seq",
-    "--slurp",
-    "--sort-keys",
-    "--tab",
-})
-_JQ_VALUES = {"--arg": 2, "--argjson": 2, "--indent": 1, "--library-path": 1, "-L": 1}
-_JQ_STRING = r'"(?:[^"\\]|\\.)*"'
+_DOCKER_RUN_BOOL = frozenset("--detach --init --read-only --rm --tty -d -t".split())
+_DOCKER_RUN_VAL = frozenset(
+    "--hostname --label --mount --name --net --network --platform --publish "
+    "--pull --restart --user --volume --workdir -h -l -u -v -w".split()
+)
+_UV_RUN_BOOL = frozenset(
+    "--active --all-extras --frozen --isolated --locked --no-active --no-dev "
+    "--no-project --no-sync --offline --quiet --verbose -q -v".split()
+)
+_CODE_OPTION_LONG = re.compile(
+    r"--(?:eval|experimental-loader|import|loader|preload|print|require|test-reporter)(?:=.*)?",
+    re.DOTALL,
+)
+_CODE_OPTION_SHORT = re.compile(r"-[A-Za-z]*[cEempr]")
+_ENV_BAD_PATH = re.compile(r"/proc(?![\w.-])|/dev/(?:stdin|fd\b)|data:", re.IGNORECASE)
+
+_JQ_STRING = r'"(?:[^"\\]|\\[^(])*"'
 _JQ_KEY = rf"\.(?:[A-Za-z_]\w*|{_JQ_STRING})"
-_JQ_INDEX = rf"\[\s*(?:{_JQ_STRING}|-?\d+|-?\d+\s*:\s*-?\d*|:\s*-?\d+)\s*\]"
-_JQ_EACH = r"\[\s*(?::\s*)?\]"
+_JQ_INDEX = rf"\[\s*(?:{_JQ_STRING}|-?\d+|-?\d+\s*:\s*-?\d+|:\s*-?\d+)\s*\]"
+_JQ_NUM_INDEX = re.compile(r"\[\s*-?\d+\s*\]")
+_JQ_SLICE = re.compile(r"\[\s*(-?\d*)\s*:\s*(-?\d*)\s*\]")
+_JQ_BOUNDED = re.compile(r"\[\s*(?:-?\d+|-?\d+\s*:\s*-?\d*|:\s*-?\d+)\s*\]")
+_JQ_EACH_RE = re.compile(r"\[\s*(?::\s*)?\]")
+_JQ_NAMED_KEY = re.compile(rf"{_JQ_KEY}|\[\s*{_JQ_STRING}\s*\]")
+_JQ_SEGMENT = re.compile(rf"{_JQ_KEY}|{_JQ_INDEX}|\[\s*(?::\s*)?\]")
 _JQ_PATH = (
-    rf"(?:{_JQ_KEY}|\.{_JQ_INDEX}|\.{_JQ_EACH})\??"
-    rf"(?:(?:{_JQ_KEY}|\.?{_JQ_INDEX}|\.?{_JQ_EACH})\??)*"
-)
-_JQ_PICKS = re.compile(rf"{_JQ_KEY}|{_JQ_INDEX}")
-_JQ_LITERAL = rf"{_JQ_STRING}|-?\d+(?:\.\d+)?|true|false|null"
-# A string without insertions, which may print the input.
-_JQ_TEXT = r'"(?:[^"\\]|\\[^(])*"'
-_JQ_DEFAULT = re.compile(
-    rf"({_JQ_PATH})\s*//\s*(?:{_JQ_TEXT}|-?\d+(?:\.\d+)?|true|false|null)"
-)
-_JQ_SELECT = re.compile(
-    rf"select\(\s*({_JQ_PATH})\s*(?:==|!=|<=|>=|<|>)\s*"
-    rf"(?:{_JQ_LITERAL}|({_JQ_PATH}))\s*\)"
+    rf"(?:{_JQ_KEY}|\.{_JQ_INDEX}|\.\[\s*(?::\s*)?\])\??"
+    rf"(?:(?:{_JQ_KEY}|\.?{_JQ_INDEX}|\.?\[\s*(?::\s*)?\])\??)*"
 )
 _JQ_IDENT = r"[A-Za-z_]\w*"
-_JQ_BINDING = re.compile(rf"(.+?)\s+as\s+\$({_JQ_IDENT})", re.DOTALL)
-# Steps that turn a value into text without adding to it.
-_JQ_PASS_THROUGH = re.compile(
-    rf"tostring|tojson|ascii_downcase|ascii_upcase|[lr]trimstr\(\s*{_JQ_STRING}\s*\)"
+_JQ_SELECT = re.compile(
+    rf"select\(\s*({_JQ_PATH})\s*(?:==|!=|<=|>=|<|>)\s*(?:{_JQ_STRING}|-?\d+(?:\.\d+)?|true|false|null|({_JQ_PATH}))\s*\)"
 )
-_JQ_REDUCERS = frozenset({"length", "keys", "type"})
-_JQ_FORMATS = frozenset({"@tsv", "@csv", "@json", "@text"})
-_JQ_BRACKETS = {"(": ")", "[": "]", "{": "}"}
-_GREPS = frozenset({"grep", "egrep", "fgrep", "rg"})
+_JQ_FORMAT = re.compile(
+    rf"@(?:tsv|csv|text)|tostring|ascii_downcase|ascii_upcase|[lr]trimstr\(\s*{_JQ_STRING}\s*\)"
+)
+
+_GREPS = frozenset("grep egrep fgrep rg".split())
 _MAX_LINES = 50
 _MAX_CONTEXT = 10
-
-# Short options by program: ``rg`` reuses letters with other meanings
-# (``-r`` replaces, ``-E`` takes an encoding, ``-U`` spans lines).
 _GREP_FLAGS = {
     "grep": frozenset("abcEFGhHiIlLnoPqrRsTUwxyZ"),
     "rg": frozenset("cFhHilLnNoPqsSuwx"),
 }
 _GREP_VALUE_FLAGS = {"grep": frozenset("eABCmdD"), "rg": frozenset("eABCmgtT")}
-_GREP_LONG_FLAGS = frozenset({
-    "basic-regexp",
-    "count",
-    "dereference-recursive",
-    "extended-regexp",
-    "files-with-matches",
-    "files-without-match",
-    "fixed-strings",
-    "hidden",
-    "ignore-case",
-    "line-number",
-    "line-regexp",
-    "no-filename",
-    "no-heading",
-    "no-messages",
-    "only-matching",
-    "perl-regexp",
-    "quiet",
-    "recursive",
-    "silent",
-    "smart-case",
-    "with-filename",
-    "word-regexp",
-})
-_GREP_LONG_VALUES = frozenset({
-    "after-context",
-    "before-context",
-    "color",
-    "colour",
-    "context",
-    "exclude",
-    "exclude-dir",
-    "glob",
-    "include",
-    "max-count",
-    "regexp",
-    "type",
-})
-_GREP_CONTEXT = {"A", "B", "C", "after-context", "before-context", "context"}
-_GREP_NAMING = frozenset("cHlL") | {
-    "count",
-    "files-with-matches",
-    "files-without-match",
-    "with-filename",
-}
-_FIXED_FLAGS = frozenset({"F", "fixed-strings"})
+_GREP_LONG_FLAGS = frozenset(
+    "basic-regexp count dereference-recursive extended-regexp "
+    "files-with-matches files-without-match fixed-strings hidden ignore-case "
+    "line-number line-regexp no-filename no-heading no-messages only-matching "
+    "perl-regexp quiet recursive silent smart-case with-filename word-regexp".split()
+)
+_GREP_LONG_VALUES = frozenset(
+    "after-context before-context context exclude exclude-dir glob include max-count regexp type".split()
+)
+_GREP_CONTEXT = frozenset("A B C after-context before-context context".split())
+_GREP_NAMING = frozenset(
+    "c H l L count files-with-matches files-without-match with-filename".split()
+)
+_GREP_RECURSIVE = frozenset("r R recursive dereference-recursive".split())
 
 _LINE_COUNT = re.compile(r"\d+")
-# Flags that take no value, then optionally ``e`` with its script inline or next.
 _SED_CLUSTER = re.compile(r"-([nEr]*)(?:(e)(.*))?", re.DOTALL)
 _SED_LINE = re.compile(r"(\d+)p")
 _SED_RANGE = re.compile(r"(\d+),(\d+)p")
 _SED_MATCH = re.compile(r"/((?:\\.|[^/\\])+)/p")
 _REGEX_ALTERNATIVE = re.compile(r"\\?\|")
-_REGEX_OPTIONAL = re.compile(r"\\.|\[[^\]]*\]|.(?:[?*]|\{0)")
+_POSIX_CLASS = re.compile(r"\[:[A-Za-z]+:\]|\[=(?:\]|[^\]]+)=\]|\[\.(?:\]|[^\]]+)\.\]")
+_REGEX_MULTI_ESCAPE = re.compile(r"\\(?:c|E|g|k|p|P|Q|x|u|U|[0-9])")
 _OPTIONAL_GROUP = re.compile(r"\)(?:[?*]|\{0)")
 
-_GIT_GLOBAL_VALUES = frozenset({
-    "-C",
-    "-c",
-    "--config-env",
-    "--git-dir",
-    "--work-tree",
-    "--namespace",
-})
-# Settings given on git's command line that may put credentials in a remote
-# URL: an include, a URL rewrite, a remote's URL.
+_NAME_STAGE_VALUES = {
+    k: frozenset(v)
+    for k, v in (
+        pair.split(":")
+        for pair in "cat: cut:bcdf head:cn sort:koStT tail:cn tr: uniq:fs wc:".split()
+    )
+}
+_TR_SETS = 2
+_PLAIN_HEREDOC_PARTS = frozenset(
+    "file_redirect heredoc_body heredoc_end heredoc_start word".split()
+)
+_BRACE_DATA_PROGRAMS = frozenset("egrep fgrep gh grep jq rg".split())
+_CAT_HEREDOC_SAFE_OTHERS = frozenset(
+    "cd mkdir ls stat wc echo head tail grep rg cat true false :".split()
+)
+
+_GIT_GLOBAL_VALUES = frozenset(
+    "-C -c --attr-source --config-env --git-dir --work-tree --namespace".split()
+)
 _COMMAND_LINE_URL_KEY = re.compile(
-    r"include\.path|includeif\..*\.path|url\..*\.(push)?insteadof"
-    r"|remote\..*\.(push)?url",
+    r"include\.path|includeif\..*\.path|url\..*\.(push)?insteadof|remote\..*\.(push)?url",
     re.IGNORECASE | re.DOTALL,
 )
-_GIT_MESSAGE_SUBCOMMANDS = frozenset({"commit", "tag"})
-# ``-m`` alone or last in a cluster of flags that take no value (``-am``)
-# takes the next word; followed by text, it carries the message inline.
-_GIT_MESSAGE_NEXT = re.compile(r"--message|-[aenqsv]*m")
-_GIT_MESSAGE_INLINE = re.compile(r"--message=.*|-[aenqsv]*m.+", re.DOTALL)
-_GIT_GLOBAL_FLAGS = frozenset({
-    "--no-optional-locks",
-    "--no-pager",
-    "--paginate",
-    "-P",
-    "-p",
-})
-_GIT_CONFIG_WRITES = frozenset({
-    "--add",
-    "--edit",
-    "--remove-section",
-    "--rename-section",
-    "--replace-all",
-    "--unset",
-    "--unset-all",
-    "-e",
-    "edit",
-    "remove-section",
-    "rename-section",
-    "set",
-    "unset",
-})
-_GIT_CONFIG_FLAGS = frozenset({
-    "--bool",
-    "--bool-or-int",
-    "--global",
-    "--includes",
-    "--int",
-    "--local",
-    "--name-only",
-    "--no-includes",
-    "--null",
-    "--path",
-    "--show-origin",
-    "--show-names",
-    "--show-scope",
-    "--system",
-    "--worktree",
-    "-z",
-})
-_GIT_OTHER_CONFIG = frozenset({"--file", "-f", "--blob", "--system"})
-_GIT_CONFIG_VALUES = frozenset({"--default", "--file", "--type", "-f"})
+_GIT_GLOBAL_FLAGS = frozenset("--no-optional-locks --no-pager --paginate -P -p".split())
+_GIT_CONFIG_WRITES: frozenset[str] = frozenset(
+    "--add --edit --remove-section --rename-section --replace-all --unset "
+    "--unset-all -e edit remove-section rename-section set unset".split()
+)
+_GIT_CONFIG_FLAGS = frozenset(
+    "--all --bool --bool-or-int --global --includes --int --local --name-only "
+    "--no-includes --null --path --show-origin --show-names --show-scope --system --worktree -z".split()
+)
+_GIT_CONFIG_VALUES = frozenset("--default --file --type -f".split())
 ConfigRead = Literal["list", "get", "regexp"]
 _GIT_CONFIG_ACTIONS: dict[str, ConfigRead] = {
     "--get": "get",
@@ -432,133 +283,25 @@ _GIT_CONFIG_ACTIONS: dict[str, ConfigRead] = {
     "--list": "list",
     "-l": "list",
 }
-_GIT_CONFIG_SUBCOMMANDS = frozenset({"get", "list"})
 _REMOTE_KEYS = (
     "remote.origin.url",
     "remote.origin.pushurl",
     "url.https://h/.insteadof",
 )
 _UNKNOWN = "\0"
-"""A git argument the shell expands when it runs."""
 _REMOTE_PRINTS = frozenset({"-v", "--verbose", "get-url", "show", _UNKNOWN})
-_REMOTE_WRITES = frozenset({
-    "add",
-    "prune",
-    "remove",
-    "rename",
-    "rm",
-    "set-branches",
-    "set-head",
-    "set-url",
-    "update",
-})
-# Programs that run the command they are given.
-_WRAPPERS = frozenset({
-    "builtin",
-    "command",
-    "env",
-    "exec",
-    "nice",
-    "nohup",
-    "sudo",
-    "time",
-    "timeout",
-    "xargs",
-})
+_REMOTE_WRITES = frozenset(
+    "add prune remove rename rm set-branches set-head set-url update".split()
+)
+_WRAPPERS = frozenset(
+    "builtin command env exec nice nocorrect noglob nohup setsid stdbuf sudo time timeout xargs".split()
+)
 _GIT_PLACE = re.compile(r"GIT_\w*|HOME|XDG_CONFIG_HOME")
 _URL_KEY_WORD = re.compile(r"url|insteadof", re.IGNORECASE)
 _REMOTE_KEY = re.compile(
     r"remote\..+\.(?:push)?url|url\..+\.(?:push)?insteadof", re.IGNORECASE
 )
 _URL_CREDENTIALS = re.compile(r"https?://[^/@\s\"]+@", re.IGNORECASE)
-
-
-def shell_secret_dump(
-    command: str,
-    *,
-    cwd: Path | None,
-    home: Path | None = None,
-    sensitive_patterns: Sequence[str] = (),
-) -> str | None:
-    """What ``command`` prints that often holds secrets, as a phrase for the
-    user; ``None`` when it prints none of it whole.
-
-    ``cwd`` is where the command runs, ``None`` when unknown, and ``home`` the
-    user's home: git remote URLs are checked for credentials in the config files
-    they locate. A remote print whose repository cannot be placed counts.
-    ``sensitive_patterns`` are the user's globs of further files to treat as
-    secrets, matched as ``matches_sensitive_pattern`` matches them. Vibe's logs
-    and prompt history count under ``VIBE_HOME`` as Vibe resolves it.
-    """
-    home = home or Path.home()
-    sensitive = _Sensitive(tuple(sensitive_patterns), cwd, home, get_vibe_home())
-    found = _scan(command, sensitive)
-    if found.file is not None:
-        return _dump_phrase(found.file)
-    if found.lists_git_config:
-        return "all of your git config, which often holds API keys"
-    if found.remote_directories and any(
-        cwd is None
-        or directory is None
-        or _holds_url_credentials(_place(cwd, directory, home), home)
-        for directory in found.remote_directories
-    ):
-        return "a git remote URL with the credentials in it"
-    return None
-
-
-def file_read_secret_dump(
-    path: str,
-    *,
-    limit: object,
-    resolved: Path | None,
-    sensitive_patterns: Sequence[str] = (),
-) -> str | None:
-    """What a file read of ``path`` returns whole that often holds secrets, as
-    a phrase for the user; ``None`` when it does not, or ``limit`` keeps it to a
-    few lines of a file other than a credential store. ``resolved`` is the file
-    the read opens, when known.
-
-    ``sensitive_patterns`` are the user's globs of further files to treat as
-    secrets.
-    """
-    given = path.replace("\\", "/")
-    opened = None if resolved is None else resolved.as_posix()
-    small = (
-        isinstance(limit, int)
-        and not isinstance(limit, bool)
-        and 0 < limit <= _MAX_LINES
-    )
-    if small and not any(
-        _CREDENTIAL_STORE.search(spelling) for spelling in (given, opened or "")
-    ):
-        return None
-    vibe_home = get_vibe_home()
-    placed = (
-        path if path.startswith("/") or _DRIVE.match(path) else f"{_SOMEWHERE}/{path}"
-    )
-    if _read_covers(given, placed, sensitive_patterns, vibe_home):
-        return _dump_phrase(path)
-    if opened is not None and _read_covers(
-        opened, str(resolved), sensitive_patterns, vibe_home
-    ):
-        return _dump_phrase(f"{path} ({resolved})")
-    return None
-
-
-def _read_covers(
-    spelling: str, placed: str, patterns: Sequence[str], vibe_home: PurePath
-) -> bool:
-    """Whether a file read names a secret file: ``spelling`` with ``/``
-    separators, ``placed`` as the sensitive patterns match it.
-    """
-    return bool(
-        _SECRET_FILE.search(spelling)
-        or _CREDENTIAL_STORE.search(spelling)
-        or _in_vibe_secrets(spelling, vibe_home)
-        or matches_sensitive_pattern(placed, _patterns_for(placed, patterns))
-    )
-
 
 _POWERSHELL_HOME = re.compile(
     r"\$\{env:(?:HOME|USERPROFILE)\}|\$env:(?:HOME|USERPROFILE)\b|\$HOME\b",
@@ -568,47 +311,65 @@ _POWERSHELL_VIBE_HOME = re.compile(
     r"\$\{env:VIBE_HOME\}|\$env:VIBE_HOME\b", re.IGNORECASE
 )
 _POWERSHELL_WORDS = re.compile(r"[\s'\"`;|(),]+")
-_POWERSHELL_REMOTE_PRINTS = frozenset({"-v", "--verbose", "get-url", "show"})
-_POWERSHELL_GIT_VALUES = frozenset({
-    "-c",
-    "-C",
-    "--git-dir",
-    "--work-tree",
-    "--namespace",
-})
-# Options of a ``git config`` that reads or writes one named key.
-_POWERSHELL_CONFIG_FLAGS = frozenset({
-    "--get",
-    "--get-all",
-    "--global",
-    "--local",
-    "--system",
-    "--worktree",
-    "--bool",
-    "--int",
-    "--path",
-})
-_POWERSHELL_CONFIG_VALUES = frozenset({"--file", "-f", "--type", "--blob"})
-_POWERSHELL_CONFIG_WRITES = frozenset({
-    "--unset",
-    "--unset-all",
-    "--add",
-    "--replace-all",
-})
-_POWERSHELL_CONFIG_SUBCOMMANDS = frozenset({
-    "get",
-    "list",
-    "set",
-    "unset",
-    "rename-section",
-    "remove-section",
-    "edit",
-})
 _KEY_AND_VALUE = 2
 _REMOTE_KEY_NAME = re.compile(r"remote\.|url\.|insteadof|pushurl", re.IGNORECASE)
 _SECRET_KEY_NAME = re.compile(
     r"credential|password|token|http\..*extraheader", re.IGNORECASE
 )
+
+
+def shell_secret_dump(
+    command: str,
+    *,
+    cwd: Path | None,
+    home: Path | None = None,
+    sensitive_patterns: Sequence[str] = (),
+) -> str | None:
+    """What ``command`` prints or changes that often holds secrets, as a phrase
+    for the user; ``None`` when it mentions no covered file or only in the
+    closed-world shapes, and prints no git credentials.
+    """
+    home = home or Path.home()
+    sensitive = _Sensitive(tuple(sensitive_patterns), cwd, home, get_vibe_home())
+    if not _skips_the_scan(command, sensitive, cwd=cwd):
+        found = _line_mention(command, sensitive)
+        if found is not None:
+            return _phrase(command, found, sensitive, cwd=cwd, home=home)
+    return _git_print(command, cwd, home)
+
+
+def file_read_secret_dump(
+    path: str,
+    *,
+    limit: object,
+    resolved: Path | None,
+    sensitive_patterns: Sequence[str] = (),
+) -> str | None:
+    """What a file read of ``path`` returns whole that often holds secrets."""
+    given, opened = path.replace("\\", "/"), (resolved.as_posix() if resolved else None)
+    if (
+        isinstance(limit, int)
+        and not isinstance(limit, bool)
+        and 0 < limit <= _MAX_LINES
+        and not any(_CREDENTIAL_STORE.search(s) for s in (given, opened or ""))
+    ):
+        return None
+    vibe_home = get_vibe_home()
+    placed = (
+        path if path.startswith("/") or _DRIVE.match(path) else f"{_SOMEWHERE}/{path}"
+    )
+    for spelling, full, label in (
+        (given, placed, path),
+        *([(opened, str(resolved), f"{path} ({resolved})")] if opened else []),
+    ):
+        if (
+            _SECRET_FILE.search(spelling)
+            or _CREDENTIAL_STORE.search(spelling)
+            or _in_vibe_secrets(spelling, vibe_home)
+            or matches_sensitive_pattern(full, _patterns_for(full, sensitive_patterns))
+        ):
+            return _dump_phrase(label, read=True)
+    return None
 
 
 def powershell_secret_dump(
@@ -618,111 +379,91 @@ def powershell_secret_dump(
     home: Path | None = None,
     sensitive_patterns: Sequence[str] = (),
 ) -> str | None:
-    """What a PowerShell ``command`` may print whole that often holds secrets,
-    as the POSIX reader phrases it; ``None`` when it names none of it.
-
-    PowerShell is not parsed, so this fails closed: any word naming a file the
-    POSIX reader covers counts, even in a filtered read (``Select-String KEY
-    .env``), and so does any git print of the whole config or of remote URLs,
-    whose repository is not placed.
-    """
-    home = home or Path.home()
-    sensitive = _Sensitive(tuple(sensitive_patterns), cwd, home, get_vibe_home())
-    text = _POWERSHELL_VIBE_HOME.sub("$VIBE_HOME", command)
-    text = _POWERSHELL_HOME.sub("~", text).replace("\\", "/")
-    words = [word for word in _POWERSHELL_WORDS.split(text) if word]
-    for word in words:
-        if (
-            _SECRET_FILE.search(word)
-            or _CREDENTIAL_STORE.search(word)
-            or sensitive.covers(word)
-        ):
-            return _dump_phrase(word)
-    return _powershell_git_print(words)
-
-
-def _powershell_git_print(words: list[str]) -> str | None:
-    """What a git command on a PowerShell line prints whole. Not parsed, a
-    ``git config`` holds unless it reads one plain named key or writes one.
-    """
-    for index, word in enumerate(words):
-        if word.lower().rsplit("/", 1)[-1] not in {"git", "git.exe"}:
+    """What a PowerShell ``command`` may print whole that often holds secrets."""
+    sensitive = _Sensitive(
+        tuple(sensitive_patterns), cwd, home or Path.home(), get_vibe_home()
+    )
+    text = _POWERSHELL_HOME.sub(
+        "~", _POWERSHELL_VIBE_HOME.sub("$VIBE_HOME", command)
+    ).replace("\\", "/")
+    words = [w for w in _POWERSHELL_WORDS.split(text) if w]
+    for w in words:
+        if _SECRET_FILE.search(w) or _CREDENTIAL_STORE.search(w) or sensitive.covers(w):
+            return _dump_phrase(w)
+    for idx, w in enumerate(words):
+        if _command_name(w) != "git":
             continue
-        subcommand, arguments = _powershell_git_subcommand(words[index + 1 :])
-        if subcommand == "config":
-            return _powershell_config_print(arguments)
-        rest = {argument.lower() for argument in arguments}
-        if (subcommand == "remote" and _POWERSHELL_REMOTE_PRINTS & rest) or (
-            subcommand == "ls-remote" and "--get-url" in rest
-        ):
-            return "a git remote URL with the credentials in it"
+        vals, sub, args = iter(words[idx + 1 :]), None, []
+        for tok in vals:
+            if tok in "-c -C --attr-source --git-dir --work-tree --namespace".split():
+                next(vals, None)
+            elif not tok.startswith("-"):
+                sub, args = tok.lower(), list(vals)
+                break
+        if sub == "config":
+            return _powershell_config_print(args)
+        rest = {a.lower() for a in args}
+        if (
+            sub == "remote" and bool(rest & set("-v --verbose get-url show".split()))
+        ) or (sub == "ls-remote" and "--get-url" in rest):
+            return "prints a git remote URL with the credentials in it"
     return None
 
 
-def _powershell_git_subcommand(words: list[str]) -> tuple[str | None, list[str]]:
-    values = iter(words)
-    for word in values:
-        if word in _POWERSHELL_GIT_VALUES:
-            next(values, None)
-        elif not word.startswith("-"):
-            return word.lower(), list(values)
-    return None, []
-
-
 def _powershell_config_print(arguments: list[str]) -> str | None:
-    whole = "all of your git config, which often holds API keys"
-    operands: list[str] = []
-    writes = False
-    values = iter(arguments)
+    whole = "prints all of your git config, which often holds API keys"
+    subcmds = "get list set unset rename-section remove-section edit".split()
+    flags = "--get --get-all --global --local --system --worktree --bool --int --path".split()
+    operands, writes, values = [], False, iter(arguments)
     for word in values:
-        option = word.lower().partition("=")[0]
-        if word.lower() in _POWERSHELL_CONFIG_SUBCOMMANDS and not operands:
-            if word.lower() == "list":
+        low, opt = word.lower(), word.lower().partition("=")[0]
+        if low in subcmds and not operands:
+            if low == "list":
                 return whole
-            writes = writes or word.lower() != "get"
-        elif option in _POWERSHELL_CONFIG_VALUES:
+            writes = writes or low != "get"
+        elif opt in "--file -f --type --blob".split():
             if "=" not in word:
                 next(values, None)
-        elif option in _POWERSHELL_CONFIG_WRITES:
+        elif opt in "--unset --unset-all --add --replace-all".split():
             writes = True
         elif word.startswith("-"):
-            if option not in _POWERSHELL_CONFIG_FLAGS:
+            if opt not in flags:
                 return whole
         else:
             operands.append(word)
-    # ``git config <key> <value>`` sets a key.
     if writes or len(operands) == _KEY_AND_VALUE:
         return None if operands else whole
     if len(operands) != 1:
         return whole
     if _REMOTE_KEY_NAME.search(operands[0]):
-        return "a git remote URL with the credentials in it"
+        return "prints a git remote URL with the credentials in it"
     return whole if _SECRET_KEY_NAME.search(operands[0]) else None
 
 
-def _dump_phrase(file: str) -> str:
-    if _CREDENTIAL_STORE.search(file.replace("\\", "/")):
-        return f"lines of {file}, each of which is a credential"
-    return f"all of {file}, which often holds API keys"
+def _dump_phrase(file: str, *, write: bool = False, read: bool = False) -> str:
+    cred = bool(_CREDENTIAL_STORE.search(file.replace("\\", "/")))
+    if write:
+        return f"changes {file}, which {'holds credentials' if cred else 'often holds API keys'}"
+    verb = "reads" if read else "prints"
+    return (
+        f"{verb} lines of {file}, each of which is a credential"
+        if cred
+        else f"{verb} all of {file}, which often holds API keys"
+    )
 
 
 def _patterns_for(path: str, patterns: Sequence[str]) -> list[str]:
-    """The patterns that cover ``path``: a template such as ``.env.example``
-    holds no secrets, so only a pattern naming its kind of template covers it.
-    """
-    template = _TEMPLATE_SUFFIX.search(path.rstrip("/"))
-    if template is None:
+    if (template := _TEMPLATE_SUFFIX.search(path.rstrip("/"))) is None:
         return list(patterns)
-    suffix = template.group().lower()
-    return [pattern for pattern in patterns if pattern.lower().endswith(suffix)]
+    return [p for p in patterns if p.lower().endswith(template.group().lower())]
 
 
 def _in_vibe_secrets(path: str, vibe_home: PurePath) -> bool:
-    """Whether ``path`` is Vibe's prompt history or under its logs."""
-    path = path.replace("\\", "/")
-    root = vibe_home.as_posix().replace("\\", "/").rstrip("/")
+    path, root = (
+        path.replace("\\", "/"),
+        vibe_home.as_posix().replace("\\", "/").rstrip("/"),
+    )
     if _DRIVE.match(path):
-        # Windows paths compare case-insensitively.
         path, root = path.casefold(), root.casefold()
     elif not path.startswith("/"):
         return False
@@ -733,908 +474,1519 @@ def _in_vibe_secrets(path: str, vibe_home: PurePath) -> bool:
 
 
 class _Sensitive(NamedTuple):
-    """The user's further secret files, where a relative name lands, and
-    Vibe's home.
-    """
-
     patterns: tuple[str, ...]
     cwd: Path | None
     home: Path
     vibe_home: PurePath
 
     def covers(self, word: str) -> bool:
-        path = _VIBE_HOME_PREFIX.sub(lambda _: self.vibe_home.as_posix(), word, count=1)
-        path = _HOME_PREFIX.sub(lambda _: str(self.home), path, count=1)
+        path = _HOME_PREFIX.sub(
+            lambda _: str(self.home),
+            _VIBE_HOME_PREFIX.sub(lambda _: self.vibe_home.as_posix(), word, count=1),
+            count=1,
+        )
         if not path.startswith("/") and not _DRIVE.match(path):
             path = f"{self.cwd or _SOMEWHERE}/{path}"
         if _in_vibe_secrets(path, self.vibe_home):
             return True
-        patterns = _patterns_for(path, self.patterns)
-        return bool(patterns) and matches_sensitive_pattern(path, patterns)
+        pats = _patterns_for(path, self.patterns)
+        return bool(pats) and matches_sensitive_pattern(path, pats)
 
     def glob_covers(self, segment: str) -> bool:
         return any(
-            _segment_matches(segment, _GLOB_FILLER.sub("x", pattern.rsplit("/", 1)[-1]))
-            for pattern in self.patterns
+            _segment_matches(segment, _GLOB_FILLER.sub("x", p.rsplit("/", 1)[-1]))
+            for p in self.patterns
         )
 
 
-class _Found(NamedTuple):
-    file: str | None = None
-    lists_git_config: bool = False
-    remote_directories: tuple[str | None, ...] = ()
-    """Where each command printing remote URLs may run, relative to the
-    line's; ``None`` where the line moves it somewhere unknown.
-    """
+def _phrase(
+    command: str, found: str, sensitive: _Sensitive, *, cwd: Path | None, home: Path
+) -> str:
+    git_print = _git_print(command, cwd, home)
+    root = bash_parser().parse(command.encode("utf-8")).root_node
+    if root.has_error:
+        return _dump_phrase(found)
+    nodes = walk(root)
+    if not (spans := _write_only_spans(nodes, sensitive, cwd=cwd)):
+        return _dump_phrase(found)
+    masked = bytearray(command.encode("utf-8"))
+    for start, end, repl in spans:
+        masked[start:end] = repl.ljust(end - start, b" ")
+    masked_text = masked.decode("utf-8", errors="replace")
+    if not _skips_the_scan(masked_text, sensitive, cwd=cwd) and (
+        remaining := _line_mention(masked_text, sensitive)
+    ):
+        return _dump_phrase(remaining)
+    return git_print if git_print is not None else _dump_phrase(found, write=True)
 
 
-def _scan(command: str, sensitive: _Sensitive, *, reveals: bool = False) -> _Found:
-    """``reveals`` says the line around this code traces or prints the
-    environment, so a file it sources shows.
-    """
+def _write_only_spans(
+    nodes: list[Node], sensitive: _Sensitive, *, cwd: Path | None
+) -> list[tuple[int, int, bytes]]:
+    spans: list[tuple[int, int, bytes]] = []
+    for node in nodes:
+        if node.type == "file_redirect":
+            ops = {c.type for c in node.children if not c.is_named}
+            target = redirect_target(node) if ops and ops <= _WRITE_OPERATORS else None
+            if (
+                target is not None
+                and (text := _word(target)) is not None
+                and target.end_byte > node.start_byte
+                and _target_is_covered(nodes, node.start_byte, text, sensitive, cwd=cwd)
+            ):
+                spans.append((node.start_byte, target.end_byte, b""))
+        elif (
+            node.type == "command"
+            and (words := program_words(node))
+            and words[0] in _WRITE_ONLY
+        ):
+            covered, uncovered = [], False
+            for arg in command_arguments(node):
+                if (text := _word(arg)) is None or text.startswith("-"):
+                    continue
+                if arg.end_byte > arg.start_byte and _target_is_covered(
+                    nodes, node.start_byte, text, sensitive, cwd=cwd
+                ):
+                    covered.append((arg.start_byte, arg.end_byte, b""))
+                else:
+                    uncovered = True
+            if (
+                covered
+                and not uncovered
+                and words[0] != "tee"
+                and not _read_targets(node)
+                and node.end_byte - node.start_byte >= len(_MASK_COMMAND)
+            ):
+                spans.append((node.start_byte, node.end_byte, _MASK_COMMAND))
+            else:
+                spans.extend(covered)
+    return spans
+
+
+def _target_is_covered(
+    nodes: list[Node],
+    before: int,
+    text: str,
+    sensitive: _Sensitive,
+    *,
+    cwd: Path | None,
+) -> bool:
+    if _names_secret(text, sensitive):
+        return True
+    if text.startswith(("/", "~", "$")):
+        return False
+    cur, envs = (
+        (cwd.as_posix() if cwd is not None else "."),
+        {"VIBE_HOME": "$VIBE_HOME"},
+    )
+    for n in nodes:
+        if n.start_byte >= before:
+            break
+        if n.type == "command" and n.end_byte <= before and (t := _cd_move(n, envs)):
+            cur = posixpath.normpath(_join(cur, t))
+    return _names_secret(posixpath.normpath(_join(cur, text)), sensitive)
+
+
+_MAX_CODE_DEPTH = 4
+
+
+def _line_mention(
+    command: str,
+    sensitive: _Sensitive,
+    *,
+    unknown_dir: bool = False,
+    depth: int = 0,
+    seen: frozenset[str] = frozenset(),
+) -> str | None:
     source = command.encode("utf-8")
     root = bash_parser().parse(source).root_node
-    if root.has_error:
-        return _Found(file=_mention(command, line=command, sensitive=sensitive))
-    nodes = walk(root)
-    paths = _path_variables(nodes)
-    line = _Line(
-        source,
-        sensitive,
-        reveals=reveals or _reveals_environment(root),
-        variables={name: path.value for name, path in paths.items()},
-        root=root,
+    nodes = [] if root.has_error else walk(root)
+    moved, moved_unknown = _moved_words(nodes, sensitive, unknown_dir=unknown_dir)
+    braces = None if root.has_error else _brace_text(source, root, nodes)
+    explicit = next(
+        (p for cid, ps in moved.items() for n, p in ps if n.id != cid), None
     )
-    for node in nodes:
-        line.visit(node)
-    for path in paths.values():
-        if all(line.blanked(use) for use in path.uses):
-            line.blank(path.assignment)
-    if line.remote_directories and any(
-        node.type == "variable_assignment"
-        and (name := node.child_by_field_name("name")) is not None
-        and _GIT_PLACE.fullmatch(node_text(name))
-        for node in nodes
-    ):
-        line.remote_directories.append(None)
-    return _Found(
-        file=_mention(
-            line.remaining(),
+    implicit = next(
+        (p for cid, ps in moved.items() for n, p in ps if n.id == cid), None
+    )
+    if found := (
+        explicit
+        or _mention(
+            command,
             line=command,
             sensitive=sensitive,
-            braces=line.brace_text(nodes),
+            braces=braces,
+            unknown_dir=moved_unknown,
         )
-        or line.glob(nodes)
-        or line.moved_mention(nodes),
-        lists_git_config=line.lists_git_config,
-        remote_directories=tuple(line.remote_directories),
-    )
-
-
-class _Line:
-    """A command line, with the spans whose mentions are known to be harmless
-    blanked out.
-    """
-
-    def __init__(
-        self,
-        source: bytes,
-        sensitive: _Sensitive,
-        *,
-        reveals: bool,
-        variables: dict[str, str],
-        root: Node,
-    ) -> None:
-        self._source = source
-        self._sensitive = sensitive
-        self._reveals = reveals
-        self._variables = {**variables, "VIBE_HOME": "$VIBE_HOME"}
-        self._root = root
-        self._moves: list[tuple[int, str]] = []
-        self._blanked = bytearray(source)
-        self.lists_git_config = False
-        self.remote_directories: list[str | None] = []
-        self._directories: list[str | None] = ["."]
-        self._heredocs_may_be_text = _heredocs_may_be_text(root)
-
-    def remaining(self) -> str:
-        return self._blanked.decode("utf-8", errors="replace")
-
-    def moved_mention(self, nodes: list[Node]) -> str | None:
-        """The secret file a relative word left names from a directory the
-        line moved to before it, as the path it reaches there. Only a reader's
-        file operands count: its script or pattern names no file.
-        """
-        for node in nodes:
-            if node.type != "command" or shell_move(node) is not None:
-                continue
-            arguments = command_arguments(node) if _reads(node) else []
-            scripts = _script_positions(node, arguments)
-            words = list(enumerate([*arguments, *_read_targets(node)]))
-            for index, word in reversed(words):
-                if index in scripts:
-                    continue
-                text = None if self.blanked(word) else _word(word, self._variables)
-                if text is None or text.startswith(("/", "~", "$", "-")):
-                    continue
-                directory = next(
-                    (
-                        directory
-                        for end, directory in reversed(self._moves)
-                        if end <= node.start_byte
-                    ),
-                    None,
-                )
-                path = (
-                    None
-                    if directory is None
-                    else posixpath.normpath(_join(directory, text))
-                )
-                if path is not None and self._names_secret(path):
-                    return path
-        return None
-
-    def _names_secret(self, path: str) -> bool:
-        return self._sensitive.covers(path) or any(
-            pattern.search(form)
-            for form in _forms(path)
-            for pattern in (_SECRET_FILE, _CREDENTIAL_STORE)
-        )
-
-    def brace_text(self, nodes: list[Node]) -> str:
-        """The line left, without the spans no shell brace-expands."""
-        text = bytearray(self._blanked)
-        for command in nodes:
-            if command.type != "command":
-                continue
-            for node in self._braces_data(command):
-                text[node.start_byte : node.end_byte] = b" " * (
-                    node.end_byte - node.start_byte
-                )
-        return text.decode("utf-8", errors="replace")
-
-    def blanked(self, node: Node) -> bool:
-        return not self._blanked[node.start_byte : node.end_byte].strip()
-
-    def glob(self, nodes: list[Node]) -> str | None:
-        """The first word left that the shell may glob into a secret file."""
-        for node in nodes:
-            if node.type not in {"word", "concatenation"}:
-                continue
-            text = self._blanked[node.start_byte : node.end_byte].decode(
-                "utf-8", errors="replace"
-            )
-            if not (GLOB & set(text) and text.strip()):
-                continue
-            last = re.sub(r"['\"]", "", text).rstrip("/").rsplit("/", 1)[-1]
-            if _glob_reaches_secret(text) or self._sensitive.glob_covers(last):
-                return text
-        return None
-
-    def visit(self, node: Node) -> None:
-        match node.type:
-            case "test_command":
-                for child in node.named_children:
-                    self.blank(child)
-            case "command":
-                self._visit_command(node)
-                self._blank_text_heredocs(node)
-            case "file_redirect" if _only_writes(node):
-                target = redirect_target(node)
-                if target is not None:
-                    self.blank(target)
-
-    def _visit_command(self, command: Node) -> None:  # noqa: PLR0911 - one exit per kind of command
-        program = _program(command)
-        arguments = command_arguments(command)
-        unplaced = _unplaced_git(command, arguments)
-        if unplaced is not None:
-            self._visit_git(unplaced, placed=False)
-            return
-        move = shell_move(command)
-        if move is not None:
-            self._move(command, *move)
-        self._blank_env_files(arguments)
-        words = [_word(argument, self._variables) for argument in arguments]
-        if program is None or _assigns(command):
-            return
-        if program in SHELLS:
-            self._visit_shell(command, arguments)
-            return
-        if program == "eval":
-            self._blank_code(arguments, [_literal(word) for word in arguments])
-            return
-        if program in _SOURCES and not self._may_show(command.end_byte):
-            for argument in arguments:
-                if not _names_a_credential_store(node_text(argument)):
-                    self.blank(argument)
-            return
-        if None in words:
-            return
-        tokens = [word for word in words if word is not None]
-        if program == "git":
-            self._visit_git(tokens, placed=True)
-            for index in _git_message_words(tokens):
-                self.blank(arguments[index])
-        if not self._prints_only_selected(command, program, tokens):
-            return
-        if program in _COPIES and self._read_later(command, tokens):
-            return
-        naming = program in _NAMING
-        for node in [*arguments, *_read_targets(command)]:
-            if naming or not _names_a_credential_store(node_text(node)):
-                self.blank(node)
-
-    def _may_show(self, after: int) -> bool:
-        """Whether the line may print a value a file loaded at ``after`` sets:
-        it traces or prints the environment, or later expands a variable, runs
-        inline code, or runs a command that lists variables.
-        """
-        return self._reveals or _shows_variables(self._root, after)
-
-    def _blank_text_heredocs(self, command: Node) -> None:
-        """Clear a quoted heredoc's body that ``cat`` prints to the terminal or
-        drops: it is literal text. A body written to a file may be run later.
-        """
-        bodies = _plain_heredocs(command)
-        if not (bodies and self._heredocs_may_be_text) or (
-            _program(command) != "cat"
-            or self._operands(command)
-            or _piped_or_substituted(command)
-            or self._sends_elsewhere(command)
-        ):
-            return
-        targets = [redirect_target(redirect) for redirect in _write_redirects(command)]
-        if all(
-            target is not None and _word(target, self._variables) == "/dev/null"
-            for target in targets
-        ):
-            for body in bodies:
-                self.blank(body)
-
-    def _sends_elsewhere(self, command: Node) -> bool:
-        """Whether ``command``'s output goes to a file through a statement
-        around it.
-        """
-        return _enclosing_write(command)
-
-    def _operands(self, command: Node) -> list[str | None]:
-        words = [_word(word, self._variables) for word in command_arguments(command)]
-        return [word for word in words if word is None or not word.startswith("-")]
-
-    def _braces_data(self, command: Node) -> list[Node]:
-        """The spans of ``command`` whose brace words no shell expands: the
-        single-quoted arguments of a data program, a quoted heredoc ``cat``
-        writes to a file nothing on the line names again, or Python code that
-        calls no shell. Nothing the shell may run counts.
-        """
-        program = _program(command)
-        if _piped_or_substituted(command):
-            return []
-        if program in _BRACE_DATA_PROGRAMS:
-            return [
-                node
-                for argument in command_arguments(command)
-                for node in [argument, *argument.named_children]
-                if node.type == "raw_string"
-            ]
-        if program in _PYTHONS:
-            if self._operands(command) not in ([], ["-"]):
-                return []
-            return [
-                body
-                for body in _plain_heredocs(command) or []
-                if not _PYTHON_RUNS_SHELL.search(node_text(body))
-            ]
-        return self._cat_data(command) if program == "cat" else []
-
-    def _cat_data(self, command: Node) -> list[Node]:
-        """The quoted heredocs ``cat`` writes to files nothing later names."""
-        bodies = _plain_heredocs(command) or []
-        if (
-            not self._heredocs_may_be_text
-            or self._operands(command)
-            or self._sends_elsewhere(command)
-        ):
-            return []
-        end = max((body.end_byte for body in bodies), default=command.end_byte)
-        for redirect in _write_redirects(command):
-            target = redirect_target(redirect)
-            text = None if target is None else _word(target, self._variables)
-            if text is None or self._named_later(end, text):
-                return []
-        return bodies
-
-    def _read_later(self, command: Node, tokens: list[str]) -> bool:
-        """Whether a later command on the line names where a copy lands."""
-        destination = _copy_destination(tokens)
-        return destination is None or self._named_later(command.end_byte, destination)
-
-    def _named_later(self, start: int, destination: str) -> bool:
-        """Whether the line after ``start`` moves, or names ``destination``."""
-        landed = posixpath.normpath(destination)
-        if any(
-            node.type == "command"
-            and node.start_byte >= start
-            and shell_move(node) is not None
-            for node in walk(self._root)
-        ):
-            return True
-        statement = self._source[start:].decode("utf-8", errors="replace")
-        return any(
-            word and _may_name(word, landed)
-            for form in _forms(statement)
-            for word in _PATH_SPLIT.split(form)
-        )
-
-    def _blank_env_files(self, arguments: list[Node]) -> None:
-        """Blank the files ``--env-file`` hands a program: it loads them
-        without printing them.
-        """
-        words = [_word(argument) for argument in arguments]
-        for index, word in enumerate(words):
-            if word in _ENV_FILE_OPTIONS and index + 1 < len(arguments):
-                value = arguments[index + 1]
-            elif word is not None and word.partition("=")[0] in _ENV_FILE_OPTIONS:
-                value = arguments[index]
-            else:
-                continue
-            if not _names_a_credential_store(node_text(value)) and not self._may_show(
-                value.end_byte
-            ):
-                self.blank(value)
-
-    def _prints_only_selected(
-        self, command: Node, program: str, tokens: list[str]
-    ) -> bool:
-        if program == "cat":
-            return all(
-                token in {"-n", "--"} for token in tokens if token[:1] == "-"
-            ) and (_feeds_a_filter(command))
-        use = _use(program, tokens)
-        if use is None:
-            return False
-        kind, _ = use
-        return (
-            kind == "selects"
-            or not _output_consumed(command)
-            or _feeds_only_filters(command)
-            or (kind == "names" and _names_stay_names(command))
-        )
-
-    def _visit_shell(self, command: Node, arguments: list[Node]) -> None:
-        """Read literal shell code as a line of its own. A shell that first
-        runs a startup file may print anything or move anywhere before it, so
-        its code is still read for git prints but never cleared.
-        """
-        run = shell_run(arguments)
-        if run.script is not None:
-            return
-        startup = run.runs_startup_file
-        if run.code is not None:
-            self._blank_code([run.code], [_literal(run.code)], startup=startup)
-            return
-        for heredoc in stdin_heredocs(command):
-            body = heredoc_body(heredoc)
-            if body is not None and literal_heredoc(heredoc):
-                self._blank_code([body], [node_text(body)], startup=startup)
-
-    def _blank_code(
-        self, nodes: list[Node], codes: list[str | None], *, startup: bool = False
-    ) -> None:
-        if None in codes:
-            return
-        found = _scan(
-            " ".join(code for code in codes if code is not None),
-            self._sensitive,
-            reveals=self._reveals,
-        )
-        self.lists_git_config = self.lists_git_config or found.lists_git_config
-        self.remote_directories.extend(
-            None if startup else directory for directory in found.remote_directories
-        )
-        if found.file is None and not startup:
-            for node in nodes:
-                self.blank(node)
-
-    def _move(self, command: Node, program: str, arguments: list[Node]) -> None:
-        """Follow a ``cd``: a remote print after it may run in any directory
-        the line has been in, and a relative name after it names a file there.
-        """
-        targets = [word for word in arguments if (_word(word) or "")[:1] != "-"]
-        target = _word(targets[0]) if len(targets) == 1 else None
-        if program in {"cd", "pushd"}:
-            previous = self._directories[-1]
-            self._directories.append(
-                None if target is None or previous is None else _join(previous, target)
-            )
-        place = _word(targets[0], self._variables) if len(targets) == 1 else None
-        if program != "popd" and place is not None and place != "-":
-            base = self._moves[-1][1] if self._moves else "."
-            self._moves.append((
-                command.end_byte,
-                posixpath.normpath(_join(base, place)),
-            ))
-
-    def _visit_git(self, tokens: list[str], *, placed: bool) -> None:
-        directory, rest = _git_subcommand(tokens)
-        if not rest:
-            return
-        subcommand, arguments = rest[0], rest[1:]
-        prints_remote = False
-        if subcommand == "config":
-            read = _config_read(arguments)
-            if read is None:
-                return
-            kind, names = read
-            if kind == "list" or (
-                kind == "regexp" and not all(map(_selects_lines, names))
-            ):
-                self.lists_git_config = True
-                return
-            prints_remote = any(
-                _UNKNOWN in name
-                or (
-                    _REMOTE_KEY.fullmatch(name)
-                    if kind == "get"
-                    else _reaches_remote(name)
-                )
-                for name in names
-            )
-        elif subcommand == "remote":
-            prints_remote = arguments[:1] != [] and arguments[0] not in _REMOTE_WRITES
-            prints_remote = prints_remote and bool(_REMOTE_PRINTS & set(arguments))
-        elif subcommand == "ls-remote":
-            prints_remote = bool({"--get-url", _UNKNOWN} & set(arguments))
-        if not prints_remote:
-            return
-        if directory is None or not placed or _reads_other_config(arguments):
-            self.remote_directories.append(None)
-            return
-        self.remote_directories.extend(
-            None if base is None else _join(base, directory)
-            for base in self._directories
-        )
-
-    def blank(self, node: Node) -> None:
-        start, end = node.start_byte, node.end_byte
-        self._blanked[start:end] = b" " * (end - start)
-        for inner in walk(node):
-            if inner.type in _SUBSTITUTIONS:
-                self._blanked[inner.start_byte : inner.end_byte] = self._source[
-                    inner.start_byte : inner.end_byte
-                ]
-
-
-def _use(program: str, tokens: list[str]) -> tuple[str, int] | None:
-    """How a command uses the files it is given: ``selects`` lines from them,
-    or ``names`` them; and how many file operands it has. ``None`` when it may
-    print one whole.
-    """
-    if program in _NAMING:
-        return _naming_use(program, tokens)
-    if program in _GREPS:
-        return _grep_use("rg" if program == "rg" else "grep", tokens)
-    uses = {
-        "git": _git_use,
-        "head": _head_use,
-        "jq": _jq_use,
-        "sed": _sed_use,
-        "tail": _head_use,
-        **dict.fromkeys(_COPIES, _copy_use),
-    }
-    use = uses.get(program)
-    return None if use is None else use(tokens)
-
-
-def _copy_use(tokens: list[str]) -> tuple[str, int] | None:
-    if any(
-        _to_terminal(token) or _to_terminal(token.partition("=")[2]) for token in tokens
+        or implicit
     ):
+        return found
+    words = (
+        [w for f in _forms(command) for w in f.split()]
+        if root.has_error
+        else [node_text(n) for n in nodes if n.type in {"word", "concatenation"}]
+    )
+    for w in words:
+        if GLOB & set(w):
+            last = re.sub(r"['\"]", "", w).rstrip("/").rsplit("/", 1)[-1]
+            if _glob_reaches_secret(w) or sensitive.glob_covers(last):
+                return w
+    if depth >= _MAX_CODE_DEPTH:
         return None
-    return "names", sum(not token.startswith("-") for token in tokens)
-
-
-def _to_terminal(path: str) -> bool:
-    """Whether a copy's target may be the terminal: a known stream, or a
-    pattern under ``/dev`` or ``/proc``.
-    """
-    if not path.startswith("/"):
-        return path == "-"
-    normal = posixpath.normpath("/" + path.lstrip("/"))
-    if _TERMINAL.fullmatch(normal):
-        return True
-    return (bool(GLOB & set(path)) or "{" in path) and normal.startswith(_SPECIAL_ROOTS)
-
-
-def _may_name(word: str, landed: str) -> bool:
-    """Whether a later word spells, or may glob into, a copy's destination."""
-    path = posixpath.normpath(word)
-    if path == landed or path.startswith(landed.rstrip("/") + "/"):
-        return True
-    if not GLOB & set(word):
-        return False
-    return fnmatch.fnmatchcase(landed, path) or fnmatch.fnmatchcase(
-        posixpath.basename(landed), posixpath.basename(path)
+    next_seen = seen | {command}
+    return next(
+        (
+            h
+            for c in _shell_code(nodes)
+            if c not in next_seen
+            and (
+                h := _line_mention(
+                    c,
+                    sensitive,
+                    unknown_dir=moved_unknown,
+                    depth=depth + 1,
+                    seen=next_seen,
+                )
+            )
+        ),
+        None,
     )
 
 
-def _copy_destination(tokens: list[str]) -> str | None:
-    values = iter(tokens)
-    operands: list[str] = []
-    for token in values:
-        name, has_value, value = token.partition("=")
-        if token in _TARGET_OPTIONS:
-            return next(values, None)
-        if has_value and name in _TARGET_OPTIONS:
-            return value
-        if not token.startswith("-") or token == "-":
-            operands.append(token)
-    return operands[-1] if len(operands) > 1 else None
-
-
-def _jq_use(tokens: list[str]) -> tuple[str, int] | None:
-    """A ``jq`` whose filter picks parts of its input; ``None`` for one that
-    may print it whole, or reads its filter or raw text from elsewhere.
-    """
-    operands = _jq_operands(tokens)
-    if not operands or not _jq_selects(operands[0]):
-        return None
-    return "selects", len(operands) - 1
-
-
-def _jq_operands(tokens: list[str]) -> list[str] | None:
-    """A ``jq``'s filter and files; ``None`` when an option may read its
-    filter or text from elsewhere, or take the operands as values.
-    """
-    operands: list[str] = []
-    values = iter(tokens)
-    for token in values:
-        if operands or not token.startswith("-") or token == "-":
-            operands.append(token)
-        elif token == "--":
-            operands.extend(values)
-        elif token in _JQ_VALUES:
-            for _ in range(_JQ_VALUES[token]):
-                next(values, None)
-        elif token in _JQ_LONG_FLAGS or token == "--null-input":
+def _brace_text(source: bytes, root: Node, nodes: list[Node]) -> str:
+    text = bytearray(source)
+    simple_line = all(n.type in ALLOWLIST_SHAPES for n in line_structure(root)) and all(
+        literal_heredoc(n) for n in nodes if n.type == "heredoc_redirect"
+    )
+    for cmd in nodes:
+        if cmd.type != "command" or _piped_or_substituted(cmd):
             continue
-        elif token[1:2] == "-" or not set(token[1:]) <= _JQ_FLAGS | {"n"}:
-            return None
-    return operands
+        prog, spans = _program(cmd), []
+        if prog in _BRACE_DATA_PROGRAMS:
+            args = command_arguments(cmd)
+            if prog == "gh":
+                spans = [
+                    args[i]
+                    for i in range(1, len(args))
+                    if args[i].type == "raw_string"
+                    and _word(args[i - 1]) in {"--jq", "-q", "--template", "-t"}
+                ]
+            else:
+                spans = [a for a in args if a.type == "raw_string"]
+        elif (
+            prog == "cat"
+            and simple_line
+            and not command_arguments(cmd)
+            and all(
+                _cat_heredoc_safe_other(n)
+                for n in nodes
+                if n.type == "command" and n.id != cmd.id
+            )
+        ):
+            spans = _plain_heredocs(cmd) or []
+        for s in spans:
+            text[s.start_byte : s.end_byte] = b" " * (s.end_byte - s.start_byte)
+    return text.decode("utf-8", errors="replace")
 
 
-def _jq_selects(
-    program: str, bound: frozenset[str] = frozenset(), *, after_pick: bool = False
-) -> bool:
-    """Whether a jq program is a pipeline of paths into the input, arrays of
-    such paths, formats and reducers, with at least one step that picks a
-    part: nothing in it can reach the whole input. ``<path> as $name`` binds a
-    picked part to a variable the later steps may print.
-    """
-    terms = _jq_split(program, "|")
-    kinds: list[bool | None] = []
-    for term in terms or [None]:
-        picked = after_pick or any(kinds)
-        binding = None if term is None else _JQ_BINDING.fullmatch(term.strip())
-        if binding is not None:
-            source, name = binding.groups()
-            fresh = name not in bound and not name.startswith("__")
-            kinds.append(False if fresh and _jq_step(source, bound, picked) else None)
-            bound |= {name}
-        else:
-            kinds.append(None if term is None else _jq_step(term, bound, picked))
-    return None not in kinds and any(kinds)
-
-
-def _jq_step(step: str, bound: frozenset[str], picked: bool) -> bool | None:
-    """A pipeline step: each of its ``,`` alternatives must be read alike."""
-    parts = _jq_split(step, ",")
-    kinds = [
-        None if parts is None else _jq_term(part.strip(), bound, picked)
-        for part in parts or []
-    ]
-    if not kinds or None in kinds:
-        return None
-    return all(kinds)
-
-
-def _jq_term(term: str, bound: frozenset[str], picked: bool) -> bool | None:
-    """Whether one step of a jq pipeline picks a part of its input (``True``)
-    or passes it on (``False``); ``None`` for a step that may print it whole.
-    """
-    default = _JQ_DEFAULT.fullmatch(term)
-    if default or re.fullmatch(_JQ_PATH, term):
-        return _JQ_PICKS.search(default[1] if default else term) is not None
-    if term in _JQ_FORMATS or _JQ_PASS_THROUGH.fullmatch(term):
+def _cat_heredoc_safe_other(command: Node) -> bool:
+    prog = _program(command)
+    if prog not in _CAT_HEREDOC_SAFE_OTHERS:
         return False
-    if term[:1] in {"$", '"'}:
-        return True if _jq_text_picks(term, bound, picked) else None
-    if term[:1] + term[-1:] == "{}":
-        return _jq_object(term[1:-1], bound)
-    if term[:1] + term[-1:] == "[]":
-        items = _jq_split(term[1:-1], ",")
-        selects = items and all(_jq_selects(item, bound) for item in items)
-        return True if selects else None
-    select = _JQ_SELECT.fullmatch(term)
-    picks = select is not None and all(
-        path is None or _JQ_PICKS.search(path) for path in select.groups()[:2]
-    )
-    return True if picks or term in _JQ_REDUCERS else None
-
-
-def _jq_text_picks(term: str, bound: frozenset[str], picked: bool) -> bool:
-    """Whether a string, or a variable, prints only text and picked parts: a
-    variable bound to one once an earlier step has picked a part of the
-    input, or a string inserting only such parts.
-    """
-    if term[:1] == "$":
-        return picked and term[1:] in bound
-    inserted = _jq_interpolations(term)
-    return inserted is not None and all(
-        _jq_selects(part, bound, after_pick=picked) for part in inserted
-    )
-
-
-def _jq_interpolations(text: str) -> list[str] | None:
-    """The expressions a jq string inserts with ``\\(...)``; ``None`` when
-    ``text`` is not one whole string.
-    """
-    inserted: list[str] = []
-    if _jq_string_end(text, 0, inserted) != len(text):
-        return None
-    return inserted
-
-
-def _jq_string_end(
-    text: str, start: int, inserted: list[str] | None = None
-) -> int | None:
-    """Where the jq string opening at ``start`` ends, past its insertions and
-    the strings in them; ``None`` when it does not close.
-    """
-    index = start + 1
-    while index < len(text):
-        char = text[index]
-        if char == '"':
-            return index + 1
-        if text.startswith("\\(", index):
-            depth, begin = 1, index + 2
-            index = begin
-            while depth:
-                if index >= len(text):
-                    return None
-                if text[index] == '"':
-                    end = _jq_string_end(text, index)
-                    if end is None:
-                        return None
-                    index = end
-                    continue
-                depth += {"(": 1, ")": -1}.get(text[index], 0)
-                index += 1
-            if inserted is not None:
-                inserted.append(text[begin : index - 1])
-            continue
-        index += 2 if char == "\\" else 1
-    return None
-
-
-def _jq_object(body: str, bound: frozenset[str]) -> bool | None:
-    """``{name, state}`` or ``{n: .name}``: each field picks a part."""
-    fields = _jq_split(body, ",")
-    if not fields or not all(field.strip() for field in fields):
-        return None
-    for field in fields:
-        key, colon, value = field.partition(":")
-        if not re.fullmatch(_JQ_IDENT, key.strip()):
-            return None
-        if colon and not _jq_selects(value.strip(), bound):
-            return None
+    if prog == "rg":
+        words = program_words(command)
+        return bool(words) and _passes(reads_only, words)
     return True
 
 
-def _jq_split(text: str, separator: str) -> list[str] | None:
-    """``text`` split at each top-level ``separator``; ``None`` when its
-    strings or brackets do not close.
-    """
-    parts: list[str] = []
-    closing: list[str] = []
-    start = index = 0
-    while index < len(text):
-        char = text[index]
-        if char == '"':
-            end = _jq_string_end(text, index)
-            if end is None:
-                return None
-            index = end
-            continue
-        if char in _JQ_BRACKETS:
-            closing.append(_JQ_BRACKETS[char])
-        elif char in _JQ_BRACKETS.values():
-            if not closing or closing.pop() != char:
-                return None
-        elif char == separator and not closing:
-            parts.append(text[start:index])
-            start = index + 1
-        index += 1
-    if closing:
-        return None
-    return [*parts, text[start:]]
-
-
-def _git_message_words(tokens: list[str]) -> list[int]:
-    """Where a ``git commit`` or ``git tag`` line gives its message, which is
-    text, not a file.
-    """
-    _, rest = _git_subcommand(tokens)
-    if rest[:1] == [] or rest[0] not in _GIT_MESSAGE_SUBCOMMANDS:
+def _git_token_tails(words: list[str]) -> list[list[str]]:
+    if not words:
         return []
-    start = len(tokens) - len(rest)
-    indexes: list[int] = []
-    for index in range(start + 1, len(tokens)):
-        token = tokens[index]
-        if _GIT_MESSAGE_NEXT.fullmatch(tokens[index - 1]):
-            indexes.append(index)
-        elif _GIT_MESSAGE_INLINE.fullmatch(token):
-            indexes.append(index)
-    return indexes
+    cmd = _command_name(words[0])
+    if cmd == "git":
+        return [words[1:]]
+    if cmd not in _WRAPPERS:
+        return []
+    return [
+        words[i + 1 :] for i in range(1, len(words)) if _command_name(words[i]) == "git"
+    ]
 
 
-def _naming_use(program: str, tokens: list[str]) -> tuple[str, int] | None:
-    reads = _READS_CONTENT.get(program)
-    if reads is not None and any(
-        reads.match(token) for token in tokens if token[:1] == "-"
+def _git_has_config_option(words: list[str]) -> bool:
+    for tokens in _git_token_tails(words):
+        values = iter(tokens)
+        for tok in values:
+            if not tok.startswith("-"):
+                break
+            name, has_val, _ = tok.partition("=")
+            if name in {"-c", "--config-env"} or (
+                tok.startswith("-c") and bool(tok[2:])
+            ):
+                return True
+            if name in _GIT_GLOBAL_VALUES and not has_val:
+                next(values, None)
+    return False
+
+
+def _raw_word(node: Node) -> str:
+    if (w := _word(node)) is not None:
+        return w
+    return _strip_outer_quotes(node_text(node))
+
+
+def _line_env_values(nodes: list[Node]) -> dict[str, list[str]]:
+    env_vals: dict[str, list[str]] = {}
+    for n in nodes:
+        if n.type == "variable_assignment":
+            name_n = n.child_by_field_name("name")
+            val_n = n.child_by_field_name("value")
+            if name_n is not None and val_n is not None:
+                env_vals.setdefault(node_text(name_n), []).append(_raw_word(val_n))
+        elif (
+            n.type == "command"
+            and (name_n := n.child_by_field_name("name")) is not None
+            and _command_name(_raw_word(name_n)) in _WRAPPERS
+        ):
+            for arg in command_arguments(n):
+                raw = _raw_word(arg)
+                if not raw.startswith("-") and "=" in raw:
+                    k, _, v = raw.partition("=")
+                    if k:
+                        env_vals.setdefault(k, []).append(v)
+    return env_vals
+
+
+def _strip_outer_quotes(text: str) -> str:
+    if text[1:] and text[0] == text[-1] and text[0] in "'\"":
+        return text[1:-1]
+    return text
+
+
+def _git_config_code(raw_words: list[str], env_vals: dict[str, list[str]]) -> list[str]:
+    code: list[str] = []
+    for tokens in _git_token_tails(raw_words):
+        values = iter(tokens)
+        for tok in values:
+            if not tok.startswith("-"):
+                break
+            name, has_val, val = tok.partition("=")
+            if name == "-c" or (tok.startswith("-c") and bool(tok[2:])):
+                entry = (
+                    tok[2:] if name != "-c" else (val if has_val else next(values, ""))
+                )
+                _, sep, rhs = entry.partition("=")
+                if sep and (body := rhs.lstrip("!").strip()):
+                    code.append(body)
+            elif name == "--config-env":
+                entry = val if has_val else next(values, "")
+                _, sep, var_name = entry.partition("=")
+                if sep:
+                    code.extend(
+                        body
+                        for rhs in env_vals.get(var_name, ())
+                        if (body := rhs.lstrip("!").strip())
+                    )
+            elif name in _GIT_GLOBAL_VALUES and not has_val:
+                next(values, None)
+    return code
+
+
+_ENV_LONG_VALUE_OPTS = ("--argv0", "--chdir", "--unset")
+_ENV_SHORT_VALUE_OPTS = frozenset("uCPa")
+
+
+def _format_env_split(val: str, rest: Sequence[str]) -> list[str]:
+    unescaped = re.sub(r"\\[_tfvrn]", " ", val)
+    unescaped = re.split(r"(?:^|\s)#|\\c", unescaped, maxsplit=1)[0]
+    joined = " ".join([unescaped, *(shlex.quote(t) for t in rest)]).strip()
+    return [f"env {joined}"] if joined else []
+
+
+def _env_split_commands(tokens: list[str]) -> list[str]:
+    j = 0
+    while j < len(tokens):
+        tok = tokens[j]
+        if tok == "--" or (not tok.startswith("-") and "=" not in tok):
+            break
+        if not tok.startswith("-"):
+            j += 1
+            continue
+        if tok.startswith("--"):
+            opt, has_val, val = tok.partition("=")
+            if opt != "--" and "--split-string".startswith(opt):
+                if not has_val:
+                    if j + 1 >= len(tokens):
+                        break
+                    val, j = tokens[j + 1], j + 1
+                return _format_env_split(val, tokens[j + 1 :])
+            if (
+                not has_val
+                and opt != "--"
+                and any(long.startswith(opt) for long in _ENV_LONG_VALUE_OPTS)
+            ):
+                j += 1
+        else:
+            for k, ch in enumerate(tok[1:]):
+                if ch == "S":
+                    if rest_ch := tok[k + 2 :]:
+                        return _format_env_split(rest_ch, tokens[j + 1 :])
+                    return (
+                        _format_env_split(tokens[j + 1], tokens[j + 2 :])
+                        if j + 1 < len(tokens)
+                        else []
+                    )
+                if ch in _ENV_SHORT_VALUE_OPTS:
+                    if not tok[k + 2 :]:
+                        j += 1
+                    break
+        j += 1
+    return []
+
+
+def _eval_and_env_split_code(raw_words: list[str]) -> list[str]:
+    if not raw_words:
+        return []
+    first = _command_name(raw_words[0])
+    if first != "eval" and first not in _WRAPPERS:
+        return []
+    out: list[str] = []
+    for i, w in enumerate(raw_words):
+        cmd = _command_name(w)
+        if cmd == "eval":
+            k = i + 1
+            while k < len(raw_words) and (
+                _command_name(raw_words[k]) == "eval" or raw_words[k] == "--"
+            ):
+                k += 1
+            if k < len(raw_words):
+                out.append(" ".join(raw_words[k:]))
+            break
+        if cmd == "env":
+            out.extend(_env_split_commands(raw_words[i + 1 :]))
+    return out
+
+
+def _shell_code(nodes: list[Node]) -> list[str]:
+    code: list[str] = []
+    env_vals = _line_env_values(nodes)
+    for cmd in nodes:
+        if cmd.type != "command":
+            continue
+        args = command_arguments(cmd)
+        if (name_node := cmd.child_by_field_name("name")) is not None:
+            raw_words = [_raw_word(w) for w in (name_node, *args)]
+            code.extend(_git_config_code(raw_words, env_vals))
+            code.extend(_eval_and_env_split_code(raw_words))
+        progs = {
+            posixpath.basename(t)
+            for w in (cmd.child_by_field_name("name"), *args)
+            if w is not None and (t := decoded_word(w) or node_text(w))
+        }
+        if not progs & _RUNS_CODE:
+            continue
+        code.extend(
+            t
+            for w in args
+            if w.type in {"string", "raw_string"} and (t := decoded_word(w)) is not None
+        )
+        code.extend(
+            node_text(b)
+            for h in stdin_heredocs(cmd)
+            if (b := heredoc_body(h)) is not None
+        )
+    return code
+
+
+def _cd_move(
+    command: Node, variables: dict[str, str], base: str | None = None
+) -> str | None:
+    move = shell_move(command)
+    if move is None:
+        name, args = command.child_by_field_name("name"), command_arguments(command)
+        if name is not None and _command_name(node_text(name)) == "env":
+            for i, arg in enumerate(args):
+                tok = _command_name(node_text(arg))
+                if tok in {"cd", "pushd", "popd"}:
+                    move = (tok, args[i + 1 :])
+                    break
+                if tok not in {"builtin", "command", "--", "-p"}:
+                    break
+    if move is None:
+        return None
+    program, args = move
+    if program == "cd" and not args:
+        return "~"
+    if program == "popd" or not args:
+        return ""
+    idx = 0
+    while idx < len(args):
+        tok = _word(args[idx], variables) or ""
+        if tok == "--":
+            idx += 1
+            break
+        if tok in {"-", "~-"} or not tok.startswith("-"):
+            break
+        idx += 1
+    targets = args[idx:]
+    if program in {"cd", "pushd"} and base and targets[1:] and not targets[2:]:
+        raw_old, raw_new = _word(targets[0], variables), _word(targets[1], variables)
+        if raw_old is not None and raw_new is not None:
+            old_s = (
+                raw_old if _DRIVE.match(raw_old) else re.sub(r"\\(.)", r"\1", raw_old)
+            )
+            new_s = (
+                raw_new if _DRIVE.match(raw_new) else re.sub(r"\\(.)", r"\1", raw_new)
+            )
+            if old_s and old_s in base:
+                return base.replace(old_s, new_s, 1)
+    target = (
+        None
+        if len(targets) != 1 or _has_unquoted_glob(targets[0])
+        else _word(targets[0], variables)
+    )
+    if target is None or target in {"-", "~-"} or target.startswith(("~-/", "+")):
+        return ""
+    return target if _DRIVE.match(target) else re.sub(r"\\(.)", r"\1", target)
+
+
+def _has_unquoted_glob(node: Node) -> bool:
+    return any(
+        n.type == "word" and bool(GLOB & set(re.sub(r"\\.", "", node_text(n))))
+        for n in walk(node)
+    )
+
+
+def _is_secret_directory(
+    directory: str, sensitive: _Sensitive, *, include_subdirs: bool = False
+) -> bool:
+    if not (raw := directory.replace("\\", "/").rstrip("/")):
+        return False
+    pattern = _SECRET_CD_SUBTREE if include_subdirs else _SECRET_DIRECTORY
+    cleaned = posixpath.normpath(raw)
+    if pattern.search(cleaned) or sensitive.covers(cleaned):
+        return True
+    vibe_str = sensitive.vibe_home.as_posix().replace("\\", "/").rstrip("/")
+    path = _HOME_PREFIX.sub(
+        lambda _: str(sensitive.home),
+        _VIBE_HOME_PREFIX.sub(lambda _: vibe_str, cleaned, count=1),
+        count=1,
+    )
+    if (
+        not path.startswith("/")
+        and not _DRIVE.match(path)
+        and sensitive.cwd is not None
+    ):
+        path = f"{sensitive.cwd.as_posix().rstrip('/')}/{path}"
+    normal = posixpath.normpath(path.replace("\\", "/"))
+    home_str = sensitive.home.as_posix().replace("\\", "/").rstrip("/")
+    rel = (
+        normal[len(home_str) + 1 :]
+        if home_str and normal.startswith(home_str + "/")
+        else normal
+    )
+    if pattern.search(rel) or sensitive.covers(normal):
+        return True
+    return (
+        normal.casefold() == vibe_str.casefold()
+        if _DRIVE.match(normal)
+        else normal == vibe_str
+    )
+
+
+def _direct_secret_dir(text: str, sensitive: _Sensitive) -> str | None:
+    if not (
+        cand := text
+        if not text.startswith("-")
+        else text.partition("=")[2]
+        if "=" in text
+        else text[1:].partition("C")[2]
+        if not text.startswith("--") and "C" in text[1:]
+        else ""
     ):
         return None
-    return "names", sum(not token.startswith("-") for token in tokens)
-
-
-def _git_use(tokens: list[str]) -> tuple[str, int] | None:
-    _, rest = _git_subcommand(tokens)
-    if rest[:1] == ["grep"]:
-        return _grep_use("grep", rest[1:])
-    read = _config_read(rest[1:]) if rest[:1] == ["config"] else None
-    selects = read is not None and (
-        read[0] == "get" or (read[0] == "regexp" and _selects_lines(read[1][0]))
+    cleaned = re.sub(r"\\(.)", r"\1", cand)
+    if _is_secret_directory(cleaned, sensitive):
+        return cleaned
+    return (
+        next((f for f in _forms(cleaned) if _is_secret_directory(f, sensitive)), None)
+        if "{" in cleaned
+        else None
     )
-    return ("selects", 0) if selects else None
+
+
+def _git_dir_option_indices(
+    arguments: list[Node], variables: dict[str, str]
+) -> set[int]:
+    if any(_word(a, variables) == "--no-index" for a in arguments):
+        return set()
+    skip, i = set(), 0
+    while i < len(arguments) and (
+        tok := _word(arguments[i], variables) or ""
+    ).startswith("-"):
+        name, has_val, _ = tok.partition("=")
+        if name in {"-C", "--git-dir"} or (tok.startswith("-C") and bool(tok[2:])):
+            skip.add(i)
+            if name in {"-C", "--git-dir"} and not has_val and i + 1 < len(arguments):
+                skip.add(i + 1)
+                i += 1
+        elif name in _GIT_GLOBAL_VALUES and not has_val:
+            i += 1
+        i += 1
+    return skip
+
+
+def _moved_words(
+    nodes: list[Node], sensitive: _Sensitive, *, unknown_dir: bool = False
+) -> tuple[dict[int, list[tuple[Node, str]]], bool]:
+    variables, found, current, sticky = ({"VIBE_HOME": "$VIBE_HOME"}, {}, None, None)
+    for command in nodes:
+        if command.type != "command":
+            continue
+        base = current or (
+            sensitive.cwd.as_posix() if sensitive.cwd is not None else None
+        )
+        if (target := _cd_move(command, variables, base)) is not None:
+            if target:
+                current = posixpath.normpath(_join(base or ".", target))
+                candidates = (
+                    [posixpath.normpath(_join(current, "..")), *_forms(current)]
+                    if "{" in target
+                    else [current]
+                )
+                if (
+                    hit := next(
+                        (
+                            c
+                            for c in candidates
+                            if _is_secret_directory(c, sensitive, include_subdirs=True)
+                        ),
+                        None,
+                    )
+                ) is not None:
+                    sticky = hit
+                    found.setdefault(command.id, []).append((command, hit))
+            else:
+                unknown_dir = True
+                _check_moved_command(
+                    command, variables, current, sticky, sensitive, found
+                )
+                if command.id in found:
+                    sticky = found[command.id][0][1]
+            continue
+        _check_moved_command(
+            command,
+            variables,
+            current,
+            sticky,
+            sensitive,
+            found,
+            unknown_dir=unknown_dir,
+        )
+    return found, unknown_dir
+
+
+def _basename_glob_reaches_secret(word: str) -> bool:
+    cleaned = posixpath.normpath(re.sub(r"['\"]", "", word).replace("\\", "/"))
+    segs = [s for s in cleaned.split("/") if s and s != "."]
+    if segs and _segment_matches(segs[0], "logs"):
+        return True
+    return any(
+        len(segs) == len(s)
+        and all(_segment_matches(p, n) for p, n in zip(segs, s, strict=True))
+        for s in _SECRET_BASENAME_SUFFIXES
+    )
+
+
+def _check_moved_command(
+    command: Node,
+    variables: dict[str, str],
+    current: str | None,
+    sticky: str | None,
+    sensitive: _Sensitive,
+    found: dict[int, list[tuple[Node, str]]],
+    *,
+    unknown_dir: bool = False,
+) -> None:
+    name_node = command.child_by_field_name("name")
+    args = command_arguments(command)
+    scripts = (
+        set(range(len(args)))
+        if _stdin_filter(command)
+        else set(range(len(args) - max(use[1], 0)))
+        if (use := _selects_use(command)) is not None
+        else set()
+    )
+    git_skip = (
+        _git_dir_option_indices(args, variables)
+        if name_node is not None and _command_name(node_text(name_node)) == "git"
+        else set()
+    )
+    cands = [
+        *((w, i in git_skip) for i, w in enumerate(args) if i not in scripts),
+        *((w, False) for w in _read_targets(command)),
+    ]
+    bases = [d for d in (current, sticky) if d is not None]
+    for word, skip_direct in reversed(cands):
+        if (text := _word(word, variables)) is None:
+            continue
+        rels: list[str] = []
+        if bases or unknown_dir:
+            raws = (
+                [text]
+                if not text.startswith("-")
+                else ([text.partition("=")[2]] if "=" in text else [])
+                + (
+                    [text[1:].partition("f")[2]]
+                    if not text.startswith("--") and "f" in text[1:]
+                    else []
+                )
+            )
+            rels = [v for v in raws if v and not v.startswith(("/", "~", "$"))]
+        hit = next(
+            (
+                p
+                for rel in rels
+                for d in bases
+                if _names_secret(p := posixpath.normpath(_join(d, rel)), sensitive)
+                or _is_secret_directory(p, sensitive)
+            ),
+            None,
+        )
+        if hit is None and unknown_dir:
+            hit = next(
+                (
+                    m.group()
+                    for rel in rels
+                    for f in _forms(posixpath.normpath(rel.replace("\\", "/")))
+                    if (m := _SECRET_BASENAME.search(f)) is not None
+                ),
+                None,
+            ) or next(
+                (
+                    rel
+                    for rel in rels
+                    if GLOB & set(rel) and _basename_glob_reaches_secret(rel)
+                ),
+                None,
+            )
+        if hit is not None:
+            found.setdefault(command.id, []).append((word, hit))
+        elif not skip_direct and (direct := _direct_secret_dir(text, sensitive)):
+            found.setdefault(command.id, []).append((word, direct))
+    if sticky and command.id not in found and not _stdin_filter(command):
+        w = program_words(command)
+        if not (
+            current == sticky
+            and w[:1] == ["cat"]
+            and any(not a.startswith("-") for a in w[1:])
+            and "-" not in w[1:]
+            and not _read_targets(command)
+            and _passes(reads_only, w)
+        ):
+            found.setdefault(command.id, []).append((command, sticky))
+
+
+def _names_secret(path: str, sensitive: _Sensitive) -> bool:
+    return sensitive.covers(path) or any(
+        p.search(f) for f in _forms(path) for p in (_SECRET_FILE, _CREDENTIAL_STORE)
+    )
+
+
+def _skips_the_scan(command: str, sensitive: _Sensitive, *, cwd: Path | None) -> bool:
+    root = parsed_line(command)
+    if root is None or not literal_line(root):
+        return False
+    nodes = walk(root)
+    structure = line_structure(nodes[0])
+    if (
+        not all(n.type in ALLOWLIST_SHAPES | _TEST_SHAPES for n in structure)
+        or any(n.type == "word" and GLOB & set(node_text(n)) for n in structure)
+        or not all(
+            harmless_redirect(n)
+            for n in nodes
+            if n.type in {"file_redirect", "heredoc_redirect"}
+        )
+    ):
+        return False
+    heredocs_ok = all(
+        (chain := program_chain(n)) is not None
+        and not any(p in _DISALLOWED_OTHER or _INTERPRETER.fullmatch(p) for p in chain)
+        for n in nodes
+        if n.type == "command"
+    )
+    moved, _ = _moved_words(nodes, sensitive)
+    command_count = sum(n.type in {"command", "test_command"} for n in nodes)
+    rest = bytearray(command.encode("utf-8"))
+    for node in nodes:
+        if node.type == "test_command":
+            if [c.type for c in node.named_children] != ["unary_expression"]:
+                return False
+            op = node.named_children[0].child_by_field_name("operator")
+            if op is None or node_text(op) not in _FILE_TEST_OPERATORS:
+                return False
+            rest[node.start_byte : node.end_byte] = b" " * (
+                node.end_byte - node.start_byte
+            )
+        elif node.type == "command":
+            if not _command_passes(
+                node,
+                command,
+                nodes,
+                sensitive,
+                moved.get(node.id, ()),
+                command_count=command_count,
+                cwd=cwd,
+            ):
+                return False
+            for span in (node, *_text_bodies(node, heredocs_ok=heredocs_ok)):
+                rest[span.start_byte : span.end_byte] = b" " * (
+                    span.end_byte - span.start_byte
+                )
+    return (
+        _mention(
+            rest.decode("utf-8", errors="replace"), line=command, sensitive=sensitive
+        )
+        is None
+    )
+
+
+def _command_passes(
+    command: Node,
+    line: str,
+    nodes: list[Node],
+    sensitive: _Sensitive,
+    moved_words: Sequence[tuple[Node, str]],
+    *,
+    command_count: int,
+    cwd: Path | None,
+) -> bool:
+    text = node_text(command)
+    if not moved_words and _mention(text, line=line, sensitive=sensitive) is None:
+        words = program_words(command)
+        return (
+            bool(words)
+            and words[0] not in _DISALLOWED_OTHER
+            and not _git_has_config_option(words)
+        )
+    if _env_file_passes(
+        command, line, nodes, sensitive, moved_words, command_count=command_count
+    ):
+        return True
+    names = _names_only(command) and _names_stay_names(command)
+    if any(
+        _CREDENTIAL_STORE.search(form)
+        for s in (text, *(p for _, p in moved_words))
+        for form in _forms(s)
+    ):
+        return names
+    use = _selects_use(command)
+    selects = use is not None and (use[0] == "selects" or _names_stay_names(command))
+    return (
+        names
+        or selects
+        or _sources(command, nodes, line)
+        or _copies(command, command_count=command_count, cwd=cwd)
+    )
+
+
+def _is_plain_env_arg(token: str) -> bool:
+    return (
+        bool(token)
+        and not token.startswith(("-", "/dev/", "/proc/"))
+        and not _ENV_BAD_PATH.search(token)
+    )
+
+
+def _env_safe_other_command(words: list[str]) -> bool:
+    if not words or any(_ENV_BAD_PATH.search(a) for a in words[1:]):
+        return False
+    prog, *args = words
+    if prog == "set":
+        it = iter(args)
+        return bool(args) and all(
+            next(it, None) == "pipefail"
+            if tok in {"-o", "+o"}
+            else len(tok) > 1 and tok[0] in "-+" and set(tok[1:]) <= set("aeu")
+            for tok in it
+        )
+    if any(_CODE_OPTION_LONG.fullmatch(a) for a in args):
+        return False
+    ok = False
+    if prog in "npm pnpm yarn".split():
+        ok = (
+            bool(args)
+            and args[0] in "build check dev lint run start test typecheck".split()
+            and not any(
+                a in _ENV_PKG_FORBIDDEN
+                or a.startswith("--script-shell")
+                or _ENV_PKG_SHELL.search(a)
+                for a in args
+            )
+        )
+    elif prog == "go":
+        ok = (
+            bool(args)
+            and args[0] in "build run test vet".split()
+            and not any(
+                a.startswith((
+                    "-exec",
+                    "--exec",
+                    "-toolexec",
+                    "--toolexec",
+                    "-vettool",
+                    "--vettool",
+                ))
+                for a in args
+            )
+        )
+    elif prog == "cargo":
+        ok = (
+            bool(args)
+            and args[0] in "bench build check clippy fmt run test".split()
+            and not any(
+                a.startswith(("--config", "-Z", "-exec", "--exec"))
+                or (a.startswith("-") and not a.startswith("--") and "Z" in a[1:])
+                for a in args
+            )
+        )
+    elif prog in "echo false jest pytest true vitest which :".split():
+        ok = not any(a.startswith(("-exec", "--exec")) for a in args)
+    return ok
+
+
+def _take_flags(
+    tokens: list[str], bools: frozenset[str], vals: frozenset[str]
+) -> list[str] | None:
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            return tokens[i + 1 :]
+        if not tok.startswith("-") or tok == "-":
+            return tokens[i:]
+        name, has_val, _ = tok.partition("=")
+        if tok in bools:
+            i += 1
+        elif name in vals and (has_val or i + 1 < len(tokens)):
+            i += 1 if has_val else 2
+        else:
+            return None
+    return []
+
+
+def _env_file_rest_safe(program: str, rest: list[str]) -> bool:
+    if any(_ENV_BAD_PATH.search(t) or _CODE_OPTION_LONG.fullmatch(t) for t in rest):
+        return False
+    if program in {"node", "bun", "deno"} and any(
+        _CODE_OPTION_SHORT.fullmatch(t) for t in rest
+    ):
+        return False
+    ok = False
+    if program == "docker-compose" or (
+        program in {"docker", "podman"} and rest[:1] == ["compose"]
+    ):
+        compose_vals = frozenset(
+            "--file --profile --progress --project-directory --project-name -f".split()
+        )
+        pos = _take_flags(
+            rest if program == "docker-compose" else rest[1:], frozenset(), compose_vals
+        )
+        ok = (
+            bool(pos)
+            and pos[0] in "build down logs ps pull restart start stop up".split()
+        )
+    elif program in {"docker", "podman"} and rest[:1] == ["run"]:
+        pos = _take_flags(rest[1:], _DOCKER_RUN_BOOL, _DOCKER_RUN_VAL)
+        ok = pos is not None and len(pos) == 1 and _is_plain_env_arg(pos[0])
+    elif program == "uv" and rest[:1] == ["run"]:
+        uv_vals = frozenset(
+            "--directory --extra --group --package --project --python".split()
+        )
+        pos = _take_flags(rest[1:], _UV_RUN_BOOL, uv_vals)
+        flags = rest[1 : len(rest) - len(pos)] if pos is not None else []
+        if pos is not None and not any(_ENV_PKG_SHELL.search(f) for f in flags):
+            match pos:
+                case ["pytest", *pargs]:
+                    ok = not any(
+                        a.startswith(("-exec", "--exec")) or _ENV_PKG_SHELL.search(a)
+                        for a in pargs
+                    )
+                case ["python" | "python3", script]:
+                    ok = (
+                        _is_plain_env_arg(script)
+                        and script.endswith(".py")
+                        and not _CODE_OPTION_SHORT.fullmatch(script)
+                    )
+    elif program == "node":
+        ok = bool(rest) and _is_plain_env_arg(rest[0])
+    elif program == "bun":
+        match rest:
+            case ["run", script, *tail]:
+                ok = (
+                    _is_plain_env_arg(script)
+                    and script not in _ENV_PKG_FORBIDDEN
+                    and not any(_ENV_PKG_SHELL.search(a) for a in (script, *tail))
+                )
+            case [script, *tail]:
+                ok = (
+                    script not in (_ENV_PKG_FORBIDDEN | {"eval", "repl"})
+                    and _is_plain_env_arg(script)
+                    and not any(_ENV_PKG_SHELL.search(a) for a in (script, *tail))
+                )
+    elif program == "deno" and rest[:1] and rest[0] in "bench run task test".split():
+        pos = [
+            t
+            for t in rest[1:]
+            if not (t in {"-A", "-q", "--quiet"} or t.startswith("--allow-"))
+        ]
+        ok = (
+            bool(pos)
+            and _is_plain_env_arg(pos[0])
+            and not any(t.startswith("-") for t in pos)
+        )
+    return ok
+
+
+def _env_bad_line(nodes: list[Node], line: str) -> bool:
+    return any(
+        n.type in {"pipeline", "declaration_command", "heredoc_redirect"} for n in nodes
+    ) or any(_ENV_BAD_PATH.search(f) for f in _plain_forms(line))
+
+
+def _env_file_passes(
+    command: Node,
+    line: str,
+    nodes: list[Node],
+    sensitive: _Sensitive,
+    moved_words: Sequence[tuple[Node, str]],
+    *,
+    command_count: int,
+) -> bool:
+    words = program_words(command)
+    if (
+        command_count != 1
+        or not words
+        or words[0] not in _ENV_FILE_PROGRAMS
+        or _env_bad_line(nodes, line)
+    ):
+        return False
+    args = command_arguments(command)
+    raw = [w for a in args if (w := _word(a)) is not None]
+    if len(raw) != len(args):
+        return False
+    values: list[Node] = []
+    rest_tokens: list[str] = []
+    i = 0
+    while i < len(raw):
+        w, prev = raw[i], (raw[i - 1] if i > 0 else "")
+        if w == "--":
+            rest_tokens.extend(raw[i:])
+            break
+        prev_val = (
+            prev.startswith("-")
+            and prev != "-"
+            and "=" not in prev
+            and prev not in (_DOCKER_RUN_BOOL | _UV_RUN_BOOL)
+        )
+        if not prev_val and w in _ENV_FILE_OPTIONS and i + 1 < len(args):
+            values.append(args[i + 1])
+            i += 2
+        elif not prev_val and w.partition("=")[0] in _ENV_FILE_OPTIONS:
+            values.append(args[i])
+            i += 1
+        else:
+            rest_tokens.append(w)
+            i += 1
+    if not values or not _env_file_rest_safe(words[0], rest_tokens):
+        return False
+    moved_by_id, value_ids = dict(moved_words), {v.id for v in values}
+    if any(n.id not in value_ids for n, _ in moved_words) or any(
+        _CREDENTIAL_STORE.search(f)
+        for v in values
+        for s in (node_text(v), moved_by_id.get(v, ""))
+        for f in _forms(s)
+    ):
+        return False
+    base, rest = command.start_byte, bytearray(command.text or b"")
+    for v in values:
+        rest[v.start_byte - base : v.end_byte - base] = b" " * (
+            v.end_byte - v.start_byte
+        )
+    return (
+        _mention(rest.decode("utf-8", errors="replace"), line=line, sensitive=sensitive)
+        is None
+    )
+
+
+def _sources(command: Node, nodes: list[Node], line: str) -> bool:
+    match program_words(command):
+        case [prog, target] if prog in _SOURCES and _is_plain_env_arg(target):
+            return not _env_bad_line(nodes, line) and all(
+                _env_safe_other_command(program_words(n))
+                for n in nodes
+                if n.type == "command" and n.id != command.id
+            )
+        case _:
+            return False
+
+
+def _copies(command: Node, *, command_count: int, cwd: Path | None) -> bool:
+    words = program_words(command)
+    if (
+        command_count != 1
+        or _piped_or_substituted(command)
+        or not words
+        or words[0] not in _COPIES
+    ):
+        return False
+    longs = "--archive --force --no-clobber --recursive --symbolic --verbose".split()
+    operands, ended = [], False
+    for tok in words[1:]:
+        if ended or not tok.startswith("-"):
+            operands.append(tok)
+        elif tok == "--":
+            ended = True
+        elif operands or (
+            tok not in longs
+            and (
+                tok.startswith("--")
+                or not tok[1:]
+                or not set(tok[1:]) <= set("finprRasv")
+            )
+        ):
+            return False
+    if len(operands) != _KEY_AND_VALUE:
+        return False
+    dst = operands[1].replace("\\", "/")
+    if dst == "-" or ".." in PurePosixPath(dst).parts:
+        return False
+    cands = [dst] + (
+        [_join(cwd.as_posix(), dst)]
+        if cwd and not dst.startswith(("/", "~", "$"))
+        else []
+    )
+    return not any(
+        p == "-"
+        or (
+            p.startswith("/")
+            and (
+                _TERMINAL.fullmatch(norm := posixpath.normpath("/" + p.lstrip("/")))
+                or norm in {"/dev", "/proc"}
+                or norm.startswith(("/dev/", "/proc/"))
+            )
+        )
+        for p in cands
+    )
+
+
+def _text_bodies(command: Node, *, heredocs_ok: bool) -> list[Node]:
+    if (
+        not heredocs_ok
+        or program_words(command) != ["cat"]
+        or _piped_or_substituted(command)
+    ):
+        return []
+    writes = [
+        n
+        for r in statement_redirects(command)
+        for n in walk(r)
+        if n.type == "file_redirect" and not opens_for_reading(n)
+    ]
+    if any(
+        (t := redirect_target(r)) is None or decoded_word(t) != "/dev/null"
+        for r in writes
+    ):
+        return []
+    return _plain_heredocs(command) or []
+
+
+def _names_stay_names(command: Node) -> bool:
+    stage = command
+    while (parent := stage.parent) is not None:
+        if parent.type == "pipeline":
+            if later := [
+                n for n in parent.named_children if n.start_byte > stage.end_byte
+            ]:
+                node: Node | None = parent
+                while node is not None:
+                    if (
+                        node.type == "redirected_statement"
+                        and node.children_by_field_name("redirect")
+                    ):
+                        return False
+                    node = node.parent
+                if not all(
+                    c.type == "command"
+                    and _names_only_stage(c)
+                    and _passes(reads_only, program_words(c))
+                    for c in later
+                ):
+                    return False
+        elif parent.type == "list" and parent.named_children[-1].id != stage.id:
+            return True
+        stage = parent
+    return True
+
+
+def _names_only_stage(stage: Node, *, invert: bool = False) -> bool:
+    program = _program(stage) if stage.type == "command" else None
+    args = command_arguments(stage) if program is not None else []
+    tokens = [w for a in args if (w := _word(a)) is not None]
+    if program is None or len(tokens) != len(args):
+        return False
+    if program in _GREPS:
+        read = _grep_read("rg" if program == "rg" else "grep", tokens, invert=invert)
+        return read is not None and (
+            len(read[2]) == (0 if read[1] else 1) and not read[0] & _GREP_RECURSIVE
+        )
+    if (values := _NAME_STAGE_VALUES.get(program)) is None:
+        return False
+    operands, rest = [], iter(tokens)
+    for tok in rest:
+        if tok.startswith("--"):
+            return False
+        if tok == "-" or not tok.startswith("-"):
+            operands.append(tok)
+        else:
+            opts = _short_options(tok, values)
+            if any(n == "o" and program == "sort" for n, _ in opts):
+                return False
+            if any(n in values and v is None for n, v in opts):
+                next(rest, None)
+    return not operands or (program == "tr" and len(operands) <= _TR_SETS)
+
+
+def _names_only(command: Node) -> bool:
+    words = program_words(command)
+    if not words or words[0] not in _NAMING:
+        return False
+    program, *tokens = words
+    if program == "cd":
+        return command_reads_only(command)
+    if program in {"test", "["}:
+        inner = (
+            tokens[:-1]
+            if program == "[" and tokens[-1:] == ["]"]
+            else (tokens if program == "test" else [])
+        )
+        return len(inner) == _KEY_AND_VALUE and inner[0] in _FILE_TEST_OPERATORS
+    reads = _READS_CONTENT.get(program)
+    if reads is not None and any(reads.match(t) for t in tokens if t[:1] == "-"):
+        return False
+    return program not in ONLY_READING_COMMANDS_POSIX or _passes(reads_only, words)
+
+
+def _selects_use(command: Node) -> tuple[str, int] | None:
+    if not (words := program_words(command)):
+        return None
+    prog, *toks = words
+    use: tuple[str, int] | None = None
+    if prog in {"grep", "rg"} and _passes(reads_only, words):
+        use = _grep_use(prog, toks)
+    elif prog in {"head", "tail"} and _passes(reads_only, words):
+        use = _head_use(toks)
+    elif prog == "sed" and _passes(reads_only, words):
+        use = _sed_use(toks)
+    elif prog == "jq" and _passes(reads_only, words):
+        use = _jq_use(toks)
+    elif prog == "git" and toks[:1] == ["grep"] and _passes(git_reads_only, words):
+        use = _grep_use("grep", toks[1:])
+    return use
+
+
+def _passes(check: Callable[[list[str]], bool], words: list[str]) -> bool:
+    return all(check(c) for c in (words, [w for w in words if w != "--"]))
+
+
+def _stdin_filter(command: Node) -> bool:
+    stage = command
+    while stage.parent is not None and stage.parent.type == "redirected_statement":
+        stage = stage.parent
+    if (
+        stage.parent is None
+        or stage.parent.type != "pipeline"
+        or stage.prev_named_sibling is None
+        or _read_targets(command)
+    ):
+        return False
+    words = program_words(command)
+    return (
+        _sed_use(words[1:], stdin_only=True) is not None
+        if words[:1] == ["sed"]
+        else _names_only_stage(command, invert=True)
+    )
+
+
+def _jq_use(tokens: list[str]) -> tuple[str, int] | None:
+    longs = "--compact-output --exit-status --monochrome-output --null-input --raw-output".split()
+    operands, ended = [], False
+    for tok in tokens:
+        if ended or not tok.startswith("-") or tok == "-":
+            operands.append(tok)
+        elif tok == "--":
+            ended = True
+        elif operands or (
+            tok not in longs
+            and (tok.startswith("--") or not set(tok[1:]) <= set("ceMnr"))
+        ):
+            return None
+    if not operands:
+        return None
+    prog = operands[0]
+    total = len(_JQ_NUM_INDEX.findall(prog))
+    for s_s, e_s in _JQ_SLICE.findall(prog):
+        if not s_s and not e_s:
+            continue
+        if not e_s or (s := int(s_s) if s_s else 0) < 0 or (e := int(e_s)) <= s:
+            return None
+        total += e - s
+    if total > _MAX_LINES or not (stages := _jq_split_top(prog, "|")):
+        return None
+    state = (False, False, False)
+    for raw in stages:
+        if not (st := raw.strip()) or (nxt := _jq_stage_ok(st, *state)) is None:
+            return None
+        state = nxt
+    return ("selects", len(operands) - 1) if (state[0] or state[1]) else None
+
+
+def _jq_split_top(text: str, sep: str) -> list[str] | None:
+    parts, stack, start, i, in_str = [], [], 0, 0, False
+    while i < len(text):
+        ch = text[i]
+        if in_str:
+            if ch == "\\":
+                if i + 1 >= len(text) or text[i + 1] == "(":
+                    return None
+                i += 2
+                continue
+            in_str = ch != '"'
+        elif ch == '"':
+            in_str = True
+        elif ch in "([{":
+            stack.append(")]}"["([{".index(ch)])
+        elif ch in ")]}":
+            if not stack or stack.pop() != ch:
+                return None
+        elif ch == sep and not stack:
+            parts.append(text[start:i])
+            start = i + 1
+        i += 1
+    return None if in_str or stack else [*parts, text[start:]]
+
+
+def _jq_path_check(
+    path: str, named: bool, unkeyed: bool
+) -> tuple[bool, bool, bool] | None:
+    if not re.fullmatch(_JQ_PATH, path):
+        return None
+    p_named, p_slice, p_unkeyed = False, False, unkeyed
+    for m in _JQ_SEGMENT.finditer(path):
+        seg = m.group()
+        if _JQ_NAMED_KEY.fullmatch(seg):
+            p_named, p_unkeyed = True, False
+        elif _JQ_EACH_RE.fullmatch(seg):
+            p_unkeyed = p_unkeyed or not (named or p_named)
+        elif _JQ_BOUNDED.fullmatch(seg):
+            if p_unkeyed:
+                return None
+            p_slice = True
+    return p_named, p_slice, p_unkeyed
+
+
+def _jq_stage_ok(
+    stage: str, named: bool, sliced: bool, unkeyed: bool
+) -> tuple[bool, bool, bool] | None:
+    def is_named(expr: str) -> bool:
+        return bool(re.fullmatch(_JQ_PATH, expr) and _JQ_NAMED_KEY.search(expr))
+
+    result: tuple[bool, bool, bool] | None = None
+    if stage in "keys keys_unsorted length type".split():
+        result = (True, sliced, False)
+    elif stage == "to_entries":
+        result = (named, sliced, unkeyed) if named else None
+    elif _JQ_FORMAT.fullmatch(stage):
+        result = (named, sliced, unkeyed)
+    elif (sel := _JQ_SELECT.fullmatch(stage)) is not None:
+        if all(is_named(p) for p in sel.groups() if p is not None):
+            result = (named, sliced, unkeyed)
+    elif stage[:1] + stage[-1:] == "[]":
+        if (items := _jq_split_top(stage[1:-1], ",")) and all(
+            is_named(x.strip()) for x in items
+        ):
+            result = (True, sliced, False)
+    elif stage[:1] + stage[-1:] == "{}":
+        if (fields := _jq_split_top(stage[1:-1], ",")) and all(
+            re.fullmatch(_JQ_IDENT, (p := f.partition(":"))[0].strip())
+            and (not p[1] or is_named(p[2].strip()))
+            for f in fields
+        ):
+            result = (True, sliced, False)
+    elif (parts := _jq_split_top(stage, ",")) and len(parts) <= _MAX_LINES:
+        orig_named = named
+        saw, s_named, s_unkeyed, ok = False, True, False, True
+        for raw in parts:
+            part = raw.strip()
+            if re.fullmatch(_JQ_STRING, part):
+                continue
+            res = _jq_path_check(part, orig_named, unkeyed)
+            if res is None or (len(parts) > 1 and not (res[0] or res[1])):
+                ok = False
+                break
+            saw, sliced = True, sliced or res[1]
+            s_named, s_unkeyed = s_named and res[0], s_unkeyed or res[2]
+        if ok and saw:
+            result = (orig_named or s_named, sliced, False if s_named else s_unkeyed)
+    return result
 
 
 def _grep_use(program: str, tokens: list[str]) -> tuple[str, int] | None:
-    read = _grep_read(program, tokens)
-    if read is None:
+    if (read := _grep_read(program, tokens)) is None:
         return None
     flags, patterns, operands = read
     if not patterns:
         if not operands:
             return None
         patterns.append(operands.pop(0))
-    fixed = bool(flags & _FIXED_FLAGS)
-    if not all(_selects_lines(pattern, fixed=fixed) for pattern in patterns):
-        return None
-    return ("names" if flags & _GREP_NAMING else "selects"), len(operands)
+    fixed = bool(flags & {"F", "fixed-strings"})
+    return (
+        (("names" if flags & _GREP_NAMING else "selects"), len(operands))
+        if all(_selects_lines(p, fixed=fixed) for p in patterns)
+        else None
+    )
 
 
 def _grep_read(
-    program: str, tokens: list[str]
+    program: str, tokens: list[str], *, invert: bool = False
 ) -> tuple[set[str], list[str], list[str]] | None:
-    """A search's flags, patterns and operands; ``None`` for an option that may
-    print more than a few lines around each match.
-    """
-    flags: set[str] = set()
-    patterns: list[str] = []
-    operands: list[str] = []
+    allowed_short = _GREP_FLAGS[program] | ({"v"} if invert else set())
+    allowed_long = _GREP_LONG_FLAGS | ({"invert-match"} if invert else set())
+    flags, patterns, operands, ended = set(), [], [], False
     values = iter(tokens)
-    for token in values:
-        if operands or token == "-" or not token.startswith("-"):
-            operands.append(token)
-            continue
-        if token == "--":
-            operands.extend(values)
-            continue
-        if token.startswith("--"):
-            name, has_value, value = token[2:].partition("=")
-            options = [(name, (value if has_value else None))]
-            if name not in _GREP_LONG_VALUES and (
-                name not in _GREP_LONG_FLAGS or has_value
-            ):
-                return None
+    for tok in values:
+        if ended or tok == "-" or not tok.startswith("-"):
+            operands.append(tok)
+        elif tok == "--":
+            ended = True
+        elif operands:
+            return None
         else:
-            options = _short_options(token, _GREP_VALUE_FLAGS[program])
-        for name, value in options:
-            if name in _GREP_LONG_VALUES or name in _GREP_VALUE_FLAGS[program]:
-                value = next(values, "") if value is None else value
-                if name in {"e", "regexp"}:
-                    patterns.append(value)
-                elif name in _GREP_CONTEXT and not _small(value, _MAX_CONTEXT):
+            if tok.startswith("--"):
+                name, has_val, val = tok[2:].partition("=")
+                if name in {"color", "colour"}:
+                    if program == "rg" and (
+                        name != "color"
+                        or (val if has_val else next(values, ""))
+                        not in "always ansi auto never".split()
+                    ):
+                        return None
+                    continue
+                if name not in _GREP_LONG_VALUES and (
+                    name not in allowed_long or has_val
+                ):
                     return None
-            elif name not in _GREP_FLAGS[program] and name not in _GREP_LONG_FLAGS:
-                return None
-            flags.add(name)
+                options = [(name, val if has_val else None)]
+            else:
+                options = _short_options(tok, _GREP_VALUE_FLAGS[program])
+            for name, value in options:
+                if name in _GREP_LONG_VALUES or name in _GREP_VALUE_FLAGS[program]:
+                    val = next(values, "") if value is None else value
+                    if name in {"e", "regexp"}:
+                        patterns.append(val)
+                    elif name in _GREP_CONTEXT and not (
+                        _LINE_COUNT.fullmatch(val) and int(val) <= _MAX_CONTEXT
+                    ):
+                        return None
+                elif name not in allowed_short and name not in allowed_long:
+                    return None
+                flags.add(name)
     return flags, patterns, operands
 
 
 def _short_options(
     token: str, value_flags: frozenset[str]
 ) -> list[tuple[str, str | None]]:
-    """``-niA3`` as ``n``, ``i`` and ``A`` with ``3``; a value flag last in its
-    token takes the next word.
-    """
-    options: list[tuple[str, str | None]] = []
-    for index, flag in enumerate(token[1:], start=1):
-        if flag in value_flags:
-            options.append((flag, token[index + 1 :] or None))
+    opts: list[tuple[str, str | None]] = []
+    for i, f in enumerate(token[1:], start=1):
+        opts.append((f, (token[i + 1 :] or None) if f in value_flags else None))
+        if f in value_flags:
             break
-        options.append((flag, None))
-    return options
+    return opts
 
 
 def _head_use(tokens: list[str]) -> tuple[str, int] | None:
-    count: str | None = None
-    operands: list[str] = []
-    values = iter(tokens)
-    for token in values:
-        if operands or not token.startswith("-") or token == "-":
-            operands.append(token)
-        elif token in {"-q", "-v", "--quiet", "--silent", "--verbose"}:
+    count, operands, ended, values = None, [], False, iter(tokens)
+    for tok in values:
+        if ended or tok == "-" or not tok.startswith("-"):
+            operands.append(tok)
+        elif tok == "--":
+            ended = True
+        elif operands:
+            return None
+        elif tok in "-q -v --quiet --silent --verbose".split():
             continue
-        elif token in {"-n", "--lines"}:
+        elif tok in {"-n", "--lines"}:
             count = next(values, "")
-        elif token.startswith("--lines="):
-            count = token.removeprefix("--lines=")
-        elif token.startswith("-n"):
-            count = token[2:]
-        elif token == "--":
-            operands.extend(values)
-        elif _LINE_COUNT.fullmatch(token[1:]):
-            count = token[1:]
+        elif tok.startswith("--lines="):
+            count = tok.removeprefix("--lines=")
+        elif tok.startswith("-n"):
+            count = tok[2:]
+        elif _LINE_COUNT.fullmatch(tok[1:]):
+            count = tok[1:]
         else:
             return None
-    if count is None or not _small(count, _MAX_LINES):
-        return None
-    return "selects", len(operands)
+    return (
+        ("selects", len(operands))
+        if count is not None
+        and _LINE_COUNT.fullmatch(count)
+        and int(count) <= _MAX_LINES
+        else None
+    )
 
 
-def _sed_use(tokens: list[str]) -> tuple[str, int] | None:
+def _sed_use(tokens: list[str], *, stdin_only: bool = False) -> tuple[str, int] | None:
     read = _sed_read(tokens)
-    if read is None:
+    if read is None or (stdin_only and read[2]):
         return None
     quiet, scripts, operands = read
-    commands = [
-        part.strip()
-        for script in scripts
-        for part in re.split(r"[;\n]", script)
-        if part.strip()
-    ]
-    lines = [_sed_lines(command) for command in commands]
-    if not quiet or not lines or None in lines:
-        return None
-    if sum(count for count in lines if count is not None) > _MAX_LINES:
+    cmds = [p.strip() for s in scripts for p in re.split(r"[;\n]", s) if p.strip()]
+    total = 0
+    for cmd in cmds:
+        if _SED_LINE.fullmatch(cmd):
+            total += 1
+        elif span := _SED_RANGE.fullmatch(cmd):
+            first, last = int(span.group(1)), int(span.group(2))
+            if first > last:
+                return None
+            total += last - first + 1
+        elif (m := _SED_MATCH.fullmatch(cmd)) is None or (
+            not stdin_only and not _selects_lines(m.group(1))
+        ):
+            return None
+    if not quiet or not cmds or (not stdin_only and total > _MAX_LINES):
         return None
     return "selects", len(operands)
 
 
 def _sed_read(tokens: list[str]) -> tuple[bool, list[str], list[str]] | None:
-    """A ``sed``'s quiet flag, scripts and files; ``None`` for an option it
-    does not know, such as a script file.
-    """
-    quiet = False
-    scripts: list[str] = []
-    operands: list[str] = []
+    quiet, scripts, operands, ended = False, [], [], False
     values = iter(tokens)
-    for token in values:
-        if operands or not token.startswith("-") or token == "-":
-            operands.append(token)
-        elif token in {"--quiet", "--silent"}:
+    for tok in values:
+        if ended or tok == "-" or not tok.startswith("-"):
+            operands.append(tok)
+        elif tok == "--":
+            ended = True
+        elif operands:
+            return None
+        elif tok in {"--quiet", "--silent"}:
             quiet = True
-        elif token in {"-E", "-r", "--regexp-extended"}:
+        elif tok in {"-E", "-r", "--regexp-extended"}:
             continue
-        elif token in {"-e", "--expression"}:
+        elif tok in {"-e", "--expression"}:
             scripts.append(next(values, ""))
-        elif token.startswith("--expression="):
-            scripts.append(token.removeprefix("--expression="))
-        elif token == "--":
-            operands.extend(values)
-        elif cluster := _SED_CLUSTER.fullmatch(token):
+        elif tok.startswith("--expression="):
+            scripts.append(tok.removeprefix("--expression="))
+        elif cluster := _SED_CLUSTER.fullmatch(tok):
             quiet = quiet or "n" in cluster.group(1)
             if cluster.group(2) is not None:
                 scripts.append(cluster.group(3) or next(values, ""))
@@ -1645,1029 +1997,519 @@ def _sed_read(tokens: list[str]) -> tuple[bool, list[str], list[str]] | None:
     return quiet, scripts, operands
 
 
-def _sed_lines(command: str) -> int | None:
-    """How many lines a ``sed -n`` command prints by number (0 for one that
-    prints matching lines); ``None`` unless it only prints.
-    """
-    if _SED_LINE.fullmatch(command):
-        return 1
-    if span := _SED_RANGE.fullmatch(command):
-        first, last = int(span.group(1)), int(span.group(2))
-        return last - first + 1 if first <= last else None
-    match = _SED_MATCH.fullmatch(command)
-    return 0 if match is not None and _selects_lines(match.group(1)) else None
+def _strip_optional_regex(pattern: str, *, pcre: bool) -> str | None:
+    kept: list[str] = []
+    i, n = 0, len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2 if i + 1 < n else 1
+        elif ch == "[":
+            j = i + 1 + (i + 1 < n and pattern[i + 1] == "^")
+            j += j < n and pattern[j] == "]"
+            while j < n and pattern[j] != "]":
+                if pcre and pattern[j] == "\\" and j + 1 < n:
+                    j += 2
+                elif pattern[j] == "[":
+                    if (m := _POSIX_CLASS.match(pattern, j)) is None:
+                        return None
+                    j = m.end()
+                else:
+                    j += 1
+            if j >= n:
+                return None
+            i = j + 1
+        elif i + 1 < n and (pattern[i + 1] in "?*" or pattern.startswith("{0", i + 1)):
+            i += 2 if pattern[i + 1] in "?*" else 3
+        else:
+            kept.append(ch)
+            i += 1
+    return "".join(kept)
 
 
 def _selects_lines(pattern: str, *, fixed: bool = False) -> bool:
-    """Whether a search pattern clearly matches only some lines: every one of
-    its alternatives needs a letter or digit that must be there.
-    """
+    lines = pattern.split("\n")
     if fixed:
-        return all(any(char.isalnum() for char in part) for part in pattern.split("\n"))
-    if any(token in pattern for token in ("(?", "{", "\\?")):
+        return all(any(c.isalnum() for c in part) for part in lines)
+    if any(
+        t in pattern for t in ("(?", "(*", "{", "\\?")
+    ) or _REGEX_MULTI_ESCAPE.search(pattern):
         return False
-    return all(
-        not _OPTIONAL_GROUP.search(alternative)
-        and any(char.isalnum() for char in _REGEX_OPTIONAL.sub("", alternative))
-        for alternative in _REGEX_ALTERNATIVE.split(pattern)
+    for part in lines:
+        for alt in _REGEX_ALTERNATIVE.split(part):
+            if _OPTIONAL_GROUP.search(alt):
+                return False
+            for pcre in (False, True):
+                stripped = _strip_optional_regex(alt, pcre=pcre)
+                if stripped is None or not any(c.isalnum() for c in stripped):
+                    return False
+    return True
+
+
+def _git_print(command: str, cwd: Path | None, home: Path) -> str | None:
+    lists_git_config, remote_dirs = _scan_git(command, placed=True)
+    if lists_git_config:
+        return "prints all of your git config, which often holds API keys"
+    for d in remote_dirs:
+        if cwd is None or d is None:
+            return "prints a git remote URL with the credentials in it"
+        loc = (
+            home.joinpath(*d[2:].split("/"))
+            if d == "~" or d.startswith("~/")
+            else Path(d)
+            if d.startswith("/") or _DRIVE.match(d)
+            else cwd.joinpath(*d.split("/"))
+        )
+        if _holds_url_credentials(loc, home):
+            return "prints a git remote URL with the credentials in it"
+    return None
+
+
+def _scan_git(
+    command: str, *, placed: bool, depth: int = 0, seen: frozenset[str] = frozenset()
+) -> tuple[bool, list[str | None]]:
+    root = bash_parser().parse(command.encode("utf-8")).root_node
+    if root.has_error:
+        return False, []
+    nodes, lists_cfg, remotes = walk(root), False, []
+    dirs: list[str | None] = ["."] if placed else [None]
+    for node in nodes:
+        if node.type != "command":
+            continue
+        args = command_arguments(node)
+        if unplaced := _unplaced_git(node, args):
+            for tail in unplaced:
+                l_hit, r_hit = _visit_git(tail, dirs, placed=False)
+                lists_cfg, _ = lists_cfg or l_hit, remotes.extend(r_hit)
+        elif (target := _cd_move(node, {})) is not None:
+            prev = dirs[-1]
+            dirs.append(
+                "~"
+                if target == "~"
+                else None
+                if not target or prev is None
+                else _join(prev, target)
+            )
+        elif _program(node) == "git":
+            words = [w for a in args if (w := _word(a)) is not None]
+            if len(words) == len(args):
+                l_hit, r_hit = _visit_git(words, dirs, placed=placed)
+                lists_cfg, _ = lists_cfg or l_hit, remotes.extend(r_hit)
+    if remotes and any(
+        n.type == "variable_assignment"
+        and (nm := n.child_by_field_name("name")) is not None
+        and _GIT_PLACE.fullmatch(node_text(nm))
+        for n in nodes
+    ):
+        remotes.append(None)
+    next_seen = seen | {command}
+    pending = [c for c in _shell_code(nodes) if c not in next_seen]
+    if pending:
+        if depth >= _MAX_CODE_DEPTH:
+            lists_cfg = True
+        else:
+            for code in pending:
+                sl, sr = _scan_git(code, placed=False, depth=depth + 1, seen=next_seen)
+                lists_cfg, _ = lists_cfg or sl, remotes.extend(sr)
+    return lists_cfg, remotes
+
+
+def _visit_git(
+    tokens: list[str], directories: list[str | None], *, placed: bool
+) -> tuple[bool, list[str | None]]:
+    directory, rest = _git_subcommand(tokens)
+    if not rest:
+        return False, []
+    subcommand, arguments = rest[0], rest[1:]
+    prints_remote = False
+    if subcommand == "config":
+        if (read := _config_read(arguments)) is None:
+            return False, []
+        kind, names = read
+        if kind == "list" or (kind == "regexp" and not all(map(_selects_lines, names))):
+            return True, []
+        for name in names:
+            if _UNKNOWN in name or (
+                _REMOTE_KEY.fullmatch(name)
+                if kind == "get"
+                else _URL_KEY_WORD.search(re.sub(r"\\(.)", r"\1", name))
+            ):
+                prints_remote = True
+            elif kind != "get":
+                try:
+                    c = re.compile(name, re.IGNORECASE)
+                    prints_remote = prints_remote or any(
+                        c.search(k) for k in _REMOTE_KEYS
+                    )
+                except re.error:
+                    prints_remote = True
+    elif subcommand == "remote":
+        prints_remote = (
+            bool(arguments)
+            and arguments[0] not in _REMOTE_WRITES
+            and bool(_REMOTE_PRINTS & set(arguments))
+        )
+    elif subcommand == "ls-remote":
+        prints_remote = bool({"--get-url", _UNKNOWN} & set(arguments))
+    if not prints_remote:
+        return False, []
+    other_cfg = any(
+        t in {"--file", "-f", "--blob", "--system"}
+        or t.startswith(("--file=", "--blob="))
+        for t in arguments
     )
+    if directory is None or not placed or other_cfg:
+        return False, [None]
+    return False, [
+        None if base is None else _join(base, directory) for base in directories
+    ]
 
 
-def _small(count: str, limit: int) -> bool:
-    return _LINE_COUNT.fullmatch(count) is not None and int(count) <= limit
+def _unplaced_git(command: Node, arguments: list[Node]) -> list[list[str]]:
+    if (name := command.child_by_field_name("name")) is None:
+        return []
+    words = [_word(w) for w in arguments]
+    tokens = [_UNKNOWN if w is None else w for w in words]
+    cmd = _command_name(_raw_word(name))
+    if cmd == "git":
+        plain = node_text(name) == "git" and None not in words
+        has_var = any(c.type == "variable_assignment" for c in command.children)
+        return [] if plain and not has_var else [tokens]
+    return _git_token_tails([cmd, *tokens])
 
 
 def _git_subcommand(tokens: list[str]) -> tuple[str | None, list[str]]:
-    """The directory whose config git reads, relative to the line's, and the
-    words from its subcommand on; ``None`` for an option it does not know.
-    """
     directory: str | None = "."
     values = iter(tokens)
-    for token in values:
-        if not token.startswith("-"):
-            return directory, [token, *values]
-        name, has_value, value = token.partition("=")
+    for tok in values:
+        if not tok.startswith("-"):
+            return directory, [tok, *values]
+        name, has_val, val = tok.partition("=")
         if name in _GIT_GLOBAL_VALUES:
-            value = value if has_value else next(values, "")
+            val = val if has_val else next(values, "")
             if name in {"-C", "--git-dir"} and directory is not None:
-                directory = _join(directory, value)
-            elif name in {"-c", "--config-env"} and _may_add_url_credentials(
-                name, value
+                directory = _join(directory, val)
+            elif name in {"-c", "--config-env"} and (
+                _COMMAND_LINE_URL_KEY.fullmatch(key := val.partition("=")[0])
+                and (
+                    name == "--config-env"
+                    or key.casefold().startswith("include")
+                    or _URL_CREDENTIALS.search(val) is not None
+                )
             ):
                 directory = None
-        elif token not in _GIT_GLOBAL_FLAGS:
+        elif tok not in _GIT_GLOBAL_FLAGS:
             directory = None
     return directory, []
 
 
-def _may_add_url_credentials(option: str, setting: str) -> bool:
-    """Whether a ``-c`` or ``--config-env`` setting may put credentials in a
-    remote URL: an include, or a URL key whose value, for ``--config-env``,
-    comes from the environment.
-    """
-    key = setting.partition("=")[0]
-    if not _COMMAND_LINE_URL_KEY.fullmatch(key):
-        return False
-    return (
-        option == "--config-env"
-        or key.casefold().startswith("include")
-        or _URL_CREDENTIALS.search(setting) is not None
-    )
-
-
 def _config_read(arguments: list[str]) -> tuple[ConfigRead, list[str]] | None:
-    """How ``git config`` reads values, and the names or patterns it reads;
-    ``None`` when it writes or prints names only. An option this reader does
-    not know counts as listing everything.
-    """
-    if _GIT_CONFIG_WRITES & set(arguments) or "--name-only" in arguments:
+    if not _GIT_CONFIG_WRITES.isdisjoint(arguments) or "--name-only" in arguments:
         return None
     kind: ConfigRead | None = None
-    names: list[str] = []
-    values = iter(arguments)
-    if arguments and arguments[0] in _GIT_CONFIG_SUBCOMMANDS:
+    names, values = [], iter(arguments)
+    if arguments[:1] and arguments[0] in {"get", "list"}:
         kind = "list" if next(values) == "list" else "get"
-    for token in values:
-        if token in _GIT_CONFIG_ACTIONS:
-            kind = _GIT_CONFIG_ACTIONS[token]
-        elif token == "--regexp":
+    for tok in values:
+        if tok in _GIT_CONFIG_ACTIONS:
+            kind = _GIT_CONFIG_ACTIONS[tok]
+        elif tok == "--regexp":
             kind = "regexp"
-        elif token in _GIT_CONFIG_VALUES:
+        elif tok in _GIT_CONFIG_VALUES:
             next(values, None)
-        elif token.startswith(("--file=", "--type=", "--default=")) or (
-            token in _GIT_CONFIG_FLAGS or token == "--all"
+        elif (
+            tok.startswith(("--file=", "--type=", "--default="))
+            or tok in _GIT_CONFIG_FLAGS
         ):
             continue
-        elif token.startswith("-"):
+        elif tok.startswith("-"):
             return "list", []
         else:
-            names.append(token)
-    if kind is None:
-        kind = "get" if len(names) == 1 else None
-    if kind is None or (kind != "list" and not names):
-        return None
-    return kind, names[:1]
-
-
-def _reads_other_config(arguments: list[str]) -> bool:
-    """Whether ``git config`` reads a file other than the ones this module
-    checks for credentials.
-    """
-    return any(
-        token in _GIT_OTHER_CONFIG or token.startswith(("--file=", "--blob="))
-        for token in arguments
+            names.append(tok)
+    kind = kind or ("get" if len(names) == 1 else None)
+    return (
+        None if (kind is None or (kind != "list" and not names)) else (kind, names[:1])
     )
-
-
-def _reaches_remote(pattern: str) -> bool:
-    """Whether a key pattern may match a remote URL or URL rewrite of any
-    remote name: it spells ``url`` or ``insteadof``, or matches a sample key.
-    """
-    if _URL_KEY_WORD.search(re.sub(r"\\(.)", r"\1", pattern)):
-        return True
-    try:
-        compiled = re.compile(pattern, re.IGNORECASE)
-    except re.error:
-        return True
-    return any(compiled.search(key) for key in _REMOTE_KEYS)
 
 
 def _join(base: str, target: str) -> str:
-    """``target`` reached from ``base``, keeping a home-relative target as
-    ``~`` so the user's home is filled in last.
-    """
     target = _HOME_PREFIX.sub("~", target, count=1).replace("\\", "/")
-    if target.startswith(("/", "~")) or _DRIVE.match(target):
-        return target
-    return str(PurePosixPath(base.replace("\\", "/")) / target)
-
-
-def _place(cwd: Path, directory: str, home: Path) -> Path:
-    """Where a directory the line names sits on this host; shell spellings
-    are kept with ``/`` so a home-relative one is told apart on every host.
-    """
-    if directory == "~" or directory.startswith("~/"):
-        return home.joinpath(*directory[2:].split("/"))
-    if directory.startswith("/") or _DRIVE.match(directory):
-        return Path(directory)
-    return cwd.joinpath(*directory.split("/"))
+    return (
+        target
+        if target.startswith(("/", "~"))
+        or _DRIVE.match(target)
+        or _VIBE_HOME_PREFIX.match(target)
+        else str(PurePosixPath(base.replace("\\", "/")) / target)
+    )
 
 
 def _holds_url_credentials(directory: Path, home: Path) -> bool:
-    """Whether the configs git reads for ``directory`` may give a remote URL
-    credentials; a config this cannot read or follow may.
-    """
-    located = git_config_location(directory)
-    if located is None:
+    if (located := git_config_location(directory)) is None:
         return True
     for path in (*located, home / ".gitconfig", home / ".config" / "git" / "config"):
         entries = read_git_config(path)
-        if entries is None or any(map(_may_give_url_credentials, entries)):
+        if entries is None or any(
+            e.section in GIT_INCLUDE_SECTIONS
+            or (
+                e.section in {"remote", "url"}
+                and any(_URL_CREDENTIALS.search(t) for t in (e.subsection, e.value))
+            )
+            for e in entries
+        ):
             return True
     return False
 
 
-def _may_give_url_credentials(entry: GitConfigEntry) -> bool:
-    """An include of a file this does not read, or a remote or URL rewrite
-    with credentials in it.
-    """
-    return entry.section in GIT_INCLUDE_SECTIONS or (
-        entry.section in {"remote", "url"}
-        and any(
-            _URL_CREDENTIALS.search(text) for text in (entry.subsection, entry.value)
-        )
-    )
-
-
 def _mention(
-    text: str, *, line: str, sensitive: _Sensitive, braces: str | None = None
+    text: str,
+    *,
+    line: str,
+    sensitive: _Sensitive,
+    braces: str | None = None,
+    unknown_dir: bool = False,
 ) -> str | None:
-    """The first secret file ``text`` names in any spelling this module reads,
-    as written there. A bare ``config`` or ``.env`` counts when the whole
-    ``line`` names a directory that holds one.
-    """
     patterns = [_SECRET_FILE, _CREDENTIAL_STORE]
-    if any(_CD_INTO_SECRET_DIRECTORY.search(form) for form in _forms(line)):
+    cd_forms: Iterator[str] = (
+        _forms(line)
+        if braces is None
+        else itertools.chain(_plain_forms(line), _forms(braces))
+    )
+    if unknown_dir or any(_CD_INTO_SECRET_DIRECTORY.search(f) for f in cd_forms):
         patterns.append(_SECRET_BASENAME)
-    for form in _forms(text):
-        for pattern in patterns:
-            if match := pattern.search(form):
-                return _path_around(form, match.start(), match.end())
+    forms: Iterator[str] = (
+        _forms(text)
+        if braces is None
+        else itertools.chain(_plain_forms(text), _forms(braces))
+    )
+    for form in forms:
+        for pat in patterns:
+            if m := pat.search(form):
+                s, e = m.start(), m.end()
+                while s > 0 and form[s - 1] not in _PATH_DELIMITERS:
+                    s -= 1
+                while e < len(form) and form[e] not in _PATH_DELIMITERS:
+                    e += 1
+                return form[s:e]
         for word in [*_PATH_SPLIT.split(form), *_DRIVE_WORD.findall(form)]:
             if word and sensitive.covers(word):
                 return word
-    return _too_many_braces(text if braces is None else braces)
+    src = text if braces is None else braces
+    unquoted = _unquoted_form(src)
+    if (
+        _BRACES.search(unquoted)
+        and _expand_all_braces(unquoted)[1]
+        and (w := re.search(r"\S*\{\S*", src))
+    ):
+        return f"the files {w.group()} may expand to, too many to check"
+    return None
+
+
+def _decode_ansi_c_body(body: str) -> str:
+    def repl(m: re.Match[str]) -> str:
+        hx, u4, u8, oct_s, ch = m.groups()
+        if hx or u4 or u8:
+            return (
+                chr(c)
+                if 0 <= (c := int(hx or u4 or u8, 16)) <= _MAX_UNICODE
+                else m.group(0)
+            )
+        return (
+            chr(int(oct_s, 8) & 0xFF) if oct_s else _ANSI_C_SIMPLE.get(ch, m.group(0))
+        )
+
+    return _ANSI_C_ESCAPE.sub(repl, body)
+
+
+def _unquoted_form(text: str) -> str:
+    decoded = _ANSI_C_STRING.sub(lambda m: _decode_ansi_c_body(m.group(1)), text)
+    return re.sub(r"\\(.)", r"\1", decoded.replace("''", "").replace('""', ""))
+
+
+def _plain_forms(text: str) -> Iterator[str]:
+    yield text
+    u = _unquoted_form(text)
+    yield u
+    yield re.sub(r"['\"]", "", u.replace("$'", "'").replace('$"', '"'))
+
+
+_BRACE_RANGE = re.compile(
+    r"(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?|([\x21-\x7a\x7c\x7e])\.\.([\x21-\x7a\x7c\x7e])(?:\.\.(-?\d+))?"
+)
+
+
+def _brace_choices(group: str) -> tuple[list[str], bool]:
+    if "," in group:
+        return group.split(","), False
+    if (m := _BRACE_RANGE.fullmatch(group)) is None:
+        return [f"{{{group}}}"], False
+    num_a, num_b, num_step, ch_a, ch_b, ch_step = m.groups()
+    try:
+        step = max(abs(int(num_step or ch_step)), 1) if (num_step or ch_step) else 1
+        a, b = (int(num_a), int(num_b)) if num_a is not None else (ord(ch_a), ord(ch_b))
+    except ValueError:
+        return [], True
+    d = 1 if a <= b else -1
+    if num_a is None:
+        fmt: Callable[[int], str] = chr
+    else:
+        parts = [p for p in (num_a, num_b, num_step) if p is not None]
+        width = (
+            max(len(s) for s in parts)
+            if any(re.fullmatch(r"-?0\d+", s) for s in parts)
+            else 0
+        )
+        fmt = (lambda v: f"{v:0{width}d}") if width else str
+    if abs(b - a) // step + 1 > _MAX_BRACE_FORMS:
+        return [fmt(a + d * step * i) for i in range(_MAX_BRACE_FORMS + 1)], True
+    return [fmt(c) for c in range(a, b + d, d * step)], False
+
+
+def _expand_all_braces(text: str) -> tuple[list[str], bool]:
+    current, truncated = [text], False
+    while any(_BRACES.search(f) for f in current):
+        nxt: list[str] = []
+        for form in current:
+            if not (groups := _BRACES.findall(form)):
+                nxt.append(form)
+                continue
+            parsed = [_brace_choices(g) for g in groups]
+            choices = [c for c, _ in parsed]
+            if any(tr for _, tr in parsed):
+                truncated = True
+            if (
+                not truncated
+                and len(nxt) + math.prod(map(len, choices)) <= _MAX_BRACE_FORMS
+            ):
+                for combo in itertools.product(*choices):
+                    it = iter(combo)
+                    nxt.append(_BRACES.sub(lambda _, p=it: next(p), form))
+            else:
+                kept = [f"{{{g}}}" for g in groups]
+                for idx, grp in enumerate(choices):
+                    for ch in grp:
+                        it = iter((*kept[:idx], ch, *kept[idx + 1 :]))
+                        nxt.append(_BRACES.sub(lambda _, p=it: next(p), form))
+                return nxt, (
+                    truncated
+                    or not (
+                        len(groups) == 1
+                        and len(current) == 1
+                        and not any(_BRACES.search(f) for f in nxt)
+                    )
+                )
+        current = nxt
+    return current, truncated
 
 
 def _forms(text: str) -> Iterator[str]:
-    """Spellings of ``text`` that only join what quoting and escapes split, and
-    each alternative of its brace expansions.
-    """
-    yield text
-    unquoted = re.sub(r"\\(.)", r"\1", text.replace("''", "").replace('""', ""))
-    yield unquoted
-    yield re.sub(r"['\"]", "", unquoted)
-    groups = _BRACES.findall(unquoted)
-    if not groups:
-        return
-    choices = [group.split(",") for group in groups]
-    if math.prod(map(len, choices)) <= _MAX_BRACE_FORMS:
-        for combination in itertools.product(*choices):
-            yield _expand_braces(unquoted, combination)
-        return
-    kept = [f"{{{group}}}" for group in groups]
-    for index, group in enumerate(choices):
-        for choice in group:
-            yield _expand_braces(unquoted, (*kept[:index], choice, *kept[index + 1 :]))
-
-
-def _too_many_braces(text: str) -> str | None:
-    """The first brace word of ``text`` when its expansions, across several
-    groups, are too many to read one by one.
-    """
-    groups = _BRACES.findall(re.sub(r"\\(.)", r"\1", text))
-    if (
-        len(groups) <= 1
-        or math.prod(len(g.split(",")) for g in groups) <= _MAX_BRACE_FORMS
-    ):
-        return None
-    word = re.search(r"\S*\{\S*", text)
-    if word is None:
-        return None
-    return f"the files {word.group()} may expand to, too many to check"
-
-
-def _expand_braces(text: str, choices: tuple[str, ...]) -> str:
-    parts = iter(choices)
-    return _BRACES.sub(lambda _: next(parts), text)
-
-
-def _path_around(text: str, start: int, end: int) -> str:
-    while start > 0 and text[start - 1] not in _PATH_DELIMITERS:
-        start -= 1
-    while end < len(text) and text[end] not in _PATH_DELIMITERS:
-        end += 1
-    return text[start:end]
+    yield from _plain_forms(text)
+    for src in (text, _unquoted_form(text)):
+        if _BRACES.search(src):
+            for f in _expand_all_braces(src)[0]:
+                yield from (
+                    f,
+                    re.sub(r"['\"]", "", f.replace("$'", "'").replace('$"', '"')),
+                )
 
 
 def _glob_reaches_secret(word: str) -> bool:
-    segments = re.sub(r"['\"]", "", word).rstrip("/").split("/")
+    segs = re.sub(r"['\"]", "", word).rstrip("/").split("/")
     return any(
-        len(segments) >= len(suffix)
+        len(segs) >= len(s)
         and all(
-            name == "*" or _segment_matches(pattern, name)
-            for pattern, name in zip(segments[-len(suffix) :], suffix, strict=True)
+            n == "*" or _segment_matches(p, n)
+            for p, n in zip(segs[-len(s) :], s, strict=True)
         )
-        for suffix in _SECRET_SUFFIXES
+        for s in _SECRET_SUFFIXES
     )
 
 
 def _segment_matches(pattern: str, name: str) -> bool:
-    """Whether a glob segment matches ``name`` as the shell globs it: a leading
-    dot is only matched by a literal one.
-    """
-    if name.startswith(".") and pattern[:1] in GLOB:
-        return False
-    return fnmatch.fnmatchcase(name.casefold(), pattern.casefold())
-
-
-def _feeds_a_filter(command: Node) -> bool:
-    """Whether ``command``'s output goes straight into a command that selects
-    lines from its input.
-    """
-    stage = (
-        command.parent
-        if command.parent and command.parent.type == "redirected_statement"
-        else command
+    return not (name.startswith(".") and pattern[:1] in GLOB) and fnmatch.fnmatchcase(
+        name.casefold(), pattern.casefold()
     )
-    if stage is not command and any(
-        map(_moves_stdout, stage.children_by_field_name("redirect"))
-    ):
-        return False
-    following = stage.next_named_sibling
-    if stage.parent is None or stage.parent.type != "pipeline" or following is None:
-        return False
-    program = _program(following) if following.type == "command" else None
-    if program is None:
-        return False
-    words = [_word(word) for word in command_arguments(following)]
-    if None in words:
-        return False
-    use = _use(program, [word for word in words if word is not None])
-    return use is not None and use[1] == 0 and (use[0] == "selects" or program == "wc")
-
-
-def _feeds_only_filters(command: Node) -> bool:
-    """Whether ``command``'s output only goes through commands that select
-    lines from their input, to the terminal: names it prints stay names.
-    """
-    stage = command
-    while _feeds_a_filter(stage) and stage.parent is not None:
-        wrapped = stage.parent if stage.parent.type == "redirected_statement" else stage
-        if wrapped.next_named_sibling is None:
-            return False
-        stage = wrapped.next_named_sibling
-    return stage is not command and not _output_consumed(stage)
-
-
-# Commands that only pass on, cut or count lines they read: names fed through
-# them reach the terminal as names.
-# Commands that only pass on, cut or count lines they read, with the options
-# that take a value: names fed through them stay names.
-_NAME_STAGE_VALUES = {
-    "cat": frozenset(),
-    "cut": frozenset("bcdf"),
-    "head": frozenset("cn"),
-    "sort": frozenset("kostT"),
-    "tail": frozenset("cn"),
-    "tr": frozenset(),
-    "uniq": frozenset("fs"),
-    "wc": frozenset(),
-}
-# Options with which a stage writes its input to a file (``sort -o f``).
-_NAME_STAGE_WRITES = {"sort": "o"}
-_TR_SETS = 2
-_GREP_RECURSIVE = frozenset({"r", "R", "recursive", "dereference-recursive"})
-
-
-def _names_stay_names(command: Node) -> bool:
-    """Whether the names ``command`` prints only go through later stages of
-    its pipeline that read nothing else, to the terminal.
-    """
-    stage = command
-    # The grammar may hang the pipe on a list ending in ``command``.
-    while (parent := stage.parent) is not None and parent.type in {
-        "list",
-        "redirected_statement",
-    }:
-        if parent.type == "list" and parent.named_children[-1].id != stage.id:
-            return False
-        if any(map(_moves_stdout, parent.children_by_field_name("redirect"))):
-            return False
-        stage = parent
-    pipeline = stage.parent
-    if pipeline is None or pipeline.type != "pipeline":
-        return False
-    following = pipeline.named_children[
-        [child.id for child in pipeline.named_children].index(stage.id) + 1 :
-    ]
-    if not following:
-        return False
-    return all(map(_names_only_stage, following)) and not _output_consumed(
-        following[-1]
-    )
-
-
-def _names_only_stage(stage: Node) -> bool:
-    """Whether a later pipeline stage reads only its input and prints to the
-    terminal: no file operand, reading option or redirect.
-    """
-    program = _program(stage) if stage.type == "command" else None
-    if program is None:
-        return False
-    words = [_word(word) for word in command_arguments(stage)]
-    if None in words:
-        return False
-    tokens = [word for word in words if word is not None]
-    if program in _GREPS:
-        read = _grep_read("rg" if program == "rg" else "grep", tokens)
-        return read is not None and (
-            len(read[2]) == (0 if read[1] else 1) and not read[0] & _GREP_RECURSIVE
-        )
-    values = _NAME_STAGE_VALUES.get(program)
-    return values is not None and _reads_only_input(program, tokens, values)
-
-
-def _reads_only_input(program: str, tokens: list[str], values: frozenset[str]) -> bool:
-    operands: list[str] = []
-    rest = iter(tokens)
-    for token in rest:
-        if token.startswith("--"):
-            return False
-        if token == "-" or not token.startswith("-"):
-            operands.append(token)
-        else:
-            options = _short_options(token, values)
-            if any(name in _NAME_STAGE_WRITES.get(program, "") for name, _ in options):
-                return False
-            if any(name in values and value is None for name, value in options):
-                next(rest, None)
-    return not operands or (program == "tr" and len(operands) <= _TR_SETS)
-
-
-def _output_consumed(command: Node) -> bool:
-    """Whether another command, or a file, may read what ``command`` prints."""
-    return _consumed(command, by_files=True)
 
 
 def _piped_or_substituted(command: Node) -> bool:
-    return _consumed(command, by_files=False)
-
-
-def _consumed(command: Node, *, by_files: bool) -> bool:
-    node = command
-    while (parent := node.parent) is not None:
-        if parent.type in _SUBSTITUTIONS:
-            return True
-        if (
-            parent.type == "pipeline"
-            and parent.named_children[-1].id != node.id
-            and _acts_on(_body(node), node.end_byte, command)
+    node, can_pipe = command, True
+    while (p := node.parent) is not None:
+        if p.type in _SUBSTITUTIONS or (
+            can_pipe and p.type == "pipeline" and p.named_children[-1].id != node.id
         ):
             return True
-        if (
-            by_files
-            and parent.type == "redirected_statement"
-            and any(
-                redirect.type == "file_redirect"
-                and not opens_for_reading(redirect)
-                and _writes_stdout_to_file(redirect)
-                and _acts_on(node, redirect.start_byte, command)
-                for redirect in parent.children_by_field_name("redirect")
-            )
-        ):
-            return True
-        node = parent
+        can_pipe = can_pipe and not (
+            p.type == "list" and p.named_children[-1].id != node.id
+        )
+        node = p
     return False
-
-
-_PLAIN_HEREDOC_PARTS = frozenset({
-    "file_redirect",
-    "heredoc_body",
-    "heredoc_end",
-    "heredoc_start",
-    "word",
-})
-# Programs whose single-quoted arguments are data: brace words in them are
-# never expanded by a shell, as long as their output reaches none.
-_BRACE_DATA_PROGRAMS = frozenset({"egrep", "fgrep", "gh", "grep", "jq", "rg"})
-_PYTHONS = frozenset({"python", "python3"})
-# Python code that may hand a string to a shell, which brace-expands it.
-_PYTHON_RUNS_SHELL = re.compile(
-    r"subprocess|\bos\.(?:system|popen|exec|spawn)|\bpty\b|shell\s*="
-)
-
-
-# Programs that may redirect the shell's own output, or run text as code now
-# or later: a heredoc body on a line running one may be a script, not text.
-_RUNS_TEXT = frozenset({"exec", "eval", "trap", *_SOURCES, *SHELLS, "fish"})
-
-
-def _heredocs_may_be_text(root: Node) -> bool:
-    """Whether a quoted heredoc body on the line may count as text: no command
-    on it runs, behind any runner, a program in ``_RUNS_TEXT`` or another
-    language, and every word on the line is literal (``literal_line``).
-    """
-    for command in walk(root):
-        if command.type != "command":
-            continue
-        chain = program_chain(command)
-        if chain is None or any(
-            program in _RUNS_TEXT or INTERPRETER.fullmatch(program) for program in chain
-        ):
-            return False
-    return literal_line(root)
 
 
 def _plain_heredocs(command: Node) -> list[Node] | None:
-    """The bodies of the quoted heredocs ``command`` reads; ``None`` when one
-    is followed on its line by more of it (``| bash``, ``&& sh f``), which the
-    grammar nests in the redirect before the body.
-    """
-    redirects = stdin_heredocs(command)
-    if any(
-        child.type not in _PLAIN_HEREDOC_PARTS
-        for heredoc in redirects
-        for child in heredoc.named_children
-    ):
+    rs = stdin_heredocs(command)
+    if any(c.type not in _PLAIN_HEREDOC_PARTS for h in rs for c in h.named_children):
         return None
-    return [
-        body
-        for heredoc in redirects
-        if literal_heredoc(heredoc) and (body := heredoc_body(heredoc)) is not None
-    ]
-
-
-def _enclosing_write(command: Node) -> bool:
-    """Whether a statement around ``command`` (a group, subshell, loop or
-    list) sends its output to a file, beyond ``command``'s own redirects.
-    """
-    own = {redirect.id for redirect in statement_redirects(command)}
-    node = command
-    while (node := node.parent) is not None:
-        if node.type == "redirected_statement" and any(
-            redirect.type == "file_redirect"
-            and redirect.id not in own
-            and not opens_for_reading(redirect)
-            and _writes_stdout_to_file(redirect)
-            for redirect in node.children_by_field_name("redirect")
-        ):
-            return True
-    return False
-
-
-def _write_redirects(command: Node) -> list[Node]:
-    """The file redirects that write ``command``'s output, including those the
-    grammar nests in a heredoc redirect.
-    """
-    return [
-        node
-        for redirect in statement_redirects(command)
-        for node in walk(redirect)
-        if node.type == "file_redirect" and not opens_for_reading(node)
-    ]
-
-
-def _body(node: Node) -> Node:
-    body = (
-        node.child_by_field_name("body")
-        if node.type == "redirected_statement"
-        else None
-    )
-    return node if body is None else body
-
-
-def _acts_on(body: Node, end: int, command: Node) -> bool:
-    """Whether a redirect or pipe at ``end`` after ``body`` acts on ``command``:
-    the grammar may hang it on a whole list or pipeline (``a && b 2>x | c``),
-    but the shell applies it only to the last command before it.
-    """
-    chain = {"list", "pipeline", "negated_command"}
-    if body.type not in chain:
-        return True
-    commands = [
-        node for node in walk(body) if node.type == "command" and node.end_byte <= end
-    ]
-    if not commands:
-        return True
-    unit = max(commands, key=lambda node: node.end_byte)
-    while (parent := unit.parent) is not None and parent.type not in chain:
-        unit = parent
-    return unit.start_byte <= command.start_byte and command.end_byte <= unit.end_byte
-
-
-def _moves_stdout(redirect: Node) -> bool:
-    if redirect.type != "file_redirect":
-        return True
-    if opens_for_reading(redirect):
-        return False
-    descriptor = next(
-        (child for child in redirect.children if child.type == "file_descriptor"), None
-    )
-    return descriptor is None or node_text(descriptor) == "1"
-
-
-def _writes_stdout_to_file(redirect: Node) -> bool:
-    descriptor = next(
-        (child for child in redirect.children if child.type == "file_descriptor"), None
-    )
-    if descriptor is not None and node_text(descriptor) != "1":
-        return False
-    target = redirect_target(redirect)
-    return target is None or node_text(target) != "/dev/null"
-
-
-def _unplaced_git(command: Node, arguments: list[Node]) -> list[str] | None:
-    """The words git is given when this reader cannot tell what it runs on:
-    by a path, escaped, under a wrapper, with a variable set for it, or with
-    an argument the shell expands; ``None`` otherwise.
-    """
-    name = command.child_by_field_name("name")
-    if name is None:
-        return None
-    words = [_word(word) for word in arguments]
-    tokens = [_UNKNOWN if word is None else word for word in words]
-    if _command_name(node_text(name)) == "git":
-        plain = node_text(name) == "git" and None not in words
-        return None if plain and not _assigns(command) else tokens
-    if _command_name(node_text(name)) not in _WRAPPERS:
-        return None
-    start = next(
-        (index for index, token in enumerate(tokens) if _command_name(token) == "git"),
-        None,
-    )
-    return None if start is None else tokens[start + 1 :]
-
-
-def _assigns(command: Node) -> bool:
-    return any(child.type == "variable_assignment" for child in command.children)
+    return [b for h in rs if literal_heredoc(h) and (b := heredoc_body(h)) is not None]
 
 
 def _command_name(text: str) -> str:
-    return text.lstrip("\\").strip("'\"").rsplit("/", 1)[-1]
+    name = text.lstrip("\\").strip("'\"").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for suffix in (".exe", ".cmd", ".bat", ".com"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
 
 
 def _program(command: Node) -> str | None:
-    name_node = command.child_by_field_name("name")
-    if name_node is None or not name_node.named_children:
-        return None
-    name = plain_text(name_node.named_children[0])
+    node = command.child_by_field_name("name")
+    name = plain_text(node.named_children[0]) if node and node.named_children else None
     return None if name is None or "/" in name else name
 
 
 def _word(word: Node, variables: dict[str, str] | None = None) -> str | None:
-    """A word's text when no expansion but ``$HOME`` or one of ``variables``
-    can change it.
-    """
+    result: str | None = None
     match word.type:
-        case "word" | "number":
-            return node_text(word)
+        case "command_name":
+            result = (
+                _word(word.named_children[0], variables)
+                if word.named_children
+                else None
+            )
+        case "word":
+            text = node_text(word).replace("\\\n", "")
+            result = re.sub(r"\\(.)", r"\1", text, flags=re.DOTALL)
+        case "number":
+            result = node_text(word)
         case "raw_string":
-            return node_text(word)[1:-1]
+            result = node_text(word)[1:-1]
+        case "ansi_c_string":
+            result = _decode_ansi_c_body(node_text(word)[2:-1])
         case "simple_expansion" | "expansion":
             text = node_text(word)
+            name = (
+                text[2:-1] if text.startswith("${") and text.endswith("}") else text[1:]
+            )
             if text in {"$HOME", "${HOME}"}:
-                return text
-            name = _expanded_name(word)
-            return None if name is None else (variables or {}).get(name)
+                result = text
+            elif re.fullmatch(r"[A-Za-z_]\w*", name):
+                result = (variables or {}).get(name)
         case "string" | "concatenation":
             parts = [
-                node_text(child)
-                if child.type == "string_content"
-                else _word(child, variables)
-                for child in word.named_children
+                node_text(c) if c.type == "string_content" else _word(c, variables)
+                for c in word.named_children
             ]
-            return None if None in parts else "".join(p for p in parts if p)
-    return None
-
-
-def _expanded_name(word: Node) -> str | None:
-    """The variable ``$NAME`` or ``${NAME}`` expands, with nothing else."""
-    text = node_text(word)
-    name = text[2:-1] if text.startswith("${") and text.endswith("}") else text[1:]
-    return name if re.fullmatch(r"[A-Za-z_]\w*", name) else None
-
-
-class _PathVariable(NamedTuple):
-    value: str
-    assignment: Node
-    uses: list[Node]
-
-
-def _path_variables(nodes: list[Node]) -> dict[str, _PathVariable]:
-    """Variables a line sets once, on their own, to a literal path, and later
-    only expands: each use stands for the path.
-    """
-    found: dict[str, _PathVariable] = {}
-    for node in nodes:
-        name = node.child_by_field_name("name")
-        value = node.child_by_field_name("value")
-        if (
-            node.type != "variable_assignment"
-            or node.parent is None
-            or node.parent.type not in {"program", "list"}
-            or name is None
-            or value is None
-        ):
-            continue
-        path = _word(value)
-        if path is None or _names_a_credential_store(path):
-            continue
-        uses = [
-            use
-            for use in nodes
-            if use.type in {"simple_expansion", "expansion"}
-            and _expanded_name(use) == node_text(name)
-        ]
-        root = nodes[0]
-        mentions = len(re.findall(rf"\b{node_text(name)}\b", node_text(root)))
-        if (
-            uses
-            and mentions == 1 + len(uses)
-            and all(use.start_byte >= node.end_byte for use in uses)
-        ):
-            found[node_text(name)] = _PathVariable(path, node, uses)
-    return found
-
-
-def _reveals_environment(root: Node) -> bool:
-    """Whether a line traces what it runs, or prints its variables, so what
-    it sources shows: in its own commands, the commands they are given, or
-    literal shell code they run. A program whose name cannot be read counts.
-    """
-    if _ENVIRONMENT_FILE.search(node_text(root)):
-        return True
-    for node in walk(root):
-        if node.type == "declaration_command" and node.children:
-            words = [_word(child) or "" for child in node.children[1:]]
-            if _reveals(node_text(node.children[0]), words):
-                return True
-        name = node.child_by_field_name("name")
-        if node.type != "command" or name is None:
-            continue
-        if any(char in node_text(name) for char in "$`"):
-            return True
-        arguments = command_arguments(node)
-        tokens = [_word(argument) or "" for argument in arguments]
-        program, unwrapped = _unwrapped(_command_name(node_text(name)), tokens)
-        if (
-            _reveals(program, unwrapped)
-            or _runs_a_revealer(tokens)
-            or any(_ENVIRONMENT_CODE.search(node_text(word)) for word in arguments)
-        ):
-            return True
-        if any(
-            _reveals_environment(bash_parser().parse(code.encode("utf-8")).root_node)
-            for code in _shell_code(node, program, arguments)
-        ):
-            return True
-    return False
-
-
-def _shows_variables(root: Node, after: int) -> bool:
-    nodes = walk(root)
-    assigned = {
-        node_text(name)
-        for node in nodes
-        if node.type == "variable_assignment"
-        and (name := node.child_by_field_name("name")) is not None
-        and (value := node.child_by_field_name("value")) is not None
-        and _word(value) is not None
-    }
-    for node in nodes:
-        if node.start_byte < after and node.end_byte <= after:
-            continue
-        if node.type in {"simple_expansion", "expansion"} and (
-            node.start_byte >= after
-        ):
-            name = _expanded_name(node)
-            if name is None or name not in {"HOME", *assigned}:
-                return True
-        if node.type == "command" and _runs_code_or_lists(node, after):
-            return True
-    return False
-
-
-def _runs_code_or_lists(command: Node, after: int) -> bool:
-    """Whether a command, in its words from ``after`` on, runs inline code
-    (an interpreter's ``-c``/``-e`` code, an awk program, ``eval``, a heredoc
-    to an interpreter) or a command that lists variables.
-    """
-    name = command.child_by_field_name("name")
-    words = [
-        word
-        for word in (*([name] if name is not None else []), *command_arguments(command))
-        if word.start_byte >= after
-    ]
-    tokens = [_command_name(_word(word) or node_text(word)) for word in words]
-    for index, token in enumerate(tokens):
-        rest = [_word(word) or "" for word in words[index + 1 :]]
-        if token in _LISTERS or (token == "ps" and any("e" in t for t in rest[:1])):
-            return True
-        if token == "eval" or _AWK.fullmatch(token):
-            return True
-        if _CODE_RUNNER.fullmatch(token) and (
-            any(_CODE_OPTION.fullmatch(t) for t in rest) or _fed_a_heredoc(command)
-        ):
-            return True
-    return False
-
-
-def _fed_a_heredoc(command: Node) -> bool:
-    """Whether a heredoc reaches the command's stdin; the grammar may hang it
-    on the list the command ends (``a && python3 - <<EOF``).
-    """
-    node = command
-    while (parent := node.parent) is not None and parent.type in {
-        "list",
-        "pipeline",
-        "redirected_statement",
-    }:
-        if parent.type == "redirected_statement" and any(
-            redirect.type == "heredoc_redirect"
-            for redirect in parent.children_by_field_name("redirect")
-        ):
-            return True
-        node = parent
-    return False
-
-
-def _runs_a_revealer(tokens: list[str]) -> bool:
-    """Whether a command's words name a command that prints the environment
-    (``docker run img env``, ``npm run env``).
-    """
-    return any(
-        _command_name(token) in _REVEALERS
-        and _reveals(_command_name(token), tokens[index + 1 :])
-        for index, token in enumerate(tokens)
-    )
-
-
-def _unwrapped(program: str, tokens: list[str]) -> tuple[str, list[str]]:
-    """The command a wrapper such as ``sudo`` runs, and its words."""
-    while program in _WRAPPERS:
-        rest = [
-            token for token in tokens if not token.startswith("-") and "=" not in token
-        ]
-        if not rest:
-            break
-        start = tokens.index(rest[0])
-        program, tokens = _command_name(rest[0]), tokens[start + 1 :]
-    return program, tokens
-
-
-def _reveals(program: str, tokens: list[str]) -> bool:
-    options = [token for token in tokens if token[:1] == "-"]
-    names = [token for token in tokens if token[:1] not in {"-", "+"}]
-    return (
-        program == "printenv"
-        or (program == "env" and not names)
-        or (program == "export" and (not names or "-p" in options))
-        or (
-            program in _DECLARATIONS
-            and (not names or any("p" in option[1:] for option in options))
-        )
-        or (program == "set" and (not tokens or _traces(tokens)))
-        or (program == "shopt" and _shopt_traces(tokens))
-        or (program in SHELLS and (_traces(tokens) or "--verbose" in tokens))
-    )
-
-
-def _shopt_traces(tokens: list[str]) -> bool:
-    options = "".join(token[1:] for token in tokens if token[:1] == "-")
-    return (
-        "s" in options
-        and "o" in options
-        and any(token in _TRACE_OPTIONS for token in tokens)
-    )
-
-
-def _traces(tokens: list[str]) -> bool:
-    """Whether shell options turn on tracing or verbose output."""
-    for index, token in enumerate(tokens):
-        if token == "-o" and tokens[index + 1 : index + 2] in (["xtrace"], ["verbose"]):
-            return True
-        if token[:1] not in {"-", "+"} or token == "--":
-            return False
-        if _TRACE_CLUSTER.fullmatch(token):
-            return True
-    return False
-
-
-def _shell_code(command: Node, program: str, arguments: list[Node]) -> list[str]:
-    """Literal shell code a command runs: a shell's ``-c`` code or stdin
-    heredoc, or what ``eval`` is given.
-    """
-    if program == "eval":
-        words = [_literal(word) for word in arguments]
-        return [] if None in words else [" ".join(w for w in words if w is not None)]
-    if program not in SHELLS:
-        return []
-    run = shell_run(arguments)
-    if run.code is not None:
-        code = _literal(run.code)
-        return [] if code is None else [code]
-    if run.script is not None:
-        return []
-    return [
-        node_text(body)
-        for heredoc in stdin_heredocs(command)
-        if (body := heredoc_body(heredoc)) is not None and literal_heredoc(heredoc)
-    ]
-
-
-_AWKS = frozenset({"awk", "gawk", "mawk", "nawk"})
-
-
-def _script_positions(command: Node, arguments: list[Node]) -> set[int]:
-    """Where a reader's script, pattern or option values are among its
-    arguments: all but the files its own parser finds last. None when the
-    parser is unsure.
-    """
-    name = command.child_by_field_name("name")
-    if name is None:
-        return set()
-    tokens = [_word(argument) or "" for argument in arguments]
-    program, words = _unwrapped(_command_name(node_text(name)), tokens)
-    files = _file_count(program, words)
-    return set() if files is None else set(range(len(tokens) - max(files, 0)))
-
-
-def _file_count(program: str, tokens: list[str]) -> int | None:
-    """How many of a reader's last words are files, by its own parser."""
-    if program in _GREPS:
-        return _grep_file_count("rg" if program == "rg" else "grep", tokens)
-    if program == "sed":
-        sed = _sed_read(tokens)
-        return None if sed is None else len(sed[2])
-    if program == "jq":
-        operands = _jq_operands(tokens)
-        return None if not operands else len(operands) - 1
-    if program in _AWKS:
-        return _awk_file_count(tokens)
-    return None
-
-
-# Short options of a search that take a value, beyond those it may run with.
-_GREP_POSITION_VALUES = {
-    "grep": _GREP_VALUE_FLAGS["grep"] | {"f"},
-    "rg": _GREP_VALUE_FLAGS["rg"] | set("fjMrE"),
-}
-
-
-def _grep_file_count(program: str, tokens: list[str]) -> int | None:
-    """How many of a search's last words are files, whatever its flags print;
-    ``None`` for a long option it does not know.
-    """
-    values = _GREP_POSITION_VALUES[program]
-    patterns = False
-    operands: list[str] = []
-    rest = iter(tokens)
-    for token in rest:
-        if operands or token == "-" or not token.startswith("-"):
-            operands.append(token)
-        elif token == "--":
-            operands.extend(rest)
-        elif token.startswith("--"):
-            name, has_value, _ = token[2:].partition("=")
-            if name not in _GREP_LONG_FLAGS | _GREP_LONG_VALUES | {"file"}:
-                return None
-            if name in _GREP_LONG_VALUES | {"file"} and not has_value:
-                next(rest, None)
-            patterns = patterns or name in {"regexp", "file"}
-        else:
-            for name, value in _short_options(token, frozenset(values)):
-                if name in values and value is None:
-                    next(rest, None)
-                patterns = patterns or name in {"e", "f"}
-    return len(operands) - (0 if patterns else 1)
-
-
-def _awk_file_count(tokens: list[str]) -> int | None:
-    """How many of an ``awk``'s last words are files: those after its program;
-    ``None`` when an option gives the program, or is unknown.
-    """
-    index = 0
-    while index < len(tokens):
-        token = tokens[index]
-        if token == "--":
-            return max(len(tokens) - index - 2, 0)
-        if not token.startswith("-") or token == "-":
-            return len(tokens) - index - 1
-        if token in {"-F", "-v"}:
-            index += 1
-        elif not token.startswith(("-F", "-v")):
-            return None
-        index += 1
-    return 0
-
-
-def _reads(command: Node) -> bool:
-    """Whether a command, or the one a wrapper runs, prints files it is given."""
-    name = command.child_by_field_name("name")
-    if name is None:
-        return False
-    tokens = [_word(argument) or "" for argument in command_arguments(command)]
-    program, _ = _unwrapped(_command_name(node_text(name)), tokens)
-    return program in _READERS
+            if None not in parts:
+                result = "".join(p for p in parts if p)
+    return result
 
 
 def _read_targets(command: Node) -> list[Node]:
     return [
-        target
-        for redirect in statement_redirects(command)
-        if redirect.type == "file_redirect"
-        and opens_for_reading(redirect)
-        and (target := redirect_target(redirect)) is not None
+        t
+        for r in statement_redirects(command)
+        if r.type == "file_redirect"
+        and opens_for_reading(r)
+        and (t := redirect_target(r))
     ]
-
-
-def _names_a_credential_store(text: str) -> bool:
-    return any(_CREDENTIAL_STORE.search(form) for form in _forms(text))
-
-
-_SHELL_STARTUP_OPTIONS = frozenset({"--rcfile", "--init-file"})
-_SHELL_VALUE_OPTIONS = frozenset({"-o", "+o", "-O", "+O"}) | _SHELL_STARTUP_OPTIONS
-# Programs in another language: a heredoc body on a line running one may
-# be code, not text.
-INTERPRETER = re.compile(r"(python|pypy)[\d.]*|node(js)?|deno|bun|ruby|perl|php")
-
-
-class ShellRun(NamedTuple):
-    """What a shell's arguments make it run."""
-
-    code: Node | None
-    """The ``-c`` code."""
-    script: Node | None
-    """The script file it runs; with no code either, it runs its stdin."""
-    runs_startup_file: bool = False
-    """Interactive, or given a startup file: it runs a file first."""
-
-
-def shell_run(arguments: list[Node]) -> ShellRun:
-    runs_code = reads_stdin = startup = takes_value = ended = False
-    for word in arguments:
-        token = _literal(word) or node_text(word)
-        if takes_value:
-            takes_value = False
-        elif ended or not token.startswith(("-", "+")) or token == "-":
-            if runs_code:
-                return ShellRun(word, None, startup)
-            script = None if reads_stdin or token == "-" else word
-            return ShellRun(None, script, startup)
-        else:
-            ended = token == "--"
-            takes_value = token in _SHELL_VALUE_OPTIONS
-            startup = startup or token in _SHELL_STARTUP_OPTIONS
-            if token[:1] == "-" and token[1:2] != "-":
-                runs_code = runs_code or "c" in token[1:]
-                reads_stdin = reads_stdin or "s" in token[1:]
-                startup = startup or "i" in token[1:]
-    return ShellRun(None, None, startup)
-
-
-def _literal(word: Node) -> str | None:
-    if word.type == "raw_string":
-        return node_text(word)[1:-1]
-    return plain_text(word)
-
-
-def _only_writes(redirect: Node) -> bool:
-    """Whether a redirect opens its target for writing only, so the command
-    cannot print what it holds.
-    """
-    operators = {child.type for child in redirect.children if not child.is_named}
-    return bool(operators) and operators <= _WRITE_OPERATORS
 
 
 __all__ = ["file_read_secret_dump", "powershell_secret_dump", "shell_secret_dump"]

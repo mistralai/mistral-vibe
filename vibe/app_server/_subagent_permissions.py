@@ -25,7 +25,10 @@ from mistralai_vibe_local_harness.vibe._permissions import (
     PermissionOutcome,
     PermissionResolver,
 )
-from vibe.app_server._unified_permissions import UnifiedPermissionResolver
+from vibe.app_server._unified_permissions import (
+    PermissionConfig,
+    UnifiedPermissionResolver,
+)
 from vibe.core.agents.registry import apply_profile_overrides
 from vibe.core.config import VibeConfigSchema
 from vibe.core.config.orchestrator import ConfigOrchestrator
@@ -121,7 +124,10 @@ class SubagentPermissions:
     def _profile(self, overrides: Mapping[str, Any]) -> UnifiedPermissionResolver:
         config = self._config.copy()
         apply_profile_overrides(config, dict(overrides))
-        return self._session.under(self._tools_for(lambda: config.config), config)
+        # An "always" rule written to the config files by hand, through Settings
+        # or by another session reaches the profile at once, as the session.
+        live = PermissionConfig(config)
+        return self._session.under(self._tools_for(lambda: live.config), config, live)
 
 
 __all__ = ["SubagentPermissions", "narrower"]

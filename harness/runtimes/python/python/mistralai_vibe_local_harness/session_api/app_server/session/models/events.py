@@ -149,7 +149,11 @@ class HistoryRewoundEvent(SessionModel):
     `removed_turn_ids`. `from_entry_id` is the user message the rewind started at, the entry at
     `from_index`. The events that added the removed entries stay in the event log. A
     `checkpoint` entry of kind `rollback` follows, in its own `history_entry_added` event.
+
+    This model is experimental: a minor release can change it without a compatibility path.
     """
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
 
     type: Literal["history_rewound"] = "history_rewound"
     from_entry_id: HistoryEntryId
@@ -162,7 +166,11 @@ class ToolCallArgumentsAppendedEvent(SessionModel):
 
     Live only: it is never stored, so a reader that joins or reads again later can miss some or
     all of a call's fragments. The completed `tool_call` entry carries the final arguments.
+
+    This model is experimental: a minor release can change it without a compatibility path.
     """
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
 
     type: Literal["tool_call_arguments_appended"] = "tool_call_arguments_appended"
     entry_id: HistoryEntryId
@@ -257,7 +265,11 @@ class BackgroundProcessesUpdatedEvent(SessionModel):
     the reader's copy. The Runtime emits it after it saves the change, so a read never returns
     an older list than the last event. Only a Host that reports background processes to
     clients emits it.
+
+    This model is experimental: a minor release can change it without a compatibility path.
     """
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
 
     type: Literal["background_processes_updated"] = "background_processes_updated"
     processes: list[BackgroundProcess]

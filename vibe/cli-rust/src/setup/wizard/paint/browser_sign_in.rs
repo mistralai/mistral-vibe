@@ -47,7 +47,8 @@ fn reveal_lines(state: &BrowserSignInState) -> Vec<(String, Option<u16>)> {
     crate::selection::fold::wrap_hard(&format!("{URL_FALLBACK_PREFIX} {url}. {hint}."), 68)
 }
 
-/// Draw the browser sign-in step tracker screen.
+/// Draw the browser sign-in step tracker screen (or the device-flow screen when
+/// an RFC 8628 device flow is active).
 pub(super) fn draw(
     app: &mut App,
     wizard: &mut OnboardingState,
@@ -55,6 +56,11 @@ pub(super) fn draw(
     area: Rect,
     chat_frame: &str,
 ) {
+    if wizard.browser_sign_in.device_flow || wizard.browser_sign_in.device_code.is_some() {
+        let device = wizard.browser_sign_in.device_code.clone();
+        super::device_sign_in::draw(app, wizard, f, area, chat_frame, device.as_ref());
+        return;
+    }
     let state = wizard.browser_sign_in.clone();
     let url_visible = url_help_visible(&state);
     let revealed = url_visible && state.reveal_sign_in_url;
@@ -169,7 +175,7 @@ fn draw_step_card(
             .push((card.y + 1, panel_x, panel_x));
         f.buffer_mut()
             .set_string(text_x, card.y + 1, STEP_TITLES[index], title);
-        draw_active_detail(
+        draw_status_lines(
             f,
             text_x,
             card.y + 2,
@@ -189,9 +195,27 @@ fn draw_step_card(
     }
 }
 
-/// The active step's detail lines: the gradient while waiting on the confirm
-/// step, the wrapped status message colored by the variant otherwise.
-fn draw_active_detail(
+/// Paint the waiting-for-authentication gradient on one row.
+fn draw_waiting_gradient(f: &mut Frame, x: u16, y: u16, width: u16) {
+    let spans: Vec<Span> = crate::setup::wizard::sign_in::WAITING_FOR_AUTHENTICATION
+        .chars()
+        .enumerate()
+        .map(|(offset, ch)| {
+            Span::styled(
+                ch.to_string(),
+                Style::default()
+                    .fg(theme::fixed::WELCOME_GRADIENT
+                        [offset % theme::fixed::WELCOME_GRADIENT.len()])
+                    .add_modifier(Modifier::BOLD),
+            )
+        })
+        .collect();
+    f.render_widget(Paragraph::new(Line::from(spans)), Rect::new(x, y, width, 1));
+}
+
+/// Paint sign-in status lines: the waiting gradient while awaiting confirmation,
+/// or bold variant-colored lines otherwise.
+pub(super) fn draw_status_lines(
     f: &mut Frame,
     x: u16,
     y: u16,
@@ -199,23 +223,8 @@ fn draw_active_detail(
     lines: &[String],
     state: &BrowserSignInState,
 ) {
-    if state.variant == SignInVariant::Pending && state.step == SignInStep::Confirm {
-        // The gradient offset animates; the wizard replays pin it at zero so
-        // captures stay deterministic.
-        let spans: Vec<Span> = crate::setup::wizard::sign_in::WAITING_FOR_AUTHENTICATION
-            .chars()
-            .enumerate()
-            .map(|(offset, ch)| {
-                Span::styled(
-                    ch.to_string(),
-                    Style::default()
-                        .fg(theme::fixed::WELCOME_GRADIENT
-                            [offset % theme::fixed::WELCOME_GRADIENT.len()])
-                        .add_modifier(Modifier::BOLD),
-                )
-            })
-            .collect();
-        f.render_widget(Paragraph::new(Line::from(spans)), Rect::new(x, y, width, 1));
+    if state.is_waiting() {
+        draw_waiting_gradient(f, x, y, width);
         return;
     }
     let color = match state.variant {

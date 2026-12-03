@@ -166,6 +166,7 @@ fn visible(app: &App) -> Option<&Notice> {
         .notice
         .as_ref()
         .filter(|notice| !expired(notice))
+        .or(app.overlays.next_turn.as_ref())
 }
 
 pub fn width(app: &App) -> u16 {
@@ -202,19 +203,18 @@ pub fn block_rows(app: &App, slot: u16, width: u16) -> u16 {
 pub fn draw(app: &mut App, f: &mut Frame, area: Rect, block: bool) {
     // The release notes cover the loading area: the notice waits for them to close.
     let covered = app.release_notes.open;
-    let Some(notice) = &mut app.overlays.notice else {
-        return;
-    };
-    if expired(notice) {
+    if app.overlays.notice.as_ref().is_some_and(expired) {
         app.overlays.notice = None;
-        return;
     }
     if area.height < 1 || area.width < 1 {
         return;
     }
-    if !covered {
+    if let Some(notice) = app.overlays.notice.as_mut().filter(|_| !covered) {
         notice.mark_shown();
     }
+    let Some(notice) = visible(app) else {
+        return;
+    };
     let lines: Vec<Line> = match block {
         true => wrapped(
             &notice.text,

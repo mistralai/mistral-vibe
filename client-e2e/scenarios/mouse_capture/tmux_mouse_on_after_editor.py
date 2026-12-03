@@ -25,6 +25,7 @@ env = {
     "PATH": f"{_bin}{os.pathsep}{os.environ['PATH']}",
     "TMUX": "/tmp/vibe-e2e-tmux/default,1,0",
     "TMUX_PANE": "%1",
+    "TERM_PROGRAM": "tmux",
     "VISUAL": "sh -c 'echo 1 > \"$VIBE_HOME/tmux_mouse\"' editor",
 }
 mouse_tracking = True

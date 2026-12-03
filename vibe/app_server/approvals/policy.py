@@ -57,6 +57,12 @@ class GatedCall:
 
 
 @dataclass(frozen=True, slots=True)
+class PushHold:
+    reason: str
+    can_remember: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class RuleOutcome:
     """What Vibe's permission rules and grants said, before any policy."""
 
@@ -71,10 +77,13 @@ class RuleOutcome:
     shell_read_allowlisted: bool = False
     """Whether Vibe matched the shell line to its read-only allowlist."""
     secret_dump: str | None = None
-    """What the call prints, or a file read returns, whole that often holds
-    secrets; ``None`` when nothing."""
+    """Full predicate describing what the call prints, changes, or reads that
+    often holds secrets — completing ``"This command ..."`` or ``"This ..."``
+    (for example ``"prints all of ..."``, ``"changes ..."``,
+    ``"reads all of ..."``); ``None`` when nothing."""
     powershell: bool = False
     """The shell line is PowerShell, which main's whole-line scan cannot read."""
+    push_hold: PushHold | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +94,8 @@ class ConversationFacts:
     """The last user message; for a subagent, its task message."""
     answers_since_user_message: tuple[str, ...]
     """The user's answers to ``ask_user_question`` since that message."""
+    delegated: bool = False
+    """The request is a brief a parent or starter session wrote for its user."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,7 +131,7 @@ class Settlement:
     """What finally happened to a call, once the runtime accepted the answer."""
 
     decision: Literal["allowed", "denied"]
-    by: Literal["policy", "user", "headless"]
+    by: Literal["policy", "user", "headless", "timeout"]
     grant: Literal["once", "session", "always"] | None
     """The user's approval scope; None when the user did not approve."""
 
@@ -143,6 +154,7 @@ __all__ = [
     "GatedCall",
     "PolicyAnswer",
     "PolicyDecision",
+    "PushHold",
     "RuleOutcome",
     "Settlement",
     "ToolCallPolicy",

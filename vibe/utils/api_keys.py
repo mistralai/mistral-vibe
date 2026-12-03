@@ -18,7 +18,6 @@ class ApiKeySource(StrEnum):
     SESSION = "session"
     ENVIRONMENT = "environment"
     KEYRING = "keyring"
-    OIDC = "oidc"
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,8 +41,6 @@ class ApiKeyOrigin:
                 return f"env var {self.env_var}"
             case ApiKeySource.KEYRING:
                 return "the keyring"
-            case ApiKeySource.OIDC:
-                return "the CLI OIDC session"
 
 
 # The credentials of the code running in this context, by environment variable
@@ -52,6 +49,41 @@ class ApiKeyOrigin:
 _session_credentials: ContextVar[Mapping[str, str] | None] = ContextVar(
     "session_credentials", default=None
 )
+
+# Whether this execution context may consult the CLI OIDC auth mechanism and
+# keyring (``ai.mistral.vibe.oidc``). Desktop connections and CLI connections
+# bound to API-key mode set this to False so helpers that call
+# ``resolve_api_key`` or ``uses_cli_oidc_credential`` never touch the CLI OIDC
+# keyring or trigger legacy CLI auth-mechanism inference.
+_cli_oidc_allowed: ContextVar[bool] = ContextVar("cli_oidc_allowed", default=True)
+
+# Whether this execution context may resolve ambient ``MISTRAL_API_KEY`` from
+# the process environment or OS keyring. Desktop connections set this to False
+# because Desktop uses its own sign-in via ``PlatformCredentialProvider`` and
+# must never borrow a CLI Mistral API key; third-party provider env vars stay
+# unaffected.
+_ambient_mistral_api_key_allowed: ContextVar[bool] = ContextVar(
+    "ambient_mistral_api_key_allowed", default=True
+)
+
+
+@contextmanager
+def connection_api_key_policy(
+    *, allow_cli_oidc: bool = True, allow_ambient_mistral_api_key: bool = True
+) -> Iterator[None]:
+    """Scope CLI OIDC and ambient ``MISTRAL_API_KEY`` access to one connection.
+
+    Inherited by ``asyncio.create_task`` and ``asyncio.to_thread`` workers so
+    multiplexed connections in a single ``vibe-app-server`` process stay
+    isolated from one another.
+    """
+    oidc_token = _cli_oidc_allowed.set(allow_cli_oidc)
+    mistral_token = _ambient_mistral_api_key_allowed.set(allow_ambient_mistral_api_key)
+    try:
+        yield
+    finally:
+        _ambient_mistral_api_key_allowed.reset(mistral_token)
+        _cli_oidc_allowed.reset(oidc_token)
 
 
 @contextmanager
@@ -95,7 +127,7 @@ def uses_cli_oidc_credential(env_key: str) -> bool:
     an API-key source that resolution never reads. Respects the persisted
     setup auth mechanism over the rollout flag.
     """
-    if env_key != "MISTRAL_API_KEY":
+    if env_key != "MISTRAL_API_KEY" or not _cli_oidc_allowed.get():
         return False
     from vibe.setup.auth._auth_mechanism import (
         AuthMechanism,
@@ -123,13 +155,12 @@ def resolve_api_key_with_origin(
     if not env_key:
         return None
     if allow_oidc and uses_cli_oidc_credential(env_key):
-        from vibe.setup.auth._oidc_runtime import stored_oidc_credential
-
-        token = stored_oidc_credential()
-        return (token, ApiKeyOrigin(ApiKeySource.OIDC, env_key)) if token else None
+        return None
     credentials = _session_credentials.get()
     if credentials is not None and (token := credentials.get(env_key)):
         return token, ApiKeyOrigin(ApiKeySource.SESSION, env_key)
+    if env_key == "MISTRAL_API_KEY" and not _ambient_mistral_api_key_allowed.get():
+        return None
     env_value = os.environ.get(env_key)
     keyring_value = None if env_value else get_api_key_from_keyring(env_key)
     resolved = active_api_key(env_value=env_value, keyring_value=keyring_value)
@@ -142,3 +173,16 @@ def resolve_api_key_with_origin(
 def resolve_api_key(env_key: str, *, allow_oidc: bool = True) -> str | None:
     resolved = resolve_api_key_with_origin(env_key, allow_oidc=allow_oidc)
     return resolved[0] if resolved else None
+
+
+def has_resolved_credential(env_key: str) -> bool:
+    """Whether ``env_key`` has a credential to send: a stored CLI OIDC
+    session when CLI OIDC is active for ``env_key``, otherwise an API key.
+    """
+    if not env_key:
+        return False
+    if uses_cli_oidc_credential(env_key):
+        from vibe.setup.auth._oidc_runtime import has_stored_oidc_session
+
+        return has_stored_oidc_session()
+    return resolve_api_key(env_key) is not None

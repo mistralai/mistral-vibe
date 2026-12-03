@@ -6,6 +6,7 @@ from contextlib import suppress
 from typing import Literal
 from uuid import uuid4
 
+from vibe.app_server._loop_schedule import ScheduledLoopSchedule
 from vibe.app_server._model import validate_wire
 from vibe.app_server._streaming import BoundedEventQueue, stream_until_complete
 from vibe.app_server.client_state import ClientSessionState
@@ -43,6 +44,10 @@ from vibe.app_server.protocol import (
     LoopsDeleteResponse,
     LoopsListParams,
     LoopsListResponse,
+    LoopsPreviewParams,
+    LoopsPreviewResponse,
+    LoopsUpdateParams,
+    LoopsUpdateResponse,
     PageRequest,
     ReviewBaselineParams,
     ReviewBaselineResponse,
@@ -588,6 +593,16 @@ class LoopsResource:
         self._connection = connection
         self._state = state
 
+    async def preview(self, schedule: ScheduledLoopSchedule) -> float:
+        client = await self._connection.connect()
+        response = validate_wire(
+            LoopsPreviewResponse,
+            await client.request(
+                "loops/preview", LoopsPreviewParams(schedule=schedule)
+            ),
+        )
+        return response.next_fire_at
+
     async def list(self) -> list[ScheduledLoop]:
         client = await self._connection.connect()
         response = validate_wire(
@@ -611,6 +626,32 @@ class LoopsResource:
                     interval=interval,
                     cron=cron,
                     prompt=prompt,
+                ),
+            ),
+        )
+        return response.loop
+
+    async def update(
+        self,
+        loop_id: str,
+        prompt: str,
+        *,
+        schedule: ScheduledLoopSchedule,
+        expected_prompt: str,
+        expected_schedule: ScheduledLoopSchedule,
+    ) -> ScheduledLoop:
+        client = await self._connection.connect()
+        response = validate_wire(
+            LoopsUpdateResponse,
+            await client.request(
+                "loops/update",
+                LoopsUpdateParams(
+                    session_id=self._state.session_id,
+                    loop_id=loop_id,
+                    prompt=prompt,
+                    schedule=schedule,
+                    expected_prompt=expected_prompt,
+                    expected_schedule=expected_schedule,
                 ),
             ),
         )

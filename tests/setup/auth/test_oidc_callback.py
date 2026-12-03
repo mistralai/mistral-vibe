@@ -153,19 +153,68 @@ async def test_callback_decline_is_safe_and_requires_matching_state(callback) ->
     assert b"secret" not in response
 
 
-@pytest.mark.parametrize("error", ["server_error", "invalid_scope"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        "invalid_request",
+        "unauthorized_client",
+        "unsupported_response_type",
+        "invalid_scope",
+        "server_error",
+        "temporarily_unavailable",
+    ],
+)
 @pytest.mark.asyncio
 async def test_callback_provider_error_other_than_denial_reports_failure(
     callback, error
 ) -> None:
-    response = await get(callback, f"/callback?state=expected-state&error={error}")
+    response = await get(
+        callback,
+        f"/callback?state=expected-state&error={error}&error_description=secret",
+    )
     assert response.startswith(b"HTTP/1.1 200 OK")
     assert_branded_page(
         response, "Sign-in failed", "Return to your terminal and try again."
     )
-    with pytest.raises(OidcError, match="authorization was declined") as raised:
+    with pytest.raises(OidcError) as raised:
         await callback.result
     assert raised.value.reason == "provider_error"
+    assert str(raised.value) == f"OIDC sign-in failed ({error})"
+    assert "declined" not in str(raised.value)
+    assert "secret" not in str(raised.value)
+    assert b"secret" not in response
+
+
+@pytest.mark.parametrize(
+    "query_tail,untrusted",
+    [
+        (
+            "error=untrusted_provider_error&error_description=secret",
+            "untrusted_provider_error",
+        ),
+        ("error=SERVER_ERROR", "SERVER_ERROR"),
+        ("error=access_denied&error=server_error", "server_error"),
+        ("error=server_error&error=invalid_scope", "invalid_scope"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_callback_unknown_or_ambiguous_provider_error_never_echoes_raw_value(
+    callback, query_tail, untrusted
+) -> None:
+    response = await get(callback, f"/callback?state=expected-state&{query_tail}")
+    assert response.startswith(b"HTTP/1.1 200 OK")
+    assert_branded_page(
+        response, "Sign-in failed", "Return to your terminal and try again."
+    )
+    with pytest.raises(OidcError) as raised:
+        await callback.result
+    assert raised.value.reason == "provider_error"
+    assert str(raised.value) == "OIDC sign-in failed"
+    assert "declined" not in str(raised.value)
+    assert untrusted not in str(raised.value)
+    assert "secret" not in str(raised.value)
+    assert untrusted.encode() not in response
+    assert b"secret" not in response
 
 
 @pytest.mark.asyncio

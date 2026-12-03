@@ -21,7 +21,9 @@ from vibe.core.paths import GLOBAL_ENV_FILE
 from vibe.core.types import Backend
 from vibe.setup.auth import api_key_persistence
 from vibe.setup.auth.api_key_persistence import (
+    ProviderCredentialsPersistRequest,
     persist_api_key,
+    persist_provider_credentials,
     persist_provider_to_config,
     remove_api_key,
 )
@@ -238,6 +240,95 @@ def test_persist_provider_keeps_custom_browser_auth_urls(config_dir: Path) -> No
     assert (
         mistral_entry["browser_auth_api_base_url"] == "https://custom.example.com/api"
     )
+
+
+def _acme_signed_in(api_base: str) -> ProviderConfig:
+    return _mistral_provider().model_copy(
+        update={
+            "api_base": api_base,
+            "browser_auth_base_url": "https://console.acme.internal",
+            "browser_auth_api_base_url": "https://console.acme.internal/api",
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "console_base_url",
+    ["https://console.acme.internal", "https://console.acme.internal/"],
+)
+async def test_persist_credentials_keeps_urls_derived_from_the_console(
+    config_dir: Path, console_base_url: str
+) -> None:
+    config_file = config_dir / "config.toml"
+    config_file.write_text(
+        f'console_base_url = "{console_base_url}"\n', encoding="utf-8"
+    )
+
+    result = await persist_provider_credentials(
+        ProviderCredentialsPersistRequest(
+            provider=_acme_signed_in("https://api.acme.internal/v1")
+        )
+    )
+
+    assert result.provider is True
+    persisted = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    mistral_entry = next(p for p in persisted["providers"] if p["name"] == "mistral")
+    assert mistral_entry["api_base"] == "https://api.acme.internal/v1"
+    assert "browser_auth_base_url" not in mistral_entry
+    assert "browser_auth_api_base_url" not in mistral_entry
+
+
+@pytest.mark.asyncio
+async def test_persist_credentials_keeps_saved_urls_equal_to_the_derived_ones(
+    config_dir: Path,
+) -> None:
+    config_file = config_dir / "config.toml"
+    config_file.write_text(
+        'console_base_url = "https://console.acme.internal"\n'
+        "[[providers]]\n"
+        'name = "mistral"\n'
+        'api_base = "https://api.mistral.ai/v1"\n'
+        'api_key_env_var = "MISTRAL_API_KEY"\n'
+        'backend = "mistral"\n'
+        'browser_auth_base_url = "https://console.acme.internal"\n'
+        'browser_auth_api_base_url = "https://console.acme.internal/api"\n',
+        encoding="utf-8",
+    )
+
+    await persist_provider_credentials(
+        ProviderCredentialsPersistRequest(
+            provider=_acme_signed_in("https://api.acme.internal/v1")
+        )
+    )
+
+    persisted = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    mistral_entry = next(p for p in persisted["providers"] if p["name"] == "mistral")
+    assert mistral_entry["api_base"] == "https://api.acme.internal/v1"
+    assert mistral_entry["browser_auth_base_url"] == "https://console.acme.internal"
+    assert mistral_entry["browser_auth_api_base_url"] == (
+        "https://console.acme.internal/api"
+    )
+
+
+@pytest.mark.asyncio
+async def test_persist_credentials_writes_a_newly_chosen_domain(
+    config_dir: Path,
+) -> None:
+    config_file = config_dir / "config.toml"
+    config_file.write_text("", encoding="utf-8")
+
+    await persist_provider_credentials(
+        ProviderCredentialsPersistRequest(
+            provider=_acme_signed_in("https://api.mistral.ai/v1"),
+            console_base_url="https://console.acme.internal",
+        )
+    )
+
+    persisted = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    mistral_entry = next(p for p in persisted["providers"] if p["name"] == "mistral")
+    assert mistral_entry["browser_auth_base_url"] == "https://console.acme.internal"
+    assert persisted["console_base_url"] == "https://console.acme.internal"
 
 
 def test_persist_stores_in_keyring_and_clears_stale_env(

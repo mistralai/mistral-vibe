@@ -22,6 +22,11 @@ def self_hosted_host(config: VibeConfigSchema) -> str | None:
     return None if provider is None else _self_hosted_host(provider.api_base)
 
 
+def is_mistral_host(url: str) -> bool:
+    """Whether *url* is on ``mistral.ai`` or one of its subdomains."""
+    return _self_hosted_host(url) is None
+
+
 def _self_hosted_host(api_base: str) -> str | None:
     try:
         host = urlsplit(api_base.strip()).hostname

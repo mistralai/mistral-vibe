@@ -881,9 +881,17 @@ async def test_a_worktree_that_cannot_be_raised_refuses_the_turn(
         params: TurnStartParams,
         *,
         prepared: bool,
+        source: Any = "client",
+        content_meta: Any = None,
     ) -> SessionBackendResult[TurnStartResponse]:
         try:
-            return await original_start(adapter, params, prepared=prepared)
+            return await original_start(
+                adapter,
+                params,
+                prepared=prepared,
+                source=source,
+                content_meta=content_meta,
+            )
         finally:
             turn_accepted.set()
 

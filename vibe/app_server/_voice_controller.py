@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     from vibe.app_server.config import ConfigView
     from vibe.app_server.telemetry_port import ClientTelemetry
     from vibe.cli.turn_summary.port import TurnSummaryGenerator
+    from vibe.core.platform_auth import PlatformCredentialFactory
 
 
 __all__ = ["VOICE_METHODS", "VoiceController", "VoiceNotifier"]
@@ -181,12 +182,14 @@ class VoiceController:
         summary_generator: TurnSummaryGenerator,
         telemetry: ClientTelemetry | None,
         notify: VoiceNotifier,
+        platform_credentials: PlatformCredentialFactory | None = None,
     ) -> None:
         self._require_session = require_session
         self._config_getter = config_getter
         self._summary_generator = summary_generator
         self._telemetry = telemetry
         self._notify = notify
+        self._platform_credentials = platform_credentials
         self._voice_manager: VoiceManagerPort | None = None
         self._narrator_manager: NarratorManagerPort | None = None
         self._voice_listener: _VoiceListener | None = None
@@ -215,6 +218,7 @@ class VoiceController:
             config_getter=self._config_getter,
             telemetry_client=self._telemetry,
             request_metadata_getter=None,
+            platform_credentials=self._platform_credentials,
         )
         self._voice_manager.add_listener(self._voice_listener)
 
@@ -223,6 +227,7 @@ class VoiceController:
             summary_generator=self._summary_generator,
             telemetry_client=self._telemetry,
             request_metadata_getter=None,
+            platform_credentials=self._platform_credentials,
         )
         self._narrator_manager.add_listener(self._narrator_listener)
 

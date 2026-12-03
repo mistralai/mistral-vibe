@@ -4,6 +4,7 @@
 mod api_key;
 mod browser_sign_in;
 mod custom_domain;
+mod device_sign_in;
 mod hint_row;
 mod input;
 mod options;

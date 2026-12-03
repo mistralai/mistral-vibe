@@ -246,6 +246,9 @@ fn handle_key_inner(
         return exit;
     }
     let key = keymap::line_alias(key);
+    if !matches!(key.code, KeyCode::Up | KeyCode::Down) || !key.modifiers.is_empty() {
+        app.chat_input.vertical_column = None;
+    }
     app.chat_input.normalize_positions();
     // The subagent list owns navigation and selection while focused; other
     // keys fall through, and the unfocused composer never edits.
@@ -466,30 +469,21 @@ fn handle_key_inner(
         // they recall input history.
         KeyCode::Up => {
             app.chat_input.scroll = None;
-            let (target, moved_row) = crate::ui::chat_input::vertical_cursor(app, false);
+            let (target, column, moved_row) = crate::ui::chat_input::vertical_move(app, false);
+            app.chat_input.vertical_column = None;
             if !handle_history_up(app, !moved_row) {
-                let from = app.chat_input.cursor;
-                app.chat_input.cursor = target;
-                app.chat_input.anchor = None;
-                app.chat_input.snap_cursor(from);
-                mark_cursor_moved(app);
-                completion_manager::refresh(app);
+                move_vertically(app, target, column);
             }
         }
         KeyCode::Down => {
             app.chat_input.scroll = None;
-            let (target, moved_row) = crate::ui::chat_input::vertical_cursor(app, true);
-            let history = handle_history_down(app, !moved_row);
-            if !history {
+            let (target, column, moved_row) = crate::ui::chat_input::vertical_move(app, true);
+            app.chat_input.vertical_column = None;
+            if !handle_history_down(app, !moved_row) {
                 if !moved_row {
                     app.set_app_focus(true);
                 }
-                let from = app.chat_input.cursor;
-                app.chat_input.cursor = target;
-                app.chat_input.anchor = None;
-                app.chat_input.snap_cursor(from);
-                mark_cursor_moved(app);
-                completion_manager::refresh(app);
+                move_vertically(app, target, column);
             }
         }
         KeyCode::Tab => completion_manager::tab(app),
@@ -544,6 +538,22 @@ fn handle_escape(app: &mut App, client: &Arc<Client>) {
     reset_history_state(app);
     crate::composer_history::clear(app);
     completion_manager::input_changed(app);
+}
+
+/// Move the caret to an Up/Down `target`, keeping the `column` the next Up/Down aims at.
+fn move_vertically(app: &mut App, target: usize, column: usize) {
+    let from = app.chat_input.cursor;
+    app.chat_input.cursor = target;
+    app.chat_input.anchor = None;
+    app.chat_input.snap_cursor(from);
+    let chat = &mut app.chat_input;
+    chat.vertical_column = Some(crate::app::VerticalColumn {
+        cursor: chat.cursor,
+        input_len: chat.input.len(),
+        column,
+    });
+    mark_cursor_moved(app);
+    completion_manager::refresh(app);
 }
 
 fn move_cursor_page(app: &mut App, down: bool) {

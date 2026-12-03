@@ -159,12 +159,12 @@ fn build_resume_argv_preserves_flag_order_and_spelling_from_raw_args() {
             "--trust".to_owned(),
             "--approval-policy=ask".to_owned(),
             "--agent".to_owned(),
-            "lean".to_owned(),
+            "reviewer".to_owned(),
             "initial prompt".to_owned(),
         ],
     };
     let agent_config = AgentConfig {
-        agent: Some("lean".to_owned()),
+        agent: Some("reviewer".to_owned()),
         approval_policy: Some("ask".to_owned()),
         trust_workspace: true,
         ..AgentConfig::default()
@@ -174,7 +174,7 @@ fn build_resume_argv_preserves_flag_order_and_spelling_from_raw_args() {
         resumable_session_id: Some("11111111-1111-4111-8111-111111111111"),
         agent_config: &agent_config,
         start_model: &StartModel::default(),
-        active_agent: Some("lean"),
+        active_agent: Some("reviewer"),
         active_policy: Some("ask"),
         default_agent: Some("default"),
         default_policy: Some("default"),
@@ -189,7 +189,7 @@ fn build_resume_argv_preserves_flag_order_and_spelling_from_raw_args() {
             "--trust",
             "--approval-policy=ask",
             "--agent",
-            "lean",
+            "reviewer",
         ]
     );
 }

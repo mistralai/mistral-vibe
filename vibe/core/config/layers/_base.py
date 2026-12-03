@@ -41,6 +41,10 @@ class BaseTomlConfigLayer(ConfigLayer[RawConfig]):
         """The TOML file this layer reads from and writes to."""
         ...
 
+    @property
+    def file_path(self) -> Path:
+        return self._target_path
+
     async def _build_config_snapshot(self) -> LayerConfigSnapshot:
         try:
             return await asyncio.to_thread(_read_toml_snapshot, self._target_path)

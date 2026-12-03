@@ -1040,22 +1040,6 @@
           ]
         },
         {
-          "name": "installed_agents",
-          "kind": "list",
-          "description": "A list of opt-in builtin agent names that have been explicitly installed.",
-          "value": [],
-          "path": "/installed_agents",
-          "popular": false,
-          "enumChoices": [],
-          "valueLabels": {},
-          "layerValues": [
-            {
-              "layer": "default",
-              "value": []
-            }
-          ]
-        },
-        {
           "name": "default_agent",
           "kind": "str",
           "description": "Agent profile to use when no --agent flag is passed. Builtin: ask, accept-edits, smart-approve, auto-approve. Applies in both interactive and programmatic (-p/--prompt) mode.",

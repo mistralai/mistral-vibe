@@ -38,9 +38,14 @@ from .content import ContentBlock, TextContentBlock, refuse_unsupported_blocks
 type FileChangeStatus = Literal["proposed", "approved", "denied", "applied", "failed"]
 type NoticeLevel = Literal["info", "warning", "error"]
 type NoticeKind = Literal["tool_discovery", "operation_progress"]
-type CheckpointKind = Literal[
-    "compaction", "rollback", "resume", "custom", "model_change", "relocation"
+type RelocationCheckpointKind = Annotated[
+    Literal["relocation"], Field(json_schema_extra=EXPERIMENTAL)
 ]
+"""Experimental: a minor release may change or remove it. Only a local session manager that
+binds the working folder writes it."""
+type CheckpointKind = (
+    Literal["compaction", "rollback", "resume", "custom", "model_change"] | RelocationCheckpointKind
+)
 type HistoryEntryType = Annotated[
     Literal[
         "message",

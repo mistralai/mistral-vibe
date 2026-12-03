@@ -26,7 +26,10 @@ import json
 import logging
 from pathlib import Path
 import tempfile
-from typing import Any, TypedDict, cast
+from typing import TYPE_CHECKING, Any, TypedDict, cast
+
+if TYPE_CHECKING:
+    from vibe.app_server._workspace_assets import WorkspaceAssetsCache
 
 from pydantic import JsonValue, ValidationError
 
@@ -131,6 +134,7 @@ class LocalPluginsController:
         builtin_plugin_roots: Callable[[], Sequence[Path]],
         connector_catalog: ConnectorCatalogReader | None = None,
         credentials: PlatformCredentialFactory | None = None,
+        workspace_assets: WorkspaceAssetsCache | None = None,
     ) -> None:
         """``session_files(None)`` is the user's own config, the one toggles write."""
         self._session_files = session_files
@@ -138,6 +142,7 @@ class LocalPluginsController:
         self._builtin_plugin_roots = builtin_plugin_roots
         self._connector_catalog = connector_catalog
         self._credentials = credentials
+        self._workspace_assets = workspace_assets
 
     async def dispatch(
         self,
@@ -374,6 +379,7 @@ class LocalPluginsController:
                 data_root_base=PLUGIN_DATA_DIR.path,
                 config_orchestrator=orchestrator,
                 credentials=self._credentials,
+                asset_cache=self._workspace_assets,
             ).resolve()
 
         try:
@@ -602,6 +608,7 @@ class LocalPluginsController:
                 ),
                 config_orchestrator=orchestrator,
                 credentials=self._credentials,
+                asset_cache=self._workspace_assets,
             ).resolve()
 
         return orchestrator, await asyncio.to_thread(resolve)

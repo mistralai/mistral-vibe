@@ -50,6 +50,7 @@ from mistralai_vibe_local_harness.vibe._runtime_config import (
     ProviderStreamDelta,
     RequestSentTelemetry,
 )
+from mistralai_vibe_local_harness.vibe._session_metadata import provider_metadata
 from mistralai_vibe_local_harness.vibe.adapters._aws_errors import (
     refuses_aws_credential,
 )
@@ -448,6 +449,7 @@ async def _call_provider(
     malformed: MalformedToolCalls,
 ) -> RustCompletionResult:
     """Run the completion on the configured backend with ``credential``."""
+    metadata = provider_metadata(request_config, action.purpose, action.iteration)
     if request_config.backend == "mistral":
         # Compaction streams too, although nothing is published from it: a
         # long summary sent as one plain response transfers no bytes until
@@ -459,11 +461,7 @@ async def _call_provider(
             credential,
             route,
             stream=True,
-            metadata=(
-                request_config.completion_metadata(action.purpose, action.iteration)
-                if request_config.completion_metadata is not None
-                else None
-            ),
+            metadata=metadata,
             on_retry=on_retry,
             on_delta=on_delta,
             malformed=malformed,
@@ -475,6 +473,7 @@ async def _call_provider(
             request_config,
             credential,
             route=route,
+            metadata=metadata,
             on_retry=on_retry,
             on_delta=on_delta,
             malformed=malformed,

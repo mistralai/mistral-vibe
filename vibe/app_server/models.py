@@ -5,7 +5,7 @@ from enum import StrEnum, auto
 from functools import cache
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, JsonValue, TypeAdapter, model_validator
+from pydantic import BeforeValidator, Field, JsonValue, TypeAdapter, model_validator
 
 from vibe.agents import AgentSafety, AgentType
 from vibe.app_server._effect_models import (
@@ -332,6 +332,46 @@ class ApprovalDecision(ProtocolModel):
     path_scope: PathGrantScope | None = None
 
 
+class ApprovalGate(StrEnum):
+    """What asked: smart approve's classifier, its guard (a call the classifier
+    or the user's rules cannot clear), the permission gate, or a hook; or a gate
+    a later Runtime added, which is treated like the guard.
+    """
+
+    CLASSIFY = auto()
+    GUARD = auto()
+    ASK = auto()
+    HOOK = auto()
+    UNKNOWN = auto()
+
+
+def _known_gate(value: object) -> object:
+    if value is None or isinstance(value, ApprovalGate):
+        return value
+    if isinstance(value, str) and value in ApprovalGate._value2member_map_:
+        return value
+    return ApprovalGate.UNKNOWN
+
+
+class GrantScopeKind(StrEnum):
+    READS_UNDER = auto()
+    PATHS_UNDER = auto()
+    PATH = auto()
+    COMMAND_PREFIX = auto()
+    EXACT_COMMAND = auto()
+    EXACT_CALL = auto()
+    WORKSPACE_EDITS = auto()
+    TOOL = auto()
+    PERMISSION = auto()
+
+
+class GrantScope(ProtocolModel):
+    """One class of call a remembered approval covers; clients word it."""
+
+    kind: GrantScopeKind
+    subject: str | None = None
+
+
 class ApprovalCallbackDetail(ProtocolModel):
     kind: Literal["approval"] = "approval"
     effect: EffectDetail
@@ -344,6 +384,12 @@ class ApprovalCallbackDetail(ProtocolModel):
     # Why approval is being requested (e.g. smart approve's risk reason); shown in the
     # approval dialog. None for the static per-tool permission gate.
     reason: str | None = None
+    # None from a Runtime that predates it; UNKNOWN for a gate a later one added.
+    gate: Annotated[ApprovalGate | None, BeforeValidator(_known_gate)] = None
+    # What each remembering answer offered would cover.
+    grant_scopes: dict[ApprovalDecisionType, list[GrantScope]] = Field(
+        default_factory=dict
+    )
 
 
 class UserInputCallbackDetail(ProtocolModel):
@@ -1197,6 +1243,11 @@ class PublicSessionProject(ProtocolModel):
     id: str | None = None
 
 
+# Why this app server shows a session it will not run: a newer build keeps it
+# in a store layout this one only reads.
+type ReadOnlyReason = Literal["store_requires_newer_writer"]
+
+
 class PublicSession(ProtocolModel):
     id: str
     root_session_id: str | None = None
@@ -1264,6 +1315,11 @@ class PublicSession(ProtocolModel):
     # None while unstamped. A listing stamps an unstamped session whose folder is
     # a local project's.
     project: PublicSessionProject | None = None
+    # Set when the session can be read and forked here but takes no turn;
+    # omitted otherwise so old clients and old servers keep working (ADR 0014).
+    read_only_reason: ReadOnlyReason | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def _default_bumped_at(self) -> Self:

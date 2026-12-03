@@ -48,6 +48,7 @@ import weakref
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from mistralai_vibe_local_harness.session_protocol import PublicSession
+from mistralai_vibe_local_harness.vibe import _session_log
 from mistralai_vibe_local_harness.vibe._errors import HarnessSessionBusyError
 from mistralai_vibe_local_harness.vibe._projection import with_session_preview
 from mistralai_vibe_local_harness.vibe._storage import (
@@ -55,6 +56,7 @@ from mistralai_vibe_local_harness.vibe._storage import (
     CurrentPointerV1,
     HeldGeneration,
     ImportProvenanceV1,
+    LogPointerV1,
     SessionLease,
     SessionMetadataV1,
     StoredSession,
@@ -94,7 +96,7 @@ _PRE_SAVE_LEFTOVER = re.compile(
 )
 # What a first save writes: a folder holding either without a pointer lost one,
 # unless its first save is under way.
-_SAVED_DATA = ("journal", "generations")
+_SAVED_DATA = ("journal", "generations", _session_log.LOGS_DIRNAME)
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +115,8 @@ def _file_signature(result: os.stat_result) -> _FileSignature:
 class _PointerDigest:
     signature: _FileSignature
     current_sha256: str
-    journal_path: str
+    journal_path: str | None
+    """None for a log session, whose current log can change under one pointer."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -267,11 +270,18 @@ class _CatalogModel(BaseModel):
 
 class SessionCatalogKeyV1(_CatalogModel):
     current_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    journal_path: str = Field(pattern=r"^journal/[0-9]{16}\.jsonl$")
+    # A log session's key names its current log.
+    journal_path: str = Field(
+        pattern=r"^(journal/[0-9]{16}|logs/[0-9]{16}-[0-9a-f]{32})\.jsonl$"
+    )
     journal_size: int = Field(ge=0)
     # Nanosecond timestamps exceed the integer range a double holds exactly, so
     # preserve the exact filesystem value as decimal text.
     journal_mtime_ns: str = Field(pattern=r"^[0-9]+$")
+
+    @property
+    def is_log(self) -> bool:
+        return self.journal_path.startswith(f"{_session_log.LOGS_DIRNAME}/")
 
 
 class SessionCatalogEntryV1(_CatalogModel):
@@ -1080,15 +1090,22 @@ class UnifiedSessionCatalog:
         pointer = self._read_pointer(session_id, Path(session_path, "CURRENT"))
         if pointer is None:
             return None
-        journal_root = os.lstat(os.path.join(session_path, "journal"))
-        if not stat.S_ISDIR(journal_root.st_mode):
-            raise ValueError("recovery journal root must be a directory")
-        journal_stat = os.lstat(os.path.join(session_path, pointer.journal_path))
+        journal_path = pointer.journal_path
+        if journal_path is None:
+            log = _session_log.current_log(Path(session_path))
+            if log is None:
+                raise ValueError("session log is missing")
+            journal_path = f"{_session_log.LOGS_DIRNAME}/{log.path.name}"
+        else:
+            journal_root = os.lstat(os.path.join(session_path, "journal"))
+            if not stat.S_ISDIR(journal_root.st_mode):
+                raise ValueError("recovery journal root must be a directory")
+        journal_stat = os.lstat(os.path.join(session_path, journal_path))
         if not stat.S_ISREG(journal_stat.st_mode):
             raise ValueError("recovery journal must be a regular file")
         return SessionCatalogKeyV1(
             current_sha256=pointer.current_sha256,
-            journal_path=pointer.journal_path,
+            journal_path=journal_path,
             journal_size=journal_stat.st_size,
             journal_mtime_ns=str(journal_stat.st_mtime_ns),
         )
@@ -1113,7 +1130,11 @@ class UnifiedSessionCatalog:
         if cached is not None and cached.signature == signature:
             return cached
         current_value, current_bytes = _read_document_bytes(current_path)
-        current = CurrentPointerV1.model_validate(current_value)
+        current = (
+            LogPointerV1.model_validate(current_value)
+            if LogPointerV1.describes(current_value)
+            else CurrentPointerV1.model_validate(current_value)
+        )
         if current.session_id != session_id:
             raise ValueError("CURRENT names another session")
         if current.store_format_minor > READABLE_STORE_FORMAT_MINOR:
@@ -1121,7 +1142,11 @@ class UnifiedSessionCatalog:
         digest = _PointerDigest(
             signature=signature,
             current_sha256=hashlib.sha256(current_bytes).hexdigest(),
-            journal_path=f"journal/{current.snapshot_sequence + 1:016d}.jsonl",
+            journal_path=(
+                None
+                if isinstance(current, LogPointerV1)
+                else f"journal/{current.snapshot_sequence + 1:016d}.jsonl"
+            ),
         )
         self._cache.pointers[session_id] = digest
         return digest

@@ -1,15 +1,11 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Iterator
-import functools
+from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from acp.schema import Implementation
 import pytest
-import sentry_sdk
-from sentry_sdk.envelope import Envelope
-from sentry_sdk.transport import Transport
 
 from tests.acp.test_authenticate import build_mistral_provider
 from tests.stubs.fake_client import FakeClient
@@ -21,34 +17,7 @@ from vibe.app_server.protocol import (
     ProtocolErrorCode,
 )
 from vibe.app_server.session import AppServerSession
-from vibe.observability.sentry import _close_sentry, init_sentry
 from vibe.setup.auth.onboarding_context import OnboardingContext
-
-
-@pytest.fixture
-def sentry_events(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[dict[str, Any]]]:
-    events: list[dict[str, Any]] = []
-
-    class _CapturingTransport(Transport):
-        def capture_envelope(self, envelope: Envelope) -> None:
-            if (event := envelope.get_event()) is not None:
-                events.append(cast(dict[str, Any], event))
-
-    monkeypatch.setattr(
-        "vibe.observability.sentry._ACP_SENTRY_DSN", "http://key@127.0.0.1:9/1"
-    )
-    monkeypatch.setattr(
-        sentry_sdk,
-        "init",
-        functools.partial(sentry_sdk.init, transport=_CapturingTransport),
-    )
-    assert init_sentry(
-        enabled=True,
-        headless=True,
-        tags={"client_name": "vibe_acp", "client_version": "1.0.0"},
-    )
-    yield events
-    _close_sentry()
 
 
 async def _onboarding_context() -> OnboardingContext:

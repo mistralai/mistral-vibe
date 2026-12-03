@@ -1,0 +1,763 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import textwrap
+from typing import Any
+
+import pytest
+
+from scripts.perf import __main__ as perf_main, shared, shared_probe
+from scripts.perf.launch import Launcher, Variant
+
+
+def test_parse_ps_tree_with_comm_sums_root_and_descendants() -> None:
+    ps_out = (
+        "  100     1 102400 /usr/bin/python3\n"
+        "  200   100  20480 /usr/bin/python3\n"
+        "  201   100  10240 /bin/vibe-background\n"
+        "  300   200   5120 /usr/bin/node\n"
+        "  999     1  50000 /usr/bin/other\n"
+    )
+
+    tree = shared.parse_ps_tree_with_comm(ps_out, 100)
+
+    assert tree["root_rss_mib"] == 100.0
+    assert tree["descendant_rss_mib"] == 35.0
+    assert tree["tree_rss_mib"] == 135.0
+    assert tree["live_children"] == 3
+    assert tree["descendants_by_comm"] == {
+        "python3": 1,
+        "vibe-background": 1,
+        "node": 1,
+    }
+
+
+def test_failed_or_missing_ps_tree_reports_unknown_instead_of_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    missing = shared.parse_ps_tree_with_comm("  200 100 4096 /bin/child\n", 100)
+    assert missing["root_rss_mib"] is None
+    assert missing["descendant_rss_mib"] is None
+    assert missing["tree_rss_mib"] is None
+    assert missing["live_children"] is None
+
+    def fail_run(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("ps failed")
+
+    monkeypatch.setattr(shared.subprocess, "run", fail_run)
+    failed = shared.sample_os_tree(100)
+    assert failed["live_children"] is None
+    assert failed["descendant_rss_mib"] is None
+
+    snap = _make_snap(fp=100.0, rss=110.0)
+    snap["os_tree"] = failed
+    sc = shared.finalize_scenario(
+        name="empty",
+        counts=(1,),
+        snapshots={"0_sessions": snap, "1_sessions": snap, "after_close": snap},
+        step_walls={"1_sessions": 0.1},
+    )
+    assert sc["summary"]["peak_live_children"] is None
+    assert sc["summary"]["post_close_live_children"] is None
+    md = shared.render_run_markdown({
+        "variant": "test",
+        "sha": "a" * 40,
+        "traced": False,
+        "scenarios": {"empty": sc},
+    })
+    row = next(line for line in md.splitlines() if line.startswith("| `after_close`"))
+    assert row.split(" | ")[4] == "–"
+
+
+def test_parse_lsof_fds_counts_only_numeric_fds_by_type() -> None:
+    lsof_out = (
+        "p123\n"
+        "fcwd\ntDIR\n"
+        "ftxt\ntREG\n"
+        "f0\ntCHR\n"
+        "f1\ntPIPE\n"
+        "f2\ntPIPE\n"
+        "f5\ntREG\n"
+        "f6\ntIPv4\n"
+    )
+
+    total, by_type = shared.parse_lsof_fds(lsof_out)
+
+    assert total == 5
+    assert by_type == {"CHR": 1, "PIPE": 2, "REG": 1, "IPv4": 1}
+
+
+@pytest.mark.parametrize(
+    ("target", "kind"),
+    [
+        ("pipe:[12345]", "PIPE"),
+        ("socket:[999]", "SOCKET"),
+        ("anon_inode:[eventpoll]", "ANON"),
+        ("/tmp/session.lock", "REG"),
+        ("something-else", "OTHER"),
+    ],
+)
+def test_classify_linux_fd_target(target: str, kind: str) -> None:
+    assert shared.classify_linux_fd_target(target) == kind
+
+
+@pytest.mark.timeout(30)
+def test_fake_mcp_stdio_round_trip() -> None:
+    mcp_script = Path(shared.__file__).with_name("fake_mcp.py")
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "demo_echo", "arguments": {"text": "hello"}},
+        },
+        {"jsonrpc": "2.0", "id": 4, "method": "ping", "params": {}},
+    ]
+    proc = subprocess.run(
+        [sys.executable, str(mcp_script), "demo"],
+        input="\n".join(json.dumps(r) for r in requests) + "\n",
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+
+    responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    assert [r["id"] for r in responses] == [1, 2, 3, 4]
+    assert responses[0]["result"]["serverInfo"]["name"] == "demo"
+    assert responses[1]["result"]["tools"][0]["name"] == "demo_echo"
+    assert responses[2]["result"]["content"] == [{"type": "text", "text": "hello"}]
+    assert responses[3]["result"] == {}
+
+
+_PROBE_SCRIPT = """
+import asyncio, json, sys
+from pathlib import Path
+sys.path.insert(0, {perf!r})
+import shared_probe
+
+class HarnessProcess:
+    pass
+
+probe = shared_probe.SharedProbe(traced={traced!r})
+probe.install()
+before_imports = ("httpx" in sys.modules, "httpx2" in sys.modules)
+s1 = probe.take_snapshot()
+kept = [HarnessProcess() for _ in range(3)]
+import httpx
+with httpx.Client():
+    pass
+s2 = probe.take_snapshot()
+print(json.dumps({{
+    "before_imports": list(before_imports),
+    "s1": s1,
+    "s2": s2,
+    "kept": len(kept),
+}}))
+"""
+
+
+@pytest.mark.parametrize("traced", [False, True])
+@pytest.mark.timeout(60)
+def test_shared_probe_collects_light_and_traced_snapshots(
+    tmp_path: Path, traced: bool
+) -> None:
+    script = tmp_path / f"probe_{traced}.py"
+    script.write_text(
+        textwrap.dedent(_PROBE_SCRIPT).format(
+            perf=str(Path(shared_probe.__file__).parent), traced=traced
+        )
+    )
+
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+
+    data = json.loads(result.stdout)
+    assert data["before_imports"] == [False, False]
+    s1, s2 = data["s1"], data["s2"]
+    assert s2["class_counts"].get("HarnessProcess", 0) >= 3
+    assert s2["http_client_creations"].get("httpx.Client") == 1
+    assert s2["gc_objects"] > 0
+    assert s2["cpu_total_s"] >= s1["cpu_total_s"]
+    if traced:
+        assert s1["traced_mib"] == 0.0
+        assert s2["traced_mib"] > 0.0
+        assert isinstance(s2["top_traced_diff_prev"], list)
+    else:
+        assert s1["traced_mib"] is None
+        assert s2["traced_mib"] is None
+        assert s2["top_traced_diff_prev"] == []
+
+
+def _make_snap(
+    *,
+    fp: float,
+    rss: float,
+    desc_rss: float = 0.0,
+    children: int = 0,
+    threads: int = 10,
+    fds: int = 14,
+    gc_objects: int = 30000,
+    gc_ms: float = 10.0,
+    cpu_s: float = 1.0,
+    http: dict[str, int] | None = None,
+    classes: dict[str, int] | None = None,
+    traced_mib: float | None = None,
+    top_diff: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    return {
+        "phys_footprint_mib": fp,
+        "resident_mib": rss,
+        "gc_objects": gc_objects,
+        "gc_collect_ms": gc_ms,
+        "cpu_total_s": cpu_s,
+        "threads": threads,
+        "open_fds": fds,
+        "open_fd_types": {"REG": fds},
+        "http_client_creations": http or {},
+        "class_counts": classes or {},
+        "traced_mib": traced_mib,
+        "traced_peak_mib": traced_mib,
+        "top_traced_diff_prev": top_diff or [],
+        "top_traced_diff_base": top_diff or [],
+        "os_tree": {
+            "root_rss_mib": rss,
+            "descendant_rss_mib": desc_rss,
+            "tree_rss_mib": round(rss + desc_rss, 2),
+            "live_children": children,
+            "descendants_by_comm": {"python": children} if children else {},
+        },
+    }
+
+
+def _sample_report(
+    label: str, *, fp20: float, http20: int, children10: int = 30, traced: bool = False
+) -> dict[str, Any]:
+    s0 = _make_snap(fp=100.0, rss=110.0, cpu_s=1.0, traced_mib=0.0 if traced else None)
+    s1 = _make_snap(
+        fp=120.0,
+        rss=130.0,
+        threads=12,
+        fds=16,
+        gc_objects=40000,
+        cpu_s=1.5,
+        http={"httpx2.AsyncClient": 1},
+        classes={"HarnessProcess": 2, "SessionConfigCache": 4},
+        traced_mib=10.0 if traced else None,
+    )
+    s10 = _make_snap(
+        fp=150.0,
+        rss=160.0,
+        threads=21,
+        fds=25,
+        gc_objects=90000,
+        cpu_s=2.5,
+        http={"httpx2.AsyncClient": 10},
+        classes={"HarnessProcess": 11, "SessionConfigCache": 22},
+        traced_mib=25.0 if traced else None,
+    )
+    s20 = _make_snap(
+        fp=fp20,
+        rss=fp20 + 10.0,
+        threads=31,
+        fds=35,
+        gc_objects=150000,
+        gc_ms=45.0,
+        cpu_s=3.5,
+        http={"httpx2.AsyncClient": http20},
+        classes={"HarnessProcess": 21, "SessionConfigCache": 42},
+        traced_mib=45.0 if traced else None,
+        top_diff=[{"loc": "foo.py:10", "size_diff_kib": 123.4, "count_diff": 50}]
+        if traced
+        else [],
+    )
+    post = _make_snap(
+        fp=fp20 - 10.0,
+        rss=fp20,
+        threads=10,
+        fds=14,
+        gc_objects=45000,
+        cpu_s=3.6,
+        http={"httpx2.AsyncClient": http20},
+        traced_mib=5.0 if traced else None,
+    )
+    empty_sc = shared.finalize_scenario(
+        name="empty",
+        counts=(1, 10, 20),
+        snapshots={
+            "0_sessions": s0,
+            "1_sessions": s1,
+            "10_sessions": s10,
+            "20_sessions": s20,
+            "after_close": post,
+        },
+        step_walls={"1_sessions": 0.4, "10_sessions": 1.8, "20_sessions": 2.0},
+    )
+    mcp_sc = shared.finalize_scenario(
+        name="stdio_mcp",
+        counts=(1, 10),
+        snapshots={
+            "0_sessions": s0,
+            "1_sessions": _make_snap(fp=130.0, rss=140.0, desc_rss=60.0, children=3),
+            "10_sessions": _make_snap(
+                fp=180.0,
+                rss=190.0,
+                desc_rss=children10 * 20.0,
+                children=children10,
+                fds=20 + children10 * 3,
+                http={"httpx2.AsyncClient": http20},
+                classes={"MCPStdioPool": 10},
+            ),
+            "after_close": _make_snap(fp=150.0, rss=160.0, children=0, fds=14),
+        },
+        step_walls={"1_sessions": 0.5, "10_sessions": 3.0},
+    )
+    return {
+        "variant": label,
+        "runtime": "local",
+        "sha": "a" * 40,
+        "traced": traced,
+        "scenarios": {"empty": empty_sc, "stdio_mcp": mcp_sc},
+    }
+
+
+def test_finalize_scenario_computes_steady_state_deltas() -> None:
+    report = _sample_report("base@local", fp20=180.0, http20=20, traced=True)
+    summary = report["scenarios"]["empty"]["summary"]
+
+    assert summary["peak_sessions"] == 20
+    assert summary["peak_phys_footprint_mib"] == 180.0
+    assert summary["steady_phys_footprint_mib_per_session"] == 3.0
+    assert summary["steady_cpu_ms_per_session"] == 100.0
+    assert summary["steady_wall_ms_per_session"] == 200.0
+    assert summary["total_http_clients"] == 20
+    assert summary["steady_traced_kib_per_session"] == 2048.0
+
+
+def test_render_run_and_compare_markdown_show_deltas_and_retainers() -> None:
+    base = _sample_report("base@local", fp20=200.0, http20=20, children10=30)
+    head = _sample_report("head@local", fp20=160.0, http20=2, children10=3)
+    traced = _sample_report("traced@local", fp20=200.0, http20=20, traced=True)
+    traced["scenarios"]["stdio_mcp"] = {
+        "status": "skipped",
+        "skip_reason": "target runtime does not support stdio MCP servers yet",
+    }
+
+    run_md = shared.render_run_markdown(traced)
+    assert "### Scenario: `empty`" in run_md
+    assert "foo.py:10" in run_md
+    assert "SessionConfigCache" in run_md
+    assert "Skipped: target runtime does not support stdio MCP servers yet" in run_md
+
+    cmp_md = shared.render_compare_markdown(base, head)
+    assert "## Compare: `base@local` vs `head@local`" in cmp_md
+    assert "-90%" in cmp_md
+    assert "✅" in cmp_md
+    assert "peak live children" in cmp_md
+
+
+def test_cli_parser_accepts_shared_run_and_compare() -> None:
+    parser = perf_main.build_parser()
+
+    run_args = parser.parse_args([
+        "shared",
+        "run",
+        ".@target",
+        "--scenarios",
+        "empty,history",
+        "--turns",
+        "5",
+        "--counts",
+        "1,2",
+        "--traced",
+    ])
+    assert run_args.command == "shared"
+    assert run_args.shared_command == "run"
+    assert run_args.variant == ".@target"
+    assert run_args.scenarios == "empty,history"
+    assert run_args.turns == 5
+    assert run_args.counts == "1,2"
+    assert run_args.traced is True
+
+    cmp_args = parser.parse_args([
+        "shared",
+        "compare",
+        "origin/main@local",
+        ".@local",
+        "--scenarios",
+        "empty",
+    ])
+    assert cmp_args.command == "shared"
+    assert cmp_args.shared_command == "compare"
+    assert cmp_args.a == "origin/main@local"
+    assert cmp_args.b == ".@local"
+
+
+def test_run_variant_skips_stdio_mcp_on_target_and_cleans_readonly_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen_homes: list[Path] = []
+
+    async def fake_empty(
+        launcher: Launcher,
+        workdir: Path,
+        spec: shared.SharedSpec,
+        *,
+        scratch_root: Path,
+    ) -> dict[str, Any]:
+        ro_dir = scratch_root / "vibe_home" / "plugins" / "ro"
+        ro_dir.mkdir(parents=True)
+        ro_file = ro_dir / "manifest.json"
+        ro_file.write_text("{}")
+        ro_file.chmod(stat.S_IRUSR)
+        ro_dir.chmod(stat.S_IRUSR | stat.S_IXUSR)
+        seen_homes.append(scratch_root)
+        return _sample_report(launcher.variant.label, fp20=180.0, http20=2)[
+            "scenarios"
+        ]["empty"]
+
+    monkeypatch.setattr(shared, "run_scenario_empty", fake_empty)
+    launcher = Launcher(Variant.parse(".@target"), tmp_path, "b" * 40)
+    spec = shared.SharedSpec(
+        scenarios=("empty", "stdio_mcp"), counts=(1, 2), mcp_counts=(1, 2), turns=2
+    )
+
+    result = asyncio.run(shared.run_variant(launcher, spec))
+
+    assert result["runtime"] == "target"
+    assert result["scenarios"]["empty"]["status"] == "ok"
+    assert result["scenarios"]["stdio_mcp"]["status"] == "skipped"
+    assert seen_homes and not seen_homes[0].exists()
+
+
+def test_shared_fake_model_streams_text_and_mcp_tool_calls() -> None:
+    async def exercise() -> tuple[str, str]:
+        model = shared.SharedFakeModel(mcp_tool_calls=("fake_mcp_1", "fake_mcp_2"))
+        port = await model.start()
+        try:
+
+            async def post(text: str) -> str:
+                body = json.dumps({
+                    "messages": [{"role": "user", "content": text}],
+                    "stream": True,
+                }).encode()
+                req = (
+                    b"POST /v1/chat/completions HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode()
+                    + body
+                )
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                writer.write(req)
+                await writer.drain()
+                raw = await reader.readuntil(b"0\r\n\r\n")
+                writer.close()
+                await writer.wait_closed()
+                return raw.decode("utf-8", errors="replace")
+
+            normal = await post("Hello session 1")
+            mcp = await post("CALL_MCPS session 1")
+            return normal, mcp
+        finally:
+            await model.close()
+
+    normal, mcp = asyncio.run(exercise())
+    assert "Turn response #1." in normal
+    assert "data: [DONE]" in normal
+    assert "run_typescript" in mcp
+    assert "tools.mcp_fake_mcp_1.fake_mcp_1_echo" in mcp
+    assert "tools.mcp_fake_mcp_2.fake_mcp_2_echo" in mcp
+
+
+def test_scenario_history_orchestration_with_stub_driver(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(shared, "SETTLE_DELAY_S", 0.0)
+    monkeypatch.setattr(shared, "POST_CLOSE_DELAY_S", 0.0)
+
+    class StubApp:
+        def __init__(self) -> None:
+            self._ch = 1
+            self.requests: list[tuple[str, str, dict[str, Any]]] = []
+            self.closed_channels: list[str] = []
+            self.stopped = False
+
+        def new_channel(self) -> str:
+            self._ch += 1
+            return str(self._ch)
+
+        async def request(
+            self, channel: str, method: str, params: dict[str, Any], **_kw: Any
+        ) -> dict[str, Any]:
+            self.requests.append((channel, method, params))
+            if method == "session/start":
+                return {"state": {"session": {"id": f"sess-{channel}"}}}
+            return {}
+
+        async def stop(self, **_kw: Any) -> None:
+            self.stopped = True
+
+    class StubDriver:
+        def __init__(self, *, probed: bool) -> None:
+            self.app = StubApp()
+            self.probed = probed
+            self.turns: list[tuple[str, str]] = []
+            self.snap_calls = 0
+
+        async def init_channel(self, channel: str) -> None:
+            pass
+
+        async def close_channel(self, channel: str) -> None:
+            self.app.closed_channels.append(channel)
+
+        async def run_turn(self, channel: str, session_id: str, text: str) -> None:
+            self.turns.append((session_id, text))
+
+        async def snapshot(self) -> dict[str, Any]:
+            self.snap_calls += 1
+            return _make_snap(
+                fp=100.0 + self.snap_calls * 10.0,
+                rss=110.0 + self.snap_calls * 10.0,
+                cpu_s=float(self.snap_calls),
+            )
+
+    drivers: list[StubDriver] = []
+
+    async def fake_spawn(
+        _launcher: Launcher,
+        _home: Path,
+        _workdir: Path,
+        _stderr: Path,
+        *,
+        control_dir: Path | None,
+        traced: bool,
+    ) -> StubDriver:
+        drv = StubDriver(probed=control_dir is not None)
+        drivers.append(drv)
+        return drv
+
+    monkeypatch.setattr(shared, "_spawn_driver", fake_spawn)
+    launcher = Launcher(Variant.parse(".@local"), tmp_path, "c" * 40)
+    spec = shared.SharedSpec(scenarios=("history",), counts=(1, 2), turns=2)
+    workdir = tmp_path / "repo"
+    workdir.mkdir()
+
+    res = asyncio.run(
+        shared.run_scenario_history(
+            launcher, workdir, spec, scratch_root=tmp_path / "run_hist"
+        )
+    )
+
+    assert len(drivers) == 2
+    assert not drivers[0].probed and drivers[1].probed
+    assert len(drivers[0].turns) == 4
+    resumed_ids = [
+        params["sessionId"]
+        for _, method, params in drivers[1].app.requests
+        if method == "session/resume"
+    ]
+    assert resumed_ids == ["sess-2", "sess-3"]
+    assert res["status"] == "ok"
+    assert res["turns"] == 2
+    assert set(res["snapshots"]) == {
+        "0_sessions",
+        "1_sessions",
+        "2_sessions",
+        "after_close",
+    }
+    assert drivers[0].app.stopped and drivers[1].app.stopped
+
+
+def test_delta_cell_handles_zero_to_negative_as_improvement() -> None:
+    assert shared._delta_cell(0, 0, 0.05) == ("0%", "≈")
+    assert shared._delta_cell(0, -1.5, 0.05) == ("-∞", "✅")
+    assert shared._delta_cell(0, 1.5, 0.05) == ("+∞", "🔺")
+
+
+def test_shared_spec_rejects_non_positive_turns_or_mcp_servers() -> None:
+    with pytest.raises(ValueError, match="turns"):
+        shared.SharedSpec(turns=0)
+    with pytest.raises(ValueError, match="mcp_servers"):
+        shared.SharedSpec(mcp_servers=0)
+
+
+def test_shared_fake_model_reuses_keepalive_connection_and_supports_non_streaming() -> (
+    None
+):
+    async def exercise() -> tuple[str, str]:
+        model = shared.SharedFakeModel()
+        port = await model.start()
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                # Request 1: omitted stream defaults to non-streaming JSON on keep-alive
+                b1 = json.dumps({
+                    "messages": [{"role": "user", "content": "hi"}]
+                }).encode()
+                writer.write(
+                    b"POST /v1/chat/completions HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    + f"Content-Length: {len(b1)}\r\n\r\n".encode()
+                    + b1
+                )
+                await writer.drain()
+                h1 = await reader.readuntil(b"\r\n\r\n")
+                cl = next(
+                    int(line.split(b":", 1)[1].strip())
+                    for line in h1.splitlines()
+                    if line.lower().startswith(b"content-length:")
+                )
+                resp1 = (await reader.readexactly(cl)).decode()
+
+                # Request 2 on the SAME TCP connection (keep-alive): streaming SSE
+                b2 = json.dumps({
+                    "messages": [{"role": "user", "content": "hi again"}],
+                    "stream": True,
+                }).encode()
+                writer.write(
+                    b"POST /v1/chat/completions HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    + f"Content-Length: {len(b2)}\r\n\r\n".encode()
+                    + b2
+                )
+                await writer.drain()
+                await reader.readuntil(b"\r\n\r\n")
+                resp2 = (await reader.readuntil(b"0\r\n\r\n")).decode()
+                return resp1, resp2
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        finally:
+            await model.close()
+
+    resp1, resp2 = asyncio.run(exercise())
+    assert json.loads(resp1)["choices"][0]["message"]["content"].startswith(
+        "Turn response #1."
+    )
+    assert "Turn response #2." in resp2
+    assert "data: [DONE]" in resp2
+
+
+def test_shared_probe_excludes_self_cpu_and_does_not_retain_raw_snapshots() -> None:
+    import tracemalloc
+
+    was_tracing = tracemalloc.is_tracing()
+    try:
+        probe = shared_probe.SharedProbe(traced=True)
+        s1 = probe.take_snapshot()
+        kept = ["x" * 1024 for _ in range(200)]
+        s2 = probe.take_snapshot()
+        s3 = probe.take_snapshot()
+        assert len(kept) == 200
+        assert probe._probe_user_s >= 0.0
+        assert s2["cpu_total_s"] >= s1["cpu_total_s"]
+        assert s3["cpu_total_s"] >= s2["cpu_total_s"]
+        assert s3["gc_objects"] - s2["gc_objects"] < 50_000
+        assert isinstance(probe._base_stats, dict)
+        for item in (*s2["top_traced_diff_prev"], *s3["top_traced_diff_prev"]):
+            assert "shared_probe.py" not in item["loc"]
+            assert "tracemalloc.py" not in item["loc"]
+    finally:
+        if not was_tracing and tracemalloc.is_tracing():
+            tracemalloc.stop()
+
+
+def test_shared_compare_disambiguates_colliding_variant_labels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = 0
+
+    async def fake_run(launcher: Launcher, _spec: shared.SharedSpec) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        rep = _sample_report(launcher.variant.label, fp20=200.0 - calls * 20, http20=2)
+        rep["sha"] = ("a" if calls == 1 else "b") * 40
+        return rep
+
+    class FakeBench:
+        def launcher(self, variant: Variant) -> Launcher:
+            return Launcher(variant, tmp_path, "a" * 40)
+
+    monkeypatch.setattr(shared, "run_variant", fake_run)
+    args = perf_main.build_parser().parse_args([
+        "shared",
+        "compare",
+        "HEAD",
+        "HEAD",
+        "--scenarios",
+        "empty",
+        "--lock",
+        str(tmp_path / "lock"),
+    ])
+
+    asyncio.run(perf_main.cmd_shared(FakeBench(), args))  # pyright: ignore[reportArgumentType]
+
+    out = capsys.readouterr().out
+    assert "HEAD aaaaaaaa (A)" in out
+    assert "HEAD bbbbbbbb (B)" in out
+
+
+def test_post_import_loader_delegates_optional_loader_attributes(
+    tmp_path: Path,
+) -> None:
+    script = tmp_path / "loader_attr.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import sys
+            sys.path.insert(0, {perf!r})
+            import counters
+            probe = counters.Counters({{"home": __import__("pathlib").Path({home!r})}})
+            probe.install()
+            import httpx
+            assert hasattr(httpx.__loader__, "get_data")
+            print("OK")
+            """
+        ).format(perf=str(Path(shared.__file__).parent), home=str(tmp_path))
+    )
+    res = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    assert res.stdout.strip() == "OK"
+
+
+def test_shared_driver_close_channel_fails_fast_when_process_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts.perf.client import AppServer
+
+    monkeypatch.setattr(shared, "CLOSE_TIMEOUT_S", 30.0)
+
+    class DeadProcess:
+        returncode = 1
+        stdin = None
+
+        async def wait(self) -> int:
+            return 1
+
+    app = AppServer(
+        tag="t", command=[], env={}, cwd=tmp_path, stderr_path=tmp_path / "err"
+    )
+    app.process = DeadProcess()  # type: ignore[assignment]
+    app._closed["2"] = asyncio.Event()
+    driver = shared._SharedDriver(app, control_dir=None)
+
+    with pytest.raises(RuntimeError, match="app server exited"):
+        asyncio.run(asyncio.wait_for(driver.close_channel("2"), timeout=2.0))

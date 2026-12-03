@@ -7,6 +7,7 @@ than stalling the loop for every other session in the process.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 import hashlib
@@ -16,6 +17,7 @@ from pathlib import Path, PurePosixPath
 import posixpath
 import secrets
 import shutil
+import threading
 import time
 from typing import Annotated, Literal, Self
 import unicodedata
@@ -188,6 +190,26 @@ def digest_plugin_tree(
     return _digest_entries(_scan_tree(root, ignored_names))
 
 
+@dataclass(frozen=True, slots=True)
+class PluginPackageStorePolicy:
+    max_cached_tree_digests: int = 128
+
+    def __post_init__(self) -> None:
+        if self.max_cached_tree_digests < 0:
+            raise ValueError("max_cached_tree_digests must be non-negative")
+
+
+type _TreeStatEntry = tuple[str, _EntryKind, int, int, int, int, int | str]
+type _TreeStatFingerprint = tuple[_TreeStatEntry, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedTreeScan:
+    fingerprint: _TreeStatFingerprint
+    entries: tuple[_ScannedEntry, ...]
+    digest: Sha256
+
+
 class PluginPackageStore:
     """A content-addressed store for plugin package trees and snapshot bytes.
 
@@ -197,12 +219,19 @@ class PluginPackageStore:
     holds read-only checkouts that hard-link into ``blobs/``.
     """
 
-    def __init__(self, storage_root: Path) -> None:
+    def __init__(
+        self, storage_root: Path, *, policy: PluginPackageStorePolicy | None = None
+    ) -> None:
         self.root = Path(storage_root) / "plugins"
         self._blobs = self.root / "blobs"
         self._manifests = self.root / "manifests"
         self._packages = self.root / "packages"
         self._tmp = self.root / "tmp"
+        self._policy = policy or PluginPackageStorePolicy()
+        self._scan_cache: OrderedDict[tuple[Path, IgnoredNames], _CachedTreeScan] = (
+            OrderedDict()
+        )
+        self._scan_cache_lock = threading.Lock()
         self._sweep_temporaries()
 
     def ingest(
@@ -218,14 +247,13 @@ class PluginPackageStore:
         which turns the race between the Host's resolve and this ingest into a
         typed failure rather than a silently different pin.
         """
-        scanned = _scan_tree(root, ignored_names)
+        scanned, digest = self._scan_tree_cached(root, ignored_names)
         unsupported = [entry.path for entry in scanned if entry.kind == "unsupported"]
         if unsupported:
             raise PluginPackageInvalidTree(
                 "plugin tree holds entries that are neither files nor symbolic links "
                 f"and cannot be rebuilt: {', '.join(unsupported[:5])}"
             )
-        digest = _digest_entries(scanned)
         if expected is not None and expected != digest:
             raise PluginPackageMismatch(expected, digest)
 
@@ -254,6 +282,30 @@ class PluginPackageStore:
         )
         self._write_manifest(manifest)
         return digest
+
+    def _scan_tree_cached(
+        self, root: Path, ignored_names: IgnoredNames
+    ) -> tuple[Sequence[_ScannedEntry], Sha256]:
+        if self._policy.max_cached_tree_digests == 0:
+            scanned = _scan_tree(root, ignored_names)
+            return scanned, _digest_entries(scanned)
+        resolved = Path(root).resolve(strict=False)
+        key = (resolved, ignored_names)
+        fingerprint, raw_items = _scan_tree_metadata(root, ignored_names)
+        with self._scan_cache_lock:
+            cached = self._scan_cache.get(key)
+            if cached is not None and cached.fingerprint == fingerprint:
+                self._scan_cache.move_to_end(key)
+                return cached.entries, cached.digest
+        scanned = tuple(_finalize_scanned_entries(raw_items))
+        digest = _digest_entries(scanned)
+        entry = _CachedTreeScan(fingerprint=fingerprint, entries=scanned, digest=digest)
+        with self._scan_cache_lock:
+            self._scan_cache[key] = entry
+            self._scan_cache.move_to_end(key)
+            while len(self._scan_cache) > self._policy.max_cached_tree_digests:
+                self._scan_cache.popitem(last=False)
+        return scanned, digest
 
     def checkout(self, content_digest: Sha256) -> Path:
         """Rebuild the tree read-only at ``packages/<ab>/<digest>/`` and return it.
@@ -506,15 +558,19 @@ def _digest_entries(entries: Sequence[_ScannedEntry]) -> str:
     return digest.hexdigest()
 
 
-def _scan_tree(
+type _RawScannedItem = tuple[str, _EntryKind, Path, str]
+
+
+def _scan_tree_metadata(
     root: Path, ignored_names: IgnoredNames = frozenset()
-) -> list[_ScannedEntry]:
+) -> tuple[_TreeStatFingerprint, list[_RawScannedItem]]:
     root = Path(root)
     if root.is_symlink() or not root.is_dir():
         raise PluginPackageInvalidTree(
             f"plugin package root is not a directory: {root}"
         )
-    entries: list[_ScannedEntry] = []
+    stat_entries: list[_TreeStatEntry] = []
+    raw_items: list[_RawScannedItem] = []
     total_bytes = 0
     pending: list[tuple[Path, str]] = [(root, "")]
     while pending:
@@ -524,21 +580,49 @@ def _scan_tree(
                 if child.name in ignored_names:
                     continue
                 path = _entry_path(prefix, child.name)
+                child_path = Path(child.path)
                 if child.is_symlink():
-                    entries.append(
-                        _ScannedEntry("symlink", path, os.readlink(child.path))
-                    )
-                elif child.is_dir():
-                    pending.append((Path(child.path), path))
+                    st = child.stat(follow_symlinks=False)
+                    target = os.readlink(child.path)
+                    stat_entries.append((
+                        path,
+                        "symlink",
+                        st.st_dev,
+                        st.st_ino,
+                        st.st_mtime_ns,
+                        st.st_ctime_ns,
+                        target,
+                    ))
+                    raw_items.append((path, "symlink", child_path, target))
+                elif child.is_dir(follow_symlinks=False):
+                    pending.append((child_path, path))
                     continue
-                elif child.is_file():
-                    total_bytes += child.stat().st_size
-                    entries.append(
-                        _ScannedEntry("file", path, _digest_file(Path(child.path)))
-                    )
+                elif child.is_file(follow_symlinks=False):
+                    st = child.stat(follow_symlinks=False)
+                    total_bytes += st.st_size
+                    stat_entries.append((
+                        path,
+                        "file",
+                        st.st_dev,
+                        st.st_ino,
+                        st.st_mtime_ns,
+                        st.st_ctime_ns,
+                        st.st_size,
+                    ))
+                    raw_items.append((path, "file", child_path, ""))
                 else:
-                    entries.append(_ScannedEntry("unsupported", path, ""))
-                if len(entries) > MAX_PACKAGE_ENTRIES:
+                    st = child.stat(follow_symlinks=False)
+                    stat_entries.append((
+                        path,
+                        "unsupported",
+                        st.st_dev,
+                        st.st_ino,
+                        st.st_mtime_ns,
+                        st.st_ctime_ns,
+                        0,
+                    ))
+                    raw_items.append((path, "unsupported", child_path, ""))
+                if len(stat_entries) > MAX_PACKAGE_ENTRIES:
                     raise PluginPackageTooLarge(
                         f"plugin tree holds more than {MAX_PACKAGE_ENTRIES} entries: {root}"
                     )
@@ -546,9 +630,28 @@ def _scan_tree(
                     raise PluginPackageTooLarge(
                         f"plugin tree holds more than {MAX_PACKAGE_BYTES} bytes: {root}"
                     )
-    entries.sort(key=lambda entry: entry.path)
-    _reject_normalization_collisions(entries)
-    return entries
+    stat_entries.sort(key=lambda entry: entry[0])
+    raw_items.sort(key=lambda item: item[0])
+    _reject_normalization_collisions(entry[0] for entry in stat_entries)
+    return tuple(stat_entries), raw_items
+
+
+def _finalize_scanned_entries(
+    raw_items: Sequence[_RawScannedItem],
+) -> list[_ScannedEntry]:
+    return [
+        _ScannedEntry("file", path, _digest_file(child_path))
+        if kind == "file"
+        else _ScannedEntry(kind, path, target)
+        for path, kind, child_path, target in raw_items
+    ]
+
+
+def _scan_tree(
+    root: Path, ignored_names: IgnoredNames = frozenset()
+) -> list[_ScannedEntry]:
+    _, raw_items = _scan_tree_metadata(root, ignored_names)
+    return _finalize_scanned_entries(raw_items)
 
 
 def _entry_path(prefix: str, name: str) -> str:
@@ -563,14 +666,14 @@ def _entry_path(prefix: str, name: str) -> str:
     return unicodedata.normalize("NFC", f"{prefix}/{name}" if prefix else name)
 
 
-def _reject_normalization_collisions(entries: Iterable[_ScannedEntry]) -> None:
+def _reject_normalization_collisions(paths: Iterable[str]) -> None:
     seen: set[str] = set()
-    for entry in entries:
-        if entry.path in seen:
+    for path in paths:
+        if path in seen:
             raise PluginPackageInvalidTree(
-                f"plugin tree holds two entries whose names normalize to one path: {entry.path!r}"
+                f"plugin tree holds two entries whose names normalize to one path: {path!r}"
             )
-        seen.add(entry.path)
+        seen.add(path)
 
 
 def _digest_file(path: Path) -> str:
@@ -653,6 +756,7 @@ __all__ = [
     "PluginPackageInvalidTree",
     "PluginPackageMismatch",
     "PluginPackageStore",
+    "PluginPackageStorePolicy",
     "PluginPackageTooLarge",
     "PluginPackageUnavailable",
     "digest_plugin_tree",

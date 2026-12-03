@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager, nullcontext
 from typing import Protocol
 
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
@@ -39,12 +40,18 @@ class SessionConfigWriter:
         self._session_id = session_id
         self._lock = asyncio.Lock()
 
-    async def update(self, change: Callable[[AgentConfig], AgentConfig]) -> AgentConfig:
+    async def update(
+        self,
+        change: Callable[[AgentConfig], AgentConfig],
+        *,
+        admission: Callable[[], AbstractAsyncContextManager[None]] = nullcontext,
+    ) -> AgentConfig:
         """Write ``change`` of the current configuration; the written one is returned.
 
         Nothing is written when ``change`` leaves the configuration as it was.
-        The runtime's refusal, such as ``SessionConfigRejectedError`` or a Turn
-        conflict, is raised as it is.
+        A write runs inside ``admission``, which may refuse it. The runtime's
+        refusal, such as ``SessionConfigRejectedError`` or a Turn conflict, is
+        raised as it is.
         """
         async with self._lock:
             current = (
@@ -57,13 +64,14 @@ class SessionConfigWriter:
             changed = change(current)
             if changed == current:
                 return current
-            return (
-                await self._transport.request(
-                    "app_server/session/config/write",
-                    ConfigWriteParams(session_id=self._session_id, config=changed),
-                    ConfigWriteResponse,
-                )
-            ).config
+            async with admission():
+                return (
+                    await self._transport.request(
+                        "app_server/session/config/write",
+                        ConfigWriteParams(session_id=self._session_id, config=changed),
+                        ConfigWriteResponse,
+                    )
+                ).config
 
 
 __all__ = ["ConfigTransport", "SessionConfigWriter"]

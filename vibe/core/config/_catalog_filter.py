@@ -12,8 +12,17 @@ from typing import Any, Final
 
 from pydantic import TypeAdapter, ValidationError
 
-from vibe.core.config._model_aliases import CATALOG_LAYER, build_alias_index
-from vibe.core.config.models import ModelConfig, normalize_model_configs
+from vibe.core.config._model_aliases import (
+    CATALOG_LAYER,
+    build_alias_index,
+    catalog_alias_index,
+    defines_model,
+)
+from vibe.core.config.models import (
+    ModelConfig,
+    merge_model_payloads,
+    normalize_model_configs,
+)
 from vibe.observability.logging import logger
 
 # The key the GrowthBook layer carries the parsed filter under. Not a setting:
@@ -166,6 +175,90 @@ def with_remote_models(
         (name, {**data, "models": {}} if name == _DEFAULT_LAYER else data)
         for name, data in layers
     ]
+
+
+def without_settings_on_hidden_models(
+    unfiltered: list[tuple[str, dict[str, Any]]],
+    filtered: list[tuple[str, dict[str, Any]]],
+) -> list[tuple[str, dict[str, Any]]]:
+    """``filtered`` without the settings entries on a model the filter hid.
+
+    Such an entry, like the ``[models.<id>]`` the model picker writes, would
+    otherwise reach the merge as settings for a model nothing defines, and
+    warn at every start as if its name were a typo. It stays in the user's
+    file and applies again once the filter shows the model. An entry another
+    layer completes into a whole model under that name is kept.
+    """
+    hidden = _hidden_catalog_names(unfiltered, filtered)
+    if not hidden:
+        return filtered
+    by_layer = [
+        (name, data, normalize_model_configs(data.get("models")))
+        for name, data in filtered
+    ]
+    set_aside: set[str] = set()
+    for model_name in sorted(hidden):
+        merged: dict[str, Any] = {}
+        holders: list[str] = []
+        for name, _, models in by_layer:
+            if isinstance(models, Mapping) and isinstance(
+                payload := models.get(model_name), Mapping
+            ):
+                merged = merge_model_payloads(merged, payload)
+                holders.append(name)
+        if not merged or defines_model(merged):
+            continue
+        set_aside.add(model_name)
+        where = ", ".join(holders)
+        if (f"hidden settings in {where}", model_name) not in _warned_ids:
+            _warned_ids.add((f"hidden settings in {where}", model_name))
+            _warn(
+                f"settings for '{model_name}' in {where} set aside, the filter hides it"
+            )
+    if not set_aside:
+        return filtered
+    return [
+        (
+            name,
+            {
+                **data,
+                "models": {
+                    key: payload
+                    for key, payload in models.items()
+                    if key not in set_aside
+                },
+            }
+            if isinstance(models, Mapping) and set_aside & models.keys()
+            else data,
+        )
+        for name, data, models in by_layer
+    ]
+
+
+def _hidden_catalog_names(
+    unfiltered: list[tuple[str, dict[str, Any]]],
+    filtered: list[tuple[str, dict[str, Any]]],
+) -> set[str]:
+    """The ids of the catalog models the filter left out, and their aliases.
+
+    An alias two models claim resolves to neither before the filter, so it is
+    not returned here: if the filter hides one of them, settings under that
+    alias apply to the one left.
+    """
+    before = dict(unfiltered).get(CATALOG_LAYER, {}).get("models")
+    after = dict(filtered).get(CATALOG_LAYER, {}).get("models")
+    if not isinstance(before, Mapping):
+        return set()
+    hidden = set(before) - set(after if isinstance(after, Mapping) else ())
+    if not hidden:
+        return hidden
+    # The layers the merge sees, but with the catalog's models still in: the
+    # built-in models the catalog replaces must not mask its aliases.
+    catalog = dict(unfiltered)[CATALOG_LAYER]
+    targets = catalog_alias_index([
+        (name, catalog if name == CATALOG_LAYER else data) for name, data in filtered
+    ]).targets
+    return hidden | {alias for alias, model_id in targets.items() if model_id in hidden}
 
 
 def _catalog_lists_models(layers: list[tuple[str, dict[str, Any]]]) -> bool:

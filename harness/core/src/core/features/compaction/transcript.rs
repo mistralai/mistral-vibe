@@ -13,8 +13,10 @@
 use serde_json::Value;
 
 use crate::core::features::large_output::saved_output_path;
-use crate::core::model_input_projection::{IMAGE_PLACEHOLDER, is_image_content};
-use crate::core::wire::content::ContentBlock;
+use crate::core::model_input_projection::{
+    ImagePlaceholderStyle, image_placeholder, is_image_content,
+};
+use crate::core::wire::content::{ContentBlock, ImageSource};
 use crate::core::wire::message::{
     AssistantPart, AssistantSemanticPart, Message, ToolArguments, ToolOutcome,
 };
@@ -308,7 +310,10 @@ pub(super) fn render_blocks(content: &[ContentBlock]) -> String {
 fn render_block(block: &ContentBlock) -> String {
     match block {
         ContentBlock::Text(content) => content.text.clone(),
-        block if is_image_content(block) => IMAGE_PLACEHOLDER.to_string(),
+        block if is_image_content(block) => image_placeholder(
+            ImageSource::of(block).map(|ImageSource::Uri(uri)| uri),
+            ImagePlaceholderStyle::Transcript,
+        ),
         ContentBlock::Audio(_) => "[audio]".to_string(),
         block => render_resource(block),
     }
@@ -509,6 +514,23 @@ mod tests {
             "UserMessage: look at this\n[Image]"
         );
         assert_eq!(render(&result, Detail::Full), "<OK> look at this\n[Image]");
+    }
+
+    #[test]
+    fn a_source_image_renders_as_an_image_and_its_source() {
+        let content: Vec<ContentBlock> = serde_json::from_value(json!([{
+            "type": "image",
+            "data": "",
+            "mimeType": "image/png",
+            "_meta": {"ai.mistral.agents/source": {"version": 1, "type": "uri", "uri": "upload://agents/1"}},
+        }]))
+        .unwrap();
+        let user = Item::UserMessage { content: &content };
+
+        assert_eq!(
+            render(&user, Detail::Full),
+            "UserMessage: [Image] [resource upload://agents/1]"
+        );
     }
 
     #[test]

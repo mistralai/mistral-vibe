@@ -76,7 +76,7 @@ pub fn draw_tail(
     }
     let width = area.width;
     let details = collapse.then_some(DetailsContext { running });
-    cache.ensure_context(width, width, theme::active_index(), false, false);
+    cache.ensure_context(width, theme::active_index(), false, false);
     cache.ensure_details(details.map(|context| context.running));
     let banner = markdown::LinkedLines::default();
     let built = layout::build(
@@ -84,7 +84,6 @@ pub fn draw_tail(
         markdown_cache,
         expanded,
         transcript,
-        width,
         (false, false, details),
         u16::MAX,
     );

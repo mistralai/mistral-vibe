@@ -38,13 +38,22 @@ class LocalTestRuntime:
     async def write_title(self, session_id: str, title: str) -> Never:
         raise NotImplementedError
 
-    async def read_closed(self, params: object) -> Never:
+    async def read_closed(
+        self,
+        params: object,
+        *,
+        resuming_owner: object = None,
+        resuming_session_ids: object = None,
+    ) -> Never:
         raise NotImplementedError
 
-    async def delete(self, session_id: str) -> Never:
+    async def delete(self, session_id: str, *, owner: object | None = None) -> Never:
         raise NotImplementedError
 
     async def session_cwd(self, session_id: str) -> Never:
+        raise NotImplementedError
+
+    async def reopen_cwd(self, session_id: str) -> Never:
         raise NotImplementedError
 
     async def session_pins(self, session_id: str) -> Never:

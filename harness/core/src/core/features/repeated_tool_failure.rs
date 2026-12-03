@@ -10,9 +10,15 @@
 //! count when a reply's tool batch finishes: every call of that reply has run, and the turn stops
 //! before the model is asked again.
 //!
-//! The count comes from the model context, not from separate state, so a checkpoint restore keeps
-//! it.
+//! A `run_typescript` call counts as the calls its program made, which never match a direct call.
+//! A program stops before a call that would pass the limit, and its batch then ends the turn.
+//! A failed `run_typescript` call still counts as itself too, so identical failing programs stop
+//! even when their own calls succeeded first.
+//!
+//! The count comes from the model context and the active turn's program calls, so a checkpoint
+//! restore keeps it. The turn keeps only the program calls the newest count read.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::core::features::large_output::same_for_the_model;
@@ -25,24 +31,105 @@ use crate::core::wire::message::{
 /// The Turn's output when Core stops it.
 pub(crate) const STOP_MESSAGE: &str = "Stopped this turn because the same tool call failed repeatedly. Send a new message to try a different approach.";
 
-/// One failed call: what was called, with which arguments, and what the model read back.
-struct Failure<'a> {
-    tool_name: &'a str,
-    arguments: Arguments<'a>,
-    content: &'a [ContentBlock],
+pub(crate) const PROGRAM_STOPPED: &str = "RepeatedToolFailure";
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProgramFailure {
+    pub(crate) tool: String,
+    pub(crate) arguments: Value,
+    pub(crate) error: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) content: Vec<ContentBlock>,
+}
+
+pub(crate) enum ProgramCall {
+    Succeeded,
+    Failed(ProgramFailure),
+}
+
+/// The newest failing calls of one `run_typescript` program.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProgramCalls {
+    pub(crate) call_id: String,
+    pub(crate) failing: FailingCalls,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) stopped: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FailingCalls {
+    pub(crate) failure: ProgramFailure,
+    pub(crate) count: u32,
+    pub(crate) every_call: bool,
+}
+
+impl ProgramCalls {
+    /// `None` unless the newest call failed; the `run_typescript` call then counts as itself.
+    pub(crate) fn new(call_id: &str, calls: impl IntoIterator<Item = ProgramCall>) -> Option<Self> {
+        let mut made_calls = false;
+        let mut failing: Option<FailingCalls> = None;
+        for call in calls {
+            failing = match (call, failing) {
+                (ProgramCall::Succeeded, _) => None,
+                (ProgramCall::Failed(failure), Some(mut run)) if run.failure == failure => {
+                    run.count = run.count.saturating_add(1);
+                    Some(run)
+                }
+                (ProgramCall::Failed(failure), _) => Some(FailingCalls {
+                    failure,
+                    count: 1,
+                    every_call: !made_calls,
+                }),
+            };
+            made_calls = true;
+        }
+        failing.map(|failing| Self {
+            call_id: call_id.to_string(),
+            failing,
+            stopped: false,
+        })
+    }
+}
+
+enum Failure<'a> {
+    Direct {
+        tool_name: &'a str,
+        arguments: Arguments<'a>,
+        content: &'a [ContentBlock],
+    },
+    Program(&'a ProgramFailure),
 }
 
 impl Failure<'_> {
-    /// The same call, with the same arguments, read back the same way by the model.
+    /// The same call, with the same arguments, read back the same way.
     fn same_as(&self, other: &Self) -> bool {
-        self.tool_name == other.tool_name
-            && self.arguments == other.arguments
-            && self.content.len() == other.content.len()
-            && self
-                .content
-                .iter()
-                .zip(other.content)
-                .all(|(a, b)| same_for_the_model(a, b))
+        match (self, other) {
+            (
+                Self::Direct {
+                    tool_name,
+                    arguments,
+                    content,
+                },
+                Self::Direct {
+                    tool_name: other_tool_name,
+                    arguments: other_arguments,
+                    content: other_content,
+                },
+            ) => {
+                tool_name == other_tool_name
+                    && arguments == other_arguments
+                    && content.len() == other_content.len()
+                    && content
+                        .iter()
+                        .zip(other_content.iter())
+                        .all(|(a, b)| same_for_the_model(a, b))
+            }
+            (Self::Program(a), Self::Program(b)) => a == b,
+            _ => false,
+        }
     }
 }
 
@@ -53,16 +140,130 @@ enum Arguments<'a> {
     InvalidJson(&'a str),
 }
 
-/// Whether the newest `limit` tool calls each failed the same call the same way.
+struct Run<'a> {
+    newest: Option<Failure<'a>>,
+    count: u32,
+    programs_read: Vec<&'a str>,
+}
+
+impl<'a> Run<'a> {
+    fn extend(&mut self, failure: Failure<'a>, count: u32) -> bool {
+        match &self.newest {
+            Some(newest) if !newest.same_as(&failure) => return false,
+            Some(_) => {}
+            None => self.newest = Some(failure),
+        }
+        self.count = self.count.saturating_add(count);
+        true
+    }
+}
+
+/// Whether the newest `limit` tool calls each failed the same call the same way, or a program of
+/// the turn stopped at the limit.
 ///
 /// Reads newest first, one call at a time, across replies. A success, a different failure, or
 /// any message that is not a reply or a tool result, such as the turn's user message, steering, a
-/// notification or a compaction summary, ends the run.
-pub(crate) fn limit_reached(context: &ModelContext, limit: u32) -> bool {
-    let mut newest: Option<Failure<'_>> = None;
-    let mut failures = 0;
+/// notification or a compaction summary, ends the run. A `run_typescript` call is read both as
+/// the calls of its program and as itself.
+pub(crate) fn limit_reached(context: &ModelContext, programs: &[ProgramCalls], limit: u32) -> bool {
+    programs.iter().any(|calls| calls.stopped)
+        || newest_run(context, &[], limit, false).count >= limit
+        || newest_run(context, programs, limit, false).count >= limit
+}
+
+/// Keeps the program calls the newest count read; a later count stops before older ones.
+pub(crate) fn retain_counted(context: &ModelContext, programs: &mut Vec<ProgramCalls>, limit: u32) {
+    let read = newest_run(context, programs, limit, false)
+        .programs_read
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    programs.retain(|calls| read.contains(&calls.call_id));
+    for calls in programs.iter_mut() {
+        calls.stopped = false;
+    }
+}
+
+/// Counts a running program's failures, before its reply's results are in the model context.
+#[derive(Clone, Copy)]
+pub(crate) struct ProgramLimit<'a> {
+    context: &'a ModelContext,
+    programs: &'a [ProgramCalls],
+    limit: u32,
+}
+
+impl<'a> ProgramLimit<'a> {
+    pub(crate) fn new(context: &'a ModelContext, programs: &'a [ProgramCalls], limit: u32) -> Self {
+        Self {
+            context,
+            programs,
+            limit,
+        }
+    }
+
+    /// `earlier_siblings`: the reply's earlier calls in call order, `None` where one ends the run.
+    pub(crate) fn reached(
+        self,
+        calls: Option<&ProgramCalls>,
+        earlier_siblings: &[Option<ProgramCalls>],
+    ) -> bool {
+        let Some(failing) = calls.map(|calls| &calls.failing) else {
+            return false;
+        };
+        let mut count = failing.count;
+        let mut every_call = failing.every_call;
+        for sibling in earlier_siblings.iter().rev() {
+            if count >= self.limit || !every_call {
+                return count >= self.limit;
+            }
+            match sibling {
+                Some(sibling) if sibling.failing.failure == failing.failure => {
+                    count = count.saturating_add(sibling.failing.count);
+                    every_call = sibling.failing.every_call;
+                }
+                _ => return false,
+            }
+        }
+        if count >= self.limit || !every_call {
+            return count >= self.limit;
+        }
+        let earlier = newest_run(self.context, self.programs, self.limit, true);
+        let same = earlier
+            .newest
+            .is_some_and(|newest| newest.same_as(&Failure::Program(&failing.failure)));
+        same && count.saturating_add(earlier.count) >= self.limit
+    }
+
+    pub(crate) fn stored(self, call_id: &str) -> Option<&'a ProgramCalls> {
+        stored_calls(self.programs, call_id)
+    }
+}
+
+fn stored_calls<'a>(programs: &'a [ProgramCalls], call_id: &str) -> Option<&'a ProgramCalls> {
+    programs.iter().rev().find(|calls| calls.call_id == call_id)
+}
+
+fn newest_run<'a>(
+    context: &'a ModelContext,
+    programs: &'a [ProgramCalls],
+    limit: u32,
+    skip_open_reply: bool,
+) -> Run<'a> {
+    let mut run = Run {
+        newest: None,
+        count: 0,
+        programs_read: Vec::new(),
+    };
     let mut results = Vec::new();
-    for stored in context.messages().iter().rev() {
+    let mut messages = context.messages().iter().rev().peekable();
+    if skip_open_reply
+        && messages
+            .peek()
+            .is_some_and(|stored| matches!(stored.message, Message::Assistant { .. }))
+    {
+        messages.next();
+    }
+    for stored in messages {
         match &stored.message {
             Message::Tool {
                 tool_call_id,
@@ -79,32 +280,37 @@ pub(crate) fn limit_reached(context: &ModelContext, limit: u32) -> bool {
             Message::Assistant { content } if !results.is_empty() => {
                 // The results of this reply's calls, newest first.
                 for (call_id, tool_name, outcome, result) in results.drain(..) {
+                    if let Some(program) = stored_calls(programs, call_id) {
+                        run.programs_read.push(program.call_id.as_str());
+                        let failing = &program.failing;
+                        if !run.extend(Failure::Program(&failing.failure), failing.count)
+                            || run.count >= limit
+                            || !failing.every_call
+                        {
+                            return run;
+                        }
+                        continue;
+                    }
                     if outcome == ToolOutcome::Success {
-                        return false;
+                        return run;
                     }
                     let Some(arguments) = call_arguments(content, call_id) else {
-                        return false;
+                        return run;
                     };
-                    let failure = Failure {
+                    let failure = Failure::Direct {
                         tool_name,
                         arguments,
                         content: result,
                     };
-                    match &newest {
-                        Some(newest) if !newest.same_as(&failure) => return false,
-                        Some(_) => {}
-                        None => newest = Some(failure),
-                    }
-                    failures += 1;
-                    if failures >= limit {
-                        return true;
+                    if !run.extend(failure, 1) || run.count >= limit {
+                        return run;
                     }
                 }
             }
-            _ => return false,
+            _ => return run,
         }
     }
-    false
+    run
 }
 
 fn call_arguments<'a>(content: &'a [AssistantPart], call_id: &str) -> Option<Arguments<'a>> {
@@ -220,7 +426,7 @@ mod tests {
             let context = turn_with_failures(&outputs.map(String::as_str), saved);
 
             // Do
-            let reached = limit_reached(&context, LIMIT);
+            let reached = limit_reached(&context, &[], LIMIT);
 
             // Assert
             assert_eq!(reached, expected, "{case}");

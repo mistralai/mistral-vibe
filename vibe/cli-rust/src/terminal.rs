@@ -19,6 +19,8 @@ pub type Tui = ratatui::Terminal<ResyncBackend<std::io::Stdout>>;
 pub struct TerminalGuard {
     active: bool,
     keyboard_pushed: bool,
+    /// Whether tmux was asked for modifyOtherKeys.
+    other_keys: bool,
     /// Mouse capture, following `captures_mouse`; resume re-reads tmux and restores it.
     mouse: bool,
     /// The `enable_mouse_capture` setting last applied.
@@ -73,12 +75,13 @@ pub fn init(configured: bool) -> std::io::Result<(Tui, TerminalGuard)> {
     // Own the terminal before arming the guard: a failed `try_init` must not
     // write teardown sequences to a terminal we never took over.
     let terminal = try_init()?;
-    crate::tmux::refresh_mouse();
+    crate::tmux::refresh();
     let mouse = captures_mouse(configured);
     crate::mouse::pixels::set_capture(mouse);
     let mut guard = TerminalGuard {
         active: true,
         keyboard_pushed: false,
+        other_keys: false,
         mouse,
         configured,
         window_input: false,
@@ -194,6 +197,11 @@ impl TerminalGuard {
             )?;
             self.keyboard_pushed = true;
         }
+        // tmux drops the push above; modifyOtherKeys mode 1 still tells Shift+Enter from Enter.
+        if crate::tmux::keys().extended() {
+            execute!(std::io::stdout(), Print("\x1b[>4;1m"))?;
+            self.other_keys = true;
+        }
         Ok(())
     }
 
@@ -236,6 +244,9 @@ impl TerminalGuard {
         if std::mem::take(&mut self.keyboard_pushed) {
             let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
         }
+        if std::mem::take(&mut self.other_keys) {
+            let _ = execute!(std::io::stdout(), Print("\x1b[>4m"));
+        }
         crate::pointer::emit(crate::pointer::Shape::Default);
         set_bar_cursor(false);
         if crate::mouse::pixels::disable() {
@@ -268,7 +279,7 @@ impl TerminalGuard {
         self.active = true;
         execute!(std::io::stdout(), EnterAlternateScreen, Hide)?;
         // tmux's `mouse` option may have changed while suspended.
-        crate::tmux::refresh_mouse();
+        crate::tmux::refresh();
         self.mouse = captures_mouse(self.configured);
         crate::mouse::pixels::set_capture(self.mouse);
         self.enable_raw_modes()

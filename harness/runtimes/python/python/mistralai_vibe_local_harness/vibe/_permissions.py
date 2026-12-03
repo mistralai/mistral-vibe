@@ -21,6 +21,18 @@ from pathlib import Path
 from typing import Literal
 
 from mistralai_vibe_local_harness.session_protocol import JsonObject
+from mistralai_vibe_local_harness.vibe._tool_policy import call_key
+
+
+@dataclass(frozen=True, slots=True)
+class PushHold:
+    """A git push the Host sends to the user whatever the classifier or a grant says."""
+
+    reason: str
+    """The case, as the user reads it in the prompt."""
+
+    can_remember: bool = False
+    """Whether the answer may cover a repeat of this exact call for the session."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,9 +71,10 @@ class PermissionOutcome:
     """
 
     secret_dump: str | None = None
-    """What a shell command prints, or a file read returns, whole that often
-    holds secrets, as a phrase that completes "This command prints ..." or
-    "This reads ..."; ``None`` when it returns none.
+    """Full predicate describing what a shell command prints or changes, or
+    what a file read returns, that often holds secrets — completing
+    ``"This command ..."`` or ``"This ..."`` (for example ``"prints all of ..."``,
+    ``"changes ..."``, ``"reads all of ..."``); ``None`` when nothing.
 
     Under ``classify`` such a call always goes to the user, whatever the
     classifier or the Host's own rules say.
@@ -80,6 +93,38 @@ class PermissionOutcome:
     read the way the shell reads it. Under ``classify`` any of them sends the
     call to the user.
     """
+
+    push_hold: PushHold | None = None
+    """A git push in this shell call that is asked about even when allowed."""
+
+    allow_source: Literal["rule", "session_grant"] | None = None
+    """What cleared an ``allow``: a configured rule, or an answer given earlier
+    in the session. Reported to analytics only; it never changes the decision."""
+
+    grant_scope_kind: str | None = None
+    """For a ``session_grant`` allow, the kind of call that answer covers, such
+    as ``reads_under`` or ``command_prefix``."""
+
+    call_remembered_by: frozenset[str] = frozenset()
+    """The sessions whose user approved this exact call earlier, "for this
+    session" or "always", by ``exact_call_key``. The Host keeps these answers;
+    the runtime keeps none."""
+
+    tool_remembered_by: frozenset[str] = frozenset()
+    """The sessions whose user approved every call of this provided tool
+    earlier: a provided tool has no patterns to scope a grant to arguments."""
+
+
+def exact_call_key(tool_name: str, arguments: JsonObject) -> tuple[str, str]:
+    """One exact call as the runtime checks it: the published tool name and a
+    hash of its arguments, without a bash ``description``, which the model
+    writes for the user.
+    """
+    if tool_name == "file_system.bash" and "description" in arguments:
+        arguments = {
+            key: value for key, value in arguments.items() if key != "description"
+        }
+    return call_key(tool_name, arguments)
 
 
 ALWAYS_ASK = PermissionOutcome(decision="ask")
@@ -103,4 +148,11 @@ def approval_mode[ModeT: str](
     return mode
 
 
-__all__ = ["ALWAYS_ASK", "PermissionOutcome", "PermissionResolver", "approval_mode"]
+__all__ = [
+    "ALWAYS_ASK",
+    "PermissionOutcome",
+    "PermissionResolver",
+    "PushHold",
+    "approval_mode",
+    "exact_call_key",
+]

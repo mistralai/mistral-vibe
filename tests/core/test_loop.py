@@ -27,3 +27,11 @@ class TestParseInterval:
     def test_rejects_below_minimum(self) -> None:
         with pytest.raises(LoopError, match=f"at least {MIN_INTERVAL_SECONDS}"):
             parse_interval("29s")
+
+    def test_accepts_up_to_a_year(self) -> None:
+        assert parse_interval("365d") == 365 * 86400
+
+    @pytest.mark.parametrize("too_long", ["366d", "8761h", f"{10**30}s"])
+    def test_rejects_above_a_year(self, too_long: str) -> None:
+        with pytest.raises(LoopError, match="at most 365d"):
+            parse_interval(too_long)

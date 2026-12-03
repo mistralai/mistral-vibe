@@ -23,21 +23,28 @@ from typing import TYPE_CHECKING, Any, Final
 from pydantic import ValidationError
 
 from vibe.app_server._remote_value_service import KeyedDiskStore, RemoteValueService
+from vibe.core.config._self_hosted import experiments_allowed
 from vibe.core.experiments._constants import (
     EVAL_CACHE_TTL_SECONDS,
     EVAL_REQUEST_TIMEOUT_SECONDS,
     build_eval_url,
 )
 from vibe.core.experiments.active import ExperimentSurface
+from vibe.core.experiments.cache import (
+    is_eval_record_fresh,
+    load_all_cached_eval_records,
+    store_cached_eval_response,
+)
 from vibe.core.experiments.client import RemoteEvalClient
 from vibe.core.experiments.manager import ExperimentManager
+from vibe.core.experiments.models import EvalResponse
 from vibe.core.experiments.session import (
     EXPERIMENT_IDENTITY_TIMEOUT_S,
     initialize_experiments,
     uses_custom_system_prompt,
 )
 from vibe.core.identity_cache import IdentityCache
-from vibe.core.paths import EXPERIMENT_HELD_EVAL_CACHE_FILE
+from vibe.core.paths import EXPERIMENT_EVAL_CACHE_FILE, EXPERIMENT_HELD_EVAL_CACHE_FILE
 from vibe.core.telemetry.send import (
     credential_cache_key_is_current,
     mistral_credential_cache_key,
@@ -49,13 +56,17 @@ from vibe.core.utils.remote_cache import (
     RefreshPolicy,
     RemoteFetchFailedError,
 )
-from vibe.setup.auth.whoami import WhoAmICache
+from vibe.observability.logging import logger
+from vibe.setup.auth.whoami import SharedAccountGateway
+from vibe.utils.io import file_signature
 
 if TYPE_CHECKING:
     from vibe.core.config import VibeConfigSchema
-    from vibe.core.experiments.models import EvalResponse, ExperimentAttributes
+    from vibe.core.experiments.models import ExperimentAttributes
     from vibe.core.platform_auth import PlatformCredentialFactory
     from vibe.core.telemetry.types import LaunchContext
+
+_UNSET = object()
 
 # Identity and /whoami run side by side, then the eval.
 EXPERIMENTS_FETCH_TIMEOUT_S: Final = (
@@ -118,6 +129,10 @@ class ExperimentsKey:
     credentials: PlatformCredentialFactory | None = field(
         compare=False, default=None, repr=False
     )
+
+    @property
+    def principal(self) -> str:
+        return self.credential
 
     @property
     def disk_key(self) -> str:
@@ -244,6 +259,8 @@ class ExperimentsService(RemoteValueService[ExperimentsKey, HeldEval, HeldEval])
     def __init__(
         self,
         *,
+        identity: IdentityCache,
+        account_reads: SharedAccountGateway,
         client_factory: EvalClientFactory | None = None,
         policy: RefreshPolicy = EXPERIMENTS_POLICY,
         store: CacheStore[ExperimentsKey, HeldEval] | None = None,
@@ -251,6 +268,20 @@ class ExperimentsService(RemoteValueService[ExperimentsKey, HeldEval, HeldEval])
     ) -> None:
         self._client_factory = client_factory or (lambda url: RemoteEvalClient(url=url))
         self._policy = policy
+        self._clock = clock
+        self._identity = identity
+        self._account_reads = account_reads
+        self._eval_file_sig: object = _UNSET
+        self._eval_file_entries: dict[str, tuple[EvalResponse, int]] = {}
+        self._invalidation_seq = 0
+        self._invalidated_all_seq = 0
+        self._principal_invalidation_seq: dict[str, int] = {}
+        self._held_evicted_at: dict[str, float] = {}
+        self._held_evicted_all_at: float | None = None
+        self._held_refreshed_disk_keys: dict[str, set[str]] = {}
+        self._eval_file_evicted_at: dict[str, float] = {}
+        self._eval_file_evicted_all_at: float | None = None
+        self._eval_file_refreshed_since_all: set[str] = set()
         # ``evaluate`` waits for the whole fetch: the fetch bounds itself, after
         # reading the disk copy, so a shorter wait would give up on one about to
         # answer.
@@ -260,7 +291,95 @@ class ExperimentsService(RemoteValueService[ExperimentsKey, HeldEval, HeldEval])
             store=store if store is not None else DiskHeldEvalStore(),
             first_wait_s=math.inf,
             clock=clock,
+            notify_on_cold_load=True,
+            accept_stored=self._accept_stored_eval,
         )
+
+    def _was_invalidated(self, principal: str, started_seq: int) -> bool:
+        if self._invalidated_all_seq > started_seq:
+            return True
+        return self._principal_invalidation_seq.get(principal, 0) > started_seq
+
+    def _eval_file_eviction_cutoff_for(self, principal: str) -> float | None:
+        evicted_all = (
+            None
+            if principal in self._eval_file_refreshed_since_all
+            else self._eval_file_evicted_all_at
+        )
+        return _eviction_cutoff(evicted_all, self._eval_file_evicted_at.get(principal))
+
+    def _accept_stored_eval(self, key: ExperimentsKey, entry: Any) -> bool:
+        if key.disk_key in self._held_refreshed_disk_keys.get(key.principal, ()):
+            return True
+        cutoff = _eviction_cutoff(
+            self._held_evicted_all_at, self._held_evicted_at.get(key.principal)
+        )
+        return cutoff is None or entry.stored_at > int(cutoff)
+
+    def invalidate_principal(self, principal: str | None) -> None:
+        super().invalidate_principal(principal)
+        self._invalidation_seq += 1
+        now = self._clock()
+        if principal is None:
+            self._invalidated_all_seq = self._invalidation_seq
+            self._held_evicted_all_at = now
+            self._held_refreshed_disk_keys.clear()
+            self._eval_file_evicted_all_at = now
+            self._eval_file_refreshed_since_all.clear()
+            self._eval_file_entries.clear()
+            return
+        self._principal_invalidation_seq[principal] = self._invalidation_seq
+        self._held_evicted_at[principal] = now
+        self._held_refreshed_disk_keys.pop(principal, None)
+        self._eval_file_evicted_at[principal] = now
+        self._eval_file_refreshed_since_all.discard(principal)
+        self._eval_file_entries.pop(principal, None)
+
+    def _cached_held_eval(
+        self, config: VibeConfigSchema, principal: str
+    ) -> EvalResponse | None:
+        provider = config.get_mistral_provider()
+        if provider is None:
+            return None
+        eval_url = build_eval_url(
+            config.experiments.api_host, config.experiments.client_key
+        )
+        for key, entry in self._cache.cached_items():
+            if (
+                key.credential == principal
+                and key.eval_url == eval_url
+                and key.api_base == provider.api_base
+            ):
+                return entry.value.response
+        return None
+
+    def cached_eval_response(
+        self,
+        config: VibeConfigSchema,
+        credentials: PlatformCredentialFactory | None = None,
+    ) -> EvalResponse | None:
+        if not experiments_allowed(config):
+            return None
+        principal = mistral_credential_cache_key(config, credentials)
+        if principal is None:
+            return None
+        if (held := self._cached_held_eval(config, principal)) is not None:
+            return held
+        sig = file_signature(EXPERIMENT_EVAL_CACHE_FILE.path)
+        if sig != self._eval_file_sig:
+            self._eval_file_sig = sig
+            self._eval_file_entries = (
+                {} if sig is None else load_all_cached_eval_records()
+            )
+        record = self._eval_file_entries.get(principal)
+        if record is None:
+            return None
+        response, stored_at = record
+        if not is_eval_record_fresh(stored_at, now=self._clock()):
+            self._eval_file_entries.pop(principal, None)
+            return None
+        cutoff = self._eval_file_eviction_cutoff_for(principal)
+        return None if cutoff is not None and stored_at <= int(cutoff) else response
 
     async def evaluate(self, key: ExperimentsKey) -> HeldEval:
         """The eval held for *key*, or the first one fetched for it.
@@ -281,7 +400,22 @@ class ExperimentsService(RemoteValueService[ExperimentsKey, HeldEval, HeldEval])
             raise ExperimentsEvalFailedError("GrowthBook eval timed out")
         return entry.value
 
+    def persist_cached_eval(
+        self,
+        config: VibeConfigSchema,
+        key: ExperimentsKey,
+        response: EvalResponse,
+        *,
+        credentials: PlatformCredentialFactory | None = None,
+    ) -> None:
+        if self._cache.cached(key) is None:
+            return
+        store_cached_eval_response(
+            config, response, fetched_for=key.credential, credentials=credentials
+        )
+
     async def _request(self, key: ExperimentsKey) -> HeldEval:
+        started_seq = self._invalidation_seq
         manager = ExperimentManager(client=self._client_factory(key.eval_url))
         try:
             _, user_plan = await initialize_experiments(
@@ -289,25 +423,52 @@ class ExperimentsService(RemoteValueService[ExperimentsKey, HeldEval, HeldEval])
                 manager=manager,
                 launch_context=key.launch_context,
                 harness=ExperimentSurface.UNIFIED,
-                # Fresh for each fetch, so a refresh reads the current plan;
-                # /whoami's disk cache still saves the request.
-                resolve_identity=IdentityCache().resolve,
-                resolve_whoami=WhoAmICache().resolve,
+                resolve_identity=self._identity.resolve,
+                resolve_whoami=self._account_reads.resolve_cached,
                 experiment_system_prompt_id=key.experiment_system_prompt_id,
                 credentials=key.credentials,
+                persist_cache=False,
             )
         finally:
             await manager.aclose()
+        if self._was_invalidated(key.principal, started_seq):
+            raise ExperimentsEvalFailedError("Experiments eval invalidated")
         response = manager.export_state()
         attributes = manager.attributes()
         if response is None or attributes is None or attributes.userId is None:
             # Without the hash attribute the eval assigns nothing: not held,
             # so a later session retries once the backoff lets it.
             raise ExperimentsEvalFailedError(attributes=attributes, user_plan=user_plan)
+        if key.is_current():
+            try:
+                store_cached_eval_response(
+                    key.config,
+                    response,
+                    fetched_for=key.credential,
+                    credentials=key.credentials,
+                )
+            except Exception:
+                logger.exception("Failed to cache experiment eval response")
+            self._held_refreshed_disk_keys.setdefault(key.principal, set()).add(
+                key.disk_key
+            )
+            self._eval_file_evicted_at.pop(key.principal, None)
+            if self._eval_file_evicted_all_at is not None:
+                self._eval_file_refreshed_since_all.add(key.principal)
         return HeldEval(response, attributes, user_plan)
 
     def _parse(self, fetched: HeldEval) -> HeldEval:
         return fetched
+
+
+def _eviction_cutoff(
+    evicted_all_at: float | None, evicted_principal_at: float | None
+) -> float | None:
+    if evicted_all_at is None:
+        return evicted_principal_at
+    if evicted_principal_at is None:
+        return evicted_all_at
+    return max(evicted_all_at, evicted_principal_at)
 
 
 __all__ = [

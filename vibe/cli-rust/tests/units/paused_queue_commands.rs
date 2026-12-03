@@ -45,10 +45,10 @@ async fn retry_runs_while_the_queue_is_paused_and_keeps_it() {
 async fn idle_commands_run_while_the_queue_is_paused() {
     let mut wired = paused_session();
 
-    assert!(!wired.submit("/model"));
+    assert!(!wired.submit("/config"));
 
     assert_eq!(notice_text(&wired.app), None);
-    assert!(wired.app.model_picker.open);
+    assert!(wired.app.config_screen.open);
 }
 
 #[tokio::test]

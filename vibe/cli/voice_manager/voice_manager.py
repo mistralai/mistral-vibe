@@ -25,8 +25,9 @@ from vibe.cli.voice_manager.voice_manager_port import (
     RecordingStartError,
     TranscribeState,
 )
+from vibe.core.platform_auth import CachedPrincipal, PlatformCredentialFactory
 from vibe.observability.logging import logger
-from vibe.utils.api_keys import resolve_api_key
+from vibe.utils.api_keys import has_resolved_credential
 from vibe.utils.platform import get_platform_id
 
 if TYPE_CHECKING:
@@ -66,11 +67,13 @@ class VoiceManager:
         audio_recorder: AudioRecorderPort,
         transcribe_client: TranscribeClientPort | None,
         telemetry_client: ClientTelemetry | None = None,
+        platform_credentials: PlatformCredentialFactory | None = None,
     ) -> None:
         self._config_getter = config_getter
         self._audio_recorder = audio_recorder
         self._transcribe_client = transcribe_client
         self._telemetry_client = telemetry_client
+        self._platform_credentials = platform_credentials
         self._transcribe_state = TranscribeState.IDLE
         self._transcribe_task: Task[None] | None = None
         self._listeners: list[VoiceManagerListener] = []
@@ -87,6 +90,14 @@ class VoiceManager:
     @property
     def peak(self) -> float:
         return self._audio_recorder.peak
+
+    def _has_credential(self, env_var: str) -> bool:
+        if self._platform_credentials is not None:
+            selected = self._platform_credentials(env_var)
+            return (
+                not isinstance(selected, CachedPrincipal) or selected.has_credential()
+            )
+        return has_resolved_credential(env_var)
 
     def apply_enabled(self, enabled: bool) -> None:
         if not enabled:
@@ -110,7 +121,7 @@ class VoiceManager:
 
         transcription = self._config_getter().transcription
         env_var = transcription.provider.api_key_env_var
-        if env_var and not resolve_api_key(env_var):
+        if env_var and not self._has_credential(env_var):
             raise RecordingStartError(
                 f"Voice transcription needs an API key: set {env_var}"
             )

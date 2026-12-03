@@ -24,21 +24,30 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from functools import partial
 import glob
 import os
 from pathlib import Path, PureWindowsPath
 import re
+import shlex
 import tempfile
+import time
 from typing import Any, Literal, cast
 
 from pydantic import BaseModel
 
 from mistralai_vibe_local_harness.protocol import RustRuntimeBuiltinToolName
 from mistralai_vibe_local_harness.vibe import PathSpace, sandbox_path
-from mistralai_vibe_local_harness.vibe._permissions import PermissionOutcome
+from mistralai_vibe_local_harness.vibe._permissions import (
+    PermissionOutcome,
+    PushHold,
+    exact_call_key,
+)
+from vibe.app_server._approval_permissions import remembered_scope_kind, tool_grant_kind
 from vibe.app_server._cron import CRON_TOOL_NAME
+from vibe.app_server._git_push_hold import push_hold
 from vibe.app_server._project_moves import (
     LIST_PROJECTS_TOOL_NAME,
     MOVE_TO_PROJECT_TOOL_NAME,
@@ -56,13 +65,24 @@ from vibe.app_server._session_peers import (
     READ_SESSION_TOOL_NAME,
     RENAME_SESSION_TOOL_NAME,
 )
+from vibe.app_server.models import GrantScopeKind
 from vibe.core.config import VibeConfigSchema
+from vibe.core.config.layers._base import BaseTomlConfigLayer
 from vibe.core.config.orchestrator import ConfigOrchestrator
+from vibe.core.config.types import MISSING_BACKING_STORE_DATA_FINGERPRINT
 from vibe.core.config.vibe_schema import stored_tool_allowlist_patterns
 from vibe.core.scratchpad import is_scratchpad_path
 from vibe.core.tools.base import BaseTool, BaseToolConfig
+from vibe.core.tools.builtins._shell_command_policy import (
+    gh_reads,
+    plain_shell_words,
+    runs_gh,
+)
 from vibe.core.tools.builtins._shell_permission_analysis import redirect_writes
-from vibe.core.tools.builtins._shell_read_allowlist import shell_line_reads_only
+from vibe.core.tools.builtins._shell_read_allowlist import (
+    shell_line_reads_only,
+    shell_line_writes_nothing,
+)
 from vibe.core.tools.builtins._shell_secret_dumps import (
     file_read_secret_dump,
     powershell_secret_dump,
@@ -77,7 +97,8 @@ from vibe.core.tools.models import (
     PermissionScope,
     ToolPermission,
 )
-from vibe.core.tools.permissions import PermissionStore, wildcard_match
+from vibe.core.tools.permissions import ApprovedCall, PermissionStore, wildcard_match
+from vibe.core.tools.secret_files import in_credential_store, is_secret_file
 from vibe.core.tools.utils import (
     is_path_within_workdir,
     resolve_tool_path,
@@ -251,6 +272,10 @@ _OUTCOME_BY_PERMISSION: dict[ToolPermission, Literal["allow", "deny"]] = {
 }
 
 
+def _push_hold(text: object, *, powershell: bool) -> PushHold | None:
+    return push_hold(text, powershell=powershell) if isinstance(text, str) else None
+
+
 def _shell_command_scope(arguments: Mapping[str, Any]) -> str | None:
     """The command as written -- blank included, since blank is still exact.
 
@@ -294,6 +319,11 @@ def _process_id_scope(arguments: Mapping[str, Any]) -> str | None:
 # ``_is_unconditionally_allowed`` reads as "allow everything from here on".
 # A start falls back to the same command scope; a write falls back to the
 # process id, which is the only thing narrower than "every process".
+_PATH_SCOPES = frozenset({
+    PermissionScope.OUTSIDE_DIRECTORY,
+    PermissionScope.FILE_PATTERN,
+})
+
 _FALLBACK_SCOPES: dict[
     RustRuntimeBuiltinToolName, Callable[[Mapping[str, Any]], str | None]
 ] = {
@@ -477,6 +507,187 @@ def _apply_outside_workdir_policy(
     return _outside_workdir_refusal(outside)
 
 
+def _allowed(
+    authorized_path: Path | None,
+    granted_kinds: set[GrantScopeKind],
+    exact: RequiredPermission | None = None,
+) -> PermissionOutcome:
+    """An allow, saying whether a rule or the session's answers cleared it.
+
+    ``exact`` scopes a builtin call to exactly itself, since the harness may
+    ask about it anyway (a protected path) and a grant of nothing would widen
+    to the whole tool; it is None when there is nothing to scope.
+    """
+    required = () if exact is None else (exact.model_dump(mode="json", by_alias=True),)
+    if granted_kinds:
+        return PermissionOutcome(
+            decision="allow",
+            required_permissions=required,
+            authorized_path=authorized_path,
+            allow_source="session_grant",
+            grant_scope_kind=",".join(sorted(granted_kinds)),
+        )
+    return PermissionOutcome(
+        decision="allow",
+        required_permissions=required,
+        authorized_path=authorized_path,
+        allow_source="rule",
+    )
+
+
+def _file_stamp(path: Path) -> str | None:
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return MISSING_BACKING_STORE_DATA_FINGERPRINT
+    except OSError:
+        return None
+    return f"{stat.st_dev}:{stat.st_ino}:{stat.st_mtime_ns}:{stat.st_size}"
+
+
+class PermissionConfig:
+    """The session's config as its permission decisions read it.
+
+    "Always" grants live in the config files alone, so a call is decided from
+    each tool's settings as the files hold them now: a rule removed by hand,
+    through Settings or by another session stops allowing calls at once.
+    Every other setting stays as the session last applied it, until its own
+    reload, so models, agents and the rest never change under a running turn.
+    """
+
+    def __init__(self, orchestrator: ConfigOrchestrator[VibeConfigSchema]) -> None:
+        self._orchestrator = orchestrator
+        # The session config the files were last read over, their stamps, and
+        # what they last held: nothing when never read over that config.
+        self._read: (
+            tuple[VibeConfigSchema, tuple[str | None, ...], VibeConfigSchema | None]
+            | None
+        ) = None
+        self._listeners: list[Callable[[VibeConfigSchema, int], None]] = []
+
+    @property
+    def config(self) -> VibeConfigSchema:
+        base = self._orchestrator.config
+        if self._read is None:
+            return base
+        read_over, _, read = self._read
+        # A config the session applied since holds its own writes, newer than
+        # what was read.
+        if read is None or read_over is not base:
+            return base
+        return base.model_copy(update={"tools": read.tools})
+
+    def on_read(self, listener: Callable[[VibeConfigSchema, int], None]) -> None:
+        """Call ``listener`` with the config files' config each time they are
+        read, and the ``time.monotonic_ns()`` the read began at.
+        """
+        if listener not in self._listeners:
+            self._listeners.append(listener)
+
+    def _notify(self, read: VibeConfigSchema, started: int) -> None:
+        for listener in self._listeners:
+            try:
+                listener(read, started)
+            except Exception:
+                # The call is still decided from what the files hold now.
+                logger.warning("A config read listener failed", exc_info=True)
+
+    async def refresh(self) -> None:
+        """Read the config files again when one changed since they were read,
+        or when the session applied another config meanwhile.
+        """
+        started = time.monotonic_ns()
+        base = self._orchestrator.config
+        file_layers = [
+            layer
+            for layer in self._orchestrator.layers
+            if isinstance(layer, BaseTomlConfigLayer)
+        ]
+        stamps = tuple(_file_stamp(layer.file_path) for layer in file_layers)
+        if self._read is not None and self._read[:2] == (base, stamps):
+            return
+        if (
+            (self._read is None or self._read[0] is not base)
+            and file_layers
+            and all(
+                layer.cached_data is None
+                or (stamp is not None and stamp == layer.fingerprint)
+                for layer, stamp in zip(file_layers, stamps, strict=True)
+            )
+        ):
+            self._read = (base, stamps, None)
+            self._notify(base, started)
+            return
+        try:
+            read = await self._orchestrator.read_shared_stores()
+        except Exception:
+            # A file broken by hand: the last good read still decides, as the
+            # applied config never saw rules removed by hand. The broken file
+            # is read again only once it changes.
+            logger.warning("Failed to read the config files", exc_info=True)
+            last = self._read[2] if self._read and self._read[0] is base else None
+            self._read = (base, stamps, last)
+            return
+        self._read = (base, stamps, read)
+        self._notify(read, started)
+
+
+@dataclass(frozen=True, slots=True)
+class SavedGrant:
+    """One rule an "always" answer added to a config file; no pattern: the tool."""
+
+    tool_name: str
+    pattern: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class GrantRecord:
+    """What one answer added to the session's store and to the config."""
+
+    rules: tuple[ApprovedRule, ...] = ()
+    tool_permissions: tuple[str, ...] = ()
+    saved: tuple[SavedGrant, ...] = ()
+    layer: str | None = None
+    # The ``permission`` each tool had in the config before this answer set it.
+    replaced_permissions: tuple[tuple[str, str], ...] = ()
+    # The calls the answer approved, which the runtime reads through ``resolve``.
+    calls: tuple[ApprovedCall, ...] = ()
+
+    def merged(self, other: GrantRecord) -> GrantRecord:
+        return GrantRecord(
+            rules=(*self.rules, *other.rules),
+            tool_permissions=(*self.tool_permissions, *other.tool_permissions),
+            saved=(*self.saved, *other.saved),
+            layer=self.layer or other.layer,
+            replaced_permissions=(
+                *self.replaced_permissions,
+                *other.replaced_permissions,
+            ),
+            calls=(*self.calls, *other.calls),
+        )
+
+    @property
+    def empty(self) -> bool:
+        return not (self.rules or self.tool_permissions or self.saved or self.calls)
+
+
+def _in_credential_store(path: str) -> bool:
+    home = Path.home()
+    return any(in_credential_store(path, root) for root in {home, home.resolve()})
+
+
+def approved_calls(
+    session_id: str, tool_name: str, arguments: Mapping[str, Any]
+) -> tuple[ApprovedCall, ...]:
+    """What an answer that remembers a call approved: the exact call, by the
+    runtime's key, and for a provided tool every call of it.
+    """
+    exact = ApprovedCall(session_id, *exact_call_key(tool_name, dict(arguments)))
+    if tool_name in RUST_BUILTIN_TOOL_SOURCES:
+        return (exact,)
+    return (exact, ApprovedCall(session_id, tool_name, ""))
+
+
 class UnifiedPermissionResolver:
     """Answers the Runtime's ``ask`` with Vibe's per-call permission rules.
 
@@ -495,6 +706,8 @@ class UnifiedPermissionResolver:
         *,
         path_space: PathSpace = "host",
         command_environment: CommandEnvironment = "unix",
+        api_key_policy: Callable[[], AbstractContextManager[None]] | None = None,
+        permission_config: PermissionConfig | None = None,
     ) -> None:
         self._tools = tools
         self._store = store
@@ -506,6 +719,13 @@ class UnifiedPermissionResolver:
         # The shell every command of the session runs in, so the one whose
         # reading of a command's redirects counts.
         self._command_environment: CommandEnvironment = command_environment
+        # Scopes lazy ``ToolManager.available_tools`` evaluation (e.g.
+        # ``WebSearch.is_available``) so permission checks running off a request
+        # context keep the connection's API-key/CLI-OIDC policy.
+        self._api_key_policy: Callable[[], AbstractContextManager[None]] = (
+            api_key_policy or nullcontext
+        )
+        self._permission_config = permission_config
 
     @property
     def store(self) -> PermissionStore:
@@ -520,12 +740,17 @@ class UnifiedPermissionResolver:
         return self._command_environment
 
     def under(
-        self, tools: ToolManager, config: ConfigOrchestrator[VibeConfigSchema]
+        self,
+        tools: ToolManager,
+        config: ConfigOrchestrator[VibeConfigSchema],
+        permission_config: PermissionConfig | None = None,
     ) -> UnifiedPermissionResolver:
         """The same session's rules read against another configuration.
 
         Shares this resolver's store, so a grant answers both, and its workspace
         and shell, which belong to the session rather than to a configuration.
+        ``permission_config``, over ``config``, keeps ``tools`` reading the
+        config files as they are at each call.
         """
         return UnifiedPermissionResolver(
             tools,
@@ -534,61 +759,94 @@ class UnifiedPermissionResolver:
             self._provided_names,
             path_space=self._path_space,
             command_environment=self._command_environment,
+            api_key_policy=self._api_key_policy,
+            permission_config=permission_config,
         )
+
+    def _available_tools(self) -> Mapping[str, type[BaseTool]]:
+        with self._api_key_policy():
+            return self._tools.available_tools
 
     def vibe_tool_names(self, builtin: str) -> tuple[str, ...]:
         sources = RUST_BUILTIN_TOOL_SOURCES.get(
             cast(RustRuntimeBuiltinToolName, builtin), frozenset()
         )
-        available = self._tools.available_tools
+        available = self._available_tools()
         return tuple(sorted(name for name in sources if name in available))
 
     async def resolve(
         self, builtin: str, arguments: Mapping[str, Any]
     ) -> PermissionOutcome:
+        """Decide one call, and say which sessions' users approved it earlier.
+
+        The app server keeps the calls an answer remembered; the runtime reads
+        its own session among them, and keeps none itself.
+        """
+        outcome = await self._resolve(builtin, arguments)
+        if outcome.decision == "deny":
+            return outcome
+        tool, digest = exact_call_key(builtin, dict(arguments))
+        return replace(
+            outcome,
+            call_remembered_by=self._store.sessions_remembering(tool, digest),
+            tool_remembered_by=frozenset()
+            if builtin in RUST_BUILTIN_TOOL_SOURCES
+            else self._store.sessions_remembering(builtin, ""),
+        )
+
+    async def _resolve(
+        self, builtin: str, arguments: Mapping[str, Any]
+    ) -> PermissionOutcome:
         """Decide one call, and say where a shell command it may run writes.
 
-        The harness sends a shell write to the user when it lands outside the
-        writable roots or cannot be placed, so every ``ask`` about a shell
-        command carries its redirects from a root -- whichever branch asked.
-        Every shell call that may run also says whether its line is on the
-        read-only allowlist; the harness scans any other line for protected
-        paths even when this resolver allows it.
+        The harness checks every call that may run for protected paths, writes
+        outside the writable roots and risky git pushes, even when this resolver
+        allows it, so each one carries whether its shell line is on the
+        read-only allowlist, its redirects from a root and its push hold.
         """
-        outcome = await self._decide(builtin, arguments)
+        if self._permission_config is not None:
+            await self._permission_config.refresh()
+        allowlisted = builtin in _SHELL_COMMAND_BUILTINS and self._read_allowlisted(
+            arguments
+        )
+        outcome = await self._decide(
+            builtin,
+            arguments,
+            reads_only=builtin == "file_system.read_file"
+            or (allowlisted and shell_line_writes_nothing(arguments["command"])),
+        )
         if outcome.decision == "deny":
             return outcome
         if builtin == "file_system.read_file":
             return self._file_read_outcome(outcome, arguments)
         if builtin == "process.write":
+            # The text goes to a process that may be an interactive shell.
             return replace(
                 outcome,
+                push_hold=_push_hold(
+                    arguments.get("text"), powershell=self._uses_powershell
+                ),
                 secret_dump=self._process_write_secret_dump(arguments),
                 powershell=self._uses_powershell,
             )
         if builtin not in _SHELL_COMMAND_BUILTINS:
             return outcome
         command = arguments.get("command")
-        if isinstance(command, str):
-            outcome = replace(
-                outcome,
-                shell_read_allowlisted=shell_line_read_allowlisted(
-                    command, environment=self._command_environment
-                ),
-                secret_dump=self._secret_dump(builtin, command, arguments),
-                powershell=self._uses_powershell,
-            )
-        if outcome.decision != "ask":
-            return outcome
         writes = self._shell_writes(arguments)
         return replace(
             outcome,
+            shell_read_allowlisted=allowlisted,
             shell_write_paths=writes.paths,
             unplaced_shell_writes=writes.unplaced,
+            push_hold=_push_hold(command, powershell=self._uses_powershell),
+            secret_dump=self._secret_dump(builtin, command, arguments)
+            if isinstance(command, str)
+            else None,
+            powershell=self._uses_powershell,
         )
 
     async def _decide(  # noqa: PLR0911 - explicit deny/ask/allow ladder
-        self, builtin: str, arguments: Mapping[str, Any]
+        self, builtin: str, arguments: Mapping[str, Any], *, reads_only: bool = False
     ) -> PermissionOutcome:
         """Decide one call the way ``AgentLoop._should_execute_tool`` would.
 
@@ -604,23 +862,11 @@ class UnifiedPermissionResolver:
         if builtin not in RUST_BUILTIN_TOOL_SOURCES:
             # The Runtime reserves the builtin namespaces for itself, so a name that is
             # not a builtin is a provided tool's ``group.tool`` route and nothing else.
-            outcome = self._resolve_provided_tool(builtin)
-            name = self._provided_names.resolve(builtin)
-            if (
-                outcome.decision == "ask"
-                and name == MOVE_TO_PROJECT_TOOL_NAME
-                # A configured `ask` asks even for a trusted folder.
-                and "permission" not in self._config.config.tools.get(name, {})
-                and await asyncio.to_thread(
-                    move_skips_approval, arguments.get("project_id")
-                )
-            ):
-                return PermissionOutcome(decision="allow")
-            return outcome
+            return await self._decide_provided(builtin, arguments)
         if builtin in PROCESS_UNGATED_BUILTINS:
             # Reads observe and a stop revokes a process this session started
             # under the start gate; see PROCESS_UNGATED_BUILTINS.
-            return PermissionOutcome(decision="allow")
+            return PermissionOutcome(decision="allow", allow_source="rule")
         unjudged = self._resolve_start_with_hidden_environment(builtin, arguments)
         if unjudged is not None:
             return unjudged
@@ -638,6 +884,7 @@ class UnifiedPermissionResolver:
         authorized_path = self._resolve_path_for(resolved, path_space=self._path_space)
 
         uncovered: list[RequiredPermission] = []
+        granted_kinds: set[GrantScopeKind] = set()
         scopeable = False
         unscoped = False
         allowed = False
@@ -649,6 +896,9 @@ class UnifiedPermissionResolver:
                     return PermissionOutcome(decision="deny", reason=context.reason)
                 if fixed == "allow":
                     allowed = True
+                    granted_kinds.update(
+                        self._session_tool_grant(name, gated_as=builtin)
+                    )
                     continue
                 if not context.required_permissions:
                     # This tool has nothing to say about this call. Record that
@@ -658,10 +908,27 @@ class UnifiedPermissionResolver:
                     unscoped = True
                     continue
                 scopeable = True
-                uncovered.extend(
-                    rp
+                sensitive = self._sensitive_file_patterns(builtin)
+                marked = [
+                    rp.model_copy(
+                        update={
+                            "reads_only": reads_only
+                            and rp.scope is PermissionScope.OUTSIDE_DIRECTORY,
+                            # A credential store is a secret wherever a read
+                            # grant reaches it, not only where one widens.
+                            "secret": is_secret_file(rp.invocation_pattern, sensitive)
+                            or (
+                                rp.scope is PermissionScope.OUTSIDE_DIRECTORY
+                                and _in_credential_store(rp.invocation_pattern)
+                            ),
+                        }
+                    )
+                    if rp.scope in _PATH_SCOPES
+                    else self._marked_command(rp)
                     for rp in context.required_permissions
-                    if not self._store.covers(name, rp)
+                ]
+                uncovered.extend(
+                    rp for rp in marked if not self._granted(name, rp, granted_kinds)
                 )
 
             if unscoped and not scopeable and not allowed:
@@ -679,6 +946,8 @@ class UnifiedPermissionResolver:
                     )
                 if any(not self._covered(name, fallback) for name in names):
                     uncovered.append(fallback)
+                for name in names:
+                    self._granted(name, fallback, granted_kinds)
 
         if uncovered:
             return PermissionOutcome(
@@ -688,16 +957,10 @@ class UnifiedPermissionResolver:
                 ),
                 authorized_path=authorized_path,
             )
-        # An allowed call still carries a scope for exactly itself: the harness
-        # may ask about it anyway (a protected path), and a grant of nothing
-        # would widen to the whole tool.
-        exact = self._exact_call_permission(builtin, arguments, authorized_path)
-        return PermissionOutcome(
-            decision="allow",
-            required_permissions=()
-            if exact is None
-            else (exact.model_dump(mode="json", by_alias=True),),
-            authorized_path=authorized_path,
+        return _allowed(
+            authorized_path,
+            granted_kinds,
+            self._exact_call_permission(builtin, arguments, authorized_path),
         )
 
     def _exact_call_permission(
@@ -728,6 +991,42 @@ class UnifiedPermissionResolver:
             outcome,
             secret_dump=dump,
             required_permissions=(scope.model_dump(mode="json", by_alias=True),),
+        )
+
+    def _granted(
+        self, name: str, rp: RequiredPermission, kinds: set[GrantScopeKind]
+    ) -> bool:
+        """Whether a session answer covers ``rp``, adding that answer's kind."""
+        rule = self._store.covering_rule(name, rp)
+        if rule is None:
+            return False
+        kinds.add(remembered_scope_kind(rule))
+        return True
+
+    def _session_tool_grant(self, name: str, *, gated_as: str) -> set[GrantScopeKind]:
+        if self._store.get_tool_permission(name) is ToolPermission.ALWAYS:
+            return {tool_grant_kind(gated_as)}
+        return set()
+
+    async def _decide_provided(
+        self, route: str, arguments: Mapping[str, Any]
+    ) -> PermissionOutcome:
+        outcome = self._resolve_provided_tool(route)
+        name = self._provided_names.resolve(route)
+        if (
+            outcome.decision == "ask"
+            and name == MOVE_TO_PROJECT_TOOL_NAME
+            # A configured `ask` asks even for a trusted folder.
+            and "permission" not in self._config.config.tools.get(name, {})
+            and await asyncio.to_thread(
+                move_skips_approval, arguments.get("project_id")
+            )
+        ):
+            return PermissionOutcome(decision="allow", allow_source="rule")
+        if outcome.decision != "allow":
+            return outcome
+        return _allowed(
+            outcome.authorized_path, self._session_tool_grant(name, gated_as=route)
         )
 
     def _secret_dump(
@@ -778,21 +1077,6 @@ class UnifiedPermissionResolver:
             sensitive_patterns=self._sensitive_file_patterns("file_system.read_file"),
         )
 
-    def _sensitive_file_patterns(self, builtin: str) -> tuple[str, ...]:
-        """The file globs the user marks sensitive for the tools behind
-        ``builtin``: a shell's ``sensitive_file_patterns`` (its
-        ``sensitive_patterns`` are command prefixes), a file tool's
-        ``sensitive_patterns``.
-        """
-        patterns: list[str] = []
-        for name in self.vibe_tool_names(builtin):
-            config = self._tools.get_tool_config(name)
-            if builtin == "file_system.read_file":
-                patterns.extend(config.sensitive_patterns)
-            elif isinstance(config, BashToolConfig):
-                patterns.extend(config.sensitive_file_patterns)
-        return tuple(dict.fromkeys(patterns))
-
     def _tool_path(self, builtin: str, raw: str | None) -> Path | None:
         """``raw`` resolved against the directory of the tool behind
         ``builtin``; ``None`` when no tool says.
@@ -803,6 +1087,56 @@ class UnifiedPermissionResolver:
             except (NoSuchToolError, ValueError, OSError):
                 continue
         return None
+
+    def _read_allowlisted(self, arguments: Mapping[str, Any]) -> bool:
+        command = arguments.get("command")
+        return isinstance(command, str) and shell_line_read_allowlisted(
+            command, environment=self._command_environment
+        )
+
+    def _marked_command(self, rp: RequiredPermission) -> RequiredPermission:
+        """A ``gh`` call scoped by what it does to GitHub: a read is marked so its
+        grant covers the same command's later reads, never its writes; any other
+        ``gh`` call is granted only as written, since a prefix such as
+        ``gh api -X *`` would cover every method on every endpoint.
+        """
+        if (
+            rp.scope is not PermissionScope.COMMAND_PATTERN
+            or rp.literal
+            or self._command_environment == "powershell"
+        ):
+            return rp
+        if not runs_gh(rp.invocation_pattern):
+            return rp
+        tokens: list[str] = []
+        if plain_shell_words(rp.invocation_pattern):
+            with suppress(ValueError):
+                tokens = shlex.split(rp.invocation_pattern)
+        if not tokens or not gh_reads(tokens[1:]):
+            exact = rp.invocation_pattern
+            return rp.model_copy(
+                update={"session_pattern": exact, "label": exact, "literal": True}
+            )
+        words = 2 if tokens[1] == "api" else 3
+        pattern = glob.escape(shlex.join(tokens[:words])) + " *"
+        return rp.model_copy(
+            update={"reads_only": True, "session_pattern": pattern, "label": pattern}
+        )
+
+    def _sensitive_file_patterns(self, builtin: str) -> tuple[str, ...]:
+        """The file globs the user marks sensitive for the tools behind
+        ``builtin``: a shell's ``sensitive_file_patterns`` (its
+        ``sensitive_patterns`` are command prefixes), a file tool's
+        ``sensitive_patterns``.
+        """
+        patterns: list[str] = []
+        for name in self.vibe_tool_names(builtin):
+            config = self._tools.get_tool_config(name)
+            if isinstance(config, BashToolConfig):
+                patterns.extend(config.sensitive_file_patterns)
+            else:
+                patterns.extend(config.sensitive_patterns)
+        return tuple(dict.fromkeys(patterns))
 
     def _shell_writes(self, arguments: Mapping[str, Any]) -> ShellWrites:
         """Where the command's redirects write, read by the shell that runs it."""
@@ -1055,28 +1389,18 @@ class UnifiedPermissionResolver:
         required_permissions: Sequence[RequiredPermission],
         *,
         permanent: bool,
-    ) -> None:
+    ) -> GrantRecord:
         """Record what the user approved, scoped the way legacy scopes it."""
+        record = GrantRecord()
         if builtin not in RUST_BUILTIN_TOOL_SOURCES:
             name = self._provided_names.resolve(builtin)
             if name == MOVE_TO_PROJECT_TOOL_NAME and not required_permissions:
                 # Approving one untrusted folder must not approve them all: the
                 # answer releases this move only.
-                return
-            if required_permissions:
-                for rp in required_permissions:
-                    self._store.add_rule(
-                        ApprovedRule(
-                            tool_name=name,
-                            scope=rp.scope,
-                            session_pattern=rp.session_pattern,
-                        )
-                    )
-            else:
-                self._store.set_tool_permission(name, ToolPermission.ALWAYS)
-            if permanent:
-                await self._persist(name, required_permissions)
-            return
+                return record
+            return await self._record_grant(
+                name, required_permissions, permanent=permanent
+            )
         if not required_permissions and (
             builtin in _FALLBACK_SCOPES or builtin in PROCESS_UNGATED_BUILTINS
         ):
@@ -1089,27 +1413,77 @@ class UnifiedPermissionResolver:
             # command" from a call that ran none, and persist it to the user's
             # config if they answered "always". Remember nothing instead: the
             # answer releases the call it was asked about, and only that one.
-            return
+            return record
         for name in self.vibe_tool_names(builtin):
-            if required_permissions:
-                for rp in required_permissions:
-                    self._store.add_rule(
-                        ApprovedRule(
-                            tool_name=name,
-                            scope=rp.scope,
-                            session_pattern=rp.session_pattern,
-                        )
-                    )
-            else:
-                self._store.set_tool_permission(name, ToolPermission.ALWAYS)
-            if permanent and builtin not in _PROCESS_SESSION_GRANT_BUILTINS:
-                # A grant scoped to a process id names an object that dies with
-                # the session; the config layer outlives it and has no place to
-                # record one. Session-scoped memory is the whole grant.
-                await self._persist(name, required_permissions)
+            # A grant scoped to a process id names an object that dies with the
+            # session; the config layer outlives it and has no place to record
+            # one. Session-scoped memory is the whole grant.
+            record = record.merged(
+                await self._record_grant(
+                    name,
+                    required_permissions,
+                    permanent=permanent
+                    and builtin not in _PROCESS_SESSION_GRANT_BUILTINS,
+                )
+            )
+        return record
+
+    async def _record_grant(
+        self,
+        name: str,
+        required_permissions: Sequence[RequiredPermission],
+        *,
+        permanent: bool,
+    ) -> GrantRecord:
+        """An "always" grant lives in the config alone, so an edit there is the
+        whole truth; the store keeps only what the config could not take.
+        """
+        if not permanent:
+            return self._remember(name, required_permissions)
+        saved, left = await self._persist(name, required_permissions)
+        if left is None:
+            return saved
+        return saved.merged(self._remember(name, left))
+
+    def _remember(
+        self, name: str, required_permissions: Sequence[RequiredPermission]
+    ) -> GrantRecord:
+        if not required_permissions:
+            self._store.set_tool_permission(name, ToolPermission.ALWAYS)
+            return GrantRecord(tool_permissions=(name,))
+        rules = tuple(
+            ApprovedRule(
+                tool_name=name,
+                scope=rp.scope,
+                session_pattern=rp.session_pattern,
+                literal=rp.literal,
+                reads_only=rp.reads_only
+                and rp.scope is PermissionScope.COMMAND_PATTERN,
+            )
+            for rp in required_permissions
+        )
+        for rule in rules:
+            self._store.add_rule(rule)
+        return GrantRecord(rules=rules)
+
+    def on_config_read(self, listener: Callable[[VibeConfigSchema, int], None]) -> None:
+        """Call ``listener`` with the config files each time a call reads them."""
+        if self._permission_config is not None:
+            self._permission_config.on_read(listener)
+
+    def default_tool_config(self, name: str) -> BaseToolConfig:
+        """The tool's own defaults, read from its class alone.
+
+        The user's section is not read: a stale or broken one, say under an MCP
+        tool that is gone, must not stop the remembered approvals from listing.
+        """
+        tool_class = self._tools.registered_tools.get(name)
+        if tool_class is None:
+            return BaseToolConfig()
+        return tool_class._get_tool_config_class()()
 
     def _allowlist_scopes(self, name: str) -> frozenset[PermissionScope]:
-        tool_class = self._tools.available_tools.get(name)
+        tool_class = self._available_tools().get(name)
         if tool_class is None:
             # A provided tool has no class here to ask, and its allowlist is read
             # by whichever catalogue published it. Persist as before.
@@ -1118,13 +1492,32 @@ class UnifiedPermissionResolver:
 
     async def _persist(
         self, name: str, required_permissions: Sequence[RequiredPermission]
-    ) -> None:
-        """Write an "always" grant to the config layer that outlives the session."""
+    ) -> tuple[GrantRecord, Sequence[RequiredPermission] | None]:
+        """Write an "always" grant to the config layer that outlives the session.
+
+        Also returns what the config does not cover, to remember for the session
+        only; ``None`` when it covers everything. The record holds only what the
+        write added: a rule the file already had is not this answer's.
+        """
+        layer = self._config.writable_layer_name
         if not required_permissions:
-            await self._config.set_field_or_warn(
-                f"/tools/{name}/permission", ToolPermission.ALWAYS.value
+            path = f"/tools/{name}/permission"
+            mutation = await self._config.mutate_field(
+                path, lambda _: ToolPermission.ALWAYS.value
             )
-            return
+            if mutation.failures:
+                logger.warning("Failed to persist %s: %s", path, mutation.failures[0])
+                return GrantRecord(), ()
+            previous = mutation.previous
+            if previous == ToolPermission.ALWAYS.value:
+                return GrantRecord(), None
+            return GrantRecord(
+                saved=(SavedGrant(name, None),),
+                layer=layer,
+                replaced_permissions=(
+                    ((name, previous),) if isinstance(previous, str) else ()
+                ),
+            ), None
         scopes = self._allowlist_scopes(name)
         patterns: list[str] = []
         dropped: list[RequiredPermission] = []
@@ -1148,7 +1541,7 @@ class UnifiedPermissionResolver:
                 sorted(scope.value for scope in scopes),
             )
         if not patterns:
-            return
+            return GrantRecord(), dropped
         stored = stored_tool_allowlist_patterns(name, patterns)
         # Additions, not ``allowlist``: a stored ``allowlist`` replaces the
         # tool's defaults, so writing them back would freeze today's list.
@@ -1164,6 +1557,15 @@ class UnifiedPermissionResolver:
         )
         if mutation.failures:
             logger.warning("Failed to persist %s: %s", path, mutation.failures[0])
+            return GrantRecord(), required_permissions
+        previous = set(mutation.previous or ())
+        added = tuple(
+            SavedGrant(name, pattern) for pattern in stored if pattern not in previous
+        )
+        return (
+            GrantRecord(saved=added, layer=layer if added else None),
+            dropped or None,
+        )
 
 
 __all__ = [
@@ -1171,7 +1573,10 @@ __all__ = [
     "PROCESS_UNGATED_BUILTINS",
     "RUST_BUILTIN_TOOL_SOURCES",
     "CommandEnvironment",
+    "GrantRecord",
+    "PermissionConfig",
     "ProvidedToolNames",
+    "SavedGrant",
     "ShellWrites",
     "UnifiedPermissionResolver",
     "shell_line_read_allowlisted",

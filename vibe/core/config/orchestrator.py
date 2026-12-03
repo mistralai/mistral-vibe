@@ -132,7 +132,7 @@ async def _sparse_override_model_aliases(
     return aliases
 
 
-class ConfigOrchestrator[S: ConfigSchema]:
+class ConfigOrchestrator[S: ConfigSchema]:  # noqa: PLR0904 - the one entry point for config
     """Single entry point for config management."""
 
     def __init__(
@@ -271,6 +271,18 @@ class ConfigOrchestrator[S: ConfigSchema]:
                 if layer.shared_store:
                     await layer.invalidate_cache()
             await self._rebuild_locked(force_load=False, preflight=None)
+
+    async def read_shared_stores(self) -> S:
+        """The config the shared stores, such as config files, make as they are now.
+
+        Neither installed nor cached: this config and every layer keep what they
+        last loaded, so nothing else sees the stores change until a reload.
+        """
+        overrides: dict[str, RawConfig] = {}
+        for layer in self._builder.layers:
+            if layer.shared_store and layer.cached_data is not None:
+                overrides[layer.name] = await layer.read_store()
+        return await self._builder.build(layer_overrides=overrides)
 
     async def reload_layer(
         self, name: str, *, preflight: Callable[[S], Awaitable[None]] | None = None

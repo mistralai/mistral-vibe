@@ -2,9 +2,17 @@
  {
   "method": "loops/update",
   "params": {
-   "interval": "1h",
+   "expectedPrompt": "Morning review\nReview yesterday's CI.",
+   "expectedSchedule": {
+    "cron": "0 9 * * 1-5",
+    "intervalSeconds": null
+   },
    "loopId": "weekdays",
    "prompt": "Morning review\nReview yesterday's CI and flaky tests.",
+   "schedule": {
+    "cron": null,
+    "intervalSeconds": 3600
+   },
    "sessionId": "00000000-0000-4000-8000-000000000001"
   }
  }

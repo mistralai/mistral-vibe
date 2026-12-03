@@ -9,7 +9,7 @@ relative to it.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum, auto
 import json
 from pathlib import Path
@@ -48,6 +48,8 @@ class ClassificationRequest:
     writable_roots: Sequence[str]
     project_roots: Sequence[str]
     """The writable roots that are source checkouts, shown by name."""
+    delegated: bool = False
+    """``user_message`` is a brief a parent or starter session wrote for its user."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +120,27 @@ def _verdict(
     return ClassificationVerdict.ALLOW
 
 
+def under_delegation(result: Classification) -> Classification:
+    """A delegated request is another session's words, not the user's: it never
+    authorizes ``high``, and authorization from it never lets a high-risk call
+    run on its own. Such a call goes the way of one the user did not authorize.
+    """
+    authorization = (
+        "medium" if result.user_authorization == "high" else result.user_authorization
+    )
+    if result.verdict != ClassificationVerdict.ALLOW or result.risk_level != "high":
+        return replace(result, user_authorization=authorization)
+    prefix = (
+        "A high-risk call that only another session's brief asks for needs the user"
+    )
+    return replace(
+        result,
+        verdict=ClassificationVerdict.PROMPT,
+        user_authorization=authorization,
+        reason=f"{prefix}: {result.reason}" if result.reason else f"{prefix}.",
+    )
+
+
 def _strip_code_fences(content: str) -> str:
     # Some models wrap JSON in ```json ... ``` despite instructions to the contrary.
     stripped = content.strip()
@@ -158,7 +181,12 @@ def classifier_user_message(request: ClassificationRequest) -> str:
     args_text = json.dumps(args, ensure_ascii=False)[:_MAX_ARGS_CHARS]
     parts = [f"Tool: {request.tool_name}", f"Arguments: {args_text}"]
     if request.user_message:
-        parts.append(f"User request: {request.user_message[:_MAX_USER_MESSAGE_CHARS]}")
+        label = (
+            "User request (delegated_by_parent_session)"
+            if request.delegated
+            else "User request"
+        )
+        parts.append(f"{label}: {request.user_message[:_MAX_USER_MESSAGE_CHARS]}")
     if request.recent_answers:
         parts.append(
             "User clarifications (override the original request if they conflict):\n"
@@ -295,4 +323,5 @@ __all__ = [
     "ClassificationVerdict",
     "classifier_user_message",
     "parse_classification",
+    "under_delegation",
 ]

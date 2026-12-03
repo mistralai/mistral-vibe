@@ -24,7 +24,11 @@ from mcp.types import (
 )
 from pydantic import JsonValue, TypeAdapter
 
-from mistralai_vibe_local_harness.vibe._http_transport import env_proxy_transport
+from mistralai_vibe_local_harness.vibe._http_transport import (
+    env_proxy_transport,
+    keepalive_socket_options,
+    proxy_settings,
+)
 from mistralai_vibe_local_harness.vibe._mcp_models import (
     JsonObject,
     JsonSchema,
@@ -199,17 +203,43 @@ class _HttpSessionContext:
         server = self._server
         logger.debug("Opening MCP HTTP session for %r (%s)", server.name, server.url)
         try:
-            client = await self._stack.enter_async_context(
-                await _build_http_client_off_loop(
-                    authorized_url=cast(str, server.url),
-                    follow_redirects=True,
-                    headers=dict(self._authorization.headers),
-                    timeout=httpx2.Timeout(
-                        server.startup_timeout_s, read=server.tool_timeout_s
-                    ),
-                    policy=self._http_transport_policy,
+            pool = self._http_transport_policy.http_transport_pool
+            if pool is not None:
+                borrowed = await self._stack.enter_async_context(
+                    pool.borrow_transport(
+                        pool_class="mcp",
+                        use_system_trust_store=(
+                            self._http_transport_policy.enable_system_trust_store
+                        ),
+                        client_certificate=(
+                            self._http_transport_policy.client_certificate
+                        ),
+                    )
                 )
-            )
+                client = await self._stack.enter_async_context(
+                    _build_http_client(
+                        authorized_url=cast(str, server.url),
+                        follow_redirects=True,
+                        headers=dict(self._authorization.headers),
+                        timeout=httpx2.Timeout(
+                            server.startup_timeout_s, read=server.tool_timeout_s
+                        ),
+                        policy=self._http_transport_policy,
+                        transport=borrowed,
+                    )
+                )
+            else:
+                client = await self._stack.enter_async_context(
+                    await _build_http_client_off_loop(
+                        authorized_url=cast(str, server.url),
+                        follow_redirects=True,
+                        headers=dict(self._authorization.headers),
+                        timeout=httpx2.Timeout(
+                            server.startup_timeout_s, read=server.tool_timeout_s
+                        ),
+                        policy=self._http_transport_policy,
+                    )
+                )
             read, write = await self._stack.enter_async_context(
                 streamable_http_client(cast(str, server.url), http_client=client)
             )
@@ -605,12 +635,21 @@ def _build_http_client(
     headers: dict[str, str],
     timeout: httpx2.Timeout,
     policy: MCPHTTPTransportPolicy,
+    transport: httpx2.AsyncBaseTransport | None = None,
 ) -> httpx2.AsyncClient:
     if not any(k.lower() == "user-agent" for k in headers):
         headers["User-Agent"] = policy.user_agent or _VIBE_CLI_USER_AGENT
-    verify = build_ssl_context(
-        use_system_trust_store=policy.enable_system_trust_store,
-        client_certificate=policy.client_certificate,
+    resolved_transport = (
+        transport
+        if transport is not None
+        else env_proxy_transport(
+            proxies=proxy_settings(),
+            verify=build_ssl_context(
+                use_system_trust_store=policy.enable_system_trust_store,
+                client_certificate=policy.client_certificate,
+            ),
+            socket_options=keepalive_socket_options(),
+        )
     )
     redirect_guard = _AuthorizationRedirectGuard(authorized_url, tuple(headers))
     return httpx2.AsyncClient(
@@ -619,7 +658,7 @@ def _build_http_client(
         headers=headers,
         timeout=timeout,
         trust_env=False,
-        transport=env_proxy_transport(verify=verify),
+        transport=resolved_transport,
     )
 
 

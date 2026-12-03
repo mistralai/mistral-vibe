@@ -108,11 +108,7 @@ class _Watcher:
     reads: int = 0
 
     def polled_paths(self) -> list[Path]:
-        return [
-            *(folder / name for folder in self.roots.polled for name in _GROWN_NAMES),
-            *self.roots.awaited,
-            *self.roots.recursive,
-        ]
+        return _polled_paths(self.roots)
 
     def wants(self, path: str) -> bool:
         changed = Path(path)
@@ -130,6 +126,18 @@ class _Watcher:
     def fail(self, error: BaseException) -> None:
         self.error = error
         self.changed.set()
+
+
+def _polled_paths(roots: SkillWatchRoots) -> list[Path]:
+    return [
+        *(folder / name for folder in roots.polled for name in _GROWN_NAMES),
+        *roots.awaited,
+        *roots.recursive,
+    ]
+
+
+def _signature(roots: SkillWatchRoots) -> tuple[_StatKey, ...]:
+    return tuple(_stat_key(path) for path in _polled_paths(roots))
 
 
 def _stat_key(path: Path) -> _StatKey:
@@ -164,6 +172,17 @@ class SharedSkillWatch:
         self._missing_roots: set[Path] = set()
         self._rewatch = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+        self._change_listeners: list[Callable[[Path | None], None]] = []
+
+    def on_change(self, listener: Callable[[Path | None], None]) -> None:
+        self._change_listeners.append(listener)
+
+    def notify_change(self, path: Path | None = None) -> None:
+        for listener in self._change_listeners:
+            try:
+                listener(path)
+            except Exception:
+                logger.warning("Skill watch change listener failed", exc_info=True)
 
     @property
     def watching(self) -> tuple[Path, ...]:
@@ -235,8 +254,13 @@ class SharedSkillWatch:
         watcher.reads += 1
         read = watcher.reads
         watcher.read_at = asyncio.get_running_loop().time()
+
+        def read_roots_and_signature() -> tuple[SkillWatchRoots, tuple[_StatKey, ...]]:
+            roots = watcher.read_roots()
+            return roots, _signature(roots)
+
         try:
-            roots = await asyncio.to_thread(watcher.read_roots)
+            roots, signature = await asyncio.to_thread(read_roots_and_signature)
         except Exception as error:
             if read != watcher.reads:
                 return False
@@ -247,7 +271,7 @@ class SharedSkillWatch:
         if read != watcher.reads or roots == watcher.roots:
             return False
         watcher.roots = roots
-        watcher.signature = None
+        watcher.signature = signature
         return True
 
     def _follow_paths(self) -> None:
@@ -315,7 +339,11 @@ class SharedSkillWatch:
                 ignore_permission_denied=True,
             ):
                 self._watching = paths
+                seen_paths: set[str] = set()
                 for _change, path in changes:
+                    if path not in seen_paths:
+                        seen_paths.add(path)
+                        self.notify_change(Path(path))
                     for watcher in self._watchers:
                         if watcher.wants(path):
                             watcher.mark_changed()
@@ -325,11 +353,13 @@ class SharedSkillWatch:
 
     async def _poll(self) -> None:
         now = asyncio.get_running_loop().time()
+        changed = False
         for watcher in list(self._watchers):
             if watcher.is_idle() and now - watcher.read_at >= self._idle_poll_s:
                 # A folder that appeared may already hold skills.
                 if await self._read(watcher):
                     watcher.mark_changed()
+                    changed = True
         polled = {path for watcher in self._watchers for path in watcher.polled_paths()}
         keys = await asyncio.to_thread(
             lambda: {path: _stat_key(path) for path in polled}
@@ -341,7 +371,10 @@ class SharedSkillWatch:
             signature = tuple(keys[path] for path in paths)
             if watcher.signature is not None and signature != watcher.signature:
                 watcher.mark_changed()
+                changed = True
             watcher.signature = signature
+        if changed:
+            self.notify_change(None)
         recursive = {
             root
             for watcher in self._watchers

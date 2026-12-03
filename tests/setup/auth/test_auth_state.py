@@ -8,6 +8,7 @@ import pytest
 from vibe.core.config import DEFAULT_MISTRAL_API_ENV_KEY, ProviderConfig
 from vibe.core.types import Backend
 from vibe.setup.auth import AuthState, AuthStateKind, assess_auth_state
+from vibe.setup.auth.auth_state import supports_cli_oidc_provider
 
 
 @pytest.fixture(autouse=True)
@@ -304,4 +305,92 @@ def test_assess_unsupported_provider_when_custom_key_is_in_keyring(
         can_use_active_provider=True,
         sign_out_available=False,
         env_key="CUSTOM_API_KEY",
+    )
+
+
+def test_assess_oidc_session_true_recognized_as_os_keyring(tmp_path: Path) -> None:
+    state = assess_auth_state(
+        _mistral_provider(), env_path=tmp_path / ".env", environ={}, oidc_session=True
+    )
+
+    assert state == AuthState(
+        kind=AuthStateKind.OS_KEYRING,
+        can_use_active_provider=True,
+        sign_out_available=True,
+        env_key=DEFAULT_MISTRAL_API_ENV_KEY,
+    )
+
+
+def test_assess_oidc_session_false_signed_out_ignores_stale_dotenv_key(
+    tmp_path: Path,
+) -> None:
+    env_path = tmp_path / ".env"
+    _write_env_file(env_path, f"{DEFAULT_MISTRAL_API_ENV_KEY}=stale-file-key\n")
+
+    state = assess_auth_state(
+        _mistral_provider(), env_path=env_path, environ={}, oidc_session=False
+    )
+
+    assert state == AuthState(
+        kind=AuthStateKind.SIGNED_OUT,
+        can_use_active_provider=False,
+        sign_out_available=False,
+        env_key=DEFAULT_MISTRAL_API_ENV_KEY,
+    )
+
+
+def test_assess_auth_not_required_takes_precedence_over_oidc_session(
+    tmp_path: Path,
+) -> None:
+    state = assess_auth_state(
+        _generic_provider(name="llamacpp", api_key_env_var=""),
+        env_path=tmp_path / ".env",
+        environ={},
+        oidc_session=False,
+    )
+
+    assert state == AuthState(
+        kind=AuthStateKind.AUTH_NOT_REQUIRED,
+        can_use_active_provider=True,
+        sign_out_available=False,
+        env_key=None,
+    )
+
+
+def test_supports_cli_oidc_provider_only_for_default_mistral_platform() -> None:
+    assert supports_cli_oidc_provider(_mistral_provider())
+    assert not supports_cli_oidc_provider(_generic_provider())
+    assert not supports_cli_oidc_provider(
+        _mistral_provider(api_key_env_var="CUSTOM_API_KEY")
+    )
+    assert not supports_cli_oidc_provider(
+        ProviderConfig(
+            name="mistral",
+            api_base="https://api.acme.internal/v1",
+            api_key_env_var=DEFAULT_MISTRAL_API_ENV_KEY,
+            browser_auth_base_url="https://console.acme.internal",
+            browser_auth_api_base_url="https://console.acme.internal/api",
+            backend=Backend.MISTRAL,
+        )
+    )
+    assert not supports_cli_oidc_provider(
+        ProviderConfig(
+            name="mistral",
+            api_base="https://api.mistral.ai/v1",
+            api_key_env_var=DEFAULT_MISTRAL_API_ENV_KEY,
+            browser_auth_base_url="https://console.mistral.ai",
+            browser_auth_api_base_url="https://console.mistral.ai/api",
+            browser_auth_allow_origin_rewrite=True,
+            backend=Backend.MISTRAL,
+        )
+    )
+    assert not supports_cli_oidc_provider(
+        ProviderConfig(
+            name="mistral",
+            api_base="https://api.acme.internal:badport/v1",
+            api_key_env_var=DEFAULT_MISTRAL_API_ENV_KEY,
+            browser_auth_base_url="https://console.mistral.ai",
+            browser_auth_api_base_url="https://console.mistral.ai/api",
+            backend=Backend.MISTRAL,
+        )
     )

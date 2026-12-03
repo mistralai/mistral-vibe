@@ -5,7 +5,9 @@ app server's policy, which must hold what the runtime's own gate holds.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 
+from pydantic import JsonValue
 import pytest
 
 from mistralai_vibe_local_harness.protocol import (
@@ -18,7 +20,7 @@ from mistralai_vibe_local_harness.vibe._local_actions import (
     HookHandlers,
     _LocalActionState,
 )
-from mistralai_vibe_local_harness.vibe._permissions import PermissionOutcome
+from mistralai_vibe_local_harness.vibe._permissions import PermissionOutcome, PushHold
 from vibe.app_server.smart_approve import SmartApprovePolicy, SmartApproveSessions
 from vibe.app_server.smart_approve._local import LocalToolPolicy
 from vibe.app_server.smart_approve._request import (
@@ -28,7 +30,7 @@ from vibe.app_server.smart_approve._request import (
     ClassificationVerdict,
 )
 
-_DUMP = "all of ~/.zshrc, which often holds API keys"
+_DUMP = "prints all of ~/.zshrc, which often holds API keys"
 _HOLDS = [
     pytest.param(
         "echo x >> ~/.zshrc",
@@ -41,7 +43,7 @@ _HOLDS = [
         PermissionOutcome(
             decision="allow", shell_read_allowlisted=True, secret_dump=_DUMP
         ),
-        f"This command prints {_DUMP}.",
+        f"This command {_DUMP}.",
         id="secret-print",
     ),
     pytest.param(
@@ -50,6 +52,14 @@ _HOLDS = [
         "Vibe couldn't tell whether this command writes .vibe/config.toml, "
         "which decides what runs later.",
         id="posix-line",
+    ),
+    pytest.param(
+        "git push --force origin main",
+        PermissionOutcome(
+            decision="allow", push_hold=PushHold("This force-pushes main.")
+        ),
+        "This force-pushes main.",
+        id="force-push",
     ),
 ]
 
@@ -77,35 +87,124 @@ def test_with_the_switch_on_a_rules_allowed_hold_asks_the_user(
         classifier that judges everything safe, and rules that allow a
         protected write or a secret print.
     *Do*: Gate the call.
-    *Assert*: The user is asked, with the runtime gate's reason.
+    *Assert*: The user is asked, with the runtime gate's reason, as a guard
+        that offers nothing to remember.
     """
     asked = asyncio.run(_gate(command, outcome, ApprovalGrant.ONCE, times=1))
 
-    assert asked == [reason]
+    assert asked == [(reason, "guard", False)]
 
 
 @pytest.mark.parametrize(("command", "outcome", "reason"), _HOLDS)
-def test_with_the_switch_on_a_session_approval_covers_the_same_call(
+def test_with_the_switch_on_a_session_approval_does_not_cover_a_hold(
     command: str, outcome: PermissionOutcome, reason: str
 ) -> None:
     """*Prepare*: As above, with the user answering "for this session".
     *Do*: Gate the same call three times.
-    *Assert*: The user is asked once; the exact-call grant covers the rest.
+    *Assert*: The user is asked each time: a hold is never remembered.
     """
     asked = asyncio.run(_gate(command, outcome, ApprovalGrant.SESSION, times=3))
 
-    assert asked == [reason]
+    assert asked == [(reason, "guard", False)] * 3
+
+
+def test_with_the_switch_on_a_session_answer_settles_as_the_session_grant() -> None:
+    """*Prepare*: The local runtime with the app server's policy bound and a
+        classifier that asks the user; the app server sent the runtime the
+        user's "for this session" answer.
+    *Do*: Gate the call.
+    *Assert*: The classification the policy reports and records names the
+        session grant the user gave.
+    """
+    sessions = SmartApproveSessions()
+    telemetry = _RecordingTelemetry()
+    policy = LocalToolPolicy(
+        SmartApprovePolicy(_AskUser(), telemetry, sessions), lambda: ""
+    )
+
+    async def approve(
+        _action: object,
+        _reason: str | None,
+        _required: tuple[JsonObject, ...],
+        *,
+        can_remember: bool,
+        gate: str,
+    ) -> ApprovalGrant:
+        return ApprovalGrant.SESSION
+
+    async def resolve(_tool: str, _arguments: JsonObject) -> PermissionOutcome:
+        return PermissionOutcome(decision="ask")
+
+    config = LocalRuntimeAdapterConfig(
+        tool_modes={"file_system.bash": "classify"},
+        permission_resolver=resolve,
+        tool_policy=policy,
+    )
+    state = _LocalActionState(config, approve, None, HookHandlers())
+
+    asyncio.run(state._classify_gate(_bash("rm -rf build", "a0")))
+
+    assert [event["approval_grant"] for event in telemetry.events] == [
+        "approve_for_session"
+    ]
+    assert state._classifications["a0"]["approval_grant"] == "approve_for_session"
+
+
+def test_with_the_switch_on_a_rules_ask_push_hold_escalates_instead_of_denying() -> (
+    None
+):
+    asked: list[tuple[str | None, str, bool]] = []
+
+    async def approve(
+        _action: object,
+        reason: str | None,
+        _required: tuple[JsonObject, ...],
+        *,
+        can_remember: bool,
+        gate: str,
+    ) -> ApprovalGrant:
+        asked.append((reason, gate, can_remember))
+        return ApprovalGrant.ONCE
+
+    async def resolve(_tool: str, _arguments: JsonObject) -> PermissionOutcome:
+        return PermissionOutcome(
+            decision="ask",
+            push_hold=PushHold("Force-pushes to main are always asked about."),
+        )
+
+    policy = LocalToolPolicy(
+        SmartApprovePolicy(_LowAuthPrompt(), _NoTelemetry(), SmartApproveSessions()),
+        lambda: "s",
+    )
+    config = LocalRuntimeAdapterConfig(
+        tool_modes={"file_system.bash": "classify"},
+        permission_resolver=resolve,
+        tool_policy=policy,
+    )
+    state = _LocalActionState(config, approve, None, HookHandlers())
+
+    result = asyncio.run(
+        state._classify_gate(_bash("git push --force origin main", "a0"))
+    )
+
+    assert result is None
+    assert asked == [("Force-pushes to main are always asked about.", "guard", False)]
 
 
 async def _gate(
     command: str, outcome: PermissionOutcome, answer: ApprovalGrant, *, times: int
-) -> list[str | None]:
-    asked: list[str | None] = []
+) -> list[tuple[str | None, str, bool]]:
+    asked: list[tuple[str | None, str, bool]] = []
 
     async def approve(
-        _action: object, reason: str | None, _required: tuple[JsonObject, ...]
+        _action: object,
+        reason: str | None,
+        _required: tuple[JsonObject, ...],
+        *,
+        can_remember: bool,
+        gate: str,
     ) -> ApprovalGrant:
-        asked.append(reason)
+        asked.append((reason, gate, can_remember))
         return answer
 
     async def resolve(_tool: str, _arguments: JsonObject) -> PermissionOutcome:
@@ -146,3 +245,31 @@ class _Safe:
 class _NoTelemetry:
     def tool_classification(self, properties: object) -> None:
         pass
+
+
+class _AskUser:
+    async def classify(self, request: ClassificationRequest) -> Classification:
+        return Classification(
+            ClassificationVerdict.PROMPT,
+            ClassificationTier.FAST,
+            "deletes the build",
+            user_authorization="high",
+        )
+
+
+class _LowAuthPrompt:
+    async def classify(self, request: ClassificationRequest) -> Classification:
+        return Classification(
+            ClassificationVerdict.PROMPT,
+            ClassificationTier.FAST,
+            "rewrites remote history",
+            user_authorization="low",
+        )
+
+
+class _RecordingTelemetry:
+    def __init__(self) -> None:
+        self.events: list[Mapping[str, JsonValue]] = []
+
+    def tool_classification(self, properties: Mapping[str, JsonValue]) -> None:
+        self.events.append(properties)

@@ -3,20 +3,31 @@
 What the scan offers (``StorageLeftoverCleanup``) is only a list of ids; every
 check that decides a removal runs again here, at removal time:
 
-- A worktree is kept while a session folder its claim names is still on
-  disk, and while its claim names no session at all and was written less
-  than ``RESERVATION_GRACE_S`` ago (a session may be about to join it).
-  Otherwise it goes through ``ManagedWorktree.release``, the plain
-  ``workspace/git/worktrees/remove`` path: kept while a live process holds
-  it or it is still being created. When it has uncommitted changes,
-  untracked files or commits since it was created, they are saved before
-  the folder goes as one commit on top of its HEAD, at
-  ``refs/vibe/reaped/<name>-<sha>`` (the commit's first 12 hex digits), so
-  commits not pushed stay reachable there; ignored files, and commits no
-  longer reachable from HEAD, are not. The branch goes with the folder when
-  Vibe created it. A later removal of a worktree of the same name gets a ref
-  of its own. No recovery record is written: the ref and a log line are the
-  only trace of the removal.
+- A worktree is kept while an active or unreadable session folder its claim
+  names is still on disk, and while its claim names no session at all and was
+  written less than ``RESERVATION_GRACE_S`` ago (a session may be about to
+  join it). Otherwise:
+  - A healthy unclaimed worktree goes through ``ManagedWorktree.release``,
+    the plain ``workspace/git/worktrees/remove`` path: kept while a live
+    process holds it or it is still being created. When it has uncommitted
+    changes, untracked files or commits since it was created, they are saved
+    before the folder goes as one commit on top of its HEAD, at
+    ``refs/vibe/reaped/<name>-<sha>`` (the commit's first 12 hex digits), so
+    commits not pushed stay reachable there; ignored files, and commits no
+    longer reachable from HEAD, are not. The branch goes with the folder when
+    Vibe created it. A later removal of a worktree of the same name gets a
+    ref of its own. No recovery record is written: the ref and a log line are
+    the only trace of the removal. A healthy worktree whose claim still names
+    an archived session on disk is kept as ``claimed`` so background reap can
+    snapshot and keep a recovery record for it.
+  - A broken managed checkout (failing Git inspection with
+    ``BrokenCheckoutError``) whose claiming sessions are all deleted or
+    archived goes through ``ManagedWorktree.remove_broken``: moved to
+    ``.trash`` under the prune lock (without following symlinks or junctions),
+    its claim (``record.json`` and ``unremovable.json``) deleted, no snapshot
+    taken and its branch preserved, only its own admin folder under
+    ``<common_dir>/worktrees/`` removed when ``repo_root`` is trusted, and
+    ``.trash`` emptied once the lock is released.
 - An unknown folder (no claim, no ``.git``, not named like Vibe's own
   ``.claims``, ``.trash`` or ``.templates``) must sit directly in a worktree
   bucket, strictly inside the worktrees root, be a real folder (never a
@@ -42,11 +53,12 @@ grace period alone.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from enum import Enum, auto
 import os
 from pathlib import Path
+import shutil
 import stat
 import time
 from uuid import uuid4
@@ -63,16 +75,27 @@ from vibe.app_server._storage_usage.rules import (
     BUCKET_PATTERN,
     RESERVATION_GRACE_S,
     UNIFIED_DIR,
+    LinkedWorktreeInfo,
+    inspect_linked_worktree,
+    persisted_trust,
     points_into,
     unattached_and_young,
+    worktree_locked,
 )
+from vibe.app_server._worktree_finished import session_finished
 from vibe.app_server.protocol import (
     StorageLeftoverKept,
     StorageLeftoverKeptReason,
     StorageLeftoversCleanResponse,
 )
 from vibe.core.git.errors import GitError
-from vibe.core.git.worktree import ManagedWorktree, WorktreeReleaseOutcome
+from vibe.core.git.worktree import (
+    ManagedWorktree,
+    PreparedWorktree,
+    WorktreeError,
+    WorktreeReleaseOutcome,
+)
+from vibe.core.git.worktree.naming import worktree_name_from_text
 from vibe.core.git.worktree.record import (
     CLAIMS_DIR_NAME,
     TEMPLATES_DIR_NAME,
@@ -102,6 +125,7 @@ class CleanRequest:
     session_roots: tuple[Path, ...]
     worktree_ids: tuple[str, ...]
     folder_ids: tuple[str, ...]
+    broken_worktree_ids: tuple[str, ...] = ()
     trust_store: TrustedFoldersManager | None = None
 
 
@@ -126,14 +150,34 @@ def clean(
     progress = CleanProgress() if progress is None else progress
     removed = progress.removed
     kept = progress.kept
+    initial_opened: list[Path] | None = None
+
+    def opening_places() -> list[Path]:
+        nonlocal initial_opened
+        if initial_opened is None:
+            initial_opened, _ = _saved_session_places(
+                request.session_roots, live.open_sessions(request.session_roots)
+            )
+        return initial_opened
+
+    seen_worktrees: set[str] = set()
     for item in dict.fromkeys(request.worktree_ids):
-        reason = remove_worktree_safely(root, item, request.trust_store)
+        seen_worktrees.add(item)
+        reason = _clean_worktree_safely(request, root, item, opening_places, progress)
+        if reason is None:
+            removed.append(item)
+        else:
+            kept.append(StorageLeftoverKept(id=item, reason=reason))
+    for item in dict.fromkeys(request.broken_worktree_ids):
+        if item in seen_worktrees:
+            continue
+        reason = remove_broken_worktree_safely(root, item, request.trust_store)
         if reason is None:
             removed.append(item)
         else:
             kept.append(StorageLeftoverKept(id=item, reason=reason))
     if request.folder_ids:
-        _clean_folders(request, root, progress)
+        _clean_folders(request, root, initial_opened or [], progress)
     if removed:
         touch_stale_marker()
         # Outside the prune lock: deleting a large folder takes long, and
@@ -146,17 +190,19 @@ def clean(
     return StorageLeftoversCleanResponse(removed=list(removed), kept=list(kept))
 
 
-def _clean_folders(request: CleanRequest, root: Path, progress: CleanProgress) -> None:
+def _clean_folders(
+    request: CleanRequest, root: Path, prior_opened: list[Path], progress: CleanProgress
+) -> None:
     def keep(item: str, reason: StorageLeftoverKeptReason) -> None:
         progress.kept.append(StorageLeftoverKept(id=item, reason=reason))
 
-    # Read once per request: where every saved session works, open or not,
-    # so a session closing while other folders are walked still protects its
-    # own. One open at the start answers in use, any other claimed; the move
-    # checks again under the lock who is open then.
-    opened, closed = _saved_session_places(
+    # Read once at the start of the folder pass (merged with any sessions open
+    # when the request started), so a session closing mid-cleanup or one opened
+    # while earlier worktrees were snapshotted still protects its folder.
+    now_opened, closed = _saved_session_places(
         request.session_roots, live.open_sessions(request.session_roots)
     )
+    opened = [*prior_opened, *now_opened]
     # One folder at a time: its deep walk, then right away the quick checks
     # and the move, so a walk is never a whole request old when its folder
     # moves. The walk runs before the prune lock, which attaching a session to
@@ -241,15 +287,206 @@ def _inside(root: Path, item: str) -> Path | StorageLeftoverKeptReason:  # noqa:
     return path
 
 
-def remove_worktree_safely(
-    root: Path, item: str, trust_store: TrustedFoldersManager | None
+def _clean_worktree_safely(
+    request: CleanRequest,
+    root: Path,
+    item: str,
+    opening_places: Callable[[], list[Path]],
+    progress: CleanProgress,
 ) -> StorageLeftoverKeptReason | None:
-    """``remove_worktree``, an unexpected failure kept as ``error``."""
     try:
-        return remove_worktree(root, item, trust_store)
+        path = _inside(root, item)
+        if not isinstance(path, Path):
+            return path
+        claim = WorktreeClaim(bucket=path.parent.name, name=path.name)
+        if claim.read() is not None:
+            return remove_worktree(root, item, request.trust_store)
+        prior_opened = opening_places()
+        now_opened, closed = _saved_session_places(
+            request.session_roots, live.open_sessions(request.session_roots)
+        )
+        return _remove_unmanaged_worktree(
+            request, root, item, path, [*prior_opened, *now_opened], closed, progress
+        )
     # Broad: one worktree failing must not keep the others.
     except Exception:
         logger.warning("Failed to clean up worktree %s", item, exc_info=True)
+        return "error"
+
+
+def _claim_dir_block_reason(claim: WorktreeClaim) -> StorageLeftoverKeptReason | None:
+    if claim.is_starting() or claim.is_removing() or claim.holders():
+        return "in_use"
+    if claim.has_recovery():
+        return "claimed"
+    if claim.directory.exists():
+        return "unsafe"
+    return None
+
+
+def _admin_recently_changed(admin_dir: Path, now_s: float) -> bool:
+    for filename in ("index", "HEAD"):
+        try:
+            info = os.lstat(admin_dir / filename)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        if now_s - info.st_mtime < RESERVATION_GRACE_S:
+            return True
+    return False
+
+
+def _remove_unmanaged_worktree(  # noqa: PLR0911 - one return per kept reason
+    request: CleanRequest,
+    root: Path,
+    item: str,
+    path: Path,
+    opened: list[Path],
+    closed: list[Path],
+    progress: CleanProgress,
+) -> StorageLeftoverKeptReason | None:
+    claim = WorktreeClaim(bucket=path.parent.name, name=path.name)
+    if (blocked := _claim_dir_block_reason(claim)) is not None:
+        return blocked
+    if points_into(path, opened):
+        return "in_use"
+    if points_into(path, closed):
+        return "claimed"
+    linked = inspect_linked_worktree(path)
+    if linked is None:
+        return "unsafe"
+    if worktree_locked(linked.admin_dir):
+        return "in_use"
+    trust_store = request.trust_store or persisted_trust()
+    if trust_store.is_trusted(linked.repo_root) is not True:
+        logger.warning(
+            "Keeping unmanaged worktree %s: %s is not trusted. "
+            "Trust %s to let Vibe clean it up.",
+            path,
+            linked.repo_root,
+            linked.repo_root,
+        )
+        return "kept_dirty"
+    now_s = time.time()
+    if _admin_recently_changed(linked.admin_dir, now_s):
+        return "in_use"
+    match _freshness_safely(path, now_s):
+        case Freshness.CHANGED:
+            return "in_use"
+        case Freshness.UNVERIFIED:
+            if (mtime := _mtime_ns(path)) is not None:
+                progress.unverified[item] = mtime
+            return "too_large_to_check"
+        case Freshness.UNCHANGED:
+            pass
+    linked_now = inspect_linked_worktree(path)
+    if (
+        linked_now is None
+        or linked_now.admin_dir != linked.admin_dir
+        or linked_now.repo_root != linked.repo_root
+    ):
+        return "unsafe"
+    snapshot_name = worktree_name_from_text(path.name) or "worktree"
+    prepared = PreparedWorktree(
+        name=snapshot_name,
+        branch=linked.branch or "",
+        root=path,
+        path=path,
+        repo_root=linked.repo_root,
+        base_commit="",
+        created=True,
+        branch_created=False,
+        trust_store=trust_store,
+    )
+    try:
+        snapshot = prepared.snapshot(admin_dir=linked.admin_dir)
+    except (WorktreeError, GitError, OSError) as exc:
+        logger.warning(
+            "Keeping unmanaged worktree %s: state could not be saved (%s)", path, exc
+        )
+        return "kept_dirty"
+    live_opened, live_closed = _saved_session_places(
+        request.session_roots, live.open_sessions(request.session_roots)
+    )
+    with worktree_prune_lock():
+        reason = _move_unmanaged_worktree(root, item, linked, live_opened, live_closed)
+    if reason is not None:
+        return reason
+    logger.info(
+        "Removed unmanaged worktree %s after saving its state. "
+        "Recover it with: git -C %s switch -c %s %s",
+        path,
+        linked.repo_root,
+        snapshot_name,
+        snapshot,
+    )
+    return None
+
+
+def _move_unmanaged_worktree(  # noqa: PLR0911 - one return per kept reason
+    root: Path,
+    item: str,
+    expected: LinkedWorktreeInfo,
+    live_opened: list[Path],
+    live_closed: list[Path],
+) -> StorageLeftoverKeptReason | None:
+    path = _inside(root, item)
+    if not isinstance(path, Path):
+        return path
+    claim = WorktreeClaim(bucket=path.parent.name, name=path.name)
+    if claim.read() is not None:
+        return "claimed"
+    if (blocked := _claim_dir_block_reason(claim)) is not None:
+        return blocked
+    linked = inspect_linked_worktree(path)
+    if (
+        linked is None
+        or linked.admin_dir != expected.admin_dir
+        or linked.repo_root != expected.repo_root
+    ):
+        return "unsafe"
+    if worktree_locked(linked.admin_dir):
+        return "in_use"
+    if points_into(path, live_opened):
+        return "in_use"
+    if points_into(path, live_closed):
+        return "claimed"
+    now_s = time.time()
+    try:
+        if now_s - os.lstat(path).st_mtime < RESERVATION_GRACE_S:
+            return "in_use"
+    except OSError:
+        return "not_found"
+    if _admin_recently_changed(linked.admin_dir, now_s):
+        return "in_use"
+    trash = WorktreeClaim.trash_root()
+    target = trash / f"unmanaged-{path.parent.name}-{path.name}-{uuid4().hex}"
+    try:
+        trash.mkdir(parents=True, exist_ok=True)
+        path.rename(target)
+    except OSError as exc:
+        logger.warning("Failed to clean up unmanaged worktree %s: %s", item, exc)
+        return "error"
+    try:
+        shutil.rmtree(linked.admin_dir)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        logger.warning(
+            "Failed to remove worktree admin directory %s: %s", linked.admin_dir, exc
+        )
+    return None
+
+
+def remove_broken_worktree_safely(
+    root: Path, item: str, trust_store: TrustedFoldersManager | None
+) -> StorageLeftoverKeptReason | None:
+    try:
+        return remove_broken_worktree(root, item, trust_store)
+    # Broad: one worktree failing must not keep the others.
+    except Exception:
+        logger.warning("Failed to clean up broken worktree %s", item, exc_info=True)
         return "error"
 
 
@@ -269,9 +506,9 @@ def _mtime_ns(path: Path) -> int | None:
         return None
 
 
-def remove_worktree(  # noqa: PLR0911 - one return per kept reason
-    root: Path, item: str, trust_store: TrustedFoldersManager | None
-) -> StorageLeftoverKeptReason | None:
+def _claimed_worktree(
+    root: Path, item: str, *, allow_finished_sessions: bool
+) -> tuple[ManagedWorktree, bool] | StorageLeftoverKeptReason:
     path = _inside(root, item)
     if not isinstance(path, Path):
         return path
@@ -279,21 +516,79 @@ def remove_worktree(  # noqa: PLR0911 - one return per kept reason
     record = claim.read()
     if record is None:
         return "unsafe"
-    if any(folder.exists() for folder in record.session_dirs):
+    has_existing_session = any(folder.exists() for folder in record.session_dirs)
+    if has_existing_session and (
+        not allow_finished_sessions
+        or not all(session_finished(folder) for folder in record.session_dirs)
+    ):
         return "claimed"
     if unattached_and_young(claim, record, time.time(), RESERVATION_GRACE_S):
         return "in_use"
     managed = ManagedWorktree(claim=claim)
     if managed.root != path:
         return "unsafe"
+    return managed, has_existing_session
+
+
+def remove_worktree(
+    root: Path, item: str, trust_store: TrustedFoldersManager | None
+) -> StorageLeftoverKeptReason | None:
+    resolved = _claimed_worktree(root, item, allow_finished_sessions=False)
+    if not isinstance(resolved, tuple):
+        return resolved
+    managed, _ = resolved
     try:
         release = managed.release(trust_store=trust_store)
     # WorktreeRecordError: a claim the release refuses, such as a holder
-    # file that is a symlink.
+    # file that is a symlink. BrokenCheckoutError is a GitError and stays
+    # kept as error here so healthy-worktree cleanup never deletes without a
+    # snapshot.
     except (GitError, OSError, WorktreeRecordError) as exc:
         logger.warning("Failed to clean up worktree %s: %s", item, exc)
         return "error"
-    match release.outcome:
+    return _worktree_kept_reason(release.outcome)
+
+
+def remove_broken_worktree(
+    root: Path, item: str, trust_store: TrustedFoldersManager | None
+) -> StorageLeftoverKeptReason | None:
+    resolved = _claimed_worktree(root, item, allow_finished_sessions=True)
+    if not isinstance(resolved, tuple):
+        return resolved
+    managed, _ = resolved
+    return _remove_broken_worktree(managed, item, trust_store)
+
+
+def _remove_broken_worktree(
+    managed: ManagedWorktree, item: str, trust_store: TrustedFoldersManager | None
+) -> StorageLeftoverKeptReason | None:
+    try:
+        release = managed.remove_broken(
+            session_finished=session_finished,
+            trust_store=trust_store,
+            delete_trash=False,
+        )
+    except (GitError, OSError, WorktreeRecordError) as exc:
+        logger.warning("Failed to clean up worktree %s: %s", item, exc)
+        return "error"
+    if release.outcome is WorktreeReleaseOutcome.KEPT_CANCELLED:
+        current = managed.claim.read()
+        if current is None:
+            return None
+        if any(folder.exists() for folder in current.session_dirs):
+            return "claimed"
+        try:
+            release = managed.release(trust_store=trust_store)
+        except (GitError, OSError, WorktreeRecordError) as exc:
+            logger.warning("Failed to clean up worktree %s: %s", item, exc)
+            return "error"
+    return _worktree_kept_reason(release.outcome)
+
+
+def _worktree_kept_reason(
+    outcome: WorktreeReleaseOutcome,
+) -> StorageLeftoverKeptReason | None:
+    match outcome:
         case WorktreeReleaseOutcome.REMOVED | WorktreeReleaseOutcome.NOT_FOUND:
             return None
         case WorktreeReleaseOutcome.KEPT_IN_USE:
@@ -447,5 +742,4 @@ __all__ = [
     "freshness",
     "recently_changed",
     "remove_worktree",
-    "remove_worktree_safely",
 ]

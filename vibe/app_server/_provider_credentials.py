@@ -42,7 +42,6 @@ from vibe.core.platform_auth import (
     PlatformCredentialSnapshot,
     PlatformCredentialTarget,
     conflicting_oidc_api_key,
-    has_explicit_shell_api_key,
     is_mistral_platform_host,
 )
 from vibe.core.platform_auth._mistral import platform_target, resolve_snapshot
@@ -50,7 +49,6 @@ from vibe.core.types import Backend
 from vibe.observability.logging import logger
 from vibe.utils.api_keys import resolve_api_key_with_origin, session_credentials
 from vibe.utils.keyring import keyring_read_failure
-from vibe.utils.oidc_marker import is_oidc_marker
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -114,6 +112,7 @@ class ProviderCredentialService:
         # The connection's first-party credential, for a Mistral provider only:
         # a third-party provider keeps its own key.
         self._platform_credentials = platform_credentials
+        self._cli_oidc_fallback: PlatformCredentialProvider | None = None
         # The session's own keys, by environment variable name, ahead of the
         # process's: one process may serve runs that each bring a key.
         self._credentials = credentials
@@ -331,6 +330,17 @@ class ProviderCredentialService:
             # already superseded this revision; never withhold the newer one.
             return
 
+        if (
+            isinstance(replacement, PlatformCredentialRequired)
+            and replacement.reason == "transient"
+        ):
+            # The owner could not process the rejection or refresh right now
+            # (sleep / offline / disconnected Desktop channel): leave the
+            # revision out of ``_rejected`` so the next ``resolve()`` lets the
+            # owner answer ``unavailable`` while offline or retry/recover once
+            # reachable instead of permanently withholding the revision.
+            return
+
         withheld = False
         async with self._lock:
             if (
@@ -371,31 +381,28 @@ class ProviderCredentialService:
             return await self._mistral_connection_snapshot(
                 provider, env_var=env_var, run_key=run_key
             )
-        if (
-            provider.uses_mistral_connection
-            and _uses_cli_oidc_without_connection(conflict_env_var)
-            and (run_key or has_explicit_shell_api_key(conflict_env_var))
+        if provider.uses_mistral_connection and _uses_cli_oidc_without_connection(
+            conflict_env_var
         ):
-            return ProviderAuthRequired(
-                reason="rejected",
-                provider=provider.name,
-                message=str(ConflictingAuthMechanismError(conflict_env_var)),
-            )
-        snapshot = await asyncio.to_thread(
-            _resolve_snapshot, provider, self._credentials
-        )
-        if snapshot is None or not is_oidc_marker(snapshot.token):
-            return snapshot
-        from vibe.setup.auth._oidc_runtime import oidc_headers
+            if run_key:
+                return ProviderAuthRequired(
+                    reason="rejected",
+                    provider=provider.name,
+                    message=str(ConflictingAuthMechanismError(conflict_env_var)),
+                )
+            if self._cli_oidc_fallback is None:
+                from vibe.setup.auth._cli_oidc_platform_credentials import (
+                    CliOidcPlatformCredentialProvider,
+                    default_cli_tenant_resolver,
+                )
 
-        headers = await oidc_headers(provider.api_base)
-        return _snapshot(
-            provider,
-            headers["Authorization"].removeprefix("Bearer "),
-            headers,
-            api_key_source="the CLI OIDC session",
-            follow_redirects=False,
-        )
+                self._cli_oidc_fallback = CliOidcPlatformCredentialProvider(
+                    default_cli_tenant_resolver()
+                )
+            return await self._platform_snapshot(
+                provider, credentials=self._cli_oidc_fallback
+            )
+        return await asyncio.to_thread(_resolve_snapshot, provider, self._credentials)
 
     async def _mistral_connection_snapshot(
         self, provider: ProviderConfig, *, env_var: str, run_key: bool
@@ -426,12 +433,11 @@ class ProviderCredentialService:
         """The connection's credential for the provider's endpoint, never a
         fall back to an API key. ``None`` reads as a missing API key.
         """
-        assert self._platform_credentials is not None
-        selected = (
-            credentials
-            if credentials is not None
-            else self._platform_credentials(provider.api_key_env_var)
-        )
+        if credentials is not None:
+            selected = credentials
+        else:
+            assert self._platform_credentials is not None
+            selected = self._platform_credentials(provider.api_key_env_var)
         target = platform_target(provider.api_base)
         resolved = await resolve_snapshot(selected, provider.api_base)
         if isinstance(resolved, PlatformCredentialRequired):
@@ -476,8 +482,7 @@ def _credential_required(
     """Why no platform credential can be sent, in the user's terms.
 
     A user token (Desktop or CLI sign-in) always asks to sign in again: an API
-    key would not help. For an API key, ``None`` keeps the missing-key message,
-    and the CLI session behind the OIDC marker asks to sign in again.
+    key would not help. For an API key, ``None`` keeps the missing-key message.
     """
     reason = required.reason
     if reason == "unauthorized_after_refresh":
@@ -573,8 +578,8 @@ def _conflicting_mistral_key(
     selected: PlatformCredentialProvider,
     run_keys: Mapping[str, str] | None,
 ) -> ProviderAuthRequired | None:
-    """Return a clear auth-required error when an explicit per-run or shell
-    Mistral key conflicts with an OIDC-configured connection, else ``None``.
+    """Return a clear auth-required error when an explicit per-run Mistral key
+    conflicts with an OIDC-configured connection, else ``None``.
     """
     conflict = conflicting_oidc_api_key(
         provider.api_key_env_var, selected=selected, run_keys=run_keys

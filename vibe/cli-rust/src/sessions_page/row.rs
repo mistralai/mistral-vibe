@@ -31,8 +31,6 @@ pub struct Session {
     #[serde(default)]
     pub started_by_session_id: Option<String>,
     #[serde(default)]
-    pub parent_session_id: Option<String>,
-    #[serde(default)]
     pub worktree: Option<Worktree>,
     #[serde(default)]
     pub project: Option<ProjectStamp>,
@@ -170,13 +168,9 @@ fn status_type<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Erro
         .to_owned())
 }
 
-/// The sessions of a `session/list` answer page, skipping malformed items and subagents.
+/// The sessions of a `session/list` answer page, skipping malformed items; the server already leaves subagents out.
 pub fn sessions(value: &Value) -> Vec<Session> {
-    crate::utils::json::read::<LenientList<Session>>(&value["items"])
-        .0
-        .into_iter()
-        .filter(|session| session.parent_session_id.is_none())
-        .collect()
+    crate::utils::json::read::<LenientList<Session>>(&value["items"]).0
 }
 
 /// The projects of a `projects/list` answer; anything unreadable is no project.

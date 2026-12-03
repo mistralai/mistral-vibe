@@ -1,4 +1,4 @@
-"""ANSI-light transcript selection uses Textual's bright foreground."""
+"""ANSI-light transcript selection draws black text on the cyan selection."""
 
 from __future__ import annotations
 

@@ -1,15 +1,22 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import datetime
+import functools
 import json
 from pathlib import Path
+from typing import Any, cast
 
 import httpx2
 import pytest
+import sentry_sdk
+from sentry_sdk.envelope import Envelope
+from sentry_sdk.transport import Transport
 
 from tests.stubs.fake_client import FakeClient
 from vibe.acp.agent import SessionStarter, VibeAcpAgent
 from vibe.app_server import connector_catalog
+from vibe.observability.sentry import _close_sentry, init_sentry
 from vibe.utils.http import VibeAsyncHTTPClient
 
 
@@ -101,3 +108,29 @@ def create_test_session():
         return session_folder
 
     return _create_session
+
+
+@pytest.fixture
+def sentry_events(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[dict[str, Any]]]:
+    events: list[dict[str, Any]] = []
+
+    class _CapturingTransport(Transport):
+        def capture_envelope(self, envelope: Envelope) -> None:
+            if (event := envelope.get_event()) is not None:
+                events.append(cast(dict[str, Any], event))
+
+    monkeypatch.setattr(
+        "vibe.observability.sentry._ACP_SENTRY_DSN", "http://key@127.0.0.1:9/1"
+    )
+    monkeypatch.setattr(
+        sentry_sdk,
+        "init",
+        functools.partial(sentry_sdk.init, transport=_CapturingTransport),
+    )
+    assert init_sentry(
+        enabled=True,
+        headless=True,
+        tags={"client_name": "vibe_acp", "client_version": "1.0.0"},
+    )
+    yield events
+    _close_sentry()

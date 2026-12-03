@@ -144,6 +144,24 @@ mod tests {
     }
 
     #[test]
+    fn the_program_description_without_discovery_differs_only_by_its_discovery_step() {
+        let programs = PromptSettings::default().programs;
+        let expected = programs
+            .description
+            .replace(
+                "Before calling an unfamiliar tool function, use `search_tool_functions` to load details for the exact function name. Use only",
+                "Use only",
+            )
+            .replace(
+                "1. Discover the appropriate tool function signature. Assuming you found the following",
+                "1. Assuming a tool function with the following",
+            );
+
+        assert_ne!(expected, programs.description);
+        assert_eq!(programs.description_without_discovery, expected);
+    }
+
+    #[test]
     fn an_override_rejects_unknown_names_and_null() {
         assert!(read(json!({"agent_tools": {"spawm": "Spawn."}})).is_err());
         assert!(read(json!({"wait_description": null})).is_err());

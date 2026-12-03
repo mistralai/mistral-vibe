@@ -51,11 +51,9 @@ class OidcPlatformCredentialProvider:
         return self._snapshot(tokens)
 
     def _snapshot(self, tokens: OidcTokens) -> PlatformCredentialResult:
-        if (tokens.issuer, tokens.client_id, tokens.audience) != (
-            self._config.issuer,
-            self._config.client_id,
-            self._config.audience,
-        ) or tokens.audience != (self.target.audience or ""):
+        if not tokens.matches(self._config) or tokens.audience != (
+            self.target.audience or ""
+        ):
             return PlatformCredentialRequired(reason="invalid")
         token, expires_at = tokens.access_token, tokens.expires_at
         if not token.get_secret_value():

@@ -47,6 +47,7 @@ from vibe.app_server.smart_approve._request import (
     ClassificationRequest,
     ClassificationTier,
     ClassificationVerdict,
+    under_delegation,
 )
 
 logger = logging.getLogger(__name__)
@@ -68,6 +69,7 @@ AUTO_APPROVED = "auto_approved"
 DENY_AND_CONTINUE = "deny_and_continue"
 ESCALATED_APPROVED = "escalated_approved"
 ESCALATED_DENIED = "escalated_denied"
+ESCALATED_TIMED_OUT = "escalated_timed_out"
 ESCALATED_HEADLESS_DENIED = "escalated_headless_denied"
 
 _GRANT_NAMES = {
@@ -127,8 +129,11 @@ class SmartApprovePolicy:
                 recent_answers=facts.answers_since_user_message,
                 writable_roots=rules.writable_roots,
                 project_roots=rules.project_roots,
+                delegated=facts.delegated,
             )
         )
+        if facts.delegated:
+            result = under_delegation(result)
         async with state.lock:
             state.start_turn(call.turn_id)
             pending = self._decide_classified(state, call, rules, result)
@@ -150,9 +155,19 @@ class SmartApprovePolicy:
             return None
         async with state.lock:
             pending = state.pending.pop(call.tool_call_id, None)
+            timed_out = call.tool_call_id in state.timed_out_calls
+            state.timed_out_calls.discard(call.tool_call_id)
             if pending is None:
                 return None
-            if settlement.by == "user" and settlement.decision == "allowed":
+            if (
+                timed_out
+                and settlement.decision == "denied"
+                and settlement.by == "user"
+            ):
+                settlement = Settlement("denied", "timeout", None)
+            if (settlement.by == "user" and settlement.decision == "allowed") or (
+                settlement.by == "timeout"
+            ):
                 state.streak = 0
         if pending.classification is None:
             return None
@@ -185,15 +200,22 @@ class SmartApprovePolicy:
         if rules.allowed_by == "rules":
             protected = _allowed_protected_target(call, rules)
             if protected is not None:
-                # Straight to the user, unclassified, counting no denial.
                 return _Pending(
                     AskUser(
                         protected_write_reason(call.tool_id, _printable(protected))
                     ),
                     classification=None,
                 )
+            if rules.push_hold is not None:
+                return _Pending(
+                    AskUser(_printable(rules.push_hold.reason)), classification=None
+                )
             state.streak = 0
             return _Pending(Allow(RULES_NOTE), classification=None)
+        if rules.push_hold is not None and not rules.push_hold.can_remember:
+            return _Pending(
+                AskUser(_printable(rules.push_hold.reason)), classification=None
+            )
         state.streak = 0
         granted = Classification(
             verdict=ClassificationVerdict.ALLOW,
@@ -265,6 +287,16 @@ class SmartApproveSessions:
     def close(self, session_id: str) -> None:
         self._states.pop(session_id, None)
 
+    def mark_timed_out(self, session_id: str, tool_call_id: str) -> None:
+        state = self._states.get(session_id)
+        if state is not None:
+            state.timed_out_calls.add(tool_call_id)
+
+    def unmark_timed_out(self, session_id: str, tool_call_id: str) -> None:
+        state = self._states.get(session_id)
+        if state is not None:
+            state.timed_out_calls.discard(tool_call_id)
+
 
 @dataclass
 class _SessionState:
@@ -274,6 +306,7 @@ class _SessionState:
     turn_total: int = 0
     denied: set[tuple[str, str]] = field(default_factory=set[tuple[str, str]])
     pending: dict[str, _Pending] = field(default_factory=dict[str, "_Pending"])
+    timed_out_calls: set[str] = field(default_factory=set[str])
 
     def start_turn(self, turn_id: str) -> None:
         if turn_id == self.turn_id:
@@ -284,6 +317,7 @@ class _SessionState:
         # A call of an earlier Turn that never settled (its Turn was interrupted
         # while the user was asked) never will.
         self.pending.clear()
+        self.timed_out_calls.clear()
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,6 +343,8 @@ class _Pending:
             return DENY_AND_CONTINUE
         if settlement.by == "headless":
             return ESCALATED_HEADLESS_DENIED
+        if settlement.by == "timeout":
+            return ESCALATED_TIMED_OUT
         if settlement.decision == "allowed":
             return ESCALATED_APPROVED
         return ESCALATED_DENIED
@@ -398,6 +434,8 @@ def _write_guard(call: GatedCall, rules: RuleOutcome) -> str | None:
             f"This writes {_printable(unplaced)}, which cannot be checked against "
             "the session's writable roots before it runs."
         )
+    if rules.push_hold is not None:
+        return _printable(rules.push_hold.reason)
     return None
 
 
@@ -426,10 +464,11 @@ def _also(reason: str, guarded: str) -> str:
 
 
 def _secret_dump_reason(tool_name: str, dump: str) -> str:
-    """Why a call that returns ``dump`` whole goes to the user."""
+    """Why a call touching ``dump`` goes to the user."""
+    text = _printable(dump)
     if tool_name == "file_system.read_file":
-        return f"This reads {_printable(dump)}."
-    return f"This command prints {_printable(dump)}."
+        return f"This {text}."
+    return f"This command {text}."
 
 
 def _printable(value: object) -> str:

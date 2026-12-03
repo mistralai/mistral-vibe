@@ -44,6 +44,10 @@ from vibe.app_server._left_turns import (
 from vibe.app_server._open_options import load_open_options
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._runtime import HarnessProcess, create_harness_server
+from vibe.app_server._scheduled_loop_registry import (
+    LoopWakeResult,
+    fire_loop_on_own_channel,
+)
 from vibe.app_server.multiplex import ChannelOpen, serve_multiplexed
 from vibe.app_server.transport import JsonRpcTransport, memory_transport_pair
 from vibe.core.agents.models import ApprovalPolicyName
@@ -82,15 +86,20 @@ class _Resuming(_Multiplexed):
                 process=HarnessProcess(services=process_services),
                 open_sessions=process_services.open_sessions,
                 left_turns=process_services.left_turns,
+                scheduled_loops=process_services.scheduled_loops,
                 open_left_turn_channel=open_channel,
+                open_loop_channel=open_loop_channel,
                 list_on_own_channel=list_left,
                 left_turn_session=left_turn_session,
             )
             self.servers.append(server)
             return server
 
+        async def create_own(channel: JsonRpcTransport, session_id: str) -> Any:
+            return await factory(channel, None, session_id)
+
         async def serve_own(channel: JsonRpcTransport, session_id: str) -> None:
-            server = await factory(channel, None, session_id)
+            server = await create_own(channel, session_id)
             await server.serve()
 
         async def serve_listing(channel: JsonRpcTransport) -> None:
@@ -117,6 +126,23 @@ class _Resuming(_Multiplexed):
                     if not stuck:
                         raise
             await resume_on_own_channel(serve_own, params, session_id, left_turn)
+
+        async def open_loop_channel(
+            params: InitializeParams,
+            session_id: str,
+            *,
+            interrupt_left_turn: bool = False,
+        ) -> LoopWakeResult:
+            self.resuming.set()
+            while gate is not None and not gate.is_set():
+                try:
+                    await gate.wait()
+                except asyncio.CancelledError:
+                    if not stuck:
+                        raise
+            return await fire_loop_on_own_channel(
+                create_own, params, session_id, interrupt_left_turn=interrupt_left_turn
+            )
 
         self._started = asyncio.Event()
 
@@ -313,6 +339,69 @@ async def test_the_server_carries_on_its_owner_s_left_turn_without_a_resume(
 
     # Assert
     assert [turn["status"] for turn in read["state"]["turns"]] == ["completed"]
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_left_turn_notifies_session_states_running_then_idle(
+    config_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A session left mid-turn before restart, with the restarted
+    model call gated so it stays running until released.
+    *Do*: Desktop connects with ``resumeLeftTurns`` and ``sessionStates``;
+    after the first ``session/states/changed`` notice, list the session, then
+    let the turn complete and list again after the next notice.
+    *Assert*: The first notice carries ``sessionId`` while ``session/list``
+    reports ``running``, and the second arrives when the turn settles to
+    ``idle``.
+    """
+    _calls, session_id = await _left_mid_turn_by(
+        DESKTOP, config_dir, tmp_path, monkeypatch, process_services
+    )
+    release_model = asyncio.Event()
+
+    async def gated_answer(action: Any, *args: Any, **kwargs: Any) -> Any:
+        await release_model.wait()
+        return await _answer_at_once(action, *args, **kwargs)
+
+    monkeypatch.setattr(_local_actions, "execute_completion", gated_answer)
+
+    second = _Resuming(process_services)
+    try:
+        await _open_resuming(second, "1", DESKTOP, client_tools={"sessionStates": True})
+
+        before_resume = await second.rpc(
+            "1", "session/list", {"sessionIds": [session_id], "limit": 1}
+        )
+        assert before_resume["items"][0]["status"]["type"] == "running"
+
+        first_notice = await second._next(
+            "1",
+            lambda msg: (
+                msg.get("method") == "session/states/changed"
+                and msg.get("params") == {"sessionId": session_id}
+            ),
+        )
+        while_running = await second.rpc(
+            "1", "session/list", {"sessionIds": [session_id], "limit": 1}
+        )
+        assert first_notice["params"] == {"sessionId": session_id}
+        assert while_running["items"][0]["status"]["type"] == "running"
+
+        release_model.set()
+        second_notice = await second._next(
+            "1", lambda msg: msg.get("method") == "session/states/changed"
+        )
+        after_finish = await second.rpc(
+            "1", "session/list", {"sessionIds": [session_id], "limit": 1}
+        )
+        assert second_notice["params"] == {"sessionId": session_id}
+        assert after_finish["items"][0]["status"]["type"] == "idle"
+    finally:
+        release_model.set()
+        await second.close()
 
 
 @pytest.mark.asyncio
@@ -2586,3 +2675,179 @@ async def test_entering_a_managed_worktree_keeps_saved_trust_on_server_resume(
 
     assert recorded
     assert recorded[-1].temperature == 0.37
+
+
+@pytest.mark.asyncio
+async def test_session_list_and_read_report_running_during_startup_grace_and_reopen(
+    config_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A turn alice's app server left mid-flight, with a long
+        startup grace (Window A) and a gated reopen (Window B).
+    *Do*: Alice lists and reads the session during startup grace, then again
+        while LeftTurns is mid-reopen; bob also reads it.
+    *Assert*: Alice sees status ``running`` (never settled to idle) during
+        both windows, while bob still sees ``idle``.
+    """
+    _calls, session_id = await _left_mid_turn_by(
+        DESKTOP, config_dir, tmp_path, monkeypatch, process_services
+    )
+    monkeypatch.setattr(_local_actions, "execute_completion", _answer_at_once)
+    monkeypatch.setattr(_left_turns, "STARTUP_GRACE_S", 60.0)
+    gate = asyncio.Event()
+    second = _Resuming(process_services, gate=gate)
+    await _open_resuming(second, "1", DESKTOP)
+    await second.open("2", **OTHER_USER)
+
+    # Window A: during startup grace, before LeftTurns has listed.
+    listed_a = await second.rpc("1", "session/list", {"limit": 20})
+    item_a = next(i for i in listed_a["items"] if i["id"] == session_id)
+    read_a = await second.rpc("1", "session/read", {"sessionId": session_id})
+    other_read = await second.rpc("2", "session/read", {"sessionId": session_id})
+
+    # Window B: release startup grace so LeftTurns lists and blocks mid-reopen.
+    await second.close()
+    await process_services.left_turns.close()
+    monkeypatch.setattr(_left_turns, "STARTUP_GRACE_S", 0.0)
+
+    from tests.stubs.process_services import fake_process_services
+
+    third_services = fake_process_services()
+    third = _Resuming(third_services, gate=gate)
+    await _open_resuming(third, "1", DESKTOP)
+    await third.rpc("1", "session/list", {"limit": 20})
+    await asyncio.wait_for(third.resuming.wait(), timeout=10)
+    listed_b = await third.rpc("1", "session/list", {"limit": 20})
+    item_b = next(i for i in listed_b["items"] if i["id"] == session_id)
+    read_b = await third.rpc("1", "session/read", {"sessionId": session_id})
+
+    gate.set()
+    await _until_completed(third, "1", session_id)
+    await third.close()
+    await third_services.close()
+
+    assert item_a["status"]["type"] == "running"
+    assert read_a["state"]["session"]["status"]["type"] == "running"
+    assert other_read["state"]["session"]["status"]["type"] == "idle"
+    assert item_b["status"]["type"] == "running"
+    assert read_b["state"]["session"]["status"]["type"] == "running"
+
+
+@pytest.mark.asyncio
+async def test_interrupting_left_turns_notifies_session_states_changed_and_settles_to_idle(
+    config_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A left turn waiting in startup grace, with a channel
+        listening to ``session/states/changed``.
+    *Do*: Read it during grace (running), then interrupt left turns.
+    *Assert*: ``session/states/changed`` fires and the session settles to
+        ``idle``.
+    """
+    _calls, session_id = await _left_mid_turn_by(
+        DESKTOP, config_dir, tmp_path, monkeypatch, process_services
+    )
+    monkeypatch.setattr(_local_actions, "execute_completion", _answer_at_once)
+    monkeypatch.setattr(_left_turns, "STARTUP_GRACE_S", 60.0)
+    second = _Resuming(process_services)
+    try:
+        await _open_resuming(second, "1", DESKTOP, client_tools={"sessionStates": True})
+
+        before = await second.rpc("1", "session/read", {"sessionId": session_id})
+        assert before["state"]["session"]["status"]["type"] == "running"
+
+        await second.rpc("1", "session/leftTurns/interrupt", {})
+        notice = await second._next(
+            "1", lambda msg: msg.get("method") == "session/states/changed"
+        )
+        after_read = await second.rpc("1", "session/read", {"sessionId": session_id})
+        after_list = await second.rpc(
+            "1", "session/list", {"sessionIds": [session_id], "limit": 10}
+        )
+
+        assert notice["params"] == {"sessionId": session_id}
+        assert after_read["state"]["session"]["status"]["type"] == "idle"
+        assert after_list["items"][0]["status"]["type"] == "idle"
+    finally:
+        await second.close()
+
+
+@pytest.mark.asyncio
+async def test_cursor_pagination_reuses_first_page_merge_when_left_turns_state_changes(
+    config_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: Two stored sessions, one left mid-turn waiting in startup grace.
+    *Do*: Fetch page 1 (limit=1) while LeftTurns is listing, let LeftTurns
+        settle via interrupt, then fetch page 2 using page 1's cursor.
+    *Assert*: Page 2 reuses page 1's merged listing without rebuilding and
+        returns the remaining session.
+    """
+    _calls, first_id = await _left_mid_turn_by(
+        DESKTOP, config_dir, tmp_path, monkeypatch, process_services
+    )
+    monkeypatch.setattr(_local_actions, "execute_completion", _answer_at_once)
+    seeder = _Resuming(process_services)
+    try:
+        await seeder.open("9", **DESKTOP)
+        second_started = await seeder.rpc(
+            "9", "session/start", {"agentConfig": {"cwd": str(tmp_path)}}
+        )
+        second_id = second_started["state"]["session"]["id"]
+        await seeder.rpc(
+            "9",
+            "turn/start",
+            {"sessionId": second_id, "message": [{"type": "text", "text": "hi"}]},
+        )
+        await _until_completed(seeder, "9", second_id)
+    finally:
+        await seeder.close()
+
+    await process_services.left_turns.close()
+    monkeypatch.setattr(_left_turns, "STARTUP_GRACE_S", 60.0)
+    from tests.stubs.process_services import fake_process_services
+    from vibe.app_server._unified_harness_backend_adapter import (
+        UnifiedHarnessBackendHostAdapter,
+    )
+
+    services = fake_process_services()
+    server = _Resuming(services)
+    builds = 0
+    orig_build = UnifiedHarnessBackendHostAdapter._build_merged_listing
+
+    async def counting_build(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal builds
+        if not args[0].interrupted:
+            builds += 1
+        return await orig_build(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        UnifiedHarnessBackendHostAdapter, "_build_merged_listing", counting_build
+    )
+    try:
+        await _open_resuming(server, "1", DESKTOP)
+        builds = 0
+        page1 = await server.rpc("1", "session/list", {"limit": 1})
+        assert len(page1["items"]) == 1
+        assert page1["nextCursor"] is not None
+        assert builds == 1
+
+        await server.rpc("1", "session/leftTurns/interrupt", {})
+        builds = 0
+        page2 = await server.rpc(
+            "1", "session/list", {"limit": 1, "cursor": page1["nextCursor"]}
+        )
+        assert builds == 0
+        assert {page1["items"][0]["id"], page2["items"][0]["id"]} == {
+            first_id,
+            second_id,
+        }
+    finally:
+        await server.close()
+        await services.close()

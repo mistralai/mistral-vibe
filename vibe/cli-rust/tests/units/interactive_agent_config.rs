@@ -44,8 +44,8 @@ fn interactive_smart_approve_selects_the_policy() {
 
 #[test]
 fn interactive_approval_policy_flag_is_sent_with_the_agent() {
-    let config = config_from(&["vibe-rs", "--agent", "lean", "--approval-policy", "ask"]);
-    assert_eq!(config.agent.as_deref(), Some("lean"));
+    let config = config_from(&["vibe-rs", "--agent", "reviewer", "--approval-policy", "ask"]);
+    assert_eq!(config.agent.as_deref(), Some("reviewer"));
     assert_eq!(config.approval_policy.as_deref(), Some("ask"));
 }
 

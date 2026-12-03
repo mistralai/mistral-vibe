@@ -14,6 +14,7 @@ from vibe.setup.auth.onboarding_context import (
     pinned_console_api_base,
     pinned_console_url_from_env,
     resolve_browser_auth_urls,
+    with_console_sign_in_urls,
 )
 
 
@@ -285,3 +286,81 @@ def test_onboarding_context_from_config_reports_a_reason_when_provider_is_broken
 
     assert context.config_error == CONFIG_ERROR_MODEL_INVALID
     assert context.provider == DEFAULT_PROVIDERS[0]
+
+
+ON_PREM_CONSOLE = "https://console.acme.internal"
+
+
+@pytest.mark.parametrize(
+    "console_base_url",
+    [ON_PREM_CONSOLE, f"{ON_PREM_CONSOLE}/", "console.acme.internal"],
+)
+def test_with_console_sign_in_urls_signs_in_on_a_custom_console(
+    console_base_url: str,
+) -> None:
+    provider = with_console_sign_in_urls(DEFAULT_PROVIDERS[0], console_base_url)
+
+    assert provider.browser_auth_base_url == ON_PREM_CONSOLE
+    assert provider.browser_auth_api_base_url == f"{ON_PREM_CONSOLE}/api"
+    assert provider.browser_auth_allow_origin_rewrite is False
+    assert DEFAULT_PROVIDERS[0].browser_auth_base_url == "https://console.mistral.ai"
+
+
+@pytest.mark.parametrize(
+    "console_base_url",
+    [
+        "https://console.mistral.ai",
+        "https://console.mistral.ai/",
+        "https://Console.Mistral.AI",
+        "https://console.mistral.ai:443",
+        "console.mistral.ai",
+        "https://console.acme.mistral.ai",
+        "https://Console.Acme.Mistral.AI/",
+        "https://blue.console.mistral.ai",
+        "not a url",
+        "",
+    ],
+)
+def test_with_console_sign_in_urls_keeps_the_mistral_urls_for_mistral_or_invalid_consoles(
+    console_base_url: str,
+) -> None:
+    provider = with_console_sign_in_urls(DEFAULT_PROVIDERS[0], console_base_url)
+
+    assert provider == DEFAULT_PROVIDERS[0]
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {
+            "browser_auth_base_url": "https://login.other.internal",
+            "browser_auth_api_base_url": "https://login.other.internal/api",
+        },
+        {
+            "browser_auth_api_base_url": "https://connector.acme.internal/api",
+            "browser_auth_allow_origin_rewrite": True,
+        },
+    ],
+    ids=["explicit-domain", "split-horizon"],
+)
+def test_with_console_sign_in_urls_keeps_configured_sign_in_urls(
+    update: dict[str, object],
+) -> None:
+    configured = DEFAULT_PROVIDERS[0].model_copy(update=update)
+
+    assert with_console_sign_in_urls(configured, ON_PREM_CONSOLE) == configured
+
+
+def test_with_console_sign_in_urls_leaves_providers_without_browser_sign_in() -> None:
+    provider = ProviderConfig(name="llamacpp", api_base="http://127.0.0.1:8080/v1")
+
+    assert with_console_sign_in_urls(provider, ON_PREM_CONSOLE) == provider
+
+
+def test_onboarding_context_from_config_signs_in_on_the_configured_console() -> None:
+    config = VibeConfigSchema.model_construct(console_base_url=ON_PREM_CONSOLE)
+
+    context = OnboardingContext.from_config(config)
+
+    assert context.provider.browser_auth_base_url == ON_PREM_CONSOLE
+    assert context.provider.browser_auth_api_base_url == f"{ON_PREM_CONSOLE}/api"

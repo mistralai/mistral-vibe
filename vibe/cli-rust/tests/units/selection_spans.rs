@@ -48,6 +48,8 @@ fn selected_owner(
         RegionId::RailWindow => &mut app.view.rail_window_selection_region,
         RegionId::CodePreview => &mut app.code_preview.selection,
         RegionId::Preview => &mut app.sessions_page.preview.view.selection,
+        RegionId::SessionsTitle => &mut app.sessions_page.title_selection,
+        RegionId::PreviewHeader => &mut app.sessions_page.header_selection,
     };
     region.area = chat;
     region.end_exclusive = end_exclusive;

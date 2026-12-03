@@ -10,9 +10,10 @@ const TIMEOUT: Duration = Duration::from_millis(500);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RESPONSE_BYTES: usize = 512;
 
-/// Multiplexers may not forward terminal queries or their replies.
+/// Multiplexers may not forward terminal queries or their replies; a `TMUX` a terminal inherited from a pane is no multiplexer.
 pub fn in_multiplexer() -> bool {
-    crate::terminal_detect::multiplexer(&crate::terminal_detect::Env).is_some()
+    use crate::terminal_detect::{in_tmux, multiplexer, Env};
+    in_tmux(&Env) || matches!(multiplexer(&Env), Some("screen" | "zellij"))
 }
 
 pub fn open() -> Option<File> {

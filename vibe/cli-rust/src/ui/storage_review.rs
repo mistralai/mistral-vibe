@@ -30,7 +30,11 @@ pub(super) fn lines(
         ),
         ReviewKind::Cleanup => (
             "Clean up leftovers",
-            "Removes these folders for good. Worktrees no session uses are removed after their uncommitted work is saved to a git ref; other folders are deleted as they are.",
+            if snapshot.leftover_cleanup.broken_worktree_ids.is_empty() {
+                "Removes these folders for good. Worktrees no session uses are removed after their uncommitted work is saved to a git ref; other folders are deleted as they are."
+            } else {
+                "Removes these folders for good. Worktrees no session uses are removed after their uncommitted work is saved to a git ref; broken worktrees and other folders are deleted as they are, without saving to git."
+            },
         ),
     };
     let mut top = vec![Line::text(rows::title(title))];
@@ -68,17 +72,21 @@ fn session_lines(app: &App, all: &[Row], now: u64, title_width: usize) -> Vec<Li
         .collect()
 }
 
-/// The tag of a folder the server could not check: offered unchecked, out of the suggestion.
+/// The tag of an item the server could not check: offered unchecked, out of the suggestion.
 const UNVERIFIED: &str = "too large to check";
+const UNMANAGED: &str = "not created by Vibe";
+/// The tag of a broken managed worktree: removed without a snapshot, offered unchecked.
+const BROKEN: &str = "broken · not saved to git";
 
-/// The leftover worktrees, then the other folders, each under its own heading.
+/// The leftover worktrees, broken worktrees, then the other folders, each under its own heading.
 fn leftover_lines(app: &App, snapshot: &StorageSnapshot, width: usize) -> Vec<Line> {
     let review = &app.storage.review;
     let items = leftovers::items(snapshot);
     let mut lines = Vec::new();
-    for (worktrees, heading) in [
-        (true, "Leftover worktrees"),
-        (false, "Other folders in worktrees"),
+    for (worktrees, broken, heading) in [
+        (true, false, "Leftover worktrees"),
+        (true, true, "Broken worktrees"),
+        (false, false, "Other folders in worktrees"),
     ] {
         let mut section = review
             .order
@@ -87,7 +95,7 @@ fn leftover_lines(app: &App, snapshot: &StorageSnapshot, width: usize) -> Vec<Li
             .filter_map(|(index, id)| {
                 let item = items
                     .iter()
-                    .find(|i| i.id == *id && i.worktree == worktrees)?;
+                    .find(|i| i.id == *id && i.worktree == worktrees && i.broken == broken)?;
                 let highlighted = index == review.list.selected();
                 let selected = review.selected.contains(id);
                 Some(Line {
@@ -126,12 +134,17 @@ fn leftover(item: &leftovers::Item, selected: bool, highlighted: bool, width: us
         runs.push((format!("{}  ", padded(&name, 34)), base));
         room = room.saturating_sub(36);
     }
-    if item.unverified {
-        runs.push((
-            format!("{UNVERIFIED}  "),
-            base.fg(super::theme::text_warning()),
-        ));
-        room = room.saturating_sub(UNVERIFIED.len() + 2);
+    if item.unmanaged {
+        runs.push((format!("{UNMANAGED}  "), dim));
+        room = room.saturating_sub(UNMANAGED.len() + 2);
+    }
+    if let Some(tag) = item
+        .unverified
+        .then_some(UNVERIFIED)
+        .or_else(|| item.broken.then_some(BROKEN))
+    {
+        runs.push((format!("{tag}  "), base.fg(super::theme::text_warning())));
+        room = room.saturating_sub(tag.chars().count() + 2);
     }
     runs.push((tail(&item.path, room), dim));
     runs

@@ -70,7 +70,7 @@ class MergeStrategy(StrEnum):
     def _empty_mapping_as_absent(self, value: Any) -> Any:
         """Treat an empty mapping as absent for list strategies.
 
-        An empty TOML table (e.g. ``[installed_agents]``) deserializes to ``{}``
+        An empty TOML table (e.g. ``[enabled_agents]``) deserializes to ``{}``
         and reaches the merge untyped via ``RawConfig`` (extra="allow"). Coalescing
         it away avoids crashing CONCAT/UNION on an otherwise-list field.
         """

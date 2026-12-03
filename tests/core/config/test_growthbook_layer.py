@@ -392,6 +392,19 @@ async def test_maps_the_bash_descriptions_experiment_to_its_config_field(
     assert data.model_dump().get("experimental_enable_bash_descriptions") == expected
 
 
+@pytest.mark.parametrize(("variant", "expected"), [(True, True), ("off", None)])
+@pytest.mark.asyncio
+async def test_maps_the_pr_auto_fix_experiment_to_its_config_field(
+    variant: object, expected: bool | None
+) -> None:
+    layer = GrowthbookLayer()
+    layer.set_variants({ExperimentName.PR_AUTO_FIX.value: variant})
+
+    data = await layer.load()
+
+    assert data.model_dump().get("experimental_enable_pr_auto_fix") == expected
+
+
 @pytest.mark.asyncio
 async def test_smart_approve_off_variant_maps_nothing() -> None:
     layer = GrowthbookLayer()
@@ -472,14 +485,14 @@ async def test_default_orchestrator_applies_growthbook_layer() -> None:
 @pytest.mark.asyncio
 async def test_selected_toml_wins_over_growthbook_layer(config_dir: Path) -> None:
     config_path = config_dir / "config.toml"
-    config_path.write_text('system_prompt_id = "lean"\n', encoding="utf-8")
+    config_path.write_text('system_prompt_id = "minimal"\n', encoding="utf-8")
     orchestrator = await build_default_orchestrator()
     layer = _require_growthbook_layer(orchestrator.get_layer(GrowthbookLayer.NAME))
     layer.set_variants(_manager_with_variant("tests").config_variants())
 
     await orchestrator.reload()
 
-    assert orchestrator.config.system_prompt_id == "lean"
+    assert orchestrator.config.system_prompt_id == "minimal"
 
 
 @pytest.mark.asyncio
@@ -502,7 +515,7 @@ async def test_forced_growthbook_variant_without_tracks_loses_to_selected_toml(
     config_dir: Path,
 ) -> None:
     config_path = config_dir / "config.toml"
-    config_path.write_text('system_prompt_id = "lean"\n', encoding="utf-8")
+    config_path.write_text('system_prompt_id = "minimal"\n', encoding="utf-8")
     orchestrator = await build_default_orchestrator()
     layer = _require_growthbook_layer(orchestrator.get_layer(GrowthbookLayer.NAME))
     layer.set_variants(
@@ -511,7 +524,7 @@ async def test_forced_growthbook_variant_without_tracks_loses_to_selected_toml(
 
     await orchestrator.reload()
 
-    assert orchestrator.config.system_prompt_id == "lean"
+    assert orchestrator.config.system_prompt_id == "minimal"
 
 
 @pytest.mark.asyncio
@@ -519,7 +532,7 @@ async def test_forced_growthbook_variant_not_in_experiment_loses_to_selected_tom
     config_dir: Path,
 ) -> None:
     config_path = config_dir / "config.toml"
-    config_path.write_text('system_prompt_id = "lean"\n', encoding="utf-8")
+    config_path.write_text('system_prompt_id = "minimal"\n', encoding="utf-8")
     orchestrator = await build_default_orchestrator()
     layer = _require_growthbook_layer(orchestrator.get_layer(GrowthbookLayer.NAME))
     layer.set_variants(
@@ -528,7 +541,7 @@ async def test_forced_growthbook_variant_not_in_experiment_loses_to_selected_tom
 
     await orchestrator.reload()
 
-    assert orchestrator.config.system_prompt_id == "lean"
+    assert orchestrator.config.system_prompt_id == "minimal"
 
 
 @pytest.mark.asyncio
@@ -536,14 +549,14 @@ async def test_growthbook_default_value_does_not_override_selected_toml(
     config_dir: Path,
 ) -> None:
     config_path = config_dir / "config.toml"
-    config_path.write_text('system_prompt_id = "lean"\n', encoding="utf-8")
+    config_path.write_text('system_prompt_id = "minimal"\n', encoding="utf-8")
     orchestrator = await build_default_orchestrator()
     layer = _require_growthbook_layer(orchestrator.get_layer(GrowthbookLayer.NAME))
     layer.set_variants(_manager_with_default_value("tests").config_variants())
 
     await orchestrator.reload()
 
-    assert orchestrator.config.system_prompt_id == "lean"
+    assert orchestrator.config.system_prompt_id == "minimal"
 
 
 @pytest.mark.asyncio
@@ -561,13 +574,13 @@ async def test_unknown_system_prompt_variant_does_not_break_reload() -> None:
 
 @pytest.mark.asyncio
 async def test_runtime_overrides_win_over_growthbook_layer() -> None:
-    orchestrator = await build_default_orchestrator({"system_prompt_id": "lean"})
+    orchestrator = await build_default_orchestrator({"system_prompt_id": "minimal"})
     layer = _require_growthbook_layer(orchestrator.get_layer(GrowthbookLayer.NAME))
     layer.set_variants(_manager_with_variant("tests").config_variants())
 
     await orchestrator.reload()
 
-    assert orchestrator.config.system_prompt_id == "lean"
+    assert orchestrator.config.system_prompt_id == "minimal"
 
 
 @pytest.mark.asyncio
@@ -638,6 +651,45 @@ async def test_the_session_api_switch_is_on_unless_the_environment_turns_it_off(
 
     # Assert
     assert switch is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("flag", "env", "expected"),
+    [
+        pytest.param(None, None, False, id="default"),
+        pytest.param(True, None, True, id="flag-on"),
+        pytest.param(True, "false", False, id="env-false-beats-flag-on"),
+        pytest.param(False, "true", True, id="env-true-beats-flag-off"),
+    ],
+)
+async def test_the_target_runtime_switch_follows_the_environment_then_the_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    flag: object | None,
+    env: str | None,
+    expected: bool,
+) -> None:
+    """*Prepare*: The target runtime flag and the environment variable, each
+        set or not.
+    *Do*: Resolve the configuration.
+    *Assert*: The environment variable decides whenever it is set; otherwise
+        the flag does; otherwise the switch is off.
+    """
+    # Prepare
+    if env is None:
+        monkeypatch.delenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", raising=False)
+    else:
+        monkeypatch.setenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", env)
+    orchestrator = await build_default_orchestrator()
+    layer = _require_growthbook_layer(orchestrator.get_layer(GrowthbookLayer.NAME))
+    if flag is not None:
+        layer.set_variants({ExperimentName.TARGET_RUNTIME.value: flag})
+
+    # Do
+    await orchestrator.reload()
+
+    # Assert
+    assert orchestrator.config.experimental_target_runtime is expected
 
 
 @pytest.mark.asyncio

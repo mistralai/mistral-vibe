@@ -143,6 +143,7 @@ class TestTelemetryClient:
                 "properties": {
                     **_expected_system_metadata(),
                     "auth_mechanism": "api_key",
+                    "auth_mechanism_source": "inferred",
                     "credential_source": "process_env",
                     "key": "value",
                 },
@@ -572,6 +573,7 @@ class TestTelemetryClient:
                     "session_id": "current-session",
                     "parent_session_id": "current-parent-session",
                     "auth_mechanism": "api_key",
+                    "auth_mechanism_source": "inferred",
                     "credential_source": "process_env",
                     "reason": "exit",
                 },
@@ -674,6 +676,7 @@ class TestTelemetryClient:
                     "parent_session_id": "parent-session-456",
                     "user_plan": "Pro",
                     "auth_mechanism": "api_key",
+                    "auth_mechanism_source": "inferred",
                     "credential_source": "process_env",
                     "key": "value",
                 },
@@ -715,6 +718,7 @@ class TestTelemetryClient:
                     **_expected_system_metadata(),
                     "session_id": session_id,
                     "auth_mechanism": "api_key",
+                    "auth_mechanism_source": "inferred",
                     "credential_source": "process_env",
                     "key": "value",
                 },
@@ -1339,16 +1343,6 @@ class TestTelemetryClient:
             auth_mechanism="api_key",
             auth_mechanism_source="inferred",
             credential_source="process_env",
-        )
-        from vibe.utils.oidc_marker import OIDC_API_KEY
-
-        pinned_oidc = ApiKeyPlatformCredentialProvider.from_api_key(
-            OIDC_API_KEY, mechanism_source="explicit"
-        )
-        assert pinned_oidc.auth_telemetry() == AuthTelemetry(
-            auth_mechanism="oidc",
-            auth_mechanism_source="explicit",
-            credential_source="cli_oidc",
         )
 
     def test_is_active_false_when_config_getter_raises_value_error(self) -> None:

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
 use super::{preview_view, Column};
-use crate::app::App;
+use crate::app::{App, Surface};
 use crate::mouse::option_gesture;
 use crate::option_list::{MultiAction, OptionList, OptionView};
 use crate::selection::{self, RegionId, Release};
@@ -25,6 +25,9 @@ pub fn dispatch(app: &mut App, client: &Arc<Client>, event: MouseEvent) {
         return super::rename::mouse(app, event);
     }
     let at = (event.column, event.row);
+    if text_gesture(app, event) {
+        return;
+    }
     if preview_view::contains(app, at) {
         return preview_click(app, event);
     }
@@ -43,6 +46,37 @@ pub fn dispatch(app: &mut App, client: &Arc<Client>, event: MouseEvent) {
         app.sessions_page.browse.focus = Column::Folders;
         super::folders::pick(app, option);
     }
+}
+
+/// Regions that only show text: a drag there selects it, and a click does nothing else.
+const TEXT_REGIONS: [RegionId; 2] = [RegionId::SessionsTitle, RegionId::PreviewHeader];
+
+/// Press, drag and release on the page title, the filters or the preview's facts; false when the event is not theirs.
+fn text_gesture(app: &mut App, event: MouseEvent) -> bool {
+    let at = (event.column, event.row);
+    let owner = match event.kind {
+        MouseEventKind::Down(MouseButton::Left) => TEXT_REGIONS
+            .into_iter()
+            .find(|&owner| selection::region::selectable(app, at, owner)),
+        MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => {
+            match app.selection.drag {
+                Some(Surface::Region(owner)) if TEXT_REGIONS.contains(&owner) => Some(owner),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let press: fn(&mut App, (u16, u16)) = match owner {
+        Some(RegionId::SessionsTitle) => {
+            |app, at| selection::press_owned(app, at, RegionId::SessionsTitle)
+        }
+        Some(RegionId::PreviewHeader) => {
+            |app, at| selection::press_owned(app, at, RegionId::PreviewHeader)
+        }
+        _ => return false,
+    };
+    crate::mouse::owned_region_event(app, event, press);
+    true
 }
 
 fn sessions(app: &mut App) -> &mut OptionList<MultiAction> {

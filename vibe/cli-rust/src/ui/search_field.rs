@@ -117,5 +117,5 @@ pub(crate) fn draw_field(
 }
 
 fn caret_style(style: Style) -> Style {
-    theme::block_caret(style)
+    theme::fixed::input_caret(style)
 }

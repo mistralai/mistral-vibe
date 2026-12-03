@@ -1671,6 +1671,12 @@ def _project_cron(detail: GenericEffectDetail) -> _ProjectedCall:
         case "schedule_cron":
             verb, settled = "Scheduling", "Scheduled"
             message = f"{_cron_schedule(None, args.cron)}: {_cron_prompt_summary(args.prompt)}"
+        case "update":
+            verb, settled, message = (
+                "Updating",
+                "Updated",
+                f"scheduled prompt {args.id}",
+            )
         case "list":
             verb, settled, message = "Listing", "Listed", "scheduled prompts"
         case "cancel":

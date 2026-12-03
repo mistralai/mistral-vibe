@@ -65,7 +65,7 @@ def test_the_builtin_policies_are_the_four_permission_modes() -> None:
         "smart-approve",
         "auto-approve",
     }
-    assert set(BUILTIN_AGENTS) == {"default", "explore", "lean"}
+    assert set(BUILTIN_AGENTS) == {"default", "explore"}
 
 
 class TestStart:
@@ -163,13 +163,13 @@ class TestStart:
         build_config: ConfigBuilder,
         load_orchestrator: OrchestratorLoader[VibeConfigSchema],
     ) -> None:
-        config = build_config(
-            installed_agents=["lean"], default_approval_policy="auto-approve"
+        config = build_config(default_approval_policy="auto-approve")
+
+        agents = AgentManager(
+            load_orchestrator(config), initial_agent=BuiltinAgentName.DEFAULT
         )
 
-        agents = AgentManager(load_orchestrator(config), initial_agent="lean")
-
-        assert agents.active_agent.name == BuiltinAgentName.LEAN
+        assert agents.active_agent.name == BuiltinAgentName.DEFAULT
         assert agents.active_policy.name == ApprovalPolicyName.AUTO_APPROVE
 
     def test_an_agents_bypass_is_ignored(

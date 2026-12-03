@@ -32,12 +32,7 @@ def _controller_and_session(
 ) -> tuple[AcpCommandController, AcpSession, FakeClient]:
     client = FakeClient()
 
-    async def send_config_options(_session: AcpSession) -> None:
-        return None
-
-    controller = AcpCommandController(
-        lambda: client, send_config_options, lambda: dollar_skills
-    )
+    controller = AcpCommandController(lambda: client, lambda: dollar_skills)
     app_server = MagicMock(spec=AppServerSession)
     app_server.resources = MagicMock()
     app_server.resources.runtime.skills = []
@@ -149,9 +144,58 @@ async def test_usage_shows_plan_usage_and_reset(
         (
             AccountView(
                 status=AccountStatus.READY,
-                plan=AccountPlanView(kind=AccountPlanKind.CHAT, name="PRO"),
+                plan=AccountPlanView(
+                    kind=AccountPlanKind.CHAT, name="TEAM", title="Team"
+                ),
             ),
-            "No Vibe plan usage to show. It needs a Vibe plan and a Mistral model.",
+            "Couldn't read your Team plan usage. Your admin can see it.",
+        ),
+        (
+            AccountView(
+                status=AccountStatus.READY,
+                plan=AccountPlanView(kind=AccountPlanKind.CHAT, name="team"),
+            ),
+            "Couldn't read your Team plan usage. Your admin can see it.",
+        ),
+        (
+            AccountView(
+                status=AccountStatus.READY,
+                plan=AccountPlanView(
+                    kind=AccountPlanKind.CHAT, name="INDIVIDUAL", title="Pro"
+                ),
+            ),
+            "Couldn't read your Vibe plan usage. Try again in a moment.",
+        ),
+        (
+            AccountView(
+                status=AccountStatus.READY,
+                plan=AccountPlanView(kind=AccountPlanKind.CHAT, name="FREE"),
+            ),
+            "Couldn't read your Vibe plan usage. Try again in a moment.",
+        ),
+        (
+            AccountView(
+                status=AccountStatus.READY,
+                plan=AccountPlanView(kind=AccountPlanKind.MISTRAL_CODE, name="X"),
+            ),
+            "Codestral keys have no Vibe plan usage to show.",
+        ),
+        (
+            AccountView(
+                status=AccountStatus.UNAVAILABLE,
+                plan=AccountPlanView(kind=AccountPlanKind.MISTRAL_CODE, name="X"),
+            ),
+            "Codestral keys have no Vibe plan usage to show.",
+        ),
+        (
+            AccountView(
+                status=AccountStatus.UNAVAILABLE,
+                plan=AccountPlanView(
+                    kind=AccountPlanKind.CHAT, name="TEAM", title="Team"
+                ),
+            ),
+            "Vibe plan usage only counts Mistral models. "
+            "Switch to a Mistral model to see it.",
         ),
     ],
 )

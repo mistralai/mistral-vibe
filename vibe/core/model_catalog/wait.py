@@ -69,11 +69,17 @@ def model_catalog_pending(
 
 
 def model_catalog_fetch(
-    fetch: Coroutine[Any, Any, None], *, holds_start: bool
+    fetch: Coroutine[Any, Any, None],
+    *,
+    holds_start: bool,
+    cap_seconds: float | None = None,
 ) -> BackgroundFetch:
     return BackgroundFetch(
         fetch,
         name="Model catalog",
-        cap_seconds=MODEL_CATALOG_WAIT_CAP_SECONDS,
+        # Read at call time, so a test that patches the cap patches every fetch.
+        cap_seconds=(
+            MODEL_CATALOG_WAIT_CAP_SECONDS if cap_seconds is None else cap_seconds
+        ),
         holds_start=holds_start,
     )

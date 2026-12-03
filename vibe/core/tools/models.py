@@ -36,3 +36,6 @@ class ApprovedRule(BaseModel):
     tool_name: str
     scope: PermissionScope
     session_pattern: str
+    literal: bool = False
+    # A command grant earned by a read covers only later reads.
+    reads_only: bool = False

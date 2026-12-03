@@ -145,23 +145,8 @@ class SessionProcessManager:
         self._accepting = True
         self._shutdown_future: asyncio.Future[object] | None = None
         self._shutdown_sentinel_sent = False
-        self._runner = threading.Thread(
-            target=self._run_operations,
-            name=f"process-operations-{self.manager_instance_id[:8]}",
-            daemon=True,
-        )
-        self._runner.start()
-        self._termination_runner = (
-            threading.Thread(
-                target=self._run_terminations,
-                name=f"process-terminations-{self.manager_instance_id[:8]}",
-                daemon=True,
-            )
-            if self._terminations is not None
-            else None
-        )
-        if self._termination_runner is not None:
-            self._termination_runner.start()
+        self._runner: threading.Thread | None = None
+        self._termination_runner: threading.Thread | None = None
 
     @property
     def backend(self) -> TerminalBackend:
@@ -218,13 +203,33 @@ class SessionProcessManager:
             request_sha256=process_id,
             future=future,
         )
-        self._operations.put(
-            _QueuedOperation(
-                call=lambda: self._terminate(self._get_entry(process_id), "failed"),
-                receipt=receipt,
-                process_id=process_id,
-            )
-        )
+        with self._lock:
+            stopped = self._shutdown_sentinel_sent
+            if stopped:
+                entry = self._entries.get(process_id)
+            else:
+                entry = None
+                self._ensure_runner_locked(self._operations)
+                self._operations.put(
+                    _QueuedOperation(
+                        call=lambda: self._terminate(
+                            self._get_entry(process_id), "failed"
+                        ),
+                        receipt=receipt,
+                        process_id=process_id,
+                    )
+                )
+        if stopped:
+            if entry is None:
+                raise ProcessManagerError(
+                    "unknown_process",
+                    "Unknown background process",
+                    {"processId": process_id},
+                )
+            with entry.condition:
+                if entry.terminal_snapshot is not None:
+                    return entry.terminal_snapshot
+            raise _shutdown_error("start", process_id)
         return cast(ProcessTerminalSnapshot, await asyncio.shield(future))
 
     async def output(
@@ -297,49 +302,81 @@ class SessionProcessManager:
                     return True
         return False
 
+    def _begin_shutdown_locked(self) -> asyncio.Future[object]:
+        if self._shutdown_future is not None:
+            return self._shutdown_future
+        self._accepting = False
+        future: asyncio.Future[object] = self._loop.create_future()
+        self._shutdown_future = future
+        if self._runner is None and self._termination_runner is None:
+            self._shutdown_sentinel_sent = True
+            future.set_result(None)
+            return future
+        receipt = ProcessOperationReceipt(
+            operation_id=f"shutdown:{self.manager_instance_id}",
+            operation="stop",
+            request_sha256=self.manager_instance_id,
+            future=future,
+        )
+        for entry in tuple(self._entries.values()):
+            self._mark_stopping(entry)
+        shutdown_queue = self._terminations or self._operations
+        self._ensure_runner_locked(shutdown_queue)
+        shutdown_queue.put(
+            _QueuedOperation(
+                call=self._shutdown_all,
+                receipt=receipt,
+                process_id=self.manager_instance_id,
+            )
+        )
+        return future
+
     async def shutdown(self) -> None:
         with self._lock:
-            future = self._shutdown_future
-            if future is None:
-                self._accepting = False
-                future = self._loop.create_future()
-                self._shutdown_future = future
-                receipt = ProcessOperationReceipt(
-                    operation_id=f"shutdown:{self.manager_instance_id}",
-                    operation="stop",
-                    request_sha256=self.manager_instance_id,
-                    future=future,
-                )
-                entries = tuple(self._entries.values())
-                for entry in entries:
-                    with entry.condition:
-                        if entry.terminal_snapshot is None:
-                            entry.stopping = True
-                shutdown_queue = self._terminations or self._operations
-                shutdown_queue.put(
-                    _QueuedOperation(
-                        call=self._shutdown_all,
-                        receipt=receipt,
-                        process_id=self.manager_instance_id,
-                    )
-                )
+            future = self._begin_shutdown_locked()
         error: BaseException | None = None
         try:
             await asyncio.shield(future)
         except BaseException as caught:
             error = caught
         with self._lock:
+            runner = self._runner
+            termination_runner = self._termination_runner
             if not self._shutdown_sentinel_sent:
                 self._shutdown_sentinel_sent = True
-                self._operations.put(None)
-                if self._terminations is not None:
+                if runner is not None:
+                    self._operations.put(None)
+                if termination_runner is not None and self._terminations is not None:
                     self._terminations.put(None)
-        await asyncio.to_thread(self._runner.join, 1)
-        if self._termination_runner is not None:
-            await asyncio.to_thread(self._termination_runner.join, 1)
+        if runner is not None:
+            await asyncio.to_thread(runner.join, 1)
+        if termination_runner is not None:
+            await asyncio.to_thread(termination_runner.join, 1)
         await asyncio.to_thread(self._backend.close)
         if error is not None:
             raise error
+
+    def _ensure_runner_locked(
+        self, target_queue: queue.Queue[_QueuedOperation | None]
+    ) -> None:
+        if target_queue is self._terminations:
+            if self._termination_runner is None:
+                runner = threading.Thread(
+                    target=self._run_terminations,
+                    name=f"process-terminations-{self.manager_instance_id[:8]}",
+                    daemon=True,
+                )
+                runner.start()
+                self._termination_runner = runner
+            return
+        if self._runner is None:
+            runner = threading.Thread(
+                target=self._run_operations,
+                name=f"process-operations-{self.manager_instance_id[:8]}",
+                daemon=True,
+            )
+            runner.start()
+            self._runner = runner
 
     async def _execute_once(
         self,
@@ -367,6 +404,8 @@ class SessionProcessManager:
             else:
                 if not self._accepting:
                     raise _shutdown_error(operation, process_id)
+                target_queue = queue or self._operations
+                self._ensure_runner_locked(target_queue)
                 receipt = ProcessOperationReceipt(
                     operation_id=operation_id,
                     operation=operation,
@@ -376,7 +415,7 @@ class SessionProcessManager:
                 self._receipts[operation_id] = receipt
                 if before_enqueue is not None:
                     before_enqueue()
-                (queue or self._operations).put(
+                target_queue.put(
                     _QueuedOperation(call=call, receipt=receipt, process_id=process_id)
                 )
         return await asyncio.shield(receipt.future)

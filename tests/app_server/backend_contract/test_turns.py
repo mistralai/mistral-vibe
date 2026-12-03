@@ -33,6 +33,7 @@ from vibe.app_server.events import (
     SessionSnapshot,
     SessionUpdated,
     StatsUpdated,
+    TurnCompleted,
     TurnStarted,
 )
 from vibe.app_server.models import (
@@ -1821,6 +1822,172 @@ async def test_rejects_unsupported_approval_scope_without_closing_the_callback(
 
     assert saw_approval
     assert note.read_text() == "hello\n"
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+async def test_a_queued_turn_names_its_queue_item_in_its_live_events(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_gated_mistral_response: Callable[..., httpx.Response],
+    backend_contract_session: AppServerSession,
+) -> None:
+    """*Prepare*: A running turn, held, with a prompt queued behind it.
+    *Do*: Let the turn complete, so the queued prompt starts and completes.
+    *Assert*: The queued turn's ``turn/started`` and ``turn/completed``, which
+    reach the client outside the first turn's stream, both carry the queue
+    item ID the enqueue returned.
+    """
+    # Prepare
+    started = asyncio.Event()
+    release = asyncio.Event()
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            backend_contract_gated_mistral_response(
+                "first", started=started, release=release
+            ),
+            backend_contract_mistral_response("queued answer"),
+        ]
+    )
+    seen: list[object] = []
+    queued_done = asyncio.Event()
+    queued_id: list[str] = []
+
+    async def follow() -> None:
+        async for event in backend_contract_session.events():
+            seen.append(event)
+            if (
+                isinstance(event, TurnCompleted)
+                and event.turn.queue_item_id is not None
+                and event.turn.queue_item_id in queued_id
+            ):
+                queued_done.set()
+                return
+
+    following = asyncio.create_task(follow())
+    acting = asyncio.create_task(_drain_events(backend_contract_session.act("go")))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=10)
+        queued = await backend_contract_session.enqueue("then this")
+        queued_id.append(queued.id)
+
+        # Do
+        release.set()
+        await acting
+        await asyncio.wait_for(queued_done.wait(), timeout=10)
+    finally:
+        release.set()
+        following.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await following
+
+    # Assert
+    queued_starts = [
+        e.turn for e in seen if isinstance(e, TurnStarted) and e.turn.queue_item_id
+    ]
+    queued_ends = [
+        e.turn for e in seen if isinstance(e, TurnCompleted) and e.turn.queue_item_id
+    ]
+    assert [turn.queue_item_id for turn in queued_starts] == [queued.id]
+    assert [turn.queue_item_id for turn in queued_ends] == [queued.id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.both_paths
+async def test_a_prompt_sent_during_a_compaction_waits_for_it_on_the_session_api_path(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_gated_mistral_response: Callable[..., httpx.Response],
+    backend_contract_session: AppServerSession,
+    session_api_path: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A Session compacting its history, the summary's model call
+    held, with an integration still loading, whose wait refuses a rewrite.
+    *Do*: Queue a prompt, then let the compaction finish.
+    *Assert*: On the Session API path, where the app server owns the queue, the
+    prompt is accepted and its Turn runs after the compaction, on the compacted
+    history. On the direct path, the local runtime refuses it as a conflict.
+    """
+    # Prepare
+    from vibe.app_server._unified_harness_backend_adapter import (
+        UnifiedHarnessBackendAdapter,
+    )
+
+    async def cold_integration_waited(self: UnifiedHarnessBackendAdapter) -> None:
+        self._require_no_session_rewrite()
+
+    monkeypatch.setattr(
+        UnifiedHarnessBackendAdapter,
+        "_wait_for_cold_integrations",
+        cold_integration_waited,
+    )
+    compacting, release = asyncio.Event(), asyncio.Event()
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            backend_contract_mistral_response("first answer"),
+            backend_contract_gated_mistral_response(
+                "the summary", started=compacting, release=release
+            ),
+            backend_contract_mistral_response("queued answer"),
+        ]
+    )
+    session = backend_contract_session
+    await _drain_events(session.act("go"))
+    queued_done = asyncio.Event()
+    queued_id: list[str] = []
+
+    async def follow() -> None:
+        async for event in session.events():
+            if (
+                isinstance(event, TurnCompleted)
+                and event.turn.queue_item_id is not None
+                and event.turn.queue_item_id in queued_id
+            ):
+                queued_done.set()
+                return
+
+    following = asyncio.create_task(follow())
+    compaction = asyncio.create_task(session.compact())
+    refused: AppServerResponseError | None = None
+    try:
+        await asyncio.wait_for(compacting.wait(), timeout=10)
+
+        # Do
+        try:
+            queued = await session.enqueue("then this")
+            queued_id.append(queued.id)
+        except AppServerResponseError as exc:
+            refused = exc
+        calls_during_compaction = backend_contract_mistral_api.call_count
+        release.set()
+        await asyncio.wait_for(compaction, timeout=10)
+        if refused is None:
+            await asyncio.wait_for(queued_done.wait(), timeout=10)
+    finally:
+        release.set()
+        following.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await following
+        await asyncio.gather(compaction, return_exceptions=True)
+
+    # Assert
+    assert calls_during_compaction == 2
+    if not session_api_path:
+        assert refused is not None
+        assert refused.error.code is ProtocolErrorCode.CONFLICT
+        assert "compaction" in refused.error.message.lower()
+        return
+    assert refused is None
+    last_request = json.loads(backend_contract_mistral_api.calls[-1].request.content)
+    sent = json.dumps(last_request["messages"])
+    assert "the summary" in sent
+    assert sent.index("the summary") < sent.index("then this")
+
+
+async def _drain_events(events: Any) -> None:
+    async for _event in events:
+        pass
 
 
 @pytest.fixture

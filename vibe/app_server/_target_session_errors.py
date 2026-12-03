@@ -21,12 +21,17 @@ from mistralai.vibe.harness.app_server.session.transport import (
     SessionBusyError,
     SessionCallbackRejectedError,
     SessionCallbackSettledError,
+    SessionCompactionFailedError,
+    SessionConfigRejectedError,
     SessionIdempotencyConflictError,
     SessionTerminatedError,
     SessionTurnActiveError,
     SessionTurnConflictError,
 )
-from mistralai.vibe.harness.runtime.agents.control_plane import SessionControlPlaneError
+from mistralai.vibe.harness.runtime.agents.control_plane import (
+    SESSION_IN_USE,
+    SessionControlPlaneError,
+)
 
 from mistralai_vibe_local_harness.session_api.app_server.session import (
     transport as api_transport,
@@ -35,6 +40,8 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     SessionModel,
 )
 from mistralai_vibe_local_harness.vibe import (
+    HarnessConfigurationRejectedError,
+    HarnessContextCompactionError,
     HarnessSessionError,
     HarnessStaleTurnError,
     HarnessTurnConflictError,
@@ -60,7 +67,7 @@ _SESSION_REFUSAL_CODES: dict[str, ProtocolErrorCode] = {
 
 @asynccontextmanager
 async def target_refusals(
-    active_turn_id: Callable[[], Awaitable[str | None]],
+    session_id: str, active_turn_id: Callable[[], Awaitable[str | None]]
 ) -> AsyncIterator[None]:
     """Raise a target Session's refusals as the matching Runtime errors.
 
@@ -83,6 +90,16 @@ async def target_refusals(
         raise HarnessSessionError("callback_rejected", str(exc)) from exc
     except SessionCallbackSettledError as exc:
         raise HarnessSessionError("callback_closed", str(exc)) from exc
+    except SessionConfigRejectedError as exc:
+        raise HarnessConfigurationRejectedError(str(exc)) from exc
+    except SessionCompactionFailedError as exc:
+        raise HarnessContextCompactionError(
+            exc.error.code or "context_compaction_failed",
+            str(exc),
+            details=exc.error.details,
+        ) from exc
+    except SessionControlPlaneError as exc:
+        raise _session_refusal(exc, session_id) from exc
 
 
 @contextmanager
@@ -110,17 +127,26 @@ def process_refusals(process_id: str) -> Iterator[None]:
 
 
 @contextmanager
-def session_refusals() -> Iterator[None]:
+def session_refusals(session_id: str) -> Iterator[None]:
     """The target runtime's refusals of a whole Session, as client errors."""
     try:
         yield
     except SessionControlPlaneError as exc:
-        code = _SESSION_REFUSAL_CODES.get(exc.code, ProtocolErrorCode.INTERNAL_ERROR)
-        # The local runtime's name for a held Session, which clients recognize.
-        harness_code = "session_busy" if exc.code == "session_in_use" else exc.code
-        raise SessionBackendError(
-            code, str(exc), {"harnessCode": harness_code}
-        ) from exc
+        raise _session_refusal(exc, session_id) from exc
+
+
+def _session_refusal(
+    exc: SessionControlPlaneError, session_id: str
+) -> SessionBackendError:
+    code = _SESSION_REFUSAL_CODES.get(exc.code, ProtocolErrorCode.INTERNAL_ERROR)
+    if exc.code == SESSION_IN_USE:
+        # As the local runtime names and words a held Session.
+        return SessionBackendError(
+            code,
+            f"Session is already open: {session_id}",
+            {"harnessCode": "session_busy"},
+        )
+    return SessionBackendError(code, str(exc), {"harnessCode": exc.code})
 
 
 def approval_transport(requester: SessionApiRequester) -> SessionApiApprovalTransport:

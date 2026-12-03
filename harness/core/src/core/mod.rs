@@ -42,6 +42,8 @@ pub(crate) use features::file_system::{BashTimeout, BashTimeoutSettings, restore
 #[cfg(test)]
 pub(crate) use features::large_output::Policy as LargeOutputPolicy;
 pub(crate) use features::permissions::{PermissionPolicy, UnmatchedToolPattern};
+#[cfg(feature = "python-binding")]
+pub(crate) use helpers::{NormalizedImage, normalize_image_bytes};
 pub(crate) use session::HarnessSession;
 pub(crate) use step_protocol::{HarnessApplyResult, HarnessInput, Inspection};
 pub(crate) use wire::content::ContentBlock;

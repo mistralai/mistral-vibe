@@ -84,7 +84,7 @@ pub fn warn(app: &mut App, message: &str) {
     file_startup(app, escape(&message.replace('\n', " ")));
 }
 
-/// A startup warning written as one line of markdown, for text the client controls; skipped once the box closed.
+/// A startup warning written as markdown, for text the client controls, one paragraph whose lines end in hard breaks; skipped once the box closed.
 pub fn warn_markdown(app: &mut App, markdown: &str) {
     if !app.startup_notices.closed {
         file_startup(app, markdown.to_owned());
@@ -231,11 +231,11 @@ pub fn close_startup(app: &mut App) {
     sync(app);
 }
 
-/// The box body: one bullet per warning.
+/// The box body: one bullet per warning, its later lines indented under the bullet.
 fn body(items: &[String]) -> String {
     items
         .iter()
-        .map(|item| format!("- {item}"))
+        .map(|item| format!("- {}", item.replace('\n', "\n  ")))
         .collect::<Vec<_>>()
         .join("\n")
 }

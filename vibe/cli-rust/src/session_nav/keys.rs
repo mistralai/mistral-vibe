@@ -43,7 +43,7 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: &KeyEvent) -> bool {
     true
 }
 
-/// ↑↓: the previous or next item, the top clamping; false when Down is already on the newest.
+/// ↑↓: the previous or next item; false when Down is already on the newest. Up on the oldest scrolls home, which pages older history in, as scrolling does.
 fn step(app: &mut App, down: bool) -> bool {
     let items = &app.session_nav.items;
     // Before the first frame lists the items, the cursor has nowhere to go yet.
@@ -54,7 +54,12 @@ fn step(app: &mut App, down: bool) -> bool {
     let next = match down {
         true if at + 1 < items.len() => at + 1,
         true => return false,
-        false => at.saturating_sub(1),
+        false if at == 0 => {
+            app.view.scroll = u16::MAX;
+            app.view.scroll_target = u16::MAX;
+            return true;
+        }
+        false => at - 1,
     };
     let key = items[next].key.clone();
     focus(app, key);

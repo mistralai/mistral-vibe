@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::json;
 
 use crate::server::{method, Client, RuntimeSnapshot, SessionStats};
@@ -16,8 +16,7 @@ impl UsageBaseline {
     pub(super) async fn read(client: &Arc<Client>, session_id: &str) -> Result<Self> {
         let runtime = client
             .request(method::RUNTIME_READ, json!({ "sessionId": session_id }))
-            .await
-            .context("runtime/read")?;
+            .await?;
         Ok(Self(
             RuntimeSnapshot::read(&runtime).unwrap_or_default().stats,
         ))

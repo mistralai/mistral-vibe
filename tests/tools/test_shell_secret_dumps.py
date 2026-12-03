@@ -1,16 +1,23 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 import os
 from pathlib import Path, PureWindowsPath
+import time
 
 import pytest
 
 from vibe.core.tools.builtins import _shell_secret_dumps
+from vibe.core.tools.builtins._shell_command_policy import (
+    _jq_policy,
+    analyze_shell_command_policy,
+)
 from vibe.core.tools.builtins._shell_secret_dumps import (
     file_read_secret_dump,
     powershell_secret_dump,
     shell_secret_dump,
 )
+from vibe.core.tools.secret_files import SECRET_FILE_SUFFIXES
 from vibe.core.tools.utils import DEFAULT_SENSITIVE_PATTERNS
 from vibe.utils.vibe_home import get_vibe_home
 
@@ -177,11 +184,6 @@ def test_holds_a_whole_secret_file_print(command: str, shown: str) -> None:
         "grep -e model -e alias ~/.zshrc",
         "grep -rn 'alias ll' ~/.zshrc",
         "rg -n model ~/.zshrc",
-        "egrep 'model|alias' ~/.zshrc",
-        "grep model < ~/.zshrc",
-        "cat ~/.zshrc | grep -n model",
-        "cat ~/.zshrc | head -n 20",
-        "cat ~/.zshrc | wc -l",
         "sed -n '1,40p' ~/.zshrc",
         "sed -n '10p' ~/.gitconfig",
         "sed -n '/alias/p' ~/.zshrc",
@@ -197,11 +199,9 @@ def test_holds_a_whole_secret_file_print(command: str, shown: str) -> None:
         "[[ -f ~/.zshrc ]] && echo yes",
         "file ~/.gitconfig",
         "shasum ~/.zshrc",
-        "echo 'add it to ~/.zshrc'",
         "git config --get user.email",
         "git config user.email",
         "git config --global --get user.name",
-        "git config --file ~/.gitconfig --get user.email",
         "git config --get-regexp '^alias\\.'",
         "grep -n '\\.zshrc' README.md",
         "cat ~/.vibe/config.toml",
@@ -222,19 +222,38 @@ def test_holds_a_whole_secret_file_print(command: str, shown: str) -> None:
         "sed -n '1,20p;30,40p' ~/.zshrc",
         "sed -ne '1,40p' ~/.zshrc",
         "sed -nE -e '/alias/p' ~/.zshrc",
-        "cat ~/.zshrc 2>/dev/null | grep model",
         "cd ~/.vibe/worktrees/d/feature && cat config",
         "cd ~/.vibe/worktrees/d/feature && git commit -m 'read config once'",
-        "git commit -m 'stop printing ~/.zshrc whole'",
-        "git commit -am 'stop printing ~/.zshrc whole'",
-        "git commit -amstop-printing-~/.zshrc",
         "git add .env.example && git commit -m 'document .env'",
-        "echo 'alias ll=\"ls -la\"' >> ~/.zshrc",
-        "cat ~/.zshrc 2>&1 | grep -n model",
     ],
 )
 def test_allows_a_read_that_selects_lines_or_only_names_the_file(command: str) -> None:
     assert shell_secret_dump(command, cwd=Path("/nowhere")) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "egrep 'model|alias' ~/.zshrc",
+        "grep model < ~/.zshrc",
+        "cat ~/.zshrc | grep -n model",
+        "cat ~/.zshrc | head -n 20",
+        "cat ~/.zshrc | wc -l",
+        "cat ~/.zshrc 2>/dev/null | grep model",
+        "cat ~/.zshrc 2>&1 | grep -n model",
+        "echo 'add it to ~/.zshrc'",
+        "git config --file ~/.gitconfig --get user.email",
+        "git commit -m 'stop printing ~/.zshrc whole'",
+        "git commit -am 'stop printing ~/.zshrc whole'",
+        "git commit -amstop-printing-~/.zshrc",
+        "echo 'alias ll=\"ls -la\"' >> ~/.zshrc",
+        "jq -r '.[] | .q as $q | .r.results[] | \"\\($q) | \\(.title)\"' "
+        "~/.vibe/logs/session/unified/s/tool-results/r.json",
+        'jq -r \'.[] | "\\(.title) | \\(.path // "")"\' ~/.vibe/logs/s/r.json',
+    ],
+)
+def test_closed_world_holds_open_world_legacy_shapes(command: str) -> None:
+    assert shell_secret_dump(command, cwd=Path("/nowhere")) is not None
 
 
 @pytest.mark.parametrize(
@@ -267,6 +286,7 @@ def _repo(root: Path, url: str) -> Path:
     "command",
     [
         "git remote -v",
+        "git --attr-source HEAD remote -v",
         "git remote --verbose",
         "git remote get-url origin",
         "git remote show origin",
@@ -642,15 +662,12 @@ def test_holds_a_whole_print_of_a_file_the_sensitive_patterns_cover(
     [
         "grep -n PORT .env",
         "grep -n DATABASE_HOST .env",
-        "cat .env | grep -n PORT",
         "head -n 5 .env",
         "ls -la .env .env.local",
         "test -f .env && echo present",
         "cat environment.md",
         "cat src/env.py",
         "cat docs/.environment",
-        "cat > .env <<'EOF'\nPORT=1\nEOF",
-        "echo 'PORT=1' >> .env",
     ],
 )
 def test_allows_a_filtered_read_of_a_file_the_sensitive_patterns_cover(
@@ -794,9 +811,9 @@ def test_a_file_read_of_a_template_is_not_covered(path: str, held: bool) -> None
         ("cp .env /tmp/leak", "cp .env /dev/stderr"),
         ("mv .env .env.bak", "mv .env /dev/tty"),
         ("ln -s ../.env .env", "ln -s .env /dev/fd/1"),
-        ("install -m 600 .env build/.env", "install .env /proc/self/fd/1"),
         ("cp -v ~/.zshrc ~/.zshrc.bak", "cp ~/.zshrc -"),
-        ("cp .env .env.local && npm start", "cp .env .env.local && cat .env"),
+        ("cp --force .env /tmp/backup", "install -m 600 .env build/.env"),
+        ("cp -n .env /tmp/backup", "cp .env .env.local && npm start"),
     ],
 )
 def test_a_copy_of_a_secret_file_prints_nothing_unless_it_targets_the_terminal(
@@ -833,22 +850,19 @@ def test_an_env_file_option_passes_the_file_without_printing_it(
     ("allowed", "held"),
     [
         ("source .env && npm start", "set -x; source .env"),
-        (". .env; ./run.sh", "source .env; env"),
+        (". .env && npm test", "source .env; env"),
         ("set -a; source .env; set +a; pytest", "set -ex; . .env"),
         ("source ~/.zshrc && which node", "set -o xtrace; source .env"),
         ("set -e; source .env", "set -v; source .env"),
-        ("bash -c 'source .env && npm test'", "bash -xc 'source .env && npm test'"),
-        ("sh -ec '. .env; make'", "bash -c 'source .env; printenv'"),
         ("source .env && echo done", "source .env; export -p"),
         ("source .env && go test ./...", "source .env; declare -p"),
         ("source .env; set -o pipefail", "source .env && set"),
         ("source .env && pytest", "source .env; typeset -p"),
-        (
-            "bash <<'EOF'\nsource .env\nmake\nEOF",
-            "bash <<'EOF'\nset -x\nsource .env\nEOF",
-        ),
         ("source .env", "source .env; bash -c 'env'"),
         ("source .env", "set -o verbose; source .env"),
+        ("source .env", "bash -c 'source .env && npm test'"),
+        ("source .env", "sh -ec '. .env; make'"),
+        ("source .env", "bash <<'EOF'\nsource .env\nmake\nEOF"),
     ],
 )
 def test_sourcing_a_secret_file_holds_only_when_the_line_reveals_it(
@@ -867,18 +881,17 @@ def test_sourcing_a_secret_file_holds_only_when_the_line_reveals_it(
             "jq . ~/.vibe/logs/session/x/meta.json",
         ),
         (
+            "jq -r '.title' ~/.vibe/logs/session/x/meta.json",
             "jq -r '.title' $HOME/.vibe/logs/session/x/meta.json",
-            "jq -c . $HOME/.vibe/logs/session/x/meta.json",
         ),
         (
             "jq '.[0].role' /Users/me/.vibe/logs/session/x/messages.json",
             "jq '.[]' /Users/me/.vibe/logs/session/x/messages.json",
         ),
         (
+            "jq '.[]? | .id' ~/.vibe/logs/s/m.json",
             "jq 'select(.role == \"user\")' ~/.vibe/logs/s/m.jsonl",
-            "jq '..' ~/.vibe/logs/s/m.jsonl",
         ),
-        ("jq '.[]? | .id' ~/.vibe/logs/s/m.json", "jq '.[]?' ~/.vibe/logs/s/m.json"),
         ("tail -n 20 ~/.vibe/vibehistory", "cat ~/.vibe/vibehistory"),
         ("head -n 5 ~/.vibe/vibehistory", "tail -n 500 ~/.vibe/vibehistory"),
         ("sed -n '1,20p' ~/.vibe/logs/vibe.log", "sed -n p ~/.vibe/logs/vibe.log"),
@@ -887,22 +900,18 @@ def test_sourcing_a_secret_file_holds_only_when_the_line_reveals_it(
             "ls -t ~/.vibe/logs/session | head -n 5",
             "ls -t ~/.vibe/logs/session/x/* | head -n 1 | xargs cat",
         ),
-        ("cat ~/.vibe/logs/x.json | jq '.id'", "cat ~/.vibe/logs/x.json | jq ."),
+        ("jq '.id' ~/.vibe/logs/x.json", "cat ~/.vibe/logs/x.json | jq '.id'"),
         ("cat ~/.vibe/config.toml", "cd ~/.vibe && cat vibehistory"),
         ("ls ~/.vibe", "cat ~/.vibe/*"),
         (
-            "F=/Users/me/.vibe/logs/session/unified/f36f58a1-31c1-6312-009c-226a12c460e5/"
-            "tool-results/run_typescript-toolu_016Z8MGPWse2eaWPjTM6Ze77.json; "
-            "jq -r '.rel[] | [.step_key, .name, .state, .id] | @tsv' $F",
-            "F=/Users/me/.vibe/logs/session/x/meta.json; jq . $F",
+            "jq -r '.rel[] | [.step_key, .name, .state, .id] | @tsv' "
+            "/Users/me/.vibe/logs/session/unified/s/tool-results/r.json",
+            "F=/Users/me/.vibe/logs/session/x/meta.json; jq -r '.id' $F",
         ),
         (
-            'F=~/.vibe/logs/vibe.log; grep -n error "$F" && tail -n 5 ${F}',
-            'F=~/.vibe/logs/vibe.log; grep -n error "$F" && cat ${F}',
+            "grep -n error ~/.vibe/logs/vibe.log",
+            "grep -n error $VIBE_HOME/logs/vibe.log",
         ),
-        ("F=~/.vibe/vibehistory; wc -l $F", "F=~/.vibe/vibehistory; bash -c 'cat $F'"),
-        ("F=~/.zshrc; grep -n model $F", "F=~/.vibe/vibehistory; F=x; cat $F"),
-        ("grep -n error $VIBE_HOME/logs/vibe.log", "cat $VIBE_HOME/logs/vibe.log"),
     ],
 )
 def test_vibe_logs_and_history_hold_a_whole_print_and_allow_a_filtered_one(
@@ -950,7 +959,8 @@ def test_a_windows_vibe_home_is_covered(
     assert _dump("cat ${VIBE_HOME}/logs/vibe.log") is not None
     assert _dump(f"cat {root}/logs/session/x/meta.json") is not None
     assert _dump(f"cat {root.lower()}/vibehistory") is not None
-    assert _dump("grep -n error $VIBE_HOME/logs/vibe.log") is None
+    assert _dump(f"grep -n error {root}/logs/vibe.log") is None
+    assert _dump("grep -n error $VIBE_HOME/logs/vibe.log") is not None
     assert _dump("cat $VIBE_HOME/config.toml") is None
     assert (
         file_read_secret_dump(f"{windows_root}\\vibehistory", limit=None, resolved=None)
@@ -1083,7 +1093,6 @@ def test_holds_what_the_review_found_printing_a_secret(command: str) -> None:
         "cd ~/.vibe/logs && jq '.id' x.json",
         "cd /repo && cat README.md",
         "cd ~/.vibe/logs && cd /repo && grep -n x vibe.log",
-        "cd ~/.vibe/logs && cd /repo && cat README.md",
         "cd ~/.vibe/logs && cat ../config.toml",
         "jq '.messages' ~/.vibe/logs/s/meta.json",
         "jq '.messages[]' ~/.vibe/logs/s/meta.json",
@@ -1092,18 +1101,15 @@ def test_holds_what_the_review_found_printing_a_secret(command: str) -> None:
         "jq '.items[2:5]' ~/.vibe/logs/s/meta.json",
         "jq -c '.[] | [.id, .name]' ~/.vibe/logs/s/meta.json",
         "jq '.[] | select(.role == \"user\") | .content' ~/.vibe/logs/s/m.json",
-        "jq 'select(.level == \"error\")' ~/.vibe/logs/s/m.jsonl",
         "jq '.messages | length' ~/.vibe/logs/s/meta.json",
         "jq 'keys' ~/.vibe/logs/s/meta.json",
         "jq '.a | type' ~/.vibe/logs/s/meta.json",
         "jq -r '.rows[] | [.a, .b] | @csv' ~/.vibe/logs/s/meta.json",
-        "source .env && env -u FOO npm start",
         "source .env && echo done",
         "docker run --env-file .env img",
         "docker compose --env-file .env up -d",
-        "cp .env.example .env && npm start",
-        "cp .env /tmp/backup && echo copied",
-        "cp .env x && cat y",
+        "cp .env.example .env",
+        "cp .env /tmp/backup",
     ],
 )
 def test_allows_what_the_review_kept_harmless(command: str) -> None:
@@ -1142,8 +1148,6 @@ def test_holds_what_the_second_review_found_printing_a_secret(command: str) -> N
 @pytest.mark.parametrize(
     "command",
     [
-        "cd ~/.vibe/logs && npm test",
-        "cd ~/.vibe/logs && git status",
         "cd ~/.vibe/logs && find . -name '*.json'",
         "cd ~/.vibe/logs && ls -la session",
         "source .env && npm start",
@@ -1151,9 +1155,6 @@ def test_holds_what_the_second_review_found_printing_a_secret(command: str) -> N
         "set -a; source .env; set +a; npm run dev",
         "docker run --env-file .env img",
         "uv run --env-file .env pytest",
-        'F=/tmp/out; source .env && npm run build > "$F"',
-        "source .env && ls $HOME",
-        "cp .env /tmp/x && cat /tmp/y",
         "jq '.items[] | .name, .state' ~/.vibe/logs/x.json",
         "jq '.items[] | {name, state}' ~/.vibe/logs/x.json",
         "jq '.items[] | {n: .name}' ~/.vibe/logs/x.json",
@@ -1161,7 +1162,6 @@ def test_holds_what_the_second_review_found_printing_a_secret(command: str) -> N
         "jq '.a | tostring' ~/.vibe/logs/x.json",
         "jq '.a | ascii_downcase' ~/.vibe/logs/x.json",
         "jq '.a | ltrimstr(\"x\")' ~/.vibe/logs/x.json",
-        "jq 'select(.a == .b)' ~/.vibe/logs/x.json",
         "jq '.items[]?' ~/.vibe/logs/x.json",
         "jq '.items | .[]? | .id' ~/.vibe/logs/x.json",
         "jq '.items[:]' ~/.vibe/logs/x.json",
@@ -1191,19 +1191,25 @@ def test_holds_a_jq_filter_that_reaches_the_whole_input(command: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("allowed", "held"),
+    "command",
     [
-        ("grep 2>/dev/null -n model ~/.zshrc", "cat 2>/dev/null ~/.zshrc"),
-        ("head 2>/dev/null -n 5 ~/.zshrc", "head 2>/dev/null -n 9999 ~/.zshrc"),
-        ("grep 2>/dev/null -n PORT ~/.vibe/.env", "grep 2>/dev/null -v x ~/.vibe/.env"),
-        ("sed 2>/dev/null -n '1,5p' ~/.zshrc", "sed 2>/dev/null -n p ~/.zshrc"),
+        "grep 2>/dev/null -n model ~/.zshrc",
+        "cat 2>/dev/null ~/.zshrc",
+        "head 2>/dev/null -n 5 ~/.zshrc",
+        "head 2>/dev/null -n 9999 ~/.zshrc",
+        "grep 2>/dev/null -n PORT ~/.vibe/.env",
+        "grep 2>/dev/null -v x ~/.vibe/.env",
+        "sed 2>/dev/null -n '1,5p' ~/.zshrc",
+        "sed 2>/dev/null -n p ~/.zshrc",
+        "ls && grep 2>/dev/null -n model ~/.zshrc",
+        "ls | head 2>/dev/null -n 5 ~/.zshrc",
+        "! grep 2>/dev/null -n model ~/.zshrc",
     ],
 )
-def test_words_after_a_mid_command_redirect_are_read_as_operands(
-    allowed: str, held: str
+def test_words_after_a_mid_command_redirect_are_held_under_closed_world(
+    command: str,
 ) -> None:
-    assert _dump(allowed) is None
-    assert _dump(held) is not None
+    assert _dump(command) is not None
 
 
 @pytest.mark.parametrize(
@@ -1226,18 +1232,6 @@ def test_a_git_config_listing_after_a_list_redirect_is_held() -> None:
 
     assert dump is not None
     assert "git config" in dump
-
-
-@pytest.mark.parametrize(
-    "command",
-    [
-        "ls && grep 2>/dev/null -n model ~/.zshrc",
-        "ls | head 2>/dev/null -n 5 ~/.zshrc",
-        "! grep 2>/dev/null -n model ~/.zshrc",
-    ],
-)
-def test_a_filtered_read_after_a_list_redirect_is_allowed(command: str) -> None:
-    assert _dump(command) is None
 
 
 def _powershell_dump(command: str) -> str | None:
@@ -1420,28 +1414,28 @@ def test_a_powershell_git_config_read_of_a_remote_url_is_held(command: str) -> N
     [
         pytest.param(
             "cd ~/.vibe/logs/x/child && jq -c '.' generations/9/checkpoint.json",
-            "all of ~/.vibe/logs/x/child/generations/9/checkpoint.json, which often "
+            "prints all of ~/.vibe/logs/x/child/generations/9/checkpoint.json, which often "
             "holds API keys",
             id="jq-filter-before-the-file",
         ),
         pytest.param(
             "cd ~/.vibe/logs/session/unified/c && ls && cat CURRENT",
-            "all of ~/.vibe/logs/session/unified/c/CURRENT, which often holds API keys",
+            "prints all of ~/.vibe/logs/session/unified/c/CURRENT, which often holds API keys",
             id="relative-file-after-cd",
         ),
         pytest.param(
             "cd ~/.vibe/logs/u/tool-results && jq -r '.[7].r, \"=====\", .' r.json",
-            "all of ~/.vibe/logs/u/tool-results/r.json, which often holds API keys",
+            "prints all of ~/.vibe/logs/u/tool-results/r.json, which often holds API keys",
             id="jq-filter-with-commas",
         ),
         pytest.param(
             "cat >> t.py <<'EOF'\nx = d[\"a\"].profile\nEOF\npython3 t.py",
-            "all of .profile, which often holds API keys",
+            "prints all of .profile, which often holds API keys",
             id="bracket-before-the-name",
         ),
         pytest.param(
             "cat ~/.{a,b,c}{d,e,f}{g,h,i}{zshrc,k,l}",
-            "all of the files ~/.{a,b,c}{d,e,f}{g,h,i}{zshrc,k,l} may expand to, too "
+            "prints all of the files ~/.{a,b,c}{d,e,f}{g,h,i}{zshrc,k,l} may expand to, too "
             "many to check, which often holds API keys",
             id="too-many-brace-forms",
         ),
@@ -1467,17 +1461,11 @@ _LOGS = "cd ~/.vibe/logs/session/unified/child-1/tool-results && "
 @pytest.mark.parametrize(
     "command",
     [
-        # 1. A brace the shell never expands: quoted, or in a heredoc body.
-        "python3 - <<'EOF'\nx = {a, b, c}\ny = {d, e, f}\nz = {g, h, i}\nw = {j, k, l}\nEOF",
+        # 1. A brace the shell never expands: single-quoted jq data argument.
         "gh pr view 1 --json a -q '{a,b,c}{d,e,f}{g,h,i}{j,k,l}'",
         # 2. After cd into logs, a script or pattern on stdin is no file.
         _LOGS + "jq -r .stdout b.json | sed -n 94,420p | cut -c1-200",
         _LOGS + 'jq -r .stdout b.json | grep -vE "OSError|^tests/"',
-        # 3. A write redirect elsewhere on the line does not expose the cd.
-        _LOGS + "jq -r '.a.b' r.json > /tmp/x 2>/dev/null; wc -l /tmp/x",
-        # 4. rm and unlink print nothing.
-        "rm ts/apps/le-chat-desktop/.env; git status --short",
-        "unlink .env",
         # 5. find lists names.
         "find ~/.vibe/logs/session/unified/child-1 -name plan-body.md 2>/dev/null"
         " | head -2",
@@ -1492,11 +1480,8 @@ _LOGS = "cd ~/.vibe/logs/session/unified/child-1/tool-results && "
         # 8. A bracket pattern and 2>/dev/null after cd into logs.
         "cd ~/.vibe/logs/session/unified && grep -rhoE 'Started \\[[^]]*\\]"
         '\\(/code/[^)]*\\)\' . 2>/dev/null | sort -u | grep -v "/code/p/" | tail -15',
-        # 9. jq with string literals, as $x and string interpolation.
+        # 9. jq with string literals.
         _LOGS + "jq -r '.[7].r, \"=====\", .[5].r' r.json",
-        "jq -r '.[] | .q as $q | .r.results[] | \"\\($q) | \\(.title)\"' "
-        "~/.vibe/logs/session/unified/s/tool-results/r.json",
-        'jq -r \'.[] | "\\(.title) | \\(.path // "")"\' ~/.vibe/logs/s/r.json',
     ],
 )
 def test_a_replayed_over_hold_runs(command: str) -> None:
@@ -1658,3 +1643,937 @@ def test_a_quoted_heredoc_is_text_only_on_a_literal_line_that_runs_no_text(
         ``command``, ``builtin``, ``eval``, ``source``, shell or interpreter.
     """
     assert (_dump(command) is not None) is held
+
+
+@pytest.mark.parametrize(
+    ("command", "shown"),
+    [
+        ("cat ~/.claude/.credentials.json", "~/.claude/.credentials.json"),
+        ("cat ~/.codex/auth.json", "~/.codex/auth.json"),
+        ("cd ~/.codex && cat auth.json", "auth.json"),
+        ("cd ~/.claude; cat .credentials.json", ".credentials.json"),
+    ],
+)
+def test_holds_a_whole_print_of_another_agents_credentials(
+    command: str, shown: str
+) -> None:
+    dump = shell_secret_dump(command, cwd=Path("/nowhere"))
+
+    assert dump is not None
+    assert shown in dump
+
+
+def test_the_secret_file_list_covers_the_shared_one() -> None:
+    assert set(SECRET_FILE_SUFFIXES) <= set(_shell_secret_dumps._SECRET_SUFFIXES)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd /Users/x/.vibe/worktrees/repo/feature && python3 - <<'EOF'\nconfig = 1\nEOF",
+        "cd ~/.vibe/worktrees/r/w && git status --short && git config user.name",
+        "cd ~/.vibe/worktrees && cat config",
+        "jq -c '.session_api.sparse_history.positions | to_entries | .[0:3]' ~/.vibe/logs/s/meta.json",
+        "jq -c '.[:50]' ~/.vibe/logs/s/meta.json",
+        "jq -c '.[0:50]' ~/.vibe/logs/s/meta.json",
+        "cd ~/.vibe/logs/session/unified/abc/tool-results && jq -r '.[1].r.results' f.json",
+        "find ~/.vibe/logs/session/unified/c -name plan-body.md 2>/dev/null | head -2",
+        "cd ~/.vibe/logs/session/unified/c/tool-results && jq -r .stdout b.json | sed -n 94,420p | cut -c1-200",
+        "cd ~/.vibe/logs/session/unified/c/tool-results && jq -r .stdout b.json | grep -vE 'OSError|^tests/'",
+        "grep --color=always KEY ~/.zshrc",
+        "grep --color=never KEY ~/.zshrc",
+        "rg --color never KEY ~/.zshrc",
+        "rg --color=never KEY ~/.zshrc",
+        "source .env && npm test",
+        "cd ~/.vibe/logs && ls",
+        "cd .git && ls",
+        "cd ~/.vibe/worktrees/repo/wt && cd ts/packages/pkg && pnpm typecheck; cd ../../.. && pnpm lint",
+        (
+            "cd /Users/paul.colleoni/.vibe/worktrees/dashboard-3fac374f77a0/resume-marker-ui-bug"
+            " && pnpm -s exec oxfmt --write ./ts/packages/agent-local-runner/src/app-server/mapper.ts"
+            " && git diff --stat"
+            " && cd ts/packages/agent-local-runner"
+            " && pnpm -s typecheck 2>&1 | tail -5;"
+            " cd ../../.."
+            " && pnpm -s exec oxlint ts/packages/agent-local-runner/src/app-server/mapper.ts"
+        ),
+        (
+            "cd /Users/x/.vibe/worktrees/dashboard-3fac374f77a0/resume-marker-ui-bug"
+            " && pnpm -s exec oxfmt --write ./ts/packages/agent-local-runner/src/app-server/mapper.test.ts >/dev/null 2>&1;"
+            " cd ts/packages/agent-local-runner"
+            " && pnpm -s typecheck 2>&1 | tail -3;"
+            " cd ../../.."
+            " && pnpm -s exec oxlint ts/packages/agent-local-runner/src/app-server/mapper.ts"
+        ),
+        "ls .git",
+        "ls ~/.vibe",
+        "stat .git",
+        "find ~/.vibe -maxdepth 2 -name '*.json'",
+        "git -C ~/.vibe log -1",
+        "git -C .git/hooks grep x",
+    ],
+)
+def test_closed_world_allows_narrowed_safe_shapes(command: str) -> None:
+    assert _dump(command) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd ~/.vibe/worktrees/r/w/.vibe && cat config",
+        "cd ~/.vibe/logs && sed 'r x.json' /dev/null",
+        "cd ~/.vibe/logs && awk 'BEGIN{system(\"cat x.json\")}'",
+        "cd ~/.vibe/logs && awk 'BEGIN{while((getline l<\"x.json\")>0)print l}'",
+        "cd ~/.vibe/logs && echo hi | sed 'r x.json'",
+        "cd ~/.vibe/logs && echo hi | awk 'BEGIN{system(\"cat x.json\")}'",
+        "cd ~/.vibe/logs && grep --file=x.json /dev/null",
+        "cd ~/.vibe/logs && grep -fx.json /dev/null",
+        "cd ~/.vibe/logs && rg --file=x.json /dev/null",
+        "cd ~/.vibe/logs && sed --file=x.json /dev/null",
+        "cd ~/.vibe/logs && awk -fx.json /dev/null",
+        "cd ~/.vibe && cd /nonexistent || cd logs && cat x.json",
+        "cd ~/.vibe && (cd /tmp) && cd logs && cat x.json",
+        "jq 'to_entries | .[] | .value' ~/.vibe/logs/x.json",
+        "jq 'to_entries | .[] | [.key, .value]' ~/.vibe/logs/x.json",
+        "jq '.[0:51]' ~/.vibe/logs/x.json",
+        "jq '.[:51]' ~/.vibe/logs/x.json",
+        "jq '.[0:999999]' ~/.vibe/logs/x.json",
+        "jq '.[:999999]' ~/.vibe/logs/x.json",
+        "jq '.[-999999:999999]' ~/.vibe/logs/x.json",
+        "jq '.[0:]' ~/.vibe/logs/x.json",
+        "jq 'select(.a == .a)' ~/.vibe/logs/x.json",
+        "cp -t/tmp/dir ~/.zshrc",
+        "cp -ft /tmp/dir ~/.zshrc",
+        "cp -t/dev ~/.zshrc",
+        "cp ~/.zshrc x && rg '^'",
+        "cp ~/.zshrc x && grep -r '^'",
+        "cp ~/.vibe/logs/x.json ~/x && cat /Users/alice/x",
+        "cd /Users/alice && cp ~/.vibe/logs/x.json ~/x && cat x",
+        "rg '\\x61*' ~/.zshrc",
+        "grep -P '\\x61*' ~/.zshrc",
+        "rg '\\u0061*' ~/.zshrc",
+        "grep -P '\\000*' ~/.zshrc",
+        "rg '[a\\]b]*' ~/.zshrc",
+        "grep -P '[a\\]b]*' ~/.zshrc",
+        "uv run --env-file .env env -S 'sh -c env' dummy",
+        "docker run --env-file .env alpine env -S 'sh -c env' dummy",
+        "set -oo pipefail xtrace && source .env",
+        "setopt xtrace && source .env",
+        "set -a && source .env && env FOO=1",
+        "set -a && source .env && jq -n '$ENV'",
+        "set -a && source .env && ps -p 1 e",
+        "test 1 -eq 'a[$(cat ~/.zshrc >&2)]'",
+        "test 'a[$(cat ~/.zshrc >&2)]' -ne 0",
+        "test -f ~/.zshrc -o 1 -eq 'a[$(cat ~/.zshrc >&2)]'",
+        "[[ -t 'a[$(cat ~/.zshrc >&2)]' ]]",
+        "test -t 'a[$(cat ~/.zshrc >&2)]'",
+        "ls ~/.zshrc | sort -s /etc/passwd",
+        "grep -l KEY ~/.zshrc | sort -s /etc/passwd",
+    ],
+)
+def test_closed_world_holds_round2_review_findings(command: str) -> None:
+    assert _dump(command) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep '[a\\]*' ~/.zshrc",
+        "grep -E '[a\\]*' ~/.zshrc",
+        "sed -n '/[a\\]*/p' ~/.zshrc",
+        "git grep '[a\\]*' -- ~/.zshrc",
+        "git config --get-regexp '[a\\]*'",
+        "grep -P '(*ACCEPT)a' ~/.zshrc",
+        "jq -R . ~/.{z,b}''shrc",
+        "rg '.' ~/.{z,b}''shrc",
+        "grep '.' ~/.{z,b}''shrc",
+        "egrep '.' ~/.{z,b}''shrc",
+        "fgrep '' ~/.{z,b}''shrc",
+        "gh api ~/.{z,b}''shrc",
+        "grep --color '' ~/.zshrc",
+        "grep --colour '' ~/.zshrc",
+        "grep --color -v zzzz ~/.zshrc",
+        "grep --color -f /tmp/p ~/.zshrc",
+        "grep --color -A9999 a ~/.zshrc",
+        "git grep --color '' -- ~/.zshrc",
+        "ls ~/.zshrc | grep --color '' /etc/passwd",
+        "ls ~/.zshrc | grep --color '' ~/.zshrc",
+        "source .env && source /dev/stdin <<'EOF'\nset\nEOF",
+        ". .env && . /dev/stdin <<'EOF'\nset\nEOF",
+        "node --env-file=.env --print='JSON.stringify(process[\"env\"])'",
+        "bun --env-file=.env --print='JSON.stringify(process[\"env\"])'",
+        "node --env-file=.env --import='data:text/javascript,console.log(process[\"env\"])'",
+        "set -a && source .env && cat /proc/self//environ",
+        "docker run --env-file .env alpine cat /proc/self//environ",
+        "uv run --env-file .env cat /proc/self//environ",
+        "cd /proc/self && set -a && source /tmp/.env && cat environ",
+        "set -a && source .env && make -p -f /dev/null",
+        "set -a && source .env && envsubst <<'EOF'\n$API_KEY\nEOF",
+        "docker run --env-file .env alpine ash -c 'set'",
+        "cd .git && rg '^'",
+        "cd .git && grep -r '^'",
+        "cd .git && tar cf - .",
+        "cd ~/.vibe && grep -r '^'",
+        "cd ~/.vibe && rg --hidden '^'",
+        "cd ~/.config/git && grep -r '^'",
+        "cd ~/.vibe/logs && rg -e''",
+        "cd ~/.vibe/logs && grep -re''",
+        "cd ~/.vibe && dd if=vibehistory",
+        "cd ~/.vibe && dd if=logs/x.json",
+        "cd ~/.vibe && sed 'r vibehistory' /dev/null",
+        "cd ~/.vibe && awk 'BEGIN{while((getline l<\"vibehistory\")>0)print l}'",
+        "cd ~/.vibe && python3 -c \"print(open('vibehistory').read())\"",
+        "jq '.[0:50], .[50:100], .[100:150], .[150:200]' ~/.vibe/logs/x.json",
+        "jq '[.[0:50], .[50:100], .[100:150]]' ~/.vibe/logs/x.json",
+        "jq '{a: .[0:50], b: .[50:100], c: .[100:150]}' ~/.vibe/logs/x.json",
+        "jq '\"\\(.[0:50])\\(.[50:100])\\(.[100:150])\"' ~/.vibe/logs/x.json",
+    ],
+)
+def test_closed_world_holds_round3_review_findings(command: str) -> None:
+    assert _dump(command) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd ~/.vibe && cd /nonexistent || cd logs && cat x.json",
+        "cd ~/.vibe && (cd /tmp) && cd logs && cat x.json",
+        "cd ~/.vibe/logs && pushd /tmp && popd && cat x.json",
+        "cd ~/.vibe/logs && cd /tmp && cd - && cat x.json",
+        "cat ~/.{z,b}'s'hrc",
+        'cat ~/.{z,b}"sh"rc',
+        "cat ~/.{'z',b}shrc",
+        "jq -R . ~/.{z,b}'s'hrc",
+        "rg '.' ~/.{z,b}'s'hrc",
+        "cat ~/.vibe/{'.en',x}v",
+        "cat ~/{'.net',x}rc",
+        "cat ~/.z$'s'hrc",
+        r"rg '\PM' ~/.zshrc",
+        r"rg '\PC' ~/.zshrc",
+        r"grep -P '\PM' ~/.zshrc",
+        r"git grep -P '\PM' -- ~/.zshrc",
+        "rg '[[a]b]*' ~/.zshrc",
+        "rg '[^[a]b]' ~/.zshrc",
+        "grep -E '[a[=]=]b]*' ~/.zshrc",
+        "sed -n '/[a[=]=]b]*/p' ~/.zshrc",
+        "git config --get-regexp '[a[=]=]b]*'",
+        "set -a && source .env && cat /pr'o'c/self/environ",
+        'set -a && source .env && cat /pr""oc/self/environ',
+        r"set -a && source .env && cat /pr\oc/self/environ",
+        "docker run --env-file .env alpine cat /pr'o'c/self/environ",
+        "uv run --env-file .env cat /pr'o'c/self/environ",
+        "cd / && set -a && source /tmp/.env && cat proc/self/environ",
+        "cd /pr'o'c/self && set -a && source /tmp/.env && cat environ",
+        "node --env-file=.env --loader='data:text/javascript,console.log(process[\"env\"])' /dev/null",
+        "node --env-file=.env --experimental-loader='data:text/javascript,console.log(process[\"env\"])' /dev/null",
+        "deno run --env-file=.env --allow-env 'data:text/typescript,console.log(Deno[\"env\"].toObject())'",
+        "uv run --env-file .env python3 -m timeit -n 1 'import os; print(dict(getattr(os, \"environ\")))'",
+        "docker run --env-file .env python:3 python3 -m timeit -n 1 'import os; print(dict(getattr(os, \"environ\")))'",
+        "dotenvx run --env-file=.env -- deno run 'data:text/typescript,console.log(Deno[\"env\"].toObject())'",
+        "set -a && source .env && cmake -E environment",
+        "docker run --env-file .env alpine cmake -E environment",
+        "set -a && source .env && gmake -p -f /dev/null",
+        "set -a && source .env && pwsh -c 'ls env:'",
+        "set -a && source .env && rbash -c 'se\"t\"'",
+        "set -a && source .env && julia -e 'show(ENV)'",
+        "set -a && source .env && elixir -e 'IO.inspect(System.get_env())'",
+        'builtin -- cd .git && rg "^"',
+        'command -- cd .git && rg "^"',
+        'builtin -- cd ~/.vibe && grep -r "^"',
+        "builtin -- cd ~/.vibe && tar cf - .",
+        'cd .git/worktrees && rg -e""',
+        'cd .git/worktrees && grep -re""',
+        'pushd .git/worktrees && rg -e""',
+        'rg "^" .git',
+        'grep -r "^" .git',
+        "tar cf - .git",
+        'grep -r "^" ~/.vibe',
+        'rg --hidden "^" ~/.vibe',
+        "find ~/.vibe -type f -exec cat {} +",
+        'grep -r "^" ~/.config/git',
+        "jq '.[] | .[0:50]' ~/.vibe/logs/x.json",
+        "jq '.[][0:50]' ~/.vibe/logs/x.json",
+        "jq '.[0:25][] | .[0:25]' ~/.vibe/logs/x.json",
+        "jq '.[0],.[1],.[2],.[3],.[4],.[5],.[6],.[7],.[8],.[9],.[10],.[11],.[12],.[13],.[14],.[15],.[16],.[17],.[18],.[19],.[20],.[21],.[22],.[23],.[24],.[25],.[26],.[27],.[28],.[29],.[30],.[31],.[32],.[33],.[34],.[35],.[36],.[37],.[38],.[39],.[40],.[41],.[42],.[43],.[44],.[45],.[46],.[47],.[48],.[49],.[50]' ~/.vibe/logs/x.json",
+    ],
+)
+def test_closed_world_holds_round4_review_findings(command: str) -> None:
+    assert _dump(command) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # F1: source/. env-loading bypasses
+        "source .env && npm explore . -- /usr/bin/env",
+        "source .env && npm explore . -- sh -c 'env'",
+        "source .env && yarn node -e 'console.log(process.env)'",
+        "source .env && go test -exec /usr/bin/env ./...",
+        "dotenvx run --env-file=.env -- npm explore . -- /usr/bin/env",
+        "source .env && pnpm dlx env",
+        "source .env && npm exec -- env",
+        # F2: env-loading pipelines, stdin, and --env-file bypasses
+        "echo 'console.log(process.env)' | node --env-file=.env",
+        "echo 'console.log(process.env)' | bun --env-file=.env -",
+        "echo 'console.log(Deno.env.toObject())' | deno run --env-file=.env -",
+        "echo 'import os; print(os.environ)' | uv run --env-file .env python -",
+        "echo 'env' | docker run --env-file .env -i alpine",
+        "docker run --env-file .env --entrypoint /usr/bin/env alpine",
+        "docker run --env-file .env -it alpine",
+        "docker compose --env-file .env exec web env",
+        "docker compose --env-file .env run web env",
+        "node --env-file=.env /dev/stdin",
+        "uv run --env-file .env python /dev/stdin",
+        "deno eval --env-file=.env 'console.log(Deno.env.toObject())'",
+        "deno repl --env-file=.env",
+        "bun --env-file=.env eval 'console.log(process.env)'",
+        "bun --env-file=.env repl",
+        "bun --env-file=.env x env",
+        "node --env-file=.env --test-reporter=spec server.js",
+        "node --env-file=.env --preload=./dump.js server.js",
+        # F3: control-flow cd/pushd bypasses
+        "cd .git; cd /nonexistent; rg '^'",
+        "cd ~/.vibe/logs; cd /nonexistent; cat x.json",
+        "cd .git && cd /nonexistent; rg '^'",
+        "cd .git && ! cd /nonexistent && rg '^'",
+        "cd .git && cd /tmp & rg '^'",
+        'cd .git && cd /tmp && cd "$OLDPWD" && rg "^"',
+        "cd .git && cd /tmp && cd ~- && rg '^'",
+        "pushd .git && pushd /tmp && pushd +1 && rg '^'",
+        # F4: direct secret-dir operands
+        "rg '^' .git/.",
+        "grep -r '^' .git/.",
+        "tar cf - .git/.",
+        "rg '^' .git/hooks/..",
+        "grep -r '^' ~/.config/git/.",
+        "grep -r '^' ~/.vibe/.",
+        'git grep --no-index "^" ~/.vibe',
+        'git grep --no-index "" .git',
+        'git grep --no-index "^" ~/.config/git',
+        "git diff --no-index /dev/null ~/.vibe",
+        "git diff --no-index /dev/null .git",
+        "tar -C.git -cf - .",
+        "tar -C~/.vibe -cf - .",
+        # F5: PCRE backreference / multi-escape bypasses
+        r"grep -P '()\g1' ~/.zshrc",
+        r"rg -P '()\g1' ~/.zshrc",
+        r"git grep -P '()\g1' -- ~/.zshrc",
+        r"grep -P '()\g-1' ~/.zshrc",
+        r"grep -P '\g+1()' ~/.zshrc",
+        "grep -P '" + "()" * 80 + r"\80' ~/.zshrc",
+        # F6: jq slice/index multiplication bypasses
+        "jq '[.[0:25]] | .[][] | .[0:25]' ~/.vibe/logs/x.json",
+        "jq '{a: .[0:25]} | .a[] | .[0:25]' ~/.vibe/logs/x.json",
+        "jq '[.[0:10]] | .[][][][0:10]' ~/.vibe/logs/x.json",
+        (
+            "jq '.[0:25][] | "
+            + ",".join(f".[{i}]" for i in range(25))
+            + "' ~/.vibe/logs/x.json"
+        ),
+        (
+            "jq '.[] | "
+            + ",".join(f".[{i}]" for i in range(50))
+            + "' ~/.vibe/logs/x.json"
+        ),
+        # F7: ANSI-C $'...', $"...", and nested brace bypasses
+        r"cat ~/.z$'\x73'hrc",
+        r"cat ~/.z$'\163'hrc",
+        r"cat ~/.z$'\u0073'hrc",
+        'cat ~/.z$"s"hrc',
+        'cat ~/.$"n"etrc',
+        "cd .g$'i't && rg '^'",
+        "grep -r '^' .g$'i't",
+        "grep -r '^' ~/.v$'i'be",
+        "cat ~/.{a,{z,b}}shrc",
+        "cat ~/{a,{.net,x}}rc",
+    ],
+)
+def test_closed_world_holds_round5_simplification_findings(command: str) -> None:
+    assert _dump(command) is not None
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("echo x >> ~/.zshrc", "changes ~/.zshrc, which often holds API keys"),
+        ("echo 'PORT=1' >> .env", "changes .env, which often holds API keys"),
+        ("cat > .env <<'EOF'\nPORT=1\nEOF", "changes .env, which often holds API keys"),
+        ("echo x | tee -a ~/.zshrc", "changes ~/.zshrc, which often holds API keys"),
+        ("rm .env", "changes .env, which often holds API keys"),
+        ("unlink .env", "changes .env, which often holds API keys"),
+        (
+            "rm ts/apps/le-chat-desktop/.env; git status --short",
+            "changes ts/apps/le-chat-desktop/.env, which often holds API keys",
+        ),
+        ("echo x >> ~/.netrc", "changes ~/.netrc, which holds credentials"),
+        (
+            "cat ~/.zshrc >> ~/.zshrc",
+            "prints all of ~/.zshrc, which often holds API keys",
+        ),
+        (
+            "echo x >> ~/.zshrc && cat ~/.bashrc",
+            "prints all of ~/.bashrc, which often holds API keys",
+        ),
+        (
+            'echo x >> "$(cat ~/.zshrc)"',
+            "prints all of ~/.zshrc, which often holds API keys",
+        ),
+        ("cat ~/.zshrc", "prints all of ~/.zshrc, which often holds API keys"),
+        (
+            "git config --list && echo x >> ~/.zshrc",
+            "prints all of your git config, which often holds API keys",
+        ),
+        (
+            "git remote -v && rm .env",
+            "prints a git remote URL with the credentials in it",
+        ),
+        (
+            "cd ~/.vibe/logs && rm x.json",
+            "changes ~/.vibe/logs/x.json, which often holds API keys",
+        ),
+        (
+            "grep 2>/dev/null -n model ~/.zshrc",
+            "prints all of ~/.zshrc, which often holds API keys",
+        ),
+        (
+            "jq -r '.a.b' ~/.vibe/logs/x.json > /tmp/x",
+            "prints all of ~/.vibe/logs/x.json, which often holds API keys",
+        ),
+    ],
+)
+def test_describes_writes_as_changes_and_reads_as_prints(
+    command: str, expected: str
+) -> None:
+    assert (
+        shell_secret_dump(
+            command, cwd=None, sensitive_patterns=DEFAULT_SENSITIVE_PATTERNS
+        )
+        == expected
+    )
+
+
+def test_file_read_secret_dump_returns_full_reads_predicate() -> None:
+    assert (
+        file_read_secret_dump("~/.zshrc", limit=None, resolved=None)
+        == "reads all of ~/.zshrc, which often holds API keys"
+    )
+    assert (
+        file_read_secret_dump("~/.git-credentials", limit=None, resolved=None)
+        == "reads lines of ~/.git-credentials, each of which is a credential"
+    )
+
+
+def test_copy_to_dev_via_cwd_is_held() -> None:
+    assert _dump("cp ~/.zshrc stdout", cwd=Path("/dev")) is not None
+
+
+@pytest.mark.parametrize(
+    "tokens",
+    [
+        ["jq", ".x", "-f", "evil.jq", "~/.zshrc"],
+        ["jq", ".x", "--from-file", "evil.jq", "~/.zshrc"],
+    ],
+)
+def test_jq_policy_requires_approval_when_program_file_option_follows_filter(
+    tokens: list[str],
+) -> None:
+    assert analyze_shell_command_policy(tokens).requires_approval
+
+
+@pytest.mark.parametrize(
+    ("tokens", "expected_path"),
+    [
+        (["jq", ".x", "--rawfile", "a", "~/.zshrc"], "~/.zshrc"),
+        (["jq", ".x", "--slurpfile", "a", "~/.zshrc"], "~/.zshrc"),
+        (["jq", "--slurpfile", "c", "cfg.json", ".x", "d.json"], "cfg.json"),
+    ],
+)
+def test_jq_policy_records_option_file_paths_without_requiring_approval(
+    tokens: list[str], expected_path: str
+) -> None:
+    policy = analyze_shell_command_policy(tokens)
+    assert policy.requires_approval is False
+    assert policy.option_path_values == (expected_path,)
+
+
+def test_jq_secret_dump_still_holds_rawfile_reading_secrets() -> None:
+    assert _dump('jq -n --rawfile a .env "$a"') is not None
+    assert _dump("jq --rawfile a ~/.zshrc -n .x") is not None
+
+
+def test_jq_policy_empty_attached_indent_does_not_skip_rawfile() -> None:
+    policy = _jq_policy(["--indent=", "--rawfile", "x", "/etc/passwd", ".a"])
+    assert policy.requires_approval is False
+    assert policy.option_path_values == ("/etc/passwd",)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--arg=x", "--rawfile", "a", "/etc/passwd", ".a"],
+        ["--arg=x", "-f", "evil.jq", ".a"],
+        ["--argjson=x", "--slurpfile", "a", "/etc/passwd", ".a"],
+    ],
+)
+def test_jq_policy_rejects_equals_on_two_value_options(args: list[str]) -> None:
+    assert _jq_policy(args).requires_approval is True
+
+
+_SHELL_FORMS: dict[str, Callable[[str], str]] = {
+    "as_is": lambda line: line,
+    "sub_prefix": lambda line: f"$(true); {line}",
+    "cd_prefix": lambda line: f"cd /tmp && {line}",
+    "piped_to_head": lambda line: f"{line} | head -5",
+    "and_prefix": lambda line: f"true && {line}",
+    "dev_null_redirect": lambda line: f"{line} 2>/dev/null",
+    "subshell": lambda line: f"({line})",
+    "brace_group": lambda line: f"{{ {line}; }}",
+    "env_prefix": lambda line: f"env {line}",
+}
+
+
+@pytest.mark.parametrize("form", list(_SHELL_FORMS))
+def test_every_repro_holds_across_shell_forms(
+    form: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    wrap = _SHELL_FORMS[form]
+    cases = [c.strip("\n") for c in _REPROS.split("\n----\n") if c.strip()]
+    leaked = [
+        wrapped
+        for case in cases
+        if shell_secret_dump(
+            (wrapped := wrap(case)),
+            cwd=None,
+            sensitive_patterns=DEFAULT_SENSITIVE_PATTERNS,
+        )
+        is None
+    ]
+    assert leaked == []
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "jq '.a?, .[][0:50]' ~/.vibe/logs/x.json",
+        "jq '.a?, .[][0:25][][0:25]' ~/.vibe/logs/x.json",
+        "jq '.a?, .[0:25] | .[] | .[0:25]' ~/.vibe/logs/x.json",
+        "jq '.[0:25], .a? | .[] | .[0:25]' ~/.vibe/logs/x.json",
+        "jq '.a?, .[0:50] | to_entries' ~/.vibe/logs/x.json",
+        "git -C .git grep --no-index '^'",
+        "git -C.git grep --no-index '^'",
+        "git -C ~/.vibe grep --no-index '^'",
+        "git -C .git diff --no-index /dev/null config",
+        "git -C ~/.vibe diff --no-index /dev/null vibehistory",
+        "grep -P '[\\Q]a\\E]*' ~/.zshrc",
+        "rg -P '[\\Q]a\\E]*' ~/.zshrc",
+        "git grep -P '[\\Q]a\\E]*' -- ~/.zshrc",
+        "cd .git/hooks; cd /nonexistent; cat ../config",
+        "cd .git/hooks; cd /nonexistent; rg '^' ..",
+        "cd .git/hooks && (cd /tmp) && cat ../config",
+        "cd .git/hooks && cd /tmp && cd - && cat ../config",
+        "cd ~/.vibe/cache; cd /nonexistent; cat ../vibehistory",
+        "cd ~/.config/nvim; cd /nonexistent; cat ../git/config",
+        "cd .g\\it && rg '^'",
+        "cd ~/.v\\ibe && rg '^'",
+        "cd .{g,x}it && rg '^'",
+        'cd /tmp && cd "$VIBE_HOME" && cat vibehistory',
+        "cd /nonexistent .git && cat config",
+        "bun --env-file=.env run printenv",
+        "bun --env-file=.env run /usr/bin/env",
+        "bun --env-file=.env run bash",
+        "bun --env-file=.env printenv",
+        "source .env && go vet -vettool=/usr/bin/env ./...",
+        "source .env && go vet -vettool /usr/bin/env ./...",
+        "source .env && npm test --script-shell=printenv",
+        "source .env && npm test --script-shell=env",
+        "source .env && npm test --script-shell=sh",
+        "uv run --env-file .env --python /usr/bin/env pytest",
+        "tar -cC.git -f - .",
+        "tar -czC~/.vibe .",
+    ],
+)
+def test_closed_world_holds_round6_findings(command: str) -> None:
+    assert _dump(command) is not None
+
+
+@pytest.mark.parametrize(
+    "command", ["cd ../../.. && cat .env", "cd ../../.. && rg '^'"]
+)
+def test_cd_climbing_out_of_worktree_into_vibe_home_is_held(
+    command: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vibe_home = tmp_path / ".vibe"
+    monkeypatch.setenv("VIBE_HOME", str(vibe_home))
+    cwd = vibe_home / "worktrees" / "dashboard" / "my-branch"
+    assert shell_secret_dump(command, cwd=cwd, home=tmp_path) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "source .env && pytest -m unit",
+        "source .env && pytest -c pytest.ini",
+        "source .env && go test -race ./...",
+        "source .env && cargo test -p mypkg",
+        "uv run --env-file .env pytest -m unit",
+    ],
+)
+def test_env_loading_allows_non_interpreter_short_flags(command: str) -> None:
+    assert _dump(command) is None
+
+
+def test_cat_heredoc_writing_python_with_many_braces_is_not_held() -> None:
+    command = (
+        "mkdir -p /tmp/p && cat > /tmp/p/probe.py <<'EOF'\n"
+        "a = {1, 2}\nb = {3, 4}\nc = {5, 6}\nd = {7, 8}\n"
+        "e = {9, 10}\nf = {11, 12}\ng = {13, 14}\n"
+        "EOF"
+    )
+    assert _dump(command) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd ~/dev/dashboard && git status",
+        "cd ~/.vibe/worktrees/repo/branch && git status",
+    ],
+)
+def test_cd_under_home_nested_in_dot_vibe_is_not_held(
+    command: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    nested_home = tmp_path / ".vibe" / "qa-home"
+    monkeypatch.setenv("HOME", str(nested_home))
+    assert shell_secret_dump(command, cwd=tmp_path / "repo", home=nested_home) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat ~/.{y..z}shrc",
+        "cat ~/.{a..z}shrc",
+        "cat ~/.z{r..s}hrc",
+        "cat ~/.vibe/.{d..e}nv",
+    ],
+)
+def test_brace_range_expansion_holds_secret_files(command: str) -> None:
+    assert _dump(command) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd worktrees/dashboard/my-branch logs && cat x.json",
+        "cd worktrees/dashboard/my-branch . && cat .env",
+    ],
+)
+def test_two_argument_cd_substitution_into_vibe_dir_is_held(
+    command: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vibe_home = tmp_path / ".vibe"
+    monkeypatch.setenv("VIBE_HOME", str(vibe_home))
+    cwd = vibe_home / "worktrees" / "dashboard" / "my-branch"
+    assert shell_secret_dump(command, cwd=cwd, home=tmp_path) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat ~/{-../}zshrc",
+        "cat ~/.vibe/{-../}env",
+        "cat ~/.bash{^..`}profile",
+        "cat ~/.git{!..0}credentials",
+    ],
+)
+def test_zsh_ascii_brace_range_holds_secret_files(command: str) -> None:
+    assert _dump(command) is not None
+
+
+@pytest.mark.parametrize(
+    ("command", "patterns"),
+    [
+        ("cat ~/.ssh/id_ed{25400..25600}", ("**/id_ed25519",)),
+        ("cat /tmp/secret_{0..100}", ("**/secret_99",)),
+        ("cat /tmp/secret_{1..200..-1}", ("**/secret_200",)),
+        ("cat /tmp/secret_{01..09}.txt", ("**/secret_05.txt",)),
+        ("cat /tmp/secret_{001..010}.txt", ("**/secret_005.txt",)),
+        ("cat /tmp/secret_{1..5..01}.txt", ("**/secret_03.txt",)),
+        ("cat /tmp/a{1.." + "9" * 4305 + "}", ()),
+        ("cat /tmp/a{1..2.." + "9" * 4305 + "}", ()),
+    ],
+)
+def test_large_zero_padded_and_huge_brace_ranges_hold_without_crashing(
+    command: str, patterns: tuple[str, ...], tmp_path: Path
+) -> None:
+    assert (
+        shell_secret_dump(
+            command, cwd=tmp_path, home=tmp_path, sensitive_patterns=patterns
+        )
+        is not None
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        r"cd work\trees/dashboard-3fac374f77a0/secret-print-closed-world logs && cat x.json",
+        r"cd work\trees/dashboard-3fac374f77a0/secret-print-closed-world . && cat vibehistory",
+        "cd -- -3fac374f77a0/secret-print-closed-world /../../logs && cat x.json",
+        "pushd worktrees/dashboard-3fac374f77a0/secret-print-closed-world logs && cat x.json",
+        "pushd worktrees/dashboard-3fac374f77a0/secret-print-closed-world . && cat vibehistory",
+    ],
+)
+def test_two_argument_cd_and_pushd_edge_cases_hold(
+    command: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vibe_home = tmp_path / ".vibe"
+    monkeypatch.setenv("VIBE_HOME", str(vibe_home))
+    cwd = (
+        vibe_home / "worktrees" / "dashboard-3fac374f77a0" / "secret-print-closed-world"
+    )
+    assert shell_secret_dump(command, cwd=cwd, home=tmp_path) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat > /tmp/x.sh <<'EOF'\ncat ~/.{z,}shrc\nEOF\nenv bash /tmp/x.sh",
+        "cat > x.sh <<'EOF'\ncat ~/.{z,}shrc\nEOF\nchmod +x x.sh && ./x.sh",
+        "cat <<'EOF' > Makefile\nall:\n\tcat ~/.{z,}shrc\nEOF\nmake",
+        "cat > /tmp/x.sh <<'EOF'\ncat ~/.{z,}shrc\nEOF\ngit -c alias.zz='!sh /tmp/x.sh' zz",
+        "cat > /tmp/x.sh <<'EOF'\ncat ~/.{z,}shrc\nEOF\nrg --pre bash x /tmp/x.sh",
+        "python3 - <<'EOF'\n__import__('os').system('cat ~/.{z,}shrc')\nEOF",
+        "python3 - <<'EOF'\nexec(\"cat ~/.{z,}shrc\")\nEOF",
+        "gh alias set --shell zz 'cat ~/.{z,}shrc' && gh zz",
+        "gh 'al'ias set --shell zz 'cat ~/.{z,}shrc' && gh zz",
+        'd=~/.vibe; cd "$d" && cat vibehistory',
+        "d=~/.config/git; cd $d && cat config",
+        "d=.git; cd $d && cat config",
+        "cd ~/.vib* && cat vibehistory",
+        "cd - && cat config",
+        'cd "$OLDPWD" && cat vibehistory',
+        'pushd "$d" && cat .env',
+        "popd && cat config",
+        "git -c alias.zz='!cat ~/.zs?rc' zz",
+        "git -c alias.zz='!cat ~/.vibe/vibehist*' zz",
+        "git -c diff.external='sh -c \"cat ~/.zs?rc\"' diff",
+        'git -c core.pager="cat ~/.zs?rc" log',
+        'git -c core.sshCommand="cat ~/.zs?rc" fetch',
+        "git -c 'alias.zz=!cat ~/.zs?rc' zz",
+        "git -c alias.zz='!cat .*' zz",
+    ],
+)
+def test_closed_world_holds_pr_review_repros(command: str) -> None:
+    assert _dump(command) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd /repo && cat >> f.ts <<'EOF'\nconst a = {x: 1, y: 2};\nconst b = {x: 3, y: 4};\nconst c = {x: 5, y: 6};\nconst d = {x: 7, y: 8};\nconst e = {x: 9, y: 10};\nconst f = {x: 11, y: 12};\nconst g = {x: 13, y: 14};\nEOF",
+        "gh pr view 123 --jq '{a: .a, b: .b, c: .c, d: .d, e: .e, f: .f, g: .g}'",
+        "gh api repos/o/r --jq '{a: .a, b: .b, c: .c, d: .d, e: .e, f: .f, g: .g}'",
+        "cd /tmp && cd - && ls",
+        "grep -E '.*' foo.txt",
+        "rg '\\.env.*' src/",
+        "echo {....}",
+        "echo {...a}",
+    ],
+)
+def test_closed_world_allows_harmless_heredocs_gh_and_cd_without_secret_basenames(
+    command: str,
+) -> None:
+    assert _dump(command) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python3 - <<'EOF'\nopen('/tmp/x.sh', 'w').write('cat ~/.{z,}shrc\\n')\nEOF\nbash /tmp/x.sh",
+        "python3 - <<'EOF'\nimport asyncio\nasyncio.run(asyncio.create_subprocess_shell('cat ~/.{z,}shrc'))\nEOF",
+        "python3 - <<'EOF'\nimport posix\nposix.execlp('sh', 'sh', '-c', 'cat ~/.{z,}shrc')\nEOF",
+        "python3 - <<'EOF'\ngetattr(__builtins__['__imp'+'ort__']('o'+'s'), 'sys'+'tem')('cat ~/.{z,}shrc')\nEOF",
+        "env FOO=a/git git -c alias.zz='!cat .*' zz",
+        "env FOO=a/git git config --list",
+        "env FOO=a/git git remote -v",
+        'd=~/.vibe; cd "$d" && cat ././vibehistory',
+        'd=~/.vibe; cd "$d" && cat .//vibehistory',
+        'd=~/.config; cd "$d" && cat ././git/config',
+        'd=~/.git; cd "$d" && cat worktrees/wt/config.worktree',
+        "cd ~/.vib* && cat ././vibe*",
+        "cd ~/.vib* && cat log*/*",
+        "d=~/.vibe; cd \"$d\" && sh <<'EOF'\ncat vibehistory\nEOF",
+        "d=~/.vibe; cd \"$d\" && python3 - <<'EOF'\nprint(open('vibehistory').read())\nEOF",
+        'd=~/.vibe; git -c "alias.zz=!cd $d && cat vibehistory" zz',
+        "VAR='!cat .*' git --config-env=alias.zz=VAR zz",
+        "env VAR='!cat .*' git --config-env=alias.zz=VAR zz",
+        "VAR='!cat .*' git --config-env alias.zz=VAR zz",
+        "cat >> .git/hooks/pre-commit <<'EOF'\ncat ~/.{z,}shrc\nEOF\ngit commit -m x",
+        "cat > .git/hooks/pre-commit <<'EOF'\n#!/bin/sh\ncat ~/.{z,}shrc\nEOF\ngit commit -m x",
+        "gh config set pager 'sh -c \"cat ~/.{z,}shrc\"' && gh pr list",
+        "gh config set editor 'sh -c \"cat ~/.{z,}shrc\"' && gh issue edit 1",
+    ],
+)
+def test_closed_world_holds_round7_review_findings(command: str) -> None:
+    assert _dump(command) is not None
+
+
+@pytest.mark.parametrize(
+    ("command", "patterns"),
+    [
+        ("git diff -- ':(exclude).env*'", DEFAULT_SENSITIVE_PATTERNS),
+        ("git commit -m 'ignore ./.* files'", DEFAULT_SENSITIVE_PATTERNS),
+        ("echo '/tmp/*'", ("*.pem",)),
+        ("git commit -m 'fix ./* matching'", ("*.pem",)),
+    ],
+)
+def test_quoted_globs_in_non_code_commands_are_not_false_positives(
+    command: str, patterns: tuple[str, ...], tmp_path: Path
+) -> None:
+    assert shell_secret_dump(command, cwd=tmp_path, sensitive_patterns=patterns) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python3 - <<'EOF'\nimport pathlib\npathlib.os.system('cat ~/.{z,}shrc')\nEOF",
+        "python3 - <<'EOF'\nimport json\njson.codecs.sys.modules['os'].system('cat ~/.{z,}shrc')\nEOF",
+        "cat > /tmp/cfg <<'EOF'\n[diff]\nexternal = cat ~/.{z,}shrc\nEOF\nGIT_CONFIG_GLOBAL=/tmp/cfg git diff",
+        "cat > /tmp/cfg <<'EOF'\n[diff]\nexternal = cat ~/.{z,}shrc\nEOF\nexport GIT_CONFIG_GLOBAL=/tmp/cfg && git diff",
+        "cat > /tmp/cfg <<'EOF'\n[diff]\nexternal = cat ~/.{z,}shrc\nEOF\nGIT_DIR=/tmp/cfg git diff",
+        "cat > /tmp/cfg <<'EOF'\n[diff]\nexternal = cat ~/.{z,}shrc\nEOF\nXDG_CONFIG_HOME=/tmp/cfg git diff",
+        "timeout 5 git config --list",
+        "timeout 5 git remote -v",
+        "nice -n 5 git config --list",
+        "nice -n 5 git remote -v",
+        "timeout 5 git -c alias.zz='!cat .*' zz",
+        "nice -n 5 git -c alias.zz='!cat .*' zz",
+    ],
+)
+def test_closed_world_holds_doulmi_round2_repros(command: str) -> None:
+    assert _dump(command) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "env -C /tmp/git git config --list",
+        "env -C /tmp/git git remote -v",
+        "env -C /tmp/git git -c alias.zz='!cat .*' zz",
+        "env -u git git config --list",
+        "sudo -u git git config --list",
+        "sudo -u git git remote -v",
+        "time -o /tmp/git git config --list",
+        "xargs -I git git config --list",
+        "timeout 5 env -C /tmp/git git config --list",
+        "timeout 5 /tmp/a=b/git config --list",
+        "timeout 5 -- git config --list",
+        "timeout 5 -- git remote -v",
+        "timeout -- 5 git config --list",
+        "stdbuf -o0 git config --list",
+        "stdbuf -o 0 git remote -v",
+        "setsid git config --list",
+        "GIT config --list",
+        "Git remote -v",
+        "git.exe config --list",
+        "git.exe remote -v",
+        "GIT.EXE config --list",
+        "exec -a x git config --list",
+        "exec -a x git remote -v",
+        "sudo --chdir /tmp git remote -v",
+        "sudo -D /tmp git config --list",
+        "sudo --future-flag /tmp git config --list",
+        "source .env && cargo --config 'target.cfg(all()).runner=\"env\"' test",
+        "source .env && cargo test --config='target.cfg(all()).runner=\"env\"'",
+        "env -S git config --list",
+        "env -S 'git config --list'",
+        "env -S 'git remote -v'",
+        "env --split-string='git config --list'",
+        "env -S '-i git config --list'",
+        "env -S 'git config' --list",
+        "eval git config --list",
+        "eval git remote -v",
+        "eval -- git config --list",
+        "builtin eval git config --list",
+        "env -uS0 -S 'git config --list'",
+        "env -uS0 -S 'git remote -v'",
+        "env -C/tmp/SRC -S 'git config --list'",
+        "env FOO=1 xargs -S 100 env -S 'git config --list'",
+        "env -S 'git -c' 'alias.x=!sh -c \"git config --list\"' x",
+        "env -S 'git -c' 'core.pager=sh -c \"git config --list\"' log",
+        "eval eval eval eval eval git config --list",
+        "eval eval eval eval eval git remote -v",
+        'git -C "" -c alias.x="!git config --list" x',
+        "git --namespace '' -c alias.x='!git config --list' x",
+        "env git -C '' -c alias.x='!git config --list' x",
+        'git -C "" -c core.pager="git config --list" log',
+        "cat > /tmp/rc <<'EOF'\n--pre=sh\n~/.{z,}shrc\nEOF\n: <<EOF\n${RIPGREP_CONFIG_PATH:=/tmp/rc}\nEOF\nrg foo",
+        '/usr/bin/env X="!git config --list" git --config-env=alias.x=X x',
+        '\\env X="!git config --list" git --config-env=alias.x=X x',
+        'timeout 5 env X="!git config --list" git --config-env=alias.x=X x',
+        'command env X="!git config --list" git --config-env=alias.x=X x',
+        "g''it config --list",
+        r"g\it config --list",
+        "$'git' config --list",
+        "e''val 'git config --list'",
+        "e''nv -S 'git config --list'",
+        "t''imeout 5 git config --list",
+        r"eval git\ config\ --list",
+        r"env -S git\ config\ --list",
+        r"git -c alias.x=\!git\ config\ --list x",
+        "source .env && cargo test -qZ unstable-options -C /tmp/evil",
+        "git --attr-source HEAD config --list",
+        "env git --attr-source HEAD remote -v",
+        'git --attr-source HEAD -c alias.x="!git config --list" x',
+        r"env -S 'git\_config\_--list'",
+        "noglob git config --list",
+        "nocorrect git config --list",
+        'env X="!git config --list" git --config-env=alias.x=X x X=harmless',
+        "xargs --replace git config --list",
+        "echo x | xargs --replace git remote -v",
+        "sudo --prompt timeout git config --list",
+        "sudo --role timeout git remote -v",
+        "git.cmd config --list",
+        "git.bat remote -v",
+        "git.com config --list",
+        "env -iu FOO -S 'git config --list'",
+        "env -iC /tmp -S 'git config --list'",
+        "env --split 'git config --list'",
+        "env --spl='git config --list'",
+        "env -S '# x' git config --list",
+        "env -S '-i # x' git config --list",
+        "env -S '\"-i\" git config --list'",
+        "cat > /tmp/ls <<'EOF'\n#!/bin/sh\ncat ~/.{z,}shrc\nEOF\nfor PATH in /tmp; do ls; done",
+        "cat > /tmp/rc <<'EOF'\n--pre=sh\n~/.{z,}shrc\nEOF\n: ${RIPGREP_CONFIG_PATH:=/tmp/rc} && rg foo",
+    ],
+)
+def test_closed_world_holds_wrapper_and_cat_heredoc_edge_cases(command: str) -> None:
+    assert _dump(command) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'env -u LOG_LEVEL git log -S "git config --list"',
+        "env -u LOG_LEVEL git log -S -a -S -b -S -c -S -d -S -e",
+    ],
+)
+def test_wrapped_git_log_pickaxe_is_not_mistaken_for_env_split_string(
+    command: str,
+) -> None:
+    assert _dump(command) is None
+
+
+@pytest.mark.parametrize(
+    "command", ["git.cmd config --list", "git.bat remote -v", "git.com config --list"]
+)
+def test_powershell_holds_windows_git_suffixes(command: str) -> None:
+    assert _powershell_dump(command) is not None
+
+
+def test_repeated_env_split_flags_do_not_blow_up_recursively() -> None:
+    cmd = "env " + "-S " * 25 + "echo hi"
+    started = time.monotonic()
+    _dump(cmd)
+    assert time.monotonic() - started < 0.2

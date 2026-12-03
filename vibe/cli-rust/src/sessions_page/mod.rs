@@ -87,6 +87,14 @@ pub struct SessionsPage {
     pub folders_shown: bool,
     /// Where the folders column was painted, for the mouse.
     pub folders_area: ratatui::layout::Rect,
+    /// The title and filters rows a drag selects, painted last frame.
+    pub title_selection: crate::selection::Region,
+    /// The search row cells between them, which a drag never selects.
+    pub title_chrome: Vec<crate::selection::RowSpan>,
+    /// The preview's title, state and facts a drag selects, painted last frame.
+    pub header_selection: crate::selection::Region,
+    /// The header's wrapped rows, which a copy rejoins into their line.
+    pub header_folds: crate::selection::Folds,
     /// The list request generation; a late page from an older open is dropped.
     pub generation: u64,
     /// Sessions whose lease another process holds.
@@ -187,10 +195,17 @@ fn starting(app: &App) -> bool {
     matches!(app.session.status, crate::app::Status::Starting)
 }
 
-/// Drop a selection over the list or the preview: their text is about to move or go.
+/// Drop a selection over the page's text: it is about to move or go.
 pub fn clear_selections(app: &mut App) {
-    crate::selection::clear_region(app, crate::selection::RegionId::BottomApp);
-    crate::selection::clear_region(app, crate::selection::RegionId::Preview);
+    use crate::selection::RegionId;
+    for owner in [
+        RegionId::BottomApp,
+        RegionId::Preview,
+        RegionId::SessionsTitle,
+        RegionId::PreviewHeader,
+    ] {
+        crate::selection::clear_region(app, owner);
+    }
 }
 
 /// Close the page, back on the session it was opened from; prompts held for the startup page go to it.

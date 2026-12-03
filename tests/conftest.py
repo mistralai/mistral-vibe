@@ -41,9 +41,13 @@ from vibe.core.config.harness_files import (
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.utils.concurrency import run_sync
 from vibe.setup.auth._auth_mechanism import clear_auth_mechanism_cache
+from vibe.setup.auth._cli_oidc_platform_credentials import (
+    clear_default_cli_tenant_resolver,
+)
 from vibe.setup.auth._oidc_credentials import clear_oidc_token_cache
 from vibe.utils import keyring as keyring_utils
 from vibe.utils.platform import resolve_windows_shell
+from vibe.utils.token_store import TOKEN_STORE_ENV_VAR, reset_token_store_state
 
 respx.mocks.DEFAULT_MOCKER = HTTPCore2Mocker.name
 
@@ -231,7 +235,7 @@ def _isolate_git_config(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _disable_os_keyring(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+def _disable_os_keyring() -> Generator[None]:
     """Keep the suite off the real OS keyring.
 
     ``resolve_api_key`` and ``VibeConfigSchema`` API-key validation now consult the keyring, so
@@ -239,20 +243,29 @@ def _disable_os_keyring(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     empty backend (rather than patching ``keyring.get_password``) so tests that swap in
     their own backend via ``keyring.set_keyring`` still work. Tests that exercise keyring
     behaviour opt in by patching ``keyring.get_password`` / ``set_password`` directly.
+
+    Uses a private ``MonkeyPatch.context()`` so a test calling ``monkeypatch.undo()``
+    cannot re-enable ``/usr/bin/security`` and touch the developer's real macOS Keychain.
     """
     original = keyring.get_keyring()
-    monkeypatch.setattr(keyring_utils, "_should_use_macos_security", lambda: False)
-    keyring.set_keyring(_EmptyKeyring())
-    keyring_utils.clear_api_key_keyring_cache()
-    clear_oidc_token_cache()
-    clear_auth_mechanism_cache()
-    try:
-        yield
-    finally:
+    with pytest.MonkeyPatch.context() as mp:
+        mp.delenv(TOKEN_STORE_ENV_VAR, raising=False)
+        mp.setattr(keyring_utils, "_should_use_macos_security", lambda: False)
+        keyring.set_keyring(_EmptyKeyring())
         keyring_utils.clear_api_key_keyring_cache()
         clear_oidc_token_cache()
+        clear_default_cli_tenant_resolver()
         clear_auth_mechanism_cache()
-        keyring.set_keyring(original)
+        reset_token_store_state()
+        try:
+            yield
+        finally:
+            keyring_utils.clear_api_key_keyring_cache()
+            clear_oidc_token_cache()
+            clear_default_cli_tenant_resolver()
+            clear_auth_mechanism_cache()
+            reset_token_store_state()
+            keyring.set_keyring(original)
 
 
 def get_base_config() -> dict[str, Any]:
@@ -458,6 +471,18 @@ def _mock_platform(monkeypatch: pytest.MonkeyPatch) -> None:
         return
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setenv("SHELL", "/bin/sh")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_oidc_flow_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep OIDC flow selection independent of the runner's SSH/display env.
+
+    ``_mock_platform`` pins ``sys.platform`` to ``linux`` even on macOS, where
+    ``DISPLAY`` is unset, which would otherwise auto-select the device flow in
+    browser-flow OIDC tests. Tests of auto-selection or device flow override
+    ``VIBE_CLI_OIDC_FLOW`` or pass an explicit ``flow``/``environ``.
+    """
+    monkeypatch.setenv("VIBE_CLI_OIDC_FLOW", "browser")
 
 
 @pytest.fixture(autouse=True)

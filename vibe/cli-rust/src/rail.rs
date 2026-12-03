@@ -53,8 +53,10 @@ pub struct Rail {
     pub selected: Option<Item>,
     /// The composer or footer target navigation mode is on instead of a chip.
     pub chrome: Option<nav::Chrome>,
-    /// Jump letters show from Ctrl+X in the prompt until an item opens.
+    /// Over an open window, Ctrl+X gives the rail the keyboard with its jump letters until the next key; the bare rail always shows them.
     pub letters: bool,
+    /// Where the last letter jumped from, to return to once what it opened closes.
+    pub back: Option<nav::Back>,
     /// Whether the last frame led the rail with its `Ctrl+X to navigate` hint.
     pub hint_painted: bool,
     /// Painted items as `(item, x, width)` inside `area`, for mouse routing.
@@ -110,7 +112,8 @@ pub fn prune(app: &mut App) {
     if app.rail.window.is_some() && window(app).is_none() {
         app.rail.window = None;
     }
-    let elsewhere = app.rail.chrome.is_some() || app.session_nav.cursor.is_some();
+    let elsewhere =
+        app.rail.chrome.is_some() || app.session_nav.cursor.is_some() || nav::returning(app);
     if app.rail.focused && items(app).is_empty() && !elsewhere {
         leave(app);
     }
@@ -248,10 +251,14 @@ pub fn click(app: &mut App, client: &Arc<Client>, column: u16, row: u16) {
     }
 }
 
-/// `open`, recording `/pr` and `/loop` when their window was not already open: a click is `rail`, a key in Ctrl+X navigation mode `navigation`, as for `/model`.
+/// `open`, recording `/pr` and `/loop` when their window was not already open: a click is `rail`, a key in Ctrl+X navigation mode `navigation`, as for `/model`; from the bare navigation mode, closing it comes back where the cursor was.
 pub(crate) fn open_recorded(app: &mut App, client: &Arc<Client>, item: Item, entry_point: &str) {
     let was_open = open_item(app) == Some(item);
+    let here = (app.rail.focused && !window_open(app)).then(|| nav::here(app));
     open(app, client, item);
+    if let Some(here) = here {
+        app.rail.back = here;
+    }
     if was_open {
         return;
     }

@@ -1059,20 +1059,29 @@ async def test_keyless_self_hosted_mistral_backend_sends_no_auth_in_oidc_mode(
 
 
 @pytest.mark.asyncio
-async def test_explicit_shell_mistral_key_is_rejected_on_cli_oidc_provider(
+async def test_explicit_shell_mistral_key_overrides_persisted_oidc_and_run_keys_still_conflict(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Explicit shell ``MISTRAL_API_KEY=...`` fails clearly in CLI OIDC mode,
-    while a leftover ``.env`` key and Desktop OIDC connections continue working.
+    """Explicit shell/editor ``MISTRAL_API_KEY=...`` overrides persisted OIDC
+    for a CLI/ACP connection without mutating ``auth_mechanism.json``, while
+    leftover ``.env`` keys stay on OIDC, Desktop stays on Desktop OIDC, and
+    explicit per-run ``credentials`` still conflict on an OIDC connection.
     """
     import time
 
     from pydantic import SecretStr
 
+    from vibe.app_server._connection_protocol import ClientInfo
+    from vibe.app_server._credential_selection import ConnectionCredentialSelection
     from vibe.core.config import (
         EnvValueOrigin,
         forget_env_value_origin,
         record_env_value_origin,
+    )
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        read_persisted_auth_mechanism,
+        write_persisted_auth_mechanism,
     )
     from vibe.setup.auth._cli_oidc_platform_credentials import (
         CliOidcPlatformCredentialProvider,
@@ -1081,6 +1090,8 @@ async def test_explicit_shell_mistral_key_is_rejected_on_cli_oidc_provider(
     from vibe.setup.auth._oidc_credentials import OidcTokens
     from vibe.setup.auth._oidc_tenant import OidcTenantResolver
 
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_ORGANIZATION_ID", "org")
     config = OidcConfig.from_env(require_flag=False)
     tokens = OidcTokens(
@@ -1098,35 +1109,74 @@ async def test_explicit_shell_mistral_key_is_rejected_on_cli_oidc_provider(
         id_token=lambda: "cli-id-token",
         stored_tokens=lambda: tokens,
     )
-    service = ProviderCredentialService(
+
+    # 1. Explicit shell/editor MISTRAL_API_KEY overrides persisted OIDC on
+    #    connection init and resolves using that key without mutating disk.
+    monkeypatch.setenv("MISTRAL_API_KEY", "shell-key-secret")
+    acp_selection = ConnectionCredentialSelection(
+        client=ClientInfo(name="zed", version="1", entrypoint="acp"),
+        connection=None,
+        tenants=OidcTenantResolver(),
+    )
+    override_service = ProviderCredentialService(
+        cast(
+            "ConfigOrchestrator[VibeConfigSchema]",
+            FakeConfigOrchestrator(build_test_vibe_config()),
+        ),
+        platform_credentials=acp_selection,
+    )
+    override_resolved = await override_service.resolve()
+    assert isinstance(override_resolved, ProviderCredentialSnapshot)
+    assert override_resolved.headers["Authorization"] == "Bearer shell-key-secret"
+    assert override_resolved.api_key_source == "env var MISTRAL_API_KEY"
+    assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
+
+    # 2. An explicitly OIDC-bound CLI provider ignores ambient shell env,
+    #    while an explicit per-run MISTRAL_API_KEY override still conflicts.
+    oidc_service = ProviderCredentialService(
         cast(
             "ConfigOrchestrator[VibeConfigSchema]",
             FakeConfigOrchestrator(build_test_vibe_config()),
         ),
         platform_credentials=lambda _env: cli_oidc,
     )
+    bound_resolved = await oidc_service.resolve()
+    assert isinstance(bound_resolved, ProviderCredentialSnapshot)
+    assert bound_resolved.headers["Authorization"] == "Bearer cli-id-token"
 
-    # 1. Explicit shell MISTRAL_API_KEY fails clearly before requests are sent.
-    monkeypatch.setenv("MISTRAL_API_KEY", "shell-key-secret")
-    conflict = await service.resolve()
+    run_conflict_service = ProviderCredentialService(
+        cast(
+            "ConfigOrchestrator[VibeConfigSchema]",
+            FakeConfigOrchestrator(build_test_vibe_config()),
+        ),
+        credentials={"MISTRAL_API_KEY": "per-run-secret"},
+        platform_credentials=lambda _env: cli_oidc,
+    )
+    conflict = await run_conflict_service.resolve()
     assert isinstance(conflict, ProviderAuthRequired)
     assert conflict.reason == "rejected"
     assert "Conflicting authentication configuration" in conflict.message
     assert "MISTRAL_API_KEY" in conflict.message
-    assert "shell-key-secret" not in conflict.message
+    assert "per-run-secret" not in conflict.message
 
-    # 2. Leftover ~/.vibe/.env key (origin VIBE_HOME_ENV_FILE) does NOT conflict.
+    # 3. Leftover ~/.vibe/.env key (origin VIBE_HOME_ENV_FILE) stays OIDC.
     record_env_value_origin(
         "MISTRAL_API_KEY", "shell-key-secret", EnvValueOrigin.VIBE_HOME_ENV_FILE
     )
     try:
-        resolved = await service.resolve()
+        dotenv_selection = ConnectionCredentialSelection(
+            client=ClientInfo(name="cli", version="1", entrypoint="cli"),
+            connection=None,
+            tenants=OidcTenantResolver(),
+        )
+        assert dotenv_selection.cli_mechanism is AuthMechanism.OIDC
+        resolved = await oidc_service.resolve()
         assert isinstance(resolved, ProviderCredentialSnapshot)
         assert resolved.headers["Authorization"] == "Bearer cli-id-token"
     finally:
         forget_env_value_origin("MISTRAL_API_KEY")
 
-    # 3. Desktop OIDC connection ignores shell MISTRAL_API_KEY.
+    # 4. Desktop OIDC connection ignores shell MISTRAL_API_KEY.
     desktop_service = _service(monkeypatch, _ConnectionToken())
     desktop_resolved = await desktop_service.resolve()
     assert isinstance(desktop_resolved, ProviderCredentialSnapshot)
@@ -1152,7 +1202,6 @@ async def test_api_key_utility_credentials_ignore_global_oidc_switch(
     )
     from vibe.setup.auth._auth_mechanism import write_persisted_auth_mechanism
     from vibe.setup.auth._oidc_tenant import OidcTenantResolver
-    from vibe.utils.oidc_marker import OIDC_API_KEY
 
     monkeypatch.setenv("MISTRAL_API_KEY", "connection-api-key")
     selection = ConnectionCredentialSelection(
@@ -1165,7 +1214,7 @@ async def test_api_key_utility_credentials_ignore_global_oidc_switch(
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
     monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setattr(
-        "vibe.setup.auth._oidc_runtime.stored_oidc_credential", lambda: OIDC_API_KEY
+        "vibe.setup.auth._oidc_runtime.read_stored_oidc_tokens", lambda: object()
     )
 
     provider = build_test_vibe_config().get_active_provider()
@@ -1412,3 +1461,114 @@ async def test_provider_service_rejection_never_falls_back_to_api_key(
     assert resolved.reason == "rejected"
     assert "ambient-api-key-must-not-be-used" not in resolved.message
     assert "API key" not in resolved.message
+
+
+@pytest.mark.asyncio
+async def test_transient_platform_reject_does_not_withhold_revision_locally(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vibe.core.platform_auth import PlatformCredentialRequired
+
+    # A platform credential owner (such as a Desktop connection or lender) that
+    # answers ``transient`` to ``reject()`` could not process the 401 right now;
+    # the service must not permanently withhold that revision in ``_rejected``.
+    connection = _ConnectionToken(rotates=False)
+    service = _service(monkeypatch, connection)
+    first = await service.resolve()
+    assert isinstance(first, ProviderCredentialSnapshot)
+
+    async def transient_reject(target: Any, *, observed: Any, **_: Any) -> Any:
+        del target
+        connection.rejected.append(observed)
+        return PlatformCredentialRequired(reason="transient")
+
+    connection.reject = transient_reject  # type: ignore[method-assign]
+
+    await service.reject(observed_revision=first.revision, reason="http_unauthorized")
+
+    # Once the owner answers again, the revision is not locally trapped in
+    # ``rejected``.
+    after = await service.resolve()
+    assert isinstance(after, ProviderCredentialSnapshot)
+    assert after.revision == first.revision
+
+
+@pytest.mark.asyncio
+async def test_cli_oidc_transient_refresh_after_401_is_unavailable_then_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A mid-turn 401 whose OIDC refresh fails transiently (sleep / offline)
+    # surfaces as unavailable (CREDENTIAL_UNAVAILABLE / retryable -31009) while
+    # offline and recovers once online, never wedging in rejected.
+    from unittest.mock import AsyncMock
+
+    from pydantic import SecretStr
+
+    from vibe.setup.auth._cli_oidc_platform_credentials import (
+        CliOidcPlatformCredentialProvider,
+    )
+    from vibe.setup.auth._oidc_config import OidcError
+    from vibe.setup.auth._oidc_credentials import OidcTokens
+    from vibe.setup.auth._oidc_tenant import OidcTenant, OidcTenantResolver
+
+    initial = OidcTokens(
+        issuer="https://auth.mistral.ai",
+        client_id="829da7e7-628f-4795-829a-8cca609c76d4",
+        audience="https://api.mistral.ai",
+        subject="user-1",
+        access_token=SecretStr("access-1"),
+        refresh_token=SecretStr("refresh-1"),
+        id_token=SecretStr("id-token-1"),
+        expires_at=4_000_000_000.0,
+        id_token_expires_at=4_000_000_000.0,
+        session_id="session-1",
+    )
+    current = [initial]
+    offline = [True]
+    now = [100.0]
+
+    def refresh(_rejected_revision: str) -> str:
+        if offline[0]:
+            raise OidcError(
+                "OIDC credential resolution temporarily unavailable; retry later",
+                reason="network_error",
+            )
+        refreshed = initial.model_copy(
+            update={
+                "id_token": SecretStr("id-token-2"),
+                "access_token": SecretStr("access-2"),
+            }
+        )
+        current[0] = refreshed
+        return refreshed.id_token.get_secret_value()
+
+    oidc_provider = CliOidcPlatformCredentialProvider(
+        OidcTenantResolver(AsyncMock(return_value=OidcTenant("org-1", "ws-1"))),
+        id_token=lambda: current[0].id_token.get_secret_value(),
+        refresh_id_token=refresh,
+        stored_tokens=lambda: current[0],
+        clock=lambda: now[0],
+    )
+    service = ProviderCredentialService(
+        cast(
+            "ConfigOrchestrator[VibeConfigSchema]",
+            FakeConfigOrchestrator(build_test_vibe_config()),
+        ),
+        platform_credentials=lambda _env_var: oidc_provider,
+    )
+
+    first = await service.resolve()
+    assert isinstance(first, ProviderCredentialSnapshot)
+    assert first.token == "id-token-1"
+
+    await service.reject(observed_revision=first.revision, reason="http_unauthorized")
+
+    while_offline = await service.resolve()
+    assert isinstance(while_offline, ProviderAuthRequired)
+    assert while_offline.reason == "unavailable"
+
+    offline[0] = False
+    now[0] += 10.0
+    recovered = await service.resolve()
+    assert isinstance(recovered, ProviderCredentialSnapshot)
+    assert recovered.token == "id-token-2"

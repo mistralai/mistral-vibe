@@ -23,6 +23,7 @@ pub enum Focus {
     McpOAuth,
     ConnectorAuth,
     Rewind,
+    ProviderKey,
     ThemePicker,
     ModelPicker,
     LogLevelPicker,
@@ -66,6 +67,7 @@ impl App {
             (self.mcp_oauth.open, Focus::McpOAuth),
             (self.connector_auth.open, Focus::ConnectorAuth),
             (self.rewind.open, Focus::Rewind),
+            (self.provider_key.open, Focus::ProviderKey),
             (self.theme_picker.open, Focus::ThemePicker),
             (self.model_picker.open, Focus::ModelPicker),
             (self.log_level_picker.open, Focus::LogLevelPicker),
@@ -98,6 +100,7 @@ pub fn tab_navigates(app: &App) -> bool {
         // The form's fields, else the rail windows the loop list is one of.
         Focus::Loops => app.loops.form.is_some() || crate::rail::loop_list(app),
         Focus::Goal | Focus::ProxySetup => true,
+        Focus::Question => crate::question_app::has_tabs(app),
         Focus::Hooks => app.hooks.form.is_some() || app.hooks.confirm.is_some(),
         // A child view is no rail surface: Shift+Tab cycles agents there.
         Focus::SubagentList if app.subagents.viewed_subagent_id.is_some() => false,

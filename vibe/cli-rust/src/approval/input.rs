@@ -9,7 +9,7 @@ use crate::question_app::input_grace_period;
 use crate::selection::RegionId;
 use crate::server::{ApprovalDecisionType, Client};
 
-const OPTION_COUNT: usize = 4;
+const MAX_DIGIT_OPTIONS: usize = 9;
 const MOUSE_SCROLL_STEP: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +20,7 @@ pub enum KeyAction {
     ScrollDown,
     Submit,
     Choose(usize),
+    Decide(ApprovalDecisionType),
 }
 
 pub fn handle_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
@@ -32,6 +33,14 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
         }
         Some(KeyAction::Submit) => choose(app, client, app.approval.list.selected()),
         Some(KeyAction::Choose(option)) => choose(app, client, option),
+        Some(KeyAction::Decide(decision)) => {
+            if let Some(option) = super::active_options(app)
+                .iter()
+                .position(|option| option.decision == decision)
+            {
+                choose(app, client, option);
+            }
+        }
         None => {}
     }
 }
@@ -46,9 +55,9 @@ pub fn key_action(key: &KeyEvent) -> Option<KeyAction> {
         KeyCode::PageUp => Some(KeyAction::ScrollUp),
         KeyCode::PageDown => Some(KeyAction::ScrollDown),
         KeyCode::Enter => Some(KeyAction::Submit),
-        KeyCode::Char('y') => Some(KeyAction::Choose(0)),
-        KeyCode::Char('n') | KeyCode::Esc => Some(KeyAction::Choose(OPTION_COUNT - 1)),
-        _ => crate::list_nav::digit(key, OPTION_COUNT).map(KeyAction::Choose),
+        KeyCode::Char('y') => Some(KeyAction::Decide(ApprovalDecisionType::Approve)),
+        KeyCode::Char('n') | KeyCode::Esc => Some(KeyAction::Decide(ApprovalDecisionType::Deny)),
+        _ => crate::list_nav::digit(key, MAX_DIGIT_OPTIONS).map(KeyAction::Choose),
     }
 }
 
@@ -77,7 +86,8 @@ fn scroll_detail(app: &mut App, down: bool, amount: usize) {
 }
 
 fn navigate(app: &mut App, down: bool) {
-    app.approval.list.step(down, OPTION_COUNT, true, |_| true);
+    let count = super::active_options(app).len();
+    app.approval.list.step(down, count, true, |_| true);
 }
 
 fn choose(app: &mut App, client: &Arc<Client>, option: usize) {
@@ -89,12 +99,11 @@ fn choose(app: &mut App, client: &Arc<Client>, option: usize) {
     {
         return;
     }
-    let decision = match option {
-        0 => ApprovalDecisionType::Approve,
-        1 => ApprovalDecisionType::ApproveForSession,
-        2 => ApprovalDecisionType::ApprovePermanently,
-        3 => ApprovalDecisionType::Deny,
-        _ => return,
+    let Some(decision) = super::active_options(app)
+        .get(option)
+        .map(|option| option.decision)
+    else {
+        return;
     };
     super::respond(app, client, decision);
     // Every deny is a rejection, whichever key sent it.

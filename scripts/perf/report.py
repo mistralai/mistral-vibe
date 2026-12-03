@@ -29,6 +29,7 @@ METRICS: list[tuple[str, str, str]] = [
     ("big_attach_ms", "big session attach", "ms"),
     ("big_click_model_ms", "big session click → model (attach incl.)", "ms"),
     ("footprint_per_held_mb", "memory per held session", "MB"),
+    ("kids_n_peak", "peak child processes", ""),
     ("disk_mb_min", "disk written", "MB/min"),
     ("fsyncs_min", "fsyncs", "/min"),
     ("quiet_cpu_pct", "quiet-phase CPU", "%"),

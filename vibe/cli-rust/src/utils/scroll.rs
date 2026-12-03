@@ -25,10 +25,16 @@ pub fn ease_scroll(current: u16, target: u16) -> u16 {
     }
 }
 
-/// While scrolled up, absorb the document's height change into the scroll-up
-/// offset so the viewport keeps showing the same lines as content streams in.
-pub fn absorb_growth(scroll: &mut u16, target: &mut u16, total: u16, last_total: u16) {
-    if *target == 0 {
+/// While scrolled up or `dragging`, absorb the document's height change into the
+/// scroll-up offset so the viewport keeps showing the same lines as content streams in.
+pub fn absorb_growth(
+    scroll: &mut u16,
+    target: &mut u16,
+    total: u16,
+    last_total: u16,
+    dragging: bool,
+) {
+    if *target == 0 && !dragging {
         return;
     }
     let delta = (total as i32 - last_total as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16;

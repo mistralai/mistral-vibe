@@ -1,7 +1,7 @@
 //! Attributed agent input shared by command and notification handling.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::{render_template, validate_template};
 use crate::core::error::CoreError;
@@ -167,11 +167,9 @@ pub(crate) fn render_agent_message(
                     continue_hint,
                 ),
                 AgentResultTermination::Completed { output, .. } => {
-                    format!("Status: completed\nOutput: {output}")
+                    format!("Status: completed\nOutput: {}", render_output(&output))
                 }
-                AgentResultTermination::Failed { error } => {
-                    format!("Status: failed\nError: {}", json!(error))
-                }
+                AgentResultTermination::Failed { error } => render_failed_result(&error),
                 AgentResultTermination::Cancelled { reason, output } => render_cancelled_result(
                     &sender_agent_path,
                     reason.as_deref(),
@@ -233,6 +231,44 @@ pub(crate) fn render_agent_message(
     Ok(content)
 }
 
+/// Output is the agent's last message as Session content blocks. A text block reads as its text, so
+/// the model does not quote JSON back to the user. Any other block, and output that is not a list
+/// of blocks, stays JSON, so nothing is dropped.
+/// shortcut: a non-text block reaches the model as JSON text, not as a content block; pass it as
+/// a block once Core turns Session content into model content.
+fn render_output(output: &Value) -> String {
+    match output {
+        Value::Array(blocks) if !blocks.is_empty() => blocks
+            .iter()
+            .map(render_output_block)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => output.to_string(),
+    }
+}
+
+fn render_output_block(block: &Value) -> String {
+    match (
+        block.get("type").and_then(Value::as_str),
+        block.get("text").and_then(Value::as_str),
+    ) {
+        (Some("text"), Some(text)) => text.to_owned(),
+        _ => block.to_string(),
+    }
+}
+
+/// The error's message reads as written; its code and details follow when set.
+fn render_failed_result(error: &AgentResultError) -> String {
+    let mut text = format!("Status: failed\nError: {}", error.message);
+    if let Some(code) = &error.code {
+        text.push_str(&format!("\nCode: {code}"));
+    }
+    if !error.details.is_null() {
+        text.push_str(&format!("\nDetails: {}", error.details));
+    }
+    text
+}
+
 /// A Turn stopped by its iteration or output limit did not finish; its output is the agent's last
 /// message, if it had text.
 fn render_stopped_result(
@@ -275,7 +311,7 @@ fn push_partial_output_and_continue_hint(
         _ => true,
     };
     if has_output {
-        text.push_str(&format!("\nPartial output: {output}"));
+        text.push_str(&format!("\nPartial output: {}", render_output(output)));
     }
     if !continue_hint {
         return;

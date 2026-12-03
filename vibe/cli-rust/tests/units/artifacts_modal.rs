@@ -107,8 +107,19 @@ async fn a_narrow_box_shrinks_the_title_and_keeps_the_state() {
     let mut app = open_with(vec![pr(1234567, 10, json!({})), pr(2, 11, json!({}))]);
     let lines = rows(&render(32, 30, |f| app.draw(f)));
     let y = row_of(&lines, "● #1234567");
-    assert!(lines[y].contains("Title 1…"), "{:?}", lines[y]);
+    assert!(lines[y].contains("Title 123…"), "{:?}", lines[y]);
     assert!(lines[y].contains("open"), "{:?}", lines[y]);
+    assert!(lines[y].ends_with('│'), "{:?}", lines[y]);
+}
+
+#[tokio::test]
+async fn a_narrow_box_shortens_a_long_status_after_the_title() {
+    let blocked = json!({ "state": "open", "prStatus": "action_needed", "prStatusReason": "changes_requested" });
+    let mut app = open_with(vec![pr(1234567, 10, blocked)]);
+    let lines = rows(&render(32, 30, |f| app.draw(f)));
+    let y = row_of(&lines, "● #1234567");
+    assert!(!lines[y].contains("Title"), "{:?}", lines[y]);
+    assert!(lines[y].contains("open · ✗ chan…"), "{:?}", lines[y]);
     assert!(lines[y].ends_with('│'), "{:?}", lines[y]);
 }
 
@@ -166,12 +177,12 @@ async fn ctrl_c_closes_the_modal_over_a_viewed_subagent_without_arming_quit() {
 }
 
 #[tokio::test]
-async fn the_dot_and_state_take_the_lifecycle_color() {
+async fn the_dot_and_state_take_the_lifecycle_color_and_a_needed_action_is_red() {
     let mut app = open_with(vec![
         pr(
             1,
             10,
-            json!({ "state": "open", "prStatus": "action_needed" }),
+            json!({ "state": "open", "prStatus": "action_needed", "prStatusReason": "checks_failing" }),
         ),
         pr(2, 11, json!({ "state": "draft" })),
         pr(3, 12, json!({ "state": "merged" })),
@@ -180,19 +191,21 @@ async fn the_dot_and_state_take_the_lifecycle_color() {
     press(&mut app, KeyCode::Down);
     let buffer = render(100, 30, |f| app.draw(f));
     let lines = rows(&buffer);
+    let cell = |y: usize, text: &str| {
+        let x = lines[y][..lines[y].find(text).expect(text)].chars().count();
+        buffer[(x as u16, y as u16)].fg
+    };
     for (label, word, color) in [
         ("#1", "open", theme::text_success()),
         ("#2", "draft", theme::muted()),
         ("#4", "closed", theme::text_error()),
     ] {
         let y = row_of(&lines, &format!("● {label}  "));
-        let line = &lines[y];
-        let dot = line.chars().position(|c| c == '●').expect("dot");
-        let state = line[..line.find(word).expect("state")].chars().count();
-        for x in [dot, state] {
-            assert_eq!(buffer[(x as u16, y as u16)].fg, color, "{label}");
-        }
+        assert_eq!(cell(y, "●"), color, "{label}");
+        assert_eq!(cell(y, word), color, "{label}");
     }
+    let y = row_of(&lines, "● #1  ");
+    assert_eq!(cell(y, "✗ CI failing"), theme::text_error());
 }
 
 #[tokio::test]
@@ -242,19 +255,44 @@ async fn the_same_session_reads_nothing_again() {
 }
 
 #[test]
-fn each_state_has_its_word_and_color() {
+fn each_row_shows_its_status_after_the_lifecycle_color() {
     let cases = [
-        ("open", "open", theme::text_success()),
-        ("draft", "draft", theme::muted()),
-        ("merged", "merged", theme::merged()),
-        ("closed", "closed", theme::text_error()),
+        (json!({ "state": "open" }), "open", theme::text_success()),
+        (
+            json!({ "state": "open", "prStatus": "mergeable" }),
+            "open · mergeable",
+            theme::text_success(),
+        ),
+        (
+            json!({ "state": "open", "prStatus": "action_needed", "prStatusReason": "checks_failing" }),
+            "open · ✗ CI failing",
+            theme::text_success(),
+        ),
+        (
+            json!({ "state": "open", "prStatus": "waiting", "prStatusReason": "checks_pending" }),
+            "open · CI running",
+            theme::text_success(),
+        ),
+        (
+            json!({ "state": "open", "isInMergeQueue": true }),
+            "queued",
+            theme::text_warning(),
+        ),
+        (
+            json!({ "state": "reopened", "prStatus": "action_needed" }),
+            "open · ✗ action needed",
+            theme::text_success(),
+        ),
+        (json!({ "state": "draft" }), "draft", theme::muted()),
+        (json!({ "state": "merged" }), "merged", theme::merged()),
+        (json!({ "state": "closed" }), "closed", theme::text_error()),
     ];
-    for (wire, word, color) in cases {
-        let state = pr_row::state(&pr(1, 10, json!({ "state": wire })));
+    for (details, status, color) in cases {
+        let pr = pr(1, 10, details.clone());
         assert_eq!(
-            (pr_row::word(state), pr_row::color(state)),
-            (word, color),
-            "{wire}"
+            (pr_row::status(&pr), pr_row::color(&pr)),
+            (status.to_owned(), color),
+            "{details}"
         );
     }
 }

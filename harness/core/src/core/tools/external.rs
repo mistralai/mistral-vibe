@@ -145,9 +145,15 @@ impl RuntimeBuiltinToolName {
     }
 
     /// Rules the tool's JSON Schema cannot state, checked once it passed.
-    pub(crate) fn check_domain(self, arguments: &Value) -> Result<(), String> {
+    pub(crate) fn check_domain(
+        self,
+        arguments: &Value,
+        agent_types: &[String],
+    ) -> Result<(), String> {
         match self {
-            Self::SubagentSpawn => crate::core::features::subagents::check_spawn_domain(arguments),
+            Self::SubagentSpawn => {
+                crate::core::features::subagents::check_spawn_domain(arguments, agent_types)
+            }
             _ => Ok(()),
         }
     }

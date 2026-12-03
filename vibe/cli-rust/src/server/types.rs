@@ -174,9 +174,6 @@ pub mod method {
     pub const SKILLS_SET_ENABLED: &str = "skills/setEnabled";
     /// Delete the folder of a local skill `skills/installed` lists.
     pub const SKILLS_DELETE_LOCAL: &str = "skills/deleteLocal";
-    /// Install or uninstall an `install_required` agent such as `lean`.
-    pub const AGENTS_INSTALL: &str = "agents/install";
-    pub const AGENTS_UNINSTALL: &str = "agents/uninstall";
     /// Client -> server: the semantic answer to a `callback/call` request.
     pub const CALLBACK_RESULT: &str = "callback/result";
     /// Ask the server-owned feedback resource whether the prompt is eligible.
@@ -413,6 +410,8 @@ pub struct ClientCapabilities {
     pub callback_kinds: Vec<String>,
     pub client_tools: Vec<String>,
     pub disabled_notifications: Vec<String>,
+    #[serde(skip_serializing_if = "skip_default_bool")]
+    pub child_session_events: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -685,6 +684,8 @@ pub struct PublicSessionState {
     /// The session's background processes.
     #[serde(default, deserialize_with = "crate::utils::json::lenient")]
     pub background_processes: Vec<crate::server::PublicBackgroundProcess>,
+    #[serde(default)]
+    pub active_callbacks: Option<Vec<Value>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]

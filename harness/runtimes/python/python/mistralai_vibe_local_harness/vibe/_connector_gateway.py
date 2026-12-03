@@ -7,14 +7,19 @@ from collections.abc import Awaitable, Callable, Mapping
 from http import HTTPStatus
 import logging
 import time
+from typing import TYPE_CHECKING
 from urllib.parse import quote
 
 from opentelemetry import trace
+
+if TYPE_CHECKING:
+    from mistralai_vibe_local_harness.vibe._http_pool import HttpTransportPool
 
 from mistralai_vibe_local_harness.vibe._connector_models import (
     ConnectorNormalizedResult,
     ConnectorRuntimeFailure,
     JsonObject,
+    connector_authorization_required,
 )
 from mistralai_vibe_local_harness.vibe._mcp_models import (
     MCPAuthorizationRef,
@@ -34,6 +39,13 @@ _tracer = trace.get_tracer(__name__)
 
 
 class ConnectorGatewayClient:
+    """Calls connector tools through the gateway.
+
+    ``headers_resolver`` supplies the request headers for each call. It may
+    raise ``ConnectorRuntimeFailure`` to choose the call's failure; any other
+    exception fails the call as ``connector_authorization_required``.
+    """
+
     def __init__(
         self,
         *,
@@ -45,6 +57,7 @@ class ConnectorGatewayClient:
         tool_timeout_s: float = 300.0,
         headers_resolver: Callable[[str], Awaitable[Mapping[str, str]]] | None = None,
         user_agent: str | None = None,
+        http_transport_pool: HttpTransportPool | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
@@ -53,6 +66,7 @@ class ConnectorGatewayClient:
             enable_system_trust_store=enable_system_trust_store,
             client_certificate=client_certificate,
             user_agent=user_agent,
+            http_transport_pool=http_transport_pool,
         )
         self._startup_timeout_s = startup_timeout_s
         self._tool_timeout_s = tool_timeout_s
@@ -159,11 +173,12 @@ class ConnectorGatewayClient:
         if self._headers_resolver is not None:
             try:
                 headers = await self._headers_resolver(str(server.url))
+            except ConnectorRuntimeFailure:
+                # The resolver chose the failure, for example a retryable one
+                # while its credential is briefly out of reach.
+                raise
             except Exception:
-                raise ConnectorRuntimeFailure(
-                    "connector_authorization_required",
-                    "Connector authorization is required",
-                ) from None
+                raise connector_authorization_required() from None
         authorization = MCPAuthorizationSnapshot(
             headers=headers,
             connection_revision="connector-gateway/v1",
@@ -188,16 +203,10 @@ class ConnectorGatewayClient:
         except asyncio.CancelledError:
             raise
         except MCPAuthorizationRejected as exc:
-            raise ConnectorRuntimeFailure(
-                "connector_authorization_required",
-                "Connector authorization is required",
-            ) from exc
+            raise connector_authorization_required() from exc
         except MCPHTTPStatusFailure as exc:
             if exc.status_code == HTTPStatus.FORBIDDEN:
-                raise ConnectorRuntimeFailure(
-                    "connector_authorization_required",
-                    "Connector authorization is required",
-                ) from exc
+                raise connector_authorization_required() from exc
             if exc.status_code == HTTPStatus.NOT_FOUND:
                 raise ConnectorRuntimeFailure(
                     "connector_not_found", "Connector gateway route was not found"

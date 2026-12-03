@@ -277,3 +277,52 @@ def test_failed_effect_display_falls_back_to_the_error_text() -> None:
 
     assert isinstance(state, FailedEffectState)
     assert state.display.message == "grep failed: no such file"
+
+
+def test_user_question_projection_tolerates_unknown_fields() -> None:
+    from vibe.app_server.models import UserQuestionEffectDetail
+
+    detail = project_effect_detail(
+        "ask_user_question",
+        {
+            "questions": [
+                {
+                    "question": "Ship it?",
+                    "context": "All checks passed.",
+                    "options": [{"label": "Yes", "recommended": True}, {"label": "No"}],
+                }
+            ],
+            "futureRequestField": True,
+        },
+        ToolCallPresentation(
+            kind=ToolEffectKind.USER_QUESTION,
+            display=EffectCallDisplay(
+                summary="Asking: Ship it?", status_text="Waiting for user input"
+            ),
+        ),
+    )
+
+    assert isinstance(detail, UserQuestionEffectDetail)
+    assert detail.input is not None
+    assert detail.input.questions[0].question == "Ship it?"
+
+    output = project_effect_output_value(
+        ToolEffectKind.USER_QUESTION,
+        {
+            "answers": [
+                {
+                    "question": "Ship it?",
+                    "answer": "Yes",
+                    "isOther": False,
+                    "futureAnswerField": "extra",
+                }
+            ],
+            "cancelled": False,
+            "futureResultField": True,
+        },
+    )
+
+    assert output == {
+        "answers": [{"question": "Ship it?", "answer": "Yes", "isOther": False}],
+        "cancelled": False,
+    }

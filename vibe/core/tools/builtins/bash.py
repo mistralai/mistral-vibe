@@ -264,7 +264,9 @@ def _collect_outside_paths(
     accepts backslash-separated Windows paths.
     """
     workspace = workspace or ambient_workspace()
-    resolved_cwd = workspace.cwd
+    # A relative operand is read from every directory an earlier ``cd`` may
+    # have moved to, as the Git guardrail does, not only from the workdir.
+    possible_cwds = {workspace.cwd}
 
     def is_within_workdir(path: str) -> bool:
         return is_path_within_workdir(path, workspace=workspace)
@@ -275,28 +277,42 @@ def _collect_outside_paths(
         command = Path(tokens[0]).name if tokens else None
         if not command:
             continue
+        cwds = tuple(possible_cwds)
+        moves = _is_working_directory_command(command)
+        # A bare name is a path when it is a cd's operand, or once a cd may
+        # have left the workdir: there it names something outside.
+        bare_is_path = moves or any(cwd != workspace.cwd for cwd in cwds)
         for token in path_candidates(
             tokens,
-            inspect_positional_paths=command in _PATH_COMMANDS,
+            inspect_positional_paths=command in _PATH_COMMANDS or moves,
             grep_pattern_may_be_omitted=grep_pattern_may_be_omitted,
         ):
             # Only consider tokens that look like paths
             if not (
-                token.startswith("/")
+                bare_is_path
+                or token.startswith("/")
                 or token.startswith("~")
                 or token.startswith(".")
                 or "/" in token
                 or "\\" in token
-                or names_a_link(token, resolved_cwd)
+                or any(names_a_link(token, cwd) for cwd in cwds)
             ):
                 continue
             path_token = normalize_windows_path(token)
-            if is_within_workdir(path_token) or is_stream_device_path(path_token):
+            if is_stream_device_path(path_token):
                 continue
-            if is_scratchpad_path(path_token, scratchpad_dir=scratchpad_dir):
-                continue
-            resolved = resolve_tool_path(path_token, resolved_cwd)
-            paths.setdefault(str(resolved), path_token)
+            for cwd in cwds:
+                resolved = resolve_tool_path(path_token, cwd)
+                # From the workdir, the token is checked as the shell runs it.
+                probe = path_token if cwd == workspace.cwd else str(resolved)
+                if is_within_workdir(probe) or is_scratchpad_path(
+                    probe, scratchpad_dir=scratchpad_dir
+                ):
+                    continue
+                paths.setdefault(str(resolved), path_token)
+        # A cd may fail, or run in a pipeline's subshell: its target only
+        # joins the places the shell may stand.
+        _update_guardrail_cwds(tokens, possible_cwds)
     return paths
 
 
@@ -951,6 +967,7 @@ class Bash(BaseTool[BashArgs, CapturedShellResult, BashToolConfig, BaseToolState
         label: str,
         *,
         literal: bool = False,
+        secret: bool = False,
     ) -> RequiredPermission:
         return RequiredPermission(
             scope=PermissionScope.COMMAND_PATTERN,
@@ -958,6 +975,7 @@ class Bash(BaseTool[BashArgs, CapturedShellResult, BashToolConfig, BaseToolState
             session_pattern=session_pattern,
             label=label,
             literal=literal,
+            secret=secret,
         )
 
     @staticmethod
@@ -1201,6 +1219,7 @@ class Bash(BaseTool[BashArgs, CapturedShellResult, BashToolConfig, BaseToolState
                         else analysis.approval_label
                     ),
                     literal=True,
+                    secret=sensitive_files.requires_exact_command,
                 )
             )
         if not required:

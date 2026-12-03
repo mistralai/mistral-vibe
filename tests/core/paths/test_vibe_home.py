@@ -52,14 +52,21 @@ class TestRestrictVibeHomePermissions:
     def test_failure_never_raises(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        _patched_home(tmp_path, monkeypatch, "failing-home")
+        home = _patched_home(tmp_path, monkeypatch, "failing-home")
+        home.mkdir()
+        home.chmod(0o755)
+        called = False
 
         def failing_chmod(path: object, mode: int) -> None:
+            nonlocal called
+            called = True
             raise OSError("permission denied")
 
-        monkeypatch.setattr("vibe.core.paths._vibe_home.os.chmod", failing_chmod)
+        monkeypatch.setattr(os, "chmod", failing_chmod)
 
         restrict_vibe_home_permissions()
+
+        assert called
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")

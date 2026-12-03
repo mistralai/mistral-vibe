@@ -4,20 +4,18 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 import errno
-import functools
 import time
 from typing import TYPE_CHECKING, Final
 import urllib.parse
 
 import anyio.to_thread
 import httpx2
-import keyring
-import keyring.backends.fail
 import keyring.errors
 from pydantic import AnyUrl, BaseModel, ConfigDict, ValidationError
 
 from vibe import __version__
 from vibe.core.config import MCPHttp, MCPOAuth, MCPStreamableHttp
+from vibe.core.paths import MCP_OAUTH_TOKENS_FILE
 from vibe.core.utils.exceptions import first_of_type
 from vibe.observability.logging import logger
 from vibe.utils.http import VibeAsyncHTTPClient, build_ssl_context
@@ -26,6 +24,15 @@ from vibe.utils.keyring import (
     forget_api_key_in_keyring_cache,
     get_api_key_from_keyring,
     set_api_key_in_keyring,
+)
+from vibe.utils.token_store import (
+    LocalTokenStore,
+    TokenStoreError,
+    TokenStoreKind,
+    UnsupportedTokenStoreVersionError,
+    configured_token_store,
+    has_keyring_backend,
+    resolve_token_store,
 )
 
 # The MCP SDK is imported where used: its package import loads ~230 modules.
@@ -170,29 +177,160 @@ class MCPOAuthCredentialRestoreFailed(MCPOAuthError):
         )
 
 
+class _MCPOAuthStorageError(MCPOAuthError):
+    """Internal storage failure mapped at public MCP OAuth boundaries."""
+
+
+_MCP_LOCAL_STORE = LocalTokenStore(
+    "mcp_oauth", lambda: MCP_OAUTH_TOKENS_FILE.path, recover_on_corrupt=True
+)
+
+
+def _ensure_mcp_store_available(alias: str) -> None:
+    try:
+        configured = configured_token_store()
+    except TokenStoreError as exc:
+        raise _MCPOAuthStorageError(str(exc)) from exc
+    if configured is TokenStoreKind.KEYRING and not has_keyring_backend():
+        raise MCPOAuthHeadlessError(server_alias=alias)
+
+
 def _kr_username(alias: str, kind: str) -> str:
     return f"{_USERNAME_PREFIX}:{alias}:{kind}"
 
 
+def _store_get(username: str) -> str | None:
+    try:
+        kind, is_fallback = resolve_token_store()
+        if kind is TokenStoreKind.KEYRING:
+            # OAuth material has only ever been filed under the current service name, so
+            # the legacy fallback can only ever miss -- and on macOS each service tried
+            # is its own `security` subprocess, ~17ms, on the session startup path.
+            return get_api_key_from_keyring(username, search_legacy_services=False)
+        return _MCP_LOCAL_STORE.get(kind, username, warn_fallback=is_fallback)
+    except TokenStoreError as exc:
+        raise _MCPOAuthStorageError(str(exc)) from exc
+
+
+def _store_set(username: str, value: str) -> None:
+    try:
+        kind, is_fallback = resolve_token_store()
+        if kind is TokenStoreKind.KEYRING:
+            set_api_key_in_keyring(username, value)
+            return
+        _MCP_LOCAL_STORE.set(kind, username, value, warn_fallback=is_fallback)
+    except TokenStoreError as exc:
+        raise _MCPOAuthStorageError(str(exc)) from exc
+
+
+def _delete_leftover_file(username: str) -> None:
+    try:
+        _MCP_LOCAL_STORE.file.delete(username)
+    except UnsupportedTokenStoreVersionError:
+        logger.warning(
+            "Leaving newer-version MCP OAuth token store file %s untouched during cleanup",
+            _MCP_LOCAL_STORE.file.path,
+        )
+    except TokenStoreError:
+        logger.warning(
+            "Could not clear leftover MCP OAuth token store file %s during cleanup",
+            _MCP_LOCAL_STORE.file.path,
+        )
+
+
+def _delete_leftover_keyring(username: str) -> None:
+    if not has_keyring_backend():
+        return
+    try:
+        if get_api_key_from_keyring(username, search_legacy_services=False) is None:
+            return
+        delete_api_key_from_keyring(username)
+    except keyring.errors.PasswordDeleteError:
+        pass
+    except keyring.errors.KeyringError:
+        logger.warning(
+            "Could not clear leftover MCP OAuth keyring entry %s during cleanup",
+            username,
+        )
+
+
+def _store_delete(username: str) -> None:
+    try:
+        kind, _is_fallback = resolve_token_store()
+        if kind is TokenStoreKind.KEYRING:
+            try:
+                delete_api_key_from_keyring(username)
+            except keyring.errors.PasswordDeleteError:
+                pass
+            # Clear any leftover file entry written by a prior headless/SSH or
+            # forced-file session so stale tokens cannot resurface.
+            _delete_leftover_file(username)
+            return
+        _MCP_LOCAL_STORE.delete(kind, username)
+        if kind is TokenStoreKind.MEMORY:
+            _delete_leftover_file(username)
+        # Clear any leftover OS keyring entry from an earlier auto-mode session
+        # when cleaning up under forced file/memory storage.
+        _delete_leftover_keyring(username)
+    except TokenStoreError as exc:
+        raise _MCPOAuthStorageError(str(exc)) from exc
+
+
+def _store_get_fallback_file(username: str) -> str | None:
+    try:
+        kind, _is_fallback = resolve_token_store()
+    except TokenStoreError as exc:
+        raise _MCPOAuthStorageError(str(exc)) from exc
+    if kind is TokenStoreKind.FILE:
+        return None
+    try:
+        return _MCP_LOCAL_STORE.file.get(username)
+    except TokenStoreError:
+        logger.warning(
+            "Could not read leftover MCP OAuth token store file %s during snapshot",
+            _MCP_LOCAL_STORE.file.path,
+        )
+        return None
+
+
+def _store_set_fallback_file(username: str, value: str) -> None:
+    try:
+        _MCP_LOCAL_STORE.file.set(username, value)
+    except TokenStoreError as exc:
+        raise _MCPOAuthStorageError(str(exc)) from exc
+
+
+def _store_get_leftover_keyring(username: str) -> str | None:
+    try:
+        kind, _is_fallback = resolve_token_store()
+    except TokenStoreError as exc:
+        raise _MCPOAuthStorageError(str(exc)) from exc
+    if kind is TokenStoreKind.KEYRING or not has_keyring_backend():
+        return None
+    try:
+        return get_api_key_from_keyring(username, search_legacy_services=False)
+    except keyring.errors.KeyringError:
+        logger.warning(
+            "Could not read leftover MCP OAuth keyring entry %s during snapshot",
+            username,
+        )
+        return None
+
+
+def _store_set_leftover_keyring(username: str, value: str) -> None:
+    set_api_key_in_keyring(username, value)
+
+
 async def _kr_get(username: str) -> str | None:
-    # OAuth material has only ever been filed under the current service name, so
-    # the legacy fallback can only ever miss -- and on macOS each service tried
-    # is its own `security` subprocess, ~17ms, on the session startup path.
-    return await anyio.to_thread.run_sync(
-        functools.partial(get_api_key_from_keyring, search_legacy_services=False),
-        username,
-    )
+    return await anyio.to_thread.run_sync(_store_get, username)
 
 
 async def _kr_set(username: str, value: str) -> None:
-    await anyio.to_thread.run_sync(set_api_key_in_keyring, username, value)
+    await anyio.to_thread.run_sync(_store_set, username, value)
 
 
 async def _kr_delete(username: str) -> None:
-    try:
-        await anyio.to_thread.run_sync(delete_api_key_from_keyring, username)
-    except keyring.errors.PasswordDeleteError:
-        pass
+    await anyio.to_thread.run_sync(_store_delete, username)
 
 
 async def _kr_load[M: BaseModel](username: str, model: type[M]) -> M | None:
@@ -283,12 +421,7 @@ class KeyringTokenStorage:
         fresh_reads: bool = False,
         can_register: bool = True,
     ) -> None:
-        try:
-            backend = keyring.get_keyring()
-        except (ImportError, keyring.errors.KeyringError) as exc:
-            raise MCPOAuthHeadlessError(server_alias=alias) from exc
-        if isinstance(backend, keyring.backends.fail.Keyring):
-            raise MCPOAuthHeadlessError(server_alias=alias)
+        _ensure_mcp_store_available(alias)
         self._alias = alias
         self._fallback_client_info = fallback_client_info
         # Another Vibe process may have rotated what this process's keyring cache holds.
@@ -354,6 +487,12 @@ class OAuthCredentialBackup:
     tokens: str | None = field(repr=False)
     client_info: str | None = field(repr=False)
     fingerprint: str | None = field(repr=False)
+    fallback_tokens: str | None = field(default=None, repr=False)
+    fallback_client_info: str | None = field(default=None, repr=False)
+    fallback_fingerprint: str | None = field(default=None, repr=False)
+    keyring_tokens: str | None = field(default=None, repr=False)
+    keyring_client_info: str | None = field(default=None, repr=False)
+    keyring_fingerprint: str | None = field(default=None, repr=False)
 
 
 async def snapshot_oauth_credentials(alias: str) -> OAuthCredentialBackup:
@@ -369,8 +508,26 @@ async def snapshot_oauth_credentials(alias: str) -> OAuthCredentialBackup:
             tokens=await _kr_get(_kr_username(alias, "tokens")),
             client_info=await _kr_get(_kr_username(alias, "client_info")),
             fingerprint=await _kr_get(_kr_username(alias, "fingerprint")),
+            fallback_tokens=await anyio.to_thread.run_sync(
+                _store_get_fallback_file, _kr_username(alias, "tokens")
+            ),
+            fallback_client_info=await anyio.to_thread.run_sync(
+                _store_get_fallback_file, _kr_username(alias, "client_info")
+            ),
+            fallback_fingerprint=await anyio.to_thread.run_sync(
+                _store_get_fallback_file, _kr_username(alias, "fingerprint")
+            ),
+            keyring_tokens=await anyio.to_thread.run_sync(
+                _store_get_leftover_keyring, _kr_username(alias, "tokens")
+            ),
+            keyring_client_info=await anyio.to_thread.run_sync(
+                _store_get_leftover_keyring, _kr_username(alias, "client_info")
+            ),
+            keyring_fingerprint=await anyio.to_thread.run_sync(
+                _store_get_leftover_keyring, _kr_username(alias, "fingerprint")
+            ),
         )
-    except keyring.errors.KeyringError as exc:
+    except (keyring.errors.KeyringError, _MCPOAuthStorageError) as exc:
         raise MCPOAuthCredentialCleanupFailed(
             server_alias=alias, reason=f"could not snapshot credentials: {exc}"
         ) from exc
@@ -390,7 +547,25 @@ async def restore_oauth_credentials(alias: str, backup: OAuthCredentialBackup) -
                 await _kr_delete(username)
             else:
                 await _kr_set(username, value)
-    except keyring.errors.KeyringError as exc:
+        for kind, value in (
+            ("tokens", backup.fallback_tokens),
+            ("client_info", backup.fallback_client_info),
+            ("fingerprint", backup.fallback_fingerprint),
+        ):
+            if value is not None:
+                await anyio.to_thread.run_sync(
+                    _store_set_fallback_file, _kr_username(alias, kind), value
+                )
+        for kind, value in (
+            ("tokens", backup.keyring_tokens),
+            ("client_info", backup.keyring_client_info),
+            ("fingerprint", backup.keyring_fingerprint),
+        ):
+            if value is not None:
+                await anyio.to_thread.run_sync(
+                    _store_set_leftover_keyring, _kr_username(alias, kind), value
+                )
+    except (keyring.errors.KeyringError, _MCPOAuthStorageError) as exc:
         raise MCPOAuthCredentialRestoreFailed(
             server_alias=alias, reason=str(exc)
         ) from exc
@@ -406,12 +581,12 @@ async def delete_oauth_credentials(alias: str) -> None:
         # No usable keyring backend means nothing was ever stored, so there is
         # nothing to delete. Deleting is a no-op rather than a failure.
         return
-    except MCPOAuthError:
-        raise
-    except keyring.errors.KeyringError as exc:
+    except (keyring.errors.KeyringError, _MCPOAuthStorageError) as exc:
         raise MCPOAuthCredentialCleanupFailed(
             server_alias=alias, reason=str(exc)
         ) from exc
+    except MCPOAuthError:
+        raise
 
 
 _LOGO_SVG: Final = (
@@ -724,15 +899,25 @@ async def perform_oauth_login(
         raise MCPOAuthLoginFailed(
             server_alias=server.name, reason=f"Transient error: {exc.reason}"
         ) from exc
-    except (OAuthTokenError, OAuthFlowError, httpx2.HTTPError, OSError) as exc:
+    except (
+        OAuthTokenError,
+        OAuthFlowError,
+        _MCPOAuthStorageError,
+        keyring.errors.KeyringError,
+        httpx2.HTTPError,
+        OSError,
+    ) as exc:
         raise MCPOAuthLoginFailed(server_alias=server.name, reason=str(exc)) from exc
     # A probe the server never challenges leaves no token, so fail loudly rather than save a false-success fingerprint.
-    if await KeyringTokenStorage(alias=server.name).get_tokens() is None:
-        raise MCPOAuthLoginFailed(
-            server_alias=server.name,
-            reason="the server never issued an OAuth challenge, so no token was obtained",
-        )
-    await Fingerprint.compute(server).save(server.name)
+    try:
+        if await KeyringTokenStorage(alias=server.name).get_tokens() is None:
+            raise MCPOAuthLoginFailed(
+                server_alias=server.name,
+                reason="the server never issued an OAuth challenge, so no token was obtained",
+            )
+        await Fingerprint.compute(server).save(server.name)
+    except (_MCPOAuthStorageError, keyring.errors.KeyringError) as exc:
+        raise MCPOAuthLoginFailed(server_alias=server.name, reason=str(exc)) from exc
 
 
 async def _attempt_oauth_login(

@@ -1,9 +1,9 @@
-//! The startup terminal query: the palette, mouse pixel-report support, and XTVERSION, in one round trip that DA1 bounds.
+//! The startup terminal query: mouse pixel-report support and XTVERSION, in one round trip that DA1 bounds.
 
 /// Device Attributes (DA1), which every terminal answers, so its reply ends the read.
-const DA1: &[u8] = b"\x1b[c";
+pub const DA1: &[u8] = b"\x1b[c";
 
-/// Ask the terminal once, then hand its reply to the palette and to mouse pixel reports; it always runs since DA1 bounds it and a later theme switch may need the palette.
+/// Ask the terminal once, then hand its reply to mouse pixel reports; it always runs since DA1 bounds it.
 pub fn run() {
     #[cfg(unix)]
     {
@@ -15,7 +15,6 @@ pub fn run() {
         let Some(response) = response else {
             return;
         };
-        crate::terminal_colors::record(&response);
         crate::mouse::pixels::record(&response);
     }
 }
@@ -35,7 +34,7 @@ pub fn drain(await_reply: bool) {
     }
 }
 
-/// The terminal's reply to the palette and pixel-report queries, read until DA1.
+/// The terminal's reply to the pixel-report and XTVERSION queries, read until DA1.
 #[cfg(unix)]
 pub fn query(tty: &mut std::fs::File) -> Option<Vec<u8>> {
     crate::tty_query::query(tty, &request(), is_answered)
@@ -44,7 +43,6 @@ pub fn query(tty: &mut std::fs::File) -> Option<Vec<u8>> {
 /// The bytes the probe sends.
 pub fn request() -> Vec<u8> {
     [
-        crate::terminal_colors::QUERY,
         crate::mouse::pixels::QUERY,
         crate::terminal_capabilities::QUERY,
         DA1,

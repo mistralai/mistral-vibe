@@ -46,7 +46,9 @@ class LaunchContext(BaseModel):
 # ``smart_approve`` marks the smart-approve tool-gate risk classifier's own
 # completion; ``title_generation`` and ``worktree_title`` mark background naming
 # completions; ``follow_up`` marks the composer's next-prompt suggestion, the
-# same label the cloud suggestion uses so the data marts count both together.
+# same label the cloud suggestion uses so the data marts count both together;
+# ``model_probe`` marks fast-model availability probes sent at session open or
+# before prompt suggestions.
 # All are utility calls that never answer a user prompt, so request-volume
 # metrics can exclude them from model-turn counting.
 TelemetryCallType = Literal[
@@ -56,6 +58,7 @@ TelemetryCallType = Literal[
     "title_generation",
     "worktree_title",
     "follow_up",
+    "model_probe",
 ]
 
 

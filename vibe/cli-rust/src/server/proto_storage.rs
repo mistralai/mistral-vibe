@@ -107,6 +107,10 @@ pub struct StorageSession {
     pub delete_bytes_at_least: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct StorageWorktree {
@@ -118,6 +122,8 @@ pub struct StorageWorktree {
     pub bytes: Option<u64>,
     #[serde(deserialize_with = "lenient")]
     pub session_ids: Vec<String>,
+    #[serde(default = "default_true")]
+    pub managed: bool,
     pub is_copy_on_write: bool,
 }
 
@@ -133,12 +139,16 @@ pub struct StorageSuggestion {
     pub reclaimable_at_least: bool,
 }
 
-/// Unclaimed managed worktrees (sized in `StorageSnapshot::worktrees`) and unknown folders of the worktree buckets.
+/// Unclaimed worktrees (sized in `StorageSnapshot::worktrees`) and unknown folders of the worktree buckets.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct StorageLeftoverCleanup {
     #[serde(deserialize_with = "lenient")]
     pub worktree_ids: Vec<String>,
+    #[serde(deserialize_with = "lenient")]
+    pub unverified_worktree_ids: Vec<String>,
+    #[serde(deserialize_with = "lenient")]
+    pub broken_worktree_ids: Vec<String>,
     #[serde(deserialize_with = "lenient")]
     pub unknown_folders: Vec<StorageLeftoverFolder>,
     pub reclaimable_bytes: u64,
@@ -160,6 +170,8 @@ pub struct StorageLeftoverFolder {
 #[serde(rename_all = "camelCase")]
 pub struct StorageLeftoversCleanParams {
     pub worktree_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub broken_worktree_ids: Vec<String>,
     pub folder_ids: Vec<String>,
 }
 

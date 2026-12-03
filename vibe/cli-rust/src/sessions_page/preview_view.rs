@@ -131,7 +131,7 @@ fn with_shown(app: &mut App, change: impl FnOnce(&Transcript, &mut View, bool) -
     if app.session.session_id.as_deref() == Some(id.as_str()) {
         let changed = change(&app.view.transcript, &mut preview.view, details);
         if changed {
-            preview.current.invalidate_layouts();
+            preview.current.invalidate_layout();
         }
         return changed;
     }
@@ -143,7 +143,7 @@ fn with_shown(app: &mut App, change: impl FnOnce(&Transcript, &mut View, bool) -
     };
     let changed = change(transcript, &mut preview.view, details);
     if changed {
-        cached.cache.invalidate_layouts();
+        cached.cache.invalidate_layout();
     }
     changed
 }

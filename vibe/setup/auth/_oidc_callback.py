@@ -13,6 +13,32 @@ from vibe.setup.auth._oidc_config import OidcError
 
 _MAX_CONNECTIONS = 8
 
+# RFC 6749 §4.1.2.1 authorization error codes other than access_denied.
+_PROVIDER_ERROR_CODES = frozenset({
+    "invalid_request",
+    "unauthorized_client",
+    "unsupported_response_type",
+    "invalid_scope",
+    "server_error",
+    "temporarily_unavailable",
+})
+
+
+def _callback_error(errors: list[str]) -> tuple[OidcError, CallbackPage]:
+    if errors == ["access_denied"]:
+        return (
+            OidcError("OIDC authorization was declined", reason="access_denied"),
+            CallbackPage.CANCELLED,
+        )
+    if len(errors) == 1 and errors[0] in _PROVIDER_ERROR_CODES:
+        return (
+            OidcError(f"OIDC sign-in failed ({errors[0]})", reason="provider_error"),
+            CallbackPage.FAILED,
+        )
+    return OidcError(
+        "OIDC sign-in failed", reason="provider_error"
+    ), CallbackPage.FAILED
+
 
 class OidcCallback:
     """Bounded loopback callback; unrelated requests cannot complete login."""
@@ -76,15 +102,9 @@ class OidcCallback:
                 and not self.result.done()
             ):
                 if "error" in query:
-                    cancelled = query["error"] == ["access_denied"]
-                    self.result.set_exception(
-                        OidcError(
-                            "OIDC authorization was declined",
-                            reason="access_denied" if cancelled else "provider_error",
-                        )
-                    )
+                    error, page = _callback_error(query["error"])
+                    self.result.set_exception(error)
                     status = "200 OK"
-                    page = CallbackPage.CANCELLED if cancelled else CallbackPage.FAILED
                 elif len(query.get("code", [])) == 1:
                     self.result.set_result(f"{self.redirect_uri}?{parsed.query}")
                     status, page = "200 OK", CallbackPage.COMPLETE

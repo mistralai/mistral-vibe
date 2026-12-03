@@ -39,7 +39,7 @@ def _rules(
         return profile_answer
 
     return ResolverApprovalRules(
-        resolver,
+        lambda: resolver,
         profile_resolver=lambda name: profile_resolver if name == "reviewer" else None,
         builtin_modes=lambda: {"file_system.bash": "ask"},
         provided_modes=lambda: {"client": "allow"},
@@ -127,3 +127,26 @@ async def test_the_rules_carry_the_allowlist_match_and_the_secret_print(
     assert dump.secret_dump is not None
     assert "~/.zshrc" in dump.secret_dump
     assert not dump.powershell
+
+
+@pytest.mark.asyncio
+async def test_the_rules_carry_the_push_hold(tmp_path: Path) -> None:
+    rules = _rules(tmp_path)
+
+    forced = await rules.decide(
+        "file_system.bash", {"command": "git push --force origin main"}, profile=None
+    )
+    lease = await rules.decide(
+        "file_system.bash",
+        {"command": "git push --force-with-lease origin feat:feat"},
+        profile=None,
+    )
+    plain = await rules.decide(
+        "file_system.bash", {"command": "git push origin feat"}, profile=None
+    )
+
+    assert forced.push_hold is not None
+    assert forced.push_hold.can_remember is False
+    assert lease.push_hold is not None
+    assert lease.push_hold.can_remember is True
+    assert plain.push_hold is None

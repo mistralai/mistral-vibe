@@ -924,6 +924,7 @@ async def test_a_queued_prompt_settled_before_a_fork_never_starts_during_it(
     backend_contract_gated_mistral_response: Callable[..., httpx.Response],
     backend_contract_persistent_session: AppServerSession,
     monkeypatch: pytest.MonkeyPatch,
+    session_api_path: bool,
 ) -> None:
     """*Prepare*: A running Turn with a prompt queued behind it. When the Turn
     ends, the local runtime settles the next Turn with the app server, then
@@ -932,6 +933,12 @@ async def test_a_queued_prompt_settled_before_a_fork_never_starts_during_it(
     *Assert*: The queued prompt starts before the fork holds the Session, never
     while the fork prepares its folder.
     """
+    if session_api_path:
+        pytest.skip(
+            "Direct-path only: on the Session API path the app server owns "
+            "the prompt queue, so UnifiedHarnessSessionBackend._start_queued_turn "
+            "does not run"
+        )
     # Prepare
     _forbid_private_runtime_boundaries(monkeypatch)
     running, finish = asyncio.Event(), asyncio.Event()

@@ -142,17 +142,17 @@ def test_a_level_equal_to_the_default_is_not_saved(
 
 @pytest.mark.asyncio
 async def test_a_profile_owned_model_is_not_session_writable() -> None:
-    """*Prepare*: A session on a model an agent profile declares, as Lean does.
+    """*Prepare*: A session on a model an agent profile declares.
     *Do*: Ask whether the session may scope that model's fields, write the
     level it would have written anyway, then leave the profile.
-    *Assert*: It may not, and leaving is survivable. Lean sets the level for
-    the model it declares, so the level is the profile's to give.
+    *Assert*: It may not, and leaving is survivable. The profile sets the level
+    for the model it declares, so the level is the profile's to give.
     """
     from vibe.app_server._session_model import (
         model_thinking_is_session_writable,
         set_session_reasoning_effort_override,
     )
-    from vibe.core.agents.models import ASK, LEAN
+    from vibe.core.agents.models import ASK
     from vibe.core.agents.registry import apply_profile_overrides
     from vibe.core.config.layers.agent_profile import AgentProfileLayer
     from vibe.core.config.layers.default import DefaultConfigLayer
@@ -169,7 +169,20 @@ async def test_a_profile_owned_model_is_not_session_writable() -> None:
         ],
         default_layer_resolver=lambda: overrides,
     )
-    apply_profile_overrides(orchestrator, LEAN.overrides)
+    apply_profile_overrides(
+        orchestrator,
+        {
+            "active_model": "profile-owned",
+            "models": [
+                {
+                    "name": "profile-owned-model",
+                    "provider": "mistral",
+                    "alias": "profile-owned",
+                    "thinking": "high",
+                }
+            ],
+        },
+    )
     owned = orchestrator.config.get_active_model()
 
     # Do

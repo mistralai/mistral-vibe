@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import (
     AbstractAsyncContextManager,
+    AbstractContextManager,
     asynccontextmanager,
     nullcontext,
     suppress,
@@ -13,7 +14,7 @@ from enum import StrEnum, auto
 import functools
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
@@ -38,10 +39,12 @@ from vibe.app_server._credential_selection import (
     MISTRAL_API_KEY_ENV,
     AuthMechanism,
     ConnectionCredentialSelection,
+    ResolvedAuthMechanism,
     select_platform_credentials,
 )
 from vibe.app_server._dispatch import DispatchResult, RequestFailure, method_not_found
 from vibe.app_server._execution import cancel_tasks, raise_if_cancelled
+from vibe.app_server._harness_errors import harness_code
 from vibe.app_server._host import HostRequestHandler
 from vibe.app_server._identity import IdentityGateway
 from vibe.app_server._idle_release import (
@@ -75,6 +78,7 @@ from vibe.app_server._open_sessions import OpenSessions
 from vibe.app_server._parked_sessions import (
     attach_parked,
     close_parked_for_delete,
+    interrupt_running_turn,
     park_running_session,
 )
 from vibe.app_server._pending_callbacks import (
@@ -91,8 +95,19 @@ from vibe.app_server._platform_credential_lenders import (
 )
 from vibe.app_server._platform_credentials import ConnectionPlatformCredentialProvider
 from vibe.app_server._project_links import PROJECT_LINK_METHODS
+from vibe.app_server._scheduled_loop_registry import (
+    LoopHandoffProbe,
+    LoopSchedulerClaim,
+    LoopWakeResult,
+    OpenLoopChannel,
+    ScheduledLoopRegistry,
+)
 from vibe.app_server._scratch_folders import scratch_folder_for
-from vibe.app_server._served_session_peers import ServedSessionPeers
+from vibe.app_server._served_session_peers import (
+    PeerAnswerLost,
+    PeerHeldElsewhere,
+    ServedSessionPeers,
+)
 from vibe.app_server._session_backend_port import (
     SessionBackend,
     SessionBackendCallbackSink,
@@ -112,12 +127,16 @@ from vibe.app_server._session_backend_port import (
     SessionBackendHostDelete,
     SessionBackendHostHistoryList,
     SessionBackendHostLeaseWatch,
+    SessionBackendHostListingCache,
     SessionBackendHostMove,
     SessionBackendHostPin,
     SessionBackendHostRelocate,
     SessionBackendHostSavedOpenOptions,
     SessionBackendHostSeenState,
     SessionBackendHostStorageRoot,
+    SessionBackendHostSubscriptions,
+    SessionBackendLeftTurnEnd,
+    SessionBackendLoopScheduling,
     SessionBackendNotificationSink,
     SessionBackendOpenCallbacks,
     SessionBackendOwnIds,
@@ -127,6 +146,8 @@ from vibe.app_server._session_backend_port import (
     SessionBackendRewindForkHost,
     SessionBackendRunningTurnAnnouncement,
     SessionBackendRuntimeView,
+    SessionBackendScheduledWork,
+    SessionBackendTurnWork,
     SessionBackendWorktreeTrust,
     SessionEventSubscription,
 )
@@ -135,7 +156,12 @@ from vibe.app_server._session_hosts import HostedSendParams, SessionHosts
 from vibe.app_server._session_lease_subscription import SessionLeaseSubscription
 from vibe.app_server._session_link import SessionLink
 from vibe.app_server._session_message import waiting_text
-from vibe.app_server._session_peer_routing import ChannelPeerRouting
+from vibe.app_server._session_peer_routing import (
+    ChannelPeerRouting,
+    answer_held_session,
+    held_lease_holder,
+    publish_stored_change,
+)
 from vibe.app_server._session_peers import SessionPeerError
 from vibe.app_server._session_spawn import SessionSpawnError
 from vibe.app_server._session_states import (
@@ -203,10 +229,10 @@ from vibe.app_server.events import (
 )
 from vibe.app_server.models import OpenCallbackState, PublicCallbackEntry
 from vibe.app_server.protocol import (
+    PEER_REFUSAL_BUSY,
     SERVER_METHODS,
     SESSION_SPAWN_METHOD,
     SESSION_STATES_CHANGED_METHOD,
-    AgentInstallParams,
     AgentSwitchParams,
     ApprovalPolicySwitchParams,
     ArtifactsListParams,
@@ -265,6 +291,7 @@ from vibe.app_server.protocol import (
     ServerInfo,
     ServerRequest,
     SessionArchiveParams,
+    SessionArchiveResponse,
     SessionBotApprovalParams,
     SessionCompactParams,
     SessionContinueParams,
@@ -279,6 +306,7 @@ from vibe.app_server.protocol import (
     SessionMarkAsSeenParams,
     SessionMarkAsUnseenParams,
     SessionMoveParams,
+    SessionMoveResponse,
     SessionPeerArchiveParams,
     SessionPeerArchiveResponse,
     SessionPeerListParams,
@@ -297,10 +325,12 @@ from vibe.app_server.protocol import (
     SessionPeerSendResponse,
     SessionPeerWaitingParams,
     SessionPinParams,
+    SessionPinResponse,
     SessionReadParams,
     SessionReadResponse,
     SessionReleasedParams,
     SessionRelocateParams,
+    SessionRelocateResponse,
     SessionResumeParams,
     SessionResumeResponse,
     SessionRewindParams,
@@ -313,6 +343,7 @@ from vibe.app_server.protocol import (
     SessionStatesChangedParams,
     SessionStatesSubscribeParams,
     SessionTitleUpdateParams,
+    SessionTitleUpdateResponse,
     SessionUpdatedParams,
     SessionViewParams,
     StoppedLeftTurnEntry,
@@ -326,6 +357,8 @@ from vibe.app_server.protocol import (
     StorageUsageUpdatedParams,
     StoredSessionSubscribeParams,
     StoredSessionUpdatedParams,
+    SubscriptionsListParams,
+    SubscriptionsSetParams,
     TransportKind,
     TurnEnqueueParams,
     TurnInterruptParams,
@@ -364,6 +397,7 @@ from vibe.observability.sentry import (
     report_unhandled_asyncio_errors,
 )
 from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+from vibe.utils.api_keys import connection_api_key_policy
 
 if TYPE_CHECKING:
     from vibe.app_server._process_services import StartupTiming
@@ -427,8 +461,6 @@ _SESSION_OPTIONAL_METHODS = frozenset({
 })
 
 _SESSION_BACKEND_METHODS = frozenset({
-    "agents/install",
-    "agents/uninstall",
     "callback/result",
     "config/reload",
     "config/model/write",
@@ -548,15 +580,21 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         | None = None,
         open_sessions: OpenSessions | None = None,
         left_turns: LeftTurns | None = None,
+        scheduled_loops: ScheduledLoopRegistry | None = None,
         open_left_turn_channel: OpenLeftTurnChannel | None = None,
+        open_loop_channel: OpenLoopChannel | None = None,
         list_on_own_channel: ListOnOwnChannel | None = None,
         request_on_own_channel: RequestOnOwnChannel | None = None,
         left_turn_session: str | None = None,
         turns_in_flight_peers: TurnsInFlightPeers | None = None,
         session_states: SessionStatesWatch | None = None,
+        on_initialized: Callable[[], None] | None = None,
+        invalidate_account: Callable[[str | None], None] | None = None,
     ) -> None:
         self._root: SessionBackend | None = None
         self._session_states = session_states
+        self._on_initialized = on_initialized
+        self._invalidate_account = invalidate_account
         # The connection's ``sessionStates`` changes, until it ends.
         self._stop_session_states: Callable[[], None] | None = None
         self._setup_oidc = SetupOidcHandler(
@@ -607,6 +645,10 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         self._connection_lock = asyncio.Lock()
         self._attachment_lock = asyncio.Lock()
         self._closed = False
+        self._closing_root = False
+        self._held_requests = 0
+        self._held_requests_drained = asyncio.Event()
+        self._held_requests_drained.set()
         self._shutdown_complete = False
         self._account_gateway = account_gateway
         self._identity_gateway = identity_gateway
@@ -636,6 +678,7 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         # This connection's storage/usage/updated, from its first storage call.
         self._stop_storage_updates: Callable[[], None] | None = None
         self._oidc_tenants = oidc_tenants
+        self._pre_clear_oidc_tenants: list[OidcTenantResolver] = []
         self._platform_credential_lenders = platform_credential_lenders
         self._open_sessions = open_sessions
         # With ``left_turn_session``, this channel is the process's own resume
@@ -643,18 +686,25 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         # lending its own.
         (
             self._left_turns,
+            self._scheduled_loops,
             self._open_left_turn_channel,
+            self._open_loop_channel,
             self._left_turn_session,
             self._turns_in_flight_peers,
         ) = (
             left_turns,
+            scheduled_loops,
             open_left_turn_channel,
+            open_loop_channel,
             left_turn_session,
             turns_in_flight_peers,
         )
         self._list_on_own_channel = list_on_own_channel
         self._request_on_own_channel = request_on_own_channel
         self._first_listing_answered = asyncio.Event()
+        self._loop_handoff = LoopHandoffProbe(
+            self._scheduled_loops, self._owner_key, self._loop_storage_root
+        )
 
     @property
     def session_link(self) -> SessionLink:
@@ -775,7 +825,7 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             return
         tags = {"vibe_boundary": boundary, "app_server_method": method}
         fingerprint = None
-        if isinstance(exc, SessionBackendError) and (code := _harness_code(exc)):
+        if isinstance(exc, SessionBackendError) and (code := harness_code(exc)):
             tags["harness_code"] = code
             # One harness code is one bug, whatever session or path its message names.
             fingerprint = ["app-server-harness-error", method, code]
@@ -848,8 +898,14 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
     async def _forward_backend_events(
         self, subscription: SessionEventSubscription
     ) -> None:
-        async for envelope in subscription.events:
-            await self._forward_backend_event(envelope)
+        events = subscription.events
+        try:
+            async for envelope in events:
+                await self._forward_backend_event(envelope)
+        finally:
+            aclose = getattr(events, "aclose", None)
+            if callable(aclose):
+                await cast(Any, aclose)()
 
     async def _forward_backend_event(self, envelope: SessionBackendEvent) -> None:
         if envelope.method == "turn/completed":
@@ -860,6 +916,7 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             for operation in envelope.params.patch:
                 if operation.path == "/archivedAt":
                     self._idle_release.archived(operation.value is not None)
+                    self.notify_scheduled_loops_changed(envelope.params.session_id)
         if (
             envelope.child_session
             and not self._client_capabilities.child_session_events
@@ -1050,24 +1107,28 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             serve_task = self._serve_task
             if serve_task is not None and serve_task is not current:
                 serve_task.cancel()
-            # Before the session shutdown, which can take a while: no other
-            # channel's session may borrow from a client that is gone.
-            self._stop_lending("The app server closed")
-            # Before parking: the session's event forwarder must be gone before
-            # another channel attaches and reads the same event stream.
-            errors = await self._stop_background_tasks(current)
+            root = self._root
+            self._closing_root = True
+            closing = (
+                self._open_sessions.closing(root.session_id)
+                if self._open_sessions is not None and root is not None
+                else nullcontext()
+            )
             try:
-                await self._setup_oidc.close()
-            except BaseException as exc:
-                errors.append(exc)
-            if self._park_running_session():
-                self._tell_states_missed_while_closing()
-            else:
-                self._tell_states_missed_while_closing(parked=False)
-                try:
-                    await self._close_root()
-                except BaseException as exc:
-                    errors.append(exc)
+                with closing:
+                    # Before the session shutdown, which can take a while: no other
+                    # channel's session may borrow from a client that is gone.
+                    self._stop_lending("The app server closed")
+                    # Before parking: the session's event forwarder must be gone before
+                    # another channel attaches and reads the same event stream.
+                    errors = await self._stop_background_tasks(current)
+                    try:
+                        await self._setup_oidc.close()
+                    except BaseException as exc:
+                        errors.append(exc)
+                    await self._park_or_close_root(errors)
+            finally:
+                self._closing_root = False
             self._callback_deliveries.requests.clear()
             self._abandon_client_requests("The app server closed")
             self._abandon_platform_credential_requests("The app server closed")
@@ -1088,6 +1149,23 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             if errors:
                 raise BaseExceptionGroup("App server shutdown failed", errors)
 
+    async def _park_or_close_root(self, errors: list[BaseException]) -> None:
+        if (
+            isinstance(self._root, SessionBackendScheduledWork)
+            and self._root.has_scheduled_loops
+        ):
+            await self._loop_handoff.check()
+        if self._park_running_session():
+            self._closing_root = False
+            self._tell_states_missed_while_closing()
+            return
+        await self._loop_handoff.stop()
+        self._tell_states_missed_while_closing(parked=False)
+        try:
+            await self._close_root()
+        except BaseException as exc:
+            errors.append(exc)
+
     def _tell_states_missed_while_closing(self, *, parked: bool = True) -> None:
         # From ``_closed`` until it is parked or closed, no channel held the
         # session: its owner is told now of a change made meanwhile, the one
@@ -1099,6 +1177,12 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             self._session_states.held_again(root.session_id)
         else:
             self._session_states.let_go(root.session_id)
+
+    async def _loop_storage_root(self) -> Path | None:
+        host = self._session_backend_host
+        if not isinstance(host, SessionBackendHostStorageRoot):
+            return None
+        return await host.storage_root()
 
     def _park_running_session(self) -> bool:
         if self._open_sessions is None:
@@ -1112,7 +1196,9 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             root is self._root for root in self._backend_deletes.values()
         ):
             return False
-        return park_running_session(self, self._open_sessions)
+        return park_running_session(
+            self, self._open_sessions, loop_handoff=self._loop_handoff
+        )
 
     def _opening(self, session_id: str) -> AbstractAsyncContextManager[None]:
         if self._open_sessions is None or self._left_turn_session == session_id:
@@ -1135,43 +1221,85 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             )
 
     async def _close_root(self) -> None:
-        async with self._lifecycle_transition():
-            root = self._root
-            try:
-                # A delete whose client left finishes before the sessions close
-                # under it. ``wait`` leaves it running if this close is cancelled.
-                if self._backend_deletes:
-                    _, pending = await asyncio.wait(
-                        tuple(self._backend_deletes), timeout=_DELETE_DRAIN_SECONDS
-                    )
-                    if pending:
-                        logger.warning(
-                            "Cancelling %d session delete(s) still running after %ss",
-                            len(pending),
-                            _DELETE_DRAIN_SECONDS,
+        root = self._root
+        previous_closing = self._closing_root
+        self._closing_root = True
+        closing = (
+            self._open_sessions.closing(root.session_id)
+            if self._open_sessions is not None and root is not None
+            else nullcontext()
+        )
+        had_loops = (
+            isinstance(root, SessionBackendScheduledWork) and root.has_scheduled_loops
+        )
+        defer_until = (
+            root.unpersisted_defer_until
+            if isinstance(root, SessionBackendLoopScheduling)
+            else None
+        )
+        closed_session_id = root.session_id if root is not None else None
+        try:
+            with closing:
+                async with self._lifecycle_transition():
+                    root = self._root
+                    if root is not None:
+                        had_loops = had_loops or (
+                            isinstance(root, SessionBackendScheduledWork)
+                            and root.has_scheduled_loops
                         )
-                        # Before the host shuts down under them. Cancelled before the
-                        # Host removed the root's folder, a delete resumes its
-                        # session's writes and the next delete finishes it; cancelled
-                        # after, the session is gone, and its subagents' plugin data
-                        # may be left behind.
-                        for task in pending:
-                            task.cancel()
-                        # A cancelled delete still waits for a removal already under
-                        # way; a stalled file system must not hold the close forever.
-                        _, stuck = await asyncio.wait(
-                            pending, timeout=_DELETE_CANCEL_SECONDS
-                        )
-                        if stuck:
-                            logger.warning(
-                                "Closing with %d cancelled session delete(s) still running",
-                                len(stuck),
+                        if isinstance(root, SessionBackendLoopScheduling):
+                            defer_until = root.unpersisted_defer_until or defer_until
+                        closed_session_id = root.session_id
+                    try:
+                        if self._held_requests:
+                            await self._held_requests_drained.wait()
+                        await self._drain_backend_deletes()
+                        await self._session_backend_host.shutdown()
+                    finally:
+                        self._root = None
+                        if (
+                            root is not None
+                            and self._connector_catalog_service is not None
+                        ):
+                            self._connector_catalog_service.discard_session(
+                                root.session_id
                             )
-                await self._session_backend_host.shutdown()
-            finally:
-                self._root = None
-                if root is not None and self._connector_catalog_service is not None:
-                    self._connector_catalog_service.discard_session(root.session_id)
+        finally:
+            self._closing_root = previous_closing
+            if had_loops and closed_session_id is not None:
+                self.notify_scheduled_loops_changed(
+                    closed_session_id, defer_until=defer_until
+                )
+
+    async def _drain_backend_deletes(self) -> None:
+        if not self._backend_deletes:
+            return
+        # A delete whose client left finishes before the sessions close
+        # under it. ``wait`` leaves it running if this close is cancelled.
+        _, pending = await asyncio.wait(
+            tuple(self._backend_deletes), timeout=_DELETE_DRAIN_SECONDS
+        )
+        if not pending:
+            return
+        logger.warning(
+            "Cancelling %d session delete(s) still running after %ss",
+            len(pending),
+            _DELETE_DRAIN_SECONDS,
+        )
+        # Before the host shuts down under them. Cancelled before the
+        # Host removed the root's folder, a delete resumes its
+        # session's writes and the next delete finishes it; cancelled
+        # after, the session is gone, and its subagents' plugin data
+        # may be left behind.
+        for task in pending:
+            task.cancel()
+        # A cancelled delete still waits for a removal already under
+        # way; a stalled file system must not hold the close forever.
+        _, stuck = await asyncio.wait(pending, timeout=_DELETE_CANCEL_SECONDS)
+        if stuck:
+            logger.warning(
+                "Closing with %d cancelled session delete(s) still running", len(stuck)
+            )
 
     async def _detach_connection(self, transport: JsonRpcTransport) -> None:
         if self._transport is not transport:
@@ -1284,19 +1412,79 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             return
         await self._handle_request_once(request)
 
+    def _api_key_policy(
+        self, request: ServerRequest | None = None
+    ) -> AbstractContextManager[None]:
+        """Connection-scoped CLI OIDC and ambient ``MISTRAL_API_KEY`` policy.
+
+        Desktop and host-authenticated connections never consult the CLI OIDC
+        keyring or ambient ``MISTRAL_API_KEY`` (env or keyring), even when a
+        helper calls ``resolve_api_key`` directly. CLI connections bound to
+        API-key mode disable CLI OIDC so another CLI's setup cannot hijack
+        them while still reading API keys normally.
+
+        ``initialize`` peeks at wire params because connection identity is
+        stored inside that handler, so the first request cannot rely on
+        ``_client_info`` / ``_platform_credentials`` alone.
+        """
+        if (
+            request is not None
+            and request.method == "initialize"
+            and _initialize_requests_desktop_isolation(request.params)
+        ):
+            return connection_api_key_policy(
+                allow_cli_oidc=False, allow_ambient_mistral_api_key=False
+            )
+        if self._platform_credentials is not None or (
+            self._client_info is not None and self._client_info.entrypoint == "desktop"
+        ):
+            return connection_api_key_policy(
+                allow_cli_oidc=False, allow_ambient_mistral_api_key=False
+            )
+        if (
+            self._credential_selection is not None
+            and self._credential_selection.cli_mechanism is AuthMechanism.API_KEY
+        ):
+            return connection_api_key_policy(
+                allow_cli_oidc=False, allow_ambient_mistral_api_key=True
+            )
+        return connection_api_key_policy(
+            allow_cli_oidc=True, allow_ambient_mistral_api_key=True
+        )
+
     async def _handle_request_once(self, request: ServerRequest) -> None:
         self._idle_release.requested(request.method)
         was_attached = self._connection_attached
         attachment_candidate = request.method in _SESSION_ATTACHMENT_CANDIDATES
         if attachment_candidate:
             self._begin_attachment()
-        with store_read_caller(request.method):
-            outcome = await self._dispatch_or_error(request)
-        if request.method == "session/list" and _lists_sessions(request.params):
-            self._first_listing_answered.set()
-        if isinstance(outcome, _ErrorDispatch):
+        with self._api_key_policy(request):
+            with store_read_caller(request.method):
+                outcome = await self._dispatch_or_error(request)
+            if request.method == "session/list" and _lists_sessions(request.params):
+                self._first_listing_answered.set()
+            if isinstance(outcome, _ErrorDispatch):
+                try:
+                    await self._send_error(request.id, outcome.error)
+                except BaseException:
+                    if outcome.on_response_abandoned is not None:
+                        outcome.on_response_abandoned()
+                    if attachment_candidate:
+                        await self._finish_attachment(was_attached)
+                    raise
+                if attachment_candidate:
+                    await self._finish_attachment(was_attached)
+                if outcome.after_response is not None:
+                    outcome.after_response()
+                if request.method == "session/stop":
+                    await self.close()
+                return
             try:
-                await self._send_error(request.id, outcome.error)
+                await self._send({
+                    "jsonrpc": "2.0",
+                    "id": request.id,
+                    "result": outcome.response.model_dump(mode="json", by_alias=True),
+                })
             except BaseException:
                 if outcome.on_response_abandoned is not None:
                     outcome.on_response_abandoned()
@@ -1304,27 +1492,8 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                     await self._finish_attachment(was_attached)
                 raise
             if attachment_candidate:
-                await self._finish_attachment(was_attached)
-            if outcome.after_response is not None:
-                outcome.after_response()
-            if request.method == "session/stop":
-                await self.close()
-            return
-        try:
-            await self._send({
-                "jsonrpc": "2.0",
-                "id": request.id,
-                "result": outcome.response.model_dump(mode="json", by_alias=True),
-            })
-        except BaseException:
-            if outcome.on_response_abandoned is not None:
-                outcome.on_response_abandoned()
-            if attachment_candidate:
-                await self._finish_attachment(was_attached)
-            raise
-        if attachment_candidate:
-            await self._finish_attachment(outcome.session_attached or was_attached)
-        await self._after_response(request, outcome)
+                await self._finish_attachment(outcome.session_attached or was_attached)
+            await self._after_response(request, outcome)
 
     def _begin_attachment(self) -> None:
         self._attaching = True
@@ -1444,11 +1613,7 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         if method not in SERVER_METHODS:
             raise method_not_found(method)
         if method.startswith("setup/oidc-"):
-            return DispatchResult(
-                await self._setup_oidc.dispatch(
-                    method, raw_params, client_info=self._initialized_client_info()
-                )
-            )
+            return DispatchResult(await self._dispatch_setup_oidc(method, raw_params))
         if method == "platformCredentials/headers":
             from vibe.app_server._platform_credential_headers import (
                 platform_credential_headers,
@@ -1467,6 +1632,10 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                     ),
                 )
             )
+        if method == "loops/preview":
+            from vibe.app_server._loop_preview import preview_loop
+
+            return DispatchResult(preview_loop(raw_params))
         if method == "events/read":
             return self._events_read(raw_params)
         if method == "session/view":
@@ -1479,7 +1648,9 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             validate_wire(PendingCallbacksReadParams, raw_params)
             return DispatchResult(await self._read_pending_callbacks())
         if method == "session/pendingCallback/answer":
-            answer = validate_wire(PendingCallbackAnswerParams, raw_params)
+            answer = PendingCallbackAnswerParams.model_validate(
+                raw_params, by_alias=True, by_name=False, extra="forbid"
+            )
             return DispatchResult(await self._answer_pending_callback(answer))
         if method == "imports/discover":
             validate_wire(ImportDiscoveryParams, raw_params)
@@ -1535,6 +1706,7 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             *LOCAL_PROJECT_METHODS,
             *PROJECT_LINK_METHODS,
             "session/history/get",
+            "setup/load-credential",
             "setup/status",
             "setup/store-credential",
             "setup/submit-choices",
@@ -1680,6 +1852,7 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         """
         result = await self._delete_session_now(raw_params)
         session_id = validate_wire(SessionDeleteParams, raw_params).session_id
+        self.notify_scheduled_loops_changed(session_id)
         await self._remove_deleted_worktrees([session_id])
         return result
 
@@ -1819,12 +1992,14 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         return await self._open_initial_session(method, raw_params)
 
     async def _dispatch_to_root(
-        self, method: str, raw_params: dict[str, Any]
+        self, method: str, raw_params: dict[str, Any], *, from_held: bool = False
     ) -> DispatchResult:
         root = self._root
         if root is None:
             raise RuntimeError("Root session closed while dispatching a request")
-        host_result = await self._dispatch_backend_host_operation(method, raw_params)
+        host_result = await self._dispatch_backend_host_operation(
+            method, raw_params, publish_started_archives=not from_held
+        )
         if host_result is not None:
             return host_result
         root.guard_request()
@@ -1883,7 +2058,12 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         return await self._host_handler.dispatch(method, raw_params)
 
     async def _dispatch_backend_host_operation(  # noqa: PLR0911 - explicit route ownership
-        self, method: str, raw_params: dict[str, Any]
+        self,
+        method: str,
+        raw_params: dict[str, Any],
+        *,
+        route_held: bool = True,
+        publish_started_archives: bool = True,
     ) -> DispatchResult | None:
         if method in {"session/list", "session/read", "config/read"}:
             return await self._dispatch_backend_host_read(method, raw_params)
@@ -1912,19 +2092,29 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                     validate_wire(ArtifactsSyncParams, raw_params)
                 )
             )
-        if method in {"session/rename", "session/relocate", "session/move"}:
-            result = await self._dispatch_backend_host_session_update(
-                method, raw_params
+        if method == "subscriptions/list" and isinstance(
+            host, SessionBackendHostSubscriptions
+        ):
+            return DispatchResult(
+                await host.list_subscriptions(
+                    validate_wire(SubscriptionsListParams, raw_params)
+                )
             )
-            if result is not None:
-                return result
-        if method in {
-            "session/pin",
-            "session/archive",
-            "session/markAsSeen",
-            "session/markAsUnseen",
-        }:
-            return await self._dispatch_backend_host_metadata(method, raw_params)
+        if method == "subscriptions/set" and isinstance(
+            host, SessionBackendHostSubscriptions
+        ):
+            return DispatchResult(
+                await host.set_subscription(
+                    validate_wire(SubscriptionsSetParams, raw_params)
+                )
+            )
+        if method in _ROUTED_SESSION_MUTATION_METHODS:
+            return await self._dispatch_session_mutation(
+                method,
+                raw_params,
+                route_held=route_held,
+                publish_started_archives=publish_started_archives,
+            )
         if method == "session/fork":
             params = validate_wire(SessionForkParams, raw_params)
             result = await self._session_backend_host.fork(params)
@@ -1951,30 +2141,165 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             return handoff
         return await self._dispatch_backend_host_lifecycle(method, raw_params)
 
-    async def _dispatch_backend_host_session_update(
-        self, method: str, raw_params: dict[str, Any]
+    async def _dispatch_session_mutation(
+        self,
+        method: str,
+        raw_params: dict[str, Any],
+        *,
+        route_held: bool,
+        publish_started_archives: bool,
     ) -> DispatchResult | None:
+        prepared = self._prepare_session_mutation(method, raw_params)
+        if prepared is None:
+            return None
+        session_id, wire_params, response_type, run_local = prepared
+        if route_held and (self._root is None or self._root.session_id != session_id):
+            for attempt in range(2):
+                routed = await self.route_held_request(session_id, method, wire_params)
+                if routed is not None:
+                    response = validate_wire(response_type, routed)
+                    await self._on_routed_session_mutation(session_id, response)
+                    return DispatchResult(response)
+                try:
+                    response = await run_local()
+                except (SessionBackendError, RequestFailure) as exc:
+                    if attempt == 0 and _is_session_busy_error(exc):
+                        continue
+                    raise
+                if publish_started_archives:
+                    await self._publish_started_archives(response)
+                return DispatchResult(response)
+        response = await run_local()
+        if self._root is not None and self._root.session_id == session_id:
+            await self._flush_backend_events(self._root)
+        if publish_started_archives:
+            await self._publish_started_archives(response)
+        return DispatchResult(response)
+
+    def _prepare_session_mutation(  # noqa: PLR0911 - explicit dispatch per mutation method
+        self, method: str, raw_params: dict[str, Any]
+    ) -> (
+        tuple[
+            str,
+            dict[str, Any],
+            type[ProtocolModel],
+            Callable[[], Awaitable[ProtocolModel]],
+        ]
+        | None
+    ):
+        host = self._session_backend_host
         if method == "session/rename":
             params = validate_wire(SessionTitleUpdateParams, raw_params)
-            response = await self._session_backend_host.rename(params)
-            if self._root is not None and self._root.session_id == params.session_id:
-                await self._flush_backend_events(self._root)
-            return DispatchResult(response)
+            return (
+                params.session_id,
+                params.model_dump(mode="json", by_alias=True),
+                SessionTitleUpdateResponse,
+                lambda: host.rename(params),
+            )
         if method == "session/move":
-            if not isinstance(self._session_backend_host, SessionBackendHostMove):
+            if not isinstance(host, SessionBackendHostMove):
                 return None
-            params = validate_wire(SessionMoveParams, raw_params)
-            attached = self._attached_root(params.session_id)
-            response = await self._session_backend_host.move(params, attached)
-        else:
-            if not isinstance(self._session_backend_host, SessionBackendHostRelocate):
+            move_params = validate_wire(SessionMoveParams, raw_params)
+            attached = self._attached_root(move_params.session_id)
+            return (
+                move_params.session_id,
+                move_params.model_dump(mode="json", by_alias=True),
+                SessionMoveResponse,
+                lambda: host.move(move_params, attached),
+            )
+        if method == "session/relocate":
+            if not isinstance(host, SessionBackendHostRelocate):
                 return None
-            params = validate_wire(SessionRelocateParams, raw_params)
-            attached = self._attached_root(params.session_id)
-            response = await self._session_backend_host.relocate(params, attached)
-        if attached is not None:
-            await self._flush_backend_events(attached)
-        return DispatchResult(response)
+            relocate_params = validate_wire(SessionRelocateParams, raw_params)
+            attached = self._attached_root(relocate_params.session_id)
+            return (
+                relocate_params.session_id,
+                relocate_params.model_dump(mode="json", by_alias=True),
+                SessionRelocateResponse,
+                lambda: host.relocate(relocate_params, attached),
+            )
+        if method == "session/pin":
+            if not isinstance(host, SessionBackendHostPin):
+                raise method_not_found(method)
+            pin_params = validate_wire(SessionPinParams, raw_params)
+            return (
+                pin_params.session_id,
+                pin_params.model_dump(mode="json", by_alias=True),
+                SessionPinResponse,
+                lambda: host.pin(pin_params),
+            )
+        if method == "session/archive":
+            if not isinstance(host, SessionBackendHostArchive):
+                raise method_not_found(method)
+            archive_params = validate_wire(SessionArchiveParams, raw_params)
+
+            async def run_archive() -> SessionArchiveResponse:
+                response = await host.archive(archive_params)
+                await asyncio.to_thread(touch_stale_marker)
+                return response
+
+            return (
+                archive_params.session_id,
+                archive_params.model_dump(mode="json", by_alias=True),
+                SessionArchiveResponse,
+                run_archive,
+            )
+        if method == "session/markAsSeen":
+            if not isinstance(host, SessionBackendHostSeenState):
+                raise method_not_found(method)
+            seen_params = validate_wire(SessionMarkAsSeenParams, raw_params)
+            return (
+                seen_params.session_id,
+                seen_params.model_dump(mode="json", by_alias=True),
+                EmptyResponse,
+                lambda: host.mark_as_seen(seen_params),
+            )
+        if not isinstance(host, SessionBackendHostSeenState):
+            raise method_not_found(method)
+        unseen_params = validate_wire(SessionMarkAsUnseenParams, raw_params)
+        return (
+            unseen_params.session_id,
+            unseen_params.model_dump(mode="json", by_alias=True),
+            EmptyResponse,
+            lambda: host.mark_as_unseen(unseen_params),
+        )
+
+    async def _on_routed_session_mutation(
+        self, session_id: str, response: ProtocolModel
+    ) -> None:
+        if isinstance(self._session_backend_host, SessionBackendHostListingCache):
+            self._session_backend_host.invalidate_listings()
+        if isinstance(response, SessionArchiveResponse):
+            self.notify_scheduled_loops_changed(session_id)
+        if self._open_sessions is not None:
+            storage = await self._stored_change_root()
+            await publish_stored_change(self._open_sessions, storage, session_id)
+            await self._publish_started_archives(response, storage=storage)
+
+    async def _publish_started_archives(
+        self, response: ProtocolModel, *, storage: str | None = None
+    ) -> None:
+        if (
+            self._open_sessions is not None
+            and isinstance(response, SessionArchiveResponse)
+            and response.started_sessions is not None
+            and response.started_sessions.archived
+        ):
+            resolved = (
+                storage if storage is not None else await self._stored_change_root()
+            )
+            for started_id in response.started_sessions.archived:
+                await publish_stored_change(self._open_sessions, resolved, started_id)
+                self.notify_scheduled_loops_changed(started_id)
+
+    async def _stored_change_root(self) -> str | None:
+        host = self._session_backend_host
+        if not isinstance(host, SessionBackendHostStorageRoot):
+            return None
+        try:
+            return str(await host.storage_root())
+        except Exception:
+            return None
 
     def _attached_root(self, session_id: str) -> SessionBackend | None:
         if self._root is not None and self._root.session_id == session_id:
@@ -1998,34 +2323,6 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         if not isinstance(self._session_backend_host, SessionBackendHostConfigRead):
             return None
         return DispatchResult(await self._session_backend_host.read_config(params))
-
-    async def _dispatch_backend_host_metadata(
-        self, method: str, raw_params: dict[str, Any]
-    ) -> DispatchResult:
-        if method == "session/pin":
-            if not isinstance(self._session_backend_host, SessionBackendHostPin):
-                raise method_not_found(method)
-            params = validate_wire(SessionPinParams, raw_params)
-            response: ProtocolModel = await self._session_backend_host.pin(params)
-        elif method == "session/archive":
-            if not isinstance(self._session_backend_host, SessionBackendHostArchive):
-                raise method_not_found(method)
-            params = validate_wire(SessionArchiveParams, raw_params)
-            response = await self._session_backend_host.archive(params)
-            await asyncio.to_thread(touch_stale_marker)
-        elif method == "session/markAsSeen":
-            if not isinstance(self._session_backend_host, SessionBackendHostSeenState):
-                raise method_not_found(method)
-            params = validate_wire(SessionMarkAsSeenParams, raw_params)
-            response = await self._session_backend_host.mark_as_seen(params)
-        else:
-            if not isinstance(self._session_backend_host, SessionBackendHostSeenState):
-                raise method_not_found(method)
-            params = validate_wire(SessionMarkAsUnseenParams, raw_params)
-            response = await self._session_backend_host.mark_as_unseen(params)
-        if self._root is not None and self._root.session_id == params.session_id:
-            await self._flush_backend_events(self._root)
-        return DispatchResult(response)
 
     async def _dispatch_backend_host_read(
         self, method: str, raw_params: dict[str, Any]
@@ -2260,14 +2557,12 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             backend.session_id,
         )
 
-    async def _dispatch_backend_operation(  # noqa: PLR0911 - explicit route ownership
+    async def _dispatch_backend_operation(
         self, root: SessionBackend, method: str, raw_params: dict[str, Any]
     ) -> DispatchResult | None:
         if method.startswith("session/turn/"):
             return await self._dispatch_backend_turn(root, method, raw_params)
         match method.partition("/")[0]:
-            case "agents":
-                return await self._dispatch_backend_agents(root, method, raw_params)
             case "session":
                 return await self._dispatch_backend_session(root, method, raw_params)
             case "turn":
@@ -2318,24 +2613,6 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                 on_response_abandoned=result.on_response_abandoned,
             )
         return None
-
-    @staticmethod
-    async def _dispatch_backend_agents(
-        root: SessionBackend, method: str, raw_params: dict[str, Any]
-    ) -> DispatchResult | None:
-        if method == "agents/install":
-            result = await root.install_agent(
-                validate_wire(AgentInstallParams, raw_params)
-            )
-        elif method == "agents/uninstall":
-            result = await root.uninstall_agent(
-                validate_wire(AgentInstallParams, raw_params)
-            )
-        else:
-            return None
-        return DispatchResult(
-            result.response, after_response=result.after_response, runtime_updated=True
-        )
 
     @staticmethod
     async def _dispatch_backend_turn(
@@ -2566,6 +2843,42 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             logger.debug("Ignored the view of %s, not open here", params.session_id)
         return DispatchResult(EmptyResponse())
 
+    def notify_scheduled_loops_changed(
+        self, session_id: str, *, defer_until: float | None = None
+    ) -> None:
+        owner = self._owner_key()
+        if owner is not None and self._scheduled_loops is not None:
+            self._scheduled_loops.notify_session_changed(
+                owner, session_id, defer_until=defer_until
+            )
+
+    async def wake_due_scheduled_loop(self) -> LoopWakeResult:
+        if self._request_tasks:
+            await asyncio.gather(*tuple(self._request_tasks), return_exceptions=True)
+        root = self._root
+        if root is None:
+            return LoopWakeResult(outcome="idle")
+        ended_left_turn = (
+            isinstance(root, SessionBackendLeftTurnEnd) and root.ended_left_turn
+        )
+        runs_loop = (
+            isinstance(root, SessionBackendScheduledWork) and root.runs_loop_turn
+        )
+        if (
+            isinstance(root, SessionBackendTurnWork)
+            and root.has_turn_work
+            and not runs_loop
+        ):
+            return LoopWakeResult(outcome="carried_on_turn")
+        fired = (
+            await root.fire_due_scheduled_loop()
+            if isinstance(root, SessionBackendLoopScheduling)
+            else False
+        )
+        if ended_left_turn:
+            return LoopWakeResult(outcome="ended_turn")
+        return LoopWakeResult(outcome="fired" if fired else "idle")
+
     async def _idle_for_release(self) -> bool:
         root = self._root
         if (
@@ -2573,8 +2886,15 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             or self._closed
             or self._callback_deliveries.requests
             or self._backend_deletes
-            or has_backend_work(root)
         ):
+            return False
+        loop_handoff = (
+            await self._loop_handoff.check()
+            if isinstance(root, SessionBackendScheduledWork)
+            and root.has_scheduled_loops
+            else False
+        )
+        if has_backend_work(root, loop_handoff_available=loop_handoff):
             return False
         if any(not task.done() for task in self._request_tasks):
             return False
@@ -2583,7 +2903,9 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                 session_id=root.session_id, history=None, turns=PageRequest(limit=1)
             )
         )
-        return root is self._root and is_unused(root, read.state)
+        return root is self._root and is_unused(
+            root, read.state, loop_handoff_available=loop_handoff
+        )
 
     async def _release_idle_session(self, reason: ReleaseReason) -> None:
         root = self._root
@@ -2599,24 +2921,41 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         )
 
     def _handle_notification(self, notification: Notification) -> None:
-        if (
-            notification.method == "initialized"
-            and self._initialization is InitializationState.INITIALIZE_RECEIVED
-        ):
-            self._initialization = InitializationState.INITIALIZED
-            self._note_self_hosted_deployment()
-            self._gate_crash_reporting(self._host_handler.crash_reports_allowed)
-            self._resume_left_turns()
-            return
-        if (
-            notification.method == "platformCredentials/invalidated"
-            and self._initialization is InitializationState.INITIALIZED
-            and self._platform_credentials is not None
-        ):
-            validate_wire(PlatformCredentialsInvalidatedParams, notification.params)
-            self._platform_credentials.invalidate()
-            self._platform_credential_lenders.reinstate(self._platform_credentials)
-            return
+        with self._api_key_policy():
+            if (
+                notification.method == "initialized"
+                and self._initialization is InitializationState.INITIALIZE_RECEIVED
+            ):
+                self._initialization = InitializationState.INITIALIZED
+                self._note_self_hosted_deployment()
+                self._gate_crash_reporting(self._host_handler.crash_reports_allowed)
+                self._resume_left_turns()
+                if self._on_initialized is not None:
+                    self._on_initialized()
+                return
+            if (
+                notification.method == "platformCredentials/invalidated"
+                and self._initialization is InitializationState.INITIALIZED
+                and self._platform_credentials is not None
+            ):
+                validate_wire(PlatformCredentialsInvalidatedParams, notification.params)
+                principals = self._platform_credential_lenders.principals_for_lender(
+                    self._platform_credentials
+                )
+                if (own := self._platform_credentials.cached_principal()) is not None:
+                    principals.add(own)
+                self._platform_credentials.invalidate()
+                self._platform_credential_lenders.reinstate(self._platform_credentials)
+                if self._invalidate_account is not None:
+                    if principals:
+                        for principal in principals:
+                            self._invalidate_account(principal)
+                    elif (
+                        self._client_account is None
+                        and not self._platform_credential_lenders.has_lenders()
+                    ):
+                        self._invalidate_account(None)
+                return
         raise JsonRpcProtocolError(
             f"Unknown or unexpected client notification: {notification.method}"
         )
@@ -2768,11 +3107,7 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             return DispatchResult(await self._delete_stored_sessions(delete))
         if method == "storage/leftovers/clean":
             clean = validate_wire(StorageLeftoversCleanParams, raw_params)
-            return DispatchResult(
-                await service.clean_leftovers(
-                    clean, self._host_handler.harness_trust_store()
-                )
-            )
+            return DispatchResult(await service.clean_leftovers(clean))
         raise method_not_found(method)
 
     async def _delete_stored_sessions(
@@ -2805,6 +3140,8 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         # Past this point the sessions are gone: whatever fails, the answer
         # must still list them, or clients would keep sessions with no files.
         if removed:
+            for removed_id in removed:
+                self.notify_scheduled_loops_changed(removed_id)
             await asyncio.to_thread(touch_stale_marker)
         worktrees = await self._remove_deleted_worktrees(removed)
         freed = await service.finish_deletes(removed, worktrees)
@@ -2870,8 +3207,9 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             return
         self._stop_session_states = watch.listen(
             owner,
-            lambda: self._send_notification_soon(
-                SESSION_STATES_CHANGED_METHOD, SessionStatesChangedParams()
+            lambda session_id: self._send_notification_soon(
+                SESSION_STATES_CHANGED_METHOD,
+                SessionStatesChangedParams(session_id=session_id),
             ),
         )
 
@@ -3116,6 +3454,19 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             "account": account.model_dump(mode="json"),
         }
 
+    def principal_scope(self) -> str:
+        account = self._client_account
+        if account is None:
+            return ""
+        org, workspace, user = account_key(account)
+        return f"account:{org}:{workspace}:{user}"
+
+    def left_turns_pending(self) -> Literal["listing"] | frozenset[str] | None:
+        owner = self._owner_key()
+        if owner is None or self._left_turns is None:
+            return None
+        return self._left_turns.pending_for_owner(owner)
+
     def lender_availability(self) -> LenderAvailability:
         """Whether a session of this connection's account can still borrow a
         sign-in once its own channel is gone. The account is kept after a
@@ -3233,11 +3584,59 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             return self._credential_selection.select_mechanism(mechanism)
         return None
 
+    async def _dispatch_setup_oidc(
+        self, method: str, raw_params: dict[str, Any]
+    ) -> ProtocolModel:
+        cleared_principals = (
+            self._cli_oidc_principals_for_invalidation()
+            if method == "setup/oidc-clear"
+            else set()
+        )
+        snapshot: OidcTenantResolver | None = None
+        if method == "setup/oidc-clear":
+            snapshot = self._oidc_tenants.snapshot()
+            self._pre_clear_oidc_tenants.append(snapshot)
+        try:
+            result = await self._setup_oidc.dispatch(
+                method, raw_params, client_info=self._initialized_client_info()
+            )
+        finally:
+            if snapshot is not None:
+                self._pre_clear_oidc_tenants.remove(snapshot)
+        if method == "setup/oidc-clear" and self._invalidate_account is not None:
+            for principal in cleared_principals:
+                self._invalidate_account(principal)
+        return result
+
+    def _cli_oidc_principals_for_invalidation(self) -> set[str]:
+        principals: set[str] = set()
+        if self._credential_selection is not None:
+            principals.update(
+                self._credential_selection.known_cli_oidc_principals(
+                    include_unbound=True
+                )
+            )
+        principals.update(self._setup_oidc.replaced_principals(self._oidc_tenants))
+        for snapshot in self._pre_clear_oidc_tenants:
+            principals.update(self._setup_oidc.replaced_principals(snapshot))
+        return principals
+
     def _on_cli_oidc_credentials_changed(self) -> None:
+        principals = self._cli_oidc_principals_for_invalidation()
         if self._credential_selection is not None:
             self._credential_selection.invalidate_cli_oidc()
         else:
             self._oidc_tenants.invalidate()
+        if self._invalidate_account is not None:
+            for principal in principals:
+                self._invalidate_account(principal)
+
+    def rebind_cli_credentials(
+        self, resolved: ResolvedAuthMechanism | None = None
+    ) -> None:
+        """Re-resolve CLI credentials in place for an in-process entry point."""
+        if self._credential_selection is not None:
+            self._credential_selection.rebind_cli_mechanism(resolved)
 
     def platform_credentials(self, api_key_env_var: str) -> PlatformCredentialProvider:
         if self._credential_selection is not None:
@@ -3374,6 +3773,7 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                 open_sessions=self._open_sessions,
                 open_request=self._own_channel_request(),
                 process_peers=self._turns_in_flight_peers,
+                caller_owner=self._activity_owner(),
             )
         )
 
@@ -3382,12 +3782,43 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
     ) -> dict[str, Any]:
         """As a channel with no session answers it, from the store."""
         with store_read_caller(method):
-            dispatched = await self._dispatch_backend_host_operation(method, params)
+            dispatched = await self._dispatch_backend_host_operation(
+                method, params, route_held=False, publish_started_archives=False
+            )
         if dispatched is None:
             raise method_not_found(method)
         if dispatched.after_response is not None:
             dispatched.after_response()
         return dispatched.response.model_dump(mode="json", by_alias=True)
+
+    async def route_held_request(
+        self, session_id: str, method: str, params: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        host = self._session_backend_host
+
+        async def lease_holder(target: str) -> tuple[bool, int | None]:
+            if not isinstance(host, SessionBackendHostStorageRoot):
+                return False, None
+            return await held_lease_holder(await host.storage_root(), target)
+
+        try:
+            return await answer_held_session(
+                session_id,
+                method,
+                params,
+                open_sessions=self._open_sessions,
+                process_peers=self._turns_in_flight_peers,
+                lease_holder=lease_holder,
+                owner=self._activity_owner(),
+            )
+        except PeerHeldElsewhere as exc:
+            raise _session_busy(session_id, exc.process_id) from exc
+        except PeerAnswerLost as exc:
+            raise RequestFailure(
+                ProtocolErrorCode.INTERNAL_ERROR,
+                f"The app server holding session {session_id} did not answer",
+                {"details": {"session_id": session_id, "process_id": exc.process_id}},
+            ) from exc
 
     def _own_channel_request(
         self,
@@ -3415,18 +3846,41 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         return open_request
 
     async def answer_held(
-        self, session_id: str, method: str, params: dict[str, Any]
+        self,
+        session_id: str,
+        method: str,
+        params: dict[str, Any],
+        *,
+        owner: Owner | None = None,
     ) -> dict[str, Any] | None:
         """``method`` about the session this channel holds, answered as its
         client asking it would be, though no client may be attached; None when
         it holds another session or none.
         """
         root = self._root
-        if root is None or root.session_id != session_id:
+        if self._closing_root or root is None or root.session_id != session_id:
             return None
+        if owner is not None and self._activity_owner() != owner:
+            raise RequestFailure(
+                ProtocolErrorCode.CONFLICT,
+                "The session runs for another account than this connection's",
+            )
+        self._held_requests += 1
+        self._held_requests_drained.clear()
         try:
             with store_read_caller(method):
-                dispatched = await self._dispatch_to_root(method, params)
+                dispatched = await self._dispatch_to_root(
+                    method, params, from_held=True
+                )
+            if dispatched.after_response is not None:
+                dispatched.after_response()
+            if dispatched.runtime_updated and isinstance(
+                self._root, SessionBackendRuntimeView
+            ):
+                await self._notify(
+                    "runtime/updated", self._root.runtime_updated_params()
+                )
+            return dispatched.response.model_dump(mode="json", by_alias=True)
         except SessionBackendError as exc:
             if exc.after_response is not None:
                 exc.after_response()
@@ -3436,13 +3890,10 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             if self._root is root:
                 raise
             return None
-        if dispatched.after_response is not None:
-            dispatched.after_response()
-        if dispatched.runtime_updated and isinstance(
-            self._root, SessionBackendRuntimeView
-        ):
-            await self._notify("runtime/updated", self._root.runtime_updated_params())
-        return dispatched.response.model_dump(mode="json", by_alias=True)
+        finally:
+            self._held_requests -= 1
+            if self._held_requests == 0:
+                self._held_requests_drained.set()
 
     async def _request_client[ResponseT: ProtocolModel](
         self,
@@ -3776,15 +4227,75 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             lender=lender,
             claim=claim,
             ready=self._first_listing_answered,
+        )
+        self._register_scheduled_loops(
+            owner,
+            params=params,
             list_loops=list_loops,
+            sessions=sessions,
+            lender=lender,
+            report_loop_reopens=report_loop_reopens,
+        )
+
+    def _register_scheduled_loops(
+        self,
+        owner: Owner,
+        *,
+        params: InitializeParams,
+        list_loops: Callable[[], Awaitable[list[str]]],
+        sessions: OpenSessions,
+        lender: LenderOf,
+        report_loop_reopens: Callable[[LoopReopenReport], Awaitable[None]],
+    ) -> None:
+        if (
+            self._scheduled_loops is None
+            or self._open_loop_channel is None
+            or self._left_turns is None
+        ):
+            return
+        open_loop_channel = self._open_loop_channel
+        left_turns = self._left_turns
+
+        async def open_and_fire(session_id: str) -> LoopWakeResult:
+            return await open_loop_channel(
+                params, session_id, interrupt_left_turn=left_turns.is_stopped(owner)
+            )
+
+        host = self._session_backend_host
+        storage_root = (
+            host.storage_root
+            if isinstance(host, SessionBackendHostStorageRoot)
+            else None
+        )
+        loop_claim = (
+            LoopSchedulerClaim(owner, storage_root)
+            if storage_root is not None
+            else None
+        )
+
+        async def on_carried_on_turn(session_id: str) -> None:
+            if left_turns.adopt_carried_on(owner, session_id):
+                return
+            parked = sessions.parked(session_id)
+            if parked is not None and (root := parked.root()) is not None:
+                await interrupt_running_turn(root)
+
+        self._scheduled_loops.register_owner(
+            owner,
+            list_loops=list_loops,
+            open_and_fire=open_and_fire,
+            sessions=sessions,
+            lender=lender,
+            storage_root=storage_root,
+            claim=loop_claim,
+            ready=self._first_listing_answered,
             loop_reopens=LoopReopenReporting(
                 report_loop_reopens,
                 loops_of=(
-                    _stored_loops_of(host.storage_root)
-                    if isinstance(host, SessionBackendHostStorageRoot)
-                    else None
+                    _stored_loops_of(storage_root) if storage_root is not None else None
                 ),
             ),
+            on_carried_on_turn=on_carried_on_turn,
         )
 
     def _lacks_process_lender(self) -> bool:
@@ -3968,13 +4479,41 @@ async def _resolved(value: bool) -> bool:
     return value
 
 
-def _harness_code(exc: SessionBackendError) -> str | None:
-    code = exc.data.get("harnessCode") if isinstance(exc.data, dict) else None
-    return code if isinstance(code, str) else None
-
-
 # Conflicts the harness raises because the session is running or held.
 _BUSY_HARNESS_CODES = frozenset({"session_busy"})
+
+_ROUTED_SESSION_MUTATION_METHODS = frozenset({
+    "session/rename",
+    "session/relocate",
+    "session/move",
+    "session/pin",
+    "session/archive",
+    "session/markAsSeen",
+    "session/markAsUnseen",
+})
+
+
+def _session_busy(session_id: str, process_id: int | None) -> RequestFailure:
+    details: dict[str, Any] = {"session_id": session_id}
+    if process_id is not None:
+        details["process_id"] = process_id
+    return RequestFailure(
+        ProtocolErrorCode.CONFLICT,
+        f"Session is already open: {session_id}",
+        {
+            "refusal": PEER_REFUSAL_BUSY,
+            "harnessCode": "session_busy",
+            "details": details,
+        },
+    )
+
+
+def _is_session_busy_error(exc: SessionBackendError | RequestFailure) -> bool:
+    return (
+        exc.code is ProtocolErrorCode.CONFLICT
+        and isinstance(exc.data, dict)
+        and exc.data.get("harnessCode") in _BUSY_HARNESS_CODES
+    )
 
 
 def _kept_reason(code: ProtocolErrorCode, data: object) -> StorageSessionKeptReason:
@@ -4057,6 +4596,22 @@ def _settle_platform_credentials(
         pending.set_exception(
             RuntimeError("Desktop returned an invalid platform credential response")
         )
+
+
+def _initialize_requests_desktop_isolation(params: dict[str, Any]) -> bool:
+    """Whether an ``initialize`` payload is a Desktop / host-auth connection.
+
+    Used before ``_initialize`` stores ``_client_info`` so the request-scoped
+    API-key policy isolates CLI OIDC for the whole first request.
+    """
+    client_info = params.get("clientInfo")
+    if isinstance(client_info, dict) and client_info.get("entrypoint") == "desktop":
+        return True
+    capabilities = params.get("capabilities")
+    return (
+        isinstance(capabilities, dict)
+        and capabilities.get("platformCredentials") is not None
+    )
 
 
 def _omits_session_id(method: str, raw_params: dict[str, Any]) -> bool:

@@ -468,6 +468,19 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
         """The first GitHub remote, when this checkout has one."""
         return find_github_remote(self._repo)
 
+    def push_remote_url(self, branch: str) -> str | None:
+        """Where `git push` sends `branch`, as git resolves its push remote."""
+        remote = (
+            self.run("config", "--get", f"branch.{branch}.pushRemote", missing_ok=True)
+            or self.run("config", "--get", "remote.pushDefault", missing_ok=True)
+            or self.run("config", "--get", f"branch.{branch}.remote", missing_ok=True)
+            or _DEFAULT_REMOTE
+        )
+        try:
+            return self.run("remote", "get-url", "--push", remote.strip())
+        except GitError:
+            return None
+
     def has_commits(self) -> bool:
         # Refs only: peeling HEAD to its commit opens the packs, which takes
         # seconds in a partial clone with thousands of them.
@@ -801,8 +814,12 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
                 # --no-track: tracking a remote start point writes the shared
                 # .git/config, and git fails rather than waits on its lock, so
                 # two sessions creating worktrees at once would fail one.
+                # --force only overrides a registration whose directory is
+                # gone, such as one an interrupted removal left behind. -b
+                # still refuses an existing branch, and add a non-empty target.
                 create = [
                     "add",
+                    "--force",
                     "--no-checkout",
                     "--no-track",
                     "-b",

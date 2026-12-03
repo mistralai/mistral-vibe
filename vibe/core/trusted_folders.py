@@ -272,6 +272,9 @@ class TrustedFoldersManager:
     def trust_for_session(self, path: Path) -> None:
         self._session_trusted.append(self._normalize_path(path))
 
+    def session_trusted_paths(self) -> tuple[str, ...]:
+        return tuple(sorted(set(self._session_trusted)))
+
     def revoke_session_trust(self, path: Path) -> None:
         """Undo one ``trust_for_session`` grant.
 

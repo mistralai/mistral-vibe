@@ -86,6 +86,11 @@ async def test_refuses_api_key_mode(monkeypatch, process_services) -> None:
 async def test_signed_out_reports_reauthentication_without_a_fallback(
     monkeypatch, tokens, process_services
 ) -> None:
+    from vibe.core.config import (
+        EnvValueOrigin,
+        forget_env_value_origin,
+        record_env_value_origin,
+    )
     from vibe.setup.auth._auth_mechanism import (
         AuthMechanism,
         write_persisted_auth_mechanism,
@@ -95,16 +100,22 @@ async def test_signed_out_reports_reauthentication_without_a_fallback(
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
     monkeypatch.setattr(OidcCredentialStore, "_load", lambda self: None)
     monkeypatch.setenv("MISTRAL_API_KEY", "api-key")
-    client, client_transport, server_transport = await setup_client(
-        entrypoint="cli", process_services=process_services
+    record_env_value_origin(
+        "MISTRAL_API_KEY", "api-key", EnvValueOrigin.VIBE_HOME_ENV_FILE
     )
     try:
-        with pytest.raises(Exception, match="sign in again") as error:
-            await client.request(_METHOD, {"url": "https://api.mistral.ai/v1"})
-        assert "api-key" not in str(error.value)
+        client, client_transport, server_transport = await setup_client(
+            entrypoint="cli", process_services=process_services
+        )
+        try:
+            with pytest.raises(Exception, match="sign in again") as error:
+                await client.request(_METHOD, {"url": "https://api.mistral.ai/v1"})
+            assert "api-key" not in str(error.value)
+        finally:
+            await client_transport.close()
+            await server_transport.close()
     finally:
-        await client_transport.close()
-        await server_transport.close()
+        forget_env_value_origin("MISTRAL_API_KEY")
 
 
 @pytest.mark.asyncio

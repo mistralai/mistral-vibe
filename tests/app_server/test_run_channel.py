@@ -523,6 +523,7 @@ async def test_a_conflicting_mistral_run_key_fails_session_start_in_oidc_mode(
     )
 
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
 
     async with FakeAgentServer(sockets[0], tmp_path):

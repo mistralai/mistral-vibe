@@ -1,4 +1,4 @@
-//! The startup terminal probe: one query for the palette and pixel-report support, read until DA1.
+//! The startup terminal probe: one query for pixel-report support and XTVERSION, read until DA1.
 
 use vibe_rs::terminal_capabilities::{from_response, read, xtversion, Capabilities};
 use vibe_rs::terminal_probe::is_answered;
@@ -38,7 +38,6 @@ mod unix {
 
     use vibe_rs::mouse::pixels::reported_cell;
     use vibe_rs::terminal_capabilities::read;
-    use vibe_rs::terminal_colors;
     use vibe_rs::terminal_probe::{query, request};
 
     fn pty() -> (File, File) {
@@ -89,19 +88,6 @@ mod unix {
     fn a_terminal_answering_only_device_attributes_keeps_cell_reports() {
         let response = probe_with_reply(b"\x1b[?62;22c");
         assert_eq!(reported_cell(&response), None);
-        assert!(terminal_colors::read(&response).iter().all(Option::is_none));
-    }
-
-    #[test]
-    fn palette_replies_come_back_with_the_pixel_replies() {
-        let response = probe_with_reply(
-            b"\x1b]4;4;rgb:0000/0000/eeee\x1b\\\x1b]4;6;rgb:0000/cdcd/cdcd\x1b\\\x1b]4;12;rgb:5c5c/5c5c/ffff\x1b\\\x1b[?1016;2$y\x1b[6;36;17t\x1b[?62;22c",
-        );
-        let palette = terminal_colors::read(&response);
-        assert_eq!(palette[4], Some([0x00, 0x00, 0xee]));
-        assert_eq!(palette[6], Some([0x00, 0xcd, 0xcd]));
-        assert_eq!(palette[12], Some([0x5c, 0x5c, 0xff]));
-        assert_eq!(reported_cell(&response), Some((17, 36)));
     }
 
     #[test]

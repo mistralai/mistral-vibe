@@ -1,3 +1,5 @@
+use rmcp::model::{MetaObject, TextContent};
+
 use super::transcript::{Item, OMITTED_LEVEL, ViewTexts, message_items, reduce};
 use super::{CompactionBudget, Prompts};
 use crate::core::config::{ImageCostRule, ImageDeliveryMode};
@@ -882,8 +884,34 @@ fn collect_user_messages(
             remaining -= cost;
             continue;
         }
-        if let Some(message) = cut_user_message(stored, remaining, image_delivery, image_cost)? {
-            selected.push(message);
+        let mut probe = StoredMessage {
+            message: Message::User {
+                content: Vec::new(),
+                context: false,
+            },
+            source: stored.source,
+            turn_index: stored.turn_index,
+            turn_id: stored.turn_id.clone(),
+            instructions: stored.instructions.clone(),
+        };
+        let mut cut_cost = 0;
+        let cut = longest_fitting_cut(&stored.message, remaining, |candidate| {
+            probe.message = candidate;
+            let cost = estimate_user_message_tokens(&probe, image_delivery, image_cost)?;
+            if cost <= remaining {
+                cut_cost = cost;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })?;
+        if let Some(cut) = cut {
+            probe.message = cut.message;
+            selected.push(probe);
+            if cut.omitted_only {
+                remaining -= cut_cost;
+                continue;
+            }
         } else if selected.is_empty() && holds_image(&stored.message) {
             // An image cannot be cut, and leaving it out would drop it unseen:
             // the newest one goes whole, and the rebuild fits with it or is
@@ -895,25 +923,6 @@ fn collect_user_messages(
     }
     selected.reverse();
     Ok(selected)
-}
-
-/// The longest cut of a text user message that fits `max_tokens` with its
-/// framing; `None` when no cut fits.
-fn cut_user_message(
-    stored: &StoredMessage,
-    max_tokens: usize,
-    image_delivery: ImageDeliveryMode,
-    image_cost: ImageCostRule,
-) -> Result<Option<StoredMessage>, CoreError> {
-    let with_cut = |cut: &Message| {
-        let mut message = stored.clone();
-        message.message = cut.clone();
-        message
-    };
-    let cut = longest_fitting_cut(&stored.message, max_tokens, |cut| {
-        Ok(estimate_user_message_tokens(&with_cut(cut), image_delivery, image_cost)? <= max_tokens)
-    })?;
-    Ok(cut.map(|cut| with_cut(&cut)))
 }
 
 /// What a carried user message adds to the rebuilt history, its message
@@ -932,20 +941,12 @@ fn estimate_user_message_tokens(
     Ok(usize::try_from(tokens).unwrap_or(usize::MAX))
 }
 
-fn truncate_text_user_message(message: &Message, max_tokens: usize) -> Option<Message> {
-    let Message::User { content, .. } = message else {
-        return None;
-    };
-    let text = content
-        .iter()
-        .map(|block| match block {
-            ContentBlock::Text(content) => Some(content.text.as_str()),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()?
-        .join("\n");
-    let truncated = truncate_middle_to_tokens(&text, max_tokens);
-    (!truncated.is_empty()).then(|| Message::user_text(truncated))
+/// Meta key marking a text block to omit when compaction cuts a user message.
+const OMIT_FROM_CUT_META_KEY: &str = "core.omitFromCut";
+
+struct CutUserMessage {
+    message: Message,
+    omitted_only: bool,
 }
 
 fn approx_token_count(text: &str) -> usize {
@@ -1050,70 +1051,131 @@ fn fit_user_message_to_budget(
     image_delivery: ImageDeliveryMode,
     image_cost: ImageCostRule,
 ) -> Result<Option<Vec<StoredMessage>>, CoreError> {
-    let with_cut = |cut: &Message| {
-        let mut candidate = messages.to_vec();
-        candidate[index].message = cut.clone();
-        candidate
-    };
+    let mut candidate = messages.to_vec();
     let cut = longest_fitting_cut(
         &messages[index].message,
         usize::try_from(token_threshold).unwrap_or(usize::MAX),
-        |cut| {
+        |probe| {
+            candidate[index].message = probe;
             Ok(
-                estimate_model_input_tokens(&with_cut(cut), tools, image_delivery, image_cost)?
+                estimate_model_input_tokens(&candidate, tools, image_delivery, image_cost)?
                     < token_threshold,
             )
         },
     )?;
-    Ok(cut.map(|cut| with_cut(&cut)))
+    Ok(cut.map(|cut| {
+        candidate[index].message = cut.message;
+        candidate
+    }))
 }
 
 /// The longest middle cut of a text user message, in text tokens up to
-/// `max_tokens`, that `fits`. The cut counts text only while `fits` sees
-/// framing and escaping too, so the length is searched rather than
-/// derived. `None` when the message has non-text content or no cut fits.
+/// `max_tokens`, that `fits`. Text blocks marked with `core.omitFromCut: true`
+/// are omitted unless omitting them leaves no non-whitespace text, in which
+/// case all text blocks are kept. Retained block `_meta` is merged in order
+/// (first-seen key wins) and the `context` flag is preserved. The cut counts
+/// text only while `fits` sees framing and escaping too, so the length is
+/// searched rather than derived. `None` when the message has non-text content
+/// or no cut fits.
 fn longest_fitting_cut(
     message: &Message,
     max_tokens: usize,
-    mut fits: impl FnMut(&Message) -> Result<bool, CoreError>,
-) -> Result<Option<Message>, CoreError> {
-    let Some(text) = text_user_message(message) else {
+    mut fits: impl FnMut(Message) -> Result<bool, CoreError>,
+) -> Result<Option<CutUserMessage>, CoreError> {
+    let Message::User { content, context } = message else {
         return Ok(None);
     };
-    let mut lower = 1;
-    let mut upper = approx_token_count(&text).min(max_tokens);
-    let mut fitted = None;
-    while lower <= upper {
-        let tokens = lower + (upper - lower) / 2;
-        let Some(cut) = truncate_text_user_message(message, tokens) else {
-            break;
+    let Some(all_blocks) = content
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Text(text) => Some(text),
+            _ => None,
+        })
+        .collect::<Option<Vec<&TextContent>>>()
+    else {
+        return Ok(None);
+    };
+    let retained = all_blocks
+        .iter()
+        .copied()
+        .filter(|block| {
+            block
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get(OMIT_FROM_CUT_META_KEY))
+                != Some(&serde_json::Value::Bool(true))
+        })
+        .collect::<Vec<_>>();
+    let omitted_any = retained.len() < all_blocks.len()
+        && retained.iter().any(|block| !block.text.trim().is_empty());
+    let blocks = if omitted_any { retained } else { all_blocks };
+    let text = blocks
+        .iter()
+        .map(|block| block.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.is_empty() {
+        return Ok(None);
+    }
+
+    let full_tokens = approx_token_count(&text);
+    let (winning_text, truncated) = if full_tokens <= max_tokens
+        && fits(Message::User {
+            content: vec![ContentBlock::text(text.as_str())],
+            context: *context,
+        })? {
+        (text, false)
+    } else {
+        let mut lower = 1;
+        let mut upper = full_tokens.saturating_sub(1).min(max_tokens);
+        let mut fitted_tokens = None;
+        while lower <= upper {
+            let tokens = lower + (upper - lower) / 2;
+            let candidate_text = truncate_middle_to_tokens(&text, tokens);
+            if candidate_text.is_empty() {
+                break;
+            }
+            if fits(Message::User {
+                content: vec![ContentBlock::text(candidate_text)],
+                context: *context,
+            })? {
+                fitted_tokens = Some(tokens);
+                lower = tokens + 1;
+            } else {
+                upper = tokens.saturating_sub(1);
+            }
+        }
+        let Some(tokens) = fitted_tokens else {
+            return Ok(None);
         };
-        if fits(&cut)? {
-            fitted = Some(cut);
-            lower = tokens + 1;
-        } else {
-            upper = tokens.saturating_sub(1);
+        (truncate_middle_to_tokens(&text, tokens), true)
+    };
+
+    let mut merged_meta = MetaObject::default();
+    for block in blocks {
+        let Some(meta) = &block.meta else {
+            continue;
+        };
+        for (key, value) in &meta.0 {
+            merged_meta
+                .0
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
         }
     }
-    Ok(fitted)
+    let mut block = TextContent::new(winning_text);
+    block.meta = (!merged_meta.0.is_empty()).then_some(merged_meta);
+    Ok(Some(CutUserMessage {
+        message: Message::User {
+            content: vec![ContentBlock::Text(block)],
+            context: *context,
+        },
+        omitted_only: omitted_any && !truncated,
+    }))
 }
 
 fn holds_image(message: &Message) -> bool {
     matches!(message, Message::User { content, .. } if content.iter().any(is_image_content))
-}
-
-fn text_user_message(message: &Message) -> Option<String> {
-    let Message::User { content, .. } = message else {
-        return None;
-    };
-    content
-        .iter()
-        .map(|block| match block {
-            ContentBlock::Text(content) => Some(content.text.as_str()),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()
-        .map(|parts| parts.join("\n"))
 }
 
 #[cfg(test)]

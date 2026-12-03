@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 import json
 from pathlib import Path
 import tomllib
@@ -137,26 +138,29 @@ def _persistent_sessions(config_dir: Path, tmp_path: Path) -> None:
     config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
 
 
-def _serve(monkeypatch: pytest.MonkeyPatch) -> tuple[_Multiplex, asyncio.Task[None]]:
+@asynccontextmanager
+async def _serve(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Multiplex]:
     """A multiplexed app-server process, as Desktop starts it."""
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
     peer, transport = memory_transport_pair()
     monkeypatch.setattr(
         StdioJsonRpcTransport, "from_standard_streams", lambda: transport
     )
-    return _Multiplex(peer), asyncio.create_task(serve_stdio(multiplex=True))
+    client = _Multiplex(peer)
+    serving = asyncio.create_task(serve_stdio(multiplex=True))
+    try:
+        yield client
+    finally:
+        await client.aclose()
+        await serving
 
 
 @pytest_asyncio.fixture
 async def desktop(
     _persistent_sessions: None, monkeypatch: pytest.MonkeyPatch
 ) -> AsyncIterator[_Multiplex]:
-    pytest.importorskip("mistralai_vibe_local_harness.vibe")
-    client, serving = _serve(monkeypatch)
-    try:
+    async with _serve(monkeypatch) as client:
         yield client
-    finally:
-        await client.aclose()
-        await serving
 
 
 async def _connect(
@@ -557,6 +561,12 @@ async def test_a_message_alone_tells_no_change(desktop: _Multiplex) -> None:
 
     # Assert
     assert _changes(desktop, "3") - before == 2
+    notices = [
+        frame["params"]
+        for frame in desktop.received.get("3", [])
+        if isinstance(frame, dict) and frame.get("method") == "session/states/changed"
+    ]
+    assert notices[-2:] == [{"sessionId": session_id}, {"sessionId": session_id}]
 
 
 @pytest.mark.asyncio
@@ -760,8 +770,7 @@ async def test_an_ask_of_another_process_is_listed_and_answered_from_this_one(
     # Prepare
     await _connect(desktop, "1")
     session_id, call = await _blocked(desktop, "1", "run it")
-    other, serving = _serve(monkeypatch)
-    try:
+    async with _serve(monkeypatch) as other:
         await _connect(other, "1")
 
         # Do
@@ -773,9 +782,6 @@ async def test_an_ask_of_another_process_is_listed_and_answered_from_this_one(
         again = await _answer(
             other, "1", session_id, _callback_id(call), "approval", _APPROVE
         )
-    finally:
-        await other.aclose()
-        await serving
 
     # Assert
     assert [(e["sessionId"], e["callback"]["callbackId"]) for e in entries] == [
@@ -799,8 +805,7 @@ async def test_an_ask_of_another_process_tells_its_changes_to_this_one(
     # Prepare
     await _connect(desktop, "1")
     session_id, call = await _blocked(desktop, "1", "run it")
-    other, serving = _serve(monkeypatch)
-    try:
+    async with _serve(monkeypatch) as other:
         await _connect(other, "1")
         await _read_until_listed(other, "1")
         before = _changes(other, "1")
@@ -817,9 +822,6 @@ async def test_an_ask_of_another_process_tells_its_changes_to_this_one(
 
         # Assert
         await _until(lambda: _changes(other, "1") > before)
-    finally:
-        await other.aclose()
-        await serving
 
 
 async def _read_until_listed(desktop: _Multiplex, channel: str) -> list[dict[str, Any]]:
@@ -932,8 +934,7 @@ async def test_another_owner_cannot_answer_an_open_ask_through_another_process(
     # Prepare
     await _connect(desktop, "1")
     session_id, call = await _blocked(desktop, "1", "run it")
-    other, serving = _serve(monkeypatch)
-    try:
+    async with _serve(monkeypatch) as other:
         await _connect(other, "1", user="u-2")
         await _connect(other, "2")
         # Confirm cross-process peering is active before Bob probes it.
@@ -945,9 +946,6 @@ async def test_another_owner_cannot_answer_an_open_ask_through_another_process(
             other, "1", session_id, _callback_id(call), "approval", _APPROVE
         )
         alices_list = await _read(other, "2")
-    finally:
-        await other.aclose()
-        await serving
 
     # Assert
     assert bobs_list == []
@@ -1043,9 +1041,9 @@ async def test_after_an_account_switch_a_reopened_session_is_told_to_its_new_own
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("model")
+@pytest.mark.usefixtures("model", "_persistent_sessions")
 async def test_an_ask_open_before_its_session_reopens_tells_its_answer(
-    desktop: _Multiplex, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """*Prepare*: A session waiting on alice's answer to a question, in an app
     server that then exits; a new process reopens the session, its question
@@ -1054,11 +1052,12 @@ async def test_an_ask_open_before_its_session_reopens_tells_its_answer(
     *Assert*: Her listening channel hears that it closed.
     """
     # Prepare
-    await _connect(desktop, "1")
-    session_id, _ = await _blocked(desktop, "1", "ask me", tools=("ask_user_question",))
-    await desktop.aclose()
-    reopened, serving = _serve(monkeypatch)
-    try:
+    async with _serve(monkeypatch) as first:
+        await _connect(first, "1")
+        session_id, _ = await _blocked(
+            first, "1", "ask me", tools=("ask_user_question",)
+        )
+    async with _serve(monkeypatch) as reopened:
         await _connect(reopened, "1", listens=False)
         await _connect(reopened, "3")
         await reopened.request("1", "session/resume", {"sessionId": session_id})
@@ -1079,9 +1078,6 @@ async def test_an_ask_open_before_its_session_reopens_tells_its_answer(
 
         # Assert
         await _until(lambda: _changes(reopened, "3") > before)
-    finally:
-        await reopened.aclose()
-        await serving
 
 
 async def _until_listed(desktop: _Multiplex, channel: str) -> None:
@@ -1116,9 +1112,9 @@ async def test_a_session_another_local_session_started_is_listed(
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("model")
+@pytest.mark.usefixtures("model", "_persistent_sessions")
 async def test_an_ask_open_before_its_session_reopens_tells_its_end_on_interrupt(
-    desktop: _Multiplex, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """*Prepare*: A session waiting on alice's answer to a question, in an app
     server that then exits; a new process reopens the session, its question
@@ -1128,11 +1124,12 @@ async def test_an_ask_open_before_its_session_reopens_tells_its_end_on_interrupt
     longer listed.
     """
     # Prepare
-    await _connect(desktop, "1")
-    session_id, _ = await _blocked(desktop, "1", "ask me", tools=("ask_user_question",))
-    await desktop.aclose()
-    reopened, serving = _serve(monkeypatch)
-    try:
+    async with _serve(monkeypatch) as first:
+        await _connect(first, "1")
+        session_id, _ = await _blocked(
+            first, "1", "ask me", tools=("ask_user_question",)
+        )
+    async with _serve(monkeypatch) as reopened:
         await _connect(reopened, "1", listens=False)
         await _connect(reopened, "3")
         await reopened.request("1", "session/resume", {"sessionId": session_id})
@@ -1154,9 +1151,6 @@ async def test_an_ask_open_before_its_session_reopens_tells_its_end_on_interrupt
         # Assert
         await _until(lambda: _changes(reopened, "3") > before)
         assert await _read(reopened, "3") == []
-    finally:
-        await reopened.aclose()
-        await serving
 
 
 def _reply(reason: str | None = None) -> PendingCallbackAnswerResponse:
@@ -1294,3 +1288,36 @@ async def test_session_states_subscribe_toggles_listening_on_a_live_channel(
 
     # Assert
     assert _changes(desktop, "3") == after_open
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "result_payload",
+    [
+        {"answers": [], "canceled": True},
+        {
+            "answers": [{"question": "Ship?", "answer": "Yes", "isOtherr": True}],
+            "cancelled": False,
+        },
+    ],
+    ids=["misspelled-cancelled", "misspelled-answer-field"],
+)
+async def test_pending_callback_answer_rejects_unknown_question_result_fields(
+    desktop: _Multiplex, result_payload: dict[str, Any]
+) -> None:
+    from vibe.app_server.protocol import ProtocolErrorCode
+
+    await _connect(desktop, "1")
+
+    reply = await desktop.call(
+        "1",
+        "session/pendingCallback/answer",
+        {
+            "sessionId": "session-1",
+            "callbackId": "cb-1",
+            "kind": "user_input",
+            "output": {"type": "user_input", "result": result_payload},
+        },
+    )
+
+    assert reply["error"]["code"] == ProtocolErrorCode.INVALID_PARAMS

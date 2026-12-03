@@ -112,6 +112,22 @@ async def test_a_custom_compaction_prompt_id_is_flagged_as_no_longer_used() -> N
     assert _issues({"compaction_prompt_id": "compact"}) == {}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [["lean"], []])
+async def test_the_removed_installed_agents_setting_loads_without_a_notice(
+    value: list[str],
+) -> None:
+    # `/leanstall` wrote it, and no agent needs installing since Lean left.
+    config = await _supplied({"strict_config": True, "installed_agents": value})
+
+    assert not config.validation_warnings
+    for layer in ("user-toml", "project-toml", "agent-profile"):
+        assert _issues({"installed_agents": value}, layer=layer) == {}
+    schema = config_json_schema(VibeConfigSchema)["properties"]["installed_agents"]
+    assert schema["deprecated"] is True
+    assert schema["type"] == "array"
+
+
 def test_tool_paths_left_in_a_config_is_flagged_as_no_longer_used() -> None:
     # The startup migration drops it from the files Vibe writes, but not from
     # an agent profile.

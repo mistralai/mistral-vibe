@@ -107,6 +107,8 @@ GROWTHBOOK_CONFIG_MAPPINGS: Final[
     ExperimentName.BASH_DESCRIPTIONS: (
         ("experimental_enable_bash_descriptions", _map_on),
     ),
+    ExperimentName.PR_AUTO_FIX: (("experimental_enable_pr_auto_fix", _map_on),),
+    ExperimentName.TARGET_RUNTIME: (("experimental_target_runtime", _map_on),),
 }
 
 

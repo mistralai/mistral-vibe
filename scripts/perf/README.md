@@ -25,6 +25,10 @@ uv run python -m scripts.perf compare origin/main HEAD --placement 1x30,3x10 --r
 # The same build on two runtimes
 uv run python -m scripts.perf compare HEAD@local HEAD@target
 
+# Shared-resources benchmark (0 -> 1 -> 10 -> 20 sessions + post-close retention)
+uv run python -m scripts.perf shared run .@local
+uv run python -m scripts.perf shared compare origin/main@local .@local
+
 # A two-minute end-to-end check of the tool itself
 uv run python -m scripts.perf smoke
 ```
@@ -160,6 +164,25 @@ Runs are only comparable when the machine behaves the same:
 
 `tests/scripts/perf/` checks the reports offline, and its smoke test runs `perf smoke` (about two
 minutes) when `VIBE_PERF_SMOKE=1` is set. No CI job sets it yet.
+
+## Shared-resources benchmark (`scripts.perf shared`)
+
+Measures per-session resource scaling and post-close retention on one multiplexed app server,
+always inside a scratch `VIBE_HOME` and temporary git repo:
+
+```bash
+uv run python -m scripts.perf shared run .@local --out local.json --summary local.md
+uv run python -m scripts.perf shared run .@target --scenarios empty,history
+uv run python -m scripts.perf shared compare origin/main@local .@local --traced
+```
+
+Scenarios (`--scenarios`):
+
+- `empty`: `0 -> 1 -> 10 -> 20` sessions (1 turn each) + close-all post-close retention.
+- `history`: `0 -> 1 -> 10 -> 20` resumed sessions with `--turns` turns (default `200`) + close-all retention.
+- `stdio_mcp`: `0 -> 1 -> 10` sessions calling `--mcp-servers` (default `3`) local fake stdio MCP servers via `run_typescript` + post-close orphan check (skipped on `target` until stdio MCPs are wired there).
+
+Primary runs keep `tracemalloc` off so OS physical footprint and CPU are undistorted; pass `--traced` to start `tracemalloc(1)` after `0_sessions` and list the top 20 incremental retainer lines.
 
 ## Other app-server benchmarks
 

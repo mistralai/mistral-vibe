@@ -30,6 +30,23 @@ def load_keyed_entry(
     return record[0] if record is not None else None
 
 
+def load_all_keyed_records[T](
+    path: Path, *, parse: Callable[[Any], T | None]
+) -> dict[str, tuple[T, int]]:
+    parsed: dict[str, tuple[T, int]] = {}
+    for key, entry in _read_entries(path).items():
+        if not isinstance(key, str) or not isinstance(entry, dict):
+            continue
+        stored_at = entry.get("stored_at_timestamp")
+        payload = entry.get("payload")
+        if not isinstance(stored_at, int):
+            continue
+        value = parse(payload)
+        if value is not None:
+            parsed[key] = (value, stored_at)
+    return parsed
+
+
 def load_keyed_record[T](
     path: Path, key: str, *, ttl_seconds: int, parse: Callable[[Any], T | None]
 ) -> tuple[T, int] | None:

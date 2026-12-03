@@ -324,6 +324,90 @@ def test_eviction_keeps_the_lock_a_waiting_refresh_holds(repo: Path) -> None:
     assert not _templates()
 
 
+@pytest.fixture
+def clones_or_fake_reflinks(
+    host_platform: str, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Native clones where the volume has them, else Linux reflinks faked."""
+    del host_platform, config_dir
+    if _can_clone_here():
+        return
+    if sys.platform != "linux":
+        pytest.skip("Volume does not support copy-on-write cloning")
+    monkeypatch.setattr(_linux, "_ioctl_ficlone", _fake_ficlone)
+    monkeypatch.setattr(_linux, "_filesystem_magic", lambda _p: 0x58465342)
+
+
+clones = pytest.mark.usefixtures("clones_or_fake_reflinks")
+
+
+@clones
+def test_parallel_creations_all_clone_while_another_clone_reads_the_template(
+    repo: Path,
+) -> None:
+    """A clone in flight holds the template shared: a parallel creation still
+    clones, and the refresh that follows a creation does not hold it up.
+    """
+    created = _create(repo, "first")
+    _create(repo, "second")
+    template = copy_on_write._Template(created.root.parent.name)
+
+    with template.locked(blocking=False, shared=True) as held:
+        assert held
+        with WorktreeRepository.open(repo, copy_on_write=True) as repository:
+            third = repository.prepare("third")
+
+    for thread in list(_refreshes.values()):
+        thread.join()
+    assert third.copy_on_write is CopyOnWriteOutcome.CLONED
+    assert _git(third.root, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+@clones
+def test_a_creation_does_not_clone_a_template_a_refresh_is_rewriting(
+    repo: Path,
+) -> None:
+    created = _create(repo, "first")
+    _create(repo, "second")
+    template = copy_on_write._Template(created.root.parent.name)
+
+    with template.locked(blocking=False) as held:
+        assert held
+        with WorktreeRepository.open(repo, copy_on_write=True) as repository:
+            third = repository.prepare("third")
+
+    for thread in list(_refreshes.values()):
+        thread.join()
+    assert third.copy_on_write is CopyOnWriteOutcome.TEMPLATE_PENDING
+    assert _git(third.root, "status", "--porcelain") == ""
+
+
+@clones
+def test_a_refresh_that_must_rebuild_waits_for_clones_reading_the_template(
+    repo: Path,
+) -> None:
+    created = _create(repo, "first")
+    _create(repo, "second")
+    bucket = created.root.parent.name
+    template = copy_on_write._Template(bucket)
+    origin = repo.parent / "origin"
+    (origin / "src" / "f0.txt").write_text("changed\n")
+    _git(origin, "commit", "-qam", "next")
+    _git(repo, "fetch", "-q")
+
+    with template.locked(blocking=False, shared=True) as held:
+        assert held
+        rebuild = threading.Thread(target=refresh, args=(repo, bucket))
+        rebuild.start()
+        rebuild.join(timeout=0.5)
+        assert rebuild.is_alive()
+        assert template.ready
+
+    rebuild.join()
+    assert template.ready
+    assert (template.path / "src" / "f0.txt").read_text() == "changed\n"
+
+
 @linux_only
 def test_linux_reflink_clones_tree_preserving_mode_symlinks_and_mtime(
     repo: Path, monkeypatch: pytest.MonkeyPatch

@@ -1,4 +1,4 @@
-"""A tab wider than the box ellipsizes its header and keeps its brackets and `✓`."""
+"""A tab wider than the box ellipsizes its header and keeps its padding and `✓`."""
 
 from __future__ import annotations
 
@@ -36,4 +36,4 @@ timeline: Timeline = [
     _LEFT,
 ]
 
-screen_contains = ("│ [Authentic… ✓] │", "│  DB            │")
+screen_contains = ("│  Authentic… ✓  │", "│  DB            │")

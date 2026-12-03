@@ -326,7 +326,8 @@ async def test_a_turn_never_asks_when_the_setting_is_off(
 
 class _SignedIn(ApiKeyPlatformCredentialProvider):
     def __init__(self) -> None:
-        super().__init__("MISTRAL_API_KEY")
+        super().__init__("")
+        self._fixed_api_key = "test-key"
 
 
 @pytest.mark.asyncio

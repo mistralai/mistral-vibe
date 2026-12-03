@@ -131,35 +131,50 @@ fn kinds_sharing_a_verb_merge_into_one_segment() {
     );
 }
 
-/// Once a kind has a settled call, its new calls only tick the count, so the header never flips wording.
+/// A live group counts each call as running until it settles, next to the settled calls of its kind.
 #[test]
-fn a_live_group_folds_running_calls_into_a_settled_kind() {
+fn a_live_group_counts_running_calls_apart_from_settled_ones() {
     let mut transcript = live(&[effect_of_kind("e1", "running", Some("tool"))]);
     transcript.add(&json!({"entry": effect_of_kind("e2", "running", Some("tool"))}));
     let label = |transcript: &Transcript| transcript.group_of("e1").expect("groups").label();
     assert_eq!(label(&transcript), "Calling 2 tools");
 
     transcript.add(&json!({"entry": effect_of_kind("e1", "completed", Some("tool"))}));
-    assert_eq!(label(&transcript), "Called 2 tools");
+    assert_eq!(label(&transcript), "Calling 1 tool, called 1 tool");
 
     transcript.add(&json!({"entry": effect_of_kind("e3", "running", Some("tool"))}));
     transcript.add(&json!({"entry": effect_of_kind("e4", "running", Some("shell"))}));
-    assert_eq!(label(&transcript), "Running 1 command, called 3 tools");
+    assert_eq!(
+        label(&transcript),
+        "Calling 2 tools, running 1 command, called 1 tool"
+    );
 
     transcript.add(&json!({"entry": effect_of_kind("e2", "completed", Some("tool"))}));
     transcript.add(&json!({"entry": effect_of_kind("e3", "completed", Some("tool"))}));
     assert_eq!(label(&transcript), "Running 1 command, called 3 tools");
 }
 
-/// A running call folds into a settled kind sharing its verb, as the header merges them.
+/// A running command after settled ones reads `Running 1 command, ran 2 commands`.
 #[test]
-fn a_live_group_folds_running_calls_into_a_settled_verb() {
+fn a_running_command_reads_apart_from_settled_commands() {
+    let transcript = live(&[
+        effect_of_kind("e1", "completed", Some("shell")),
+        effect_of_kind("e2", "completed", Some("shell")),
+        effect_of_kind("e3", "running", Some("shell")),
+    ]);
+    let label = transcript.group_of("e1").expect("groups").label();
+    assert_eq!(label, "Running 1 command, ran 2 commands");
+}
+
+/// A running call keeps its verb next to a settled kind sharing the past verb.
+#[test]
+fn a_running_search_reads_apart_from_a_settled_command() {
     let transcript = live(&[
         effect_of_kind("e1", "completed", Some("shell")),
         effect_of_kind("e2", "running", Some("file_search")),
     ]);
     let label = transcript.group_of("e1").expect("groups").label();
-    assert_eq!(label, "Ran 1 command and 1 search");
+    assert_eq!(label, "Running 1 search, ran 1 command");
 }
 
 /// A running subagent keeps its wording next to settled commands: it can run for minutes.
@@ -185,6 +200,59 @@ fn a_finalized_group_reads_as_settled() {
         transcript.group_of("e1").expect("groups").label(),
         "Called 2 tools"
     );
+}
+
+/// A steer below a group leaves it live while its call runs and the turn does, then settled.
+#[test]
+fn a_steer_keeps_a_running_call_live_until_it_settles() {
+    let mut transcript = split_while_running(user("s1", "also check the docs").json());
+    assert!(!finalized(&transcript));
+
+    transcript.add(&json!({"entry": in_turn(effect("e2", "completed"), "t1")}));
+    assert!(finalized(&transcript));
+}
+
+/// A turn that ends, or is interrupted, with the call still running settles the split group.
+#[test]
+fn a_split_group_settles_when_its_turn_stops_running() {
+    let mut transcript = split_while_running(user("s1", "also check the docs").json());
+    transcript.set_active_turn(None);
+    assert!(finalized(&transcript));
+}
+
+/// A reply splits a group like a steer does: its running call still keeps it live.
+#[test]
+fn a_reply_keeps_a_running_call_live_too() {
+    let transcript = split_while_running(assistant("m1", "still building").json());
+    assert!(!finalized(&transcript));
+}
+
+/// A call left running by an earlier turn never keeps its group live.
+#[test]
+fn a_call_of_another_turn_does_not_keep_a_split_group_live() {
+    let mut transcript = split_while_running(user("s1", "next").json());
+    transcript.set_active_turn(Some("t2".to_owned()));
+    assert!(finalized(&transcript));
+}
+
+fn in_turn(mut entry: Value, turn: &str) -> Value {
+    entry["turnId"] = json!(turn);
+    entry
+}
+
+/// Turn `t1` runs `e1` (settled) and `e2` (running), then `row` splits them off the tail.
+fn split_while_running(row: Value) -> Transcript {
+    let mut transcript = live(&[
+        in_turn(effect("e1", "completed"), "t1"),
+        in_turn(effect("e2", "running"), "t1"),
+    ]);
+    transcript.set_active_turn(Some("t1".to_owned()));
+    transcript.add(&json!({"entry": in_turn(row, "t1")}));
+    transcript
+}
+
+fn finalized(transcript: &Transcript) -> bool {
+    transcript.group_of("e1").expect("groups").finalized
 }
 
 fn tool_call(id: &str, state: &str, tool_name: &str) -> Value {

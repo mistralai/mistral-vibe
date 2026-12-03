@@ -393,7 +393,7 @@ def answer_for_process(
     sessions: OpenSessions,
     left_turns: LeftTurns,
     hosts: SessionHosts,
-    states_changed: Callable[[Owner], None],
+    states_changed: Callable[[Owner, str | None], None],
 ) -> AnswerHere:
     """How a multiplexed process answers its peers for one owner. The
     process asked names what no channel here holds, from the same store.
@@ -404,6 +404,7 @@ def answer_for_process(
         account: bool,
         method: Method,
         callback_answer: PendingCallbackAnswerParams | None,
+        session_id: str | None = None,
     ) -> (
         TurnsInFlightReadResponse
         | TurnsInFlightInterruptResponse
@@ -429,7 +430,7 @@ def answer_for_process(
                     held_roots(owner, view), hosts, callback_answer
                 )
             case "states_changed":
-                states_changed(owner)
+                states_changed(owner, session_id)
                 return SessionStatesChangeHeard()
             case _:
                 assert_never(method)

@@ -45,6 +45,16 @@ pub(super) fn connectors_text(with_skill_tool: bool) -> String {
     text
 }
 
+/// The end of a system prompt that holds the catalogs: the skills catalog,
+/// then the connector inventory.
+pub(super) fn system_prompt_tail(skill_names: &[&str]) -> String {
+    format!(
+        "{}\n\n{}",
+        skills_catalog(skill_names),
+        connectors_text(true)
+    )
+}
+
 pub(super) fn connectors_message(with_skill_tool: bool) -> Value {
     note("core.connectors", &connectors_text(with_skill_tool))
 }

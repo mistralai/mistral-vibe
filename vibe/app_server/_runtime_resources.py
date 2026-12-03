@@ -22,7 +22,6 @@ from vibe.app_server.models import (
 from vibe.app_server.protocol import (
     AccountReadParams,
     AccountReadResponse,
-    AgentInstallParams,
     AgentsListParams,
     AgentsListResponse,
     AgentSwitchParams,
@@ -361,20 +360,6 @@ class AgentResource:
         )
         self._state.apply_runtime(response.runtime)
         return response.runtime.active_approval_policy
-
-    async def set_installed(self, agent_name: str, *, installed: bool) -> None:
-        client = await self._connection.connect()
-        method = "agents/install" if installed else "agents/uninstall"
-        response = validate_wire(
-            AgentsListResponse,
-            await client.request(
-                method,
-                AgentInstallParams(
-                    session_id=self._state.session_id, agent_name=agent_name
-                ),
-            ),
-        )
-        self._state.apply_agents(response)
 
 
 class RuntimeResource:

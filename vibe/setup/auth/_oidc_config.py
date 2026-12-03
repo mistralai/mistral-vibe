@@ -1,13 +1,27 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import os
-from typing import Literal
+import sys
+from typing import Literal, cast
 from urllib.parse import urlsplit
 
-from vibe.utils.oidc_marker import oidc_enabled
+
+def oidc_enabled() -> bool:
+    return os.environ.get("VIBE_CLI_OIDC_ENABLED", "").lower() in {"1", "true"}
+
 
 type OidcFlow = Literal["browser", "device"]
+type OidcFlowPreference = Literal["auto", "browser", "device"]
+_ASCII_PRINTABLE_MIN = 0x20
+_ASCII_DEL = 0x7F
+
+
+def has_control_chars(value: str) -> bool:
+    return any(ord(ch) < _ASCII_PRINTABLE_MIN or ord(ch) == _ASCII_DEL for ch in value)
+
+
 type OidcErrorReason = Literal[
     "access_denied",
     "provider_error",
@@ -112,7 +126,11 @@ def _oidc_config_from_env(*, require_flag: bool) -> OidcConfig:
     )
 
 
-def validate_oidc_url(value: str, *, loopback: bool = False) -> str:
+def validate_oidc_url(
+    value: str, *, loopback: bool = False, allow_query: bool = False
+) -> str:
+    if has_control_chars(value) or any(ch.isspace() for ch in value):
+        raise OidcError("OIDC URLs must not contain whitespace or control characters")
     parsed = urlsplit(value)
     try:
         port = parsed.port
@@ -127,13 +145,61 @@ def validate_oidc_url(value: str, *, loopback: bool = False) -> str:
     invalid_scheme = parsed.scheme != "https" and not (
         local and parsed.scheme == "http"
     )
-    if invalid_origin or invalid_scheme or parsed.query or parsed.fragment:
+    if (
+        invalid_origin
+        or invalid_scheme
+        or (parsed.query and not allow_query)
+        or parsed.fragment
+    ):
         raise OidcError("OIDC URLs must use HTTPS (HTTP is allowed only on loopback)")
     if loopback and (not local or parsed.scheme != "http" or not port):
         raise OidcError(
             "OIDC redirect must use HTTP on a loopback IP with a fixed port"
         )
     return value
+
+
+def is_explicit_oidc_flow(
+    requested: OidcFlowPreference | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    """Whether ``requested`` or ``VIBE_CLI_OIDC_FLOW`` explicitly pinned a concrete flow."""
+    if requested in {"browser", "device"}:
+        return True
+    env = os.environ if environ is None else environ
+    return env.get("VIBE_CLI_OIDC_FLOW", "").strip().lower() in {"browser", "device"}
+
+
+def resolve_oidc_flow(
+    requested: OidcFlowPreference | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+    platform: str | None = None,
+) -> OidcFlow:
+    """Choose between the loopback browser flow and the RFC 8628 device flow.
+
+    Explicit ``requested`` (``"browser"`` or ``"device"``) wins over the
+    environment. Otherwise ``VIBE_CLI_OIDC_FLOW`` (``auto``, ``browser``,
+    ``device``) decides; ``auto`` picks ``device`` over SSH or on headless
+    Linux when no ``DISPLAY``/``WAYLAND_DISPLAY`` is usable (a forwarded
+    display still gets the browser flow) and ``browser`` everywhere else.
+    """
+    if requested in {"browser", "device"}:
+        return cast(OidcFlow, requested)
+    env = os.environ if environ is None else environ
+    configured = env.get("VIBE_CLI_OIDC_FLOW", "").strip().lower()
+    if configured in {"browser", "device"}:
+        return cast(OidcFlow, configured)
+    if configured not in {"", "auto"}:
+        raise OidcError("VIBE_CLI_OIDC_FLOW must be 'auto', 'browser', or 'device'")
+    plat = sys.platform if platform is None else platform
+    has_display = bool(env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"))
+    over_ssh = bool(env.get("SSH_CONNECTION") or env.get("SSH_TTY"))
+    # A forwarded display (X11/Wayland over SSH) can still run the loopback
+    # browser flow, so only fall back to device when no display is usable.
+    headless_linux = plat.startswith("linux") and not has_display
+    return "device" if (over_ssh and not has_display) or headless_linux else "browser"
 
 
 @dataclass(frozen=True, slots=True)

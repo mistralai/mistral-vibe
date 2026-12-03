@@ -925,6 +925,7 @@ async def test_app_server_discovers_claude_projects_and_their_sessions(
             worktrees=process_services.worktrees,
             experiments=process_services.experiments,
             model_catalog=process_services.model_catalog,
+            session_configs=process_services.session_configs,
         ),
         session_hosts=NO_SESSION_HOSTS,
     )

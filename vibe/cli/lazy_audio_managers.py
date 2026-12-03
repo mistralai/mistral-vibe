@@ -21,6 +21,7 @@ from vibe.utils.audio import RecordingMode
 if TYPE_CHECKING:
     from vibe.app_server.telemetry_port import ClientTelemetry
     from vibe.cli.audio_request_metadata import RequestMetadataGetter
+    from vibe.core.platform_auth import PlatformCredentialFactory
 
 
 def check_audio_available() -> str | None:
@@ -192,11 +193,15 @@ def create_default_voice_manager(
     config_getter: Callable[[], ConfigView],
     telemetry_client: ClientTelemetry | None,
     request_metadata_getter: RequestMetadataGetter | None,
+    platform_credentials: PlatformCredentialFactory | None = None,
 ) -> VoiceManagerPort:
     return LazyVoiceManager(
         config_getter,
         lambda: _create_real_voice_manager(
-            config_getter, telemetry_client, request_metadata_getter
+            config_getter,
+            telemetry_client,
+            request_metadata_getter,
+            platform_credentials,
         ),
     )
 
@@ -206,11 +211,16 @@ def create_default_narrator_manager(
     summary_generator: TurnSummaryGenerator,
     telemetry_client: ClientTelemetry | None,
     request_metadata_getter: RequestMetadataGetter | None,
+    platform_credentials: PlatformCredentialFactory | None = None,
 ) -> NarratorManagerPort:
     return LazyNarratorManager(
         config_getter,
         lambda: _create_real_narrator_manager(
-            config_getter, summary_generator, telemetry_client, request_metadata_getter
+            config_getter,
+            summary_generator,
+            telemetry_client,
+            request_metadata_getter,
+            platform_credentials,
         ),
     )
 
@@ -219,6 +229,7 @@ def _create_real_voice_manager(
     config_getter: Callable[[], ConfigView],
     telemetry_client: ClientTelemetry | None,
     request_metadata_getter: RequestMetadataGetter | None,
+    platform_credentials: PlatformCredentialFactory | None = None,
 ) -> VoiceManagerPort:
     from vibe.cli.audio_recorder.audio_recorder import AudioRecorder
     from vibe.cli.transcribe.factory import make_transcribe_client
@@ -228,8 +239,16 @@ def _create_real_voice_manager(
     try:
         model = config.transcription.model
         provider = config.transcription.provider
+        credentials = (
+            platform_credentials(provider.api_key_env_var)
+            if platform_credentials is not None
+            else None
+        )
         transcribe_client = make_transcribe_client(
-            provider, model, metadata_getter=request_metadata_getter
+            provider,
+            model,
+            metadata_getter=request_metadata_getter,
+            credentials=credentials,
         )
     except KeyError as exc:
         logger.error(
@@ -243,6 +262,7 @@ def _create_real_voice_manager(
         audio_recorder=AudioRecorder(),
         transcribe_client=transcribe_client,
         telemetry_client=telemetry_client,
+        platform_credentials=platform_credentials,
     )
 
 
@@ -251,6 +271,7 @@ def _create_real_narrator_manager(
     summary_generator: TurnSummaryGenerator,
     telemetry_client: ClientTelemetry | None,
     request_metadata_getter: RequestMetadataGetter | None,
+    platform_credentials: PlatformCredentialFactory | None = None,
 ) -> NarratorManagerPort:
     from vibe.cli.audio_player.audio_player import AudioPlayer
     from vibe.cli.narrator_manager.narrator_manager import NarratorManager
@@ -261,4 +282,5 @@ def _create_real_narrator_manager(
         summary_generator=summary_generator,
         telemetry_client=telemetry_client,
         request_metadata_getter=request_metadata_getter,
+        platform_credentials=platform_credentials,
     )

@@ -26,7 +26,7 @@ fn ctrl_x_h(app: &mut App) -> bool {
 /// Point the fake tmux at `answer` for its `mouse` option and re-read it.
 fn set_tmux_mouse(dir: &Path, answer: &str) {
     std::fs::write(dir.join("mouse"), answer).expect("write tmux answer");
-    tmux::refresh_mouse();
+    tmux::refresh();
 }
 
 /// Enter a tmux session answering `mouse off`, with a temporary `VIBE_HOME`.
@@ -46,6 +46,7 @@ fn mouse_off_session() -> tempfile::TempDir {
     std::env::set_var("PATH", dir.path());
     std::env::set_var("TMUX", "/tmp/tmux-test/default,1,0");
     std::env::set_var("TMUX_PANE", "%3");
+    std::env::set_var("TERM_PROGRAM", "tmux");
     std::env::set_var("VIBE_HOME", dir.path());
     set_tmux_mouse(dir.path(), "off");
     assert!(tmux::mouse_off());
@@ -54,8 +55,8 @@ fn mouse_off_session() -> tempfile::TempDir {
 
 /// Whether a transcript message carries the warning; the box escapes its punctuation.
 fn shown(app: &App) -> bool {
-    const LEAD: &str = "tmux has mouse off";
-    assert!(tmux_hint::text().starts_with(LEAD));
+    const LEAD: &str = "The mouse wheel scrolls the terminal";
+    assert!(tmux_hint::text().contains(LEAD));
     app.view.transcript.lines().any(|entry| match entry.entry {
         HistoryEntry::Message(message) => message
             .content

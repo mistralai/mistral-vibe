@@ -13,8 +13,13 @@ __all__ = [
 
 
 class QuestionModel(BaseModel):
+    # Ignore unknown fields when reading persisted sessions from newer builds,
+    # while keeping the LLM tool JSON schema strict against mistyped arguments.
     model_config = ConfigDict(
-        alias_generator=to_camel, extra="forbid", populate_by_name=True
+        alias_generator=to_camel,
+        extra="ignore",
+        populate_by_name=True,
+        json_schema_extra={"additionalProperties": False},
     )
 
 

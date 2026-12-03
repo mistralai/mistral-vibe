@@ -15,12 +15,20 @@ from vibe.app_server._connection_protocol import InitializeParams
 from vibe.app_server._left_turns import (
     LeftKind,
     LeftTurnAction,
-    close_left_turns_first,
     list_on_own_channel,
     request_on_own_channel,
     resume_on_own_channel,
 )
-from vibe.app_server._runtime import HarnessProcess, create_harness_server
+from vibe.app_server._runtime import (
+    HarnessProcess,
+    HarnessServer,
+    create_harness_server,
+)
+from vibe.app_server._scheduled_loop_registry import (
+    LoopWakeResult,
+    close_background_services_first,
+    fire_loop_on_own_channel,
+)
 from vibe.app_server.multiplex import serve_multiplexed
 from vibe.core.config.harness_files import HarnessFilesManager
 from vibe.core.trusted_folders import trusted_folders_manager
@@ -67,21 +75,30 @@ async def serve_with(
                 services=services,
                 additional_builtin_plugin_roots=additional_builtin_plugin_roots,
             )
-            process.start_connector_warm_up()
             return await create_harness_server(
                 channel,
                 transport_kind="stdio",
                 process=process,
                 open_sessions=services.open_sessions,
                 left_turns=services.left_turns,
+                scheduled_loops=services.scheduled_loops,
                 open_left_turn_channel=open_left_turn_channel,
+                open_loop_channel=open_loop_session_channel,
                 list_on_own_channel=list_left_on_own_channel,
                 request_on_own_channel=request_on_own_session_channel,
                 left_turn_session=left_turn_session,
+                warm_connectors=True,
             )
 
-        async def serve_own_channel(channel: JsonRpcTransport, session_id: str) -> None:
+        async def create_own_channel(
+            channel: JsonRpcTransport, session_id: str
+        ) -> HarnessServer:
             server = await create_channel(channel, None, session_id)
+            assert isinstance(server, HarnessServer)
+            return server
+
+        async def serve_own_channel(channel: JsonRpcTransport, session_id: str) -> None:
+            server = await create_own_channel(channel, session_id)
             await server.serve()
 
         async def serve_listing_channel(channel: JsonRpcTransport) -> None:
@@ -98,6 +115,19 @@ async def serve_with(
         ) -> None:
             await resume_on_own_channel(
                 serve_own_channel, params, session_id, left_turn
+            )
+
+        async def open_loop_session_channel(
+            params: InitializeParams,
+            session_id: str,
+            *,
+            interrupt_left_turn: bool = False,
+        ) -> LoopWakeResult:
+            return await fire_loop_on_own_channel(
+                create_own_channel,
+                params,
+                session_id,
+                interrupt_left_turn=interrupt_left_turn,
             )
 
         async def request_on_own_session_channel(
@@ -121,16 +151,20 @@ async def serve_with(
         finally:
             # Before the sessions it reads stop.
             await peers.close()
-            await close_left_turns_first(services.left_turns, services.open_sessions)
+            await close_background_services_first(
+                services.left_turns,
+                services.scheduled_loops,
+                services.open_sessions,
+                slots=services.resume_slots,
+            )
         return
     if agent_socket is None:
         process = HarnessProcess(
             services=services,
             additional_builtin_plugin_roots=additional_builtin_plugin_roots,
         )
-        process.start_connector_warm_up()
         harness = await create_harness_server(
-            transport, transport_kind="stdio", process=process
+            transport, transport_kind="stdio", process=process, warm_connectors=True
         )
     else:
         harness = await create_harness_server(

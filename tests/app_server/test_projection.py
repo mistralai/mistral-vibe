@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import tomllib
+from typing import Any
 
 import pytest
 import tomli_w
@@ -164,6 +165,16 @@ def test_config_view_projects_enable_sticky_prompt(enabled: bool) -> None:
     legacy_payload = config.model_dump(mode="json", by_alias=True)
     del legacy_payload["enableStickyPrompt"]
     assert type(config).model_validate(legacy_payload).enable_sticky_prompt is True
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_config_view_projects_enable_user_hints(enabled: bool) -> None:
+    config = project_config_view(build_test_vibe_config(enable_user_hints=enabled))
+
+    assert config.model_dump(mode="json", by_alias=True)["enableUserHints"] is enabled
+    legacy_payload = config.model_dump(mode="json", by_alias=True)
+    del legacy_payload["enableUserHints"]
+    assert type(config).model_validate(legacy_payload).enable_user_hints is True
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -490,23 +501,30 @@ def test_config_view_offers_the_thinking_levels_the_model_accepts() -> None:
     }
 
 
-@pytest.mark.parametrize(("written", "runs"), [(None, "low"), ("high", "high")])
+@pytest.mark.parametrize(
+    ("written", "levels", "runs"),
+    [(None, None, "low"), ("high", None, "high"), (None, ["low", "high"], "high")],
+    ids=["unset", "written", "unset-on-listed-levels"],
+)
 def test_config_view_reports_the_thinking_level_the_session_runs(
-    written: str | None, runs: str
+    written: str | None, levels: list[str] | None, runs: str
 ) -> None:
     """*Prepare*: GLM 5.3, which always reasons at low, high or max, with no level
-    written or one of its own.
+    written, one of its own, or no level and its config listing low and high.
     *Do*: Project the config view.
-    *Assert*: The view reports the level the session runs, one of those offered.
-    It used to report the raw config value, off, outside the options, so the
-    picker highlighted another level than the current one.
+    *Assert*: The view reports the level the session runs, one of those offered:
+    a listed set starts on its default, high. It used to report the raw config
+    value, off, outside the options, so the picker highlighted another level
+    than the current one.
     """
     from vibe.acp.utils import make_thinking_response
     from vibe.core.config import ModelConfig
 
-    fields: dict[str, str] = {"name": "zai-glm-5-3", "provider": "mistral"}
+    fields: dict[str, Any] = {"name": "zai-glm-5-3", "provider": "mistral"}
     if written is not None:
         fields["thinking"] = written
+    if levels is not None:
+        fields["thinking_levels"] = levels
     models = [ModelConfig.model_validate({**fields, "alias": "glm"})]
 
     config = project_config_view(
@@ -520,6 +538,39 @@ def test_config_view_reports_the_thinking_level_the_session_runs(
     option = make_thinking_response(config)
     assert option.current_value == runs
     assert runs in {choice.value for choice in option.options}
+
+
+def test_config_view_reports_a_listed_default_when_the_facts_do_not_compile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A model listing low, medium and high with no level, whose
+    route facts fail to compile.
+    *Do*: Project the config view.
+    *Assert*: It still reports the level its sessions start on, high, among the
+    levels it lists, and offers no off it does not have.
+    """
+    from vibe.app_server import _completion_facts
+    from vibe.core.config import ModelConfig
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise _completion_facts.ModelFactsError("No completion profile fits")
+
+    monkeypatch.setattr(_completion_facts, "compile_agent_route_facts", refuse)
+    models = [
+        ModelConfig(
+            name="model-a",
+            provider="mistral",
+            alias="alpha",
+            thinking_levels=["low", "medium", "high"],
+        )
+    ]
+
+    config = project_config_view(
+        build_test_vibe_config(models=models, active_model="alpha")
+    )
+
+    assert config.active_model.thinking == "high"
+    assert config.active_model.thinking_levels == ["low", "medium", "high"]
 
 
 def test_config_view_default_alias_never_follows_the_active_model() -> None:

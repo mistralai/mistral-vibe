@@ -44,4 +44,4 @@ timeline: Timeline = [
     take_snapshot(),
 ]
 
-screen_contains = ("[DB ✓]", "› 2. MongoDB")
+screen_contains = ("│  DB ✓    Framework ", "Which database?", "› 2. MongoDB")

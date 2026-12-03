@@ -125,3 +125,15 @@ def test_posix_pty_helper_flag_runs_the_harness_pty_helper(
 
     assert helper_argv == [["3", "4", "5"]]
     assert exit_info.value.code == 127
+
+
+def test_setup_help_mentions_sign_in_and_api_key(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("sys.argv", ["vibe-acp", "--help"])
+    with pytest.raises(SystemExit) as exit_info:
+        entrypoint.parse_arguments()
+
+    assert exit_info.value.code == 0
+    help_output = capsys.readouterr().out
+    assert "Sign in to Mistral or register an API key, then exit" in help_output

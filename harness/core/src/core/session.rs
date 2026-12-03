@@ -298,6 +298,12 @@ impl HarnessSession {
     pub(crate) fn checkpoint(&self) -> Result<Checkpoint, String> {
         Checkpoint::capture(&self.state)
     }
+
+    /// Read-only: what the active Turn admitted that the model has not seen yet. See
+    /// `HarnessState::pending_model_input`.
+    pub(crate) fn pending_model_input(&self) -> Vec<Message> {
+        self.state.pending_model_input()
+    }
 }
 
 /// Renders a Core failure as a Session Protocol rejection.

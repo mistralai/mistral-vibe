@@ -1,0 +1,17 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "herdr",
+  "version": "1.0.0",
+  "description": "Reports the session's state to the herdr pane the Vibe CLI runs in: idle, working or blocked, the command that resumes the session, and a release on exit.",
+  "author": {
+    "name": "Mistral AI"
+  },
+  "homepage": "https://herdr.dev/docs/add-herdr-support/",
+  "extensions": {
+    "ai.mistral.vibe": {
+      "schemaVersion": 1,
+      "displayName": "Herdr",
+      "defaultEnabled": false
+    }
+  }
+}

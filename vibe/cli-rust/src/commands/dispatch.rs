@@ -53,8 +53,6 @@ pub(super) fn run_command(
         "/reload-plugins" => crate::plugins::reload(app, client),
         "/skills" => crate::skills_browser::show(app, client),
         "/agent" => super::agent::command(app, client, command_args(value)),
-        "/leanstall" => super::leanstall::install_lean(app, client),
-        "/unleanstall" => super::leanstall::uninstall_lean(app, client),
         "/help" => add_text(app, &help_text(app)),
         "/clear" | "/new" | "/clean" => clear_history(app, client, value),
         "/compact" => super::compact::start_compact(app, client, value),

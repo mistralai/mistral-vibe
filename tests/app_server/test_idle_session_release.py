@@ -250,6 +250,20 @@ async def test_a_viewed_session_is_kept_while_its_turn_waits_on_a_question(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("model")
+async def test_reading_auto_fix_for_a_viewed_session_still_lets_it_go(
+    multiplex: _Multiplex, tmp_path: Path
+) -> None:
+    session_id = await _stored_session(multiplex, tmp_path)
+    await _open_for_view(multiplex, "2", session_id)
+
+    await multiplex.request("2", "subscriptions/list", {"sessionId": session_id})
+    await _view(multiplex, "2", session_id, viewing=False)
+
+    await multiplex.wait_for_method("2", "session/released")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
 async def test_a_send_after_the_view_keeps_the_session_without_idle_capability(
     multiplex: _Multiplex, tmp_path: Path
 ) -> None:
@@ -757,6 +771,7 @@ async def test_target_runtime_idle_release_unlocks_stage_two_unload(
                 worktrees=process_services.worktrees,
                 experiments=process_services.experiments,
                 model_catalog=process_services.model_catalog,
+                session_configs=process_services.session_configs,
             ),
             session_hosts=NO_SESSION_HOSTS,
         )
@@ -837,6 +852,7 @@ async def test_target_runtime_idle_release_unlocks_stage_two_unload(
                     worktrees=process_services.worktrees,
                     experiments=process_services.experiments,
                     model_catalog=process_services.model_catalog,
+                    session_configs=process_services.session_configs,
                 ),
                 session_hosts=NO_SESSION_HOSTS,
             )
@@ -870,6 +886,7 @@ class _Root:
     has_tree_turn_work = False
     has_tree_active_work = False
     has_scheduled_loops = False
+    has_subscription_work = False
     runs_loop_turn = False
     turn_end_actions = False
 
@@ -978,7 +995,13 @@ def test_a_session_in_use_is_not_idle(state: PublicSessionState) -> None:
 
 @pytest.mark.parametrize(
     "flag",
-    ["ephemeral", "has_tree_turn_work", "has_tree_active_work", "has_scheduled_loops"],
+    [
+        "ephemeral",
+        "has_tree_turn_work",
+        "has_tree_active_work",
+        "has_scheduled_loops",
+        "has_subscription_work",
+    ],
 )
 def test_a_session_with_backend_work_or_ephemeral_is_not_idle(flag: str) -> None:
     root = _Root()
@@ -1207,6 +1230,7 @@ async def test_a_client_that_disconnects_takes_its_idle_release_with_it(
             worktrees=process_services.worktrees,
             experiments=process_services.experiments,
             model_catalog=process_services.model_catalog,
+            session_configs=process_services.session_configs,
         ),
         session_hosts=NO_SESSION_HOSTS,
     )
@@ -1263,6 +1287,7 @@ async def test_in_flight_delete_blocks_idle_release(
             worktrees=process_services.worktrees,
             experiments=process_services.experiments,
             model_catalog=process_services.model_catalog,
+            session_configs=process_services.session_configs,
         ),
         session_hosts=NO_SESSION_HOSTS,
     )
@@ -1339,6 +1364,7 @@ async def test_idle_check_skips_state_read_when_backend_reports_work(
             worktrees=process_services.worktrees,
             experiments=process_services.experiments,
             model_catalog=process_services.model_catalog,
+            session_configs=process_services.session_configs,
         ),
         session_hosts=NO_SESSION_HOSTS,
     )
@@ -1387,11 +1413,11 @@ async def test_a_subagent_scheduled_loop_blocks_idle_release(tmp_path: Path) -> 
         assert not adapter.has_scheduled_loops
 
         gone_loops = await adapter.child_cron_scheduler("child-gone")
-        await gone_loops.create_interval(60, "Stale\nGone child")
+        await gone_loops.create("60s", "Stale\nGone child")
         assert not adapter.has_scheduled_loops
 
         live_loops = await adapter.child_cron_scheduler("child-live")
-        await live_loops.create_interval(60, "Check\nKeep watching")
+        await live_loops.create("60s", "Check\nKeep watching")
         assert adapter.has_scheduled_loops
         assert not _idle_release.is_unused(adapter, _state())
 
@@ -1477,6 +1503,7 @@ async def test_internal_left_turn_channel_does_not_arm_idle_release(
             worktrees=process_services.worktrees,
             experiments=process_services.experiments,
             model_catalog=process_services.model_catalog,
+            session_configs=process_services.session_configs,
         ),
         session_hosts=NO_SESSION_HOSTS,
         left_turn_session="session-1",

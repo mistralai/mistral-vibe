@@ -19,11 +19,13 @@ from collections.abc import Awaitable, Callable
 import logging
 from typing import Literal
 
+from vibe.app_server._scheduled_loop_registry import keeps_open_for_loops
 from vibe.app_server._session_backend_port import (
     SessionBackend,
     SessionBackendActiveWork,
     SessionBackendEphemeral,
-    SessionBackendScheduledWork,
+    SessionBackendLoopScheduling,
+    SessionBackendSubscriptionWork,
     SessionBackendTreeTurnWork,
     SessionBackendTurnEndActions,
     SessionBackendTurnWork,
@@ -65,10 +67,13 @@ REQUESTS_A_VIEW_SENDS = frozenset({
     "session/turns/list",
     "session/view",
     "skills/list",
+    "subscriptions/list",
 })
 
 
-def has_backend_work(root: SessionBackend) -> bool:
+def has_backend_work(
+    root: SessionBackend, *, loop_handoff_available: bool = False
+) -> bool:
     if isinstance(root, SessionBackendEphemeral) and root.ephemeral:
         return True
     if isinstance(root, SessionBackendTreeTurnWork):
@@ -79,18 +84,30 @@ def has_backend_work(root: SessionBackend) -> bool:
     if isinstance(root, SessionBackendActiveWork) and root.has_tree_active_work:
         return True
     if (
+        # A session woken for auto-fix is idle until its evaluation starts the
+        # turn.
+        isinstance(root, SessionBackendSubscriptionWork) and root.has_subscription_work
+    ) or (
         isinstance(root, SessionBackendTurnEndActions)
         and root.keeps_open_for_turn_end_actions()
     ):
         return True
-    return isinstance(root, SessionBackendScheduledWork) and root.has_scheduled_loops
+    return keeps_open_for_loops(root, loop_handoff_available=loop_handoff_available)
 
 
-def is_unused(root: SessionBackend, state: PublicSessionState) -> bool:
-    if has_backend_work(root):
+def is_unused(
+    root: SessionBackend,
+    state: PublicSessionState,
+    *,
+    loop_handoff_available: bool = False,
+) -> bool:
+    if has_backend_work(root, loop_handoff_available=loop_handoff_available):
         return False
     latest = state.latest_turn
     goal = state.session.goal
+    loops_pin = bool(state.session.loops) and not (
+        loop_handoff_available and isinstance(root, SessionBackendLoopScheduling)
+    )
     return not (
         (latest is not None and latest.status is PublicTurnStatus.IN_PROGRESS)
         or state.is_quiescent is False
@@ -98,7 +115,7 @@ def is_unused(root: SessionBackend, state: PublicSessionState) -> bool:
         or state.active_callbacks
         or state.turn_queue.items
         or state.turn_queue.editing is not None
-        or state.session.loops
+        or loops_pin
         or (goal is not None and goal.status is GoalStatus.ACTIVE)
         or state.session.owes_reply
         or any(process.status == "running" for process in state.background_processes)

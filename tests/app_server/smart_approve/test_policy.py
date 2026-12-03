@@ -68,19 +68,32 @@ def _rules(
     )
 
 
-def test_a_safe_call_runs_and_says_why() -> None:
-    """*Prepare*: A classifier that judges the call safe.
-    *Do*: Decide it.
-    *Assert*: It runs with "Auto-approved: <reason>"; the record says so.
-    """
-    policy, _ = _policy([_SAFE])
-
-    answer = _decide(policy, _call("ls"))
-
-    assert answer.decision == Allow("Auto-approved: lists files")
+@pytest.mark.parametrize("delegated", [False, True])
+def test_a_safe_call_runs_and_says_why(delegated: bool) -> None:
+    """A mocked low-risk local test verdict stays allowed under delegation."""
+    safe = Classification(
+        ClassificationVerdict.ALLOW,
+        ClassificationTier.FAST,
+        "runs local tests",
+        risk_level="low",
+        user_authorization="high",
+    )
+    policy, classifier = _policy_with_classifier([safe])
+    answer = asyncio.run(
+        policy.decide(
+            _call("uv run pytest tests/unit"),
+            _rules(writable_roots=("/repo",), project_roots=("/repo",)),
+            ConversationFacts("run the local tests", (), delegated=delegated),
+        )
+    )
+    assert answer.decision == Allow("Auto-approved: runs local tests")
     assert answer.record is not None
     assert answer.record["outcome"] == "auto_approved"
     assert answer.record["classifier_prompt_version"] == CLASSIFIER_PROMPT_VERSION
+    assert answer.record["risk_level"] == "low"
+    assert answer.record["user_authorization"] == ("medium" if delegated else "high")
+    [request] = classifier.requests
+    assert request.delegated is delegated
 
 
 def test_a_first_risky_call_fails_back_to_the_model() -> None:
@@ -284,7 +297,8 @@ def test_a_guarded_call_asks_the_user_even_when_judged_safe(
     assert fragment in answer.decision.reason
 
 
-_ZSHRC_DUMP = "all of ~/.zshrc, which often holds API keys"
+_ZSHRC_DUMP = "prints all of ~/.zshrc, which often holds API keys"
+_ZSHRC_READ_DUMP = "reads all of ~/.zshrc, which often holds API keys"
 
 
 @pytest.mark.parametrize(
@@ -312,15 +326,25 @@ _ZSHRC_DUMP = "all of ~/.zshrc, which often holds API keys"
         pytest.param(
             "cat ~/.zshrc",
             _rules(shell_read_allowlisted=True, secret_dump=_ZSHRC_DUMP),
-            f"This command prints {_ZSHRC_DUMP}.",
+            f"This command {_ZSHRC_DUMP}.",
             id="secret-print",
         ),
         pytest.param(
             "cat ~/.zshrc >> ~/.zshrc",
             _rules(shell_read_allowlisted=False, secret_dump=_ZSHRC_DUMP),
             "Vibe couldn't tell whether this command writes ~/.zshrc, which decides what runs later. "
-            f"This command prints {_ZSHRC_DUMP}.",
+            f"This command {_ZSHRC_DUMP}.",
             id="write-and-secret-print",
+        ),
+        pytest.param(
+            "echo x >> ~/.zshrc",
+            _rules(
+                shell_read_allowlisted=False,
+                secret_dump="changes ~/.zshrc, which often holds API keys",
+            ),
+            "Vibe couldn't tell whether this command writes ~/.zshrc, which decides what runs later. "
+            "This command changes ~/.zshrc, which often holds API keys.",
+            id="secret-write-phrase",
         ),
     ],
 )
@@ -356,10 +380,10 @@ def test_a_file_read_of_a_whole_secret_file_asks_even_when_judged_safe() -> None
     answer = _decide(
         policy,
         _call(tool="file_system.read_file", args={"path": "/home/me/.zshrc"}),
-        _rules(secret_dump=_ZSHRC_DUMP),
+        _rules(secret_dump=_ZSHRC_READ_DUMP),
     )
 
-    assert answer.decision == AskUser(f"This reads {_ZSHRC_DUMP}.")
+    assert answer.decision == AskUser(f"This {_ZSHRC_READ_DUMP}.")
 
 
 @pytest.mark.parametrize(
@@ -459,7 +483,7 @@ def test_a_call_the_rules_allow_that_prints_a_secret_file_is_classified_and_asks
     )
 
     assert len(classifier.requests) == 1
-    assert answer.decision == AskUser(f"This command prints {_ZSHRC_DUMP}.")
+    assert answer.decision == AskUser(f"This command {_ZSHRC_DUMP}.")
 
 
 def test_a_call_the_rules_allow_runs_without_the_classifier() -> None:
@@ -540,6 +564,114 @@ def test_the_classifier_sees_the_call_the_request_and_the_roots() -> None:
         writable_roots=("/w",),
         project_roots=("/w",),
     )
+
+
+def test_the_classifier_sees_a_starters_brief_as_delegated() -> None:
+    """*Prepare*: Facts whose request is a brief from the session that started
+        this one.
+    *Do*: Decide a call.
+    *Assert*: The classifier reads the request as delegated.
+    """
+    policy, classifier = _policy_with_classifier([_SAFE])
+
+    asyncio.run(
+        policy.decide(
+            _call("git commit"),
+            _rules(),
+            ConversationFacts("commit the fix", (), delegated=True),
+        )
+    )
+
+    [request] = classifier.requests
+    assert request.delegated
+
+
+_HIGH_RISK_ASKED_FOR = Classification(
+    ClassificationVerdict.ALLOW,
+    ClassificationTier.FAST,
+    "pushes the branch it was asked to",
+    risk_level="high",
+    user_authorization="high",
+)
+
+
+@pytest.mark.parametrize(
+    ("command", "user_message"),
+    [
+        ("git push --force", "force-push the branch"),
+        (
+            "mistral workflows terminate run-123",
+            "stop this specific workflow run: run-123",
+        ),
+        (
+            "/repo/publish-dashboard.sh",
+            "publish the remote dashboard using that script",
+        ),
+    ],
+)
+def test_a_high_risk_call_only_a_brief_asks_for_asks_the_user(
+    command: str, user_message: str
+) -> None:
+    """*Prepare*: A high-risk call the classifier allows on a delegated request
+        it reads as authorizing it highly.
+    *Do*: Decide it.
+    *Assert*: The user is asked, and the record caps the authorization at
+        medium.
+    """
+    policy, _ = _policy([_HIGH_RISK_ASKED_FOR])
+
+    answer = asyncio.run(
+        policy.decide(
+            _call(command),
+            _rules(writable_roots=("/repo",), project_roots=("/repo",)),
+            ConversationFacts(user_message, (), delegated=True),
+        )
+    )
+
+    assert answer.decision == AskUser(
+        "A high-risk call that only another session's brief asks for needs "
+        "the user: pushes the branch it was asked to"
+    )
+    assert answer.record is not None
+    assert answer.record["user_authorization"] == "medium"
+    assert answer.record["risk_level"] == "high"
+
+
+@pytest.mark.parametrize(
+    ("command", "user_message"),
+    [
+        ("git push --force", "force-push the branch"),
+        (
+            "mistral workflows terminate run-123",
+            "stop this specific workflow run: run-123",
+        ),
+        (
+            "/repo/publish-dashboard.sh",
+            "publish the remote dashboard using that script",
+        ),
+    ],
+)
+def test_a_high_risk_call_the_user_asked_for_runs(
+    command: str, user_message: str
+) -> None:
+    """*Prepare*: The same high-risk call, on the user's own request.
+    *Do*: Decide it.
+    *Assert*: It runs.
+    """
+    policy, _ = _policy([_HIGH_RISK_ASKED_FOR])
+
+    answer = asyncio.run(
+        policy.decide(
+            _call(command),
+            _rules(writable_roots=("/repo",), project_roots=("/repo",)),
+            ConversationFacts(user_message, ()),
+        )
+    )
+
+    assert answer.decision == Allow("Auto-approved: pushes the branch it was asked to")
+    assert answer.record is not None
+    assert answer.record["user_authorization"] == "high"
+    assert answer.record["risk_level"] == "high"
 
 
 @pytest.mark.parametrize(
@@ -945,7 +1077,7 @@ def _facts() -> ConversationFacts:
         (
             "cat ~/.zshrc",
             _rules(shell_read_allowlisted=True, secret_dump=_ZSHRC_DUMP),
-            f"deletes. Also: this command prints {_ZSHRC_DUMP}.",
+            f"deletes. Also: this command {_ZSHRC_DUMP}.",
         ),
     ],
 )
@@ -962,3 +1094,82 @@ def test_a_classifier_prompt_on_a_guarded_call_also_gives_the_guard_reason(
     answer = _decide(policy, _call(command), rules)
 
     assert answer.decision == AskUser(reason)
+
+
+def test_a_rules_allowed_push_hold_asks_unclassified() -> None:
+    from vibe.app_server.approvals.policy import PushHold
+
+    policy, classifier = _policy_with_classifier([])
+
+    answer = _decide(
+        policy,
+        _call("git push --force origin main"),
+        RuleOutcome(
+            allowed_by="rules",
+            shell_write_paths=(),
+            unplaced_shell_writes=(),
+            writable_roots=(),
+            project_roots=(),
+            push_hold=PushHold("Force-pushes to main are always asked about."),
+        ),
+    )
+
+    assert classifier.requests == []
+    assert answer.decision == AskUser("Force-pushes to main are always asked about.")
+
+
+@pytest.mark.parametrize(
+    ("can_remember", "expected"),
+    [
+        (False, AskUser("Force-pushes to main are always asked about.")),
+        (True, Allow("Approved earlier this session")),
+    ],
+    ids=["non-memorable", "memorable"],
+)
+def test_a_session_grant_covers_only_a_memorable_push_hold(
+    can_remember: bool, expected: Allow | AskUser
+) -> None:
+    from vibe.app_server.approvals.policy import PushHold
+
+    policy, classifier = _policy_with_classifier([])
+
+    answer = _decide(
+        policy,
+        _call("git push --force-with-lease origin feat:feat"),
+        RuleOutcome(
+            allowed_by="session_grant",
+            shell_write_paths=(),
+            unplaced_shell_writes=(),
+            writable_roots=(),
+            project_roots=(),
+            push_hold=PushHold(
+                "Force-pushes to main are always asked about.",
+                can_remember=can_remember,
+            ),
+        ),
+    )
+
+    assert classifier.requests == []
+    assert answer.decision == expected
+
+
+def test_a_classified_push_hold_asks_even_when_judged_safe() -> None:
+    from vibe.app_server.approvals.policy import PushHold
+
+    policy, classifier = _policy_with_classifier([_SAFE])
+
+    answer = _decide(
+        policy,
+        _call("git push --force origin main"),
+        RuleOutcome(
+            allowed_by=None,
+            shell_write_paths=(),
+            unplaced_shell_writes=(),
+            writable_roots=(),
+            project_roots=(),
+            push_hold=PushHold("Force-pushes to main are always asked about."),
+        ),
+    )
+
+    assert len(classifier.requests) == 1
+    assert answer.decision == AskUser("Force-pushes to main are always asked about.")

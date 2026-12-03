@@ -133,6 +133,13 @@ impl HarnessEngine {
         self.with_session(handle, |session| session.checkpoint())?
     }
 
+    pub(crate) fn pending_model_input(
+        &self,
+        handle: SessionHandle,
+    ) -> Result<Vec<crate::core::Message>, String> {
+        self.with_session(handle, |session| session.pending_model_input())
+    }
+
     pub(crate) fn close(&self, handle: SessionHandle) -> Result<(), String> {
         self.sessions
             .write()

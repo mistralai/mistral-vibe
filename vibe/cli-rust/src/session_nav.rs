@@ -200,7 +200,7 @@ pub fn activate(app: &mut App) {
 /// Fold `key` open or shut, keeping the cursor's item in view.
 pub fn toggle(app: &mut App, key: &str) {
     let toggled = app.view.transcript.toggle_fold(&mut app.view.expanded, key);
-    app.view.transcript_cache.invalidate_layouts();
+    app.view.transcript_cache.invalidate_layout();
     app.session_nav.reveal |= toggled.is_some();
     // A second arrow before the next frame reads the fold it just made, not the last frame's.
     let item = app

@@ -73,8 +73,14 @@ pub fn load_older_history_page(app: &mut App, client: &Arc<Client>) {
     });
 }
 
+/// Prepend the answered page, then let a rewind waiting on it walk back.
+pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
+    prepend(app, event);
+    crate::rewind::page_landed(app, client);
+}
+
 /// Prepend the answered page; a failure ends paging instead of retrying every frame.
-pub fn apply_event(app: &mut App, event: Event) {
+fn prepend(app: &mut App, event: Event) {
     app.older_history.loading = false;
     let failed = event.page.is_none();
     let page = event.page.unwrap_or_default();

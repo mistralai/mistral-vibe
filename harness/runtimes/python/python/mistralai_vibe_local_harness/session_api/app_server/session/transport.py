@@ -100,10 +100,13 @@ class SessionBusyError(RuntimeError):
 
 
 class SessionTurnActiveError(SessionBusyError):
-    """A Turn start was refused because another Turn of the Session is running.
+    """A Turn start, a move or a fork was refused because a Turn of the Session is running.
 
-    Nothing was applied. ``active_turn_id`` is the running Turn. The same idempotency key
-    starts a Turn once that Turn ends.
+    Nothing was applied. ``active_turn_id`` is the running Turn. Once that Turn ends, the same
+    idempotency key starts a Turn, and a move or a fork can be retried. A fork without
+    ``after_turn_id`` gets this error while a compaction during the running Turn has merged the
+    ended Turns with it, or while the Session's conversation was saved before Turns were
+    labelled.
     """
 
     def __init__(self, message: str, *, active_turn_id: str) -> None:
@@ -225,15 +228,19 @@ class SessionMessageRejection(SessionModel):
 
 
 type SessionConfigRejectedCode = Literal[
-    "immutable_field", "context_does_not_fit", "invalid_workdir"
+    "immutable_field", "context_does_not_fit", "invalid_workdir", "invalid_config"
 ]
-"""Why a Session refused a configuration write, before applying any of it.
+"""Why a Session refused a configuration write, or a fork its ``agent_config``, before
+applying any of it.
 
 ``immutable_field``: the running Session cannot change a field, named in
 ``SessionConfigRejectedError.fields``. ``context_does_not_fit``: the Session's context
 cannot move to the new model; Core refuses before anything is applied.
-``invalid_workdir``: a write that moves the Session names a ``workdir`` that is not an
-absolute path to a directory.
+``invalid_workdir``: a write that moves the Session, or a fork, names a ``workdir`` that is
+not an absolute path to a directory. ``invalid_config``: a fork's ``agent_config`` leaves a
+configuration that cannot run, such as a model setting outside what the model allows, or
+instructions and tools that leave no room under the compaction threshold; a configuration
+write refuses such a configuration as invalid input instead.
 Clients must still accept codes outside this set: a newer host can add one.
 """
 
@@ -300,6 +307,48 @@ class SessionRewindRejectedError(RuntimeError):
         super().__init__(message)
         self.code: SessionRewindRejectedCode | str = code
         """A machine-readable rejection code."""
+
+
+type SessionForkRejectedCode = Literal[
+    "unknown_turn",
+    "turn_not_ended",
+    "before_compaction",
+    "not_in_model_context",
+    "keyed_instructions",
+]
+"""Why a Session refused to be forked, before creating anything.
+
+``unknown_turn``: the source has no Turn with ``after_turn_id``. ``turn_not_ended``: the
+Turn named by ``after_turn_id`` has not ended. ``before_compaction``: the Turn comes before
+the source's latest compaction, which merged every earlier Turn into one; the Turn the
+compaction ran during, or, if it ran between Turns, the last ended Turn, can still be named.
+``not_in_model_context``: the source cannot place the Turn in its model context for a reason
+no other code names. ``keyed_instructions``: the source has keyed instructions, which a fork
+cannot carry with their keys.
+Treat a code outside this set as a refusal that created nothing.
+"""
+
+
+class SessionForkRejectedError(RuntimeError):
+    """The Session cannot be forked there, and this call created nothing.
+
+    A fork without ``after_turn_id`` raises `SessionBusyError` (a `SessionTurnActiveError` that
+    names the running Turn) instead while a compaction during that Turn has merged the ended
+    Turns with it, or while the source's conversation was saved before Turns were labelled:
+    once the Turn ends, the same request copies through it. An
+    ``agent_config`` the fork cannot apply raises `SessionConfigRejectedError`, and a
+    subagent's Session raises `ChildSessionProcedureRefusedError`.
+
+    Args:
+        message: The refusal reason.
+        code: A machine-readable refusal code. A code added after your SDK version is still a
+            refusal that created nothing.
+    """
+
+    def __init__(self, message: str, *, code: SessionForkRejectedCode | str) -> None:
+        super().__init__(message)
+        self.code: SessionForkRejectedCode | str = code
+        """A machine-readable refusal code."""
 
 
 class SessionRewindPendingError(RuntimeError):
@@ -430,6 +479,8 @@ class SessionTransport(Protocol):
         stream raises `SessionTerminatedError`; read the Session for how the process ended, or
         follow again from the last `cursor` received. Transports that cannot stream process
         output raise `UnsupportedSessionProcedureError`.
+
+        Experimental: a minor release may change or remove it.
         """
         raise UnsupportedSessionProcedureError(
             method="app_server/session/backgroundProcess/output",
@@ -454,6 +505,8 @@ __all__ = [
     "SessionEncryptionMismatchError",
     "SessionEncryptionRequiredError",
     "SessionEventStreamLostError",
+    "SessionForkRejectedCode",
+    "SessionForkRejectedError",
     "SessionIdempotencyConflictError",
     "SessionMessageRejectedCode",
     "SessionMessageRejectedError",

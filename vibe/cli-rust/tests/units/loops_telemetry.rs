@@ -74,6 +74,23 @@ fn an_edit_compares_with_the_loop_it_saves_over() {
 }
 
 #[test]
+fn a_typed_edit_compares_its_schedule_with_the_loop() {
+    let (app, _rx) = with_loops(json!([watch()]));
+    let same_schedule = json!({"sessionId": "session", "loopId": "a", "prompt": "Renamed\nCheck it",
+                               "schedule": {"intervalSeconds": 600, "cron": null}});
+    assert_eq!(
+        properties(&app, method::LOOPS_UPDATE, same_schedule),
+        json!({"source": "interface", "action": "update", "schedule_kind": "interval",
+               "is_prompt_changed": true, "is_schedule_changed": false})
+    );
+    let to_cron = json!({"sessionId": "session", "loopId": "a", "prompt": "Build watch\nCheck it",
+                         "schedule": {"intervalSeconds": null, "cron": "0 9 * * 1-5"}});
+    let changed = properties(&app, method::LOOPS_UPDATE, to_cron);
+    assert_eq!(changed["schedule_kind"], "cron");
+    assert_eq!(changed["is_schedule_changed"], true);
+}
+
+#[test]
 fn run_and_delete_carry_only_the_action() {
     let (app, _rx) = with_loops(json!([watch()]));
     let params = json!({"sessionId": "session", "loopId": "a"});

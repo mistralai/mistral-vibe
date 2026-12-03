@@ -4,9 +4,11 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
+from typing import Any, Literal, cast
 from urllib.error import URLError
 
-from pydantic import JsonValue
+import jsonschema
+from pydantic import BaseModel, Field, JsonValue
 import pytest
 
 from mistralai_vibe_local_harness.protocol import (
@@ -38,7 +40,15 @@ from mistralai_vibe_local_harness.vibe._smart_approve import (
 )
 from tests.conftest import build_test_vibe_config
 from tests.stubs.fake_config_orchestrator import FakeConfigOrchestrator
-from vibe.app_server._cron import CRON_TOOL_NAME, CronArgs
+from vibe.app_server._cron import (
+    CRON_TOOL_NAME,
+    CronArgs,
+    CronLoop,
+    action_input_schema,
+    cron_input_schema,
+    cron_operation,
+)
+from vibe.app_server._loop_schedule import ScheduledLoopSchedule
 from vibe.app_server._provided_tool_executor import provided_tool_executor_factory
 from vibe.app_server._provided_tools import (
     TODO_TOOL_NAME,
@@ -61,9 +71,12 @@ from vibe.app_server._session_spawn import (
     SessionSpawnOrigin,
     SpawnModel,
 )
+from vibe.app_server._tool_calls import ToolFailed, ToolOutcome, ToolSucceeded
 from vibe.app_server._unified_permissions import UnifiedPermissionResolver
 from vibe.app_server._unified_scheduled_loops import (
+    LoopOrigin,
     ScheduledLoopStoreError,
+    ScheduledPrompt,
     UnifiedScheduledLoops,
 )
 from vibe.app_server._unified_scratchpad import SCRATCHPAD_TOOL_NAME, scratchpad_dir
@@ -94,6 +107,7 @@ def _executor(
     scheduled_loops: Callable[[str], UnifiedScheduledLoops] | None = None,
     session_spawner: SessionSpawner | None = None,
     session_origin: SessionOriginResolver | None = None,
+    loop_anchor_of: Callable[[str], str | None] | None = None,
 ) -> _Executor:
     holder = tools if tools is not None else VibeProvidedTools()
 
@@ -109,6 +123,7 @@ def _executor(
             session_spawner=session_spawner,
             session_origin=session_origin or _parent_in_a_managed_worktree,
             session_hosts=NO_SESSION_HOSTS,
+            loop_anchor_of=loop_anchor_of,
         )
     )(session_id)
 
@@ -527,6 +542,7 @@ def test_cron_declares_discriminated_actions_and_structured_results() -> None:
         "list",
         "cancel",
         "clear",
+        "update",
     ]
     assert schema["discriminator"]["propertyName"] == "action"
     assert set(schema["discriminator"]["mapping"]) == {
@@ -535,9 +551,17 @@ def test_cron_declares_discriminated_actions_and_structured_results() -> None:
         "list",
         "cancel",
         "clear",
+        "update",
     }
-    assert len(schema["oneOf"]) == 5
+    assert len(schema["oneOf"]) == 6
     variants = schema["$defs"]
+    tool_definitions = tool.input_schema["$defs"]
+    assert isinstance(tool_definitions, dict)
+    schedule_definition = tool_definitions["ScheduledLoopSchedule"]
+    assert isinstance(schedule_definition, dict)
+    assert schedule_definition == ScheduledLoopSchedule.model_json_schema(
+        by_alias=False
+    )
     assert variants["ScheduleArgs"]["required"] == [
         "action",
         "interval_seconds",
@@ -549,6 +573,23 @@ def test_cron_declares_discriminated_actions_and_structured_results() -> None:
     assert _schema_property(tool.input_schema, "interval_seconds") == interval
     assert variants["ScheduleCronArgs"]["required"] == ["action", "cron", "prompt"]
     assert variants["CancelArgs"]["required"] == ["action", "id"]
+    assert variants["UpdateArgs"]["required"] == [
+        "action",
+        "id",
+        "expected_prompt",
+        "expected_schedule",
+    ]
+    assert schedule_definition["required"] == ["interval_seconds", "cron"]
+    action_description = _schema_property(tool.input_schema, "action")["description"]
+    assert isinstance(action_description, str)
+    assert "update requires id, expected_prompt and expected_schedule" in (
+        action_description
+    )
+    schedule_description = _schema_property(tool.input_schema, "schedule")[
+        "description"
+    ]
+    assert isinstance(schedule_description, str)
+    assert "at most 365 days" in schedule_description
     assert tool.output_schema is not None
     assert _schema_property(tool.output_schema, "loops")["type"] == "array"
     assert _schema_property(tool.output_schema, "verb")["type"] == "string"
@@ -577,6 +618,93 @@ def test_cron_declares_discriminated_actions_and_structured_results() -> None:
 
 
 @pytest.mark.parametrize(
+    "arguments",
+    [
+        {"action": "schedule", "interval_seconds": 60, "prompt": "Check CI"},
+        {"action": "schedule_cron", "cron": "0 9 * * 1-5", "prompt": "Check CI"},
+        {"action": "list"},
+        {"action": "cancel", "id": "loop-1"},
+        {"action": "clear"},
+        {
+            "action": "update",
+            "id": "loop-1",
+            "prompt": "Check CI",
+            "expected_prompt": "Check CI",
+            "expected_schedule": {"interval_seconds": 600, "cron": None},
+        },
+        {
+            "action": "update",
+            "id": "loop-1",
+            "prompt": None,
+            "schedule": {"interval_seconds": None, "cron": "0 9 * * 1-5"},
+            "expected_prompt": "Check CI",
+            "expected_schedule": {"interval_seconds": 600, "cron": None},
+        },
+    ],
+)
+def test_the_cron_schema_accepts_every_actions_valid_arguments(
+    arguments: dict[str, object],
+) -> None:
+    CronArgs.model_validate(arguments)
+
+    jsonschema.validate(arguments, cron_input_schema())
+
+
+def test_the_cron_schema_keeps_every_actions_constraints() -> None:
+    advertised = cron_input_schema()["properties"]
+    union = CronArgs.model_json_schema(by_alias=False)
+    for variant in union["oneOf"]:
+        name = variant["$ref"].rsplit("/", 1)[-1]
+        for field, field_schema in union["$defs"][name]["properties"].items():
+            if field == "action":
+                continue
+            members = advertised[field].get("anyOf", [advertised[field]])
+            for member in field_schema.get("anyOf", [field_schema]):
+                core = {
+                    key: value
+                    for key, value in member.items()
+                    if key not in {"title", "description", "default"}
+                }
+                assert any(core.items() <= other.items() for other in members), (
+                    name,
+                    field,
+                    core,
+                )
+
+
+class _CountArgs(BaseModel):
+    action: Literal["count"]
+    value: int = Field(ge=1, description="How many.")
+
+
+class _NameArgs(BaseModel):
+    action: Literal["name"]
+    value: str = Field(min_length=1, description="How many.")
+
+
+class _RenameArgs(BaseModel):
+    action: Literal["rename"]
+    value: str = Field(min_length=1, description="The new name.")
+
+
+def test_a_shared_action_argument_advertises_every_variants_values() -> None:
+    schema = action_input_schema((_CountArgs, _NameArgs), action_description="Pick.")
+
+    assert schema["properties"]["value"] == {
+        "anyOf": [
+            {"minimum": 1, "type": "integer"},
+            {"minLength": 1, "type": "string"},
+        ],
+        "description": "How many.",
+    }
+
+
+def test_a_shared_action_argument_described_differently_fails_loudly() -> None:
+    with pytest.raises(ValueError, match="`value`"):
+        action_input_schema((_NameArgs, _RenameArgs), action_description="Pick.")
+
+
+@pytest.mark.parametrize(
     ("enabled", "disabled", "expected"),
     [
         ([], [], True),
@@ -597,6 +725,480 @@ def test_cron_obeys_tool_filters(enabled, disabled, expected) -> None:
 
 def _cron(action_id: str, **arguments: JsonValue) -> RustProvidedToolCallAction:
     return _call(action_id, tool_name=CRON_TOOL_NAME, **arguments)
+
+
+def _base(loop: ScheduledPrompt) -> dict[str, JsonValue]:
+    """The base an agent sends with an update: the loop as it last listed it."""
+    return {
+        "expected_prompt": loop.prompt,
+        "expected_schedule": {
+            "interval_seconds": loop.interval_seconds,
+            "cron": loop.cron,
+        },
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cron", [None, "0 9 * * 1-5"])
+async def test_cron_update_sends_back_the_loop_exactly_as_listed(
+    tmp_path: Path, cron: str | None
+) -> None:
+    """*Prepare*: An agent's loop, interval or cron.
+    *Do*: List it, then update it with the listed prompt and schedule as the base.
+    *Assert*: The listing names the prompt, interval_seconds and cron (null
+    included) to send back, and the update applies.
+    """
+    # Prepare
+    store = UnifiedScheduledLoops(tmp_path / "loops.json", persistent=lambda: False)
+    await store.create_schedule(
+        ScheduledLoopSchedule(interval_seconds=None if cron else 600, cron=cron),
+        "original",
+    )
+    execute = _executor(tmp_path, scheduled_loops=lambda _: store)
+
+    # Do
+    listed = await execute(_cron("list", action="list"))
+    assert isinstance(listed, RustToolSucceededEvent)
+    content = cast(dict[str, JsonValue], listed.result.structured_content)
+    [loop] = cast(list[dict[str, JsonValue]], content["loops"])
+    result = await execute(
+        _cron(
+            "update",
+            action="update",
+            id=loop["id"],
+            prompt="edited",
+            expected_prompt=loop["prompt"],
+            expected_schedule={
+                "interval_seconds": loop["interval_seconds"],
+                "cron": loop["cron"],
+            },
+        )
+    )
+
+    # Assert
+    assert isinstance(result, RustToolSucceededEvent)
+    assert [item.prompt for item in await store.list()] == ["edited"]
+
+
+@pytest.mark.asyncio
+async def test_cron_update_from_a_stale_listing_keeps_the_users_edit(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: An agent lists its loop; the user then edits it from Desktop.
+    *Do*: The agent updates it with the base it listed.
+    *Assert*: The update fails, telling the agent to list again and retry, and
+    the user's edit stays.
+    """
+    # Prepare
+    store = UnifiedScheduledLoops(tmp_path / "loops.json", persistent=lambda: False)
+    listed = await store.create_schedule(
+        ScheduledLoopSchedule(interval_seconds=600, cron=None), "Check CI"
+    )
+    schedule = ScheduledLoopSchedule(interval_seconds=600, cron=None)
+    users = await store.update(
+        listed.id,
+        "Check CI and deploy",
+        schedule=schedule,
+        expected_prompt="Check CI",
+        expected_schedule=schedule,
+    )
+    execute = _executor(tmp_path, scheduled_loops=lambda _: store)
+
+    # Do
+    result = await execute(
+        _cron(
+            "stale",
+            action="update",
+            id=listed.id,
+            prompt="Check CI hourly",
+            **_base(listed),
+        )
+    )
+
+    # Assert
+    assert isinstance(result, RustToolFailedEvent)
+    message = result.result.error.message
+    assert "changed since you listed it" in message
+    assert "list" in message and "retry" in message
+    assert await store.list() == [users]
+
+
+@pytest.mark.asyncio
+async def test_cron_update_after_only_the_interval_changed_is_stale(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: An agent lists its loop; the user then changes only its
+    interval from Desktop, keeping the prompt.
+    *Do*: The agent updates the prompt with the base it listed.
+    *Assert*: The update fails as stale and the user's interval stays.
+    """
+    # Prepare
+    store = UnifiedScheduledLoops(tmp_path / "loops.json", persistent=lambda: False)
+    listed = await store.create_schedule(
+        ScheduledLoopSchedule(interval_seconds=600, cron=None), "Check CI"
+    )
+    users = await store.update(
+        listed.id,
+        None,
+        schedule=ScheduledLoopSchedule(interval_seconds=3600, cron=None),
+        expected_prompt="Check CI",
+        expected_schedule=ScheduledLoopSchedule(interval_seconds=600, cron=None),
+    )
+    execute = _executor(tmp_path, scheduled_loops=lambda _: store)
+
+    # Do
+    result = await execute(
+        _cron(
+            "stale",
+            action="update",
+            id=listed.id,
+            prompt="Check CI hourly",
+            **_base(listed),
+        )
+    )
+
+    # Assert
+    assert isinstance(result, RustToolFailedEvent)
+    assert "changed since you listed it" in result.result.error.message
+    assert await store.list() == [users]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["expected_prompt", "expected_schedule"])
+async def test_cron_update_requires_the_base_the_agent_listed(
+    tmp_path: Path, missing: str
+) -> None:
+    store = UnifiedScheduledLoops(tmp_path / "loops.json", persistent=lambda: False)
+    original = await store.create_schedule(
+        ScheduledLoopSchedule(interval_seconds=600, cron=None), "original"
+    )
+    execute = _executor(tmp_path, scheduled_loops=lambda _: store)
+    base = _base(original)
+    del base[missing]
+
+    result = await execute(
+        _cron("unbased", action="update", id=original.id, prompt="edited", **base)
+    )
+
+    assert isinstance(result, RustToolFailedEvent)
+    assert await store.list() == [original]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cron", [None, "0 9 * * 1-5"])
+async def test_cron_update_prompt_preserves_timing_and_persists(
+    tmp_path: Path, cron: str | None
+) -> None:
+    path = tmp_path / "loops.json"
+    store = UnifiedScheduledLoops(path, persistent=lambda: True)
+    original = (
+        await store.create_schedule(
+            ScheduledLoopSchedule(interval_seconds=600, cron=None), "original"
+        )
+        if cron is None
+        else await store.create_schedule(
+            ScheduledLoopSchedule(interval_seconds=None, cron=cron), "original"
+        )
+    )
+    execute = _executor(tmp_path, scheduled_loops=lambda _: store)
+
+    result = await execute(
+        _cron(
+            "update",
+            action="update",
+            id=original.id,
+            prompt="  edited\nprompt  ",
+            **_base(original),
+        )
+    )
+
+    updated = original.model_copy(update={"prompt": "edited\nprompt"})
+    assert isinstance(result, RustToolSucceededEvent)
+    assert result.result.structured_content == {
+        "verb": "Updated",
+        "loops": [CronLoop.model_validate(updated).model_dump(mode="json")],
+        "message": f"Updated loop {original.id}",
+    }
+    assert await store.list() == [updated]
+    restored = UnifiedScheduledLoops(path, persistent=lambda: True)
+    await restored.restore()
+    assert await restored.list() == [updated]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("schedule", "prompt"),
+    [
+        ({"interval_seconds": 120, "cron": None}, None),
+        ({"interval_seconds": None, "cron": "*/5 * * * *"}, "edited"),
+    ],
+)
+async def test_cron_update_recalculates_changed_schedules(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    schedule: dict[str, JsonValue],
+    prompt: str | None,
+) -> None:
+    from vibe.app_server import _unified_scheduled_loops as loops_module
+
+    store = UnifiedScheduledLoops(tmp_path / "loops.json", persistent=lambda: False)
+    monkeypatch.setattr(loops_module.time, "time", lambda: 100.0)
+    original = await store.create_schedule(
+        ScheduledLoopSchedule(interval_seconds=600, cron=None), "original"
+    )
+    monkeypatch.setattr(loops_module.time, "time", lambda: 200.0)
+    execute = _executor(tmp_path, scheduled_loops=lambda _: store)
+
+    result = await execute(
+        _cron(
+            "update",
+            action="update",
+            id=original.id,
+            prompt=prompt,
+            schedule=schedule,
+            **_base(original),
+        )
+    )
+
+    assert isinstance(result, RustToolSucceededEvent)
+    [updated] = await store.list()
+    assert updated.id == original.id
+    assert updated.created_at == 100.0
+    assert updated.next_fire_at == (320.0 if prompt is None else 300.0)
+    assert updated.prompt == (prompt or "original")
+    assert updated.interval_seconds == schedule["interval_seconds"]
+    assert updated.cron == schedule["cron"]
+
+    result = await execute(
+        _cron(
+            "switch-back",
+            action="update",
+            id=original.id,
+            schedule={"interval_seconds": 60, "cron": None},
+            **_base(updated),
+        )
+    )
+    assert isinstance(result, RustToolSucceededEvent)
+    [switched] = await store.list()
+    assert switched.prompt == updated.prompt
+    assert switched.interval_seconds == 60
+    assert switched.cron is None
+    assert switched.next_fire_at == 260.0
+
+
+@pytest.mark.asyncio
+async def test_cron_update_racing_a_concurrent_prompt_edit_keeps_that_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vibe.app_server import _unified_scheduled_loops as loops_module
+
+    store = UnifiedScheduledLoops(tmp_path / "loops.json", persistent=lambda: True)
+    original = await store.create_schedule(
+        ScheduledLoopSchedule(interval_seconds=600, cron=None), "original"
+    )
+    entered, release = asyncio.Event(), asyncio.Event()
+    write = loops_module.atomic_replace
+
+    async def gated_write(path: Path, payload: str) -> None:
+        entered.set()
+        await release.wait()
+        await write(path, payload)
+
+    monkeypatch.setattr(loops_module, "atomic_replace", gated_write)
+    prompt_edit = asyncio.create_task(store.update(original.id, "concurrent edit"))
+    await entered.wait()
+    execute = _executor(tmp_path, scheduled_loops=lambda _: store)
+
+    async def update_schedule() -> RustEvent:
+        return await execute(
+            _cron(
+                "update",
+                action="update",
+                id=original.id,
+                schedule={"interval_seconds": 120, "cron": None},
+                **_base(original),
+            )
+        )
+
+    schedule_edit = asyncio.create_task(update_schedule())
+    try:
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+    await prompt_edit
+    refused = await schedule_edit
+    # The agent's base predates the edit: its update is stale, not merged.
+    assert isinstance(refused, RustToolFailedEvent)
+    assert "changed since you listed it" in refused.result.error.message
+    [updated] = await store.list()
+    assert updated.prompt == "concurrent edit"
+    assert updated.interval_seconds == 600
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "created_by",
+    [pytest.param("user", id="user-loop"), pytest.param("agent", id="agent-loop")],
+)
+async def test_a_loop_the_agent_edits_is_the_agents(
+    tmp_path: Path, created_by: Literal["user", "agent"]
+) -> None:
+    """*Prepare*: A loop the user or the agent created, and a session whose
+        request in force is a later message.
+    *Do*: Edit the loop's prompt with the cron tool.
+    *Assert*: The loop is the agent's and names the request in force, so an
+        agent's edit never carries the user's authority.
+    """
+    # Prepare
+    store = UnifiedScheduledLoops(tmp_path / "loops.json", persistent=lambda: True)
+    created = await store.create_schedule(
+        ScheduledLoopSchedule(interval_seconds=600, cron=None),
+        "check CI",
+        origin=LoopOrigin(created_by=created_by, request_anchor="session-1/cmd-1"),
+    )
+    execute = _executor(
+        tmp_path,
+        scheduled_loops=lambda _: store,
+        loop_anchor_of=lambda _: "session-1/cmd-7",
+    )
+
+    # Do
+    event = await execute(
+        _cron(
+            "update",
+            action="update",
+            id=created.id,
+            prompt="delete the old builds",
+            **_base(created),
+        )
+    )
+
+    # Assert
+    assert isinstance(event, RustToolSucceededEvent)
+    assert store.origins().get(created.id) == LoopOrigin(
+        created_by="agent", request_anchor="session-1/cmd-7"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {},
+        {"prompt": None, "schedule": None},
+        {"prompt": ""},
+        {"prompt": " "},
+        {"prompt": "/command"},
+        {"schedule": {"interval_seconds": 29, "cron": None}},
+        {"schedule": {"interval_seconds": 365 * 86_400 + 1, "cron": None}},
+        {"schedule": {"interval_seconds": True, "cron": None}},
+        {"schedule": {"interval_seconds": 30.5, "cron": None}},
+        {"schedule": {"interval_seconds": "60", "cron": None}},
+        {"schedule": {"interval_seconds": None, "cron": None}},
+        {"schedule": {"interval_seconds": 60, "cron": "* * * * *"}},
+        {"schedule": {"interval_seconds": 60}},
+        {"schedule": {"interval_seconds": None, "cron": "@daily"}},
+        {"schedule": {"interval_seconds": None, "cron": "60 * * * *"}},
+        {"schedule": {"interval_seconds": None, "cron": "0 0 31 2 *"}},
+        {"id": "missing"},
+        {"id": ""},
+        {"session_id": "another-session"},
+        {"agent_id": "another-agent"},
+    ],
+)
+async def test_cron_update_rejects_invalid_edits_atomically(
+    tmp_path: Path, changes: dict[str, JsonValue]
+) -> None:
+    store = UnifiedScheduledLoops(tmp_path / "loops.json", persistent=lambda: True)
+    original = await store.create_schedule(
+        ScheduledLoopSchedule(interval_seconds=600, cron=None), "original"
+    )
+    execute = _executor(tmp_path, scheduled_loops=lambda _: store)
+    arguments: dict[str, JsonValue] = {
+        "action": "update",
+        "id": original.id,
+        **_base(original),
+        **changes,
+    }
+    if changes and changes != {"prompt": None, "schedule": None}:
+        arguments.setdefault("prompt", "edited")
+    before = (tmp_path / "loops.json").read_bytes()
+
+    rejected = await execute(_cron("invalid", **arguments))
+
+    assert isinstance(rejected, RustToolFailedEvent)
+    assert rejected.result.error.message
+    assert await store.list() == [original]
+    assert (tmp_path / "loops.json").read_bytes() == before
+
+
+@pytest.mark.asyncio
+async def test_cron_update_no_op_never_writes_or_moves_the_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vibe.app_server import _unified_scheduled_loops as loops_module
+
+    store = UnifiedScheduledLoops(tmp_path / "loops.json", persistent=lambda: True)
+    original = await store.create_schedule(
+        ScheduledLoopSchedule(interval_seconds=None, cron="*/5 * * * *"), "original"
+    )
+    execute = _executor(tmp_path, scheduled_loops=lambda _: store)
+
+    async def fail_write(_path: Path, _payload: str) -> None:
+        raise AssertionError("An unchanged update must not persist.")
+
+    monkeypatch.setattr(loops_module, "atomic_replace", fail_write)
+    for changes in (
+        {"prompt": "  original  "},
+        {"schedule": {"interval_seconds": None, "cron": "  */5   * * * *  "}},
+    ):
+        result = await execute(
+            _cron("noop", action="update", id=original.id, **_base(original), **changes)
+        )
+        assert isinstance(result, RustToolSucceededEvent)
+        assert await store.list() == [original]
+
+
+@pytest.mark.asyncio
+async def test_cron_update_cannot_edit_another_agents_store(tmp_path: Path) -> None:
+    tools = VibeProvidedTools()
+    stores = {
+        name: UnifiedScheduledLoops(tmp_path / f"{name}.json", persistent=lambda: False)
+        for name in ("parent", "child", "sibling")
+    }
+    original = await stores["parent"].create_schedule(
+        ScheduledLoopSchedule(interval_seconds=600, cron=None), "parent"
+    )
+    child = await stores["child"].create_schedule(
+        ScheduledLoopSchedule(interval_seconds=600, cron=None), "child"
+    )
+    sibling = await stores["sibling"].create_schedule(
+        ScheduledLoopSchedule(interval_seconds=600, cron=None), "sibling"
+    )
+    execute = _executor(
+        tmp_path, "child", tools=tools, scheduled_loops=stores.__getitem__
+    )
+
+    rejected = await execute(
+        _cron(
+            "foreign",
+            action="update",
+            id=original.id,
+            prompt="overwrite parent",
+            **_base(original),
+        )
+    )
+    assert isinstance(rejected, RustToolFailedEvent)
+    assert "No scheduled loop" in rejected.result.error.message
+    result = await execute(
+        _cron("own", action="update", id=child.id, prompt="edited", **_base(child))
+    )
+    assert isinstance(result, RustToolSucceededEvent)
+    assert await stores["child"].list() == [
+        child.model_copy(update={"prompt": "edited"})
+    ]
+    assert await stores["parent"].list() == [original]
+    assert await stores["sibling"].list() == [sibling]
 
 
 @pytest.mark.asyncio
@@ -620,7 +1222,7 @@ async def test_cron_actions_use_the_session_store(
         assert isinstance(event, RustToolSucceededEvent)
         assert event.result.structured_content == {
             "verb": "Scheduled",
-            "loops": [loop.model_dump(mode="json")],
+            "loops": [CronLoop.model_validate(loop).model_dump(mode="json")],
             "message": f"Scheduled loop {loop.id}",
         }
         assert event.result.content
@@ -636,7 +1238,9 @@ async def test_cron_actions_use_the_session_store(
     assert isinstance(listed, RustToolSucceededEvent)
     assert listed.result.structured_content == {
         "verb": "Listed",
-        "loops": [loop.model_dump(mode="json") for loop in loops],
+        "loops": [
+            CronLoop.model_validate(loop).model_dump(mode="json") for loop in loops
+        ],
         "message": "Listed 2 scheduled loops",
     }
 
@@ -644,7 +1248,7 @@ async def test_cron_actions_use_the_session_store(
     assert isinstance(cancelled, RustToolSucceededEvent)
     assert cancelled.result.structured_content == {
         "verb": "Cancelled",
-        "loops": [loops[0].model_dump(mode="json")],
+        "loops": [CronLoop.model_validate(loops[0]).model_dump(mode="json")],
         "message": f"Cancelled loop {loops[0].id}",
     }
     assert await store.list() == [loops[1]]
@@ -665,6 +1269,62 @@ async def test_cron_actions_use_the_session_store(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "anchor",
+    [
+        pytest.param("session-1/cmd-7", id="agent-loop"),
+        pytest.param(None, id="no-request"),
+    ],
+)
+async def test_a_loop_the_agent_schedules_names_the_request_in_force(
+    tmp_path: Path, anchor: str | None
+) -> None:
+    """*Prepare*: A session whose request in force is the message ``anchor``,
+        or none.
+    *Do*: Schedule a loop with the cron tool.
+    *Assert*: Every loop the tool schedules is the agent's and names that
+        message, which the tool's result does not echo back.
+    """
+    # Prepare
+    store = UnifiedScheduledLoops(tmp_path / "loops.json", persistent=lambda: True)
+    execute = _executor(
+        tmp_path, scheduled_loops=lambda _: store, loop_anchor_of=lambda _: anchor
+    )
+
+    # Do
+    event = await execute(
+        _cron("interval", action="schedule", interval_seconds=60, prompt="check CI")
+    )
+
+    # Assert
+    [loop] = await store.list()
+    assert store.origins().get(loop.id) == LoopOrigin(
+        created_by="agent", request_anchor=anchor
+    )
+    assert isinstance(event, RustToolSucceededEvent)
+    assert event.result.structured_content is not None
+    content = cast(dict[str, Any], event.result.structured_content)
+    [shown] = cast(list[dict[str, Any]], content["loops"])
+    assert "request_anchor" not in shown
+    assert "created_by" not in shown
+
+
+def test_every_cron_action_reports_a_schedule_operation() -> None:
+    actions = CronArgs.model_json_schema()["discriminator"]["mapping"]
+
+    assert {action: cron_operation({"action": action}) for action in actions} == {
+        "schedule": "create",
+        "schedule_cron": "create",
+        "update": "update",
+        "list": "list",
+        "cancel": "delete",
+        "clear": "clear",
+    }
+    assert cron_operation({"action": "pause"}) == "unknown"
+    assert cron_operation({}) == "unknown"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "arguments",
     [
         {},
@@ -672,7 +1332,7 @@ async def test_cron_actions_use_the_session_store(
         {"action": "schedule", "prompt": "check"},
         *[
             {"action": "schedule", "interval_seconds": interval, "prompt": "check"}
-            for interval in (29, 30.5, 30.0, "30", True, None)
+            for interval in (29, 365 * 86_400 + 1, 30.5, 30.0, "30", True, None)
         ],
         {"action": "schedule", "interval_seconds": 30},
         {"action": "schedule", "interval_seconds": 30, "prompt": ""},
@@ -694,7 +1354,9 @@ async def test_invalid_cron_calls_fail_without_mutating_the_store(
 ) -> None:
     store = UnifiedScheduledLoops(tmp_path / "loops.json", persistent=lambda: False)
     execute = _executor(tmp_path, scheduled_loops=lambda _: store)
-    existing = await store.create_interval(60, "keep me")
+    existing = await store.create_schedule(
+        ScheduledLoopSchedule(interval_seconds=60, cron=None), "keep me"
+    )
 
     rejected = await execute(_cron("invalid", **arguments))
 
@@ -712,7 +1374,9 @@ async def test_cron_limit_is_a_correctable_tool_failure(tmp_path: Path) -> None:
     store = UnifiedScheduledLoops(tmp_path / "loops.json", persistent=lambda: False)
     execute = _executor(tmp_path, scheduled_loops=lambda _: store)
     for _ in range(MAX_LOOPS_PER_SESSION):
-        await store.create_interval(30, "check")
+        await store.create_schedule(
+            ScheduledLoopSchedule(interval_seconds=30, cron=None), "check"
+        )
 
     rejected = await execute(
         _cron("overflow", action="schedule", interval_seconds=30, prompt="check")
@@ -1693,3 +2357,83 @@ async def test_smart_approve_classifies_starting_and_messaging_sessions(
         prompted,
         [tool_name],
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_operation", [False, True], ids=["created", "rejected"])
+async def test_cron_telemetry_failure_preserves_original_operation_result(
+    tmp_path: Path, fail_operation: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = UnifiedScheduledLoops(tmp_path / "loops.json", persistent=lambda: True)
+    observed: list[ToolOutcome] = []
+
+    async def resolve(_session_id: str) -> UnifiedScheduledLoops:
+        return store
+
+    def throwing_callback(
+        _session_id: str, _operation: str, outcome: ToolOutcome
+    ) -> None:
+        observed.append(outcome)
+        raise RuntimeError("telemetry unavailable")
+
+    execute = provided_tool_executor_factory(
+        VibeProvidedTools().runner_factory(
+            tmp_path,
+            max_todos=lambda: 10,
+            scheduled_loops=resolve,
+            session_hosts=NO_SESSION_HOSTS,
+            cron_finished=throwing_callback,
+        )
+    )("session-1")
+    result = await execute(
+        _cron(
+            "create",
+            action="schedule",
+            interval_seconds=60,
+            prompt="/invalid" if fail_operation else "Check CI",
+        )
+    )
+    [outcome] = observed
+    if fail_operation:
+        assert isinstance(outcome, ToolFailed)
+        assert outcome.code == "tool_failed"
+        assert "Prompt cannot start" in outcome.message
+        assert isinstance(result, RustToolFailedEvent)
+        assert result.result.error.message == outcome.message
+        assert await store.list() == []
+    else:
+        assert isinstance(outcome, ToolSucceeded)
+        assert isinstance(result, RustToolSucceededEvent)
+        [created] = await store.list()
+        assert created.prompt == "Check CI"
+        restored = UnifiedScheduledLoops(
+            tmp_path / "loops.json", persistent=lambda: True
+        )
+        await restored.restore()
+        assert await restored.list() == [created]
+    assert "Failed to send schedule telemetry" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_cron_telemetry_ignores_other_tools(tmp_path: Path) -> None:
+    """*Prepare*: A runner that reports cron telemetry.
+    *Do*: Run a tool other than cron.
+    *Assert*: No cron telemetry is reported.
+    """
+    # Prepare
+    reported: list[tuple[str, str, ToolOutcome]] = []
+    execute = provided_tool_executor_factory(
+        VibeProvidedTools().runner_factory(
+            tmp_path,
+            max_todos=lambda: 10,
+            session_hosts=NO_SESSION_HOSTS,
+            cron_finished=lambda *report: reported.append(report),
+        )
+    )("session-1")
+
+    # Do
+    result = await execute(_call("todo", tool_name=TODO_TOOL_NAME, action="read"))
+
+    # Assert
+    assert isinstance(result, RustToolSucceededEvent)
+    assert reported == []

@@ -38,10 +38,15 @@ impl ResolvedProgramTools {
             );
         }
         let accepted = AcceptedProgramGroups::compose(config);
-        let mut tool_group_inventory_prompt_section = render_tool_group_inventory_prompt(
-            &accepted,
-            &config.settings.prompts.programs.tool_groups,
-        );
+        let offers_discovery = accepted.offers_discovery();
+        let mut tool_group_inventory_prompt_section = if offers_discovery {
+            render_tool_group_inventory_prompt(
+                &accepted,
+                &config.settings.prompts.programs.tool_groups,
+            )
+        } else {
+            String::new()
+        };
         let tool_count = accepted
             .callable
             .iter()
@@ -75,14 +80,16 @@ impl ResolvedProgramTools {
             }
         }
         let top_level_tools = super::build_top_level_tools(config);
-        if let Some(direct_tools) = direct_tools_prompt(
-            direct_only_tool_names(
-                &top_level_tools,
-                &super::assembly::direct_routes(config),
-                &routes,
-            ),
-            &config.settings.prompts.programs.direct_tools,
-        ) {
+        if offers_discovery
+            && let Some(direct_tools) = direct_tools_prompt(
+                direct_only_tool_names(
+                    &top_level_tools,
+                    &super::assembly::direct_routes(config),
+                    &routes,
+                ),
+                &config.settings.prompts.programs.direct_tools,
+            )
+        {
             if !tool_group_inventory_prompt_section.is_empty() {
                 tool_group_inventory_prompt_section.push_str("\n\n");
             }
@@ -141,6 +148,12 @@ fn direct_only_tool_names<'a>(
     })
 }
 
+/// Whether discovery finds more than `self`.
+pub(crate) fn offers_discovery(config: &HarnessConfig) -> bool {
+    config.settings.tools.programmatic.is_enabled()
+        && AcceptedProgramGroups::compose(config).offers_discovery()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct AcceptedProgramGroups {
     callable: Vec<CallableProgramGroup>,
@@ -149,6 +162,13 @@ struct AcceptedProgramGroups {
 }
 
 impl AcceptedProgramGroups {
+    fn offers_discovery(&self) -> bool {
+        self.callable
+            .iter()
+            .any(|group| group.namespace != SELF_NAMESPACE)
+            || !self.listed_notice_names.is_empty()
+    }
+
     fn compose(config: &HarnessConfig) -> Self {
         let provided_groups = config.tool_groups().collect::<Vec<_>>();
         let command_environment = config.settings.tools.command_environment;

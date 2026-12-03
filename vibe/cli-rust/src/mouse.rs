@@ -26,7 +26,7 @@ use crate::{
     thinking_picker,
 };
 use dispatch::dispatch;
-pub(crate) use dispatch::option_list;
+pub(crate) use dispatch::{option_list, owned_region_event};
 
 /// Lines a shift+arrow keypress scrolls the transcript.
 pub const KEY_SCROLL_STEP: u16 = 5;

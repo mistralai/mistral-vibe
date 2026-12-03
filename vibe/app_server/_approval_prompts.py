@@ -18,12 +18,27 @@ from pydantic import JsonValue
 from vibe.app_server.approvals import OpenApproval, RuleAnswer, UserAnswer
 from vibe.app_server.approvals._tools import GatedTool, vibe_tool_name
 from vibe.app_server.approvals.gate import UserChoice
-from vibe.app_server.models import ApprovalCallbackOutput
+from vibe.app_server.models import ApprovalCallbackOutput, ApprovalDecisionType
 
 logger = logging.getLogger(__name__)
 
 APPROVAL_SHOWN = "vibe.approval_shown"
 """Stream item that shows a prompt the gate asked about."""
+
+_NON_REMEMBERING_CHOICES = [
+    choice.value
+    for choice in ApprovalDecisionType
+    if choice
+    not in {
+        ApprovalDecisionType.APPROVE_FOR_SESSION,
+        ApprovalDecisionType.APPROVE_PERMANENTLY,
+    }
+]
+_GUARD_SESSION_CHOICES = [
+    choice.value
+    for choice in ApprovalDecisionType
+    if choice is not ApprovalDecisionType.APPROVE_PERMANENTLY
+]
 
 
 @dataclass(slots=True)
@@ -34,8 +49,11 @@ class ShownApproval:
     required_permissions: list[JsonValue]
     reason: str | None
     answer: asyncio.Future[UserAnswer]
+    choices: list[str] | None = None
+    gate: str | None = None
     output: JsonValue | None = None
     """The client's answer, shown on the callback once the runtime closes it."""
+    expired_reason: str | None = None
 
 
 class ApprovalPrompts:
@@ -70,11 +88,22 @@ class ApprovalPrompts:
         rules: RuleAnswer,
         reason: str | None,
     ) -> UserAnswer:
+        choices: list[str] | None = None
+        gate: str | None = None
+        if rules.push_hold is not None:
+            gate = "guard"
+            choices = (
+                list(_GUARD_SESSION_CHOICES)
+                if rules.push_hold.can_remember
+                else list(_NON_REMEMBERING_CHOICES)
+            )
         shown = ShownApproval(
             tool_name=vibe_tool_name(approval.tool_id),
             required_permissions=[dict(p) for p in rules.required_permissions],
             reason=reason or rules.reason,
             answer=asyncio.get_running_loop().create_future(),
+            choices=choices,
+            gate=gate,
         )
         self._shown[approval.callback_id] = shown
         self._show(approval.session_id, approval.callback_id)
@@ -91,7 +120,11 @@ class ApprovalPrompts:
         A repeated answer is accepted and ignored, like the runtime does.
         """
         shown = self._shown.get(callback_id)
-        if shown is None:
+        if (
+            shown is None
+            or shown.answer.cancelled()
+            or shown.expired_reason is not None
+        ):
             return False
         if not shown.answer.done():
             decision = output.decision
@@ -103,6 +136,11 @@ class ApprovalPrompts:
                 )
             )
         return True
+
+    def mark_expired(self, callback_id: str, reason: str) -> None:
+        shown = self._shown.get(callback_id)
+        if shown is not None:
+            shown.expired_reason = reason
 
     def forget(self, callback_id: str) -> None:
         """The runtime closed the approval."""

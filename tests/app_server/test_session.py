@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
-from contextlib import suppress
+from contextlib import aclosing, suppress
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
@@ -257,6 +257,83 @@ async def test_interrupt_during_the_act_prologue_cancels_the_turn(
 
 
 @pytest.mark.asyncio
+async def test_closing_the_act_stream_early_interrupts_the_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _act_prologue_session()
+    client = _ActPrologueClient({
+        "turn": {
+            "id": "turn-1",
+            "sessionId": "session-1",
+            "status": "in_progress",
+            "startedAt": 1,
+        }
+    })
+    monkeypatch.setattr(session, "_ensure_attached", AsyncMock(return_value=client))
+    session._active_public_turn_id = Mock(return_value="turn-1")
+    session._events.put_nowait(
+        _PublishedEvent(
+            generation=0,
+            event=TurnCompleted(
+                turn=PublicTurn(
+                    id="earlier-turn",
+                    session_id="session-1",
+                    status=PublicTurnStatus.COMPLETED,
+                    started_at=1,
+                )
+            ),
+        )
+    )
+    stream = cast(Any, session.act("hello"))
+
+    await anext(stream)
+    await stream.aclose()
+
+    assert [
+        request["expected_turn_id"]
+        for request in client.requests
+        if request["method"] == "turn/interrupt"
+    ] == ["turn-1"]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_during_turn_start_interrupts_the_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _act_prologue_session()
+    client = _SlowTurnStartClient({
+        "turn": {
+            "id": "turn-1",
+            "sessionId": "session-1",
+            "status": "in_progress",
+            "startedAt": 1,
+        }
+    })
+    monkeypatch.setattr(session, "_ensure_attached", AsyncMock(return_value=client))
+    del session._active_public_turn_id
+
+    async def consume() -> None:
+        async with aclosing(session.act("hello")) as stream:
+            async for _ in stream:
+                pass
+
+    task = asyncio.create_task(consume())
+    await client.turn_start_sent.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    client.release_turn_start.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert [
+        request["expected_turn_id"]
+        for request in client.requests
+        if request["method"] == "turn/interrupt"
+    ] == ["turn-1"]
+    assert session._consumed_turn_id is None
+
+
+@pytest.mark.asyncio
 async def test_cancelled_client_request_is_removed_from_pending_requests() -> None:
     client_transport, _ = memory_transport_pair()
     client = AppServerClient(client_transport)
@@ -492,3 +569,20 @@ class _ActPrologueClient:
         if method == "turn/start":
             return self._turn_start_wire
         return {"accepted": True, "lastEventId": 1}
+
+
+class _SlowTurnStartClient(_ActPrologueClient):
+    def __init__(self, turn_start_wire: dict[str, Any]) -> None:
+        super().__init__(turn_start_wire)
+        self.turn_start_sent = asyncio.Event()
+        self.release_turn_start = asyncio.Event()
+
+    async def request(
+        self, method: str, params: Any, *, wait_for_incoming: bool = False
+    ) -> dict[str, Any]:
+        if method == "turn/start":
+            self.turn_start_sent.set()
+            await self.release_turn_start.wait()
+        return await super().request(
+            method, params, wait_for_incoming=wait_for_incoming
+        )

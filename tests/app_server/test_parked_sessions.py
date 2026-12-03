@@ -1323,6 +1323,179 @@ async def test_a_lease_watch_keeps_reporting_after_its_channel_attaches(
     )
 
 
+@pytest.fixture
+def app_server_queue(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sessions on the Session API path, where the app server owns the queue."""
+    monkeypatch.setenv("VIBE_EXPERIMENTAL_LOCAL_RUNTIME_SESSION_API", "true")
+
+
+async def _enqueue(
+    multiplex: _Multiplex, channel: str, session_id: str, text: str
+) -> None:
+    await multiplex.request(
+        channel,
+        "session/turn/enqueue",
+        {
+            "sessionId": session_id,
+            "entries": [{"role": "user", "content": [{"type": "text", "text": text}]}],
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("app_server_queue")
+async def test_a_parked_session_runs_its_queued_prompts_then_stops(
+    multiplex: _Multiplex, respx_mock: respx.MockRouter, tmp_path: Path
+) -> None:
+    """*Prepare*: A turn waits on a question, with two prompts queued behind it.
+    *Do*: The channel closes; another channel answers the question.
+    *Assert*: The parked session runs both prompts with no channel, in order,
+    then stops and releases its lease.
+    """
+    # Prepare
+    respx_mock.get(f"{MISTRAL_BASE_URL}{CONNECTORS_BOOTSTRAP_PATH}").mock(
+        return_value=httpx.Response(200, json={"connectors": []})
+    )
+    respx_mock.get(url__regex=r".*").mock(return_value=httpx.Response(401))
+    prompts: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        messages = json.loads(request.content).get("messages", [])
+        last = messages[-1] if messages else {}
+        prompts.append(json.dumps(last.get("content")))
+        if len(prompts) == 1:
+            return _sse("", [_QUESTION_CALL])
+        return _sse("done")
+
+    respx_mock.post(f"{MISTRAL_BASE_URL}{CHAT_COMPLETIONS_PATH}").mock(
+        side_effect=respond
+    )
+    session_id = await _start_waiting_on_a_question(multiplex, "1")
+    await _enqueue(multiplex, "1", session_id, "first queued")
+    await _enqueue(multiplex, "1", session_id, "second queued")
+
+    # Do
+    await _close(multiplex, "1")
+    assert _held(_lease(tmp_path, session_id))
+    await multiplex.initialize("2")
+    await multiplex.request("2", "session/resume", {"sessionId": session_id})
+    call = await multiplex.wait_for_method("2", "callback/call")
+    await _answer_yes(multiplex, "2", session_id, call)
+    await multiplex.wait_for_method("2", "turn/completed")
+    await _close(multiplex, "2")
+
+    # Assert
+    await _released(_lease(tmp_path, session_id), timeout_s=10)
+    queued = [prompt for prompt in prompts if "queued" in prompt]
+    assert len(queued) == 2
+    assert "first queued" in queued[0]
+    assert "second queued" in queued[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("app_server_queue", "model")
+async def test_a_session_whose_queue_is_paused_stops_when_its_channel_closes(
+    multiplex: _Multiplex, tmp_path: Path
+) -> None:
+    """*Prepare*: A turn waits on a question with a prompt queued, and the user
+    interrupts it, which pauses the queue.
+    *Do*: The channel closes.
+    *Assert*: The session stops: a paused queue waits for the user, not for a
+    turn, so it does not keep the session open.
+    """
+    # Prepare
+    session_id = await _start_waiting_on_a_question(multiplex, "1")
+    await _enqueue(multiplex, "1", session_id, "later")
+    started = await multiplex.wait_for_method("1", "turn/started")
+    await multiplex.request(
+        "1",
+        "turn/interrupt",
+        {"sessionId": session_id, "expectedTurnId": started["params"]["turn"]["id"]},
+    )
+    await multiplex.wait_for_method("1", "turn/completed")
+
+    # Do
+    await _close(multiplex, "1")
+
+    # Assert
+    await _released(_lease(tmp_path, session_id), timeout_s=10)
+
+
+@pytest.mark.asyncio
+async def test_session_api_reopen_preserves_projected_queue_item_id_from_direct_path(
+    multiplex: _Multiplex,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A session opened on the direct path runs a queued prompt
+    (tagging ``queueItemId`` in the local runtime's ``vibe.turn_details``),
+    then closes.
+    *Do*: Reopen the session on the Session API path.
+    *Assert*: The reopened session keeps the projected ``queueItemId`` instead
+    of overwriting it with ``None``.
+    """
+    # Prepare
+    respx_mock.get(f"{MISTRAL_BASE_URL}{CONNECTORS_BOOTSTRAP_PATH}").mock(
+        return_value=httpx.Response(200, json={"connectors": []})
+    )
+    respx_mock.get(url__regex=r".*").mock(return_value=httpx.Response(401))
+    turn_count = 0
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        nonlocal turn_count
+        turn_count += 1
+        if turn_count == 1:
+            return _sse("", [_QUESTION_CALL])
+        return _sse("done")
+
+    respx_mock.post(f"{MISTRAL_BASE_URL}{CHAT_COMPLETIONS_PATH}").mock(
+        side_effect=respond
+    )
+    monkeypatch.setenv("VIBE_EXPERIMENTAL_LOCAL_RUNTIME_SESSION_API", "false")
+    await multiplex.initialize("1")
+    started = await multiplex.request(
+        "1", "session/start", {"agentConfig": {"enabledTools": ["ask_user_question"]}}
+    )
+    session_id = started["state"]["session"]["id"]
+    await multiplex.request(
+        "1",
+        "turn/start",
+        {"sessionId": session_id, "message": [{"type": "text", "text": "ask me"}]},
+    )
+    call = await multiplex.wait_for_method("1", "callback/call")
+    enqueued = await multiplex.request(
+        "1",
+        "session/turn/enqueue",
+        {
+            "sessionId": session_id,
+            "entries": [
+                {"role": "user", "content": [{"type": "text", "text": "queued"}]}
+            ],
+        },
+    )
+    queued_id = enqueued["queueItemId"]
+    await _answer_yes(multiplex, "1", session_id, call)
+    # Wait for both the first turn and the queued turn to complete.
+    await multiplex.wait_for_method("1", "turn/completed")
+    await multiplex.wait_for_method("1", "turn/completed")
+    await _close(multiplex, "1")
+    await _released(_lease(tmp_path, session_id), timeout_s=10)
+
+    # Do
+    monkeypatch.setenv("VIBE_EXPERIMENTAL_LOCAL_RUNTIME_SESSION_API", "true")
+    await multiplex.initialize("2")
+    resumed = await multiplex.request("2", "session/resume", {"sessionId": session_id})
+
+    # Assert
+    queue_ids = [
+        turn.get("queueItemId")
+        for turn in resumed["state"].get("turns") or []
+        if turn.get("queueItemId") is not None
+    ]
+    assert queue_ids == [queued_id]
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("model")
 async def test_does_not_grant_resume_while_a_running_session_is_being_deleted(
@@ -2113,7 +2286,7 @@ async def test_a_parked_turn_reaches_a_session_another_process_holds(
         return TurnsInFlightReadResponse(status="listed")
 
     async def held_there(
-        session_id: str, method: str, params: dict[str, Any]
+        session_id: str, method: str, params: dict[str, Any], *, owner: Any = None
     ) -> dict[str, Any] | None:
         asked.append((session_id, method, params))
         if method == "session/turn/enqueue":

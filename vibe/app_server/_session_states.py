@@ -75,9 +75,9 @@ class SessionStatesWatch:
 
     def __init__(self) -> None:
         self._holders: Callable[[str], set[Owner] | None] = lambda _session_id: None
-        self._relay: Callable[[Owner], None] | None = None
+        self._relay: Callable[[Owner, str], None] | None = None
         self._on_listening: Callable[[bool], None] | None = None
-        self._listeners: list[tuple[Owner, Callable[[], None]]] = []
+        self._listeners: list[tuple[Owner, Callable[[str | None], None]]] = []
         self._followed: weakref.WeakKeyDictionary[SessionFollower, _States] = (
             weakref.WeakKeyDictionary()
         )
@@ -88,7 +88,9 @@ class SessionStatesWatch:
         if self._listeners:
             callback(True)
 
-    def listen(self, owner: Owner, listener: Callable[[], None]) -> Callable[[], None]:
+    def listen(
+        self, owner: Owner, listener: Callable[[str | None], None]
+    ) -> Callable[[], None]:
         was_empty = not self._listeners
         entry = (owner, listener)
         self._listeners.append(entry)
@@ -110,17 +112,17 @@ class SessionStatesWatch:
         """
         self._holders = holders
 
-    def relay_to(self, relay: Callable[[Owner], None]) -> None:
+    def relay_to(self, relay: Callable[[Owner, str], None]) -> None:
         """Also tell ``relay`` of each change here: the other processes."""
         self._relay = relay
 
-    def tell_here(self, owner: Owner) -> None:
+    def tell_here(self, owner: Owner, session_id: str | None = None) -> None:
         """Tell this process's listeners of ``owner`` of a change."""
         for listener_owner, listener in tuple(self._listeners):
             if listener_owner != owner:
                 continue
             try:
-                listener()
+                listener(session_id)
             except Exception:
                 logger.exception("A session states listener failed")
 
@@ -130,7 +132,9 @@ class SessionStatesWatch:
         """Hear the states ``follower`` reports until its session closes, once
         however many connections open it; ``owner``, the latest to open it,
         is told when the process cannot say who holds it. ``state`` is the
-        session's as it was read.
+        session's as it was read; a newly followed session that opened already
+        running or blocked notifies at once, since listings settled it to idle
+        while no process held it.
         """
         states = self._followed.get(follower)
         if states is not None:
@@ -140,6 +144,8 @@ class SessionStatesWatch:
         states = _States(self._changed, follower.session_id, owner, state)
         self._followed[follower] = states
         follower.add_consumer(states)
+        if state.status in {"running", "blocked"} or bool(state.open_callback_ids):
+            self._changed(states)
 
     def held_again(self, session_id: str) -> None:
         """Tell the owners that now hold ``session_id`` of a change made while
@@ -158,19 +164,19 @@ class SessionStatesWatch:
         for states in tuple(self._followed.values()):
             if states.session_id == session_id and states.missed:
                 states.missed = False
-                self._tell(states.owner)
+                self._tell(states.owner, states.session_id)
 
     def _changed(self, states: _States) -> None:
         holders = self._holders(states.session_id)
         owners = {states.owner} if holders is None else holders
         states.missed = not owners
         for owner in owners:
-            self._tell(owner)
+            self._tell(owner, states.session_id)
 
-    def _tell(self, owner: Owner) -> None:
-        self.tell_here(owner)
+    def _tell(self, owner: Owner, session_id: str) -> None:
+        self.tell_here(owner, session_id)
         if self._relay is not None:
-            self._relay(owner)
+            self._relay(owner, session_id)
 
 
 __all__ = ["FollowedBackend", "SessionStatesWatch", "followed_state"]

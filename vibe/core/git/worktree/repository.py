@@ -8,6 +8,7 @@ from functools import cached_property, partial
 import os
 from pathlib import Path, PureWindowsPath
 import shutil
+import stat
 import time
 from typing import Any, Literal
 from uuid import uuid4
@@ -42,13 +43,17 @@ from vibe.core.git.worktree.progress import (
     WorktreeProgressCallback,
 )
 from vibe.core.git.worktree.record import (
+    CLAIMS_DIR_NAME,
     RECORD_FILENAME,
+    TEMPLATES_DIR_NAME,
+    TRASH_DIR_NAME,
     UnremovableMark,
     WorktreeClaim,
     WorktreeRecord,
     WorktreeRecordError,
     WorktreeRecoveryRecord,
     managed_bucket_name,
+    unattached_and_young,
     worktree_prune_lock,
 )
 from vibe.core.paths import WORKTREES_DIR
@@ -177,7 +182,7 @@ class PreparedWorktree:
             new_commit_count=new_commit_count,
         )
 
-    def snapshot(self) -> str:
+    def snapshot(self, *, admin_dir: Path | None = None) -> str:
         """Commit this worktree's whole state to a ref nothing checks out.
 
         Returns the ref, ``refs/vibe/reaped/<name>-<12 hex of the commit>``:
@@ -197,45 +202,71 @@ class PreparedWorktree:
         with must be the one they had. That index lives in the worktree's own
         git directory, which the removal takes with it, rather than in a
         temporary directory that would outlive a crash.
+
+        When ``admin_dir`` is given, git is opened directly on that validated
+        admin directory with ``GIT_DIR``, ``GIT_COMMON_DIR``, and
+        ``GIT_WORK_TREE`` pinned so a live ``.git`` file or ``commondir`` is
+        never re-read.
         """
         git = _git_python()
         try:
-            repo = git.repo(self.root)
-            if not repository_is_trusted(
-                repo, self.trust_store, trust_root=self.repo_root
-            ):
-                if has_indexed_submodules(repo, base_commit=self.base_commit):
-                    raise UntrustedSnapshotError(
-                        "Cannot safely snapshot untrusted submodule contents; keep the worktree."
+            with git.repo(self.root if admin_dir is None else admin_dir) as repo:
+                env: dict[str, str] = {}
+                if admin_dir is not None:
+                    env = {
+                        "GIT_DIR": str(admin_dir),
+                        "GIT_COMMON_DIR": str(admin_dir.parent.parent),
+                        "GIT_WORK_TREE": str(self.root),
+                    }
+                with repo.git.custom_environment(**env):
+                    if not repository_is_trusted(
+                        repo, self.trust_store, trust_root=self.repo_root
+                    ):
+                        if has_indexed_submodules(repo, base_commit=self.base_commit):
+                            raise UntrustedSnapshotError(
+                                "Cannot safely snapshot untrusted submodule contents; keep the worktree."
+                            )
+                        if _repository_filter_overrides(
+                            repo, cwd=self.root if admin_dir is not None else None
+                        ):
+                            # Disabled clean filters can leave already-smudged bytes in
+                            # the snapshot; a later trusted restore would smudge again.
+                            raise UntrustedSnapshotError(
+                                "Cannot safely snapshot contents with untrusted Git filters; keep the worktree."
+                            )
+                    guarded = partial(
+                        _unhooked,
+                        cwd=self.root if admin_dir is not None else None,
+                        trust_store=self.trust_store,
+                        trust_root=self.repo_root,
                     )
-                if _repository_filter_overrides(repo):
-                    # Disabled clean filters can leave already-smudged bytes in
-                    # the snapshot; a later trusted restore would smudge again.
-                    raise UntrustedSnapshotError(
-                        "Cannot safely snapshot contents with untrusted Git filters; keep the worktree."
+                    index = (
+                        Path(repo.git.rev_parse("--absolute-git-dir").strip())
+                        if admin_dir is None
+                        else admin_dir
                     )
-            guarded = partial(
-                _unhooked, trust_store=self.trust_store, trust_root=self.repo_root
-            )
-            index = Path(repo.git.rev_parse("--absolute-git-dir").strip())
-            with repo.git.custom_environment(
-                GIT_INDEX_FILE=str(index / "index.vibe-snapshot")
-            ):
-                guarded(repo).read_tree("HEAD")
-                guarded(repo).add("--all", ".")
-                # Writing a tree can refresh index entries and invoke clean
-                # filters too, even after the guarded add above.
-                tree = guarded(repo).write_tree().strip()
-                head = repo.git.rev_parse("HEAD").strip()
-                commit = repo.git.commit_tree(
-                    tree,
-                    "-p",
-                    head,
-                    "-m",
-                    f"vibe: state of worktree {self.name} before it was removed",
-                ).strip()
-            ref = snapshot_ref(self.name, commit)
-            guarded(repo).update_ref(ref, commit)
+                    with repo.git.custom_environment(
+                        **env, GIT_INDEX_FILE=str(index / "index.vibe-snapshot")
+                    ):
+                        guarded(repo).read_tree("HEAD")
+                        guarded(repo).add("--all", ".")
+                        # Writing a tree can refresh index entries and invoke clean
+                        # filters too, even after the guarded add above.
+                        tree = guarded(repo).write_tree().strip()
+                        head = guarded(repo).rev_parse("HEAD").strip()
+                        commit = (
+                            guarded(repo)
+                            .commit_tree(
+                                tree,
+                                "-p",
+                                head,
+                                "-m",
+                                f"vibe: state of worktree {self.name} before it was removed",
+                            )
+                            .strip()
+                        )
+                    ref = snapshot_ref(self.name, commit)
+                    guarded(repo).update_ref(ref, commit)
         except WorktreeError:
             raise
         except (git.invalid_git_repository_error, git.git_command_error, GitError) as e:
@@ -1007,29 +1038,25 @@ class ManagedWorktree:
             if pending_hold is not None:
                 pending_hold.release()
         try:
-            if session_dir is not None:
-                self._join(session_dir)
+            self._join(session_dir)
         except BaseException:
             self.claim.remove_holder(session_id)
             raise
         finally:
             self.claim.finish_starting()
 
-    def _join(self, session_dir: Path) -> None:
+    def _join(self, session_dir: Path | None) -> None:
         with self.claim.locked():
             record = self.claim.read()
-            if record is None or (
-                session_dir in record.session_dirs and not record.reap_requested
-            ):
+            if record is None:
                 return
-            self.claim.write(
-                record.model_copy(
-                    update={
-                        "session_dirs": {*record.session_dirs, session_dir},
-                        "reap_requested": False,
-                    }
-                )
-            )
+            already_joined = session_dir is None or session_dir in record.session_dirs
+            if already_joined and record.ever_held and not record.reap_requested:
+                return
+            update: dict[str, Any] = {"ever_held": True, "reap_requested": False}
+            if session_dir is not None:
+                update["session_dirs"] = {*record.session_dirs, session_dir}
+            self.claim.write(record.model_copy(update=update))
 
     def release_holder(self, session_id: str) -> None:
         self.claim.remove_holder(session_id)
@@ -1037,7 +1064,9 @@ class ManagedWorktree:
     def holders(self) -> frozenset[str]:
         return self.claim.holders()
 
-    def marked_unremovable(self, trust_store: TrustedFoldersManager) -> bool:
+    def marked_unremovable(
+        self, trust_store: TrustedFoldersManager, *, allow_empty_broken: bool = False
+    ) -> bool:
         """Whether cleanup already reported it cannot remove this worktree, and
         neither its checkout nor the trust of the repository it waits on
         changed since: retrying would fail and log the same way again.
@@ -1045,9 +1074,16 @@ class ManagedWorktree:
         mark = self.claim.read_unremovable()
         if mark is None or mark.signature != _checkout_signature(self):
             return False
+        if mark.untrusted_repo_root is None:
+            return not (allow_empty_broken and _is_empty_or_git_file_only(self.root))
+        return trust_store.is_trusted(mark.untrusted_repo_root) is not True
+
+    def marked_broken(self) -> bool:
+        mark = self.claim.read_unremovable()
         return (
-            mark.untrusted_repo_root is None
-            or trust_store.is_trusted(mark.untrusted_repo_root) is not True
+            mark is not None
+            and mark.untrusted_repo_root is None
+            and mark.signature == _checkout_signature(self)
         )
 
     def mark_broken(self, error: BrokenCheckoutError) -> None:
@@ -1081,6 +1117,7 @@ class ManagedWorktree:
         session_finished: Callable[[Path], bool] | None = None,
         *,
         trust_store: TrustedFoldersManager | None = None,
+        unattached_finished: Callable[[Path], bool] | None = None,
     ) -> int:
         """Snapshot and remove the oldest inactive managed worktrees over the limit.
 
@@ -1099,7 +1136,11 @@ class ManagedWorktree:
         removed = 0
         while True:
             with cls._claimed_next_to_prune(
-                limit, session_finished, kept, trust_store
+                limit,
+                session_finished,
+                kept,
+                trust_store,
+                unattached_finished=unattached_finished,
             ) as chosen:
                 if chosen is None:
                     break
@@ -1133,6 +1174,8 @@ class ManagedWorktree:
         session_finished: Callable[[Path], bool] | None,
         kept: set[WorktreeClaim],
         trust_store: TrustedFoldersManager,
+        *,
+        unattached_finished: Callable[[Path], bool] | None = None,
     ) -> Iterator[tuple[WorktreeRecord, ManagedWorktree] | None]:
         """The oldest worktree over the limit, its removal marker held until exit.
 
@@ -1142,7 +1185,12 @@ class ManagedWorktree:
         with ExitStack() as removal:
             with worktree_prune_lock():
                 chosen = cls._choose_next_to_prune(
-                    limit, session_finished, kept, removal, trust_store
+                    limit,
+                    session_finished,
+                    kept,
+                    removal,
+                    trust_store,
+                    unattached_finished=unattached_finished,
                 )
             yield chosen
 
@@ -1154,6 +1202,8 @@ class ManagedWorktree:
         kept: set[WorktreeClaim],
         removal: ExitStack,
         trust_store: TrustedFoldersManager,
+        *,
+        unattached_finished: Callable[[Path], bool] | None = None,
     ) -> tuple[WorktreeRecord, ManagedWorktree] | None:
         claimed = sorted(
             (
@@ -1163,7 +1213,12 @@ class ManagedWorktree:
                 and record.base_commit is not None
                 and not (
                     session_finished is not None
-                    and _all_finished(record, session_finished)
+                    and _all_finished(
+                        claim,
+                        record,
+                        session_finished,
+                        unattached_finished=unattached_finished,
+                    )
                 )
                 and not claim.is_removing()
             ),
@@ -1287,7 +1342,9 @@ class ManagedWorktree:
                 WorktreeReleaseOutcome.KEPT_IN_USE, branch=record.branch
             )
 
-        return self._release_unheld(record, trust_store=trust_store)
+        return self._release_unheld(
+            record, trust_store=trust_store, allow_empty_broken_removal=True
+        )
 
     def probe_release(
         self,
@@ -1331,8 +1388,16 @@ class ManagedWorktree:
             branch_created=record.branch_created,
             trust_store=trust_store,
         )
-        state = prepared.inspect_for_cleanup()
-        if not state.is_clean:
+        try:
+            state: WorktreeCleanupState | None = prepared.inspect_for_cleanup()
+        except BrokenCheckoutError:
+            if not (
+                _is_safe_managed_dir(self.claim, root)
+                and _is_empty_or_git_file_only(root)
+            ):
+                raise
+            state = None
+        if state is not None and not state.is_clean:
             return WorktreeRelease(
                 WorktreeReleaseOutcome.KEPT_DIRTY,
                 root=root,
@@ -1413,13 +1478,17 @@ class ManagedWorktree:
             branch_deleted=resolved_delete_branch,
         )
 
+    def is_reap_candidate(self, record: WorktreeRecord) -> bool:
+        return _reap_candidate(self.claim, record)
+
     @classmethod
-    def joined(cls) -> tuple[ManagedWorktree, ...]:
+    def reap_candidates(cls) -> tuple[ManagedWorktree, ...]:
+        now_s = time.time()
         return tuple(
             cls(claim=claim)
             for claim in WorktreeClaim.all()
             if (record := claim.read()) is not None
-            and (record.session_dirs or record.reap_requested)
+            and _reap_candidate(claim, record, now_s=now_s)
         )
 
     def reap_if_finished(
@@ -1427,6 +1496,7 @@ class ManagedWorktree:
         session_finished: Callable[[Path], bool],
         *,
         trust_store: TrustedFoldersManager | None = None,
+        unattached_finished: Callable[[Path], bool] | None = None,
     ) -> WorktreeRelease | None:
         """Snapshot and remove this worktree once every session that worked in
         it is finished, which the caller reads from each session's saved state.
@@ -1434,7 +1504,12 @@ class ManagedWorktree:
         """
         trust_store = trust_store or trusted_folders_manager.for_session()
         record = self.claim.read()
-        if record is None or not _all_finished(record, session_finished):
+        if record is None or not _all_finished(
+            self.claim,
+            record,
+            session_finished,
+            unattached_finished=unattached_finished,
+        ):
             return None
         if self.claim.is_starting() or self.claim.holders():
             return WorktreeRelease(
@@ -1444,7 +1519,9 @@ class ManagedWorktree:
             record,
             snapshot_before_removal=True,
             session_finished=session_finished,
+            unattached_finished=unattached_finished,
             trust_store=trust_store,
+            allow_empty_broken_removal=True,
         )
 
     def forget_orphaned_recovery(self) -> bool:
@@ -1560,6 +1637,16 @@ class ManagedWorktree:
             self.claim.delete_recovery()
             return False
 
+        stale = self.claim.read()
+        if stale is not None and stale.moved_checkout_admin is not None:
+            _forget_checkout(
+                stale.moved_checkout_admin,
+                stale.repo_root,
+                stale.branch if stale.branch_created else None,
+                trust_store=trust_store,
+            )
+            self.claim.delete()
+
         with WorktreeRepository.open(
             recovery.repo_root, trust_store=trust_store
         ) as repository:
@@ -1582,6 +1669,8 @@ class ManagedWorktree:
         snapshot_before_removal: bool = False,
         trust_store: TrustedFoldersManager | None = None,
         session_finished: Callable[[Path], bool] | None = None,
+        unattached_finished: Callable[[Path], bool] | None = None,
+        allow_empty_broken_removal: bool = False,
     ) -> WorktreeRelease:
         if not self.root.is_dir() and self.claim.is_starting():
             self.claim.delete()
@@ -1595,7 +1684,9 @@ class ManagedWorktree:
                 record,
                 snapshot_before_removal=snapshot_before_removal,
                 session_finished=session_finished,
+                unattached_finished=unattached_finished,
                 trust_store=trust_store,
+                allow_empty_broken_removal=allow_empty_broken_removal,
             )
 
     def _release_while_removing(
@@ -1605,12 +1696,17 @@ class ManagedWorktree:
         snapshot_before_removal: bool,
         trust_store: TrustedFoldersManager | None = None,
         session_finished: Callable[[Path], bool] | None = None,
+        unattached_finished: Callable[[Path], bool] | None = None,
+        allow_empty_broken_removal: bool = False,
     ) -> WorktreeRelease:
         current = self.claim.read()
         if current is None or current.claimed_at != record.claimed_at:
             return WorktreeRelease(WorktreeReleaseOutcome.KEPT_UNMANAGED)
         if session_finished is not None and not _all_finished(
-            current, session_finished
+            self.claim,
+            current,
+            session_finished,
+            unattached_finished=unattached_finished,
         ):
             return WorktreeRelease(
                 WorktreeReleaseOutcome.KEPT_CANCELLED, branch=current.branch
@@ -1619,7 +1715,9 @@ class ManagedWorktree:
             current,
             snapshot_before_removal=snapshot_before_removal,
             session_finished=session_finished,
+            unattached_finished=unattached_finished,
             trust_store=trust_store,
+            allow_empty_broken_removal=allow_empty_broken_removal,
         )
 
     def _remove_unheld(
@@ -1629,6 +1727,8 @@ class ManagedWorktree:
         snapshot_before_removal: bool,
         trust_store: TrustedFoldersManager | None = None,
         session_finished: Callable[[Path], bool] | None,
+        unattached_finished: Callable[[Path], bool] | None = None,
+        allow_empty_broken_removal: bool = False,
     ) -> WorktreeRelease:
         root = self.root
         if not root.is_dir():
@@ -1659,7 +1759,19 @@ class ManagedWorktree:
             branch_created=record.branch_created,
             trust_store=trust_store,
         )
-        state = prepared.inspect_for_cleanup()
+        try:
+            state = prepared.inspect_for_cleanup()
+        except BrokenCheckoutError:
+            removed = self._try_remove_empty_broken(
+                record,
+                allow_empty_broken_removal=allow_empty_broken_removal,
+                session_finished=session_finished,
+                unattached_finished=unattached_finished,
+                trust_store=trust_store,
+            )
+            if removed is not None:
+                return removed
+            raise
         snapshot: str | None = None
         if snapshot_before_removal or not state.is_clean:
             # Work left behind is a reason to save it, not a reason to keep the
@@ -1693,22 +1805,45 @@ class ManagedWorktree:
         # The snapshot is slow, so a session may have been unarchived meanwhile.
         if session_finished is not None:
             current = self.claim.read()
-            if current is None or not _all_finished(current, session_finished):
+            if current is None or not _all_finished(
+                self.claim,
+                current,
+                session_finished,
+                unattached_finished=unattached_finished,
+            ):
                 return WorktreeRelease(
                     WorktreeReleaseOutcome.KEPT_CANCELLED,
                     root=root,
                     branch=record.branch,
                 )
 
+        # Stale unattached reaps leave only the snapshot ref and log line: an
+        # empty-session_dirs recovery record is never orphaned and would pin
+        # the name and bucket forever.
+        unattached_reap = (
+            session_finished is not None
+            and not record.session_dirs
+            and not record.reap_requested
+        )
         recovery = (
             WorktreeRecoveryRecord.new(record, snapshot_ref=snapshot)
             if snapshot_before_removal
             and snapshot is not None
+            and not unattached_reap
             and _a_session_can_restore(record)
             else None
         )
         if recovery is not None:
             self.claim.write_recovery(recovery)
+        record_path = self.claim.directory / RECORD_FILENAME
+        try:
+            record_stat = record_path.stat()
+            record_times: tuple[int, int] | None = (
+                record_stat.st_atime_ns,
+                record_stat.st_mtime_ns,
+            )
+        except OSError:
+            record_times = None
         # A rename is all or nothing, so the worktree is either whole or gone,
         # never half-deleted for a retry to snapshot over the first snapshot.
         try:
@@ -1717,6 +1852,9 @@ class ManagedWorktree:
             trash = _move_to_trash(self.claim, root)
         except BaseException:
             self.claim.write(record)
+            if record_times is not None:
+                with suppress(OSError):
+                    os.utime(record_path, ns=record_times)
             if recovery is not None:
                 self.claim.delete_recovery()
             raise
@@ -1748,6 +1886,185 @@ class ManagedWorktree:
             branch=record.branch,
             branch_deleted=record.branch_created,
             snapshot_ref=snapshot,
+        )
+
+    def remove_broken(
+        self,
+        *,
+        session_finished: Callable[[Path], bool] | None = None,
+        trust_store: TrustedFoldersManager | None = None,
+        delete_trash: bool = True,
+    ) -> WorktreeRelease:
+        trust_store = trust_store or trusted_folders_manager.for_session()
+        record = self.claim.read()
+        if record is None:
+            return WorktreeRelease(WorktreeReleaseOutcome.KEPT_UNMANAGED)
+        if self.claim.is_starting():
+            if not os.path.lexists(self.root):
+                self.claim.delete()
+                return WorktreeRelease(WorktreeReleaseOutcome.NOT_FOUND)
+            return WorktreeRelease(
+                WorktreeReleaseOutcome.KEPT_IN_USE, branch=record.branch
+            )
+        with self.claim.removing() as acquired:
+            if not acquired:
+                return WorktreeRelease(
+                    WorktreeReleaseOutcome.KEPT_IN_USE, branch=record.branch
+                )
+            return self._remove_broken_while_removing(
+                record,
+                session_finished=session_finished,
+                trust_store=trust_store,
+                delete_trash=delete_trash,
+            )
+
+    def _remove_broken_while_removing(
+        self,
+        record: WorktreeRecord,
+        *,
+        session_finished: Callable[[Path], bool] | None,
+        trust_store: TrustedFoldersManager,
+        delete_trash: bool,
+    ) -> WorktreeRelease:
+        current = self.claim.read()
+        if current is None or current.claimed_at != record.claimed_at:
+            return WorktreeRelease(WorktreeReleaseOutcome.KEPT_UNMANAGED)
+        if session_finished is not None and any(
+            not session_finished(folder) for folder in current.session_dirs
+        ):
+            return WorktreeRelease(
+                WorktreeReleaseOutcome.KEPT_CANCELLED, branch=current.branch
+            )
+        root = self.root
+        if not os.path.lexists(root):
+            missing = self._drop_missing_broken_checkout(
+                current, trust_store=trust_store
+            )
+            if missing is not None:
+                return missing
+        if current.base_commit is None or not _is_safe_managed_dir(self.claim, root):
+            return WorktreeRelease(WorktreeReleaseOutcome.KEPT_UNMANAGED)
+        prepared = PreparedWorktree(
+            name=self.claim.name,
+            branch=current.branch,
+            root=root,
+            path=root,
+            repo_root=current.repo_root,
+            base_commit=current.base_commit,
+            created=True,
+            branch_created=current.branch_created,
+            trust_store=trust_store,
+        )
+        try:
+            prepared.inspect_for_cleanup()
+        except BrokenCheckoutError:
+            pass
+        else:
+            self.claim.clear_unremovable()
+            return WorktreeRelease(
+                WorktreeReleaseOutcome.KEPT_CANCELLED, root=root, branch=current.branch
+            )
+        removed = self._remove_broken_unheld(
+            current,
+            require_empty=False,
+            session_finished=session_finished,
+            trust_store=trust_store,
+            delete_trash=delete_trash,
+        )
+        return removed or WorktreeRelease(
+            WorktreeReleaseOutcome.KEPT_UNMANAGED, branch=current.branch
+        )
+
+    def _drop_missing_broken_checkout(
+        self, record: WorktreeRecord, *, trust_store: TrustedFoldersManager
+    ) -> WorktreeRelease | None:
+        root = self.root
+        with worktree_prune_lock():
+            latest = self.claim.read()
+            if latest is None or latest.claimed_at != record.claimed_at:
+                return WorktreeRelease(WorktreeReleaseOutcome.KEPT_UNMANAGED)
+            if os.path.lexists(root):
+                return None
+            _remove_matched_admin_dirs(
+                _find_broken_admin_dirs(latest.repo_root, root, trust_store=trust_store)
+            )
+            self.claim.delete()
+            return WorktreeRelease(WorktreeReleaseOutcome.NOT_FOUND)
+
+    def _try_remove_empty_broken(
+        self,
+        record: WorktreeRecord,
+        *,
+        allow_empty_broken_removal: bool,
+        session_finished: Callable[[Path], bool] | None,
+        unattached_finished: Callable[[Path], bool] | None,
+        trust_store: TrustedFoldersManager | None,
+    ) -> WorktreeRelease | None:
+        if not allow_empty_broken_removal or not _is_empty_or_git_file_only(self.root):
+            return None
+        return self._remove_broken_unheld(
+            record,
+            require_empty=True,
+            session_finished=session_finished,
+            unattached_finished=unattached_finished,
+            trust_store=trust_store,
+        )
+
+    def _remove_broken_unheld(
+        self,
+        record: WorktreeRecord,
+        *,
+        require_empty: bool,
+        session_finished: Callable[[Path], bool] | None = None,
+        unattached_finished: Callable[[Path], bool] | None = None,
+        trust_store: TrustedFoldersManager | None = None,
+        delete_trash: bool = True,
+    ) -> WorktreeRelease | None:
+        root = self.root
+        with worktree_prune_lock():
+            latest = self.claim.read()
+            if latest is None or latest.claimed_at != record.claimed_at:
+                return WorktreeRelease(WorktreeReleaseOutcome.KEPT_UNMANAGED)
+            if session_finished is not None and (
+                not _all_finished(
+                    self.claim,
+                    latest,
+                    session_finished,
+                    unattached_finished=unattached_finished,
+                )
+                if require_empty
+                else any(not session_finished(folder) for folder in latest.session_dirs)
+            ):
+                return WorktreeRelease(
+                    WorktreeReleaseOutcome.KEPT_CANCELLED, branch=latest.branch
+                )
+            if os.path.lexists(root) and not _is_safe_managed_dir(self.claim, root):
+                return WorktreeRelease(WorktreeReleaseOutcome.KEPT_UNMANAGED)
+            if (
+                require_empty
+                and os.path.lexists(root)
+                and not _is_empty_or_git_file_only(root)
+            ):
+                return None
+            admin_targets = _find_broken_admin_dirs(
+                latest.repo_root, root, trust_store=trust_store
+            )
+            try:
+                trash = _move_to_trash(self.claim, root)
+            except FileNotFoundError:
+                _remove_matched_admin_dirs(admin_targets)
+                self.claim.delete()
+                return WorktreeRelease(WorktreeReleaseOutcome.NOT_FOUND)
+            _remove_matched_admin_dirs(admin_targets)
+            self.claim.delete()
+        if delete_trash:
+            _delete_trash_entry(trash)
+        logger.info("Removed broken worktree %s", root)
+        return WorktreeRelease(
+            WorktreeReleaseOutcome.REMOVED,
+            root=root,
+            branch=latest.branch,
+            branch_deleted=False,
         )
 
 
@@ -1788,7 +2105,7 @@ def _checkout_signature(
     def signature(path: Path) -> tuple[int, int, int] | None:
         try:
             stat = path.stat()
-        except OSError:
+        except (OSError, RuntimeError, ValueError):
             return None
         return (stat.st_ino, stat.st_mtime_ns, stat.st_size)
 
@@ -1798,31 +2115,56 @@ def _checkout_signature(
     # files are watched: a filter from global or included config stays until
     # the repository is trusted.
     admin = _linked_git_dir(root)
-    configs = (
+    admin_files = (
         ()
         if admin is None
-        else (admin.parent.parent / "config", admin / "config.worktree")
+        else (
+            admin.parent.parent / "config",
+            admin / "config.worktree",
+            admin / "HEAD",
+            admin / "commondir",
+        )
     )
     return (
         signature(managed.claim.directory / RECORD_FILENAME),
         signature(root),
         signature(root / ".git"),
-        *(signature(config) for config in configs),
+        *(signature(path) for path in admin_files),
     )
 
 
-def _linked_git_dir(root: Path) -> Path | None:
-    """The ``.git/worktrees/<name>`` directory a checkout's ``.git`` file
-    points to, read without running git.
-    """
+_MAX_GITDIR_POINTER_BYTES = 4096
+
+
+def parse_gitdir_pointer(dot_git: Path) -> Path | None:
     try:
-        text = (root / ".git").read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError):
+        info = os.lstat(dot_git)
+        if (
+            _is_link_entry(dot_git)
+            or not stat.S_ISREG(info.st_mode)
+            or info.st_size > _MAX_GITDIR_POINTER_BYTES
+        ):
+            return None
+        with dot_git.open("rb") as handle:
+            raw_bytes = handle.read(_MAX_GITDIR_POINTER_BYTES + 1)
+        if len(raw_bytes) > _MAX_GITDIR_POINTER_BYTES:
+            return None
+        first_line = raw_bytes.decode("utf-8", errors="replace").splitlines()[0]
+        raw = (
+            first_line.removeprefix("gitdir:").strip()
+            if first_line.startswith("gitdir:")
+            else ""
+        )
+        if not raw or "\x00" in raw:
+            return None
+        target = Path(raw)
+        return (target if target.is_absolute() else dot_git.parent / target).resolve()
+    except (OSError, RuntimeError, ValueError, IndexError):
         return None
-    if not text.startswith("gitdir:"):
-        return None
-    admin = Path(text.removeprefix("gitdir:").strip())
-    return admin if admin.is_absolute() else (root / admin)
+
+
+def _linked_git_dir(root: Path) -> Path | None:
+    return parse_gitdir_pointer(root / ".git")
 
 
 def _a_session_can_restore(record: WorktreeRecord) -> bool:
@@ -1847,14 +2189,36 @@ def _log_kept_by_prune(claim: WorktreeClaim, exc: Exception) -> None:
     )
 
 
+def _reap_candidate(
+    claim: WorktreeClaim, record: WorktreeRecord, *, now_s: float | None = None
+) -> bool:
+    if record.session_dirs or record.reap_requested:
+        return True
+    return (
+        not record.ever_held
+        and record.base_commit is not None
+        and not unattached_and_young(
+            claim, record, time.time() if now_s is None else now_s
+        )
+    )
+
+
 def _all_finished(
-    record: WorktreeRecord, session_finished: Callable[[Path], bool]
+    claim: WorktreeClaim,
+    record: WorktreeRecord,
+    session_finished: Callable[[Path], bool],
+    *,
+    unattached_finished: Callable[[Path], bool] | None = None,
 ) -> bool:
     if record.reap_requested:
         return True
-    return bool(record.session_dirs) and all(
-        session_finished(session_dir) for session_dir in record.session_dirs
-    )
+    if record.session_dirs:
+        return all(session_finished(session_dir) for session_dir in record.session_dirs)
+    if unattached_finished is None or record.ever_held or record.base_commit is None:
+        return False
+    if unattached_and_young(claim, record, time.time()):
+        return False
+    return unattached_finished(ManagedWorktree(claim=claim).root)
 
 
 def _checkout_admin_dir(root: Path) -> Path:
@@ -1876,6 +2240,192 @@ def _move_to_trash(claim: WorktreeClaim, root: Path) -> Path:
     return trash
 
 
+_DISALLOWED_MANAGED_PARTS = frozenset({
+    ".",
+    "..",
+    CLAIMS_DIR_NAME,
+    TEMPLATES_DIR_NAME,
+    TRASH_DIR_NAME,
+})
+_FORBIDDEN_PART_CHARS = frozenset({"/", "\\", "\x00"})
+
+
+def _is_link_entry(path: Path) -> bool:
+    is_junction = getattr(path, "is_junction", None)
+    return path.is_symlink() or (is_junction is not None and is_junction())
+
+
+def _is_safe_managed_dir(claim: WorktreeClaim, root: Path) -> bool:
+    for part in (claim.bucket, claim.name):
+        if (
+            not part
+            or part in _DISALLOWED_MANAGED_PARTS
+            or not _FORBIDDEN_PART_CHARS.isdisjoint(part)
+        ):
+            return False
+    managed_root = WORKTREES_DIR.path.resolve()
+    bucket_path = managed_root / claim.bucket
+    if root != bucket_path / claim.name:
+        return False
+    if _is_link_entry(bucket_path) or _is_link_entry(root):
+        return False
+    try:
+        bucket_mode = os.lstat(bucket_path).st_mode
+        root_mode = os.lstat(root).st_mode
+    except OSError:
+        return False
+    if not stat.S_ISDIR(bucket_mode) or not stat.S_ISDIR(root_mode):
+        return False
+    return bucket_path.resolve() == bucket_path and root.resolve() == root
+
+
+def _is_empty_or_git_file_only(root: Path) -> bool:
+    try:
+        if _is_link_entry(root) or not stat.S_ISDIR(os.lstat(root).st_mode):
+            return False
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if entry.name != ".git" or not entry.is_file(follow_symlinks=False):
+                    return False
+    except OSError:
+        return False
+    return True
+
+
+def _resolve_commondir(git_dir: Path) -> Path:
+    commondir = git_dir / "commondir"
+    try:
+        if _is_link_entry(commondir) or not stat.S_ISREG(os.lstat(commondir).st_mode):
+            return git_dir
+        lines = commondir.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return git_dir
+    rel = lines[0].strip() if lines else ""
+    if rel and "\x00" not in rel:
+        rel_path = Path(rel)
+        return (rel_path if rel_path.is_absolute() else git_dir / rel_path).resolve()
+    return git_dir
+
+
+def _is_bare_repo_dir(repo_root: Path) -> bool:
+    head = repo_root / "HEAD"
+    worktrees = repo_root / "worktrees"
+    return (
+        not _is_link_entry(repo_root)
+        and stat.S_ISDIR(os.lstat(repo_root).st_mode)
+        and not _is_link_entry(head)
+        and stat.S_ISREG(os.lstat(head).st_mode)
+        and not _is_link_entry(worktrees)
+        and stat.S_ISDIR(os.lstat(worktrees).st_mode)
+    )
+
+
+def _repo_common_git_dir(repo_root: Path) -> Path | None:
+    dot_git = repo_root / ".git"
+    try:
+        if not os.path.lexists(dot_git):
+            return repo_root.resolve() if _is_bare_repo_dir(repo_root) else None
+        if _is_link_entry(dot_git):
+            return None
+        if stat.S_ISDIR(os.lstat(dot_git).st_mode):
+            return dot_git.resolve()
+        git_dir = parse_gitdir_pointer(dot_git)
+        return None if git_dir is None else _resolve_commondir(git_dir)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _admin_points_to_gitfile(
+    entry_path: Path, worktrees_root: Path, expected_gitfile: Path
+) -> bool:
+    if _is_link_entry(entry_path):
+        return False
+    try:
+        if entry_path.resolve().parent != worktrees_root:
+            return False
+        gitdir_file = entry_path / "gitdir"
+        if _is_link_entry(gitdir_file) or not stat.S_ISREG(
+            os.lstat(gitdir_file).st_mode
+        ):
+            return False
+        lines = gitdir_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        raw = lines[0].strip() if lines else ""
+        if not raw or "\x00" in raw:
+            return False
+        target = Path(raw)
+        candidate = target if target.is_absolute() else entry_path / target
+        resolved = candidate.parent.resolve() / candidate.name
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return resolved == expected_gitfile
+
+
+def _find_broken_admin_dirs(
+    repo_root: Path, root: Path, *, trust_store: TrustedFoldersManager | None = None
+) -> list[tuple[Path, Path, Path, tuple[int, int]]]:
+    store = trust_store or trusted_folders_manager.for_session()
+    if store.is_trusted(repo_root) is not True:
+        return []
+    common_dir = _repo_common_git_dir(repo_root)
+    if common_dir is None:
+        return []
+    worktrees_dir = common_dir / "worktrees"
+    try:
+        if _is_link_entry(worktrees_dir) or not stat.S_ISDIR(
+            os.lstat(worktrees_dir).st_mode
+        ):
+            return []
+        worktrees_root = worktrees_dir.resolve()
+        expected_gitfile = root.resolve() / ".git"
+        matches: list[tuple[Path, Path, Path, tuple[int, int]]] = []
+        with os.scandir(worktrees_root) as entries:
+            for entry in entries:
+                entry_path = Path(entry.path)
+                try:
+                    if _is_link_entry(entry_path):
+                        continue
+                    st = os.lstat(entry_path)
+                    if not stat.S_ISDIR(st.st_mode):
+                        continue
+                except OSError:
+                    continue
+                if _admin_points_to_gitfile(
+                    entry_path, worktrees_root, expected_gitfile
+                ):
+                    matches.append((
+                        entry_path,
+                        worktrees_root,
+                        expected_gitfile,
+                        (st.st_dev, st.st_ino),
+                    ))
+        return matches
+    except (OSError, RuntimeError, ValueError):
+        return []
+
+
+def _remove_matched_admin_dirs(
+    targets: Iterable[tuple[Path, Path, Path, tuple[int, int]]],
+) -> None:
+    for admin, worktrees_root, expected_gitfile, expected_identity in targets:
+        try:
+            if _is_link_entry(admin):
+                continue
+            st = os.lstat(admin)
+            if not stat.S_ISDIR(st.st_mode):
+                continue
+            if st.st_ino != 0 and (st.st_dev, st.st_ino) != expected_identity:
+                continue
+            if not _admin_points_to_gitfile(admin, worktrees_root, expected_gitfile):
+                continue
+            shutil.rmtree(admin)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            logger.debug(
+                "Best-effort broken admin removal failed for %s: %s", admin, exc
+            )
+
+
 def _forget_checkout(
     admin: Path,
     repo_root: Path,
@@ -1884,8 +2434,11 @@ def _forget_checkout(
     trust_store: TrustedFoldersManager | None = None,
 ) -> None:
     """What `git worktree remove` does once the checkout itself is gone."""
-    with suppress(FileNotFoundError):
-        shutil.rmtree(admin)
+    # Moving the checkout stops its fsmonitor daemon, which deletes its socket
+    # in this directory while the walk runs. Skip what vanished rather than
+    # abort: a half-removed directory keeps the worktree registered, so the
+    # branch cannot be deleted and every restore fails.
+    shutil.rmtree(admin, onexc=_ignore_vanished)
     if branch is None:
         return
     git = _git_python()
@@ -1897,6 +2450,11 @@ def _forget_checkout(
                 )
     except (git.invalid_git_repository_error, git.git_command_error, GitError) as e:
         raise WorktreeError(f"Failed to delete branch {branch!r}: {e}") from e
+
+
+def _ignore_vanished(_func: object, _path: str, exc: BaseException) -> None:
+    if not isinstance(exc, FileNotFoundError):
+        raise exc
 
 
 def _delete_trash_entry(entry: Path) -> None:
@@ -1931,6 +2489,7 @@ def _auto_worktree_candidates(base_name: str) -> Iterator[str]:
 def _unhooked(
     repo: Any,
     *,
+    cwd: Path | None = None,
     trust_store: TrustedFoldersManager | None = None,
     trust_root: Path | None = None,
 ) -> Any:
@@ -1954,7 +2513,7 @@ def _unhooked(
     Delegates to sanitized_git so the overridden keys have one
     definition.
     """
-    return sanitized_git(repo, trust_store=trust_store, trust_root=trust_root)
+    return sanitized_git(repo, cwd=cwd, trust_store=trust_store, trust_root=trust_root)
 
 
 def _report_checkout_progress(

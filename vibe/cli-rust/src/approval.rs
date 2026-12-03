@@ -1,8 +1,10 @@
 //! Tool-approval callback state and decisions.
 
 mod input;
+mod options;
 mod preview;
 mod request;
+mod resolved;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -17,6 +19,8 @@ use crate::app::{App, Status};
 use crate::server::{ApprovalCallback, ApprovalDecisionType, Client};
 
 pub use input::{handle_key, handle_mouse, key_action, wheel, KeyAction};
+pub use options::{options, ApprovalOption};
+pub use resolved::{on_history_entry_updated, reconcile_snapshot};
 
 const DEFAULT_TYPING_DEBOUNCE_MS: u64 = 1000;
 const TYPING_DEBOUNCE_ENV_VAR: &str = "VIBE_TYPING_GRACE_PERIOD_MS";
@@ -25,6 +29,9 @@ const RECENT_CALLBACK_CAPACITY: usize = 256;
 
 pub enum Event {
     Responded {
+        callback_id: String,
+    },
+    Gone {
         callback_id: String,
     },
     Failed {
@@ -51,7 +58,8 @@ pub struct State {
     pub detail_width: u16,
     pub detail_preview: Option<crate::server::FileEditEffectOutput>,
     responding: bool,
-    recent_callback_ids: VecDeque<String>,
+    recent_approvals: VecDeque<(String, String)>,
+    expired_notified_ids: VecDeque<String>,
 }
 
 impl State {
@@ -65,10 +73,7 @@ impl State {
                 .pending
                 .iter()
                 .any(|pending| pending.address.callback_id == callback_id)
-            || self
-                .recent_callback_ids
-                .iter()
-                .any(|recent| recent == callback_id);
+            || self.is_closed(callback_id);
         if duplicate {
             return Ok(false);
         }
@@ -91,7 +96,66 @@ impl State {
         self.pending.len() < MAX_PENDING_APPROVALS
     }
 
-    fn finish_active(&mut self) -> Option<ApprovalCallback> {
+    pub(super) fn is_closed(&self, callback_id: &str) -> bool {
+        self.recent_approvals
+            .iter()
+            .any(|(recent, _)| recent == callback_id)
+    }
+
+    pub(super) fn recent_tool_name(&self, callback_id: &str) -> Option<&str> {
+        self.recent_approvals
+            .iter()
+            .find(|(recent, _)| recent == callback_id)
+            .map(|(_, tool)| tool.as_str())
+            .filter(|tool| !tool.is_empty())
+    }
+
+    pub(super) fn remember_closed(&mut self, callback_id: &str, tool_name: &str) {
+        if let Some((_, existing)) = self
+            .recent_approvals
+            .iter_mut()
+            .find(|(recent, _)| recent == callback_id)
+        {
+            if existing.is_empty() && !tool_name.is_empty() {
+                *existing = tool_name.to_owned();
+            }
+            return;
+        }
+        self.recent_approvals
+            .push_back((callback_id.to_owned(), tool_name.to_owned()));
+        if self.recent_approvals.len() > RECENT_CALLBACK_CAPACITY {
+            self.recent_approvals.pop_front();
+        }
+    }
+
+    pub(super) fn claim_expired_notice(&mut self, callback_id: &str) -> bool {
+        if self
+            .expired_notified_ids
+            .iter()
+            .any(|seen| seen == callback_id)
+        {
+            return false;
+        }
+        self.expired_notified_ids.push_back(callback_id.to_owned());
+        if self.expired_notified_ids.len() > RECENT_CALLBACK_CAPACITY {
+            self.expired_notified_ids.pop_front();
+        }
+        true
+    }
+
+    pub(super) fn remove_pending(&mut self, callback_id: &str) -> Option<ApprovalCallback> {
+        let index = self
+            .pending
+            .iter()
+            .position(|cb| cb.address.callback_id == callback_id)?;
+        self.pending.remove(index)
+    }
+
+    pub(super) fn retain_pending(&mut self, mut keep: impl FnMut(&ApprovalCallback) -> bool) {
+        self.pending.retain(|cb| keep(cb));
+    }
+
+    pub(super) fn finish_active(&mut self) -> Option<ApprovalCallback> {
         let callback = self.active.take()?;
         self.open = false;
         self.mount_time = None;
@@ -102,11 +166,10 @@ impl State {
         self.detail_width = 0;
         self.detail_preview = None;
         self.responding = false;
-        self.recent_callback_ids
-            .push_back(callback.address.callback_id.clone());
-        if self.recent_callback_ids.len() > RECENT_CALLBACK_CAPACITY {
-            self.recent_callback_ids.pop_front();
-        }
+        self.remember_closed(
+            &callback.address.callback_id,
+            &callback.detail.effect.tool_name,
+        );
         Some(callback)
     }
 }
@@ -117,6 +180,14 @@ fn typing_debounce() -> Duration {
         .and_then(|value| value.parse().ok())
         .unwrap_or(DEFAULT_TYPING_DEBOUNCE_MS);
     Duration::from_millis(ms)
+}
+
+pub fn active_options(app: &App) -> Vec<ApprovalOption> {
+    app.approval
+        .active
+        .as_ref()
+        .map(|callback| options(&callback.detail))
+        .unwrap_or_default()
 }
 
 pub fn typing_pause_deadline(app: &App) -> Option<UiInstant> {
@@ -207,6 +278,7 @@ fn respond(app: &mut App, client: &Arc<Client>, decision: ApprovalDecisionType) 
 pub fn apply_event(app: &mut App, event: Event) {
     let callback_id = match &event {
         Event::Responded { callback_id }
+        | Event::Gone { callback_id }
         | Event::Failed { callback_id, .. }
         | Event::Preview { callback_id, .. } => callback_id,
     };
@@ -219,15 +291,8 @@ pub fn apply_event(app: &mut App, event: Event) {
         return;
     }
     match event {
-        Event::Responded { .. } => {
-            app.approval.finish_active();
-            // The next pending approval reuses the box: the answered one's selection dies here.
-            crate::selection::clear_region(app, crate::selection::RegionId::BottomApp);
-            if app.approval.has_pending() {
-                show_pending(app);
-            } else {
-                app.view.loading.end_action_required();
-            }
+        Event::Responded { .. } | Event::Gone { .. } => {
+            resolved::close_active(app);
         }
         Event::Failed { error, .. } => {
             app.approval.responding = false;

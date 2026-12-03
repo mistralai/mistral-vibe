@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, Final, Literal
 
 
 class HarnessSessionError(RuntimeError):
@@ -70,6 +70,25 @@ class HarnessStoreRequiresNewerReaderError(HarnessInvalidSessionStoreError):
         )
 
 
+type ReadOnlyReason = Literal["store_requires_newer_writer"]
+STORE_REQUIRES_NEWER_WRITER: Final = "store_requires_newer_writer"
+
+
+class HarnessStoreRequiresNewerWriterError(HarnessSessionError):
+    """Raised on any write to a session a newer build keeps as a log.
+
+    This build reads such a session, lists it and forks it, but only the build
+    that writes logs may add to one: the session is read-only here.
+    """
+
+    def __init__(self, session_id: str) -> None:
+        super().__init__(
+            STORE_REQUIRES_NEWER_WRITER,
+            "This session was saved by a newer version and is read-only here.",
+            details={"reason": STORE_REQUIRES_NEWER_WRITER, "session_id": session_id},
+        )
+
+
 class HarnessUnfinishedMigrationError(HarnessSessionError):
     def __init__(self, session_id: str, source_backend: str) -> None:
         super().__init__(
@@ -105,6 +124,24 @@ class HarnessTurnConflictError(HarnessSessionError):
             "turn_conflict",
             f"A turn is already running: {active_turn_id}",
             details={"active_turn_id": active_turn_id},
+        )
+
+
+class HarnessPluginRewriteBusyError(HarnessSessionError):
+    """A plugin re-pin refused because the Session still has work to settle.
+
+    A running Core, or unsettled work with no turn running: a background
+    process, a running child or a command not answered yet holds the store off
+    quiescence too. The same re-pin is accepted once that work settles, so a
+    caller retries it later. ``unsettled`` describes each piece of that work.
+    """
+
+    def __init__(self, unsettled: Sequence[str]) -> None:
+        super().__init__(
+            "plugin_rewrite_busy",
+            "Cannot re-pin the plugins while the session has work: "
+            + "; ".join(unsettled),
+            details={"unsettled": list(unsettled)},
         )
 
 
@@ -334,6 +371,7 @@ __all__ = [
     "HarnessInvalidMigrationSourceError",
     "HarnessInvalidSessionStoreError",
     "HarnessNotImplementedError",
+    "HarnessPluginRewriteBusyError",
     "HarnessReplayDivergenceError",
     "HarnessResourceLockError",
     "HarnessSessionBusyError",

@@ -15,6 +15,7 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     HistoryEntryAddedEvent,
     HistoryEntryCompletedEvent,
     HistoryEntryPatchedEvent,
+    InputContextMessageHistoryEntry,
     JsonPatchAppendOperation,
     JsonPatchOperation as ApiJsonPatchOperation,
     JsonPatchReplaceOperation,
@@ -818,6 +819,68 @@ def test_a_local_subagent_result_with_an_outcome_added_later_shows_nothing() -> 
     assert _projection([entry]).history == []
 
 
+@pytest.mark.parametrize(
+    ("turn_id", "details", "message", "expected"),
+    [
+        pytest.param(
+            None, None, "Compacting context", {"trigger": "manual"}, id="running"
+        ),
+        pytest.param(
+            "turn-1",
+            {"outcome": "compacted"},
+            "Context compacted",
+            {"trigger": "automatic", "outcome": "compacted"},
+            id="compacted",
+        ),
+        pytest.param(
+            "turn-1",
+            {"outcome": "failed", "code": "provider_error"},
+            "Context compaction failed",
+            {
+                "trigger": "automatic",
+                "error": {"code": "provider_error"},
+                "outcome": "failed",
+                "code": "provider_error",
+            },
+            id="failed",
+        ),
+        pytest.param(
+            "turn-1",
+            {"outcome": "cancelled"},
+            "Context compaction interrupted",
+            {
+                "trigger": "automatic",
+                "error": {"code": "interrupted"},
+                "outcome": "cancelled",
+            },
+            id="cancelled",
+        ),
+    ],
+)
+def test_a_target_compaction_shows_as_a_local_one(
+    turn_id: str | None,
+    details: dict[str, Any] | None,
+    message: str,
+    expected: dict[str, Any],
+) -> None:
+    """*Prepare*: A compaction checkpoint as the target runtime records it,
+        with the summary or the error as its message.
+    *Do*: Reset a projection from it.
+    *Assert*: It has the local runtime's text, its trigger (manual between
+        Turns, automatic within one) and, when it did not compact, an error.
+    """
+    entry = CheckpointHistoryEntry(
+        **{**_base("compaction-1", 0), "turn_id": turn_id},
+        checkpoint_kind="compaction",
+        message="The whole summary.",
+        details=details,
+    )
+
+    public = _public(_projection([entry]), "compaction-1")
+
+    assert (public["message"], public["details"]) == (message, expected)
+
+
 def test_moved_display_roots_reproject_the_paths_they_show() -> None:
     """*Prepare*: A projection holding the Turn, with paths shown under /work.
     *Do*: Move the display roots to /work/src.
@@ -1102,6 +1165,47 @@ def test_only_a_user_message_the_host_sent_is_hidden(
     assert (raw is not None) is shown
 
 
+_SUBSCRIPTION_DISPLAY = {
+    "version": "1",
+    "host": "vibe",
+    "content": [
+        {
+            "type": "vibe.subscription_event",
+            "externalKey": "github.com/o/r/pull/1",
+            "eventKind": "pull_request.check_failed",
+        }
+    ],
+}
+
+
+@pytest.mark.parametrize("with_display", [True, False], ids=["display", "none"])
+def test_context_that_starts_a_turn_shows_only_with_display_content(
+    with_display: bool,
+) -> None:
+    context = InputContextMessageHistoryEntry(
+        **_base("context-turn-1", 0),
+        content=[TextContentBlock(text="CI failed: lint")],
+        annotations=(
+            {"vibe.userDisplayContent": _SUBSCRIPTION_DISPLAY} if with_display else {}
+        ),
+    )
+
+    history = _projected_at_once([context])
+
+    if not with_display:
+        assert history == []
+        return
+    [message] = history
+    assert isinstance(message, PublicMessageEntry)
+    assert message.role == "user"
+    assert message.text == "CI failed: lint"
+    assert message.user_display_content is not None
+    assert (
+        message.user_display_content.model_dump(mode="json", by_alias=True)["content"]
+        == _SUBSCRIPTION_DISPLAY["content"]
+    )
+
+
 def _reset(
     entries: Sequence[HistoryEntry],
     *,
@@ -1174,3 +1278,101 @@ def test_a_reset_reuses_the_entries_of_unchanged_records() -> None:
 
     # Assert
     assert [id(entry) for entry in second] == [id(entry) for entry in first]
+
+
+def test_projection_drops_raw_dicts_after_reset_and_rebuilds_raw_entries_on_demand(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A projection reset with settled entries and a ``ReadProjections`` cache.
+    *Do*: Inspect retained slot state, read ``raw_entries``, and reset the same entries again.
+    *Assert*: Neither ``_slots`` nor ``ReadProjections`` retains raw JSON dicts,
+        ``raw_entries`` still produces the runtime records on demand, and the second
+        reset reuses cached entries without rebuilding raw dicts.
+    """
+    # Prepare
+    kept = ReadProjections()
+    entries = [_skill_message(), _tool_call(), _completed_result()]
+    projection = ApiHistoryProjection(SESSION_ID, (ROOT,), read_projections=kept)
+    first = projection.reset(entries)
+
+    # Do / Assert: no retained raw dicts in _slots
+    assert all(isinstance(slot, list) for slot in projection._slots.values())
+    raw_entries = projection.raw_entries
+    assert [entry["type"] for entry in raw_entries] == ["message", "effect"]
+
+    # Do / Assert: second reset hits ReadProjections without rebuilding raw dicts
+    raw_calls = 0
+    original_raw_entry = _session_api_projection._raw_entry
+
+    def counting_raw_entry(*args: Any, **kwargs: Any) -> Any:
+        nonlocal raw_calls
+        raw_calls += 1
+        return original_raw_entry(*args, **kwargs)
+
+    monkeypatch.setattr(_session_api_projection, "_raw_entry", counting_raw_entry)
+    second = _reset(entries, kept=kept)
+
+    assert raw_calls == 0
+    assert [id(entry) for entry in second] == [id(entry) for entry in first]
+
+
+def test_read_projections_invalidate_on_source_session_or_question_change() -> None:
+    """*Prepare*: A shared ``ReadProjections`` seeded from an initial reset.
+    *Do*: Reset again with (1) an earlier opener changing a user message's source while
+        the message entry itself is unchanged, (2) a different ``session_id``, and
+        (3) a ``USER_QUESTION`` tool call whose result completes.
+    *Assert*: Every reset matches a fresh uncached reset with no stale reuse.
+    """
+    # Prepare
+    kept = ReadProjections()
+    later_user = MessageHistoryEntry(
+        **_base("user-2", 2), role="user", content=[TextContentBlock(text="follow-up")]
+    )
+    earlier_user = MessageHistoryEntry(
+        **_base("user-1", 0), role="user", content=[TextContentBlock(text="first")]
+    )
+    question_call = ToolCallHistoryEntry(
+        **_base("q-1:call", 4),
+        tool_call_id="call-q1",
+        tool_kind="local",
+        name=_session_api_projection.USER_QUESTION,
+        arguments={
+            "questions": [
+                {"question": "Pick", "options": [{"label": "A"}, {"label": "B"}]}
+            ]
+        },
+    )
+    question_running = ToolResultHistoryEntry(
+        **{**_base("q-1:result", 5, generating=True), "updated_at": 20},
+        tool_call_id="call-q1",
+        name=_session_api_projection.USER_QUESTION,
+        result=None,
+    )
+    question_done = ToolResultHistoryEntry(
+        **{**_base("q-1:result", 5), "updated_at": 25},
+        tool_call_id="call-q1",
+        name=_session_api_projection.USER_QUESTION,
+        result={
+            "structured_content": {"answers": [{"question": "Pick", "answer": "A"}]}
+        },
+    )
+
+    # Do / Assert 1: message source changes from turn_start to steering when earlier opener appears
+    _reset([later_user], kept=kept)
+    with_earlier = _reset([earlier_user, later_user], kept=kept)
+    assert with_earlier == _reset([earlier_user, later_user])
+
+    # Do / Assert 2: different session_id does not reuse entries from SESSION_ID
+    other_projection = ApiHistoryProjection(
+        "session-other", (ROOT,), read_projections=kept
+    )
+    other_history = other_projection.reset([earlier_user])
+    assert other_history == ApiHistoryProjection("session-other", (ROOT,)).reset([
+        earlier_user
+    ])
+    assert other_history[0].session_id == "session-other"
+
+    # Do / Assert 3: USER_QUESTION result completing across resets updates settled callback
+    _reset([question_call, question_running], kept=kept)
+    settled = _reset([question_call, question_done], kept=kept)
+    assert settled == _reset([question_call, question_done])

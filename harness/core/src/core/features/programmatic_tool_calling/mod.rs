@@ -9,12 +9,13 @@ mod state;
 mod time_budget;
 mod tools;
 
+use crate::core::features::repeated_tool_failure::ProgramCalls;
 use crate::core::wire::tool::ToolResult;
 pub(crate) use context::{ProgramContext, ResolvedProgramOperation};
 pub(crate) use descriptor::{ProgrammaticName, TypeScriptTool};
 pub(crate) use execution::{
     AcceptedProgramResult, ProgramAdvance, ProgramInput, ProgramTransition,
-    interrupted_program_content,
+    interrupted_program_content, running_program_calls,
 };
 pub(crate) use prompt::{Prompts, direct_tools_prompt, tool_group_inventory_prompt};
 pub(crate) use settings::Settings;
@@ -33,6 +34,7 @@ pub(crate) enum ProgramOutcome {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CompletedProgramResult {
     pub(crate) result: ToolResult,
+    pub(crate) calls: Option<ProgramCalls>,
 }
 
 #[cfg(test)]

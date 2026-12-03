@@ -124,6 +124,8 @@ class AppliedBatch:
     """Callbacks the batch resolved, with their final state."""
     terminated_turns: list[TurnState] = field(default_factory=list)
     """The Turns the batch ended, in order."""
+    state_changed: bool = False
+    """Whether any item in the batch updated session state (not only signals)."""
 
     @property
     def turn_terminated(self) -> bool:
@@ -275,12 +277,14 @@ class ApiSessionState:
         opened: list[str] = []
         for item in batch.events:
             if isinstance(item, VibeExtensionEvent) and item.type == APPROVAL_SHOWN:
+                applied.state_changed = True
                 callback_id = cast(str, item.data["callbackId"])
                 if callback_id in self._callbacks:
                     opened.append(callback_id)
             elif isinstance(item, VibeExtensionEvent):
                 self._apply_extension(item, applied)
             else:
+                applied.state_changed = True
                 self._apply_api_event(item, applied, opened)
         # Details follow their callback in the batch, so the entry is built last.
         for callback_id in opened:
@@ -483,6 +487,18 @@ class ApiSessionState:
         """Whether this state saw ``callback_id`` open, shown to clients or not."""
         return callback_id in self._callbacks
 
+    def callback_tool_call_id(self, callback_id: str) -> str | None:
+        open_callback = self._callbacks.get(callback_id)
+        if open_callback is not None and isinstance(
+            open_callback.callback, ApprovalCallback
+        ):
+            return open_callback.callback.tool_call_id
+        return None
+
+    def callback_opened_at(self, callback_id: str) -> int | None:
+        open_callback = self._callbacks.get(callback_id)
+        return open_callback.opened_at if open_callback is not None else None
+
     def open_callback_entries(self) -> list[JsonObject]:
         """The Runtime's entries for the callbacks this state holds open."""
         return [
@@ -545,13 +561,20 @@ class ApiSessionState:
                         "requiredPermissions": shown.required_permissions
                         if shown is not None
                         else details.get("requiredPermissions") or [],
-                        "choices": [
-                            decision.value for decision in ApprovalDecisionType
-                        ],
+                        "choices": _offered_choices(
+                            shown.choices
+                            if shown is not None and shown.choices is not None
+                            else details.get("choices")
+                        ),
                         "relatedEntryId": related,
                         "reason": (shown.reason if shown is not None else None)
                         or callback.description
                         or None,
+                        "gate": (
+                            shown.gate
+                            if shown is not None and shown.gate is not None
+                            else details.get("gate")
+                        ),
                     },
                 }
             case ClientToolCallback() if self._asks_user(callback):
@@ -593,12 +616,15 @@ class ApiSessionState:
 
     def _apply_extension(self, item: VibeExtensionEvent, applied: AppliedBatch) -> None:
         if item.type in _STATE_ITEMS:
+            applied.state_changed = True
             self._values[item.type] = item.data
             return
         if item.type == TURN_DETAILS:
+            applied.state_changed = True
             self._turn_details[cast(str, item.data["turnId"])] = item.data
             return
         if item.type == CALLBACK_DETAILS:
+            applied.state_changed = True
             open_callback = self._callbacks.get(cast(str, item.data["callbackId"]))
             if open_callback is not None:
                 open_callback.details = item.data
@@ -710,7 +736,11 @@ class ApiSessionState:
         if raw is None:
             return
         shown = self._shown(callback_id)
-        state = _resolved_state(outcome, shown.output if shown else None)
+        state = _resolved_state(
+            outcome,
+            shown.output if shown else None,
+            expired_reason=shown.expired_reason if shown else None,
+        )
         callback = open_callback.callback
         asks_user = self._asks_user(callback)
         if asks_user and "output" in state:
@@ -867,7 +897,12 @@ def _compaction_resets(entry: HistoryEntry) -> bool:
     if entry.checkpoint_kind != "compaction" or entry.generation_status != "complete":
         return False
     details = entry.details
-    return not (isinstance(details, Mapping) and details.get("error") is not None)
+    if not isinstance(details, Mapping):
+        return True
+    # The local runtime records a failure as an error, the target runtime as
+    # its outcome ("failed" or "cancelled").
+    compacted = details.get("outcome") in {None, "compacted"}
+    return compacted and details.get("error") is None
 
 
 def _commits_reply(entry: HistoryEntry) -> bool:
@@ -968,11 +1003,14 @@ def runtime_turn(
     ``fallback_started_at`` stands in for a start time the API does not give.
     """
     started_at = turn.started_at if turn.started_at is not None else fallback_started_at
+    input_entry_id = details.get("inputEntryId") or (
+        turn.history_entry_ids[0] if turn.history_entry_ids else None
+    )
     base: JsonObject = {
         "id": turn.id,
         "sessionId": session_id,
         "queueItemId": details.get("queueItemId"),
-        "inputEntryId": details.get("inputEntryId"),
+        "inputEntryId": input_entry_id,
         "startedAt": started_at,
     }
     completed_at = turn.completed_at if turn.completed_at is not None else started_at
@@ -1080,21 +1118,39 @@ def _rewound_past(turn: TurnState | None, entries: Sequence[HistoryEntry]) -> bo
 
 
 def _resolved_state(
-    outcome: CallbackOutcome | None, answer: JsonValue | None = None
+    outcome: CallbackOutcome | None,
+    answer: JsonValue | None = None,
+    *,
+    expired_reason: str | None = None,
 ) -> JsonObject:
     """Vibe's callback state for an API outcome; Vibe has no failed state.
 
     ``answer`` is the client's answer to a gate prompt, which the gate relayed.
     """
+    if expired_reason is not None:
+        return {"status": "expired", "reason": expired_reason}
     match outcome:
         case AnsweredCallbackOutcome(output=output):
             return {"status": "answered", "output": answer or output}
         case CancelledCallbackOutcome(reason=reason):
             return {"status": "cancelled", "reason": reason or ""}
         case FailedCallbackOutcome(error=error):
+            if error.code == "callback_timed_out":
+                return {"status": "expired", "reason": error.message}
             return {"status": "cancelled", "reason": error.message}
         case UnknownCallbackOutcome() | None:
             return {"status": "cancelled", "reason": ""}
+
+
+def _offered_choices(stored: object) -> list[JsonValue]:
+    """The answers a callback offers, as far as this build knows them.
+
+    A Runtime that predates the stored list offers every answer.
+    """
+    if not isinstance(stored, list):
+        return [decision.value for decision in ApprovalDecisionType]
+    known = {decision.value for decision in ApprovalDecisionType}
+    return [choice for choice in stored if choice in known]
 
 
 __all__ = ["ApiSessionState", "AppliedBatch", "final_answer", "runtime_turn"]

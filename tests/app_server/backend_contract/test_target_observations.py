@@ -294,7 +294,16 @@ async def test_a_queued_prompts_turn_records_the_message_it_answers(
             ],
         }),
     )
-    await until_idle(vibe_client, session_id)
+    async with asyncio.timeout(10):
+        while True:
+            turns = (await read_session(vibe_client, session_id)).state.turns or []
+            if (
+                turns
+                and turns[-1].id != first
+                and turns[-1].status.value != "in_progress"
+            ):
+                break
+            await asyncio.sleep(0.02)
 
     # Assert
     records = opened[0].observations.drain()

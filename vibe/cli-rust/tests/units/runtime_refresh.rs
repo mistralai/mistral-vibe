@@ -53,11 +53,11 @@ fn reload_keeps_the_runtime_wrapper_when_refreshing_skills() {
 fn runtime_refresh_does_not_reset_the_painted_agent_or_policy_to_the_default() {
     let mut app = App::default();
     app.set_status(Status::Ready);
-    app.agents.active = agent("lean");
+    app.agents.active = agent("reviewer");
     app.agents.active_policy = policy("ask");
     let config = StartupConfig {
         default_agent: "default".into(),
-        agents: vec![agent("default"), agent("lean")],
+        agents: vec![agent("default"), agent("reviewer")],
         default_approval_policy: "auto-approve".into(),
         approval_policies: vec![policy("ask"), policy("auto-approve")],
         ..Default::default()
@@ -65,7 +65,7 @@ fn runtime_refresh_does_not_reset_the_painted_agent_or_policy_to_the_default() {
 
     agents::show_startup_agents(&mut app, &config);
 
-    assert_eq!(app.agents.active.name, "lean");
+    assert_eq!(app.agents.active.name, "reviewer");
     assert_eq!(app.agents.active_policy.name, "ask");
 }
 

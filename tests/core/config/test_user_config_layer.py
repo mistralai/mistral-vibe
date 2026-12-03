@@ -594,22 +594,22 @@ async def test_mutate_field_adopts_a_value_another_session_already_saved(
     previewed: list[list[str]] = []
 
     async def preflight(candidate: VibeConfigSchema) -> None:
-        previewed.append(candidate.installed_agents)
+        previewed.append(candidate.disabled_skills)
 
-    await first.mutate_field("/installed_agents", lambda c: [*c, "lean"], default=[])
+    await first.mutate_field("/disabled_skills", lambda c: [*c, "review"], default=[])
     inode = path.stat().st_ino
     mutation = await second.mutate_field(
-        "/installed_agents",
-        lambda c: c if "lean" in c else [*c, "lean"],
+        "/disabled_skills",
+        lambda c: c if "review" in c else [*c, "review"],
         default=[],
         preflight=preflight,
     )
 
     assert mutation.failures == []
     assert path.stat().st_ino == inode
-    assert previewed == [["lean"]]
-    assert second.config.installed_agents == ["lean"]
-    assert [event.changed_keys for event in events] == [frozenset({"installed_agents"})]
+    assert previewed == [["review"]]
+    assert second.config.disabled_skills == ["review"]
+    assert [event.changed_keys for event in events] == [frozenset({"disabled_skills"})]
 
 
 @pytest.mark.asyncio
@@ -1253,7 +1253,7 @@ async def test_migrate_config_layers_keeps_the_default_agent(
     tmp_working_directory: Path,
 ) -> None:
     # "default" names the built-in agent since agents and policies split.
-    text = 'default_agent = "default"\ninstalled_agents = ["lean"]\n'
+    text = 'default_agent = "default"\ndisabled_skills = ["review"]\n'
     path = tmp_working_directory / random_config_file_name()
     path.write_text(text)
     layer = UserConfigLayer(path=path)

@@ -20,6 +20,7 @@ pub(crate) use v8::MAX_SOURCE_BYTES;
 pub(crate) struct EvaluationRequest<'a> {
     pub(crate) partial_evaluation: &'a PartialEvaluation,
     pub(crate) tools: &'a [TypeScriptTool],
+    pub(crate) agent_types: &'a [String],
     pub(crate) execution_id: &'a str,
     /// Earlier evaluation rounds of this program. Each one sent at least one
     /// new external operation, so this is a lower bound on the effects the

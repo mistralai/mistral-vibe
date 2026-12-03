@@ -8,6 +8,7 @@ use crate::core::features::compaction::{
 use crate::core::features::programmatic_tool_calling::{
     PendingProgramOperation, ProgramExecution, ProgramFunctionRecord, ProgramOperationRecord,
 };
+use crate::core::features::repeated_tool_failure::{FailingCalls, ProgramCalls, ProgramFailure};
 use crate::core::features::skills;
 use crate::core::features::usage::CommittedTokenUsage;
 use crate::core::hooks::{HookContextMessage, hook_action_id};
@@ -34,6 +35,10 @@ pub(super) fn fixture_cases() -> Vec<FixtureCase> {
         FixtureCase {
             file_name: "idle-history-notifications.json",
             state: idle_history_notifications_state(),
+        },
+        FixtureCase {
+            file_name: "idle-history-source-image.json",
+            state: source_image_state(),
         },
         FixtureCase {
             file_name: "active-awaiting-agent-completion.json",
@@ -214,6 +219,32 @@ fn historical_state() -> HarnessState {
     state
 }
 
+/// History whose user message holds a source image: an MCP image with empty
+/// data and its source key, which a Core that does not know the key restores
+/// as an ordinary image.
+fn source_image_state() -> HarnessState {
+    let content = serde_json::from_value(json!([
+        {"type": "text", "text": "describe this"},
+        {
+            "type": "image",
+            "data": "",
+            "mimeType": "image/png",
+            "_meta": {"ai.mistral.agents/source": {"version": 1, "type": "uri", "uri": "upload://agents/picture"}},
+        },
+    ]))
+    .unwrap();
+    crate::core::initial_state_with_history(
+        fixture_config(),
+        vec![
+            Message::user(content),
+            Message::assistant(vec![AssistantPart::Content(ContentBlock::text(
+                "a picture",
+            ))]),
+        ],
+    )
+    .unwrap()
+}
+
 fn idle_history_notifications_state() -> HarnessState {
     let mut state = historical_state();
     let pending = Notification {
@@ -342,6 +373,7 @@ fn awaiting_state(compaction: Option<CompactionFixturePhase>) -> HarnessState {
         output_type: None,
         delivered_steering: 0,
         input_reduced: false,
+        program_calls: Vec::new(),
     });
     // An earlier reply measured the estimate as short by a quarter.
     state.estimate_correction =
@@ -404,6 +436,7 @@ fn pre_agent_hook_state(
         output_type: None,
         delivered_steering: 0,
         input_reduced: false,
+        program_calls: Vec::new(),
     });
     state
 }
@@ -462,6 +495,7 @@ fn committed_turn(turn_id: &str, delivered_steering: u32) -> ActiveTurn {
         output_type: None,
         delivered_steering,
         input_reduced: false,
+        program_calls: Vec::new(),
     }
 }
 
@@ -500,6 +534,7 @@ fn completion_hook_state(point: HookPoint) -> HarnessState {
         output_type: None,
         delivered_steering: 0,
         input_reduced: false,
+        program_calls: Vec::new(),
     });
     state
 }
@@ -550,6 +585,20 @@ fn tool_batch_state() -> HarnessState {
         output_type: None,
         delivered_steering: 0,
         input_reduced: false,
+        program_calls: vec![ProgramCalls {
+            call_id: "program-earlier".to_string(),
+            failing: FailingCalls {
+                failure: ProgramFailure {
+                    tool: "file_system.read_file".to_string(),
+                    arguments: json!({"path": "notes.txt"}),
+                    error: json!({"code": "file_not_found", "message": "notes.txt: no such file"}),
+                    content: vec![ContentBlock::text("notes.txt: no such file")],
+                },
+                count: 2,
+                every_call: true,
+            },
+            stopped: true,
+        }],
     });
     state.pending_input = PendingInput::try_from_parts(
         vec![
@@ -606,6 +655,7 @@ fn skill_read_state() -> HarnessState {
         output_type: None,
         delivered_steering: 0,
         input_reduced: false,
+        program_calls: Vec::new(),
     });
     state
 }

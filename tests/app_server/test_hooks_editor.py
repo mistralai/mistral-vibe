@@ -26,6 +26,7 @@ def _handler(
         worktrees=process_services.worktrees,
         experiments=process_services.experiments,
         model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
         builtin_plugin_roots=[],
     )
 

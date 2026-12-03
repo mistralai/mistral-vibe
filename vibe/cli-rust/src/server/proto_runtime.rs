@@ -80,6 +80,9 @@ pub struct ConfigView {
     /// Absent on an older server: the prompt stays pinned, per ADR 0014.
     #[serde(default = "yes")]
     pub enable_sticky_prompt: bool,
+    /// Absent on an older server: user hints stay on, per ADR 0014.
+    #[serde(default = "yes")]
+    pub enable_user_hints: bool,
     /// Absent on an older server: every turn keeps its details shown, per ADR 0014.
     #[serde(default)]
     pub collapse_turn_details: bool,
@@ -142,6 +145,16 @@ pub struct ModelView {
     /// What the user's plan lacks to run the model; present only on a model
     /// the picker could upsell, which this client never offers.
     pub requires: Option<Value>,
+    /// The provider key Vibe cannot resolve; absent on an older server (ADR 0014).
+    pub missing_api_key: Option<MissingApiKey>,
+}
+
+/// A model's unresolved provider key: the provider `setup/store-credential` names and its env var.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissingApiKey {
+    pub provider: String,
+    pub env_var: String,
 }
 
 /// `TranscriptionConfigView` or `SpeechConfigView`: a model and its provider.

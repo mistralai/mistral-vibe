@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Protocol
 if TYPE_CHECKING:
     from vibe.core.config import ModelConfig, ProviderConfig
     from vibe.core.llm.utility_credentials import UtilityCredentials
+    from vibe.core.telemetry.types import LaunchContext
 
 
 class ModelAvailabilitySource(Protocol):
@@ -24,4 +25,6 @@ class ModelAvailabilitySource(Protocol):
         models: Sequence[ModelConfig],
         timeout_seconds: float,
         credentials: UtilityCredentials | None = None,
+        http_transport_pool: object | None = None,
+        launch_context: LaunchContext | None = None,
     ) -> Mapping[str, bool]: ...

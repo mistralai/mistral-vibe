@@ -3,7 +3,6 @@
 import re
 from collections.abc import Sequence
 from hashlib import sha256
-from pathlib import PurePath, PureWindowsPath
 from typing import Annotated, Final, Literal, Self, cast
 from urllib.parse import quote
 from uuid import UUID
@@ -20,6 +19,7 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import PydanticCustomError
 
 from ....session_values import (
@@ -28,6 +28,7 @@ from ....session_values import (
     INSTRUCTIONS_KEY_MAX_LENGTH,
     INSTRUCTIONS_KEY_PATTERN,
     reject_core_instructions_key,
+    require_absolute_skill_path,
 )
 from .base import JsonSchema, SessionModel
 from .common import AbsolutePath
@@ -124,8 +125,9 @@ class BuiltinsConfig(SessionModel):
     programmatic_tool_calling: bool | ProgrammaticToolCallingConfig = Field(
         default=True,
         description=(
-            "Expose `run_typescript`, `search_tool_functions`, and the `tools.<group>` "
-            "catalog. An options object enables the feature."
+            "Expose `run_typescript` and the `tools.<group>` catalog, with "
+            "`search_tool_functions` when the catalog has more than `tools.self`. An options "
+            "object enables the feature."
         ),
     )
     background_processes: bool | None = Field(
@@ -442,7 +444,11 @@ class McpStdioSourceConfiguration(SessionModel):
     The server starts from a clean environment (the system `PATH`, `LANG`, `HOME` and
     `TMPDIR`), then `env`: set anything else it needs in `env`. A durable Session keeps `env`
     in its history, so it must hold no secret.
+
+    This model is experimental: a minor release can change it without a compatibility path.
     """
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
 
     transport: Literal["stdio"] = "stdio"
     id: Annotated[str | None, Field(min_length=1)] = None
@@ -547,9 +553,7 @@ class MaterializedSkillDefinition(SessionModel):
     @field_validator("path")
     @classmethod
     def require_absolute_path(cls, value: str) -> str:
-        if not (PurePath(value).is_absolute() or PureWindowsPath(value).is_absolute()):
-            raise ValueError("skill path must be absolute")
-        return value
+        return require_absolute_skill_path(value)
 
 
 type SessionSkillDefinition = SkillDefinition | MaterializedSkillDefinition
@@ -635,11 +639,20 @@ class SubagentConfig(SessionModel):
     instructions: str = Field(min_length=1)
     completion: dict[str, JsonValue] | None = None
     max_iterations: Annotated[int | None, Field(gt=0)] = None
-    max_identical_tool_failures: Annotated[int | None, Field(gt=0)] = None
+    max_identical_tool_failures: Annotated[int | None, Field(gt=0)] = Field(
+        default=None,
+        json_schema_extra=EXPERIMENTAL,
+        description=(
+            "Experimental: a minor release may change or remove it. "
+            "Replaces the parent's limit; omitted inherits it. Explicit null sets no limit."
+        ),
+    )
     first_output_timeout_seconds: Annotated[float | None, Field(gt=0)] = None
     stream_idle_timeout_seconds: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = Field(
         default=None,
+        json_schema_extra=EXPERIMENTAL,
         description=(
+            "Experimental: a minor release may change or remove it. "
             "Replaces the parent's limit; omitted inherits it. Explicit null resets it to "
             "the Runtime's default. A limit above the Runtime's maximum fails the spawn."
         ),
@@ -779,6 +792,27 @@ class KeyedInstructions(SessionModel):
     content: InstructionsContent
 
 
+def _normalize_mcp_source_discriminators(data: object) -> object:
+    if not isinstance(data, dict):
+        return data
+    raw_mcps = data.get("mcps")
+    if not isinstance(raw_mcps, dict):
+        return data
+    normalized_mcps: dict[object, object] = {}
+    changed = False
+    for name, value in raw_mcps.items():
+        if isinstance(value, dict) and "transport" not in value:
+            normalized_value = dict(value)
+            normalized_value["transport"] = normalized_value.get("type", "http")
+            normalized_mcps[name] = normalized_value
+            changed = True
+            continue
+        normalized_mcps[name] = value
+    if not changed:
+        return data
+    return {**data, "mcps": normalized_mcps}
+
+
 class AgentConfig(SessionModel):
     """Serializable configuration shared by local and remote Session Runtimes."""
 
@@ -807,7 +841,9 @@ class AgentConfig(SessionModel):
     max_iterations: Annotated[int | None, Field(gt=0)] = None
     max_identical_tool_failures: Annotated[int | None, Field(gt=0)] = Field(
         default=None,
+        json_schema_extra=EXPERIMENTAL,
         description=(
+            "Experimental: a minor release may change or remove it. "
             "Tool calls in a row, counting identical parallel calls one by one, that may fail "
             "the same call the same way before the Turn stops with `repeated_tool_failure`. "
             "Null sets no limit."
@@ -819,7 +855,9 @@ class AgentConfig(SessionModel):
     stream_idle_timeout_seconds: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = Field(
         default=None,
         exclude_if=lambda value: value is None,
+        json_schema_extra=EXPERIMENTAL,
         description=(
+            "Experimental: a minor release may change or remove it. "
             "Seconds a model stream may stay silent after its first output before the "
             "call is stopped as stalled. Null or omitted uses the Runtime's default. A "
             "limit above the Runtime's maximum fails Session start."
@@ -827,7 +865,9 @@ class AgentConfig(SessionModel):
     )
     bash_timeout: BashTimeout | None = Field(
         default=None,
+        json_schema_extra=EXPERIMENTAL,
         description=(
+            "Experimental: a minor release may change or remove it. "
             "The agent's bash timeouts. Null uses the Host's; a maximum the Host or its "
             "sandbox cannot run fails Session start."
         ),
@@ -918,24 +958,7 @@ class AgentConfig(SessionModel):
     @model_validator(mode="before")
     @classmethod
     def normalize_mcp_source_discriminators(cls, data: object) -> object:
-        if not isinstance(data, dict):
-            return data
-        raw_mcps = data.get("mcps")
-        if not isinstance(raw_mcps, dict):
-            return data
-        normalized_mcps: dict[object, object] = {}
-        changed = False
-        for name, value in raw_mcps.items():
-            if isinstance(value, dict) and "transport" not in value:
-                normalized_value = dict(value)
-                normalized_value["transport"] = normalized_value.get("type", "http")
-                normalized_mcps[name] = normalized_value
-                changed = True
-                continue
-            normalized_mcps[name] = value
-        if not changed:
-            return data
-        return {**data, "mcps": normalized_mcps}
+        return _normalize_mcp_source_discriminators(data)
 
     @model_validator(mode="after")
     def validate_skills(self) -> Self:
@@ -973,3 +996,120 @@ class AgentConfig(SessionModel):
         if len(source_keys) != len(set(source_keys)):
             raise ValueError("Agent configuration contains duplicate skill sources")
         return self
+
+
+class PartialAgentConfig(SessionModel):
+    """Changes to an existing `AgentConfig`; each field matches the `AgentConfig` field.
+
+    An omitted field keeps the existing value. Null sets a field that accepts null to null,
+    which unsets it; the other fields do not accept null, as in `AgentConfig`. Other fields
+    replace the existing value, except `completion` and `compaction_completion`, whose keys
+    replace the existing keys of the same name and leave the other keys as they are. The
+    changed configuration is validated as a whole, so the checks across fields apply to the
+    result. A host refuses a change to a field it cannot change on a running Session, as
+    `config/write` does.
+
+    This model is experimental: a minor release can change it without a compatibility path.
+    """
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
+
+    completion: dict[str, JsonValue] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    compaction_completion: dict[str, JsonValue] | None = Field(
+        default=None,
+        json_schema_extra=EXPERIMENTAL,
+        description=(
+            "Experimental: a minor release may change or remove it. Keys to change in the "
+            "model that writes compaction summaries, with the same shape as `completion`: each "
+            "key given replaces the existing key of the same name and the other keys stay. A "
+            "compaction model added to a configuration without one starts from the changed "
+            "`completion`. Omitted keeps the existing compaction model. A host accepts a change "
+            "only to the keys a config write may change, and refuses null when the source has "
+            "a compaction model, since null would remove it."
+        ),
+    )
+    name: str | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    max_iterations: Annotated[int | None, Field(gt=0)] = None
+    max_identical_tool_failures: Annotated[int | None, Field(gt=0)] = None
+    first_output_timeout_seconds: Annotated[float | None, Field(gt=0)] = None
+    stream_idle_timeout_seconds: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = None
+    bash_timeout: BashTimeout | None = None
+    builtins: BuiltinsConfig | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    sandbox_access: SandboxAccess | None = None
+    sandbox: SandboxConfig | None = None
+    instructions: str | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    auto_compact_threshold: Annotated[int | None, Field(gt=0)] = Field(
+        default=None,
+        description=(
+            "Context tokens that start an automatic compaction. Null uses the model's default "
+            "and omitted keeps the existing value; a value outside the model's range is "
+            "refused with `invalid_config`."
+        ),
+    )
+    workdir: AbsolutePath | None = None
+    tools: list[ToolDefinition] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    skills: list[SessionSkillDefinition] | SkipJsonSchema[None] = Field(
+        default_factory=lambda: None
+    )
+    skill_catalog_fingerprint: Annotated[str | None, Field(pattern=r"^[0-9a-f]{64}$")] = None
+    skill_sources: list[SkillSourceConfiguration] | SkipJsonSchema[None] = Field(
+        default_factory=lambda: None
+    )
+    mcps: dict[str, McpSourceConfiguration] | SkipJsonSchema[None] = Field(
+        default_factory=lambda: None
+    )
+    connectors: MistralConnectorConfiguration | None = None
+    guardrails: list[HookDefinition] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    hooks: list[HookDefinition] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    subagent_policy: SubagentPolicy | None = None
+    subagents: dict[str, SubagentConfig] | SkipJsonSchema[None] = Field(
+        default_factory=lambda: None
+    )
+    permission_policy: PermissionPolicy | None = None
+
+    @field_validator(
+        "completion",
+        "name",
+        "builtins",
+        "instructions",
+        "tools",
+        "skills",
+        "skill_sources",
+        "mcps",
+        "guardrails",
+        "hooks",
+        "subagents",
+        mode="before",
+    )
+    @classmethod
+    def reject_null_where_agent_config_does(cls, value: object) -> object:
+        # These fields allow None only so that an omitted one reads as None; the schema
+        # skips it, and an explicit null fails here, on the field, as in `AgentConfig`. A
+        # field that accepts null reads None both when omitted and when set to null:
+        # `model_fields_set` tells them apart.
+        if value is None:
+            raise ValueError("cannot be null; omit it to keep the existing value")
+        return value
+
+    @field_validator("subagents")
+    @classmethod
+    def reject_blank_subagent_names(
+        cls, value: dict[str, SubagentConfig] | None
+    ) -> dict[str, SubagentConfig] | None:
+        return _reject_blank_subagent_names(value) if value is not None else None
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_removed_fields(cls, data: object) -> object:
+        return reject_removed_tool_selection(data, owner="PartialAgentConfig")
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_mcp_source_discriminators(cls, data: object) -> object:
+        return _normalize_mcp_source_discriminators(data)
+
+    # No return annotation: Pydantic would take an annotated return type as the
+    # serialization schema of the whole model, which would hide the fields.
+    @model_serializer(mode="wrap")
+    def serialize_partial(self, handler: SerializerFunctionWrapHandler, info: SerializationInfo):
+        return _serialize_present_fields(self, handler, info)

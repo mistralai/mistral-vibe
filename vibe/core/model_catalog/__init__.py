@@ -8,6 +8,7 @@ to local config without surfacing an error.
 
 from __future__ import annotations
 
+from vibe.core.model_catalog._constants import MODEL_CATALOG_WAIT_CAP_SECONDS
 from vibe.core.model_catalog.cache import (
     load_cached_model_catalog,
     store_cached_model_catalog,
@@ -26,6 +27,7 @@ from vibe.core.model_catalog.wait import (
 )
 
 __all__ = [
+    "MODEL_CATALOG_WAIT_CAP_SECONDS",
     "ModelCatalogCapabilities",
     "ModelCatalogEntry",
     "ModelCatalogParameters",

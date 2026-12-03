@@ -154,6 +154,53 @@ fn k_recalls_one_history_entry_per_press() {
 }
 
 #[test]
+fn j_on_a_full_last_line_reaches_newer_history() {
+    let mut app = app(Mode::Normal, "", 0);
+    // 4 text columns, so `abad` fills its row.
+    app.view.input_area.width = 7;
+    for entry in ["abad", "newer"] {
+        app.chat_input.history.add(entry);
+    }
+    assert_eq!(type_keys(&mut app, "kk").0, "abad");
+    assert_eq!(type_keys(&mut app, "hj").0, "newer");
+}
+
+#[test]
+fn j_and_k_keep_their_column_past_a_shorter_line() {
+    let text = "abcdefgh\nab\nabcdefgh";
+    let mut app = app(Mode::Normal, text, text.len() - 1);
+    app.view.input_area.width = 40;
+    assert_eq!(type_keys(&mut app, "k").1, "abcdefgh\na".len());
+    assert_eq!(type_keys(&mut app, "k").1, "abcdefg".len());
+    assert_eq!(type_keys(&mut app, "jj").1, text.len() - 1);
+}
+
+#[test]
+fn horizontal_normal_motion_resets_remembered_vertical_column() {
+    let text = "abcdefgh\nab\nabcdefgh";
+    let mut app = app(Mode::Normal, text, 7);
+    app.view.input_area.width = 40;
+    // `j` lands on `b` (col 1) while remembering col 7; `hl` returns to `b` and resets it.
+    assert_eq!(type_keys(&mut app, "j").1, "abcdefgh\na".len());
+    assert_eq!(type_keys(&mut app, "hl").1, "abcdefgh\na".len());
+    assert_eq!(type_keys(&mut app, "j").1, "abcdefgh\nab\na".len());
+}
+
+#[test]
+fn ctrl_p_and_ctrl_n_keep_column_in_vim_mode() {
+    let text = "abcdefgh\nab\nabcdefgh";
+    let mut app = app(Mode::Insert, text, text.len());
+    app.view.input_area.width = 40;
+    send_key(&mut app, ctrl('p'));
+    assert_eq!(app.chat_input.cursor, "abcdefgh\nab".len());
+    send_key(&mut app, ctrl('p'));
+    assert_eq!(app.chat_input.cursor, "abcdefgh".len());
+    send_key(&mut app, ctrl('n'));
+    send_key(&mut app, ctrl('n'));
+    assert_eq!(app.chat_input.cursor, text.len());
+}
+
+#[test]
 fn insert_commands_place_the_caret_then_switch_mode() {
     let mut normal = app(Mode::Normal, "  hi", 3);
     assert_eq!(type_keys(&mut normal, "I").1, 2);

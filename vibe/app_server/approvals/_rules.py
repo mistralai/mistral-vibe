@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any, cast
 
 from pydantic import JsonValue
@@ -11,9 +12,23 @@ from mistralai_vibe_local_harness.vibe._permissions import (
     PermissionOutcome,
     PermissionResolver,
 )
-from vibe.app_server._unified_permissions import UnifiedPermissionResolver
+from vibe.app_server._approval_permissions import (
+    escaped_subject,
+    exact_call_scopes,
+    remembered_scope_kind,
+    tool_grant_kind,
+)
+from vibe.app_server._remembered_approvals import RememberedApprovals, saved_rule_scope
+from vibe.app_server._unified_permissions import (
+    GrantRecord,
+    UnifiedPermissionResolver,
+    approved_calls,
+)
 from vibe.app_server.approvals._tools import ProvidedToolModes, ToolMode
 from vibe.app_server.approvals.gate import RuleAnswer
+from vibe.app_server.approvals.policy import PushHold
+from vibe.app_server.models import GrantScope
+from vibe.core.tools.permissions import ApprovedCall
 from vibe.permissions import RequiredPermission
 
 
@@ -24,18 +39,22 @@ class ResolverApprovalRules:
     through (``SubagentPermissions.resolver_for``), or None for an unknown
     profile, whose calls then follow the root's rules. ``builtin_modes`` and
     ``provided_modes`` are read on every call, so a configuration change applies
-    to the next call.
+    to the next call; ``resolver`` too, so the next call after a move to another
+    folder is judged against the new folder. A call the user approved, and the
+    grant the answer saved, are kept in the resolver's permission store and
+    listed in ``remembered_approvals`` as one entry, so a revoke ends both.
     """
 
     def __init__(
         self,
-        resolver: UnifiedPermissionResolver,
+        resolver: Callable[[], UnifiedPermissionResolver],
         *,
         profile_resolver: Callable[[str], PermissionResolver | None],
         builtin_modes: Callable[[], Mapping[str, ToolMode]],
         provided_modes: Callable[[], ProvidedToolModes],
         provided_default: Callable[[], ToolMode],
         roots: Callable[[], tuple[tuple[str, ...], tuple[str, ...]]],
+        remembered_approvals: Callable[[], RememberedApprovals] | None = None,
     ) -> None:
         self._resolver = resolver
         self._profile_resolver = profile_resolver
@@ -43,11 +62,18 @@ class ResolverApprovalRules:
         self._provided_modes = provided_modes
         self._provided_default = provided_default
         self._roots = roots
+        self._remembered_approvals = remembered_approvals
+        # The calls an answer remembered, listed with the grant that follows.
+        self._calls_awaiting_grant: dict[
+            str, tuple[tuple[ApprovedCall, ...], list[GrantScope]]
+        ] = {}
 
     async def decide(
         self, route: str, arguments: Mapping[str, JsonValue], *, profile: str | None
     ) -> RuleAnswer:
-        outcome = await self._resolve(self._resolver.resolve, route, arguments, profile)
+        outcome = await self._resolve(
+            self._resolver().resolve, route, arguments, profile
+        )
         return RuleAnswer(
             decision=outcome.decision,
             reason=outcome.reason,
@@ -60,6 +86,12 @@ class ResolverApprovalRules:
             shell_read_allowlisted=outcome.shell_read_allowlisted,
             secret_dump=outcome.secret_dump,
             powershell=outcome.powershell,
+            push_hold=(
+                PushHold(outcome.push_hold.reason, outcome.push_hold.can_remember)
+                if outcome.push_hold is not None
+                else None
+            ),
+            remembered_by=outcome.call_remembered_by | outcome.tool_remembered_by,
         )
 
     async def grant(
@@ -69,14 +101,74 @@ class ResolverApprovalRules:
         *,
         permanent: bool,
     ) -> None:
-        await self._resolver.grant(
+        calls, call_scopes = self._calls_awaiting_grant.pop(route, ((), []))
+        try:
+            record = await self._resolver().grant(
+                route,
+                [
+                    RequiredPermission.model_validate(permission)
+                    for permission in required_permissions
+                ],
+                permanent=permanent,
+            )
+        except Exception:
+            # The call stays remembered, so it stays listed for a revoke.
+            await self._list(GrantRecord(calls=calls), route, call_scopes)
+            raise
+        scopes = [
+            *(saved_rule_scope(rule) for rule in record.saved),
+            *(
+                GrantScope(
+                    kind=remembered_scope_kind(rule),
+                    subject=escaped_subject(rule.session_pattern),
+                )
+                for rule in record.rules
+            ),
+            *(
+                GrantScope(kind=tool_grant_kind(name))
+                for name in record.tool_permissions
+            ),
+        ]
+        await self._list(
+            record.merged(GrantRecord(calls=calls)),
             route,
-            [
-                RequiredPermission.model_validate(permission)
-                for permission in required_permissions
-            ],
-            permanent=permanent,
+            scopes or call_scopes or self._scopes(route),
         )
+
+    async def remember_call(
+        self,
+        session_id: str,
+        route: str,
+        arguments: Mapping[str, JsonValue],
+        *,
+        grant_follows: bool,
+    ) -> None:
+        calls = approved_calls(session_id, route, arguments)
+        store = self._resolver().store
+        for call in calls:
+            store.remember_call(call)
+        scopes = exact_call_scopes(route, arguments, home=Path.home())
+        # A call whose answer never reached its grant is listed on its own, not
+        # under a later answer's grant.
+        stale = self._calls_awaiting_grant.pop(route, None)
+        if stale is not None and stale[0] != calls:
+            await self._list(GrantRecord(calls=stale[0]), route, stale[1])
+        if grant_follows:
+            self._calls_awaiting_grant[route] = (calls, scopes)
+            return
+        await self._list(GrantRecord(calls=calls), route, scopes)
+
+    async def _list(
+        self, record: GrantRecord, route: str, scopes: list[GrantScope]
+    ) -> None:
+        if self._remembered_approvals is not None:
+            await self._remembered_approvals().remember(
+                record, tool_name=route, scopes=scopes
+            )
+
+    @staticmethod
+    def _scopes(route: str) -> list[GrantScope]:
+        return [GrantScope(kind=tool_grant_kind(route))]
 
     def builtin_mode(self, route: str) -> ToolMode:
         return self._builtin_modes().get(route, "ask")

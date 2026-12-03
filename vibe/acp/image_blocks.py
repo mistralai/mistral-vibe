@@ -5,8 +5,9 @@ import binascii
 from collections.abc import Sequence
 from pathlib import Path
 
-from acp.helpers import ContentBlock, ImageContentBlock
+from acp.schema import ImageContentBlock
 
+from vibe.acp._schema import ContentBlock
 from vibe.acp.exceptions import InvalidImageAttachmentError
 from vibe.app_server.models import ImageAttachment, InlineImageSource
 from vibe.utils.images import (

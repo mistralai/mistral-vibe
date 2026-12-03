@@ -5,8 +5,10 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
+import hashlib
 from itertools import repeat
 from typing import Any, Literal, cast
+from uuid import NAMESPACE_URL, UUID
 
 from pydantic import JsonValue
 
@@ -122,6 +124,29 @@ SMART_APPROVE_META_KEY = "smart_approve"
 # model carries the second. The Core strips _meta before the model sees a message.
 HOOK_ORIGINAL_TEXT_META_KEY = "vibe.hookOriginalText"
 HOOK_CONTEXT_META_KEY = "vibe.hookContext"
+OMIT_FROM_CUT_META_KEY = "core.omitFromCut"
+# Vibe's `/loop` instructions, which the app server appends to the user's `/loop`
+# message as a text block of their own: the Session marks that block as it hands
+# the message to Core, so the user's words show without it. Clients carry no
+# block meta, so the block is known by its shape: a later text block that is a
+# whole `<loop_instructions>` element, after a first text block that is a `/loop`
+# command.
+LOOP_INSTRUCTIONS_META_KEY = "vibe.loopInstructions"
+_LOOP_INSTRUCTIONS_OPEN = "<loop_instructions>\n"
+_LOOP_INSTRUCTIONS_CLOSE = "\n</loop_instructions>"
+
+
+def is_loop_instructions(text: str) -> bool:
+    """Whether a text block is a whole `<loop_instructions>` element."""
+    return text.startswith(_LOOP_INSTRUCTIONS_OPEN) and text.endswith(
+        _LOOP_INSTRUCTIONS_CLOSE
+    )
+
+
+def is_loop_command(text: str) -> bool:
+    """Whether a text is a `/loop` command, as the app server reads one."""
+    words = text.split(None, 1)
+    return bool(words) and words[0].casefold() == "/loop"
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +167,7 @@ class ProjectionUpdate:
     # Session API facts this advance added, journaled with ``delta``. ``None``
     # when the advance added none or is not journaled.
     session_api: SessionApiFactsV1 | None = None
+    tool_calls: tuple[tuple[str, str, str, str | None], ...] = ()
 
 
 class SessionProjector:
@@ -167,6 +193,7 @@ class SessionProjector:
         # Every projector of one Session shares its recorder, so each entry's
         # Session API position is assigned once.
         self._facts = facts
+        self._tool_calls: list[tuple[str, str, str, str | None]] = []
         facts.observe(self._projection.snapshot)
         self._projection = self._with_facts(self._projection)
 
@@ -231,7 +258,9 @@ class SessionProjector:
                 observed_at,
                 input_entry_id=input_entry_id,
             )
-            self._record_tool_call(entry, action.call_id, action.call.arguments)
+            self._record_tool_call(
+                entry, action.call_id, action.call.arguments, action.parent_call_id
+            )
         if not _replace_entry(entries, cast(str, entry["id"]), entry):
             entries.append(entry)
         public = state.model_copy(
@@ -290,10 +319,11 @@ class SessionProjector:
                 observed_at,
                 input_entry_id=_active_input_entry_id(latest_turn, action.turn_id),
             )
-            if _find_entry(entries, cast(str, entry["id"])) is not None:
-                continue
-            self._record_tool_call(entry, action.call_id, action.call.arguments)
-            entries.append(entry)
+            self._record_tool_call(
+                entry, action.call_id, action.call.arguments, action.parent_call_id
+            )
+            if _find_entry(entries, cast(str, entry["id"])) is None:
+                entries.append(entry)
 
     def clear_context_measurement(self, *, observed_at: int) -> ProjectionUpdate | None:
         """Mark the context reading unmeasured, as Core drops it when the model
@@ -322,7 +352,11 @@ class SessionProjector:
         )
 
     def _record_tool_call(
-        self, entry: JsonObject, call_id: str, arguments: JsonObject
+        self,
+        entry: JsonObject,
+        call_id: str,
+        arguments: JsonObject,
+        parent_call_id: str | None = None,
     ) -> None:
         # The public entry holds the action ID, not the model's call ID, and
         # for some tools only a summary of the arguments. Arguments it
@@ -331,6 +365,12 @@ class SessionProjector:
         if cast(JsonObject, entry["detail"]).get("input") != arguments:
             call["arguments"] = cast(JsonValue, arguments)
         self._facts.record_tool_call(cast(str, entry["id"]), call)
+        self._tool_calls.append((
+            cast(str, entry["id"]),
+            cast(str, entry["turnId"]),
+            call_id,
+            parent_call_id,
+        ))
 
     def apply(  # noqa: PLR0912, PLR0914, PLR0915 - one branch per observation
         self, transition: RustSessionTransition, *, observed_at: int
@@ -527,7 +567,12 @@ class SessionProjector:
                     # No start entry kept the call ID (the model's, or Core's ID for a
                     # call inside a program): Core settled the call without starting it.
                     self._record_tool_call(
-                        entry, observation.call_id, observation.call.arguments
+                        entry,
+                        observation.call_id,
+                        observation.call.arguments,
+                        _program_parent_call(
+                            observation.action_id, observation.call_id
+                        ),
                     )
             elif isinstance(observation, RustNotificationReceivedObservation):
                 entry = agent_result_entry(
@@ -551,6 +596,12 @@ class SessionProjector:
                 )
                 if not _replace_entry(entries, cast(str, entry["id"]), entry):
                     entries.append(entry)
+                self._tool_calls.append((
+                    cast(str, entry["id"]),
+                    observation.turn_id,
+                    observation.call_id,
+                    None,
+                ))
             elif isinstance(observation, RustContextCompactedObservation):
                 entry = _completed_compaction_entry(
                     state.session.id,
@@ -900,6 +951,7 @@ class SessionProjector:
                 update={"watermark": watermark, "snapshot": public}
             )
         )
+        tool_calls, self._tool_calls = tuple(self._tool_calls), []
         return ProjectionUpdate(
             projection=self._projection,
             event=state_updated_event(
@@ -908,6 +960,7 @@ class SessionProjector:
             delta=delta,
             journaled_snapshot=self._durable,
             session_api=self._facts.unsaved_facts() if delta is not None else None,
+            tool_calls=tool_calls,
         )
 
     def _with_facts(self, projection: ProjectionStateV1) -> ProjectionStateV1:
@@ -993,11 +1046,29 @@ def public_message_entry(
     )
 
 
+def public_context_input_entry(
+    session_id: str,
+    turn_id: str,
+    entry_id: str,
+    content: Sequence[Any],
+    observed_at: int,
+) -> JsonObject:
+    """Context sent alone that starts a Turn, as the Target Runtime records it
+    (ADR 0042): the Turn's first entry, a ``context`` message of kind ``input``.
+    """
+    return {
+        **_message_entry(
+            session_id, turn_id, entry_id, "context", content, observed_at, "harness"
+        ),
+        "kind": "input",
+    }
+
+
 def displayed_user_content(content: Sequence[Any]) -> list[Any]:
     """The user message as the user sent it, before any pre_agent hook changed it.
 
-    A block a hook added is dropped, and a rewritten text block shows the user's
-    text again; a text a hook put where the user typed none shows nothing. A message
+    A block a hook added is dropped, as are Vibe's `/loop` instructions, and a
+    rewritten text block shows the user's text again; a text a hook put where the user typed none shows nothing. A message
     without hook marks comes back unchanged. What a hook wrote never shows as the
     user's, even when it is all the message holds.
     """
@@ -1007,7 +1078,10 @@ def displayed_user_content(content: Sequence[Any]) -> list[Any]:
         if not isinstance(meta, dict):
             shown.append(part)
             continue
-        if meta.get(HOOK_CONTEXT_META_KEY) is True:
+        if (
+            meta.get(HOOK_CONTEXT_META_KEY) is True
+            or meta.get(LOOP_INSTRUCTIONS_META_KEY) is True
+        ):
             continue
         original = meta.get(HOOK_ORIGINAL_TEXT_META_KEY)
         if isinstance(part, RustTextContentBlock) and isinstance(original, str):
@@ -1060,6 +1134,33 @@ def with_session_preview(state: PublicSessionState) -> PublicSessionState:
     return state.model_copy(
         update={"session": state.session.model_copy(update={"preview": preview})}
     )
+
+
+def preserve_resuming_projection(state: PublicSessionState) -> PublicSessionState:
+    """Present an unowned projection whose left turn is being resumed as running.
+
+    Clears any saved in-memory turn queue (which never survives a restart) and
+    normalizes a pre-restart ``blocked`` status to ``running`` until the
+    resumed session re-emits any live callback.
+    """
+    if state.turn_queue.items:
+        state = state.model_copy(
+            update={"turn_queue": state.turn_queue.model_copy(update={"items": []})}
+        )
+    status = state.session.status
+    if isinstance(status, BlockedSessionStatus):
+        return state.model_copy(
+            update={
+                "session": state.session.model_copy(
+                    update={
+                        "status": RunningSessionStatus(
+                            active_turn_id=status.active_turn_id
+                        )
+                    }
+                )
+            }
+        )
+    return state
 
 
 def settle_stalled_projection(
@@ -1172,7 +1273,7 @@ def _message_entry(
     client_message_id = _client_message_id(content) if role == "user" else None
     user_display_content = (
         _content_meta_object(content, "vibe.userDisplayContent")
-        if role == "user"
+        if role in {"user", "context"}
         else None
     )
     if role == "user":
@@ -2364,6 +2465,31 @@ def effect_output_text(state: Mapping[str, Any]) -> str:
         and block.get("type") == "text"
         and isinstance(block.get("text"), str)
     )
+
+
+def _program_parent_call(action_id: str, call_id: str) -> str | None:
+    # Core action_id.rs::tool, execution.rs::typescript_execution_id, code_mode/v8.rs::__operationId.
+    parts = ("mistral.ai/harness-core/action-id/v1", "tool", "programmatic", call_id)
+    name = b"".join(
+        len(encoded := part.encode()).to_bytes(8, "big") + encoded for part in parts
+    )
+    expected = UUID(
+        bytes=hashlib.sha1(NAMESPACE_URL.bytes + name).digest()[:16], version=5
+    )
+    if action_id != str(expected):
+        return None
+    execution, separator, operation = call_id.rpartition(":tool:")
+    if (
+        not separator
+        or not operation.isdecimal()
+        or not execution.startswith("typescript:")
+    ):
+        return None
+    count, separator, parent_round = execution.removeprefix("typescript:").partition(
+        ":"
+    )
+    parent, separator, round_id = parent_round.rpartition(":")
+    return parent if count.isdecimal() and separator and round_id.isdecimal() else None
 
 
 def effect_entry_id(entries: Sequence[JsonObject], action_id: str, turn_id: str) -> str:

@@ -10,7 +10,7 @@ use crate::core::features::programmatic_tool_calling::code_mode::{
 };
 use crate::core::features::programmatic_tool_calling::model::PartialEvaluation;
 use crate::core::features::programmatic_tool_calling::model::ToolKind;
-use crate::core::features::programmatic_tool_calling::model::ToolState;
+use crate::core::features::programmatic_tool_calling::model::{ToolFunction, ToolState};
 use crate::core::features::programmatic_tool_calling::state::{
     PendingProgramOperation, ProgramContinuation, ProgramExecution, UnfinishedOperation,
     resolve_tool_state,
@@ -21,6 +21,9 @@ use crate::core::features::programmatic_tool_calling::time_budget::{
 use crate::core::features::programmatic_tool_calling::{
     CompletedProgramResult, ProgramContext, ProgramOutcome, ProgrammaticName, TypeScriptTool,
 };
+use crate::core::features::repeated_tool_failure::{
+    self, ProgramCall, ProgramCalls, ProgramFailure,
+};
 use crate::core::hooks::{
     HookResult, PreToolCallOutput, hook_failure_tool_result, skipped_tool_result,
 };
@@ -28,12 +31,12 @@ use crate::core::step_protocol::DeterminismContext;
 use crate::core::step_protocol::{Action, Observation};
 use crate::core::tools::execution::external_call::{Admission, HookSide};
 use crate::core::tools::external::{
-    ExternalTool, ExternalToolCall, ToolOrigin, effect_id_for_operation,
+    ExternalTool, ExternalToolCall, RuntimeBuiltinToolName, ToolOrigin, effect_id_for_operation,
 };
 use crate::core::tools::resolved::EffectiveCall;
 use crate::core::tools::result::model_visible_content_block;
-use crate::core::wire::content::ContentBlock;
 use crate::core::wire::content::text_content;
+use crate::core::wire::content::{ContentBlock, is_source_image};
 use crate::core::wire::tool::{
     ProtocolError, StructuredContent, ToolCall, ToolResult, echoed_tool_name,
 };
@@ -199,6 +202,7 @@ fn evaluate_program_round(
     match code_mode::evaluate(EvaluationRequest {
         partial_evaluation: &partial_evaluation,
         tools: context.descriptors(),
+        agent_types: context.agent_types(),
         execution_id: &execution_id,
         round,
         determinism,
@@ -229,7 +233,31 @@ fn evaluate_program_round(
                     error,
                 )?;
                 return Ok(ControlFlow::Break((
-                    ProgramOutcome::Completed(Box::new(CompletedProgramResult { result })),
+                    completed_program(context, result, &call.id, &evaluated.tool_state),
+                    Vec::new(),
+                )));
+            }
+            let calls = program_calls(context, &call.id, &evaluated.tool_state);
+            if context.repeated_failure_limit_reached(calls.as_ref()) {
+                let error = repeated_failure_error();
+                accepted_results.extend(unstarted_program_results(
+                    context,
+                    &partial_evaluation.tool_state,
+                    &evaluated.tool_state,
+                    Some(&error),
+                ));
+                let result = failed_program_tool_result(
+                    context.descriptors(),
+                    &logs,
+                    &evaluated.tool_state,
+                    error,
+                )?;
+                let calls = calls.map(|calls| ProgramCalls {
+                    stopped: true,
+                    ..calls
+                });
+                return Ok(ControlFlow::Break((
+                    ProgramOutcome::Completed(Box::new(CompletedProgramResult { result, calls })),
                     Vec::new(),
                 )));
             }
@@ -308,7 +336,7 @@ fn evaluate_program_round(
                 result,
             )?;
             Ok(ControlFlow::Break((
-                ProgramOutcome::Completed(Box::new(CompletedProgramResult { result })),
+                completed_program(context, result, &call.id, &tool_state),
                 Vec::new(),
             )))
         }
@@ -320,11 +348,90 @@ fn evaluate_program_round(
                 error,
             )?;
             Ok(ControlFlow::Break((
-                ProgramOutcome::Completed(Box::new(CompletedProgramResult { result })),
+                completed_program(context, result, &call.id, &partial_evaluation.tool_state),
                 Vec::new(),
             )))
         }
     }
+}
+
+fn completed_program(
+    context: ProgramContext<'_>,
+    result: ToolResult,
+    call_id: &str,
+    tool_state: &[ToolState],
+) -> ProgramOutcome {
+    ProgramOutcome::Completed(Box::new(CompletedProgramResult {
+        result,
+        calls: program_calls(context, call_id, tool_state),
+    }))
+}
+
+pub(crate) fn running_program_calls(
+    context: ProgramContext<'_>,
+    call_id: &str,
+    execution: &ProgramExecution,
+) -> Option<ProgramCalls> {
+    program_calls(context, call_id, execution.tool_state())
+}
+
+fn program_calls(
+    context: ProgramContext<'_>,
+    call_id: &str,
+    tool_state: &[ToolState],
+) -> Option<ProgramCalls> {
+    if !context.counts_repeated_failures() {
+        return None;
+    }
+    ProgramCalls::new(
+        call_id,
+        tool_state.iter().filter_map(|operation| match operation {
+            // A retry loop's backoff neither counts nor ends the run of failures.
+            ToolState::Resolved { function, .. } | ToolState::Rejected { function, .. }
+                if is_sleep(context, function) =>
+            {
+                None
+            }
+            ToolState::Resolved {
+                kind: ToolKind::External,
+                ..
+            } => Some(ProgramCall::Succeeded),
+            ToolState::Rejected {
+                kind: ToolKind::External,
+                function,
+                error,
+                content,
+                ..
+            } => Some(ProgramCall::Failed(ProgramFailure {
+                tool: function.name.clone(),
+                arguments: function.arguments.clone(),
+                error: error.clone(),
+                content: content.clone(),
+            })),
+            _ => None,
+        }),
+    )
+}
+
+fn is_sleep(context: ProgramContext<'_>, function: &ToolFunction) -> bool {
+    context
+        .resolve_operation(&function.name, function.arguments.clone())
+        .is_some_and(|resolved| {
+            matches!(
+                resolved.tool,
+                ExternalTool::RuntimeBuiltin {
+                    name: RuntimeBuiltinToolName::SelfSleep,
+                    ..
+                }
+            )
+        })
+}
+
+fn repeated_failure_error() -> Value {
+    json!({
+        "name": repeated_tool_failure::PROGRAM_STOPPED,
+        "message": "run_typescript stopped before its next tool call because the same tool call failed repeatedly.",
+    })
 }
 
 /// Admits each operation of a partial evaluation that reached its tool calls:
@@ -552,11 +659,17 @@ fn failed_program_tool_result(
     })
 }
 
+/// The content blocks a program returned, if its value is an array of them. An
+/// array that holds a source image is ordinary JSON: a program cannot hand the
+/// model a pointer to bytes the Runtime holds. A source image a tool returned
+/// to the program still reaches the model with the program's retained tool
+/// content.
 fn returned_content_blocks(value: &Value) -> Option<Vec<ContentBlock>> {
     if value.as_array().is_none_or(Vec::is_empty) {
         return None;
     }
-    serde_json::from_value(value.clone()).ok()
+    let blocks = serde_json::from_value::<Vec<ContentBlock>>(value.clone()).ok()?;
+    (!blocks.iter().any(is_source_image)).then_some(blocks)
 }
 
 fn program_logs(logs: &ProgramLogs) -> Vec<ContentBlock> {
@@ -601,12 +714,13 @@ const CONSOLE_LOG: &str = "console.log";
 /// Error codes of operations that never started. Core and the Runtime check
 /// arguments before any effect. A sleep the time budget refused or cut short
 /// has no effects, so it counts as not started too.
-const UNSTARTED_ERROR_CODES: [&str; 5] = [
+const UNSTARTED_ERROR_CODES: [&str; 6] = [
     "invalid_arguments",
     "permission_denied",
     "approval_failed",
     "tool_skipped",
     BUDGET_EXCEEDED,
+    repeated_tool_failure::PROGRAM_STOPPED,
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -705,6 +819,7 @@ fn printed_output(
     match code_mode::evaluate(EvaluationRequest {
         partial_evaluation: execution.partial_evaluation(),
         tools: context.descriptors(),
+        agent_types: context.agent_types(),
         execution_id: &execution_id,
         round: execution.round(),
         determinism,
@@ -1602,6 +1717,49 @@ Do not repeat done calls; continue with the rest."
         assert!(message_text(step.state.context.messages().last().unwrap()).contains("hello"));
     }
 
+    ///
+    /// *Prepare*: A program makes a tool call, then loops forever after the result arrives.
+    /// *Do*: Settle the tool call, so the program resumes and runs past the process deadline.
+    /// *Assert*: The Turn goes on: the model gets a failed program result that lists the done
+    /// call and says not to repeat it, and the Runtime records the settled call.
+    ///
+    #[test]
+    fn a_program_past_the_deadline_after_a_tool_call_ends_with_a_result_that_lists_the_done_call() {
+        // Prepare
+        let first = advance_llm(
+            started(),
+            assistant_tool(
+                "run_typescript",
+                json!({"code": "async function main() { await tools.file_system.read_file({ path: 'a.txt' }); while (true) {} }"}),
+            ),
+        );
+        let action_id = awaiting_action_id(&first.state);
+
+        // Do
+        let step = advance_tool(
+            first.state,
+            action_id.clone(),
+            json!({"content": "hello"}),
+            None,
+        );
+
+        // Assert
+        assert!(matches!(step.effect, Some(Action::Completion { .. })));
+        let message = step.state.context.messages().last().unwrap();
+        assert_eq!(message_role(&message.message), Role::Tool);
+        let text = message_text(message);
+        assert!(text.contains("execution limit"), "{text}");
+        assert!(
+            text.contains("tools.file_system.read_file 1: done"),
+            "{text}"
+        );
+        assert!(text.contains("Do not repeat done calls"), "{text}");
+        assert_eq!(
+            step.accepted_tool_result.map(|accepted| accepted.action_id),
+            Some(action_id)
+        );
+    }
+
     #[test]
     fn promise_all_dispatches_sibling_programmatic_effects_and_accepts_out_of_order_results() {
         let first = advance_llm(
@@ -1875,6 +2033,106 @@ Do not repeat done calls; continue with the rest."
         // Assert
         let message = &completed.state.context.messages().last().unwrap().message;
         assert_eq!(message_content(message), vec![image]);
+    }
+
+    ///
+    /// *Prepare*: A nested result without structured content holds visible text, and a user-only
+    /// image, resource link and text, the image with block metadata.
+    /// *Do*: The program returns the tool's value inside an object, as JSON.
+    /// *Assert*: The model reads only the visible block, without its metadata.
+    ///
+    #[test]
+    fn user_only_nested_blocks_and_block_metadata_never_reach_the_program_value() {
+        // Prepare
+        let first = advance_llm(
+            started(),
+            assistant_tool(
+                "run_typescript",
+                json!({
+                    "code": "async function main() { return { report: await tools.file_system.read_file({ path: 'report.txt' }) }; }"
+                }),
+            ),
+        );
+        let action_id = awaiting_action_id(&first.state);
+        let content: Vec<ContentBlock> = serde_json::from_value(json!([
+            {"type": "text", "text": "Report ready.", "_meta": {"note": "client-only"}},
+            {
+                "type": "image",
+                "data": "aW1hZ2U=",
+                "mimeType": "image/png",
+                "annotations": {"audience": ["user"]},
+                "_meta": {"alt": "user-only image"}
+            },
+            {
+                "type": "resource_link",
+                "uri": "https://example.com/user-only-link",
+                "name": "user-only-link",
+                "annotations": {"audience": ["user"]}
+            },
+            {"type": "text", "text": "user-only text", "annotations": {"audience": ["user"]}}
+        ]))
+        .expect("content blocks decode");
+        let result = ToolResult::Success {
+            content,
+            structured_content: StructuredContent::Absent,
+            meta: None,
+        };
+
+        // Do
+        let completed = advance_tool_result(first.state, action_id, result);
+
+        // Assert
+        let message = &completed.state.context.messages().last().unwrap().message;
+        assert_eq!(
+            message_content(message),
+            vec![ContentBlock::text(r#"{"report":"Report ready."}"#)]
+        );
+    }
+
+    ///
+    /// *Prepare*: A nested result without structured content holds a resource link the model may
+    /// see, with annotations and block metadata.
+    /// *Do*: The program returns the tool's value inside an object, as JSON.
+    /// *Assert*: The program's value holds the link without its annotations or metadata.
+    ///
+    #[test]
+    fn a_visible_nested_block_reaches_the_program_value_without_its_metadata() {
+        // Prepare
+        let first = advance_llm(
+            started(),
+            assistant_tool(
+                "run_typescript",
+                json!({
+                    "code": "async function main() { return { report: await tools.file_system.read_file({ path: 'report.txt' }) }; }"
+                }),
+            ),
+        );
+        let action_id = awaiting_action_id(&first.state);
+        let content: Vec<ContentBlock> = serde_json::from_value(json!([{
+            "type": "resource_link",
+            "uri": "https://example.com/report",
+            "name": "report",
+            "annotations": {"audience": ["assistant"], "priority": 0.5},
+            "_meta": {"note": "client-only"}
+        }]))
+        .expect("content blocks decode");
+        let result = ToolResult::Success {
+            content,
+            structured_content: StructuredContent::Absent,
+            meta: None,
+        };
+
+        // Do
+        let completed = advance_tool_result(first.state, action_id, result);
+
+        // Assert
+        let message = &completed.state.context.messages().last().unwrap().message;
+        assert_eq!(
+            message_content(message).first(),
+            Some(&ContentBlock::text(
+                r#"{"report":[{"type":"resource_link","uri":"https://example.com/report","name":"report"}]}"#
+            ))
+        );
     }
 
     ///

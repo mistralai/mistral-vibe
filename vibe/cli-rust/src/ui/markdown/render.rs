@@ -55,7 +55,7 @@ pub(super) fn render_block(b: &Block, width: u16, frame: Frame, out: &mut Out) {
     }
 }
 
-/// Push the rows `inline` wraps into after their `lead`, folding continuation rows.
+/// Push the rows `inline` wraps into after their `lead`, folding continuation rows; a row a hard break opens keeps a blank lead (an indent, not a quote bar) out of selections too.
 fn push_wrapped(
     out: &mut Out,
     inline: &[Sc],
@@ -65,8 +65,10 @@ fn push_wrapped(
     for (index, (row, gap)) in wrap_chars_folded(inline, width).into_iter().enumerate() {
         let lead = lead(index, &row);
         let hang = lead.iter().map(Span::width).sum::<usize>() as u16;
+        let blank = lead.iter().all(|span| span.content.trim().is_empty());
         out.lines.push_row(lead, &row);
-        out.lines.fold_last(Fold::hung(gap, hang));
+        let broken = (index > 0 && blank).then(|| Fold::indented(hang));
+        out.lines.fold_last(Fold::hung(gap, hang).or(broken));
     }
 }
 

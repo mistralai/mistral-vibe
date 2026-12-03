@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from vibe.app_server.telemetry_port import ClientTelemetry
     from vibe.cli.audio_request_metadata import RequestMetadataGetter
     from vibe.cli.turn_summary import TurnSummaryPort
+    from vibe.core.platform_auth import PlatformCredentialFactory
 
 
 class NarratorManager:
@@ -38,19 +39,21 @@ class NarratorManager:
         summary_generator: TurnSummaryGenerator,
         telemetry_client: ClientTelemetry | None = None,
         request_metadata_getter: RequestMetadataGetter | None = None,
+        platform_credentials: PlatformCredentialFactory | None = None,
     ) -> None:
         self._config_getter = config_getter
         self._audio_player = audio_player
         self._summary_generator = summary_generator
         self._telemetry_client = telemetry_client
         self._request_metadata_getter = request_metadata_getter
+        self._platform_credentials = platform_credentials
         config = config_getter()
         self._turn_summary: TurnSummaryPort = self._make_turn_summary(
             config, summary_generator
         )
         self._turn_summary.on_summary = self._on_turn_summary
         self._tts_client: TTSClientPort | None = self._make_tts_client(
-            config, request_metadata_getter
+            config, request_metadata_getter, platform_credentials
         )
         self._state = NarratorState.IDLE
         self._speak_task: asyncio.Task[None] | None = None
@@ -136,7 +139,9 @@ class NarratorManager:
         self.cancel()
         config = self._config_getter()
         self.turn_summary = self._make_turn_summary(config, self._summary_generator)
-        self.tts_client = self._make_tts_client(config, self._request_metadata_getter)
+        self.tts_client = self._make_tts_client(
+            config, self._request_metadata_getter, self._platform_credentials
+        )
 
     @staticmethod
     def _make_turn_summary(
@@ -148,15 +153,25 @@ class NarratorManager:
 
     @staticmethod
     def _make_tts_client(
-        config: ConfigView, request_metadata_getter: RequestMetadataGetter | None
+        config: ConfigView,
+        request_metadata_getter: RequestMetadataGetter | None,
+        platform_credentials: PlatformCredentialFactory | None = None,
     ) -> TTSClientPort | None:
         if not config.narrator_enabled:
             return None
         try:
             model = config.speech.model
             provider = config.speech.provider
+            credentials = (
+                platform_credentials(provider.api_key_env_var)
+                if platform_credentials is not None
+                else None
+            )
             return make_tts_client(
-                provider, model, metadata_getter=request_metadata_getter
+                provider,
+                model,
+                metadata_getter=request_metadata_getter,
+                credentials=credentials,
             )
         except KeyError as exc:
             logger.error("Failed to initialize TTS client", exc_info=exc)

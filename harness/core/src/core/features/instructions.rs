@@ -18,7 +18,6 @@ use crate::core::features::compaction::{
     CompactionBudgets, EstimateCorrection, minimum_replacement_fits,
 };
 use crate::core::model_input_budget::estimate_model_input_tokens;
-use crate::core::pending_input::PendingEntry;
 use crate::core::prompt::budgeted_system_prompt;
 use crate::core::state::HarnessState;
 use crate::core::tools::resolved::ResolvedTools;
@@ -356,20 +355,12 @@ fn session_messages(state: &HarnessState) -> Vec<&StoredMessage> {
         .active()
         .into_iter()
         .flat_map(|active| active.pending_context.iter());
-    let steering = state
-        .pending_input
-        .entries()
-        .iter()
-        .filter_map(|entry| match entry {
-            PendingEntry::Steering(message) => Some(message),
-            PendingEntry::Notification(_) => None,
-        });
     state
         .context
         .messages()
         .iter()
         .chain(context)
-        .chain(steering)
+        .chain(state.pending_input.steering())
         .collect()
 }
 

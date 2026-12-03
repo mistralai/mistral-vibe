@@ -1,11 +1,13 @@
 //! SGR-pixels mouse reports: support replies, pixel-to-cell conversion, motion coalescing.
 
 use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
 
 use vibe_rs::mouse::pixels::{
     cell_size, cells, reported_grid, settle, supports, transition, validated, Coalesce, Grid,
     ENABLE,
 };
+use vibe_rs::ui::scrollbar::State;
 
 use crate::support::{down, mouse};
 
@@ -147,17 +149,43 @@ fn only_a_recognized_mode_1016_enables_pixel_reports() {
 }
 
 #[test]
-fn motion_within_the_same_eighth_of_a_cell_is_dropped() {
+fn drag_motion_on_the_same_pixel_row_is_dropped() {
     let mut coalesce = Coalesce::default();
     let drag = MouseEventKind::Drag(MouseButton::Left);
 
     assert!(coalesce.keep(Some(GRID), &Event::Mouse(pixels(drag, 505, 400))));
-    assert!(!coalesce.keep(Some(GRID), &Event::Mouse(pixels(drag, 506, 401))));
-    assert!(coalesce.keep(Some(GRID), &Event::Mouse(pixels(drag, 506, 403))));
+    assert!(!coalesce.keep(Some(GRID), &Event::Mouse(pixels(drag, 506, 400))));
+    assert!(coalesce.keep(Some(GRID), &Event::Mouse(pixels(drag, 506, 401))));
+    assert!(coalesce.keep(Some(GRID), &Event::Mouse(pixels(drag, 506, 400))));
     assert!(coalesce.keep(
         Some(GRID),
         &Event::Mouse(pixels(MouseEventKind::Moved, 506, 403))
     ));
+}
+
+#[test]
+fn a_slow_scrollbar_drag_up_moves_a_transcript_shorter_than_a_cell_of_windows_one_line_at_a_time() {
+    let mut coalesce = Coalesce::default();
+    let mut bar = State::default();
+    bar.update_large(Rect::new(99, 0, 1, 40), 500, 40, 460);
+    let drag = MouseEventKind::Drag(MouseButton::Left);
+    let (_, start) = cells(Some(GRID), pixels(drag, 995, 770));
+    assert!(bar.begin_drag((99, 38), start));
+
+    let mut last: usize = 460;
+    for y in (670..770).rev() {
+        let event = pixels(drag, 995, y);
+        if !coalesce.keep(Some(GRID), &Event::Mouse(event)) {
+            continue;
+        }
+        let position = bar.drag_to(cells(Some(GRID), event).1).unwrap();
+        assert!(
+            last.abs_diff(position) <= 1,
+            "pixel {y} skipped from {last} to {position}"
+        );
+        last = position;
+    }
+    assert!(last < 460 - 50);
 }
 
 #[test]

@@ -62,8 +62,8 @@ from vibe.core.platform_auth import (
     PlatformCredentialUnavailable,
 )
 from vibe.core.platform_auth._mistral import (
-    api_key_credentials,
     credential_request,
+    default_platform_credentials,
     platform_target,
     resolve_snapshot,
 )
@@ -300,7 +300,9 @@ def _endpoint(
         provider = config.get_mistral_provider()
         if provider is None:
             return _UNKNOWN
-        selected = (credentials or api_key_credentials)(provider.api_key_env_var)
+        selected = (credentials or default_platform_credentials)(
+            provider.api_key_env_var
+        )
         if isinstance(selected, CachedPrincipal) and not selected.has_credential():
             return _SIGNED_OUT
     except Exception:
@@ -348,8 +350,12 @@ def current_remote_plugins_state(
     return state
 
 
-def _state_path() -> Path:
+def remote_plugins_state_path() -> Path:
     return REMOTE_PLUGINS_DIR.path / _STATE_FILE
+
+
+def _state_path() -> Path:
+    return remote_plugins_state_path()
 
 
 def _package_dir(plugin_id: str, version: int) -> Path:
@@ -409,6 +415,8 @@ def remote_plugin_names(
 def remote_plugin_dirs(
     config: VibeConfigSchema | None,
     credentials: PlatformCredentialFactory | None = None,
+    *,
+    digest_tree: Callable[[Path, frozenset[str]], str] | None = None,
 ) -> list[Path]:
     """The package folders of the current account's plugins that are on.
 
@@ -427,20 +435,29 @@ def remote_plugin_dirs(
             root = _package_dir(plugin.id, plugin.version)
         except ValueError:
             continue
-        package = _intact_package(root)
+        package = _intact_package(root, digest_tree=digest_tree)
         if package is not None:
             dirs.append(package)
     return dirs
 
 
-def _intact_package(version_dir: Path) -> Path | None:
+def _intact_package(
+    version_dir: Path,
+    *,
+    digest_tree: Callable[[Path, frozenset[str]], str] | None = None,
+) -> Path | None:
     """The package folder, when its files are still the ones unpacked."""
     package = _package_root(version_dir)
     if package is None:
         return None
     try:
         recorded = (version_dir / _DIGEST_FILE).read_text(encoding="utf-8").strip()
-        if _digest(package) == recorded:
+        computed = (
+            digest_tree(package, _UNTRACKED_NAMES)
+            if digest_tree is not None
+            else _digest(package)
+        )
+        if computed == recorded:
             return package
     except OSError:
         pass

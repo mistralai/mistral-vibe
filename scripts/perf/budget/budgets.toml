@@ -1,13 +1,17 @@
 # App-server performance budgets, checked by scripts/perf/budget (see its README).
-# [runtimes.<runtime>.phases.<phase>.limits] is written by `--update` from runs on
-# main: a counter that was the same in every run gets that number (+10 % from 10 up,
-# for scheduling under load), one that varied gets headroom. [rules] and [runtimes.<runtime>.phases.<phase>.rules] are
-# hand-written: a glob bounds the sum of the counters it matches that have no limit
-# of their own (work that runs on timers). [why] explains, by glob, what a counter
-# that goes over its budget costs. [runtimes.<runtime>.gaps] lists the requests a
-# runtime is known to refuse, [runtimes.<runtime>.expects] the work it must show
-# before a phase ends. Raising a number here is the reviewable part of a PR
-# that adds work.
+# Counters that [[run.counters]] globs or [run.rules] keys match (work on timers or in
+# the background, which lands in whichever phase runs) are checked on their total over
+# the whole run, against [runtimes.<runtime>.run.limits] and [run.rules]; the others
+# per phase, against [runtimes.<runtime>.phases.<phase>.limits]. Limits are written by
+# `--update` from at least 3 CI runs of the budget lanes on the PR head (Linux CI
+# image): a counter that was the same in every run gets that number (+10 % from 10 up,
+# at most +4 for a run total), one that varied gets headroom. [[run.counters]],
+# [run.rules], [rules] and [runtimes.<runtime>.phases.<phase>.rules] are hand-written:
+# a rule's glob bounds the sum of the counters it matches that have no limit of their
+# own. [why] explains, by glob, what a counter that goes over its budget costs.
+# [runtimes.<runtime>.gaps] lists the requests a runtime is known to refuse,
+# [runtimes.<runtime>.expects] the work it must show before a phase ends. Raising a
+# number here is the reviewable part of a PR that adds work.
 
 [why]
 "local:store_read:full:*" = "A full store load reads and parses a session's whole history (megabytes on long sessions). Views, listings and polls should answer from memory or the history tail."
@@ -19,35 +23,105 @@
 "*meta.json*" = "meta.json reads and writes per event add up: a read per subagent event once dominated subagent-heavy sessions."
 "local:store_read:*:session/turnsInFlight/read" = "Desktop polls turnsInFlight every 5 s; re-reading held sessions there once took 45 % of idle CPU."
 "memory:*" = "Memory each held session keeps; Desktop holds dozens of sessions per app server."
+"probe:http_client_created" = "Each httpx/httpx2 Client or AsyncClient builds its own connection pool and TLS context instead of reusing a process-shared transport."
+"outside:live_children" = "Child subprocesses (background workers, stdio MCP servers) kept live by the app server; leaked children multiply RSS and FDs."
 
 [rules]
-"replace:*left-turns*" = { max = 4, why = "Left-turn locks are refreshed on a timer, so each phase may see a refresh or two." }
-"open_write:*left-turns*" = { max = 6, why = "Left-turn locks are refreshed on a timer, so each phase may see a refresh or two." }
-"fsync:*left-turns*" = { max = 4, why = "Left-turn locks are refreshed on a timer, so each phase may see a refresh or two." }
-"bytes_replaced:*left-turns*" = { max = 256, why = "Left-turn locks are refreshed on a timer, so each phase may see a refresh or two." }
-"replace:*session-index.json" = { max = 2, why = "The session index is rewritten whole on a timer; more than two rewrites per phase is the 46 MB/min regression coming back." }
-"open_write:*session-index.json*" = { max = 4, why = "The session index is rewritten whole on a timer; more than two rewrites per phase is the 46 MB/min regression coming back." }
-"fsync:*session-index.json*" = { max = 2, why = "The session index is rewritten whole on a timer; more than two rewrites per phase is the 46 MB/min regression coming back." }
-"bytes_replaced:*session-index.json" = { max = 32768, why = "The session index is rewritten whole on a timer; more than two rewrites per phase is the 46 MB/min regression coming back. (bytes)" }
-"fsync:home:logs/session/unified" = { max = 2, why = "The catalogue sweep lists and fsyncs the session folder on a timer." }
-"listdir:home:logs/session/unified" = { max = 24, why = "The catalogue sweep lists and fsyncs the session folder on a timer." }
-"open_dir:home:logs/session/unified" = { max = 2, why = "The catalogue sweep lists and fsyncs the session folder on a timer." }
-"open_read:*scheduled-loops.json" = { max = 48, why = "Scheduled loops are re-read on a timer." }
+"outside:live_children" = { max = 2, why = "At most one background worker (plus transient slack) may stay alive in any phase; more means leaked child subprocesses." }
+
+[[run.counters]]
+reason = "Counted for the whole process, not per file: what timers and background tasks write lands in whichever phase runs."
+globs = [
+  "outside:bytes_written",
+]
+
+[[run.counters]]
+reason = "A timer batch rewrites the session index, refreshes the left-turn locks, sweeps the session folder and re-reads every session's scheduled loops and config.toml (4 reads); it lands in turns, listings, relaunch or resume. [run.rules] bounds the rest of the batch (its keys are run-level too). Requests read config.toml too: their reads are summed with the timer's."
+globs = [
+  "open_read:home:config.toml",
+]
+
+[[run.counters]]
+reason = "Store compaction writes a new generation (generations/.staging-*, renamed in, the old one removed), rewrites chunks, swaps CURRENT (.CURRENT.*) and rewrites the session's listing-summary.json, fsyncing the session folder; it runs after turns and, in the background, for each session resumed after a restart (relaunch or cold-views). It reads CURRENT and the generation files, which loads read too, and listing-summary.json is also rewritten on appends: their counts are summed with the compaction's, so a rewrite per append (#88001) still shows as a jump in the run total. Chunk reads (tail loads) and work on the loop stay per phase."
+globs = [
+  "open_read:*/CURRENT",
+  "open_write:*.CURRENT.*",
+  "fsync:*.CURRENT.*",
+  "replace:*/CURRENT",
+  "bytes_replaced:*/CURRENT",
+  "open_read:*/generations/*",
+  "open_write:*/generations/*",
+  "fsync:*/generations",
+  "fsync:*/generations/*",
+  "open_dir:*/generations",
+  "open_dir:*/generations/*",
+  "listdir:*/generations",
+  "replace:*/generations/*",
+  "remove:*/generations/*",
+  "open_write:*/chunks/*",
+  "fsync:*/chunks",
+  "fsync:*/chunks/*",
+  "open_dir:*/chunks",
+  "replace:*/chunks/*",
+  "bytes_replaced:*/chunks/*",
+  "fsync:home:logs/session/unified/{id}",
+  "fsync:home:logs/session/unified/child-{id}",
+  "open_dir:home:logs/session/unified/{id}",
+  "open_dir:home:logs/session/unified/child-{id}",
+  "replace:*listing-summary.json",
+  "open_write:*listing-summary.json*",
+  "bytes_replaced:*listing-summary.json",
+]
+
+[[run.counters]]
+reason = "Journal compaction rolls a session's journal into a new file (journal/.{id}.jsonl.{tmp}, renamed in, the old one removed) once it has grown, in the background, so how many land in a phase varies. Appends (journal/{id}.jsonl opens and fsyncs) stay per phase."
+globs = [
+  "open_write:*/journal/.*",
+  "fsync:*/journal/.*",
+  "fsync:*/journal",
+  "open_dir:*/journal",
+  "listdir:*/journal",
+  "replace:*/journal/*",
+  "remove:*/journal/*",
+]
+
+[run.rules]
+"replace:*left-turns*" = { max = 8, why = "Each server writes its left-turns claim once (in start and relaunch, see [runtimes.<runtime>.expects]), then refreshes the lock on a timer: a couple of refreshes a run, a few more in a slower one." }
+"open_write:*left-turns*" = { max = 12, why = "Each server writes its left-turns claim once (in start and relaunch, see [runtimes.<runtime>.expects]), then refreshes the lock on a timer: a couple of refreshes a run, a few more in a slower one." }
+"fsync:*left-turns*" = { max = 8, why = "Each server writes its left-turns claim once (in start and relaunch, see [runtimes.<runtime>.expects]), then refreshes the lock on a timer: a couple of refreshes a run, a few more in a slower one." }
+"bytes_replaced:*left-turns*" = { max = 304, why = "Each server writes its left-turns claim once (in start and relaunch, see [runtimes.<runtime>.expects]), then refreshes the lock on a timer: a couple of refreshes a run, a few more in a slower one." }
+"replace:*loop-scheduler*" = { max = 2, why = "Each server writes its loop-scheduler claim once on acquisition (in start and relaunch)." }
+"open_write:*loop-scheduler*" = { max = 4, why = "Each server writes its loop-scheduler claim once on acquisition (in start and relaunch)." }
+"fsync:*loop-scheduler*" = { max = 2, why = "Each server writes its loop-scheduler claim once on acquisition (in start and relaunch)." }
+"bytes_replaced:*loop-scheduler*" = { max = 80, why = "Each server writes its loop-scheduler claim once on acquisition (in start and relaunch)." }
+"replace:*session-index.json" = { max = 4, why = "The session index is rewritten whole on a timer, a couple of times a run (about 9.8 KB each); more than four rewrites a run is the 46 MB/min regression coming back." }
+"open_write:*session-index.json*" = { max = 8, why = "The session index is rewritten whole on a timer, a couple of times a run (about 9.8 KB each); more than four rewrites a run is the 46 MB/min regression coming back." }
+"fsync:*session-index.json*" = { max = 4, why = "The session index is rewritten whole on a timer, a couple of times a run (about 9.8 KB each); more than four rewrites a run is the 46 MB/min regression coming back." }
+"bytes_replaced:*session-index.json" = { max = 40000, why = "The session index is rewritten whole on a timer, a couple of times a run (about 9.8 KB each); more than four rewrites a run is the 46 MB/min regression coming back. (bytes: four rewrites)" }
+"fsync:home:logs/session/unified" = { max = 4, why = "The catalogue sweep lists and fsyncs the session folder on a timer; listings list it too." }
+"listdir:home:logs/session/unified" = { max = 40, why = "The catalogue sweep lists and fsyncs the session folder on a timer; listings list it too." }
+"open_dir:home:logs/session/unified" = { max = 4, why = "The catalogue sweep lists and fsyncs the session folder on a timer; listings list it too." }
+"listdir:home:worktrees/*" = { max = 4, why = "The deferred worktree startup sweep (#89768) lists worktrees/.claims and worktrees/.trash once, 45 s after each server starts (STARTUP_SWEEP_DELAY_S, vibe/app_server/_worktree_housekeeping.py), in whichever phase runs then: at most twice a run per folder, often not at all." }
+"open_read:*scheduled-loops.json" = { max = 80, why = "Scheduled loops are re-read on a timer and when a session opens: 64 reads a run on local, 10 on target, in every CI run since #89316." }
 
 [runtimes.target.gaps]
 "session/read" = "Reading a closed Session is not supported on target Sessions yet."
 "session/markAsSeen" = "Marking a closed Session seen is refused on target Sessions (target_runtime_unsupported)."
 
+[runtimes.target.expects]
+"left-turns-claim" = "start and relaunch end once the server has taken the left-turns claim and listed the turns left; without it, that work lands in whichever later phase runs when it happens, and the phases stop being comparable."
+
+[runtimes.target.run.limits]
+"open_read:home:config.toml" = 50
+"outside:bytes_written" = 10320273
+
 [runtimes.target.phases.start.limits]
-"bytes_replaced:home:active/app-servers/{id}.json" = 162
+"bytes_replaced:home:active/app-servers/{id}.json" = 159
 "bytes_replaced:home:local_projects.toml" = 72
 "bytes_replaced:home:trusted_folders.toml" = 42
 "fsync:home:.local_projects.toml.{tmp}" = 1
 "fsync:home:.trusted_folders.toml.{tmp}" = 1
 "fsync:home:active/app-servers/{tmp}" = 1
-"listdir:home:worktrees/.claims" = 1
-"listdir:home:worktrees/.trash" = 1
-"open_read:home:config.toml" = 2
 "open_read:home:local_projects.toml" = 3
 "open_read:home:logs/session/.session_index.json" = 1
 "open_read:home:projects.toml" = 1
@@ -66,56 +140,56 @@
 
 [runtimes.target.phases.turns.limits]
 "bytes_replaced:home:logs/session/unified/{id}/client-event-id-ceiling.json" = 102
-"bytes_replaced:home:logs/session/unified/{id}/meta.json" = 41694
+"bytes_replaced:home:logs/session/unified/{id}/meta.json" = 39744
 "bytes_replaced:home:logs/session/unified/{id}/scheduled-loops.json" = 342
-"bytes_replaced:home:logs/session/unified/{id}/target/session.json" = 5356931
-"bytes_replaced:home:logs/session/unified/{id}/target/session.record.json" = 5149905
+"bytes_replaced:home:logs/session/unified/{id}/target/pins.json" = 318
+"bytes_replaced:home:logs/session/unified/{id}/target/session.json" = 6455844
+"bytes_replaced:home:logs/session/unified/{id}/target/session.record.json" = 5204271
 "bytes_replaced:project:notes/turn-{id}.md" = 69
-"client:notification_bytes" = 133733
+"client:notification_bytes" = 135666
 "client:notifications:history/entryAdded" = 28
 "client:notifications:history/entryUpdated" = 19
-"client:notifications:session/statsUpdated" = 37
+"client:notifications:session/statsUpdated" = 39
 "client:notifications:session/updated" = 45
 "client:notifications:turn/completed" = 8
 "client:notifications:turn/started" = 8
 "client:notifications:warning" = 4
-"fsync:home:logs/session/unified/{id}/target/.session.json.{tmp}" = 105
-"fsync:home:logs/session/unified/{id}/target/.session.record.json.{tmp}" = 96
+"fsync:home:logs/session/unified/{id}/target/.session.json.{tmp}" = 110
+"fsync:home:logs/session/unified/{id}/target/.session.record.json.{tmp}" = 99
+"fsync:home:logs/session/unified/{id}/target/{tmp}" = 4
 "fsync:home:logs/session/unified/{id}/{tmp}" = 30
 "fsync:project:notes/.vibe-write-{id}" = 4
+"listdir:home:active/app-servers" = 17
 "listdir:home:logs/session/unified/{id}/target" = 13
 "listdir:project:." = 1
 "listdir:project:notes" = 2
-"loop:bytes_replaced:home:logs/session/unified/{id}/client-event-id-ceiling.json" = 102
 "loop:bytes_replaced:home:logs/session/unified/{id}/scheduled-loops.json" = 342
-"loop:fsync:home:logs/session/unified/{id}/{tmp}" = 4
-"loop:open_read:home:AGENTS.md" = 4
-"loop:open_read:home:logs/session/unified/{id}/client-event-id-ceiling.json" = 8
+"loop:bytes_replaced:home:logs/session/unified/{id}/target/pins.json" = 318
 "loop:open_read:home:logs/session/unified/{id}/meta.json" = 4
 "loop:open_read:project:.git/config" = 4
 "loop:open_read:project:.git/config.worktree" = 4
-"loop:open_read:project:AGENTS.md" = 4
 "loop:open_write:home:logs/session/unified/{id}/scheduled-loops.json" = 4
 "loop:open_write:home:logs/session/unified/{id}/target/session.lock" = 4
-"loop:open_write:home:logs/session/unified/{id}/{tmp}" = 4
 "loop:remove:home:experiment_eval_cache.json" = 4
 "loop:remove:home:experiment_held_eval_cache.json" = 4
-"loop:replace:home:logs/session/unified/{id}/client-event-id-ceiling.json" = 4
 "loop:replace:home:logs/session/unified/{id}/scheduled-loops.json" = 4
+"loop:replace:home:logs/session/unified/{id}/target/pins.json" = 4
 "open_read:home:AGENTS.md" = 8
-"open_read:home:config.toml" = 25
 "open_read:home:logs/session/unified/{id}/client-event-id-ceiling.json" = 8
 "open_read:home:logs/session/unified/{id}/meta.json" = 26
+"open_read:home:logs/session/unified/{id}/tool-calls.jsonl" = 4
 "open_write:home:logs/session/unified/.vibe-meta-{id}.lock" = 22
 "open_write:home:logs/session/unified/{id}/scheduled-loops.json" = 4
-"open_write:home:logs/session/unified/{id}/target" = 202
-"open_write:home:logs/session/unified/{id}/target/.session.json.{tmp}" = 105
-"open_write:home:logs/session/unified/{id}/target/.session.record.json.{tmp}" = 96
+"open_write:home:logs/session/unified/{id}/target" = 209
+"open_write:home:logs/session/unified/{id}/target/.session.json.{tmp}" = 110
+"open_write:home:logs/session/unified/{id}/target/.session.record.json.{tmp}" = 99
 "open_write:home:logs/session/unified/{id}/target/provider" = 4
 "open_write:home:logs/session/unified/{id}/target/session.lock" = 4
 "open_write:home:logs/session/unified/{id}/target/session.open" = 4
+"open_write:home:logs/session/unified/{id}/target/{tmp}" = 4
 "open_write:home:logs/session/unified/{id}/{tmp}" = 30
 "open_write:project:notes/.vibe-write-{id}" = 4
+"probe:http_client_created" = 26
 "remove:home:experiment_eval_cache.json" = 4
 "remove:home:experiment_held_eval_cache.json" = 4
 "remove:home:logs/session/unified/{id}/goal-notices.json" = 4
@@ -125,8 +199,9 @@
 "replace:home:logs/session/unified/{id}/client-event-id-ceiling.json" = 4
 "replace:home:logs/session/unified/{id}/meta.json" = 22
 "replace:home:logs/session/unified/{id}/scheduled-loops.json" = 4
-"replace:home:logs/session/unified/{id}/target/session.json" = 105
-"replace:home:logs/session/unified/{id}/target/session.record.json" = 96
+"replace:home:logs/session/unified/{id}/target/pins.json" = 4
+"replace:home:logs/session/unified/{id}/target/session.json" = 110
+"replace:home:logs/session/unified/{id}/target/session.record.json" = 99
 "replace:project:notes/turn-{id}.md" = 2
 "spawn:git branch" = 1
 "spawn:git for-each-ref" = 1
@@ -139,17 +214,16 @@
 
 [runtimes.target.phases.listings.limits]
 "listdir:home:logs/session" = 5
-"open_read:home:config.toml" = 5
 "open_read:home:local_projects.toml" = 5
 
 [runtimes.target.phases.views.limits]
-"bytes_replaced:home:logs/session/unified/{id}/meta.json" = 17232
+"bytes_replaced:home:logs/session/unified/{id}/meta.json" = 16452
 "client:notification_bytes" = 1404
 "client:notifications:session/updated" = 4
 "fsync:home:logs/session/unified/{id}/{tmp}" = 8
 "listdir:home:logs/session" = 8
-"open_read:home:config.toml" = 1
-"open_read:home:logs/session/unified/{id}/meta.json" = 52
+"open_read:home:logs/session/unified/{id}/meta.json" = 61
+"open_read:home:logs/session/unified/{id}/target/pins.json" = 8
 "open_write:home:logs/session/unified/.vibe-meta-{id}.lock" = 8
 "open_write:home:logs/session/unified/{id}/{tmp}" = 8
 "replace:home:logs/session/unified/{id}/meta.json" = 8
@@ -159,105 +233,234 @@
 "listdir:home:active/app-servers" = 6
 
 [runtimes.target.phases.relaunch.limits]
-"bytes_replaced:home:active/app-servers/{id}.json" = 162
-"bytes_replaced:home:logs/session/unified/{id}/meta.json" = 2069
-"bytes_replaced:home:logs/session/unified/{id}/target/session.json" = 126696
-"bytes_replaced:home:logs/session/unified/{id}/target/session.record.json" = 164423
+"bytes_replaced:home:active/app-servers/{id}.json" = 159
+"bytes_replaced:home:logs/session/unified/{id}/client-event-id-ceiling.json" = 26
+"bytes_replaced:home:logs/session/unified/{id}/meta.json" = 3987
+"bytes_replaced:home:logs/session/unified/{id}/target/session.json" = 614651
+"bytes_replaced:home:logs/session/unified/{id}/target/session.record.json" = 438164
+"client:notification_bytes" = 180548
+"client:notifications:history/entryAdded" = 2
+"client:notifications:history/entryUpdated" = 2
+"client:notifications:runtime/updated" = 1
+"client:notifications:session/statsUpdated" = 3
+"client:notifications:session/updated" = 2
+"client:notifications:turn/completed" = 1
+"client:notifications:turn/started" = 1
+"client:notifications:warning" = 1
 "fsync:home:active/app-servers/{tmp}" = 1
-"fsync:home:logs/session/unified/{id}/target/.session.json.{tmp}" = 2
-"fsync:home:logs/session/unified/{id}/target/.session.record.json.{tmp}" = 3
-"fsync:home:logs/session/unified/{id}/{tmp}" = 1
-"listdir:home:logs/session" = 1
+"fsync:home:logs/session/unified/{id}/target/.session.json.{tmp}" = 9
+"fsync:home:logs/session/unified/{id}/target/.session.record.json.{tmp}" = 8
+"fsync:home:logs/session/unified/{id}/{tmp}" = 3
+"listdir:home:active/app-servers" = 2
+"listdir:home:logs/session" = 2
 "listdir:home:logs/session/unified/{id}/target" = 3
-"listdir:home:worktrees/.claims" = 1
-"listdir:home:worktrees/.trash" = 1
-"loop:open_read:home:AGENTS.md" = 1
-"loop:open_read:home:logs/session/unified/{id}/client-event-id-ceiling.json" = 1
 "loop:open_read:home:logs/session/unified/{id}/meta.json" = 1
+"loop:open_read:project:.git/config" = 1
+"loop:open_read:project:.git/config.worktree" = 1
 "loop:open_write:home:logs/session/unified/{id}/target/session.lock" = 1
 "loop:remove:home:experiment_eval_cache.json" = 1
 "loop:remove:home:experiment_held_eval_cache.json" = 1
 "open_read:home:AGENTS.md" = 2
-"open_read:home:config.toml" = 9
 "open_read:home:local_projects.toml" = 1
 "open_read:home:logs/session/.session_index.json" = 1
-"open_read:home:logs/session/unified/.session-index.json" = 1
-"open_read:home:logs/session/unified/{id}/client-event-id-ceiling.json" = 1
-"open_read:home:logs/session/unified/{id}/meta.json" = 7
+"open_read:home:logs/session/unified/{id}/client-event-id-ceiling.json" = 2
+"open_read:home:logs/session/unified/{id}/meta.json" = 8
+"open_read:home:logs/session/unified/{id}/target/pins.json" = 2
 "open_read:home:logs/session/unified/{id}/target/provider" = 1
-"open_read:home:logs/session/unified/{id}/target/session.json" = 3
-"open_read:home:logs/session/unified/{id}/target/session.record.json" = 1
+"open_read:home:logs/session/unified/{id}/target/session.json" = 4
+"open_read:home:logs/session/unified/{id}/target/session.record.json" = 3
+"open_read:home:logs/session/unified/{id}/tool-calls.jsonl" = 1
 "open_read:home:trusted_folders.toml" = 1
 "open_write:home:.trusted_folders.toml.lock" = 1
 "open_write:home:active/app-servers/{id}.lock" = 1
 "open_write:home:active/app-servers/{tmp}" = 1
-"open_write:home:logs/session/unified/.vibe-meta-{id}.lock" = 1
-"open_write:home:logs/session/unified/{id}/target" = 5
-"open_write:home:logs/session/unified/{id}/target/.session.json.{tmp}" = 2
-"open_write:home:logs/session/unified/{id}/target/.session.record.json.{tmp}" = 3
+"open_write:home:logs/session/unified/.vibe-meta-{id}.lock" = 2
+"open_write:home:logs/session/unified/{id}/target" = 18
+"open_write:home:logs/session/unified/{id}/target/.session.json.{tmp}" = 9
+"open_write:home:logs/session/unified/{id}/target/.session.record.json.{tmp}" = 8
 "open_write:home:logs/session/unified/{id}/target/session.lock" = 1
 "open_write:home:logs/session/unified/{id}/target/session.open" = 1
-"open_write:home:logs/session/unified/{id}/{tmp}" = 1
+"open_write:home:logs/session/unified/{id}/{tmp}" = 3
 "open_write:home:logs/vibe.log" = 2
+"probe:http_client_created" = 3
 "remove:home:experiment_eval_cache.json" = 1
 "remove:home:experiment_held_eval_cache.json" = 1
 "replace:home:active/app-servers/{id}.json" = 1
-"replace:home:logs/session/unified/{id}/meta.json" = 1
-"replace:home:logs/session/unified/{id}/target/session.json" = 2
-"replace:home:logs/session/unified/{id}/target/session.record.json" = 3
+"replace:home:logs/session/unified/{id}/client-event-id-ceiling.json" = 1
+"replace:home:logs/session/unified/{id}/meta.json" = 2
+"replace:home:logs/session/unified/{id}/target/session.json" = 9
+"replace:home:logs/session/unified/{id}/target/session.record.json" = 8
 "spawn:git branch" = 1
 "spawn:git for-each-ref" = 1
 "spawn:git log" = 1
+"spawn:git show-ref" = 4
+"spawn:git symbolic-ref" = 4
 "spawn:git version" = 2
+"spawn:{shell}" = 1
 
 [runtimes.target.phases.cold-views.limits]
 "listdir:home:logs/session" = 8
-"open_read:home:config.toml" = 1
+"listdir:home:logs/session/active" = 8
 "open_read:home:logs/session/unified/{id}/meta.json" = 52
+"open_read:home:logs/session/unified/{id}/target/pins.json" = 8
+"open_write:home:logs/session/active/.registry" = 8
 "unsupported:session/markAsSeen" = 8
 "unsupported:session/read" = 17
 
 [runtimes.target.phases.resume.limits]
-"bytes_replaced:home:logs/session/unified/{id}/meta.json" = 8619
-"fsync:home:logs/session/unified/{id}/{tmp}" = 4
+"bytes_replaced:home:logs/session/unified/{id}/client-event-id-ceiling.json" = 26
+"bytes_replaced:home:logs/session/unified/{id}/meta.json" = 12345
+"bytes_replaced:home:logs/session/unified/{id}/target/session.json" = 1228731
+"bytes_replaced:home:logs/session/unified/{id}/target/session.record.json" = 1038884
+"client:notification_bytes" = 698003
+"client:notifications:history/entryAdded" = 4
+"client:notifications:history/entryUpdated" = 3
+"client:notifications:runtime/updated" = 4
+"client:notifications:session/statsUpdated" = 5
+"client:notifications:session/updated" = 5
+"client:notifications:turn/completed" = 1
+"client:notifications:turn/started" = 1
+"client:notifications:warning" = 4
+"fsync:home:logs/session/unified/{id}/target/.session.json.{tmp}" = 17
+"fsync:home:logs/session/unified/{id}/target/.session.record.json.{tmp}" = 16
+"fsync:home:logs/session/unified/{id}/{tmp}" = 7
+"listdir:home:active/app-servers" = 2
 "listdir:home:logs/session/unified/{id}/target" = 13
-"loop:open_read:home:AGENTS.md" = 4
-"loop:open_read:home:logs/session/unified/{id}/client-event-id-ceiling.json" = 4
 "loop:open_read:home:logs/session/unified/{id}/meta.json" = 4
+"loop:open_read:project:.git/config" = 1
+"loop:open_read:project:.git/config.worktree" = 1
 "loop:open_write:home:logs/session/unified/{id}/target/session.lock" = 4
 "loop:remove:home:experiment_eval_cache.json" = 4
 "loop:remove:home:experiment_held_eval_cache.json" = 4
-"memory:gc_objects_per_session" = 5795
-"memory:traced_kib_per_session" = 2201
+"memory:gc_objects_per_session" = 5793
+"memory:traced_kib_per_session" = 2640
 "open_read:home:AGENTS.md" = 8
-"open_read:home:config.toml" = 13
-"open_read:home:logs/session/unified/{id}/client-event-id-ceiling.json" = 4
-"open_read:home:logs/session/unified/{id}/meta.json" = 35
+"open_read:home:logs/session/unified/{id}/client-event-id-ceiling.json" = 5
+"open_read:home:logs/session/unified/{id}/meta.json" = 37
+"open_read:home:logs/session/unified/{id}/target/pins.json" = 8
 "open_read:home:logs/session/unified/{id}/target/provider" = 4
-"open_read:home:logs/session/unified/{id}/target/session.json" = 13
-"open_read:home:logs/session/unified/{id}/target/session.record.json" = 4
-"open_write:home:logs/session/unified/.vibe-meta-{id}.lock" = 4
+"open_read:home:logs/session/unified/{id}/target/session.json" = 18
+"open_read:home:logs/session/unified/{id}/target/session.record.json" = 13
+"open_read:home:logs/session/unified/{id}/tool-calls.jsonl" = 4
+"open_write:home:logs/session/unified/.vibe-meta-{id}.lock" = 6
+"open_write:home:logs/session/unified/{id}/target" = 34
+"open_write:home:logs/session/unified/{id}/target/.session.json.{tmp}" = 17
+"open_write:home:logs/session/unified/{id}/target/.session.record.json.{tmp}" = 16
 "open_write:home:logs/session/unified/{id}/target/session.lock" = 4
 "open_write:home:logs/session/unified/{id}/target/session.open" = 4
-"open_write:home:logs/session/unified/{id}/{tmp}" = 4
+"open_write:home:logs/session/unified/{id}/{tmp}" = 7
+"probe:http_client_created" = 7
 "remove:home:experiment_eval_cache.json" = 4
 "remove:home:experiment_held_eval_cache.json" = 4
-"replace:home:logs/session/unified/{id}/meta.json" = 4
+"replace:home:logs/session/unified/{id}/client-event-id-ceiling.json" = 1
+"replace:home:logs/session/unified/{id}/meta.json" = 6
+"replace:home:logs/session/unified/{id}/target/session.json" = 17
+"replace:home:logs/session/unified/{id}/target/session.record.json" = 16
+"spawn:git show-ref" = 11
+"spawn:git symbolic-ref" = 11
+"spawn:{shell}" = 1
 "unsupported:session/read" = 4
 
 [runtimes.local.expects]
 "left-turns-claim" = "start and relaunch end once the server has taken the left-turns claim and listed the turns left; without it, that work lands in whichever later phase runs when it happens, and the phases stop being comparable."
 
+[runtimes.local.run.limits]
+"bytes_replaced:home:logs/session/unified/child-{id}/CURRENT" = 2343
+"bytes_replaced:home:logs/session/unified/child-{id}/chunks/{id}.json" = 66656
+"bytes_replaced:home:logs/session/unified/child-{id}/listing-summary.json" = 14147
+"bytes_replaced:home:logs/session/unified/{id}/CURRENT" = 7801
+"bytes_replaced:home:logs/session/unified/{id}/chunks/{id}.json" = 238574
+"bytes_replaced:home:logs/session/unified/{id}/listing-summary.json" = 75996
+"fsync:home:logs/session/unified/child-{id}" = 8
+"fsync:home:logs/session/unified/child-{id}/.CURRENT.{tmp}" = 8
+"fsync:home:logs/session/unified/child-{id}/chunks" = 8
+"fsync:home:logs/session/unified/child-{id}/chunks/.{id}.json.{tmp}" = 15
+"fsync:home:logs/session/unified/child-{id}/generations" = 8
+"fsync:home:logs/session/unified/child-{id}/generations/.staging-{id}" = 8
+"fsync:home:logs/session/unified/child-{id}/generations/.staging-{id}/checkpoint.json" = 8
+"fsync:home:logs/session/unified/child-{id}/generations/.staging-{id}/manifest.json" = 8
+"fsync:home:logs/session/unified/child-{id}/generations/.staging-{id}/projection-state.json" = 8
+"fsync:home:logs/session/unified/child-{id}/generations/.staging-{id}/runtime-state.json" = 8
+"fsync:home:logs/session/unified/child-{id}/journal" = 8
+"fsync:home:logs/session/unified/child-{id}/journal/.{id}.jsonl.{tmp}" = 8
+"fsync:home:logs/session/unified/{id}" = 28
+"fsync:home:logs/session/unified/{id}/.CURRENT.{tmp}" = 28
+"fsync:home:logs/session/unified/{id}/chunks" = 28
+"fsync:home:logs/session/unified/{id}/chunks/.{id}.json.{tmp}" = 36
+"fsync:home:logs/session/unified/{id}/generations" = 28
+"fsync:home:logs/session/unified/{id}/generations/.staging-{id}" = 28
+"fsync:home:logs/session/unified/{id}/generations/.staging-{id}/checkpoint.json" = 28
+"fsync:home:logs/session/unified/{id}/generations/.staging-{id}/manifest.json" = 28
+"fsync:home:logs/session/unified/{id}/generations/.staging-{id}/projection-state.json" = 28
+"fsync:home:logs/session/unified/{id}/generations/.staging-{id}/runtime-state.json" = 28
+"fsync:home:logs/session/unified/{id}/journal" = 22
+"fsync:home:logs/session/unified/{id}/journal/.{id}.jsonl.{tmp}" = 22
+"listdir:home:logs/session/unified/child-{id}/generations" = 15
+"listdir:home:logs/session/unified/child-{id}/journal" = 8
+"listdir:home:logs/session/unified/{id}/generations" = 52
+"listdir:home:logs/session/unified/{id}/journal" = 28
+"open_dir:home:logs/session/unified/child-{id}" = 8
+"open_dir:home:logs/session/unified/child-{id}/chunks" = 8
+"open_dir:home:logs/session/unified/child-{id}/generations" = 8
+"open_dir:home:logs/session/unified/child-{id}/generations/.staging-{id}" = 8
+"open_dir:home:logs/session/unified/child-{id}/generations/{id}" = 4
+"open_dir:home:logs/session/unified/child-{id}/journal" = 8
+"open_dir:home:logs/session/unified/{id}" = 28
+"open_dir:home:logs/session/unified/{id}/chunks" = 28
+"open_dir:home:logs/session/unified/{id}/generations" = 28
+"open_dir:home:logs/session/unified/{id}/generations/.staging-{id}" = 28
+"open_dir:home:logs/session/unified/{id}/generations/{id}" = 18
+"open_dir:home:logs/session/unified/{id}/journal" = 22
+"open_read:home:config.toml" = 96
+"open_read:home:logs/session/unified/child-{id}/CURRENT" = 19
+"open_read:home:logs/session/unified/child-{id}/generations/{id}/checkpoint.json" = 11
+"open_read:home:logs/session/unified/child-{id}/generations/{id}/manifest.json" = 11
+"open_read:home:logs/session/unified/child-{id}/generations/{id}/projection-state.json" = 11
+"open_read:home:logs/session/unified/child-{id}/generations/{id}/runtime-state.json" = 11
+"open_read:home:logs/session/unified/{id}/CURRENT" = 100
+"open_read:home:logs/session/unified/{id}/generations/{id}/checkpoint.json" = 38
+"open_read:home:logs/session/unified/{id}/generations/{id}/manifest.json" = 48
+"open_read:home:logs/session/unified/{id}/generations/{id}/projection-state.json" = 47
+"open_read:home:logs/session/unified/{id}/generations/{id}/runtime-state.json" = 47
+"open_write:home:logs/session/unified/child-{id}/.CURRENT.{tmp}" = 17
+"open_write:home:logs/session/unified/child-{id}/.listing-summary.json.{tmp}" = 8
+"open_write:home:logs/session/unified/child-{id}/chunks/.{id}.json.{tmp}" = 30
+"open_write:home:logs/session/unified/child-{id}/generations/.staging-{id}/checkpoint.json" = 17
+"open_write:home:logs/session/unified/child-{id}/generations/.staging-{id}/manifest.json" = 17
+"open_write:home:logs/session/unified/child-{id}/generations/.staging-{id}/projection-state.json" = 17
+"open_write:home:logs/session/unified/child-{id}/generations/.staging-{id}/runtime-state.json" = 17
+"open_write:home:logs/session/unified/child-{id}/journal/.{id}.jsonl.{tmp}" = 17
+"open_write:home:logs/session/unified/{id}/.CURRENT.{tmp}" = 56
+"open_write:home:logs/session/unified/{id}/.listing-summary.json.{tmp}" = 52
+"open_write:home:logs/session/unified/{id}/chunks/.{id}.json.{tmp}" = 70
+"open_write:home:logs/session/unified/{id}/generations/.staging-{id}/checkpoint.json" = 56
+"open_write:home:logs/session/unified/{id}/generations/.staging-{id}/manifest.json" = 56
+"open_write:home:logs/session/unified/{id}/generations/.staging-{id}/projection-state.json" = 56
+"open_write:home:logs/session/unified/{id}/generations/.staging-{id}/runtime-state.json" = 56
+"open_write:home:logs/session/unified/{id}/journal/.{id}.jsonl.{tmp}" = 44
+"outside:bytes_written" = 1812848
+"remove:home:logs/session/unified/child-{id}/generations/{id}" = 4
+"remove:home:logs/session/unified/child-{id}/journal/{id}.jsonl" = 4
+"remove:home:logs/session/unified/{id}/generations/{id}" = 18
+"remove:home:logs/session/unified/{id}/journal/{id}.jsonl" = 12
+"replace:home:logs/session/unified/child-{id}/CURRENT" = 8
+"replace:home:logs/session/unified/child-{id}/chunks/{id}.json" = 15
+"replace:home:logs/session/unified/child-{id}/generations/{id}" = 8
+"replace:home:logs/session/unified/child-{id}/journal/{id}.jsonl" = 8
+"replace:home:logs/session/unified/child-{id}/listing-summary.json" = 8
+"replace:home:logs/session/unified/{id}/CURRENT" = 28
+"replace:home:logs/session/unified/{id}/chunks/{id}.json" = 36
+"replace:home:logs/session/unified/{id}/generations/{id}" = 28
+"replace:home:logs/session/unified/{id}/journal/{id}.jsonl" = 22
+"replace:home:logs/session/unified/{id}/listing-summary.json" = 52
+
 [runtimes.local.phases.start.limits]
-"bytes_replaced:home:active/app-servers/{id}.json" = 162
+"bytes_replaced:home:active/app-servers/{id}.json" = 159
 "bytes_replaced:home:local_projects.toml" = 72
 "bytes_replaced:home:trusted_folders.toml" = 42
 "fsync:home:.local_projects.toml.{tmp}" = 1
 "fsync:home:.trusted_folders.toml.{tmp}" = 1
 "fsync:home:active/app-servers/{tmp}" = 1
-"listdir:home:worktrees/.claims" = 1
-"listdir:home:worktrees/.trash" = 1
-"open_read:home:config.toml" = 6
 "open_read:home:local_projects.toml" = 3
 "open_read:home:logs/session/.session_index.json" = 1
 "open_read:home:projects.toml" = 1
@@ -275,30 +478,25 @@
 "replace:home:trusted_folders.toml" = 1
 
 [runtimes.local.phases.turns.limits]
-"bytes_replaced:home:logs/session/plugins/blobs/{id}/{id}" = 161088
+"bytes_replaced:home:logs/session/plugins/blobs/{id}/{id}" = 161138
 "bytes_replaced:home:logs/session/plugins/data/{id}/.install-keys.json" = 12
 "bytes_replaced:home:logs/session/plugins/manifests/{id}/{id}" = 1490
-"bytes_replaced:home:logs/session/unified/child-{id}/CURRENT" = 3195
-"bytes_replaced:home:logs/session/unified/child-{id}/chunks/{id}.json" = 84579
 "bytes_replaced:home:logs/session/unified/child-{id}/client-event-id-ceiling.json" = 51
 "bytes_replaced:home:logs/session/unified/child-{id}/context-breakdown.json" = 396
-"bytes_replaced:home:logs/session/unified/child-{id}/listing-summary.json" = 116957
-"bytes_replaced:home:logs/session/unified/{id}/CURRENT" = 9818
-"bytes_replaced:home:logs/session/unified/{id}/chunks/{id}.json" = 257526
 "bytes_replaced:home:logs/session/unified/{id}/client-event-id-ceiling.json" = 102
 "bytes_replaced:home:logs/session/unified/{id}/context-breakdown.json" = 2013
-"bytes_replaced:home:logs/session/unified/{id}/listing-summary.json" = 528657
-"bytes_replaced:home:logs/session/unified/{id}/meta.json" = 39744
+"bytes_replaced:home:logs/session/unified/{id}/meta.json" = 39714
+"bytes_replaced:home:logs/session/unified/{id}/open_options.json" = 3060
 "bytes_replaced:home:logs/session/unified/{id}/owner.json" = 1206
 "bytes_replaced:home:logs/session/unified/{id}/scheduled-loops.json" = 342
 "bytes_replaced:project:notes/turn-{id}.md" = 138
-"client:notification_bytes" = 921561
+"client:notification_bytes" = 868461
 "client:notifications:history/entryAdded" = 39
 "client:notifications:history/entryUpdated" = 26
 "client:notifications:runtime/updated" = 4
 "client:notifications:session/childSessionUpdated" = 17
 "client:notifications:session/statsUpdated" = 39
-"client:notifications:session/updated" = 105
+"client:notifications:session/updated" = 119
 "client:notifications:turn/completed" = 11
 "client:notifications:turn/started" = 11
 "client:notifications:warning" = 4
@@ -308,36 +506,13 @@
 "fsync:home:logs/session/plugins/manifests/{id}" = 1
 "fsync:home:logs/session/plugins/tmp/blob-{id}" = 8
 "fsync:home:logs/session/plugins/tmp/manifest-{id}" = 1
-"fsync:home:logs/session/unified/child-{id}" = 8
-"fsync:home:logs/session/unified/child-{id}/.CURRENT.{tmp}" = 8
-"fsync:home:logs/session/unified/child-{id}/chunks" = 8
-"fsync:home:logs/session/unified/child-{id}/chunks/.{id}.json.{tmp}" = 15
-"fsync:home:logs/session/unified/child-{id}/generations" = 8
-"fsync:home:logs/session/unified/child-{id}/generations/.staging-{id}" = 8
-"fsync:home:logs/session/unified/child-{id}/generations/.staging-{id}/checkpoint.json" = 8
-"fsync:home:logs/session/unified/child-{id}/generations/.staging-{id}/manifest.json" = 8
-"fsync:home:logs/session/unified/child-{id}/generations/.staging-{id}/projection-state.json" = 8
-"fsync:home:logs/session/unified/child-{id}/generations/.staging-{id}/runtime-state.json" = 8
-"fsync:home:logs/session/unified/child-{id}/journal" = 8
-"fsync:home:logs/session/unified/child-{id}/journal/.{id}.jsonl.{tmp}" = 8
 "fsync:home:logs/session/unified/child-{id}/journal/{id}.jsonl" = 44
 "fsync:home:logs/session/unified/child-{id}/{tmp}" = 2
-"fsync:home:logs/session/unified/{id}" = 26
-"fsync:home:logs/session/unified/{id}/.CURRENT.{tmp}" = 26
 "fsync:home:logs/session/unified/{id}/.owner.json.{tmp}" = 4
-"fsync:home:logs/session/unified/{id}/chunks" = 26
-"fsync:home:logs/session/unified/{id}/chunks/.{id}.json.{tmp}" = 30
-"fsync:home:logs/session/unified/{id}/generations" = 26
-"fsync:home:logs/session/unified/{id}/generations/.staging-{id}" = 26
-"fsync:home:logs/session/unified/{id}/generations/.staging-{id}/checkpoint.json" = 26
-"fsync:home:logs/session/unified/{id}/generations/.staging-{id}/manifest.json" = 26
-"fsync:home:logs/session/unified/{id}/generations/.staging-{id}/projection-state.json" = 26
-"fsync:home:logs/session/unified/{id}/generations/.staging-{id}/runtime-state.json" = 26
-"fsync:home:logs/session/unified/{id}/journal" = 25
-"fsync:home:logs/session/unified/{id}/journal/.{id}.jsonl.{tmp}" = 25
 "fsync:home:logs/session/unified/{id}/journal/{id}.jsonl" = 235
-"fsync:home:logs/session/unified/{id}/{tmp}" = 30
+"fsync:home:logs/session/unified/{id}/{tmp}" = 35
 "fsync:project:notes/.turn-{id}.md.{tmp}" = 4
+"listdir:home:active/app-servers" = 17
 "listdir:home:logs/session/active" = 1
 "listdir:home:logs/session/plugins/packages/{id}/{id}" = 14
 "listdir:home:logs/session/plugins/packages/{id}/{id}/ai.mistral.vibe" = 14
@@ -357,14 +532,10 @@
 "listdir:home:logs/session/plugins/tmp/package-{id}/skills/skill-creator" = 1
 "listdir:home:logs/session/plugins/tmp/package-{id}/skills/vibe" = 1
 "listdir:home:logs/session/plugins/tmp/package-{id}/skills/worktree" = 1
-"listdir:home:logs/session/unified/child-{id}/generations" = 15
-"listdir:home:logs/session/unified/child-{id}/journal" = 8
-"listdir:home:logs/session/unified/{id}/generations" = 48
-"listdir:home:logs/session/unified/{id}/journal" = 26
 "listdir:project:." = 1
 "listdir:project:notes" = 2
 "local:store_read:full:turn/start" = 6
-"local:store_read_bytes:full" = 54189
+"local:store_read_bytes:full" = 79161
 "loop:bytes_replaced:home:logs/session/unified/{id}/scheduled-loops.json" = 342
 "loop:listdir:home:logs/session/plugins/packages/{id}/{id}/ai.mistral.vibe/views" = 6
 "loop:listdir:home:logs/session/plugins/tmp" = 5
@@ -386,20 +557,7 @@
 "loop:spawn:{shell}" = 4
 "open_dir:home:logs/session/plugins/blobs/{id}" = 8
 "open_dir:home:logs/session/plugins/manifests/{id}" = 1
-"open_dir:home:logs/session/unified/child-{id}" = 8
-"open_dir:home:logs/session/unified/child-{id}/chunks" = 8
-"open_dir:home:logs/session/unified/child-{id}/generations" = 8
-"open_dir:home:logs/session/unified/child-{id}/generations/.staging-{id}" = 8
-"open_dir:home:logs/session/unified/child-{id}/generations/{id}" = 4
-"open_dir:home:logs/session/unified/child-{id}/journal" = 8
-"open_dir:home:logs/session/unified/{id}" = 26
-"open_dir:home:logs/session/unified/{id}/chunks" = 26
-"open_dir:home:logs/session/unified/{id}/generations" = 26
-"open_dir:home:logs/session/unified/{id}/generations/.staging-{id}" = 26
-"open_dir:home:logs/session/unified/{id}/generations/{id}" = 17
-"open_dir:home:logs/session/unified/{id}/journal" = 25
 "open_read:home:AGENTS.md" = 8
-"open_read:home:config.toml" = 17
 "open_read:home:logs/session/plugins/blobs/{id}/{id}" = 2
 "open_read:home:logs/session/plugins/data/child-{id}/.install-keys.json" = 2
 "open_read:home:logs/session/plugins/data/child-{id}/.library-account" = 2
@@ -418,22 +576,13 @@
 "open_read:home:logs/session/plugins/tmp/package-{id}/skills/skill-creator/SKILL.md" = 1
 "open_read:home:logs/session/plugins/tmp/package-{id}/skills/vibe/SKILL.md" = 1
 "open_read:home:logs/session/plugins/tmp/package-{id}/skills/worktree/SKILL.md" = 1
-"open_read:home:logs/session/unified/child-{id}/CURRENT" = 15
 "open_read:home:logs/session/unified/child-{id}/client-event-id-ceiling.json" = 4
-"open_read:home:logs/session/unified/child-{id}/generations/{id}/checkpoint.json" = 11
-"open_read:home:logs/session/unified/child-{id}/generations/{id}/manifest.json" = 11
-"open_read:home:logs/session/unified/child-{id}/generations/{id}/projection-state.json" = 11
-"open_read:home:logs/session/unified/child-{id}/generations/{id}/runtime-state.json" = 11
 "open_read:home:logs/session/unified/child-{id}/journal/{id}.jsonl" = 2
 "open_read:home:logs/session/unified/child-{id}/meta.json" = 15
-"open_read:home:logs/session/unified/{id}/CURRENT" = 39
 "open_read:home:logs/session/unified/{id}/client-event-id-ceiling.json" = 8
-"open_read:home:logs/session/unified/{id}/generations/{id}/checkpoint.json" = 30
-"open_read:home:logs/session/unified/{id}/generations/{id}/manifest.json" = 30
-"open_read:home:logs/session/unified/{id}/generations/{id}/projection-state.json" = 30
-"open_read:home:logs/session/unified/{id}/generations/{id}/runtime-state.json" = 30
 "open_read:home:logs/session/unified/{id}/journal/{id}.jsonl" = 4
 "open_read:home:logs/session/unified/{id}/meta.json" = 26
+"open_read:home:logs/session/unified/{id}/open_options.json" = 13
 "open_read:home:logs/session/unified/{id}/owner.json" = 13
 "open_read:home:logs/session/unified/{id}/tool-calls.jsonl" = 4
 "open_write:home:logs/session/active/.registry" = 6
@@ -445,63 +594,35 @@
 "open_write:home:logs/session/plugins/tmp/blob-{id}" = 17
 "open_write:home:logs/session/plugins/tmp/manifest-{id}" = 2
 "open_write:home:logs/session/unified/.vibe-meta-{id}.lock" = 22
-"open_write:home:logs/session/unified/child-{id}/.CURRENT.{tmp}" = 17
-"open_write:home:logs/session/unified/child-{id}/.listing-summary.json.{tmp}" = 50
-"open_write:home:logs/session/unified/child-{id}/chunks/.{id}.json.{tmp}" = 30
 "open_write:home:logs/session/unified/child-{id}/context-breakdown.json.{tmp}" = 4
-"open_write:home:logs/session/unified/child-{id}/generations/.staging-{id}/checkpoint.json" = 17
-"open_write:home:logs/session/unified/child-{id}/generations/.staging-{id}/manifest.json" = 17
-"open_write:home:logs/session/unified/child-{id}/generations/.staging-{id}/projection-state.json" = 17
-"open_write:home:logs/session/unified/child-{id}/generations/.staging-{id}/runtime-state.json" = 17
-"open_write:home:logs/session/unified/child-{id}/journal/.{id}.jsonl.{tmp}" = 17
 "open_write:home:logs/session/unified/child-{id}/journal/{id}.jsonl" = 44
 "open_write:home:logs/session/unified/child-{id}/{tmp}" = 2
-"open_write:home:logs/session/unified/{id}/.CURRENT.{tmp}" = 52
-"open_write:home:logs/session/unified/{id}/.listing-summary.json.{tmp}" = 257
 "open_write:home:logs/session/unified/{id}/.owner.json.{tmp}" = 4
-"open_write:home:logs/session/unified/{id}/chunks/.{id}.json.{tmp}" = 61
 "open_write:home:logs/session/unified/{id}/context-breakdown.json.{tmp}" = 22
-"open_write:home:logs/session/unified/{id}/generations/.staging-{id}/checkpoint.json" = 52
-"open_write:home:logs/session/unified/{id}/generations/.staging-{id}/manifest.json" = 52
-"open_write:home:logs/session/unified/{id}/generations/.staging-{id}/projection-state.json" = 52
-"open_write:home:logs/session/unified/{id}/generations/.staging-{id}/runtime-state.json" = 52
-"open_write:home:logs/session/unified/{id}/journal/.{id}.jsonl.{tmp}" = 50
 "open_write:home:logs/session/unified/{id}/journal/{id}.jsonl" = 235
 "open_write:home:logs/session/unified/{id}/scheduled-loops.json" = 4
-"open_write:home:logs/session/unified/{id}/{tmp}" = 30
+"open_write:home:logs/session/unified/{id}/{tmp}" = 35
 "open_write:project:notes" = 4
 "open_write:project:notes/.turn-{id}.md.{tmp}" = 4
+"probe:http_client_created" = 26
 "remove:home:experiment_eval_cache.json" = 4
 "remove:home:experiment_held_eval_cache.json" = 4
 "remove:home:logs/session/plugins/data/{id}/.install-keys.invalid" = 4
 "remove:home:logs/session/plugins/data/{id}/.library-account" = 4
 "remove:home:logs/session/plugins/tmp/blob-{id}" = 8
 "remove:home:logs/session/plugins/tmp/manifest-{id}" = 1
-"remove:home:logs/session/unified/child-{id}/generations/{id}" = 4
-"remove:home:logs/session/unified/child-{id}/journal/{id}.jsonl" = 4
-"remove:home:logs/session/unified/{id}/generations/{id}" = 17
 "remove:home:logs/session/unified/{id}/goal-notices.json" = 4
 "remove:home:logs/session/unified/{id}/goal.json" = 4
-"remove:home:logs/session/unified/{id}/journal/{id}.jsonl" = 15
 "replace:home:logs/session/plugins/blobs/{id}/{id}" = 8
 "replace:home:logs/session/plugins/data/{id}/.install-keys.json" = 4
 "replace:home:logs/session/plugins/manifests/{id}/{id}" = 1
 "replace:home:logs/session/plugins/packages/{id}/{id}" = 1
-"replace:home:logs/session/unified/child-{id}/CURRENT" = 8
-"replace:home:logs/session/unified/child-{id}/chunks/{id}.json" = 15
 "replace:home:logs/session/unified/child-{id}/client-event-id-ceiling.json" = 2
 "replace:home:logs/session/unified/child-{id}/context-breakdown.json" = 4
-"replace:home:logs/session/unified/child-{id}/generations/{id}" = 8
-"replace:home:logs/session/unified/child-{id}/journal/{id}.jsonl" = 8
-"replace:home:logs/session/unified/child-{id}/listing-summary.json" = 50
-"replace:home:logs/session/unified/{id}/CURRENT" = 26
-"replace:home:logs/session/unified/{id}/chunks/{id}.json" = 30
 "replace:home:logs/session/unified/{id}/client-event-id-ceiling.json" = 4
 "replace:home:logs/session/unified/{id}/context-breakdown.json" = 22
-"replace:home:logs/session/unified/{id}/generations/{id}" = 26
-"replace:home:logs/session/unified/{id}/journal/{id}.jsonl" = 25
-"replace:home:logs/session/unified/{id}/listing-summary.json" = 257
 "replace:home:logs/session/unified/{id}/meta.json" = 22
+"replace:home:logs/session/unified/{id}/open_options.json" = 4
 "replace:home:logs/session/unified/{id}/owner.json" = 4
 "replace:home:logs/session/unified/{id}/scheduled-loops.json" = 4
 "replace:project:notes/turn-{id}.md" = 4
@@ -520,13 +641,12 @@
 "open_read:home:logs/session/unified/{id}/meta.json" = 4
 
 [runtimes.local.phases.views.limits]
-"bytes_replaced:home:logs/session/unified/{id}/meta.json" = 17172
+"bytes_replaced:home:logs/session/unified/{id}/meta.json" = 16440
 "client:notification_bytes" = 1404
 "client:notifications:session/updated" = 4
 "fsync:home:logs/session/unified/{id}/{tmp}" = 8
-"open_read:home:config.toml" = 18
 "open_read:home:local_projects.toml" = 17
-"open_read:home:logs/session/unified/{id}/meta.json" = 74
+"open_read:home:logs/session/unified/{id}/meta.json" = 83
 "open_write:home:logs/session/unified/.vibe-meta-{id}.lock" = 8
 "open_write:home:logs/session/unified/{id}/{tmp}" = 8
 "replace:home:logs/session/unified/{id}/meta.json" = 8
@@ -535,40 +655,27 @@
 "listdir:home:active/app-servers" = 6
 
 [runtimes.local.phases.relaunch.limits]
-"bytes_replaced:home:active/app-servers/{id}.json" = 162
-"bytes_replaced:home:logs/session/unified/{id}/CURRENT" = 410
-"bytes_replaced:home:logs/session/unified/{id}/chunks/{id}.json" = 42411
+"bytes_replaced:home:active/app-servers/{id}.json" = 159
 "bytes_replaced:home:logs/session/unified/{id}/client-event-id-ceiling.json" = 26
 "bytes_replaced:home:logs/session/unified/{id}/context-breakdown.json" = 200
-"bytes_replaced:home:logs/session/unified/{id}/listing-summary.json" = 48617
-"bytes_replaced:home:logs/session/unified/{id}/meta.json" = 3987
+"bytes_replaced:home:logs/session/unified/{id}/meta.json" = 3984
+"bytes_replaced:home:logs/session/unified/{id}/open_options.json" = 767
 "bytes_replaced:home:logs/session/unified/{id}/recovery-attempts.json" = 99
-"client:notification_bytes" = 194361
-"client:notifications:history/entryAdded" = 3
+"client:notification_bytes" = 178949
+"client:notifications:history/entryAdded" = 2
 "client:notifications:history/entryUpdated" = 2
 "client:notifications:runtime/updated" = 1
 "client:notifications:session/statsUpdated" = 3
-"client:notifications:session/updated" = 7
+"client:notifications:session/updated" = 5
 "client:notifications:turn/completed" = 1
 "client:notifications:turn/started" = 1
 "client:notifications:warning" = 1
 "fsync:home:active/app-servers/{tmp}" = 1
 "fsync:home:logs/session/active/{id}.lock.json" = 1
-"fsync:home:logs/session/unified/{id}" = 1
-"fsync:home:logs/session/unified/{id}/.CURRENT.{tmp}" = 1
 "fsync:home:logs/session/unified/{id}/.recovery-attempts.json.{tmp}" = 1
-"fsync:home:logs/session/unified/{id}/chunks" = 1
-"fsync:home:logs/session/unified/{id}/chunks/.{id}.json.{tmp}" = 3
-"fsync:home:logs/session/unified/{id}/generations" = 1
-"fsync:home:logs/session/unified/{id}/generations/.staging-{id}" = 1
-"fsync:home:logs/session/unified/{id}/generations/.staging-{id}/checkpoint.json" = 1
-"fsync:home:logs/session/unified/{id}/generations/.staging-{id}/manifest.json" = 1
-"fsync:home:logs/session/unified/{id}/generations/.staging-{id}/projection-state.json" = 1
-"fsync:home:logs/session/unified/{id}/generations/.staging-{id}/runtime-state.json" = 1
-"fsync:home:logs/session/unified/{id}/journal" = 1
-"fsync:home:logs/session/unified/{id}/journal/.{id}.jsonl.{tmp}" = 1
 "fsync:home:logs/session/unified/{id}/journal/{id}.jsonl" = 23
-"fsync:home:logs/session/unified/{id}/{tmp}" = 3
+"fsync:home:logs/session/unified/{id}/{tmp}" = 4
+"listdir:home:active/app-servers" = 2
 "listdir:home:logs/session" = 2
 "listdir:home:logs/session/active" = 1
 "listdir:home:logs/session/plugins/packages/{id}/{id}" = 2
@@ -581,13 +688,9 @@
 "listdir:home:logs/session/plugins/packages/{id}/{id}/skills/vibe" = 2
 "listdir:home:logs/session/plugins/packages/{id}/{id}/skills/worktree" = 2
 "listdir:home:logs/session/plugins/tmp" = 3
-"listdir:home:logs/session/unified/{id}/generations" = 2
-"listdir:home:logs/session/unified/{id}/journal" = 1
-"listdir:home:worktrees/.claims" = 1
-"listdir:home:worktrees/.trash" = 1
 "local:store_read:full:session/resume" = 1
 "local:store_read:tail:session/resume:declined" = 1
-"local:store_read_bytes:full" = 124209
+"local:store_read_bytes:full" = 132959
 "loop:listdir:home:logs/session/plugins/packages/{id}/{id}/ai.mistral.vibe/views" = 1
 "loop:listdir:home:logs/session/plugins/tmp" = 1
 "loop:open_read:home:logs/session/unified/{id}/meta.json" = 1
@@ -596,13 +699,7 @@
 "loop:remove:home:experiment_eval_cache.json" = 1
 "loop:remove:home:experiment_held_eval_cache.json" = 1
 "loop:spawn:{shell}" = 1
-"open_dir:home:logs/session/unified/{id}" = 1
-"open_dir:home:logs/session/unified/{id}/chunks" = 1
-"open_dir:home:logs/session/unified/{id}/generations" = 1
-"open_dir:home:logs/session/unified/{id}/generations/.staging-{id}" = 1
-"open_dir:home:logs/session/unified/{id}/journal" = 1
 "open_read:home:AGENTS.md" = 3
-"open_read:home:config.toml" = 13
 "open_read:home:local_projects.toml" = 3
 "open_read:home:logs/session/.session_index.json" = 1
 "open_read:home:logs/session/plugins/blobs/{id}/{id}" = 1
@@ -615,17 +712,13 @@
 "open_read:home:logs/session/plugins/packages/{id}/{id}/skills/skill-creator/SKILL.md" = 2
 "open_read:home:logs/session/plugins/packages/{id}/{id}/skills/vibe/SKILL.md" = 2
 "open_read:home:logs/session/plugins/packages/{id}/{id}/skills/worktree/SKILL.md" = 2
-"open_read:home:logs/session/unified/.session-index.json" = 1
-"open_read:home:logs/session/unified/child-{id}/CURRENT" = 2
-"open_read:home:logs/session/unified/{id}/CURRENT" = 12
+"open_read:home:logs/session/unified/child-{id}/listing-summary.json" = 2
 "open_read:home:logs/session/unified/{id}/client-event-id-ceiling.json" = 2
-"open_read:home:logs/session/unified/{id}/generations/{id}/checkpoint.json" = 2
-"open_read:home:logs/session/unified/{id}/generations/{id}/manifest.json" = 3
-"open_read:home:logs/session/unified/{id}/generations/{id}/projection-state.json" = 2
-"open_read:home:logs/session/unified/{id}/generations/{id}/runtime-state.json" = 2
 "open_read:home:logs/session/unified/{id}/journal/{id}.jsonl" = 1
+"open_read:home:logs/session/unified/{id}/listing-summary.json" = 5
 "open_read:home:logs/session/unified/{id}/meta.json" = 13
-"open_read:home:logs/session/unified/{id}/owner.json" = 7
+"open_read:home:logs/session/unified/{id}/open_options.json" = 1
+"open_read:home:logs/session/unified/{id}/owner.json" = 8
 "open_read:home:logs/session/unified/{id}/recovery-attempts.json" = 1
 "open_read:home:logs/session/unified/{id}/tool-calls.jsonl" = 1
 "open_read:home:trusted_folders.toml" = 1
@@ -636,30 +729,19 @@
 "open_write:home:logs/session/active/{id}.lock" = 4
 "open_write:home:logs/session/active/{id}.lock.json" = 2
 "open_write:home:logs/session/unified/.vibe-meta-{id}.lock" = 2
-"open_write:home:logs/session/unified/{id}/.CURRENT.{tmp}" = 2
-"open_write:home:logs/session/unified/{id}/.listing-summary.json.{tmp}" = 24
 "open_write:home:logs/session/unified/{id}/.recovery-attempts.json.{tmp}" = 1
-"open_write:home:logs/session/unified/{id}/chunks/.{id}.json.{tmp}" = 6
 "open_write:home:logs/session/unified/{id}/context-breakdown.json.{tmp}" = 2
-"open_write:home:logs/session/unified/{id}/generations/.staging-{id}/checkpoint.json" = 2
-"open_write:home:logs/session/unified/{id}/generations/.staging-{id}/manifest.json" = 2
-"open_write:home:logs/session/unified/{id}/generations/.staging-{id}/projection-state.json" = 2
-"open_write:home:logs/session/unified/{id}/generations/.staging-{id}/runtime-state.json" = 2
-"open_write:home:logs/session/unified/{id}/journal/.{id}.jsonl.{tmp}" = 2
 "open_write:home:logs/session/unified/{id}/journal/{id}.jsonl" = 23
-"open_write:home:logs/session/unified/{id}/{tmp}" = 3
+"open_write:home:logs/session/unified/{id}/{tmp}" = 4
 "open_write:home:logs/vibe.log" = 2
+"probe:http_client_created" = 2
 "remove:home:experiment_eval_cache.json" = 1
 "remove:home:experiment_held_eval_cache.json" = 1
 "replace:home:active/app-servers/{id}.json" = 1
-"replace:home:logs/session/unified/{id}/CURRENT" = 1
-"replace:home:logs/session/unified/{id}/chunks/{id}.json" = 3
 "replace:home:logs/session/unified/{id}/client-event-id-ceiling.json" = 1
 "replace:home:logs/session/unified/{id}/context-breakdown.json" = 2
-"replace:home:logs/session/unified/{id}/generations/{id}" = 1
-"replace:home:logs/session/unified/{id}/journal/{id}.jsonl" = 1
-"replace:home:logs/session/unified/{id}/listing-summary.json" = 24
 "replace:home:logs/session/unified/{id}/meta.json" = 2
+"replace:home:logs/session/unified/{id}/open_options.json" = 1
 "replace:home:logs/session/unified/{id}/recovery-attempts.json" = 1
 "spawn:git branch" = 1
 "spawn:git for-each-ref" = 1
@@ -670,26 +752,22 @@
 "spawn:{shell}" = 2
 
 [runtimes.local.phases.cold-views.limits]
-"bytes_replaced:home:logs/session/unified/{id}/meta.json" = 17181
+"bytes_replaced:home:logs/session/unified/{id}/meta.json" = 16446
 "fsync:home:logs/session/active/process-output-cleanup.lock.json" = 8
 "fsync:home:logs/session/active/{id}.lock.json" = 8
 "fsync:home:logs/session/unified/{id}/{tmp}" = 8
+"listdir:home:logs/session/active" = 8
 "local:store_read:tail:session/read" = 4
-"local:store_read_bytes:tail" = 373154
-"open_read:home:config.toml" = 27
+"local:store_read_bytes:tail" = 415061
 "open_read:home:local_projects.toml" = 17
-"open_read:home:logs/session/unified/child-{id}/CURRENT" = 3
-"open_read:home:logs/session/unified/{id}/CURRENT" = 26
+"open_read:home:logs/session/active/{id}.lock.json" = 8
 "open_read:home:logs/session/unified/{id}/chunks/{id}.json" = 4
 "open_read:home:logs/session/unified/{id}/chunks/{id}.json.gz" = 4
-"open_read:home:logs/session/unified/{id}/generations/{id}/manifest.json" = 4
-"open_read:home:logs/session/unified/{id}/generations/{id}/projection-state.json" = 4
-"open_read:home:logs/session/unified/{id}/generations/{id}/runtime-state.json" = 4
 "open_read:home:logs/session/unified/{id}/meta.json" = 83
-"open_write:home:logs/session/active/.registry" = 61
+"open_write:home:logs/session/active/.registry" = 70
 "open_write:home:logs/session/active/process-output-cleanup.lock" = 17
 "open_write:home:logs/session/active/process-output-cleanup.lock.json" = 17
-"open_write:home:logs/session/active/{id}.lock" = 44
+"open_write:home:logs/session/active/{id}.lock" = 52
 "open_write:home:logs/session/active/{id}.lock.json" = 17
 "open_write:home:logs/session/unified/.vibe-meta-{id}.lock" = 8
 "open_write:home:logs/session/unified/{id}/{tmp}" = 8
@@ -700,13 +778,11 @@
 "replace:home:logs/session/unified/{id}/meta.json" = 8
 
 [runtimes.local.phases.resume.limits]
-"bytes_replaced:home:logs/session/unified/{id}/CURRENT" = 410
-"bytes_replaced:home:logs/session/unified/{id}/chunks/{id}.json" = 28707
 "bytes_replaced:home:logs/session/unified/{id}/client-event-id-ceiling.json" = 26
 "bytes_replaced:home:logs/session/unified/{id}/context-breakdown.json" = 306
-"bytes_replaced:home:logs/session/unified/{id}/listing-summary.json" = 75429
-"bytes_replaced:home:logs/session/unified/{id}/meta.json" = 12345
-"client:notification_bytes" = 751052
+"bytes_replaced:home:logs/session/unified/{id}/meta.json" = 12336
+"bytes_replaced:home:logs/session/unified/{id}/open_options.json" = 3066
+"client:notification_bytes" = 698306
 "client:notifications:history/entryAdded" = 4
 "client:notifications:history/entryUpdated" = 3
 "client:notifications:runtime/updated" = 4
@@ -716,20 +792,9 @@
 "client:notifications:turn/started" = 1
 "client:notifications:warning" = 4
 "fsync:home:logs/session/active/{id}.lock.json" = 4
-"fsync:home:logs/session/unified/{id}" = 1
-"fsync:home:logs/session/unified/{id}/.CURRENT.{tmp}" = 1
-"fsync:home:logs/session/unified/{id}/chunks" = 1
-"fsync:home:logs/session/unified/{id}/chunks/.{id}.json.{tmp}" = 2
-"fsync:home:logs/session/unified/{id}/generations" = 1
-"fsync:home:logs/session/unified/{id}/generations/.staging-{id}" = 1
-"fsync:home:logs/session/unified/{id}/generations/.staging-{id}/checkpoint.json" = 1
-"fsync:home:logs/session/unified/{id}/generations/.staging-{id}/manifest.json" = 1
-"fsync:home:logs/session/unified/{id}/generations/.staging-{id}/projection-state.json" = 1
-"fsync:home:logs/session/unified/{id}/generations/.staging-{id}/runtime-state.json" = 1
-"fsync:home:logs/session/unified/{id}/journal" = 1
-"fsync:home:logs/session/unified/{id}/journal/.{id}.jsonl.{tmp}" = 1
 "fsync:home:logs/session/unified/{id}/journal/{id}.jsonl" = 35
-"fsync:home:logs/session/unified/{id}/{tmp}" = 7
+"fsync:home:logs/session/unified/{id}/{tmp}" = 12
+"listdir:home:active/app-servers" = 2
 "listdir:home:logs/session/plugins/packages/{id}/{id}" = 8
 "listdir:home:logs/session/plugins/packages/{id}/{id}/ai.mistral.vibe" = 8
 "listdir:home:logs/session/plugins/packages/{id}/{id}/ai.mistral.vibe/views" = 4
@@ -740,12 +805,10 @@
 "listdir:home:logs/session/plugins/packages/{id}/{id}/skills/vibe" = 8
 "listdir:home:logs/session/plugins/packages/{id}/{id}/skills/worktree" = 8
 "listdir:home:logs/session/plugins/tmp" = 13
-"listdir:home:logs/session/unified/{id}/generations" = 2
-"listdir:home:logs/session/unified/{id}/journal" = 1
 "local:store_read:full:session/resume" = 4
-"local:store_read:tail:session/resume" = 6
-"local:store_read_bytes:full" = 541488
-"local:store_read_bytes:tail" = 403286
+"local:store_read:tail:session/resume" = 4
+"local:store_read_bytes:full" = 579564
+"local:store_read_bytes:tail" = 415403
 "loop:listdir:home:logs/session/plugins/packages/{id}/{id}/ai.mistral.vibe/views" = 4
 "loop:listdir:home:logs/session/plugins/tmp" = 4
 "loop:open_read:home:logs/session/unified/{id}/meta.json" = 4
@@ -754,16 +817,9 @@
 "loop:remove:home:experiment_eval_cache.json" = 4
 "loop:remove:home:experiment_held_eval_cache.json" = 4
 "loop:spawn:{shell}" = 1
-"memory:gc_objects_per_session" = 10053
-"memory:traced_kib_per_session" = 3621
-"open_dir:home:logs/session/unified/{id}" = 1
-"open_dir:home:logs/session/unified/{id}/chunks" = 1
-"open_dir:home:logs/session/unified/{id}/generations" = 1
-"open_dir:home:logs/session/unified/{id}/generations/.staging-{id}" = 1
-"open_dir:home:logs/session/unified/{id}/generations/{id}" = 1
-"open_dir:home:logs/session/unified/{id}/journal" = 1
+"memory:gc_objects_per_session" = 7664
+"memory:traced_kib_per_session" = 3545
 "open_read:home:AGENTS.md" = 13
-"open_read:home:config.toml" = 26
 "open_read:home:logs/session/plugins/blobs/{id}/{id}" = 4
 "open_read:home:logs/session/plugins/data/{id}/.install-keys.json" = 4
 "open_read:home:logs/session/plugins/data/{id}/.library-account" = 4
@@ -774,54 +830,28 @@
 "open_read:home:logs/session/plugins/packages/{id}/{id}/skills/skill-creator/SKILL.md" = 8
 "open_read:home:logs/session/plugins/packages/{id}/{id}/skills/vibe/SKILL.md" = 8
 "open_read:home:logs/session/plugins/packages/{id}/{id}/skills/worktree/SKILL.md" = 8
-"open_read:home:logs/session/unified/child-{id}/CURRENT" = 2
-"open_read:home:logs/session/unified/child-{id}/chunks/{id}.json" = 2
-"open_read:home:logs/session/unified/child-{id}/chunks/{id}.json.gz" = 2
-"open_read:home:logs/session/unified/child-{id}/client-event-id-ceiling.json" = 2
-"open_read:home:logs/session/unified/child-{id}/generations/{id}/manifest.json" = 2
-"open_read:home:logs/session/unified/child-{id}/generations/{id}/projection-state.json" = 2
-"open_read:home:logs/session/unified/child-{id}/generations/{id}/runtime-state.json" = 2
-"open_read:home:logs/session/unified/child-{id}/meta.json" = 2
-"open_read:home:logs/session/unified/{id}/CURRENT" = 23
 "open_read:home:logs/session/unified/{id}/chunks/{id}.json" = 13
 "open_read:home:logs/session/unified/{id}/chunks/{id}.json.gz" = 13
 "open_read:home:logs/session/unified/{id}/client-event-id-ceiling.json" = 5
-"open_read:home:logs/session/unified/{id}/generations/{id}/checkpoint.json" = 5
-"open_read:home:logs/session/unified/{id}/generations/{id}/manifest.json" = 9
-"open_read:home:logs/session/unified/{id}/generations/{id}/projection-state.json" = 9
-"open_read:home:logs/session/unified/{id}/generations/{id}/runtime-state.json" = 9
 "open_read:home:logs/session/unified/{id}/journal/{id}.jsonl" = 4
 "open_read:home:logs/session/unified/{id}/meta.json" = 33
-"open_read:home:logs/session/unified/{id}/owner.json" = 9
+"open_read:home:logs/session/unified/{id}/open_options.json" = 5
+"open_read:home:logs/session/unified/{id}/owner.json" = 14
 "open_read:home:logs/session/unified/{id}/tool-calls.jsonl" = 4
-"open_write:home:logs/session/active/.registry" = 15
-"open_write:home:logs/session/active/child-{id}.lock" = 2
+"open_write:home:logs/session/active/.registry" = 13
 "open_write:home:logs/session/active/{id}.lock" = 17
 "open_write:home:logs/session/active/{id}.lock.json" = 8
 "open_write:home:logs/session/unified/.vibe-meta-{id}.lock" = 6
-"open_write:home:logs/session/unified/{id}/.CURRENT.{tmp}" = 2
-"open_write:home:logs/session/unified/{id}/.listing-summary.json.{tmp}" = 36
-"open_write:home:logs/session/unified/{id}/chunks/.{id}.json.{tmp}" = 4
 "open_write:home:logs/session/unified/{id}/context-breakdown.json.{tmp}" = 3
-"open_write:home:logs/session/unified/{id}/generations/.staging-{id}/checkpoint.json" = 2
-"open_write:home:logs/session/unified/{id}/generations/.staging-{id}/manifest.json" = 2
-"open_write:home:logs/session/unified/{id}/generations/.staging-{id}/projection-state.json" = 2
-"open_write:home:logs/session/unified/{id}/generations/.staging-{id}/runtime-state.json" = 2
-"open_write:home:logs/session/unified/{id}/journal/.{id}.jsonl.{tmp}" = 2
 "open_write:home:logs/session/unified/{id}/journal/{id}.jsonl" = 35
-"open_write:home:logs/session/unified/{id}/{tmp}" = 7
+"open_write:home:logs/session/unified/{id}/{tmp}" = 12
+"probe:http_client_created" = 3
 "remove:home:experiment_eval_cache.json" = 4
 "remove:home:experiment_held_eval_cache.json" = 4
-"remove:home:logs/session/unified/{id}/generations/{id}" = 1
-"remove:home:logs/session/unified/{id}/journal/{id}.jsonl" = 1
-"replace:home:logs/session/unified/{id}/CURRENT" = 1
-"replace:home:logs/session/unified/{id}/chunks/{id}.json" = 2
 "replace:home:logs/session/unified/{id}/client-event-id-ceiling.json" = 1
 "replace:home:logs/session/unified/{id}/context-breakdown.json" = 3
-"replace:home:logs/session/unified/{id}/generations/{id}" = 1
-"replace:home:logs/session/unified/{id}/journal/{id}.jsonl" = 1
-"replace:home:logs/session/unified/{id}/listing-summary.json" = 36
 "replace:home:logs/session/unified/{id}/meta.json" = 6
+"replace:home:logs/session/unified/{id}/open_options.json" = 4
 "spawn:git show-ref" = 11
 "spawn:git symbolic-ref" = 11
 "spawn:{shell}" = 1

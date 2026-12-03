@@ -66,7 +66,6 @@ fn ctrl_x_after_closing_a_window_shows_the_letters_again() {
     press(&mut app, KeyCode::Char('t'));
     press(&mut app, KeyCode::Esc);
     assert_eq!(app.focus(), Focus::Rail);
-    assert!(!app.rail.letters);
 
     send_key(&mut app, ctrl('x'));
     assert!(app.rail.letters, "Ctrl+X always shows the letters");
@@ -189,16 +188,15 @@ fn leaving_the_letters_over_a_window_keeps_the_rail_under_it() {
 }
 
 #[test]
-fn an_arrow_after_ctrl_x_hides_the_letters_and_still_moves() {
+fn an_arrow_after_ctrl_x_moves_and_the_letters_stay() {
     let mut app = with_items(true);
     send_key(&mut app, ctrl('x'));
     assert!(app.rail.letters);
     assert_eq!(rail::selected(&app), Some(Item::Agents));
 
     press(&mut app, KeyCode::Right);
-    assert!(!app.rail.letters, "any key hides the letters");
     assert_eq!(rail::selected(&app), Some(Item::Goal));
-    assert_eq!(app.focus(), Focus::Rail);
+    assert_eq!(app.focus(), Focus::Rail, "the bare rail keeps its letters");
 }
 
 #[test]

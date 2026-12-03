@@ -212,6 +212,108 @@ fn built_in_tool_catalog_by_command_environment() {
     }
 }
 
+#[test]
+fn model_context_by_discoverable_catalog() {
+    let nothing_to_discover = patched(
+        config(),
+        json!({"settings": {"tools": {
+            "file_system": {"mode": "disabled"},
+            "command_environment": {"mode": "disabled"},
+            "subagents": {"mode": "disabled"},
+        }}}),
+    );
+    let calendar = |exposure: &str| {
+        json!({"capabilities": {"tool_groups": [{
+            "name": "calendar",
+            "tools": [{"name": "list_events", "exposure": exposure}],
+        }]}})
+    };
+    let cases = [
+        ("nothing_to_discover", nothing_to_discover.clone()),
+        (
+            "programmatic_tool",
+            patched(nothing_to_discover.clone(), calendar("programmatic")),
+        ),
+        (
+            "direct_tool",
+            patched(nothing_to_discover.clone(), calendar("direct")),
+        ),
+        (
+            "described_direct_tool",
+            patched(
+                nothing_to_discover.clone(),
+                json!({"capabilities": {"tool_groups": [{
+                    "name": "calendar",
+                    "description": "Your work calendar.",
+                    "tools": [{"name": "list_events", "exposure": "direct"}],
+                }]}}),
+            ),
+        ),
+        (
+            "connector_without_tools",
+            patched(
+                nothing_to_discover.clone(),
+                json!({"capabilities": {"tool_groups": [{
+                    "name": "drive",
+                    "metadata": {"type": "connector", "connector_id": "drive"},
+                    "tools": [],
+                }]}}),
+            ),
+        ),
+        (
+            "subagents",
+            patched(
+                nothing_to_discover.clone(),
+                json!({"settings": {"tools": {"subagents": {"mode": "enabled"}}}}),
+            ),
+        ),
+        (
+            "file_system",
+            patched(
+                config(),
+                json!({"settings": {"tools": {"subagents": {"mode": "disabled"}}}}),
+            ),
+        ),
+    ];
+
+    let mut snapshot = serde_json::Map::new();
+    for (name, config) in cases {
+        let tools = ResolvedTools::compile(&config).expect("snapshot configuration is valid");
+        let names = tools
+            .top_level_tools()
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>();
+        snapshot.insert(
+            name.to_string(),
+            json!({
+                "top_level_tools": names,
+                "system_prompt": reviewable(json!(system_prompt(&config))),
+            }),
+        );
+    }
+    insta::assert_json_snapshot!(
+        "model_context_by_discoverable_catalog",
+        Value::Object(snapshot)
+    );
+}
+
+fn patched(config: HarnessConfig, patch: Value) -> HarnessConfig {
+    fn merge(target: &mut Value, patch: Value) {
+        match (target, patch) {
+            (Value::Object(target), Value::Object(patch)) => {
+                for (key, value) in patch {
+                    merge(target.entry(key).or_insert(Value::Null), value);
+                }
+            }
+            (target, patch) => *target = patch,
+        }
+    }
+    let mut value = serde_json::to_value(config).unwrap();
+    merge(&mut value, patch);
+    serde_json::from_value(value).expect("patched configuration deserializes")
+}
+
 fn model_messages(
     projection: Result<CompactionProjectionFit, crate::core::error::CoreError>,
 ) -> Value {

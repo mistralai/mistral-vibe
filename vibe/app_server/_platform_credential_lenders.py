@@ -79,6 +79,7 @@ class PlatformCredentialLenders:
     def __init__(self) -> None:
         self._lenders: dict[AccountKey, list[_Lender]] = {}
         self._waiters: dict[AccountKey, set[asyncio.Future[None]]] = {}
+        self._account_principals: dict[AccountKey, set[str]] = {}
 
     def changed(self, account: AccountKey) -> asyncio.Future[None]:
         """A future done at the next change that can move ``account``'s
@@ -120,11 +121,27 @@ class PlatformCredentialLenders:
             kept = [entry for entry in lenders if entry.provider is not lender]
             if len(kept) == len(lenders):
                 continue
+            if (principal := lender.cached_principal()) is not None:
+                self._account_principals.setdefault(account, set()).add(principal)
             if kept:
                 lenders[:] = kept
             else:
                 del self._lenders[account]
             self._changed(account)
+
+    def has_lenders(self) -> bool:
+        return bool(self._lenders)
+
+    def principals_for_lender(
+        self, lender: ConnectionPlatformCredentialProvider
+    ) -> set[str]:
+        principals: set[str] = set()
+        for account, _ in self._entries(lender):
+            for sibling in self._lenders.get(account, ()):
+                if (principal := sibling.provider.cached_principal()) is not None:
+                    principals.add(principal)
+            principals.update(self._account_principals.pop(account, ()))
+        return principals
 
     def is_live(self, lender: ConnectionPlatformCredentialProvider) -> bool:
         return any(

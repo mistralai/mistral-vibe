@@ -28,7 +28,8 @@ runtime connection moves. Ownership stays as in
   open follows the saved owner, read apart from the rest of `meta.json`, and is
   never retried on the other runtime. The app server drives target Sessions
   through the Session API, and gives them a
-  core-only binding (file tools, host `bash` and background processes); what
+  core-only binding (file tools, host `bash`, background processes and plain
+  subagents, which bind to their root's folder and credential); what
   they do not support yet
   is refused with `NOT_IMPLEMENTED` and reason `target_runtime_unsupported`.
 - **Direct calls are gaps.** On that path, a direct call to a runtime object is

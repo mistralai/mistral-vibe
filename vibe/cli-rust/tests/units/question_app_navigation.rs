@@ -1,10 +1,11 @@
 //! Row and question navigation in the question app, and what switching questions restores.
 
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, MouseButton, MouseEventKind};
+use ratatui::layout::Rect;
 use std::collections::BTreeSet;
 use vibe_rs::question_app::{is_submit_selected, other_option_idx, submit_option_idx};
 
-use crate::support::{press_question as press, question, with_questions};
+use crate::support::{mouse, press_question as press, question, question_mouse, with_questions};
 
 #[test]
 fn arrows_and_j_k_wrap_over_the_options_and_the_free_text_row() {
@@ -85,6 +86,67 @@ fn left_and_right_wrap_across_questions() {
     press(&mut app, KeyCode::Left);
     assert_eq!(app.question_app.current_question_idx, 2);
     press(&mut app, KeyCode::Right);
+    assert_eq!(app.question_app.current_question_idx, 0);
+}
+
+#[test]
+fn tab_and_shift_tab_wrap_across_questions_even_from_the_free_text_row() {
+    let mut app = with_questions(vec![
+        question("Pick", &["Alpha"], false),
+        question("Pick", &["Beta"], false),
+        question("Pick", &["Gamma"], false),
+    ]);
+
+    press(&mut app, KeyCode::BackTab);
+    assert_eq!(app.question_app.current_question_idx, 2);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.question_app.current_question_idx, 0);
+    press(&mut app, KeyCode::Up);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(
+        app.question_app.current_question_idx, 1,
+        "an empty free-text row does not hold Tab"
+    );
+    press(&mut app, KeyCode::Up);
+    press(&mut app, KeyCode::Char('x'));
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.question_app.current_question_idx, 2);
+    assert_eq!(app.question_app.other_texts.get(&1).unwrap(), "x");
+}
+
+#[test]
+fn a_press_on_a_tab_opens_its_question() {
+    let mut app = with_questions(vec![
+        question("Pick", &["Alpha"], false),
+        question("Pick", &["Beta"], false),
+    ]);
+    app.question_app.tab_areas = vec![(0, Rect::new(2, 5, 4, 1)), (1, Rect::new(8, 5, 4, 1))];
+
+    question_mouse(
+        &mut app,
+        mouse(MouseEventKind::Down(MouseButton::Left), 9, 5),
+    );
+    assert_eq!(app.question_app.current_question_idx, 1);
+    question_mouse(
+        &mut app,
+        mouse(MouseEventKind::Down(MouseButton::Left), 3, 5),
+    );
+    assert_eq!(app.question_app.current_question_idx, 0);
+    assert!(app.question_app.answers.is_empty());
+}
+
+#[test]
+fn a_press_on_a_stale_tab_past_the_questions_does_nothing() {
+    let mut app = with_questions(vec![
+        question("Pick", &["Alpha"], false),
+        question("Pick", &["Beta"], false),
+    ]);
+    app.question_app.tab_areas = vec![(3, Rect::new(2, 5, 4, 1))];
+
+    question_mouse(
+        &mut app,
+        mouse(MouseEventKind::Down(MouseButton::Left), 3, 5),
+    );
     assert_eq!(app.question_app.current_question_idx, 0);
 }
 

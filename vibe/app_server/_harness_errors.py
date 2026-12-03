@@ -47,7 +47,16 @@ _DIRECT_SESSION_ERROR_CODES: dict[str, ProtocolErrorCode] = {
 
 
 # Internal harness errors the client explains to the user: not Vibe bugs.
-_EXPLAINED_HARNESS_CODES = frozenset({"store_requires_newer_reader"})
+_EXPLAINED_HARNESS_CODES = frozenset({
+    "store_requires_newer_reader",
+    "store_requires_newer_writer",
+})
+
+
+def harness_code(exc: SessionBackendError) -> str | None:
+    """The harness error code a backend error carries, if the harness raised it."""
+    code = exc.data.get("harnessCode") if isinstance(exc.data, dict) else None
+    return code if isinstance(code, str) else None
 
 
 def raise_session_backend_error(exc: HarnessSessionError) -> Never:
@@ -107,7 +116,9 @@ def raise_session_backend_error(exc: HarnessSessionError) -> Never:
         "fork_active_turn": ProtocolErrorCode.CONFLICT,
         "fork_entry_not_found": ProtocolErrorCode.INVALID_PARAMS,
         "fork_entry_required": ProtocolErrorCode.CONFLICT,
+        "plugin_rewrite_busy": ProtocolErrorCode.CONFLICT,
         "session_busy": ProtocolErrorCode.CONFLICT,
+        "store_requires_newer_writer": ProtocolErrorCode.CONFLICT,
         "turn_conflict": ProtocolErrorCode.CONFLICT,
         "turn_queue_pending": ProtocolErrorCode.CONFLICT,
         "unfinished_work_migration": ProtocolErrorCode.CONFLICT,

@@ -10,14 +10,14 @@ chunks, and translate the final assistant message back into a
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
-from contextlib import aclosing
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, aclosing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from html import escape
 import json
 import logging
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 import httpx2
 
@@ -208,9 +208,8 @@ async def execute_generic_completion(
     route: LocalModelRoute | None = None,
     on_retry: ProviderRetryObserver | None = None,
     on_delta: ProviderDeltaObserver | None = None,
-    # Accepted for signature parity with the Mistral adapter and dropped:
-    # these provider APIs have no request-metadata channel, so the call's
-    # attribution rides the Host's request-sent telemetry instead.
+    # Native session lineage goes in headers; the full metadata stays local
+    # because generic providers have no shared request-metadata schema.
     metadata: Mapping[str, str] | None = None,
     malformed: MalformedToolCalls | None = None,
 ) -> RustCompletionResult:
@@ -294,34 +293,25 @@ async def execute_generic_completion(
         if name.lower() not in {"authorization", "x-api-key", "anthropic-version"}
     })
 
+    if metadata and "session_id" in metadata:
+        headers = {
+            name: value
+            for name, value in headers.items()
+            if name.lower() not in {"x-vibe-session-id", "x-vibe-parent-session-id"}
+        }
+        headers["x-vibe-session-id"] = metadata["session_id"]
+        parent_session_id = metadata.get("parent_session_id")
+        if parent_session_id is not None:
+            headers["x-vibe-parent-session-id"] = parent_session_id
+
     base = request.base_url or provider.api_base.rstrip("/")
     url = f"{base}{request.endpoint}"
     log_completion_request(
         provider.name, route.model, wire, route.reasoning_setting(wire)
     )
 
-    async with httpx2.AsyncClient(
-        timeout=httpx2.Timeout(
-            config.timeout_s, read=config.stream_guard().read_timeout_seconds
-        ),
-        transport=env_proxy_transport(
-            proxies=proxy_settings(),
-            verify=build_ssl_context(
-                use_system_trust_store=config.enable_system_trust_store,
-                client_certificate=config.client_certificate,
-            ),
-            limits=httpx2.Limits(
-                max_keepalive_connections=5,
-                max_connections=10,
-                keepalive_expiry=MODEL_HTTP_KEEPALIVE_EXPIRY_SECONDS,
-            ),
-            socket_options=keepalive_socket_options(),
-        ),
-        follow_redirects=credential.follow_redirects,
-        # Mistral-hosted models reached through the generic (OpenAI-compatible)
-        # path still return mistral-correlation-id; capture it like the native
-        # adapter. Non-Mistral providers omit the header (sink gets None).
-        event_hooks={"response": [correlation_hook(config), observe_response]},
+    async with _generic_http_client(
+        config, credential, response_hooks=(correlation_hook(config), observe_response)
     ) as client:
         result = await call_with_retries(
             complete_attempt,
@@ -335,6 +325,59 @@ async def execute_generic_completion(
         result, provider=provider, route=route, tools_offered=len(tools)
     )
     return result
+
+
+class _StreamingHttpClient(Protocol):
+    def stream(
+        self, method: str, url: str, *, content: bytes, headers: dict[str, str]
+    ) -> AbstractAsyncContextManager[httpx2.Response]: ...
+
+
+def _generic_http_client(
+    config: LocalRuntimeAdapterConfig,
+    credential: ProviderCredentialSnapshot,
+    *,
+    response_hooks: Sequence[Callable[[httpx2.Response], Awaitable[None]]],
+) -> AbstractAsyncContextManager[_StreamingHttpClient]:
+    timeout = httpx2.Timeout(
+        config.timeout_s, read=config.stream_guard().read_timeout_seconds
+    )
+    if config.http_transport_pool is not None:
+        return cast(
+            AbstractAsyncContextManager[_StreamingHttpClient],
+            config.http_transport_pool.borrow_client(
+                pool_class="completion",
+                timeout=timeout,
+                use_system_trust_store=config.enable_system_trust_store,
+                client_certificate=config.client_certificate,
+                follow_redirects=credential.follow_redirects,
+                response_hooks=response_hooks,
+            ),
+        )
+    return cast(
+        AbstractAsyncContextManager[_StreamingHttpClient],
+        httpx2.AsyncClient(
+            timeout=timeout,
+            transport=env_proxy_transport(
+                proxies=proxy_settings(),
+                verify=build_ssl_context(
+                    use_system_trust_store=config.enable_system_trust_store,
+                    client_certificate=config.client_certificate,
+                ),
+                limits=httpx2.Limits(
+                    max_keepalive_connections=5,
+                    max_connections=10,
+                    keepalive_expiry=MODEL_HTTP_KEEPALIVE_EXPIRY_SECONDS,
+                ),
+                socket_options=keepalive_socket_options(),
+            ),
+            follow_redirects=credential.follow_redirects,
+            # Mistral-hosted models reached through the generic (OpenAI-compatible)
+            # path still return mistral-correlation-id; capture it like the native
+            # adapter. Non-Mistral providers omit the header (sink gets None).
+            event_hooks={"response": list(response_hooks)},
+        ),
+    )
 
 
 def _warn_on_workless_completion(
@@ -372,7 +415,7 @@ def _warn_on_workless_completion(
 
 async def _complete_once(
     *,
-    client: httpx2.AsyncClient,
+    client: _StreamingHttpClient,
     url: str,
     body: bytes,
     headers: dict[str, str],
@@ -502,7 +545,7 @@ def _reported_usage(response_data: dict[str, Any]) -> dict[str, Any] | None:
 
 
 async def _stream_json_chunks(
-    client: httpx2.AsyncClient,
+    client: _StreamingHttpClient,
     url: str,
     body: bytes,
     headers: dict[str, str],

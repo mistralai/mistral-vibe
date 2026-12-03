@@ -20,7 +20,7 @@ from vibe.core.tools.builtins._shell_permission_analysis import (
     node_text,
     plain_text,
 )
-from vibe.core.utils.bash_parser import bash_parser
+from vibe.core.utils.bash_parser import parse_bash
 
 _RUNNING_TEST = re.compile(r"[$`\[]|-(eq|ne|lt|le|gt|ge|v)\b|\(\(")
 _ESCAPED = re.compile(r"\\(.)", re.DOTALL)
@@ -106,7 +106,7 @@ _CODE_SETTERS = frozenset({
 
 def parsed_line(command: str) -> Node | None:
     source = command.encode("utf-8")
-    root = bash_parser().parse(source).root_node
+    root = parse_bash(source).root_node
     if root.has_error or continues_code_line(source, root):
         return None
     return root

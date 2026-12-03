@@ -192,17 +192,17 @@ class TestSaveUpdates:
     ) -> None:
         config_file = config_dir / "config.toml"
         with config_file.open("wb") as f:
-            tomli_w.dump({"installed_agents": ["lean", "other"]}, f)
+            tomli_w.dump({"disabled_skills": ["review", "other"]}, f)
 
         orch = await make_orchestrator()
-        failures = await orch.set_field("/installed_agents", ["lean"])
+        failures = await orch.set_field("/disabled_skills", ["review"])
 
         assert failures == []
         with config_file.open("rb") as f:
-            assert tomllib.load(f)["installed_agents"] == ["lean"]
+            assert tomllib.load(f)["disabled_skills"] == ["review"]
 
         await orch.reload()
-        assert orch.config.installed_agents == ["lean"]
+        assert orch.config.disabled_skills == ["review"]
 
 
 class TestMouseCaptureConfig:

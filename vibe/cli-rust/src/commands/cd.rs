@@ -23,6 +23,8 @@ pub struct Event {
     session_id: String,
     ticket: u64,
     target: String,
+    /// The session's folder when the move was asked for.
+    from: Option<String>,
     result: Result<Value, RpcError>,
 }
 
@@ -31,12 +33,14 @@ impl Event {
         session_id: String,
         ticket: u64,
         target: String,
+        from: Option<String>,
         result: Result<Value, RpcError>,
     ) -> Self {
         Self {
             session_id,
             ticket,
             target,
+            from,
             result,
         }
     }
@@ -103,6 +107,7 @@ pub fn current(app: &App, session_id: &str, ticket: u64) -> bool {
 
 fn relocate(app: &mut App, client: &Arc<Client>, target: String, session_id: String, ticket: u64) {
     let client = client.clone();
+    let from = app.session.cwd.clone();
     crate::ui_event::spawn(app, async move {
         let params = json!({ "sessionId": session_id, "cwd": target });
         let result = client.request_err(method::SESSION_RELOCATE, params).await;
@@ -110,6 +115,7 @@ fn relocate(app: &mut App, client: &Arc<Client>, target: String, session_id: Str
             session_id,
             ticket,
             target,
+            from,
             result,
         }
     });
@@ -149,7 +155,12 @@ pub fn apply_event(app: &mut App, event: Event) {
         .map(|worktree| worktree.name.clone());
     // The move's row is the relocation checkpoint the server writes into the
     // session's history: the answer's snapshot shows it now, and every reload
-    // shows it again.
+    // shows it again. A live move announces its `/cwd` before it answers: follow
+    // from the folder it left, or the `@` index and `/cd -` stay behind.
+    if app.session.cwd.as_deref() == Some(cwd.as_str()) {
+        app.session.cwd.clone_from(&event.from);
+        app.session.agent_config.cwd.clone_from(&event.from);
+    }
     cwd::follow(app, cwd.clone());
     if let Some(name) = left {
         let text = format!("Leaving worktree {name}; it will be cleaned up if it has no changes.");

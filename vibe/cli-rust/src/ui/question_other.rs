@@ -17,7 +17,7 @@ use crate::selection::fold;
 
 pub const OTHER_MAX_ROWS: usize = 5;
 
-/// The current answer wrapped to `text_width`, its last cell kept for the caret.
+/// The current answer wrapped to `text_width`, its last cell kept free.
 pub(crate) fn field_layout(app: &App, text_width: u16) -> ComposerLayout<'_> {
     let text = other_text(app, app.question_app.current_question_idx);
     ComposerLayout::new(text, "", app.question_app.other_cursor, text_width)

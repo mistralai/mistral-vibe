@@ -26,7 +26,7 @@ use ratatui::Frame;
 use self::banner::banner;
 use self::viewport::{document_height, measure, Hitmaps, Viewport};
 use super::{markdown, scrollbar, theme};
-use crate::app::App;
+use crate::app::{App, Surface};
 use crate::selection::{RegionId, ScrollTarget};
 use crate::utils::scroll::{absorb_growth, scroll_view};
 use crate::utils::transcript_cache::QueueSpacer;
@@ -60,6 +60,13 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         .region
         .as_ref()
         .is_some_and(|region| region.owner == RegionId::Main);
+    // A held drag keeps its rows under the pointer: streamed output must not scroll them away.
+    let dragging = app.selection.drag == Some(Surface::Region(RegionId::Main))
+        && app
+            .selection
+            .region
+            .as_ref()
+            .is_some_and(|selection| selection.scroll_target == ScrollTarget::Transcript);
     let view = &mut app.view;
     // The gutter, scrollbar included, is outside the selectable content.
     view.selection_region.area = content_area;
@@ -69,7 +76,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     // Only the transcript can re-render rows scrolled out of the viewport.
     view.selection_region.document = true;
     view.transcript_cache
-        .ensure_context(content_w, content_w, theme::active_index(), paused, raw);
+        .ensure_context(content_w, theme::active_index(), paused, raw);
     view.transcript_cache
         .ensure_details(details.map(|context| context.running));
     view.selection_chrome.clear();
@@ -91,7 +98,6 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         &mut view.markdown_cache,
         &view.expanded,
         &view.transcript,
-        content_w,
         (paused, raw, details),
         area.height.saturating_sub(banner_rows),
     )
@@ -106,12 +112,14 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         view.selection_scrollbar.clear();
         view.scroll = 0;
         view.scroll_target = 0;
+        // A drag held as the content first overflows keeps the top rows it shows.
+        view.last_total = area.height;
         view.at_top = true;
         let top = area.y as i32;
         view.selection_region.top = top;
         let layout = view
             .transcript_cache
-            .layout(view.transcript.revision(), content_w)
+            .layout(view.transcript.revision())
             .expect("the fitting layout was cached");
         let spacer = layout.queue_spacer(area.height.saturating_sub(total));
         view.queue_spacer = spacer;
@@ -164,7 +172,6 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         &mut view.markdown_cache,
         &view.expanded,
         &view.transcript,
-        content_w,
         (paused, raw, details),
         u16::MAX,
     )
@@ -199,6 +206,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
             &mut view.scroll_target,
             total,
             view.last_total,
+            dragging,
         );
     }
     view.last_total = total;

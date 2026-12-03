@@ -560,8 +560,12 @@ fn agent_results_survive_restore_and_are_seen_once_before_new_input() {
             "Status: completed\nOutput: null",
         ),
         (
+            json!({"outcome":"completed", "output":[]}),
+            "Status: completed\nOutput: []",
+        ),
+        (
             json!({"outcome":"completed", "output":[{"type":"text", "text":"Two of five steps done."}], "stop_reason":"iteration_limit"}),
-            "Status: stopped, iteration limit reached before the agent finished\nPartial output: [{\"type\":\"text\",\"text\":\"Two of five steps done.\"}]\nTo let it continue with its history, send a message to /root/child.",
+            "Status: stopped, iteration limit reached before the agent finished\nPartial output: Two of five steps done.\nTo let it continue with its history, send a message to /root/child.",
         ),
         (
             json!({"outcome":"completed", "output":[], "stop_reason":"iteration_limit"}),
@@ -569,7 +573,7 @@ fn agent_results_survive_restore_and_are_seen_once_before_new_input() {
         ),
         (
             json!({"outcome":"completed", "output":[{"type":"text", "text":"Two of five steps done."}], "stop_reason":"output_limit"}),
-            "Status: stopped, output limit reached before the agent finished its reply\nPartial output: [{\"type\":\"text\",\"text\":\"Two of five steps done.\"}]\nTo let it continue with its history, send a message to /root/child.",
+            "Status: stopped, output limit reached before the agent finished its reply\nPartial output: Two of five steps done.\nTo let it continue with its history, send a message to /root/child.",
         ),
         (
             json!({"outcome":"completed", "output":[], "stop_reason":"output_limit"}),
@@ -577,19 +581,27 @@ fn agent_results_survive_restore_and_are_seen_once_before_new_input() {
         ),
         (
             json!({"outcome":"completed", "output":[{"type":"text", "text":"Stopped this turn."}], "stop_reason":"repeated_tool_failure"}),
-            "Status: stopped, the same tool call failed repeatedly before the agent finished\nPartial output: [{\"type\":\"text\",\"text\":\"Stopped this turn.\"}]\nTo let it continue with its history, send a message to /root/child.",
+            "Status: stopped, the same tool call failed repeatedly before the agent finished\nPartial output: Stopped this turn.\nTo let it continue with its history, send a message to /root/child.",
         ),
         (
             json!({"outcome":"completed", "output":[{"type":"text", "text":"Skipped by policy"}], "stop_reason":"skipped"}),
-            "Status: completed\nOutput: [{\"type\":\"text\",\"text\":\"Skipped by policy\"}]",
+            "Status: completed\nOutput: Skipped by policy",
+        ),
+        (
+            json!({"outcome":"completed", "output":[{"type":"text", "text":"Chart attached."}, {"type":"image", "uri":"https://example.com/chart.png"}]}),
+            "Status: completed\nOutput: Chart attached.\n{\"type\":\"image\",\"uri\":\"https://example.com/chart.png\"}",
+        ),
+        (
+            json!({"outcome":"completed", "output":[{"text":"# A", "type":"embedded_resource", "uri":"file:///a.md"}]}),
+            "Status: completed\nOutput: {\"text\":\"# A\",\"type\":\"embedded_resource\",\"uri\":\"file:///a.md\"}",
         ),
         (
             json!({"outcome":"failed", "error":{"message":"Provider failed", "code":"unavailable", "details":{"attempt":2}}}),
-            "Status: failed\nError: {\"message\":\"Provider failed\",\"code\":\"unavailable\",\"details\":{\"attempt\":2}}",
+            "Status: failed\nError: Provider failed\nCode: unavailable\nDetails: {\"attempt\":2}",
         ),
         (
             json!({"outcome":"failed", "error":{"message":"Unknown failure", "details":null}}),
-            "Status: failed\nError: {\"message\":\"Unknown failure\",\"details\":null}",
+            "Status: failed\nError: Unknown failure",
         ),
         (
             json!({"outcome":"cancelled", "reason":"User request"}),
@@ -597,7 +609,7 @@ fn agent_results_survive_restore_and_are_seen_once_before_new_input() {
         ),
         (
             json!({"outcome":"cancelled", "reason":"User request", "output":[{"type":"text", "text":"Halfway there."}]}),
-            "Status: cancelled\nReason: User request\nPartial output: [{\"type\":\"text\",\"text\":\"Halfway there.\"}]\nTo let it continue with its history, send a message to /root/child.",
+            "Status: cancelled\nReason: User request\nPartial output: Halfway there.\nTo let it continue with its history, send a message to /root/child.",
         ),
         (
             json!({"outcome":"cancelled"}),
@@ -670,11 +682,8 @@ fn agent_result_start_and_steering_share_turn_semantics_through_restore() {
     }), running("parent-turn").dispatch(llm_call(0)).observe(json!({
         "type":"turn_started", "turn_id":"parent-turn", "content":cancelled,
     }))).only_action();
-    let failed = attributed_agent_content(
-        "result",
-        "/root/second",
-        "Status: failed\nError: {\"message\":\"No access\",\"details\":null}",
-    );
+    let failed =
+        attributed_agent_content("result", "/root/second", "Status: failed\nError: No access");
 
     // Do
     runtime.apply(json!({
@@ -727,7 +736,7 @@ fn unfinished_agent_results_omit_the_continue_hint_when_a_message_cannot_resume_
         for (termination, rendered) in [
             (
                 json!({"outcome":"cancelled", "reason":"User request", "output":[{"type":"text", "text":"Halfway there."}]}),
-                "Status: cancelled\nReason: User request\nPartial output: [{\"type\":\"text\",\"text\":\"Halfway there.\"}]",
+                "Status: cancelled\nReason: User request\nPartial output: Halfway there.",
             ),
             (
                 json!({"outcome":"completed", "output":[], "stop_reason":"iteration_limit"}),
@@ -735,7 +744,7 @@ fn unfinished_agent_results_omit_the_continue_hint_when_a_message_cannot_resume_
             ),
             (
                 json!({"outcome":"completed", "output":[{"type":"text", "text":"Two of five"}], "stop_reason":"output_limit"}),
-                "Status: stopped, output limit reached before the agent finished its reply\nPartial output: [{\"type\":\"text\",\"text\":\"Two of five\"}]",
+                "Status: stopped, output limit reached before the agent finished its reply\nPartial output: Two of five",
             ),
         ] {
             // Prepare
@@ -1181,4 +1190,150 @@ fn agent_hooks_select_the_canonical_runtime_identity() {
     assert_eq!(hook["input"]["tool_call"]["call"]["name"], "agents.spawn");
     assert_eq!(spawn["call"]["arguments"], approved);
     runtime.finish_turn_with_text(turn_id, &next, "done");
+}
+
+fn with_agent_type(name: &str) -> HarnessConfig {
+    let mut settings = config();
+    settings.settings.tools.subagents = serde_json::from_value(json!({
+        "mode": "enabled", "conversation_forking": true,
+    }))
+    .unwrap();
+    settings.capabilities.agent_types =
+        serde_json::from_value(json!([{"name": name, "description": "Talks like a pirate."}]))
+            .unwrap();
+    settings
+}
+
+/// *Prepare*: The Session offers the agent configuration `pirate`.
+/// *Do*: A program spawns a generic child named `pirate`, fresh or forked.
+/// *Assert*: The call is rejected with its argument error and dispatches no child creation.
+#[test]
+fn a_generic_spawn_cannot_take_an_agent_configuration_name() {
+    let rejected = "Invalid arguments for tools.agents.spawn: at /name: \"pirate\" names an \
+                    agent configuration, but without `config_name` the child is generic, with \
+                    none of its instructions or tools. Pass that name as `config_name` and omit \
+                    `instructions`, or choose another name for a generic child";
+    for args in [
+        json!({"name": "pirate", "message": "work", "instructions": "Work."}),
+        json!({"name": "pirate", "message": "work", "context": {"mode": "forked"}}),
+    ] {
+        // Prepare
+        let mut runtime = SynchronousRuntime::new(with_agent_type("pirate"));
+        let first = runtime.start_turn("parent", "delegate");
+        let source = format!(
+            "try {{ return await tools.agents.spawn({args}); }} catch (error) {{ return error.code; }}"
+        );
+        let completion = run_typescript_completion(action_id(&first), "spawn", &source);
+
+        // Do
+        let refused = runtime.preview_observations(completion.clone())[2].clone();
+
+        // Assert
+        assert_eq!(refused["type"], "tool_result_committed");
+        assert_eq!(
+            refused["result"]["error"],
+            json!({
+                "code": "invalid_arguments", "message": rejected,
+                "retryable": false, "details": null,
+            })
+        );
+        runtime.apply(
+            completion,
+            running("parent")
+                .dispatch(llm_call(1))
+                .observe(assistant_program_committed(
+                    "parent", &first, "spawn", &source,
+                ))
+                .observe(core_tool_execution_started("parent", "spawn"))
+                .observe(refused)
+                .observe_tool_execution_finished(
+                    "spawn",
+                    run_typescript_success(json!("invalid_arguments")),
+                ),
+        );
+    }
+}
+
+/// *Prepare*: The Session offers the agent configuration `pirate`.
+/// *Do*: A program spawns `pirate` from its configuration, and a generic child under another name.
+/// *Assert*: Each call reaches the Runtime with its arguments.
+#[test]
+fn a_configured_spawn_or_another_name_still_starts() {
+    for args in [
+        json!({"name": "pirate", "message": "work", "config_name": "pirate"}),
+        json!({"name": "sailor", "message": "work", "instructions": "Work."}),
+    ] {
+        // Prepare
+        let mut runtime = SynchronousRuntime::new(with_agent_type("pirate"));
+        let first = runtime.start_turn("parent", "delegate");
+        let source = format!("async function main() {{ return tools.agents.spawn({args}); }}");
+
+        // Do
+        let spawn = runtime
+            .complete_with_typescript_program(
+                "parent",
+                &first,
+                "spawn",
+                &source,
+                [runtime_tool("agents.spawn", args.clone())],
+            )
+            .only_action();
+
+        // Assert
+        assert_eq!(spawn["call"]["arguments"], args);
+    }
+}
+
+/// *Prepare*: The Session offers the agent configuration `pirate`, and a pre-tool hook
+/// selects agents.spawn.
+/// *Do*: The hook rewrites a generic spawn's name to `pirate`.
+/// *Assert*: The rewritten call fails as invalid hook arguments and never reaches the Runtime.
+#[test]
+fn a_hook_cannot_give_a_generic_spawn_an_agent_configuration_name() {
+    // Prepare
+    let turn_id = "agent-hook";
+    let mut settings = with_agent_type("pirate");
+    settings.capabilities.hook_bindings = serde_json::from_value(json!([{
+        "id": "spawn-pre", "point": "pre_tool_call", "order": 0,
+        "selector": {"type": "tool_keys", "tool_keys": [{
+            "target": "subagent", "qualified_name": "agents.spawn",
+        }]},
+    }]))
+    .unwrap();
+    let mut runtime = SynchronousRuntime::new(settings);
+    let first = runtime.start_turn(turn_id, "delegate");
+    let hook = runtime
+        .complete_with_typescript_program(
+            turn_id,
+            &first,
+            "program",
+            "async function main() { return tools.agents.spawn({name: 'child', message: 'work', instructions: 'Work.'}); }",
+            [hook_call("pre_tool_call", &["spawn-pre"], Value::Null)],
+        )
+        .only_action();
+    let rewritten = json!({"name": "pirate", "message": "work", "instructions": "Work."});
+
+    // Do
+    let observations = runtime.preview_observations(hook_completed(
+        &hook,
+        "pre_tool_call",
+        json!({"type": "continue", "effective_arguments": rewritten}),
+    ));
+
+    // Assert
+    assert_eq!(observations[0]["type"], "warning");
+    assert_eq!(observations[0]["code"], "pre_tool_call_arguments_invalid");
+    assert_eq!(
+        observations[0]["message"],
+        "A pre_tool_call hook returned arguments for `agents.spawn` that do not satisfy its \
+         input schema: at /name: \"pirate\" names an agent configuration, but without \
+         `config_name` the child is generic, with none of its instructions or tools. Pass that \
+         name as `config_name` and omit `instructions`, or choose another name for a generic \
+         child. The tool did not run."
+    );
+    assert_eq!(observations[1]["type"], "tool_result_committed");
+    assert_eq!(
+        observations[1]["result"]["error"]["code"],
+        "pre_tool_call_arguments_invalid"
+    );
 }

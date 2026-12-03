@@ -2,12 +2,16 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 import hashlib
-from typing import Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
+
+if TYPE_CHECKING:
+    from vibe.core.platform_auth import PlatformCredentialFactory
 
 from vibe.app_server._skill_toggles import SkillToggles
 from vibe.app_server.config import (
     AudioProviderView,
     ConfigView,
+    MissingApiKeyView,
     ModelConfigView,
     ModelRequirementView,
     ModelSource,
@@ -47,6 +51,9 @@ from vibe.core.config.layers.user import SuppliedUserConfigLayer, UserConfigLaye
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.log_reader import PaginatedLogs
 from vibe.core.skills.models import InstalledSkill, SkillInfo, SkillScope, SkillSource
+from vibe.core.types import Backend
+from vibe.utils.api_keys import resolve_api_key
+from vibe.utils.keyring import keyring_read_failure
 
 
 class Selection(NamedTuple):
@@ -89,6 +96,7 @@ def project_config_view(
     # place of the pixels. Only the Unified one can, so the legacy projection
     # keeps reporting the active model's own vision.
     image_fallback: bool = False,
+    credentials: PlatformCredentialFactory | None = None,
 ) -> ConfigView:
     transcribe_model = config.get_active_transcribe_model()
     tts_model = config.get_active_tts_model()
@@ -101,13 +109,14 @@ def project_config_view(
     # Grouped by source; a model no known layer defines keeps its place, last.
     models = [available[alias] for alias in sources if alias in available]
     models += [model for alias, model in available.items() if alias not in sources]
-    active_facts = _route_facts(config, active_model)
+    active_facts = _route_facts(config, active_model, credentials=credentials)
     return ConfigView(
         active_model=_project_model_config(
             active_model,
             image_fallback=image_fallback,
             source=sources.get(active_model.alias),
             route_facts=active_facts,
+            missing_api_key=_missing_api_key(config, active_model),
         ),
         active_model_pinned=active_model_pinned,
         images_supported=active_model.supports_images or describable,
@@ -128,6 +137,7 @@ def project_config_view(
         autocopy_to_clipboard=config.autocopy_to_clipboard,
         enable_mouse_capture=config.enable_mouse_capture,
         enable_sticky_prompt=config.enable_sticky_prompt,
+        enable_user_hints=config.enable_user_hints,
         collapse_turn_details=config.collapse_turn_details,
         enable_file_autocomplete=config.enable_file_autocomplete,
         file_watcher_for_autocomplete=config.file_watcher_for_autocomplete,
@@ -153,7 +163,8 @@ def project_config_view(
                 source=sources.get(model.alias),
                 route_facts=active_facts
                 if model == active_model
-                else _route_facts(config, model),
+                else _route_facts(config, model, credentials=credentials),
+                missing_api_key=_missing_api_key(config, model),
             )
             for model in models
         ],
@@ -202,11 +213,21 @@ def _model_sources(config: VibeConfigSchema) -> dict[str, ModelSource]:
     return sources
 
 
-def offered_levels(config: VibeConfigSchema, model: ModelConfig) -> list[ThinkingLevel]:
-    return _route_facts(config, model).thinking_levels
+def offered_levels(
+    config: VibeConfigSchema,
+    model: ModelConfig,
+    *,
+    credentials: PlatformCredentialFactory | None = None,
+) -> list[ThinkingLevel]:
+    return _route_facts(config, model, credentials=credentials).thinking_levels
 
 
-def _route_facts(config: VibeConfigSchema, model: ModelConfig) -> _RouteFacts:
+def _route_facts(
+    config: VibeConfigSchema,
+    model: ModelConfig,
+    *,
+    credentials: PlatformCredentialFactory | None = None,
+) -> _RouteFacts:
     """Where ``model`` compacts, unset thresholds included, the thinking level
     it runs, the levels a picker offers, and the warning when its threshold
     was fitted into its window.
@@ -223,12 +244,15 @@ def _route_facts(config: VibeConfigSchema, model: ModelConfig) -> _RouteFacts:
     )
 
     try:
-        facts = compile_agent_route_facts(config.get_provider_for_model(model), model)
+        facts = compile_agent_route_facts(
+            config.get_provider_for_model(model), model, credentials=credentials
+        )
     except (ModelFactsError, ValueError):
+        thinking = model.route_thinking or model.thinking
         levels = list(model.thinking_levels)
-        if model.thinking not in levels:
-            levels.append(model.thinking)
-        return _RouteFacts(model.auto_compact_threshold, model.thinking, levels)
+        if thinking not in levels:
+            levels.append(thinking)
+        return _RouteFacts(model.auto_compact_threshold, thinking, levels)
     return _RouteFacts(
         facts.compaction_threshold,
         facts.thinking,
@@ -243,6 +267,7 @@ def _project_model_config(
     image_fallback: bool,
     source: ModelSource | None,
     route_facts: _RouteFacts,
+    missing_api_key: MissingApiKeyView | None = None,
 ) -> ModelConfigView:
     compaction_threshold, thinking, thinking_levels, _ = route_facts
     image_delivery: Literal["native", "resource_link"] | None = None
@@ -266,7 +291,34 @@ def _project_model_config(
             if model.requires is None
             else ModelRequirementView(kind=model.requires.kind)
         ),
+        missing_api_key=missing_api_key,
     )
+
+
+def _missing_api_key(
+    config: VibeConfigSchema, model: ModelConfig
+) -> MissingApiKeyView | None:
+    try:
+        provider = config.get_provider_for_model(model)
+    except ValueError:
+        return None
+    # A typed key would not fix a provider whose calls send something else:
+    # the Mistral connection's credential (a sign-in or the onboarding key), a
+    # Google token Vertex mints, or a credential command's output.
+    if (
+        provider.backend == Backend.MISTRAL
+        or provider.uses_vertex
+        or provider.uses_credential_command
+    ):
+        return None
+    env_var = provider.api_key_env_var
+    if not env_var or resolve_api_key(env_var) is not None:
+        return None
+    # A keyring that failed to answer may hold the key: the turn error asks to
+    # unlock it, and a prompt would only store a second copy.
+    if keyring_read_failure(env_var) is not None:
+        return None
+    return MissingApiKeyView(provider=provider.name, env_var=env_var)
 
 
 def _project_transcribe_model(

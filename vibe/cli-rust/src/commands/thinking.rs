@@ -1,4 +1,4 @@
-//! `/thinking [level]`: no level opens the picker, a level the model offers is saved at once.
+//! `/thinking [level]` and its `/effort` alias: no level opens the picker, an offered level is saved at once.
 
 use std::sync::Arc;
 

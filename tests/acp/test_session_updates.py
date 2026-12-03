@@ -4,7 +4,6 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TypedDict
 
-from acp.helpers import ToolCallContentVariant
 from acp.schema import (
     AgentMessageChunk,
     AgentPlanUpdate,
@@ -19,6 +18,7 @@ from acp.schema import (
 )
 import pytest
 
+from vibe.acp._schema import ToolCallContentVariant
 from vibe.acp.session_updates import (
     _TOOL_KINDS,
     replay_history_entry,

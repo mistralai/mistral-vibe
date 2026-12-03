@@ -47,8 +47,8 @@ class CompletionFn(Protocol):
     The leading parameters are positional-only so any callable matching the
     adapters' shape satisfies the protocol, whatever it names its arguments.
     ``metadata`` is the Host's request metadata for the call, or ``None`` when
-    the Host provides no source. The generic adapters accept and drop it: their
-    provider APIs have no request-metadata channel.
+    the Host provides no source. Generic adapters send only session lineage in
+    headers; other metadata needs a provider-specific request field.
     """
 
     async def __call__(
@@ -114,8 +114,9 @@ async def execute_utility_completion(
     """Run one completion on ``config``'s provider; raise ``UtilityCompletionError``.
 
     ``config.retry_max_elapsed_time_s`` bounds the retries and
-    ``config.max_tokens`` caps the reply. ``metadata`` reaches only providers
-    with a request-metadata field. ``complete`` replaces the provider adapter
+    ``config.max_tokens`` caps the reply. Generic providers receive session
+    lineage in HTTP headers; other metadata needs a provider request field.
+    ``complete`` replaces the provider adapter
     ``config.backend`` selects.
     """
     try:

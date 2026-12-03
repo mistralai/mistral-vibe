@@ -12,7 +12,7 @@ from vibe.core.telemetry.build_metadata import build_request_metadata
 from vibe.core.telemetry.types import LaunchContext
 from vibe.core.types import LLMMessage, Role
 from vibe.observability.logging import logger
-from vibe.utils.api_keys import resolve_api_key
+from vibe.utils.api_keys import has_resolved_credential
 
 if TYPE_CHECKING:
     from mistralai_vibe_local_harness.vibe import ProviderCredentialProvider
@@ -34,6 +34,7 @@ class NarrationContext:
     user_plan: str | None
     # The session's credential for a provider by name; None reads the API key.
     credentials: Callable[[str], ProviderCredentialProvider] | None = None
+    http_transport_pool: object | None = None
 
 
 class NarrationService:
@@ -59,7 +60,7 @@ class NarrationService:
         if (
             credentials is None
             and provider.api_key_env_var
-            and not resolve_api_key(provider.api_key_env_var)
+            and not has_resolved_credential(provider.api_key_env_var)
         ):
             return None
 
@@ -88,7 +89,9 @@ class NarrationService:
                 temperature=0.0,
                 max_tokens=512,
                 metadata=metadata,
-                transport=CompletionTransport.from_config(config),
+                transport=CompletionTransport.from_config(
+                    config, http_transport_pool=context.http_transport_pool
+                ),
                 credentials=credentials,
             )
         except Exception as exc:

@@ -224,6 +224,7 @@ def _clean_proxy_and_oidc_env(monkeypatch: pytest.MonkeyPatch) -> None:
         if name.startswith("VIBE_CLI_OIDC_"):
             monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setenv("VIBE_CLI_OIDC_FLOW", "browser")
     monkeypatch.delenv("SSL_CERT_FILE", raising=False)
     monkeypatch.delenv("SSL_CERT_DIR", raising=False)
 

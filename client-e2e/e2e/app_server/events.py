@@ -1287,6 +1287,8 @@ def _tool_approval_entry(
     required_permissions: list[dict[str, Any]],
     callback_id: str,
     session_id: str,
+    choices: list[str] | None = None,
+    grant_scopes: dict[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     return _entry(
         "callback",
@@ -1313,13 +1315,15 @@ def _tool_approval_entry(
                 "input": tool_input,
             },
             "requiredPermissions": required_permissions,
-            "choices": [
+            "choices": choices
+            or [
                 "approve",
                 "approve_for_session",
                 "approve_permanently",
                 "deny",
                 "cancel_turn",
             ],
+            "grantScopes": grant_scopes or {},
             "relatedEntryId": None,
         },
         state={"status": "open"},
@@ -1368,6 +1372,25 @@ def tool_approval_answered(
     )
 
 
+def tool_approval_expired(
+    *,
+    callback_id: str = "callback-tool-approval",
+    reason: str = "Tool approval timed out after 5m: the user did not respond in time.",
+) -> AppServerEvent:
+    """Move the approval history entry to `expired`, as the server does on timeout."""
+    return _updated(
+        callback_id,
+        [
+            {
+                "op": "replace",
+                "path": "/state",
+                "value": {"status": "expired", "reason": reason},
+            },
+            {"op": "replace", "path": "/generationStatus", "value": "completed"},
+        ],
+    )
+
+
 def tool_approval(
     tool_name: str,
     effect_kind: str,
@@ -1377,6 +1400,8 @@ def tool_approval(
     callback_id: str = "callback-tool-approval",
     request_id: int = 9001,
     session_id: str = SESSION_ID,
+    choices: list[str] | None = None,
+    grant_scopes: dict[str, list[dict[str, Any]]] | None = None,
 ) -> AppServerEvent:
     """Build the server-to-client `callback/call` for a tool approval."""
     entry = _tool_approval_entry(
@@ -1386,6 +1411,8 @@ def tool_approval(
         required_permissions or [],
         callback_id,
         session_id,
+        choices,
+        grant_scopes,
     )
     event = _event("callback/call", {"callback": entry})
     event["id"] = request_id

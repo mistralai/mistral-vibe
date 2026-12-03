@@ -26,6 +26,8 @@ class ExperimentName(StrEnum):
     MODEL_CATALOG_FILTER = "vibe_cli_model_catalog_filter"
     STORAGE_USAGE = "vibe_storage_usage"
     BASH_DESCRIPTIONS = "vibe_cli_bash_descriptions"
+    PR_AUTO_FIX = "vibe_pr_auto_fix"
+    TARGET_RUNTIME = "vibe_cli_target_runtime_migration"
 
 
 DEFAULT_VARIANTS: Final[dict[ExperimentName, object]] = {
@@ -40,6 +42,8 @@ DEFAULT_VARIANTS: Final[dict[ExperimentName, object]] = {
     ExperimentName.MODEL_CATALOG_FILTER: {},
     ExperimentName.STORAGE_USAGE: False,
     ExperimentName.BASH_DESCRIPTIONS: False,
+    ExperimentName.PR_AUTO_FIX: False,
+    ExperimentName.TARGET_RUNTIME: False,
 }
 
 assert all(name in DEFAULT_VARIANTS for name in ExperimentName), (
@@ -67,6 +71,10 @@ EXPERIMENT_SURFACES: Final[dict[ExperimentName, frozenset[ExperimentSurface]]] =
     ExperimentName.STORAGE_USAGE: frozenset(ExperimentSurface),
     # Only the Unified Harness Core offers the bash `description`.
     ExperimentName.BASH_DESCRIPTIONS: frozenset({ExperimentSurface.UNIFIED}),
+    # Auto-fix runs in the Unified app server's Desktop sessions only.
+    ExperimentName.PR_AUTO_FIX: frozenset({ExperimentSurface.UNIFIED}),
+    # Only the Unified backend's app server chooses a Session's runtime.
+    ExperimentName.TARGET_RUNTIME: frozenset({ExperimentSurface.UNIFIED}),
 }
 
 assert all(name in EXPERIMENT_SURFACES for name in ExperimentName), (

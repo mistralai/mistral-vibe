@@ -13,14 +13,17 @@ use crate::app::{App, ModelOption, Severity};
 use crate::config_write::Scope;
 use crate::event_handler;
 use crate::option_list::Click;
+use crate::provider_key::Then;
 use crate::search_field::{self, Press};
 use crate::selection::RegionId;
 use crate::server::Client;
-use crate::thinking_picker::{self, ModelPick, THINKING_LEVELS};
+use crate::thinking_picker::{self, ModelPick};
 use crate::utils::fuzzy;
 
 mod catalog_check;
+mod snapshot;
 pub use catalog_check::CHECKING_LABEL;
+pub use snapshot::apply_runtime;
 
 /// Alias persisted for the Default (unpinned) row.
 pub const UNPINNED_ACTIVE_MODEL: &str = "";
@@ -29,6 +32,8 @@ pub const UNPINNED_ACTIVE_MODEL: &str = "";
 pub const DEFAULT_LABEL: &str = "Default";
 /// Row shown when the filter matches nothing.
 pub const NO_MATCHES_LABEL: &str = "No matching models";
+/// Heading of the models whose provider key is missing, listed last.
+pub const NEEDS_API_KEY_LABEL: &str = "Add an API key to use";
 
 /// One visible row of the picker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,11 +44,15 @@ pub enum Row {
     Model(usize),
     /// The filter matched nothing; cannot take the highlight.
     Note,
+    /// The blank line above `NeedsApiKey`; cannot take the highlight.
+    Gap,
+    /// Heads the models whose provider key is missing; cannot take the highlight.
+    NeedsApiKey,
 }
 
 impl Row {
     pub fn selectable(&self) -> bool {
-        !matches!(self, Self::Note)
+        !matches!(self, Self::Note | Self::Gap | Self::NeedsApiKey)
     }
 }
 
@@ -68,20 +77,28 @@ pub fn apply_event(app: &mut App, event: Event) {
     }
 }
 
-/// Hand the highlighted model to the thinking picker, opened at once on its
-/// levels; nothing is written until that picker commits or is dismissed. A
-/// model that cannot be resolved has no levels to offer and is written alone.
+/// Pick the highlighted model, asking first for its missing provider key over the open picker.
 pub fn select(app: &mut App, client: &Arc<Client>, scope: Scope) {
     let Some(alias) = selected_alias(app) else {
         return;
     };
+    let then = Then::Pick {
+        scope,
+        alias: alias.clone(),
+    };
+    if !crate::provider_key::ask(app, &target_of(app, &alias), then) {
+        pick(app, client, scope, alias);
+    }
+}
+
+/// Hand `alias`'s model to the thinking picker, opened at once on its
+/// levels; nothing is written until that picker commits or is dismissed. A
+/// model that cannot be resolved has no levels to offer and is written alone.
+pub fn pick(app: &mut App, client: &Arc<Client>, scope: Scope, alias: String) {
     let searched = !app.model_picker.search.query.trim().is_empty();
     app.model_picker.open = false;
     app.model_picker.search = search_field::Search::default();
-    let target = match alias.as_str() {
-        UNPINNED_ACTIVE_MODEL => app.model_picker.default_alias.clone(),
-        _ => alias.clone(),
-    };
+    let target = target_of(app, &alias);
     let option = app.model_picker.models.iter().find(|m| m.alias == target);
     let Some((thinking, levels)) = option.map(|m| (m.thinking.clone(), m.thinking_levels.clone()))
     else {
@@ -101,6 +118,14 @@ pub fn select(app: &mut App, client: &Arc<Client>, scope: Scope) {
         searched,
     };
     thinking_picker::open_for_model(app, pick, thinking, levels);
+}
+
+/// The model an alias runs: the default model for the Default row.
+fn target_of(app: &App, alias: &str) -> String {
+    match alias {
+        UNPINNED_ACTIVE_MODEL => app.model_picker.default_alias.clone(),
+        _ => alias.to_owned(),
+    }
 }
 
 /// Open the picker highlighted on the current choice, and check the catalog
@@ -140,8 +165,27 @@ fn model_index(app: &App) -> Option<usize> {
 
 /// The visible rows: with an empty query the Default row then every model in
 /// config order; with a query the matches, best fuzzy score first, or a single
-/// note row when nothing matches.
+/// note row when nothing matches. Either way the models whose provider key is
+/// missing come last, under their own heading.
 pub fn rows(app: &App) -> Vec<Row> {
+    let (mut ready, needing_key): (Vec<Row>, Vec<Row>) = ranked_rows(app)
+        .into_iter()
+        .partition(|row| !needs_api_key(app, *row));
+    if !needing_key.is_empty() {
+        if !ready.is_empty() {
+            ready.push(Row::Gap);
+        }
+        ready.push(Row::NeedsApiKey);
+        ready.extend(needing_key);
+    }
+    ready
+}
+
+fn needs_api_key(app: &App, row: Row) -> bool {
+    matches!(row, Row::Model(i) if app.model_picker.models[i].missing_api_key.is_some())
+}
+
+fn ranked_rows(app: &App) -> Vec<Row> {
     let query = app.model_picker.search.query.trim();
     if query.is_empty() {
         let mut rows = vec![Row::Default];
@@ -192,7 +236,7 @@ pub fn selected_alias(app: &App) -> Option<String> {
     match rows(app).get(app.model_picker.list.selected())? {
         Row::Model(i) => Some(app.model_picker.models[*i].alias.clone()),
         Row::Default => Some(UNPINNED_ACTIVE_MODEL.to_owned()),
-        Row::Note => None,
+        Row::Note | Row::Gap | Row::NeedsApiKey => None,
     }
 }
 
@@ -204,8 +248,7 @@ pub fn cancel(app: &mut App) {
 
 /// Route a key through the search field; false when the list handles it.
 pub fn handle_search_key(app: &mut App, key: &KeyEvent) -> bool {
-    search_field::handle_key(&mut app.model_picker.search, key)
-        .handled(|| app.model_picker.list.reset())
+    search_field::handle_key(&mut app.model_picker.search, key).handled(|| highlight_first_row(app))
 }
 
 /// Paste into the search field; ignored when it is not focused.
@@ -213,7 +256,16 @@ pub fn paste_search(app: &mut App, text: &str) {
     if !search_field::paste(&mut app.model_picker.search, text) {
         return;
     }
+    highlight_first_row(app);
+}
+
+/// A changed filter highlights its first selectable row: when it matches only
+/// models missing their key, the first row is their heading.
+fn highlight_first_row(app: &mut App) {
     app.model_picker.list.reset();
+    if let Some(first) = rows(app).iter().position(Row::selectable) {
+        app.model_picker.list.select(first);
+    }
 }
 
 /// A click on the search row focuses the field.
@@ -237,62 +289,4 @@ pub fn mouse(app: &mut App, event: MouseEvent, client: &Arc<Client>) {
     if matches!(click, Some(Click::Confirm(_))) {
         select(app, client, Scope::Saved);
     }
-}
-
-/// Refresh the model snapshot from a `runtime/read`/`runtime/updated` value
-/// (shape `{runtime: {config: {...}}}`), so the picker reflects live config.
-pub fn apply_runtime(app: &mut App, response: &Value) {
-    let Some(config) = crate::server::RuntimeSnapshot::config(response) else {
-        return;
-    };
-    let highlighted = app.model_picker.open.then(|| selected_alias(app)).flatten();
-    app.model_picker.has_locked_models = config.models.iter().any(|m| m.requires.is_some());
-    let models: Vec<ModelOption> = config.models.into_iter().filter_map(model_option).collect();
-    let alias = config.default_model_alias;
-    app.model_picker.default_display_name = models
-        .iter()
-        .find(|model| model.alias == alias)
-        .map_or_else(|| alias.clone(), |model| model.display_name.clone());
-    app.model_picker.models = models;
-    app.model_picker.current_model = config.active_model.map(|m| m.alias).unwrap_or_default();
-    app.model_picker.is_pinned = config.active_model_pinned;
-    app.model_picker.default_alias = alias;
-    if app.model_picker.open {
-        keep_highlight(app, highlighted.as_deref());
-    }
-}
-
-/// After the list changed under the open picker, highlight the row that was highlighted, or the nearest one.
-fn keep_highlight(app: &mut App, alias: Option<&str>) {
-    let rows = rows(app);
-    let index = rows.iter().position(|row| match row {
-        Row::Default => alias == Some(UNPINNED_ACTIVE_MODEL),
-        Row::Model(i) => alias == Some(app.model_picker.models[*i].alias.as_str()),
-        Row::Note => false,
-    });
-    let selected = app.model_picker.list.selected();
-    match index {
-        Some(index) => app.model_picker.list.highlight(index),
-        None if selected >= rows.len() => {
-            app.model_picker.list.select(rows.len().saturating_sub(1))
-        }
-        None => {}
-    }
-}
-
-fn model_option(model: crate::server::ModelView) -> Option<ModelOption> {
-    if model.alias.is_empty() || model.requires.is_some() {
-        return None;
-    }
-    // Older servers omit the per-model set; fall back to the canonical five (ADR 0014).
-    let thinking_levels = match model.thinking_levels.is_empty() {
-        true => THINKING_LEVELS.iter().map(|it| it.to_string()).collect(),
-        false => model.thinking_levels,
-    };
-    Some(ModelOption {
-        display_name: model.display_name.unwrap_or_else(|| model.alias.clone()),
-        alias: model.alias,
-        thinking: model.thinking.unwrap_or_default(),
-        thinking_levels,
-    })
 }

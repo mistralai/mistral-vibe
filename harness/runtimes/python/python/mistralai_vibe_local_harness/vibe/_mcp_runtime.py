@@ -309,6 +309,7 @@ class MCPRuntime:
         transport_factory: MCPTransportFactory | None = None,
         stdio_pool: MCPStdioPool | None = None,
         sampling_completion: MCPSamplingCompletion | None = None,
+        principal_scope: str = "",
         event_sink: MCPRuntimeEventSink | None = None,
         claimed_groups: frozenset[str] = frozenset(),
         discovery_concurrency: int = 4,
@@ -326,6 +327,7 @@ class MCPRuntime:
         self._owned_pool: MCPStdioPool | None = None
         self._lease: MCPStdioPoolLease | None = None
         self._sampling_completion = sampling_completion
+        self._principal_scope = principal_scope
         self._event_sink = event_sink
         self._claimed_groups = claimed_groups
         self._discovery_concurrency = discovery_concurrency
@@ -1408,7 +1410,10 @@ class MCPRuntime:
                     sampling_completion=self._sampling_completion,
                 )
                 self._owned_pool = pool
-            self._lease = pool.lease()
+            self._lease = pool.lease(
+                sampling_completion=self._sampling_completion,
+                principal_scope=self._principal_scope,
+            )
         return self._lease
 
     def _sampling_callback(

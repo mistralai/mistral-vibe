@@ -18,6 +18,10 @@ pub struct ProviderChoice {
     /// The active provider's, as the seed computed it: re-applied when the
     /// user backs out of a Mistral choice.
     pub active_shell_key_override: Option<String>,
+    /// Each provider's `sign_in_urls_derived`, so the moved snapshot still
+    /// resolves the tenant for URLs the config does not hold.
+    pub mistral_sign_in_urls_derived: bool,
+    pub active_sign_in_urls_derived: bool,
 }
 
 /// The choice the server's status allows, when the round offers one.
@@ -32,6 +36,8 @@ pub(super) fn from_status(state: &OnboardingState, status: &SetupStatus) -> Opti
             status.active_credential_source.as_deref(),
             &status.provider,
         ),
+        mistral_sign_in_urls_derived: status.mistral_sign_in_urls_derived,
+        active_sign_in_urls_derived: status.sign_in_urls_derived,
         mistral,
         active: status.provider.clone(),
     })
@@ -58,6 +64,11 @@ pub fn choose(state: &mut OnboardingState, mistral: bool) {
         choice.mistral_shell_key_override.clone()
     } else {
         choice.active_shell_key_override.clone()
+    };
+    state.config.sign_in_urls_derived = if mistral {
+        choice.mistral_sign_in_urls_derived
+    } else {
+        choice.active_sign_in_urls_derived
     };
     state.context = state.config.clone();
 }

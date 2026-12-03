@@ -2,6 +2,7 @@
 
     run <variant>                     one scenario run; prints its metrics
     compare <variant-a> <variant-b>   interleaved runs of both; prints a before/after table
+    shared run|compare ...            shared-resources benchmark across sessions and runtimes
     store <variant>                   generate (or reuse) the synthetic store for a variant
     smoke [<variant>]                 a short run that checks the tool end to end (CI)
     progress add|render               keep a PROGRESS.md table of builds over time
@@ -30,6 +31,7 @@ from scripts.perf import (
     progress,
     project,
     report,
+    shared,
     store_gen,
 )
 from scripts.perf.launch import DEFAULT_PYTHON, Launcher, Variant, checkout, repo_root
@@ -443,6 +445,116 @@ def cmd_progress(args: argparse.Namespace) -> None:
     print(progress.render(args.dir, baseline=args.baseline))
 
 
+def _shared_spec(args: argparse.Namespace) -> shared.SharedSpec:
+    return shared.SharedSpec(
+        scenarios=shared.parse_scenarios(args.scenarios),
+        counts=shared.parse_counts(args.counts),
+        mcp_counts=shared.parse_counts(args.mcp_counts),
+        turns=args.turns,
+        mcp_servers=args.mcp_servers,
+        traced=args.traced,
+    )
+
+
+async def cmd_shared(bench: Bench, args: argparse.Namespace) -> None:
+    spec = _shared_spec(args)
+    if args.shared_command == "run":
+        variant = Variant.parse(args.variant)
+        launcher = bench.launcher(variant)
+        with machine.bench_lock(f"shared-{variant.label}", args.lock):
+            result = await shared.run_variant(launcher, spec)
+        md = shared.render_run_markdown(result)
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(json.dumps(result, indent=2) + "\n")
+        if args.summary:
+            args.summary.parent.mkdir(parents=True, exist_ok=True)
+            args.summary.write_text(md)
+        print(md)
+        return
+
+    a, b = Variant.parse(args.a), Variant.parse(args.b)
+    launcher_a, launcher_b = bench.launcher(a), bench.launcher(b)
+    with machine.bench_lock(f"shared-cmp-{a.label}-{b.label}", args.lock):
+        result_a = await shared.run_variant(launcher_a, spec)
+        result_b = await shared.run_variant(launcher_b, spec)
+    if result_a["variant"] == result_b["variant"]:
+        result_a = {
+            **result_a,
+            "variant": f"{result_a['variant']} {str(result_a.get('sha', ''))[:8]} (A)",
+        }
+        result_b = {
+            **result_b,
+            "variant": f"{result_b['variant']} {str(result_b.get('sha', ''))[:8]} (B)",
+        }
+    md = shared.render_compare_markdown(result_a, result_b)
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps({"a": result_a, "b": result_b}, indent=2) + "\n")
+    if args.summary:
+        args.summary.parent.mkdir(parents=True, exist_ok=True)
+        args.summary.write_text(md)
+    print(md)
+
+
+def _add_shared_common(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--scenarios",
+        default=None,
+        help="comma list from empty,history,stdio_mcp (default: all applicable)",
+    )
+    p.add_argument(
+        "--counts",
+        default=",".join(str(n) for n in shared.DEFAULT_COUNTS),
+        help="session counts for empty and history (default: 1,10,20)",
+    )
+    p.add_argument(
+        "--mcp-counts",
+        default=",".join(str(n) for n in shared.DEFAULT_MCP_COUNTS),
+        help="session counts for stdio_mcp (default: 1,10)",
+    )
+    p.add_argument(
+        "--turns",
+        type=int,
+        default=shared.DEFAULT_TURNS,
+        help="turns per session in history scenario (default: 200)",
+    )
+    p.add_argument(
+        "--mcp-servers",
+        type=int,
+        default=shared.DEFAULT_MCP_SERVERS,
+        help="fake stdio MCP servers in stdio_mcp scenario (default: 3)",
+    )
+    p.add_argument(
+        "--traced",
+        action="store_true",
+        help="enable tracemalloc after 0_sessions to capture top retainers",
+    )
+    p.add_argument("--out", type=Path, default=None, help="write JSON report here")
+    p.add_argument(
+        "--summary", type=Path, default=None, help="write Markdown summary here"
+    )
+    p.add_argument(
+        "--root", type=Path, default=DEFAULT_ROOT, help="cache for checkouts"
+    )
+    p.add_argument(
+        "--python",
+        default=DEFAULT_PYTHON,
+        help="interpreter command of a checkout; {vibe} and {tree} are substituted",
+    )
+    p.add_argument(
+        "--pythonpath",
+        default="",
+        help="extra PYTHONPATH for the server; {vibe} and {tree} are substituted",
+    )
+    p.add_argument(
+        "--lock",
+        type=Path,
+        default=machine.DEFAULT_LOCK,
+        help="bench lock shared by every bench on this machine",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="perf",
@@ -468,6 +580,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="runs per variant and placement, interleaved",
     )
     add_common(p_cmp)
+    p_shared = sub.add_parser("shared")
+    shared_sub = p_shared.add_subparsers(dest="shared_command", required=True)
+    p_srun = shared_sub.add_parser("run")
+    p_srun.add_argument("variant")
+    _add_shared_common(p_srun)
+    p_scmp = shared_sub.add_parser("compare")
+    p_scmp.add_argument("a")
+    p_scmp.add_argument("b")
+    _add_shared_common(p_scmp)
     p_store = sub.add_parser("store")
     p_store.add_argument("variant")
     add_common(p_store)
@@ -489,28 +610,31 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
-    apply_profile(args)
-    if getattr(args, "quiet", None) and not args.after:
-        parser.error(
-            "--quiet runs after the restart: give --after too (or use --profile long)"
-        )
-    if (
-        hasattr(args, "busy")
-        and args.busy - args.busy_skip - metrics.BUSY_TAIL_S < metrics.MIN_BUSY_WINDOW_S
-    ):
-        parser.error(
-            f"--busy {args.busy:g} leaves under {metrics.MIN_BUSY_WINDOW_S:g} s of measured busy phase "
-            f"after the {args.busy_skip:g} s warm-up (--busy-skip)"
-        )
     if args.command == "progress":
         cmd_progress(args)
         return
+    if args.command != "shared":
+        apply_profile(args)
+        if getattr(args, "quiet", None) and not args.after:
+            parser.error(
+                "--quiet runs after the restart: give --after too (or use --profile long)"
+            )
+        if (
+            hasattr(args, "busy")
+            and args.busy - args.busy_skip - metrics.BUSY_TAIL_S
+            < metrics.MIN_BUSY_WINDOW_S
+        ):
+            parser.error(
+                f"--busy {args.busy:g} leaves under {metrics.MIN_BUSY_WINDOW_S:g} s of measured busy phase "
+                f"after the {args.busy_skip:g} s warm-up (--busy-skip)"
+            )
     awake = machine.stay_awake()
     try:
         bench = Bench(args)
         handler = {
             "run": cmd_run,
             "compare": cmd_compare,
+            "shared": cmd_shared,
             "store": cmd_store,
             "smoke": cmd_smoke,
         }[args.command]

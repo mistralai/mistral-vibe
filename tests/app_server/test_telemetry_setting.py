@@ -49,13 +49,10 @@ class _RecordingHost:
     def __init__(self) -> None:
         self.reloads = 0
 
-    async def archive_open(self, params: Any) -> None:
-        return None
-
-    async def update_seen_state_open(self, session_id: str, transform: Any) -> bool:
-        return False
-
     async def reload_config_files(self) -> None:
+        self.reloads += 1
+
+    async def config_rules_revoked(self, rules: Any) -> None:
         self.reloads += 1
 
 
@@ -71,6 +68,7 @@ def _handler(
         worktrees=services.worktrees,
         experiments=services.experiments,
         model_catalog=services.model_catalog,
+        session_configs=services.session_configs,
         open_sessions=open_sessions,
         config_changes=config_changes,
     )
@@ -209,6 +207,7 @@ async def test_a_project_config_does_not_change_the_user_setting(
         worktrees=process_services.worktrees,
         experiments=process_services.experiments,
         model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
     )
 
     assert await _read(handler) == TelemetrySettingView(

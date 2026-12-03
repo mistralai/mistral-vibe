@@ -1,8 +1,9 @@
 """The Session API transport to a target runtime Session.
 
 Requests and replies cross as JSON between the local and target copies of the
-Session API models. The transport also tracks the active Turn and the latest
-queued Turn's details (``vibe.turn_details``), and gives the Session's
+Session API models. The transport also tracks the root's active Turn, the Turns
+its subagents run, and the latest queued Turn's details
+(``vibe.turn_details``), and gives the Session's
 background processes as ``vibe.background_processes_updated``, where the
 app server reads them. A new Session starts only on its first command; until
 then reads are answered locally and the stream waits. Its bookmark is ``""``
@@ -21,8 +22,9 @@ same however long the Session is.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import aclosing
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import aclosing, asynccontextmanager
+import logging
 from typing import Any, cast
 from uuid import uuid4
 
@@ -31,6 +33,7 @@ from mistralai.vibe.harness.app_server.session.local import LocalManagerAttachme
 from mistralai.vibe.harness.app_server.session.models import events as target_events
 from mistralai.vibe.harness.app_server.session.transport import (
     SessionBackgroundProcessError,
+    SessionTurnActiveError,
 )
 from pydantic import TypeAdapter
 
@@ -79,6 +82,8 @@ from mistralai_vibe_local_harness.vibe._session_api_extensions import (
 )
 from vibe.app_server._time import iso_from_time_ms, now_ms
 
+logger = logging.getLogger(__name__)
+
 _STREAM_ITEM: TypeAdapter[TransportStreamItem] = TypeAdapter(TransportStreamItem)
 _SMALLEST_PAGE = PageRequest(limit=1)
 
@@ -95,22 +100,42 @@ class TargetSessionApiTransport:
         session_id: str,
         *,
         start: StartSession | None,
+        running_turn_id: str | None = None,
     ) -> None:
-        """``start`` is set for a new Session; a reopened one is already started."""
+        """``start`` is set for a new Session; a reopened one is already started.
+
+        ``running_turn_id`` is a Turn the reopened Session still runs, which a
+        model write waits for (``idle_admission``).
+        """
         self._attachment = attachment
         self._session_id = session_id
         self._start = start
         self._start_lock = asyncio.Lock()
+        # Held by a Turn start until it records its Turn, and by a write that
+        # must not land during one (``idle_admission``).
+        self._admission = asyncio.Lock()
         self._started = asyncio.Event()
         self._start_event_id = ""
         self._created_at = now_ms()
         if start is None:
             self._started.set()
-        self.active_turn_id: str | None = None
+        self.active_turn_id: str | None = running_turn_id
+        # Counts the Turn starts recorded, so a read sent before one does not
+        # overwrite it with its older snapshot.
+        self._turn_starts = 0
         # Whether a Turn ever started while this transport was open.
         self.turned = False
         # A replayed batch must not revive a Turn that already ended.
         self._ended_turns: set[str] = set()
+        # The Turn each subagent runs, from its reads and events, and how many
+        # streams of each subagent are followed: only a followed subagent's
+        # Turn counts, as only its stream tells when that Turn ends.
+        self._subagent_turns: dict[str, str] = {}
+        self._subagent_streams: dict[str, int] = {}
+        # Counts each subagent's Turn starts its streams brought, so a read
+        # sent before one does not undo it, as ``_turn_starts`` does for the
+        # root. Never reset: a read may span a stream's end and the next.
+        self._subagent_turn_starts: dict[str, int] = {}
         # Entry IDs (also queue item IDs) of queued prompts not yet started.
         self._queued_entries: set[str] = set()
         self._turn_details: dict[str, JsonValue] | None = None
@@ -118,16 +143,48 @@ class TargetSessionApiTransport:
         # its model calls answer. Recorded when the start or steer is sent, so
         # the Turn's first model call has it before its start event arrives.
         self.message_id: str | None = None
+        self._closed = False
+        self._stream_tasks: dict[object, asyncio.Task[object] | None] = {}
+        self._stream_exited = asyncio.Event()
 
     @property
     def session_id(self) -> str:
         return self._session_id
 
+    @property
+    def started(self) -> bool:
+        """Whether the Session exists in the target runtime."""
+        return self._started.is_set()
+
+    @property
+    def subagent_turns_run(self) -> bool:
+        """Whether a followed subagent runs a Turn."""
+        return any(child in self._subagent_streams for child in self._subagent_turns)
+
+    def _take_execution_metadata(
+        self, session_id: str, entry_id: str
+    ) -> tuple[str | None, int | None, int | None] | None:
+        logger.debug("Target execution facts are not consumed by local child telemetry")
+        return None
+
     async def open(self) -> None:
         """Nothing to open: the manager serves the Session on its first request."""
 
     async def close(self) -> None:
+        self._closed = True
+        self._started.set()
         await self._attachment.close()
+        current = asyncio.current_task()
+        while True:
+            pending = [
+                task
+                for task in self._stream_tasks.values()
+                if task is not None and task is not current and not task.done()
+            ]
+            if not pending:
+                return
+            self._stream_exited.clear()
+            await self._stream_exited.wait()
 
     async def start_queued_turn(
         self, params: TurnStartParams, *, entry_id: str
@@ -146,7 +203,30 @@ class TargetSessionApiTransport:
             self._queued_entries.discard(entry_id)
         self._record_queued_turn(started.turn.id, entry_id)
 
+    @asynccontextmanager
+    async def idle_admission(self) -> AsyncIterator[None]:
+        """Hold off Turn starts while the caller writes; refused during a Turn.
+
+        The target accepts a configuration write while a Turn runs, which would
+        switch its later model calls: raises ``SessionTurnActiveError`` instead,
+        so a pick waits for the next Turn, as on local Sessions.
+        """
+        async with self._admission:
+            if (turn_id := self.active_turn_id) is not None:
+                raise SessionTurnActiveError(
+                    "The Session runs a Turn", active_turn_id=turn_id
+                )
+            yield
+
     async def request[ResultT: SessionModel](
+        self, method: str, params: SessionModel, result_type: type[ResultT]
+    ) -> ResultT:
+        if method == "app_server/session/turn/start":
+            async with self._admission:
+                return await self._request(method, params, result_type)
+        return await self._request(method, params, result_type)
+
+    async def _request[ResultT: SessionModel](
         self, method: str, params: SessionModel, result_type: type[ResultT]
     ) -> ResultT:
         if not self._started.is_set():
@@ -168,6 +248,12 @@ class TargetSessionApiTransport:
                 params = params.model_copy(update={"message_entry_id": str(uuid4())})
             named = self.message_id = params.message_entry_id
         wire = _paged(params).model_dump(mode="json", by_alias=True)
+        turn_starts = self._turn_starts
+        subagent_turn_starts = (
+            self._subagent_turn_starts.get(params.session_id)
+            if isinstance(params, SessionReadParams)
+            else None
+        )
         try:
             reply = await self._send(method, wire, type(params), result_type)
         except Exception:
@@ -178,13 +264,18 @@ class TargetSessionApiTransport:
             raise
         result = result_type.model_validate(reply)
         if isinstance(result, SessionReadResponse):
-            self._set_active_turn(result.state.active_turn_id)
+            subagent = result.state.session.id
+            if subagent != self._session_id:
+                if self._subagent_turn_starts.get(subagent) == subagent_turn_starts:
+                    self._set_subagent_turn(subagent, result.state.active_turn_id)
+            elif self._turn_starts == turn_starts:
+                self._set_active_turn(result.state.active_turn_id)
             if isinstance(params, SessionReadParams):
                 result = _without_unasked_pages(result, params)
             if self._start_event_id and result.last_event_id == self._start_event_id:
                 result = result.model_copy(update={"last_event_id": ""})
         elif isinstance(result, TurnStartResponse):
-            self._set_active_turn(result.turn.id)
+            self._record_turn_start(result.turn.id)
         return result
 
     async def _send(
@@ -208,11 +299,13 @@ class TargetSessionApiTransport:
         read = await self.request(
             "app_server/session/read", params, SessionReadResponse
         )
+        # A subagent's Turns are started by its parent, never queued here.
+        root = params.session_id == self._session_id
         return read, VibeSessionReadResponse(
             session_id=params.session_id,
             last_event_id=read.last_event_id or "",
             extensions={
-                TURN_DETAILS: _by_turn(self._turn_details),
+                TURN_DETAILS: _by_turn(self._turn_details if root else None),
                 BACKGROUND_PROCESSES_UPDATED: _processes(
                     read.state.background_processes
                 ),
@@ -281,14 +374,23 @@ class TargetSessionApiTransport:
         self, params: EventsReadParams
     ) -> AsyncGenerator[StreamBatch]:
         """The Session's events after the bookmark, one batch per target batch."""
+        subagent = params.session_id if params.session_id != self._session_id else None
+        if subagent is not None:
+            self._subagent_streams[subagent] = (
+                self._subagent_streams.get(subagent, 0) + 1
+            )
         items = cast(AsyncGenerator[TransportStreamItem], self.read_events(params))
-        async with aclosing(items):
-            async for item in items:
-                if isinstance(item, EventBatch):
-                    yield self._batch(item.events)
-                elif isinstance(item, Event):
-                    yield self._batch([item])
-                # Other items are stream markers (start, heartbeat, end).
+        try:
+            async with aclosing(items):
+                async for item in items:
+                    if isinstance(item, EventBatch):
+                        yield self._batch(item.events)
+                    elif isinstance(item, Event):
+                        yield self._batch([item])
+                    # Other items are stream markers (start, heartbeat, end).
+        finally:
+            if subagent is not None:
+                self._unfollow_subagent(subagent)
 
     async def read_events(
         self, params: EventsReadParams
@@ -297,35 +399,70 @@ class TargetSessionApiTransport:
 
         Before the Session starts, the stream waits and then follows from the start.
         """
-        if not self._started.is_set():
-            await self._started.wait()
-        if (
-            not params.after_event_id
-            and self._start_event_id
-            and params.session_id == self._session_id
-        ):
-            params = params.model_copy(update={"after_event_id": self._start_event_id})
-        items = cast(
-            AsyncGenerator[target_events.TransportStreamItem],
-            self._attachment.read_events(
-                target_procedures.EventsReadParams.model_validate(
-                    params.model_dump(mode="json", by_alias=True)
-                )
-            ),
+        token = object()
+        task = asyncio.current_task()
+        on_done = (
+            (lambda _done: self._stream_exited.set()) if task is not None else None
         )
-        async with aclosing(items):
-            async for item in items:
-                yield _STREAM_ITEM.validate_python(
-                    item.model_dump(mode="json", by_alias=True)
+        if task is not None and on_done is not None:
+            task.add_done_callback(on_done)
+        self._stream_tasks[token] = task
+        try:
+            if not self._started.is_set():
+                await self._started.wait()
+            if self._closed:
+                return
+            if (
+                not params.after_event_id
+                and self._start_event_id
+                and params.session_id == self._session_id
+            ):
+                params = params.model_copy(
+                    update={"after_event_id": self._start_event_id}
                 )
+            items = cast(
+                AsyncGenerator[target_events.TransportStreamItem],
+                self._attachment.read_events(
+                    target_procedures.EventsReadParams.model_validate(
+                        params.model_dump(mode="json", by_alias=True)
+                    )
+                ),
+            )
+            async with aclosing(items):
+                while True:
+                    try:
+                        item = await anext(items)
+                    except StopAsyncIteration:
+                        return
+                    translated = _STREAM_ITEM.validate_python(
+                        item.model_dump(mode="json", by_alias=True)
+                    )
+                    # Do not block close() while suspended at yield in the caller.
+                    self._stream_tasks.pop(token, None)
+                    self._stream_exited.set()
+                    try:
+                        yield translated
+                    finally:
+                        self._stream_tasks[token] = task
+        finally:
+            self._stream_tasks.pop(token, None)
+            if task is not None and on_done is not None:
+                task.remove_done_callback(on_done)
+            self._stream_exited.set()
 
     async def _ensure_started(self) -> None:
         async with self._start_lock:
             if self._start is None:
                 return
-            self._start_event_id = await self._start()
-            self._start = None
-            self._started.set()
+            self.mark_started(await self._start())
+
+    def mark_started(self, event_id: str) -> None:
+        """Record that the Session exists in the target, from its start's
+        event ``event_id``; the start calls it as soon as the target holds it.
+        """
+        self._start_event_id = event_id
+        self._start = None
+        self._started.set()
 
     def _unstarted_read(self, method: str) -> SessionModel | None:
         """An empty, waiting answer to a read for an unstarted Session."""
@@ -359,8 +496,10 @@ class TargetSessionApiTransport:
         items: list[Event | VibeExtensionEvent] = []
         for event in events:
             payload = event.payload
-            if isinstance(payload, TurnStartedEvent):
-                self._set_active_turn(payload.turn.id)
+            if event.session_id != self._session_id:
+                self._follow_subagent_turn(event)
+            elif isinstance(payload, TurnStartedEvent):
+                self._record_turn_start(payload.turn.id)
                 details = self._queued_turn_details(payload)
                 if details is not None:
                     items.append(
@@ -376,7 +515,7 @@ class TargetSessionApiTransport:
                 self._ended_turns.add(payload.turn.id)
                 if payload.turn.id == self.active_turn_id:
                     self.active_turn_id = None
-            elif isinstance(payload, BackgroundProcessesUpdatedEvent):
+            if isinstance(payload, BackgroundProcessesUpdatedEvent):
                 items.append(
                     VibeExtensionEvent(
                         event_id=f"{event.event_id}:{BACKGROUND_PROCESSES_UPDATED}",
@@ -388,6 +527,38 @@ class TargetSessionApiTransport:
                 )
             items.append(event)
         return StreamBatch(events=tuple(items))
+
+    def _follow_subagent_turn(self, event: Event) -> None:
+        """Record the Turn a subagent starts or ends in its own stream."""
+        payload = event.payload
+        if isinstance(payload, TurnStartedEvent):
+            starts = self._subagent_turn_starts.get(event.session_id, 0)
+            self._subagent_turn_starts[event.session_id] = starts + 1
+            self._set_subagent_turn(event.session_id, payload.turn.id)
+        elif isinstance(payload, TurnTerminatedEvent):
+            self._ended_turns.add(payload.turn.id)
+            if self._subagent_turns.get(event.session_id) == payload.turn.id:
+                del self._subagent_turns[event.session_id]
+
+    def _unfollow_subagent(self, session_id: str) -> None:
+        """One stream of the subagent ended; with the last, forget its Turn,
+        whose end no stream will tell.
+        """
+        followers = self._subagent_streams.pop(session_id, 0) - 1
+        if followers > 0:
+            self._subagent_streams[session_id] = followers
+        else:
+            self._subagent_turns.pop(session_id, None)
+
+    def _set_subagent_turn(self, session_id: str, turn_id: str | None) -> None:
+        if turn_id is None or turn_id in self._ended_turns:
+            self._subagent_turns.pop(session_id, None)
+        else:
+            self._subagent_turns[session_id] = turn_id
+
+    def _record_turn_start(self, turn_id: str) -> None:
+        self._turn_starts += 1
+        self._set_active_turn(turn_id)
 
     def _set_active_turn(self, turn_id: str | None) -> None:
         if turn_id in self._ended_turns:

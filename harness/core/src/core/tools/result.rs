@@ -282,4 +282,49 @@ mod tests {
             json!({"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"})
         );
     }
+
+    ///
+    /// *Prepare*: A tool's source image: empty data, its source in its metadata next
+    /// to another field, and annotations.
+    /// *Do*: Make it model-visible, and do the same to a link and a text block that
+    /// carry the same source key.
+    /// *Assert*: The image keeps its source and nothing else; the other blocks keep no
+    /// metadata, since only an image's bytes are put in by the Runtime.
+    ///
+    #[test]
+    fn a_source_image_keeps_only_its_source_when_made_model_visible() {
+        // Prepare
+        let source = json!({"ai.mistral.agents/source": {"version": 1, "type": "uri", "uri": "upload://agents/x"}});
+        let mut image_meta = source.clone();
+        image_meta["client"] = json!("hidden");
+        let image: ContentBlock = serde_json::from_value(json!({
+            "type": "image",
+            "data": "",
+            "mimeType": "image/png",
+            "annotations": {"priority": 0.5},
+            "_meta": image_meta,
+        }))
+        .expect("image block is valid");
+        let link: ContentBlock = serde_json::from_value(json!({
+            "type": "resource_link", "uri": "upload://agents/x", "name": "x", "_meta": source,
+        }))
+        .expect("link block is valid");
+        let text: ContentBlock =
+            serde_json::from_value(json!({"type": "text", "text": "x", "_meta": source}))
+                .expect("text block is valid");
+
+        // Do
+        let visible = [image, link, text]
+            .map(|block| model_visible_content_block(block).expect("block stays visible"));
+
+        // Assert
+        assert_eq!(
+            serde_json::to_value(visible).expect("blocks serialize"),
+            json!([
+                {"type": "image", "data": "", "mimeType": "image/png", "_meta": source},
+                {"type": "resource_link", "uri": "upload://agents/x", "name": "x"},
+                {"type": "text", "text": "x"},
+            ])
+        );
+    }
 }

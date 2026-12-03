@@ -67,7 +67,7 @@ pub fn nav_key(app: &mut App, client: &Arc<Client>, key: &KeyEvent) -> bool {
 
 /// Keys the focused rail owns; any other key leaves it and reaches the prompt.
 pub fn handle_key(app: &mut App, client: &Arc<Client>, key: &KeyEvent) -> bool {
-    // Any key after Ctrl+X hides the jump letters; Ctrl+X over them only hides them.
+    // Over an open window, any key after Ctrl+X hides the jump letters, and Ctrl+X over them only hides them; the bare rail always shows them.
     let letters = std::mem::take(&mut app.rail.letters);
     if is_toggle_key(key) {
         if !letters {
@@ -76,15 +76,17 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: &KeyEvent) -> bool {
         return true;
     }
     let window_open = window_open(app);
-    // On the conversation its item keys come first; the rail's jump letters, which none of them use, still open their chips.
+    let letter = match key.code {
+        KeyCode::Char(letter) if key.modifiers.is_empty() => Some(letter),
+        _ => None,
+    };
+    // On the conversation its item keys come first; the jump letters, which none of them use, still work.
     if !window_open && crate::session_nav::active(app) {
         if crate::session_nav::handle_key(app, client, key) {
             return true;
         }
-        if let KeyCode::Char(letter) = key.code {
-            if key.modifiers.is_empty() && jump(app, client, letter) {
-                return true;
-            }
+        if letter.is_some_and(|letter| jump(app, client, letter)) {
+            return true;
         }
         leave(app);
         return false;
@@ -98,11 +100,8 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: &KeyEvent) -> bool {
         if super::nav::handle_key(app, client, key) {
             return true;
         }
-        let plain = key.modifiers.is_empty();
-        if let KeyCode::Char(letter) = key.code {
-            if plain && jump(app, client, letter) {
-                return true;
-            }
+        if letter.is_some_and(|letter| jump(app, client, letter)) {
+            return true;
         }
         leave(app);
         return false;
@@ -134,13 +133,13 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: &KeyEvent) -> bool {
     true
 }
 
-/// Open the item `letter` names, if the rail shows it.
+/// Open the item `letter` names, if the rail shows it, else move to the title or footer target it names and activate it, leaving the conversation, while no window is open.
 fn jump(app: &mut App, client: &Arc<Client>, letter: char) -> bool {
     let Some(item) = painted(app)
         .into_iter()
         .find(|item| item.letter() == letter)
     else {
-        return false;
+        return !window_open(app) && super::nav::jump(app, client, letter);
     };
     super::open_recorded(app, client, item, "navigation");
     true

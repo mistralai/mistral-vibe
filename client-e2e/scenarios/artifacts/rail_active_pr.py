@@ -49,7 +49,7 @@ on_request = {
     "artifacts/markViewed": [artifact_updated(_FAILED)],
 }
 request_methods = {"artifacts/list", "artifacts/sync", "artifacts/markViewed"}
-screen_contains = ("● 3 PRs",)
+screen_contains = ("p 3 PRs",)
 screen_excludes = ("Pull Requests",)
 
 # A bold unseen chip; opening the window refreshes it to `CI failing`; closing it leaves it seen.

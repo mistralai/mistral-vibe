@@ -66,8 +66,8 @@ fn a_catalog_change_appends_a_keyed_message() {
         "replace",
         &[
             model_system(),
-            connectors_message(true),
             skills_message(&["review"]),
+            connectors_message(true),
             model_user_text("hello"),
             model_assistant_text("hi"),
             skills_overwrite(&["review", "deploy"]),
@@ -75,8 +75,8 @@ fn a_catalog_change_appends_a_keyed_message() {
             model_assistant_text("deployed"),
             model_user_text("again"),
             model_assistant_text("done"),
-            connectors_overwrite(false),
             deleted,
+            connectors_overwrite(false),
             model_user_text("plain"),
         ],
     );
@@ -220,16 +220,18 @@ fn switching_back_to_the_system_prompt_removes_the_catalog_notes() {
         "replace",
         &[
             model_system(),
-            connectors_message(true),
             skills_message(&["review"]),
+            connectors_message(true),
             model_user_text("hello"),
             model_assistant_text("hi"),
-            model_context_text("Instructions `core.connectors` no longer apply."),
             model_context_text("Instructions `core.skills` no longer apply."),
+            model_context_text("Instructions `core.connectors` no longer apply."),
             model_user_text("now"),
         ],
     );
-    assert!(system_text(runtime.last_model_request().0).ends_with(&skills_catalog(&["review"])));
+    assert!(
+        system_text(runtime.last_model_request().0).ends_with(&system_prompt_tail(&["review"]))
+    );
 }
 
 /// *Prepare*: A finished Turn with the catalogs in the system prompt.
@@ -260,8 +262,8 @@ fn switching_to_instructions_moves_the_catalogs_into_notes() {
             model_system(),
             model_user_text("hello"),
             model_assistant_text("hi"),
-            connectors_message(true),
             skills_message(&["review"]),
+            connectors_message(true),
             model_user_text("now"),
         ],
     );

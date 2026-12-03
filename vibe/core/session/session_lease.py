@@ -22,11 +22,21 @@ _REGISTRY = ".registry"
 @contextmanager
 def lease_directory_lock(directory: Path) -> Iterator[None]:
     """Hold ``directory``'s registry lock, the one lease owners acquire and
-    release under. Creates the registry file when missing but never touches
-    it, so its mtime stays unchanged for readers polling it; never creates
-    ``directory`` itself. Raises ``FileNotFoundError`` when it is missing.
+    release under; for writers, as it may write. Creates the registry file
+    when missing, but never writes one that exists, so its mtime stays
+    unchanged for readers polling it; never creates ``directory`` itself.
+    Raises ``FileNotFoundError`` when it is missing.
     """
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
+    with _registry_lock(directory, create=True):
+        yield
+
+
+@contextmanager
+def _registry_lock(directory: Path, *, create: bool) -> Iterator[None]:
+    """With ``create``, makes a missing registry. Without it, writes nothing:
+    a missing registry raises ``FileNotFoundError``.
+    """
+    flags = os.O_RDWR | getattr(os, "O_BINARY", 0) | (os.O_CREAT if create else 0)
     file = os.fdopen(os.open(directory / _REGISTRY, flags, 0o600), "r+b")
     try:
         acquire_file_lock(file, blocking=True)
@@ -50,12 +60,13 @@ def held_session_ids(
 
     One pass under the registry lock, taken blocking, trying each lease file
     without blocking, as the Runtime's ``session_is_live`` does for one. It
-    never creates, deletes or touches a file, so it cannot make an open fail
-    or let a second owner in. Fails toward held, so a session in use is never
-    treated as closed: a lease that exists but cannot be opened or locked is
-    held, and when the registry cannot be opened every lease file is (also
-    when its blocking lock gives up, which only Windows does, after about
-    ten seconds).
+    never creates, deletes or writes a file, so it cannot make an open fail
+    or let a second owner in, and the lease folder stays as it was. Fails
+    toward held, so a session in use is never treated as closed: a lease
+    that exists but cannot be opened or locked is held, and when the
+    registry is missing or cannot be opened every lease file is (also when
+    its blocking lock gives up, which only Windows does, after about ten
+    seconds).
     No lease folder means no session is held; names that are no session id
     are ignored.
     """
@@ -66,10 +77,8 @@ def held_session_ids(
         else [item for item in dict.fromkeys(only) if _is_session_id(item)]
     )
     try:
-        with lease_directory_lock(directory):
+        with _registry_lock(directory, create=False):
             return frozenset(_probe(directory, wanted))
-    except FileNotFoundError:
-        return frozenset()
     except OSError:
         return frozenset(_existing_leases(directory, wanted))
 

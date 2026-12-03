@@ -77,7 +77,7 @@ pub fn start(
     peak: Arc<AtomicU32>,
     events: Sender<VoiceEvent>,
 ) -> Result<Recording, String> {
-    let Some(api_key) = crate::credentials::resolve_api_key_for_client(
+    let Some(credential) = crate::credentials::resolve_request_credential(
         &cfg.api_key_env_var,
         credential_client.as_deref(),
     ) else {
@@ -105,7 +105,7 @@ pub fn start(
         let result = transcribe::transcribe(
             &cfg,
             credential_client.as_deref(),
-            &api_key,
+            &credential,
             sample_rate,
             chunks_rx,
             &events,
