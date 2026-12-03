@@ -1,4 +1,4 @@
-"""/reload-plugins during a turn says the reload waits for the turn, not that nothing changed."""
+"""/reload-plugins the session cannot take yet says it waits, not that nothing changed."""
 
 from __future__ import annotations
 
@@ -13,5 +13,5 @@ request_methods = METHODS
 
 timeline: Timeline = ["/reload-plugins\r"]
 
-screen_contains = ("Plugins will reload when the current turn ends.",)
+screen_contains = ("Plugins will reload once the session is idle.",)
 screen_excludes = ("Nothing changed",)

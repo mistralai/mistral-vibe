@@ -2,7 +2,7 @@
 
 use super::motion::{last_char, left, next_word_start, word_end};
 use super::Mode;
-use crate::app::{App, ChatInput};
+use crate::app::{App, ChatInput, VerticalColumn};
 use crate::chat_input::clamp_offset;
 use crate::edit_history::Snapshot;
 
@@ -12,6 +12,7 @@ pub(super) fn delete(app: &mut App, (from, to): (usize, usize)) {
     crate::input::reset_history_state(app);
     crate::long_paste::dismiss(app);
     app.chat_input.scroll = None;
+    app.chat_input.vertical_column = None;
     app.chat_input
         .edit_atomically(None, |input, cursor, anchor| {
             input.replace_range(from..to, "");
@@ -25,6 +26,7 @@ pub(super) fn delete(app: &mut App, (from, to): (usize, usize)) {
 /// Put the caret at byte offset `to`, dropping any selection.
 pub(super) fn move_caret(app: &mut App, to: usize) {
     app.chat_input.scroll = None;
+    app.chat_input.vertical_column = None;
     app.chat_input.anchor = None;
     let from = app.chat_input.cursor;
     app.chat_input.cursor = to;
@@ -50,14 +52,18 @@ pub(super) fn past_mention(chat: &ChatInput, motion: char, to: usize) -> usize {
 pub fn caret(app: &App) -> usize {
     let chat = &app.chat_input;
     let cursor = clamp_offset(&chat.input, chat.cursor);
-    let normal = app.vim.enabled
-        && app.vim.mode == Mode::Normal
-        && chat.anchor.is_none()
-        && crate::input::composer_owns_key(app);
-    match normal {
+    match normal_caret(app) {
         true => cursor.min(last_char(&chat.input, cursor)),
         false => cursor,
     }
+}
+
+/// Whether Normal mode holds the composer caret, which then never rests past a line's end.
+pub fn normal_caret(app: &App) -> bool {
+    app.vim.enabled
+        && app.vim.mode == Mode::Normal
+        && app.chat_input.anchor.is_none()
+        && crate::input::composer_owns_key(app)
 }
 
 /// Move a Normal-mode caret left past a line end back onto the last character.
@@ -71,5 +77,14 @@ pub(super) fn settle(app: &mut App) {
     if chat.cursor_pos_after_load == Some(chat.cursor) {
         chat.cursor_pos_after_load = Some(last);
     }
+    // `j` and `k` keep aiming at their column from the settled caret.
+    let kept = chat
+        .vertical_column
+        .filter(|kept| kept.cursor == chat.cursor)
+        .map(|kept| VerticalColumn {
+            cursor: last,
+            ..kept
+        });
     move_caret(app, last);
+    app.chat_input.vertical_column = kept;
 }

@@ -16,7 +16,6 @@ import truststore
 
 from vibe import __version__
 from vibe.utils import AgentEntrypoint
-from vibe.utils.oidc_marker import is_oidc_authorization
 
 if TYPE_CHECKING:
     from mistralai_vibe_local_harness.vibe import (
@@ -374,41 +373,6 @@ class VibeAsyncHTTPClient(httpx2.AsyncClient):
                     kwargs.pop(key, None)
                 kwargs["transport"] = proxy_transport
         super().__init__(**kwargs)
-        self.event_hooks["request"].append(_swap_oidc_authorization)
-
-    async def send(
-        self,
-        request: httpx2.Request,
-        *,
-        stream: bool = False,
-        auth: Any = httpx2.USE_CLIENT_DEFAULT,
-        follow_redirects: Any = httpx2.USE_CLIENT_DEFAULT,
-    ) -> httpx2.Response:
-        if (
-            is_oidc_authorization(request.headers.get("Authorization"))
-            and _cli_oidc_active()
-        ):
-            follow_redirects = False
-        return await super().send(
-            request, stream=stream, auth=auth, follow_redirects=follow_redirects
-        )
-
-
-def _cli_oidc_active() -> bool:
-    from vibe.utils.api_keys import uses_cli_oidc_credential
-
-    return uses_cli_oidc_credential("MISTRAL_API_KEY")
-
-
-async def _swap_oidc_authorization(request: httpx2.Request) -> None:
-    if (
-        not is_oidc_authorization(request.headers.get("Authorization"))
-        or not _cli_oidc_active()
-    ):
-        return
-    from vibe.setup.auth._oidc_runtime import oidc_headers
-
-    request.headers.update(await oidc_headers(str(request.url)))
 
 
 def _normalize_proxy_url(value: str | None) -> str | None:

@@ -65,8 +65,8 @@ pub use launch::{
 };
 pub use reads::{
     read_ask_confirmation_on_exit, read_collapse_turn_details, read_enable_sticky_prompt,
-    read_pr_monitoring, read_show_subagent_status_list, read_show_thinking_nodes, read_tokens,
-    read_vim_keybindings, ConfigRead,
+    read_enable_user_hints, read_pr_monitoring, read_show_subagent_status_list,
+    read_show_thinking_nodes, read_tokens, read_vim_keybindings, ConfigRead,
 };
 
 pub enum StartupEvent {
@@ -160,6 +160,7 @@ pub async fn initialize_connection(client: &Client) -> Result<String> {
         },
         capabilities: ClientCapabilities {
             callback_kinds: CALLBACK_KINDS.iter().map(|k| (*k).into()).collect(),
+            child_session_events: true,
             ..Default::default()
         },
     };

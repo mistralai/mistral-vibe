@@ -8,8 +8,9 @@ use crate::core::features::permissions::{ApprovalFailureReason, ApprovalOutcome}
 use crate::core::features::programmatic_tool_calling;
 use crate::core::features::programmatic_tool_calling::{
     AcceptedProgramResult, CompletedProgramResult, ProgramAdvance, ProgramInput, ProgramOutcome,
-    ProgramTransition, dispatch as dispatch_program,
+    ProgramTransition, dispatch as dispatch_program, running_program_calls,
 };
+use crate::core::features::repeated_tool_failure::ProgramCalls;
 use crate::core::features::tool_discovery;
 use crate::core::hooks::{
     HookPoint, HookResult, PreToolCallOutput, hook_failure_tool_result, skipped_tool_result,
@@ -48,6 +49,7 @@ pub(crate) enum ToolBatchResolution {
 pub(crate) struct ToolBatchTransition {
     pub(crate) resolution: ToolBatchResolution,
     pub(crate) observations: Vec<Observation>,
+    pub(crate) program_calls: Vec<ProgramCalls>,
 }
 
 pub(crate) fn start_tool_batch(
@@ -65,6 +67,7 @@ pub(crate) fn start_tool_batch(
         })
         .collect::<Vec<_>>();
     let mixed_batch = calls.len() > 1;
+    let mut program_calls = Vec::new();
     for call in calls {
         let (execution, mut call_effects, call_observations) = if mixed_batch && call.name == "wait"
         {
@@ -75,7 +78,12 @@ pub(crate) fn start_tool_batch(
                 Vec::new(),
             )
         } else {
-            start_tool_execution(tools, call, determinism)?
+            let earlier = if core_tool(tools, &call) == Some(CoreTool::Program) {
+                earlier_siblings(tools, &executions, &program_calls)
+            } else {
+                Vec::new()
+            };
+            start_tool_execution(tools, call, determinism, &earlier, &mut program_calls)?
         };
         executions.push(execution);
         effects.append(&mut call_effects);
@@ -84,6 +92,7 @@ pub(crate) fn start_tool_batch(
     Ok(ToolBatchTransition {
         resolution: resolve_tool_batch(ToolBatch { executions }, effects),
         observations,
+        program_calls,
     })
 }
 
@@ -105,6 +114,8 @@ fn start_tool_execution(
     tools: ToolContext<'_>,
     call: ToolCall,
     determinism: DeterminismContext,
+    earlier_siblings: &[Option<ProgramCalls>],
+    program_calls: &mut Vec<ProgramCalls>,
 ) -> Result<(ToolExecution, Vec<Action>, Vec<Observation>), CoreError> {
     if let Some(error) = &call.argument_error {
         let result = invalid_tool_call_result(invalid_json_arguments_reason(error));
@@ -132,7 +143,7 @@ fn start_tool_execution(
     }
     let mut accepted_results = Vec::new();
     if core_tool == Some(CoreTool::Program)
-        && let Some(result) = tools.with_program_context(|context| {
+        && let Some(result) = tools.with_program_context_after(earlier_siblings, |context| {
             dispatch_program(context, &call, determinism, &mut accepted_results)
         })
     {
@@ -153,6 +164,7 @@ fn start_tool_execution(
                         "completed program execution produced pending actions",
                     ));
                 }
+                program_calls.extend(completed.calls.clone());
                 let finalized = finalize_top_level_result(
                     tools,
                     &call,
@@ -221,6 +233,37 @@ fn start_tool_execution(
     ))
 }
 
+/// The reply's calls before a program, `None` where one ends the identical-failure run.
+fn earlier_siblings(
+    tools: ToolContext<'_>,
+    executions: &[ToolExecution],
+    finished_now: &[ProgramCalls],
+) -> Vec<Option<ProgramCalls>> {
+    if !tools.counts_repeated_failures() {
+        return Vec::new();
+    }
+    executions
+        .iter()
+        .map(|execution| {
+            if core_tool(tools, &execution.call) != Some(CoreTool::Program) {
+                return None;
+            }
+            match &execution.state {
+                ToolExecutionState::ProgramPending { execution: program } => tools
+                    .with_program_context(|context| {
+                        running_program_calls(context, &execution.call.id, program)
+                    }),
+                _ => finished_now
+                    .iter()
+                    .rev()
+                    .find(|calls| calls.call_id == execution.call.id)
+                    .cloned()
+                    .or_else(|| tools.stored_program_calls(&execution.call.id)),
+            }
+        })
+        .collect()
+}
+
 fn advance_program(
     tools: ToolContext<'_>,
     execution: &mut ToolExecution,
@@ -228,7 +271,8 @@ fn advance_program(
     determinism: DeterminismContext,
     actions: &mut Vec<Action>,
     observations: &mut Vec<Observation>,
-) -> Result<(), CoreError> {
+    earlier_siblings: &[Option<ProgramCalls>],
+) -> Result<Option<ProgramCalls>, CoreError> {
     let parent_call = execution.call.clone();
     let ProgramTransition {
         advance,
@@ -240,7 +284,7 @@ fn advance_program(
                 "program advance requires a pending program execution",
             ));
         };
-        tools.with_program_context(|context| {
+        tools.with_program_context_after(earlier_siblings, |context| {
             program.advance(context, &parent_call, input, determinism)
         })?
     };
@@ -249,8 +293,12 @@ fn advance_program(
     match advance {
         ProgramAdvance::Pending {
             actions: next_actions,
-        } => actions.extend(next_actions),
+        } => {
+            actions.extend(next_actions);
+            Ok(None)
+        }
         ProgramAdvance::Completed { completed } => {
+            let calls = completed.calls.clone();
             let finalized = finalize_top_level_result(
                 tools,
                 &parent_call,
@@ -260,9 +308,9 @@ fn advance_program(
             execution.state = finalized.state;
             actions.extend(finalized.actions);
             observations.extend(finalized.observations);
+            Ok(calls)
         }
     }
-    Ok(())
 }
 
 struct FinalizedTopLevelResult {
@@ -521,12 +569,21 @@ pub(crate) fn finish_tool_batch_action(
         .ok_or_else(|| {
             CoreError::invariant(format!("pending tool action {action_id:?} was not found"))
         })?;
+    let earlier = if matches!(
+        batch.executions[execution_index].state,
+        ToolExecutionState::ProgramPending { .. }
+    ) {
+        earlier_siblings(tools, &batch.executions[..execution_index], &[])
+    } else {
+        Vec::new()
+    };
     let execution = batch
         .executions
         .get_mut(execution_index)
         .expect("located execution index");
     let mut effects = Vec::new();
     let mut observations = Vec::new();
+    let mut program_calls = Vec::new();
     match &mut execution.state {
         ToolExecutionState::Direct(pending) => {
             let post_hook_binding_ids = tools
@@ -553,7 +610,7 @@ pub(crate) fn finish_tool_batch_action(
             }
         }
         ToolExecutionState::ProgramPending { .. } => {
-            advance_program(
+            program_calls.extend(advance_program(
                 tools,
                 execution,
                 ProgramInput::ToolResult {
@@ -563,7 +620,8 @@ pub(crate) fn finish_tool_batch_action(
                 determinism,
                 &mut effects,
                 &mut observations,
-            )?;
+                &earlier,
+            )?);
         }
         ToolExecutionState::AwaitingLargeOutputWrite { .. } => unreachable!(),
         ToolExecutionState::Completed { .. } => unreachable!(),
@@ -571,6 +629,7 @@ pub(crate) fn finish_tool_batch_action(
     Ok(ToolBatchTransition {
         resolution: resolve_tool_batch(batch, effects),
         observations,
+        program_calls,
     })
 }
 
@@ -612,6 +671,7 @@ pub(crate) fn finish_tool_batch_filesystem_write(
     Ok(ToolBatchTransition {
         resolution: resolve_tool_batch(batch, Vec::new()),
         observations: completed.observations,
+        program_calls: Vec::new(),
     })
 }
 
@@ -653,6 +713,7 @@ pub(crate) fn finish_tool_batch_approval(
                         return Ok(ToolBatchTransition {
                             resolution: resolve_tool_batch(batch, vec![action]),
                             observations: Vec::new(),
+                            program_calls: Vec::new(),
                         });
                     }
                     Err(not_started) => not_started,
@@ -663,7 +724,9 @@ pub(crate) fn finish_tool_batch_approval(
         };
         let mut actions = Vec::new();
         let mut observations = Vec::new();
-        advance_program(
+        let mut program_calls = Vec::new();
+        let earlier = earlier_siblings(tools, &batch.executions[..execution_index], &[]);
+        program_calls.extend(advance_program(
             tools,
             &mut batch.executions[execution_index],
             ProgramInput::ApprovalResult {
@@ -673,11 +736,13 @@ pub(crate) fn finish_tool_batch_approval(
             determinism,
             &mut actions,
             &mut observations,
-        )?;
+            &earlier,
+        )?);
 
         return Ok(ToolBatchTransition {
             resolution: resolve_tool_batch(batch, actions),
             observations,
+            program_calls,
         });
     }
 
@@ -711,6 +776,7 @@ pub(crate) fn finish_tool_batch_approval(
             return Ok(ToolBatchTransition {
                 resolution: resolve_tool_batch(batch, vec![action]),
                 observations: Vec::new(),
+                program_calls: Vec::new(),
             });
         }
         Ok(ApprovalOutcome::Reject) => approval_rejected_result(reason.clone()),
@@ -728,6 +794,7 @@ pub(crate) fn finish_tool_batch_approval(
     Ok(ToolBatchTransition {
         resolution: resolve_tool_batch(batch, Vec::new()),
         observations: completed.observations,
+        program_calls: Vec::new(),
     })
 }
 
@@ -788,6 +855,7 @@ pub(crate) fn finish_tool_batch_hook(
     })?;
     let mut effects = Vec::new();
     let mut observations = Vec::new();
+    let mut program_calls = Vec::new();
     match location {
         ToolHookLocation::Direct {
             execution_index,
@@ -888,7 +956,8 @@ pub(crate) fn finish_tool_batch_hook(
                     tools.turn_id,
                 ));
             }
-            advance_program(
+            let earlier = earlier_siblings(tools, &batch.executions[..execution_index], &[]);
+            program_calls.extend(advance_program(
                 tools,
                 &mut batch.executions[execution_index],
                 ProgramInput::HookCompleted {
@@ -898,12 +967,14 @@ pub(crate) fn finish_tool_batch_hook(
                 determinism,
                 &mut effects,
                 &mut observations,
-            )?;
+                &earlier,
+            )?);
         }
     }
     Ok(ToolBatchTransition {
         resolution: resolve_tool_batch(batch, effects),
         observations,
+        program_calls,
     })
 }
 
@@ -921,6 +992,7 @@ pub(crate) fn fail_tool_batch_hook(
     })?;
     let mut effects = Vec::new();
     let mut observations = Vec::new();
+    let mut program_calls = Vec::new();
     match location {
         ToolHookLocation::Direct {
             execution_index, ..
@@ -946,7 +1018,8 @@ pub(crate) fn fail_tool_batch_hook(
             execution_index,
             hook_action_id,
         } => {
-            advance_program(
+            let earlier = earlier_siblings(tools, &batch.executions[..execution_index], &[]);
+            program_calls.extend(advance_program(
                 tools,
                 &mut batch.executions[execution_index],
                 ProgramInput::HookFailed {
@@ -956,12 +1029,14 @@ pub(crate) fn fail_tool_batch_hook(
                 determinism,
                 &mut effects,
                 &mut observations,
-            )?;
+                &earlier,
+            )?);
         }
     }
     Ok(ToolBatchTransition {
         resolution: resolve_tool_batch(batch, effects),
         observations,
+        program_calls,
     })
 }
 

@@ -4,7 +4,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, assert_never, cast
 
-from acp.helpers import SessionUpdate, ToolCallContentVariant
 from acp.schema import (
     AgentMessageChunk,
     AgentPlanUpdate,
@@ -23,11 +22,13 @@ from acp.schema import (
     ToolCallProgress,
     ToolCallStart,
     ToolCallStatus,
+    ToolCallUpdate,
     ToolKind,
     UserMessageChunk,
 )
 from pydantic import BaseModel, JsonValue
 
+from vibe.acp._schema import SessionUpdate, ToolCallContentVariant
 from vibe.acp.user_display_content import USER_DISPLAY_CONTENT_META_KEY
 from vibe.app_server.events import (
     AppServerEvent,
@@ -39,6 +40,7 @@ from vibe.app_server.models import (
     BlockedEffectState,
     CancelledEffectState,
     CompletedEffectState,
+    EffectDetail,
     FailedEffectState,
     FileEditEffectBatchInput,
     FileEditEffectDetail,
@@ -388,6 +390,19 @@ def _effect_start(entry: PublicEffectEntry) -> ToolCallStart:
     )
 
 
+def permission_tool_call(
+    tool_call_id: str, title: str, effect: EffectDetail
+) -> ToolCallUpdate:
+    return ToolCallUpdate(
+        tool_call_id=tool_call_id,
+        title=effect.display.summary or title,
+        kind=_TOOL_KINDS[effect.kind],
+        content=_call_effect_content(effect),
+        raw_input=effect_input_json(effect),
+        field_meta=_tool_meta(effect),
+    )
+
+
 def _effect_progress_updates(
     previous: PublicEffectEntry, entry: PublicEffectEntry
 ) -> list[SessionUpdate]:
@@ -406,7 +421,7 @@ def _effect_progress_updates(
     if became_terminal or state_changed:
         content.extend(_result_effect_content(entry, output_delta))
     if detail_changed:
-        content.extend(_call_effect_content(entry) or [])
+        content.extend(_call_effect_content(entry.detail) or [])
 
     progress = ToolCallProgress(
         session_update="tool_call_update",
@@ -435,7 +450,7 @@ def _replayed_effect_content(
     entry: PublicEffectEntry,
 ) -> list[ToolCallContentVariant] | None:
     if entry.generation_status is PublicEntryGenerationStatus.IN_PROGRESS:
-        content = _call_effect_content(entry) or []
+        content = _call_effect_content(entry.detail) or []
         if output := _output_text(entry):
             content.append(_text_tool_content(output))
         return content or None
@@ -492,10 +507,8 @@ def _result_effect_content(
     return content
 
 
-def _call_effect_content(
-    entry: PublicEffectEntry,
-) -> list[ToolCallContentVariant] | None:
-    match entry.detail:
+def _call_effect_content(detail: EffectDetail) -> list[ToolCallContentVariant] | None:
+    match detail:
         case FileEditEffectDetail(input=FileEditEffectInput() as value):
             old_text, new_text = normalize_edit_strings(
                 value.old_string, value.new_string
@@ -530,7 +543,7 @@ def _call_effect_content(
                     new_text=value.content,
                 )
             ]
-    text = entry.detail.display.content
+    text = detail.display.content
     if text:
         return [_text_tool_content(text)]
     return None
@@ -735,17 +748,21 @@ def _result_display_text(entry: PublicEffectEntry) -> str:
     return ""
 
 
-def _effect_meta(entry: PublicEffectEntry) -> dict[str, JsonValue]:
-    meta: dict[str, JsonValue] = {
+def _tool_meta(detail: EffectDetail) -> dict[str, JsonValue]:
+    return {
         "tool_name": {
             "file_system.read_file": "read_file",
             "file_system.write_file": "write_file",
             "file_system.edit": "edit",
             "file_system.bash": "bash",
             "skill.read": "skill",
-        }.get(entry.detail.tool_name, entry.detail.tool_name),
-        "effect_kind": entry.detail.kind.value,
+        }.get(detail.tool_name, detail.tool_name),
+        "effect_kind": detail.kind.value,
     }
+
+
+def _effect_meta(entry: PublicEffectEntry) -> dict[str, JsonValue]:
+    meta = _tool_meta(entry.detail)
     match entry.detail:
         case ShellEffectDetail():
             output = _effect_output(entry, ShellEffectOutput)

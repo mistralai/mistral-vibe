@@ -5,6 +5,7 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 import time
+from typing import Any
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
@@ -139,7 +140,7 @@ type _QueuedEvent = _PublishedEvent | _StreamClosed
 _EVENT_QUEUE_MAX_SIZE = 256
 
 # Only the cancellation path is bounded, and not to make a wedged interrupt succeed --
-# it cannot. `act()` awaits `interrupt()` from inside `except CancelledError`, so a
+# it cannot. `act()` awaits `interrupt()` from inside `except (CancelledError, GeneratorExit)`, so a
 # teardown that never returns also never re-raises, and the canceller waiting on the
 # task wedges too. The deadline keeps one stuck turn from spreading up the call chain.
 # Callers that are not unwinding await `interrupt()` unbounded, on purpose.
@@ -397,10 +398,13 @@ class AppServerSession:  # noqa: PLR0904
         self._turn_started.clear()
         try:
             client = await self._ensure_attached()
-            response = validate_wire(
-                response_model, await client.request(method, params)
-            )
-            turn = response.turn
+            request = asyncio.ensure_future(client.request(method, params))
+            try:
+                raw = await asyncio.shield(request)
+            except asyncio.CancelledError:
+                await self._interrupt_abandoned_turn(request, response_model)
+                raise
+            turn = validate_wire(response_model, raw).turn
             self._state.projection.begin_turn(turn)
             self._consumed_turn_id = turn.id
         finally:
@@ -423,7 +427,8 @@ class AppServerSession:  # noqa: PLR0904
                         raise AppServerTurnError(event.turn.error)
                     return
                 yield event
-        except asyncio.CancelledError:
+        # Closing the stream early (cancel, error or break) interrupts the turn.
+        except (asyncio.CancelledError, GeneratorExit):
             with suppress(Exception):
                 await asyncio.wait_for(
                     self.interrupt(), timeout=_INTERRUPT_ON_CANCEL_TIMEOUT_SECONDS
@@ -432,6 +437,21 @@ class AppServerSession:  # noqa: PLR0904
         finally:
             if self._consumed_turn_id == turn.id:
                 self._consumed_turn_id = None
+
+    async def _interrupt_abandoned_turn(
+        self,
+        request: asyncio.Future[Any],
+        response_model: type[TurnStartResponse] | type[TurnRetryResponse],
+    ) -> None:
+        # The server may already run the turn: wait for its id, then interrupt it.
+        with suppress(Exception):
+            async with asyncio.timeout(_INTERRUPT_ON_CANCEL_TIMEOUT_SECONDS):
+                turn_id = validate_wire(response_model, await request).turn.id
+                self._consumed_turn_id = turn_id
+                try:
+                    await self.interrupt()
+                finally:
+                    self._consumed_turn_id = None
 
     async def events(self) -> AsyncGenerator[AppServerEvent]:
         await self._ensure_attached()

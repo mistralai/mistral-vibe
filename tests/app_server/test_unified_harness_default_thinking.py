@@ -356,6 +356,91 @@ async def test_a_model_only_the_user_defines_saves_every_level(
     assert _user_models(config_dir)["local"] == {**local, "thinking": "high"}
 
 
+_ADMIN_NEON = """
+[[models]]
+name = "vertex_ai/gemini-4-neon"
+provider = "mistral"
+alias = "gemini-4-neon"
+thinking_levels = ["low", "medium", "high"]
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("picked", "saved"),
+    [("high", None), ("low", {"alias": "gemini-4-neon", "thinking": "low"})],
+    ids=["default", "other"],
+)
+async def test_a_model_the_admin_config_lists_levels_for_defaults_to_high(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    picked: str,
+    saved: dict[str, str] | None,
+) -> None:
+    """*Prepare*: An org admin config defining Gemini 4 Neon with low, medium
+    and high and no level, active in the session.
+    *Do*: Pick high, its default, or low.
+    *Assert*: High saves nothing and the session asks for high; low is saved,
+    as any other choice.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.core.config.layers.admin import admin_layer
+
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+    adapter = await _adapter(
+        tmp_path, config_dir, process_services, active_model="gemini-4-neon"
+    )
+    orchestrator = adapter._context.config_orchestrator
+    layer = admin_layer(orchestrator)
+    assert layer is not None
+    layer.load_managed_toml(_ADMIN_NEON)
+    await orchestrator.reload()
+    assert orchestrator.config.models["gemini-4-neon"].route_thinking == "high"
+
+    await _pick(adapter, picked)
+
+    assert _user_models(config_dir).get("gemini-4-neon") == saved
+    assert orchestrator.config.models["gemini-4-neon"].route_thinking == picked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("picked", "saved"), [("high", None), ("low", "low")], ids=["default", "other"]
+)
+async def test_a_model_only_the_user_defines_with_listed_levels_saves_no_default(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    picked: str,
+    saved: str | None,
+) -> None:
+    """*Prepare*: A model defined only in the user's file, listing low, medium
+    and high with no level, so it starts on high.
+    *Do*: Pick high, its default, or low.
+    *Assert*: High leaves no thinking in the entry; low is saved.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+    local = {
+        "name": "local-model",
+        "provider": "mistral",
+        "alias": "local",
+        "thinking_levels": ["low", "medium", "high"],
+    }
+    adapter = await _adapter(
+        tmp_path, config_dir, process_services, models=[local], active_model="local"
+    )
+
+    await _pick(adapter, picked)
+
+    assert _user_models(config_dir)["local"].get("thinking") == saved
+    model = adapter._context.config_orchestrator.config.models["local"]
+    assert model.route_thinking == picked
+
+
 @pytest.mark.asyncio
 async def test_back_to_the_built_in_default_leaves_no_models_table(
     tmp_path: Path,

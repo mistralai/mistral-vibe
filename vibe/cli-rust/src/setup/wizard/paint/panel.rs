@@ -18,6 +18,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::Frame;
 
 use super::browser_sign_in;
+use super::device_sign_in;
 pub(super) use super::hint_row::Hint;
 use super::input;
 use super::options;
@@ -67,6 +68,10 @@ pub(super) enum Row {
         step_idx: usize,
         state: BrowserSignInState,
     },
+    /// A boxed RFC 8628 user-code card, three rows tall.
+    DeviceCode(String),
+    /// The waiting, exchanging, success, or error status line for device flow.
+    DeviceStatus(BrowserSignInState),
     /// The wrapped sign-in-target warning, Enter highlighted wherever it
     /// lands.
     Warning(Vec<String>),
@@ -99,6 +104,8 @@ impl Row {
             Row::Steps { step_idx, state } => {
                 sign_in::steps_height(state, *step_idx, width, u16::MAX)
             }
+            Row::DeviceCode(_) => 3,
+            Row::DeviceStatus(state) => device_sign_in::status_height(state, width),
             Row::Warning(lines) => lines.len() as u16,
             Row::UrlLines(lines) => lines.len() as u16,
         }
@@ -144,7 +151,10 @@ pub(super) fn render(
         let last_card = body.iter().rposition(|row| {
             matches!(
                 row,
-                Row::InputCard { .. } | Row::OptionCards { .. } | Row::Steps { .. }
+                Row::InputCard { .. }
+                    | Row::OptionCards { .. }
+                    | Row::Steps { .. }
+                    | Row::DeviceCode(_)
             )
         });
         chrome
@@ -229,9 +239,11 @@ pub(super) fn render(
         let left = body_bottom.saturating_sub(row_y);
         let height = match row {
             Row::Steps { step_idx, state } => sign_in::steps_height(state, *step_idx, width, left),
-            Row::Feedback(_) | Row::Text(_) | Row::Warning(_) | Row::UrlLines(_) => {
-                row.height(width).min(left)
-            }
+            Row::Feedback(_)
+            | Row::Text(_)
+            | Row::Warning(_)
+            | Row::UrlLines(_)
+            | Row::DeviceStatus(_) => row.height(width).min(left),
             _ => row.height(width),
         };
         // Stop drawing once the content reaches the bottom of the
@@ -287,6 +299,8 @@ pub(super) fn render(
                 let budget = body_bottom.saturating_sub(rect.y);
                 browser_sign_in::draw_step_cards(app, f, rect, panel_x, *step_idx, budget, state);
             }
+            Row::DeviceCode(code) => device_sign_in::draw_code(f, rect, code),
+            Row::DeviceStatus(state) => device_sign_in::draw_status(f, rect, state),
             Row::Warning(lines) => {
                 options::draw_warning(f, x, row_y, &lines[..height as usize]);
             }

@@ -47,10 +47,7 @@ pub(super) async fn host_trust_warning(
         return Ok(None);
     }
     let warning = untrusted_warning(client, cwd).await.map_err(|error| {
-        WorkEnd::Failed(
-            RunOutcome::InfrastructureFailure,
-            format!("workspace/trust/status: {error:#}"),
-        )
+        WorkEnd::Failed(RunOutcome::InfrastructureFailure, format!("{error:#}"))
     })?;
     Ok(warning.map(|message| {
         report_warning(&options.output, &message);
@@ -171,10 +168,7 @@ pub(super) async fn read_effective_config(client: &Arc<Client>, session_id: &str
         session_id: session_id.to_owned(),
     };
     let value = serde_json::to_value(&params)?;
-    let response = client
-        .request(method::CONFIG_EFFECTIVE_READ, value)
-        .await
-        .context("config/effective/read")?;
+    let response = client.request(method::CONFIG_EFFECTIVE_READ, value).await?;
     let config = response
         .get("config")
         .cloned()

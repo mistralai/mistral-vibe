@@ -111,6 +111,9 @@ class CachedPullRequest(BaseModel):
     fingerprint: str | None = None
     # The same for the comments and reviews of a subscribed PR.
     activity_fingerprint: str | None = None
+    # Whether the snapshot's ``source_repository`` was read: ``None`` then
+    # means GitHub has none (the fork was deleted).
+    head_repository_read: bool = False
 
 
 @dataclass(frozen=True)
@@ -206,6 +209,9 @@ class PullRequestCache:
         self._hosts: dict[str, _Host] = {}
         self._due: dict[str, _Due] = {}
         self._subscribed: frozenset[str] = frozenset()
+        # Each PR's head repository as last read: an older process rewrites
+        # entries without it.
+        self._head_repositories: dict[str, str | None] = {}
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._watch_task: asyncio.Task[None] | None = None
@@ -220,7 +226,7 @@ class PullRequestCache:
         """
         if external_key in self._details:
             return self._entries.get(external_key)
-        return _read_entry(self._directory, external_key)
+        return self._with_head_repository(_read_entry(self._directory, external_key))
 
     def own(self, owner: object, listener: Listener, *, attached: bool) -> None:
         """Register an owner of watches, told of each read of its PRs."""
@@ -354,13 +360,34 @@ class PullRequestCache:
     def _load(self, external_key: str) -> None:
         if external_key in self._entries:
             return
-        entry = _read_entry(self._directory, external_key)
+        entry = self._with_head_repository(_read_entry(self._directory, external_key))
         if entry is not None:
             self._entries[external_key] = entry
+
+    def _with_head_repository[E: CachedPullRequest | None](self, entry: E) -> E:
+        if entry is None:
+            return entry
+        if entry.head_repository_read:
+            self._head_repositories[entry.external_key] = (
+                entry.snapshot.source_repository
+            )
+            return entry
+        if entry.external_key not in self._head_repositories:
+            return entry
+        return entry.model_copy(
+            update={
+                "snapshot": replace(
+                    entry.snapshot,
+                    source_repository=self._head_repositories[entry.external_key],
+                ),
+                "head_repository_read": True,
+            }
+        )
 
     def _store(self, entry: CachedPullRequest | ReadFailure, *, local: bool) -> None:
         changed = False
         if isinstance(entry, CachedPullRequest):
+            entry = self._with_head_repository(entry)
             previous = self._entries.get(entry.external_key)
             if previous is not None and previous.read_at >= entry.read_at:
                 return
@@ -478,7 +505,9 @@ class PullRequestCache:
             now = time.time()
             stale: dict[str, PullRequestDetails] = {}
             for external_key, details in due.items():
-                on_disk = _read_entry(self._directory, external_key)
+                on_disk = self._with_head_repository(
+                    _read_entry(self._directory, external_key)
+                )
                 if on_disk is not None and (
                     external_key not in known
                     or on_disk.read_at > known[external_key].read_at
@@ -488,6 +517,12 @@ class PullRequestCache:
                 fresh = (
                     entry is not None
                     and now - _iso_seconds(entry.read_at) < REFRESH_SECONDS
+                    # Another process may keep rewriting it without the head
+                    # repository: auto-fix waits for one read of its own.
+                    and (
+                        entry.head_repository_read
+                        or not isinstance(details, GitHubPullRequestDetails)
+                    )
                 )
                 if how[external_key] == "background" and fresh:
                     continue
@@ -623,7 +658,7 @@ class PullRequestCache:
                 or entry is None
                 or fingerprint is None
                 or _changed(entry, fingerprint, subscribed=ref in subscribed)
-                or now - _iso_seconds(entry.full_read_at) >= FULL_READ_SECONDS
+                or _full_read_due(entry, now)
             ):
                 to_read.append(ref)
                 continue
@@ -666,6 +701,7 @@ class PullRequestCache:
                         activity_fingerprint=None
                         if fingerprint is None
                         else fingerprint.activity,
+                        head_repository_read=True,
                     )
                 )
         return read
@@ -769,6 +805,14 @@ def _status(entry: CachedPullRequest) -> PullRequestSnapshot:
 def _batches[T](items: list[T], size: int) -> Iterator[list[T]]:
     for start in range(0, len(items), size):
         yield items[start : start + size]
+
+
+def _full_read_due(entry: CachedPullRequest, now: float) -> bool:
+    return (
+        now - _iso_seconds(entry.full_read_at) >= FULL_READ_SECONDS
+        # Written without the head repository: auto-fix needs it.
+        or not entry.head_repository_read
+    )
 
 
 def _read_entry(directory: Path, external_key: str) -> CachedPullRequest | None:

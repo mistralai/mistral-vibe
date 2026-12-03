@@ -315,6 +315,11 @@ class ConfigLayer[S: BaseModel](ABC):
 
         return state.is_trusted
 
+    async def read_store(self) -> S:
+        """What the backing store holds now, read without caching it."""
+        data, _ = await self._read_store()
+        return data
+
     async def invalidate_cache(self) -> None:
         """Clear the in-memory cache so the next ``load()`` re-reads."""
         await self._dispatch(_InvalidateCache())

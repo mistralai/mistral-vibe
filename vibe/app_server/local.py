@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+from weakref import WeakSet
+
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._runtime import (
     ClientDescriptor,
@@ -16,6 +19,10 @@ from vibe.app_server.host import AppServerHost
 from vibe.app_server.session import AppServerSession
 from vibe.app_server.transport import memory_transport_pair
 from vibe.core.platform_auth import PlatformCredentialFactory
+
+if TYPE_CHECKING:
+    from vibe.app_server.server import AppServer
+    from vibe.setup.auth._auth_mechanism import ResolvedAuthMechanism
 
 __all__ = [
     "ClientDescriptor",
@@ -57,6 +64,19 @@ class LocalHarnessHost:
         self._process: HarnessProcess | None = None
         # The options the process was started with; later sessions must match.
         self._process_options: LocalHarnessOptions | None = None
+        # Live in-process servers sharing this host; kept weakly so closed
+        # connections are collected without explicit deregistration.
+        self._servers: WeakSet[AppServer] = WeakSet()
+
+    def rebind_credentials(self, resolved: ResolvedAuthMechanism | None = None) -> None:
+        """Re-resolve CLI credential bindings across every live connection."""
+        if resolved is None:
+            from vibe.setup.auth._auth_mechanism import resolve_cli_auth_mechanism
+
+            resolved = resolve_cli_auth_mechanism()
+        for server in list(self._servers):
+            server.rebind_cli_credentials(resolved)
+        self._services.oidc_tenants.invalidate()
 
     @property
     def services(self) -> ProcessServices:
@@ -91,6 +111,7 @@ class LocalHarnessHost:
         harness = await create_harness_server(
             server_transport, transport_kind="in_process", process=process
         )
+        self._servers.add(harness._server)
         client = AppServerClient(client_transport, run_peer=harness.serve)
         resume_session_id: str | None = None
         continue_session = False

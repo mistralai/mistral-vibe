@@ -86,11 +86,10 @@ def test_a_continuation_is_charged_once() -> None:
     assert replayed.goal == charged
 
 
-def test_loop_turns_are_never_charged() -> None:
+@pytest.mark.parametrize("origin", [TurnOrigin.LOOP, TurnOrigin.SUBSCRIPTION])
+def test_loop_and_auto_fix_turns_are_never_charged(origin: TurnOrigin) -> None:
     # Do
-    charged, accounting = _run_turn(
-        _goal(), GoalAccounting(), _end(origin=TurnOrigin.LOOP)
-    )
+    charged, accounting = _run_turn(_goal(), GoalAccounting(), _end(origin=origin))
 
     # Assert
     assert charged is not None
@@ -197,13 +196,16 @@ def test_three_continuations_with_only_failed_tools_block_the_goal() -> None:
     assert goal.status_reason is GoalStatusReason.TOOL_FAILURES
 
 
-def test_a_loop_turn_neither_counts_nor_resets_the_breakers() -> None:
+@pytest.mark.parametrize("origin", [TurnOrigin.LOOP, TurnOrigin.SUBSCRIPTION])
+def test_a_loop_or_auto_fix_turn_neither_counts_nor_resets_the_breakers(
+    origin: TurnOrigin,
+) -> None:
     # Prepare
     accounting = GoalAccounting(no_progress_streak=2)
 
     # Do
     _goal_after, accounting = _run_turn(
-        _goal(), accounting, _end(origin=TurnOrigin.LOOP, tool_calls=0, succeeded=0)
+        _goal(), accounting, _end(origin=origin, tool_calls=0, succeeded=0)
     )
 
     # Assert

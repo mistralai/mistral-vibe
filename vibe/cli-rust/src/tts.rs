@@ -73,17 +73,17 @@ pub fn audio_request_metadata(session_id: &str) -> Value {
 pub async fn speak(
     cfg: &SpeechConfig,
     credential_client: Option<&crate::server::Client>,
-    api_key: &str,
+    credential: &crate::credentials::RequestCredential,
     text: &str,
     metadata: Value,
 ) -> Result<Vec<u8>, AudioError> {
-    let oidc = api_key == crate::credentials::oidc::API_KEY_MARKER;
+    let oidc = matches!(credential, crate::credentials::RequestCredential::Oidc);
     let client = build_http_client(oidc).map_err(|e| AudioError::new(SDK_ERROR, e))?;
     let user_agent = concat!(
         "mistral-client-python/Mistral-Vibe/",
         env!("CARGO_PKG_VERSION")
     );
-    let headers = crate::credentials::oidc::headers(credential_client, &cfg.url(), api_key)
+    let headers = crate::credentials::oidc::headers(credential_client, &cfg.url(), credential)
         .await
         .map_err(AudioError::backend)?;
     let mut request = client.post(cfg.url());

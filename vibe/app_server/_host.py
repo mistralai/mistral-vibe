@@ -62,6 +62,7 @@ from vibe.app_server._workspace import (
     read_untrusted_config_dirs,
     read_workspace_trust,
 )
+from vibe.app_server._workspace_assets import WorkspaceAssetsCache
 from vibe.app_server._worktree_housekeeping import WorktreeHousekeeping
 from vibe.app_server.protocol import (
     AgentsListParams,
@@ -137,7 +138,7 @@ from vibe.core.git.worktree import (
 from vibe.core.hooks.config import load_hooks_from_fs
 from vibe.core.hooks.models import RuntimeHookDefinition
 from vibe.core.platform_auth import PlatformCredentialFactory
-from vibe.core.platform_auth._mistral import api_key_credentials
+from vibe.core.platform_auth._mistral import default_platform_credentials
 from vibe.core.plugins.unsupported import UnsupportedPart
 from vibe.core.session.artifacts import sanitize_artifacts_in_raw_metadata
 from vibe.core.session.saved_sessions import (
@@ -169,6 +170,7 @@ _HOST_METHODS = frozenset({
     # holding it, so the move is the record and nothing else.
     "session/relocate",
     "session/rename",
+    "setup/load-credential",
     "setup/status",
     "setup/store-credential",
     "setup/submit-choices",
@@ -198,12 +200,14 @@ class HostRequestHandler:
         worktrees: WorktreeHousekeeping,
         experiments: ExperimentsService,
         model_catalog: ModelCatalogService,
+        session_configs: SessionConfigCache,
         credentials: PlatformCredentialFactory | None = None,
         image_fallback: bool = False,
         builtin_plugin_roots: Sequence[Path] | None = None,
         open_sessions: OpenSessions | None = None,
         config_changes: ConfigChanges | None = None,
         connector_catalog: ConnectorCatalogReader | None = None,
+        workspace_assets: WorkspaceAssetsCache | None = None,
     ) -> None:
         self._harness_files = harness_files
         # Reached by a setting written without a session; None when nothing
@@ -211,15 +215,19 @@ class HostRequestHandler:
         self._open_sessions = open_sessions
         self._config_changes = config_changes
         self._org_config = org_config
+        self._experiments = experiments
         self._model_catalog = model_catalog
-        self._credentials = credentials or api_key_credentials
+        self._session_configs = session_configs
+        self._credentials = credentials or default_platform_credentials
         self._worktrees = worktrees
-        self._worktree_limit_configs = SessionConfigCache()
+        self._workspace_assets = workspace_assets
         self._image_fallback = image_fallback
         self._builtin_plugin_roots = builtin_plugin_roots
         self._project_links = ProjectLinksController()
         self._local_projects = LocalProjectsController()
-        self._setup = SetupRequestHandler(harness_files)
+        self._setup = SetupRequestHandler(
+            harness_files, lambda cwd: self._load_orchestrator(self._session_files(cwd))
+        )
         self._local_skills = LocalSkillsController(
             self._local_skill_files, self._load_orchestrator
         )
@@ -229,10 +237,15 @@ class HostRequestHandler:
             self._resolved_builtin_plugin_roots,
             connector_catalog,
             self._credentials,
+            workspace_assets,
         )
         self._hooks = HooksEditor(self._harness_files.for_session, self._plugin_hooks)
         self._missing_layers = MissingLayerFetches(
-            org_config, experiments, model_catalog, self._credentials
+            org_config,
+            experiments,
+            model_catalog,
+            self._credentials,
+            session_configs=session_configs,
         )
 
     def handles(self, method: str) -> bool:
@@ -436,7 +449,12 @@ class HostRequestHandler:
         )
         harness_files = self._harness_files.for_session(self._cwd(None))
         try:
-            agents = AgentManager(orchestrator, None, harness_files=harness_files)
+            agents = AgentManager(
+                orchestrator,
+                None,
+                harness_files=harness_files,
+                agent_cache=self._workspace_assets,
+            )
         except ValueError:
             if not enforced_keys(orchestrator):
                 raise
@@ -445,7 +463,12 @@ class HostRequestHandler:
             orchestrator = await self._load_orchestrator(
                 self._session_files(None), org_config=False
             )
-            agents = AgentManager(orchestrator, None, harness_files=harness_files)
+            agents = AgentManager(
+                orchestrator,
+                None,
+                harness_files=harness_files,
+                agent_cache=self._workspace_assets,
+            )
         return AgentsListResponse(**project_selection(agents)._asdict())
 
     async def _list_skills(
@@ -478,6 +501,7 @@ class HostRequestHandler:
             config_orchestrator=orchestrator,
             builtin_plugin_roots=self._builtin_plugin_roots,
             credentials=self._credentials,
+            workspace_assets=self._workspace_assets,
         )
         _issues, projection = await asyncio.to_thread(
             discover_session_skills,
@@ -486,6 +510,7 @@ class HostRequestHandler:
             plugin_skills=plugin_skills,
             plugin_contexts=plugin_contexts,
             skill_tool_available=True,
+            workspace_assets=self._workspace_assets,
         )
         return SkillsListResponse(skills=project_skill_summaries(projection.catalogue))
 
@@ -523,6 +548,7 @@ class HostRequestHandler:
             config,
             active_model_pinned=active_model_is_pinned(orchestrator),
             image_fallback=self._image_fallback,
+            credentials=self._credentials,
         )
         session_files = self._harness_files.for_session(self._cwd(params.cwd))
 
@@ -757,38 +783,29 @@ class HostRequestHandler:
         return await self._load_orchestrator(self._user_config_files())
 
     async def _load_config(self, cwd: str | None) -> VibeConfigSchema:
-        return (await self._load_orchestrator(self._session_files(cwd))).config
-
-    async def _worktree_limit(self) -> int:
-        # Desktop prunes on every session start: rebuilt only when the config
-        # it reads changed, not built whole each time on the event loop.
-        files = self._session_files(None)
+        files = self._session_files(cwd)
 
         async def build() -> BuiltSessionConfig:
-            orchestrator = await build_default_orchestrator(harness_files=files)
-            pre_org_config = orchestrator.config
-            key, tried, failure = await apply_cached_layers(
-                orchestrator,
-                self._org_config,
-                self._credentials,
-                model_catalog=self._model_catalog,
-            )
-            return BuiltSessionConfig(
-                orchestrator,
-                pre_org_config=pre_org_config,
-                org_config_key=key,
-                org_config_tried=tried,
-                org_config_failure=failure,
-            )
+            return await self._build_config(files, org_config=True)
 
-        config = await self._worktree_limit_configs.config(
-            SessionConfigKey.of(self._cwd(None), {}, org_config=True),
+        return await self._session_configs.config(
+            SessionConfigKey.of(
+                self._cwd(cwd),
+                {},
+                org_config=True,
+                harness_files=files,
+                credentials=self._credentials,
+            ),
             files,
             self._org_config,
             build,
             self._credentials,
+            experiments=self._experiments,
+            model_catalog=self._model_catalog,
         )
-        return config.worktree_limit
+
+    async def _worktree_limit(self) -> int:
+        return (await self._load_config(None)).worktree_limit
 
     def _session_files(self, cwd: str | None) -> HarnessFilesManager:
         return self._harness_files.for_session(self._cwd(cwd))
@@ -846,6 +863,7 @@ class HostRequestHandler:
             config_orchestrator=await self._load_orchestrator(session_files),
             builtin_plugin_roots=self._resolved_builtin_plugin_roots(),
             credentials=self._credentials,
+            workspace_assets=self._workspace_assets,
         )
 
     def _resolved_builtin_plugin_roots(self) -> list[Path]:
@@ -857,29 +875,56 @@ class HostRequestHandler:
 
     async def crash_reports_allowed(self) -> bool:
         """The crash-report gate from local and cached config, never fetched."""
-        orchestrator = await self._load_orchestrator(self._session_files(None))
-        return crash_reports_allowed(orchestrator.config)
+        return crash_reports_allowed(await self._load_config(None))
 
     async def log_self_hosted_services(self) -> None:
         """Note a self-hosted deployment in ``vibe.log``, from local and cached
         config, never fetched.
         """
-        orchestrator = await self._load_orchestrator(self._session_files(None))
-        log_self_hosted_services(orchestrator.config)
+        log_self_hosted_services(await self._load_config(None))
+
+    async def _build_config(
+        self, session_files: HarnessFilesManager, *, org_config: bool = True
+    ) -> BuiltSessionConfig:
+        orchestrator = await build_default_orchestrator(harness_files=session_files)
+        pre_org_config = orchestrator.config
+        org_service = self._org_config if org_config else None
+        key, tried, failure = await apply_cached_layers(
+            orchestrator,
+            org_service,
+            self._credentials,
+            model_catalog=self._model_catalog,
+            experiments=self._experiments,
+        )
+        return BuiltSessionConfig(
+            orchestrator,
+            pre_org_config=pre_org_config,
+            org_config_key=key,
+            org_config_tried=tried,
+            org_config_failure=failure,
+        )
 
     async def _load_orchestrator(
         self, session_files: HarnessFilesManager, *, org_config: bool = True
     ) -> ConfigOrchestrator[VibeConfigSchema]:
-        orchestrator = await build_default_orchestrator(harness_files=session_files)
-        # Match the session path so host reads (agents/list) see rollout flags
-        # like smart_approve_available and the enforced default agent.
-        await apply_cached_layers(
-            orchestrator,
-            self._org_config if org_config else None,
+        org_service = self._org_config if org_config else None
+        cwd = (session_files.cwd or Path.cwd()).expanduser().resolve()
+        built = await self._session_configs.get(
+            SessionConfigKey.of(
+                cwd,
+                {},
+                org_config=org_config,
+                harness_files=session_files,
+                credentials=self._credentials,
+            ),
+            session_files,
+            org_service,
+            lambda: self._build_config(session_files, org_config=org_config),
             self._credentials,
+            experiments=self._experiments,
             model_catalog=self._model_catalog,
         )
-        return orchestrator
+        return built.config_orchestrator
 
     async def _load_picker_orchestrator(
         self,

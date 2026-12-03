@@ -26,7 +26,10 @@ from vibe.core.git.forge_sync import (
     PullRequestSnapshot,
     RateLimitedSyncError,
 )
-from vibe.core.session.artifacts import GitHubPullRequestDetails
+from vibe.core.session.artifacts import (
+    GitHubPullRequestDetails,
+    GitLabMergeRequestDetails,
+)
 
 
 def _details(number: int) -> GitHubPullRequestDetails:
@@ -51,13 +54,16 @@ def _key(number: int) -> str:
     return f"github.com/mistralai/vibe/pull/{number}"
 
 
-def _snapshot(state: str = "open") -> PullRequestSnapshot:
+def _snapshot(
+    state: str = "open", source_repository: str | None = "mistralai/vibe"
+) -> PullRequestSnapshot:
     return PullRequestSnapshot(
         state=state,  # type: ignore[arg-type]
         title="Fix login",
         source_branch="fix/login",
         target_branch="main",
         author="pierre",
+        source_repository=source_repository,
     )
 
 
@@ -69,6 +75,7 @@ class _GitHub:
         self.activity: dict[int, str] = {}
         self.states: dict[int, str] = {}
         self.missing: set[int] = set()
+        self.without_head_repository: set[int] = set()
         self.check_batches: list[list[int]] = []
         self.full_batches: list[list[int]] = []
         self.subscribed_reads: list[list[int]] = []
@@ -114,7 +121,12 @@ class _GitHub:
         return (
             {
                 ref: replace(
-                    _snapshot(self.states.get(ref.number, "open")),
+                    _snapshot(
+                        self.states.get(ref.number, "open"),
+                        None
+                        if ref.number in self.without_head_repository
+                        else "mistralai/vibe",
+                    ),
                     activity=PullRequestActivity(head_sha="abc")
                     if ref in subscribed
                     else None,
@@ -197,6 +209,126 @@ async def test_an_unchanged_fingerprint_skips_the_full_read(
     await _pass(cache)
 
     assert github.full_batches == [[2]]
+
+
+@pytest.mark.asyncio
+async def test_a_pull_request_whose_fork_is_gone_is_not_read_in_full_again(
+    cache: PullRequestCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    github = _GitHub(monkeypatch)
+    github.without_head_repository.add(1)
+    _Owner(cache).watch("s1", 1, 2)
+    await _pass(cache)
+    github.full_batches.clear()
+    monkeypatch.setattr(cache_module, "REFRESH_SECONDS", 0.0)
+
+    await _pass(cache)
+
+    assert github.full_batches == []
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_entry_written_without_the_head_repository_is_read_in_full_once(
+    cache: PullRequestCache, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    github = _GitHub(monkeypatch)
+    cache_module._write_entry(
+        tmp_path / "pull-requests",
+        CachedPullRequest(
+            external_key=_key(1),
+            snapshot=_snapshot(source_repository=None),
+            read_at=cache_module._now_iso(),
+            full_read_at=cache_module._now_iso(),
+            fingerprint="a",
+        ),
+    )
+    _Owner(cache).watch("s1", 1)
+
+    await _pass(cache)
+    await _pass(cache)
+
+    assert github.full_batches == [[1]]
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_gitlab_entry_is_not_read_again_by_a_background_pass(
+    cache: PullRequestCache, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    key = "gitlab.com/mistralai/vibe/-/merge_requests/1"
+    fetched: list[GitLabMergeRequestDetails] = []
+    monkeypatch.setattr(
+        cache_module,
+        "fetch_gitlab_merge_request",
+        lambda details, read_at: fetched.append(details) or _snapshot(),
+    )
+    cache_module._write_entry(
+        tmp_path / "pull-requests",
+        CachedPullRequest(
+            external_key=key,
+            snapshot=_snapshot(source_repository=None),
+            read_at=cache_module._now_iso(),
+            full_read_at=cache_module._now_iso(),
+        ),
+    )
+    owner = _Owner(cache)
+    cache.watch(
+        owner,
+        "s1",
+        [
+            (
+                key,
+                GitLabMergeRequestDetails(
+                    repo_host="gitlab.com",
+                    project_path="mistralai/vibe",
+                    merge_request_iid=1,
+                    state="open",
+                    source_branch="",
+                    target_branch="",
+                    author="",
+                    provider_created_at=None,
+                    provider_updated_at=None,
+                    provider_closed_at=None,
+                    provider_merged_at=None,
+                    merge_commit_sha=None,
+                ),
+            )
+        ],
+    )
+
+    await _pass(cache)
+
+    assert fetched == []
+
+
+@pytest.mark.asyncio
+async def test_an_older_process_rewriting_an_entry_keeps_its_head_repository(
+    cache: PullRequestCache, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    github = _GitHub(monkeypatch)
+    _Owner(cache).watch("s1", 1)
+    await _pass(cache)
+    github.full_batches.clear()
+    read = cache.get(_key(1))
+    assert read is not None
+    cache_module._write_entry(
+        tmp_path / "pull-requests",
+        read.model_copy(
+            update={
+                "snapshot": replace(read.snapshot, source_repository=None),
+                "head_repository_read": False,
+                "read_at": cache_module._now_iso(),
+            }
+        ),
+    )
+    await cache._read_changed({cache_module._entry_file(tmp_path, _key(1)).name})
+    monkeypatch.setattr(cache_module, "REFRESH_SECONDS", 0.0)
+
+    await _pass(cache)
+
+    entry = cache.get(_key(1))
+    assert entry is not None
+    assert entry.snapshot.source_repository == "mistralai/vibe"
+    assert github.full_batches == []
 
 
 @pytest.mark.asyncio
@@ -519,6 +651,7 @@ async def test_a_read_by_another_process_reaches_the_owners(
                 snapshot=_snapshot(state),
                 read_at=now,
                 full_read_at=now,
+                head_repository_read=True,
             ),
         )
 

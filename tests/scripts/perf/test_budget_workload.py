@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from scripts.perf.budget import __main__ as cli, workload
+from scripts.perf.budget import __main__ as cli, check, workload
 from scripts.perf.budget.fake_model import FakeModel
 from scripts.perf.budget.workload import (
     VIBE_ROOT,
@@ -59,6 +59,17 @@ def test_keep_gives_each_run_its_own_folder(
     assert kept == [tmp_path / "local-0", tmp_path / "local-1"]
 
 
+def test_the_app_server_writes_no_bytecode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    workload = Workload(root=tmp_path, python="python", pythonpath=None)
+
+    env = workload.server_env(tmp_path / "control")
+
+    assert env["PYTHONDONTWRITEBYTECODE"] == "1"
+
+
 def test_a_refused_session_start_stops_the_workload_with_its_own_reason() -> None:
     assert session_id_of({"state": {"session": {"id": "s1"}}}, None) == "s1"
     with pytest.raises(
@@ -94,6 +105,77 @@ def test_update_fails_when_a_phase_could_not_be_recalibrated(
 
     assert code == 1
     assert "Not updated: local/start (2 comparable runs)" in capsys.readouterr().err
+
+
+def test_update_refuses_to_drop_the_written_bytes_limits_a_run_could_not_measure(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    report = tmp_path / "report.json"
+    snapshot = {"counts": {"fsync:a": 1}, "callers": {}, "stalls": []}
+    report.write_text(
+        json.dumps({
+            "runtime": "local",
+            "phases": {"start": {"before": None, "after": snapshot}},
+        })
+    )
+    budgets = tmp_path / "b.toml"
+    budgets.write_text(
+        '[runtimes.local.phases.start.limits]\n"outside:bytes_written" = 1000\n'
+    )
+    before = budgets.read_text()
+
+    code = cli.main([
+        "check",
+        str(report),
+        str(report),
+        str(report),
+        "--update",
+        "--budgets",
+        str(budgets),
+    ])
+
+    assert code == 2
+    assert budgets.read_text() == before
+    assert (
+        "Not updated: local/start has an outside:bytes_written limit"
+        in capsys.readouterr().err
+    )
+
+
+def test_update_refuses_to_drop_a_run_written_bytes_limit_a_run_could_not_measure(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    report = tmp_path / "report.json"
+    snapshot = {"counts": {"fsync:a": 1}, "callers": {}, "stalls": []}
+    report.write_text(
+        json.dumps({
+            "runtime": "local",
+            "phases": {"start": {"before": None, "after": snapshot}},
+        })
+    )
+    budgets = tmp_path / "b.toml"
+    budgets.write_text(
+        '[[run.counters]]\nreason = "whole process"\nglobs = ["outside:bytes_written"]\n'
+        '[runtimes.local.run.limits]\n"outside:bytes_written" = 5000\n'
+        '[runtimes.local.phases.start.limits]\n"outside:bytes_written" = 1000\n'
+    )
+    before = budgets.read_text()
+
+    code = cli.main([
+        "check",
+        str(report),
+        str(report),
+        str(report),
+        "--update",
+        "--budgets",
+        str(budgets),
+    ])
+
+    err = capsys.readouterr().err
+    assert code == 2
+    assert budgets.read_text() == before
+    assert "Not updated: local/run has an outside:bytes_written limit" in err
+    assert "local/start" not in err
 
 
 def test_a_kept_folder_from_an_earlier_run_is_not_reused(tmp_path: Path) -> None:
@@ -309,3 +391,297 @@ def test_the_left_turns_claim_shows_as_a_write_under_left_turns(
     counts: dict[str, int], claimed: bool
 ) -> None:
     assert workload.left_turns_claimed(counts) is claimed
+
+
+def test_update_keeps_a_written_bytes_limit_for_a_phase_that_wrote_nothing(
+    tmp_path: Path,
+) -> None:
+    report = tmp_path / "report.json"
+    before = {
+        "counts": {},
+        "callers": {},
+        "stalls": [],
+        "outside": {"bytes_written": 7},
+    }
+    after = {
+        "counts": {"fsync:a": 1},
+        "callers": {},
+        "stalls": [],
+        "outside": {"bytes_written": 7},
+    }
+    report.write_text(
+        json.dumps({
+            "runtime": "local",
+            "phases": {"start": {"before": before, "after": after}},
+        })
+    )
+    budgets = tmp_path / "b.toml"
+    budgets.write_text(
+        '[runtimes.local.phases.start.limits]\n"outside:bytes_written" = 1000\n'
+    )
+
+    code = cli.main([
+        "check",
+        str(report),
+        str(report),
+        str(report),
+        "--update",
+        "--budgets",
+        str(budgets),
+    ])
+
+    assert code == 0
+    assert '"outside:bytes_written" = 16384' in budgets.read_text()
+
+
+def test_a_report_that_does_not_load_exits_2_not_like_a_violation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    report = tmp_path / "report.json"
+    report.write_text('{"runtime": "local", "phases": {')
+
+    code = cli.main(["check", str(report), "--budgets", str(tmp_path / "none.toml")])
+
+    assert code == 2
+    assert f"cannot read {report}" in capsys.readouterr().err
+
+
+def test_a_report_with_the_wrong_shape_exits_2_not_like_a_violation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    report = tmp_path / "report.json"
+    report.write_text('{"runtime": "local", "phases": {"start": {"before": null}}}')
+
+    code = cli.main(["check", str(report), "--budgets", str(tmp_path / "none.toml")])
+
+    assert code == 2
+    assert f"cannot read {report}" in capsys.readouterr().err
+
+
+_GROUP = '[[run.counters]]\nreason = "timers"\nglobs = ["replace:*"]\n'
+
+
+@pytest.mark.parametrize(
+    ("budgets", "problem"),
+    [
+        ('[[run.counters]]\nreason = "timers"\n', "run.counters[0]: globs must be"),
+        (
+            '[[run.counters]]\nglobs = ["replace:*"]\n',
+            "run.counters[0]: reason must be",
+        ),
+        (
+            _GROUP + '[[run.counters]]\nreason = "x"\nglobs = []\n',
+            "run.counters[1]: globs must be a non-empty list of strings",
+        ),
+        (
+            '[[run.counters]]\nreason = "x"\nglobs = ["a", 1]\n',
+            "run.counters[0]: globs must be a non-empty list of strings",
+        ),
+        ('[run]\ncounters = "replace:*"\n', "run.counters must be a list of tables"),
+        (_GROUP + '[run.rules]\n"replace:*" = { why = "x" }\n', "run.rules.replace:*"),
+        (_GROUP + '[run.rules]\n"replace:*" = 3\n', "run.rules.replace:*"),
+        ('[rules]\n"replace:*" = { max = "3" }\n', "rules.replace:*"),
+        (
+            '[runtimes.local]\nexpects = ["left-turns-claim"]\n',
+            "runtimes.local.expects must be a table",
+        ),
+        (
+            '[runtimes.local.gaps]\n"session/read" = 1\n',
+            "runtimes.local.gaps must be a table",
+        ),
+        (
+            '[runtimes.local.expects]\n"left-turn-claim" = "typo"\n',
+            "runtimes.local.expects.left-turn-claim: unknown expected work",
+        ),
+        ("[run\n", "budgets.toml"),
+    ],
+)
+def test_budgets_of_the_wrong_shape_exit_2_naming_the_problem(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], budgets: str, problem: str
+) -> None:
+    report = tmp_path / "report.json"
+    snapshot = {"counts": {"fsync:a": 1}, "callers": {}, "stalls": []}
+    report.write_text(
+        json.dumps({
+            "runtime": "local",
+            "phases": {"start": {"before": None, "after": snapshot}},
+        })
+    )
+    path = tmp_path / "budgets.toml"
+    path.write_text(budgets)
+
+    code = cli.main(["check", str(report), "--budgets", str(path)])
+
+    err = capsys.readouterr().err
+    assert code == 2
+    assert f"cannot read {path}: " in err
+    assert problem in err
+
+
+def test_the_workload_expects_only_work_the_budgets_know_by_name() -> None:
+    assert workload.LEFT_TURNS_CLAIM.name in check.EXPECTED_NAMES
+    with pytest.raises(ValueError, match="left-turn-claim"):
+        workload.Expected("left-turn-claim", workload.left_turns_claimed)
+
+
+def test_update_says_a_phase_that_missed_what_its_runtime_expects_does_not_calibrate(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    after = {
+        "counts": {"fsync:a": 1},
+        "callers": {},
+        "stalls": [],
+        "expected_missing": ["left-turns-claim"],
+    }
+    report = tmp_path / "report.json"
+    report.write_text(
+        json.dumps({
+            "runtime": "local",
+            "phases": {"start": {"before": None, "after": after}},
+        })
+    )
+    budgets = tmp_path / "b.toml"
+    budgets.write_text(
+        '[runtimes.local.expects]\n"left-turns-claim" = "why"\n\n'
+        '[runtimes.local.phases.start.limits]\n"fsync:a" = 1\n'
+    )
+
+    code = cli.main([
+        "check",
+        *[str(report)] * 3,
+        "--update",
+        "--budgets",
+        str(budgets),
+    ])
+
+    assert code == 1
+    assert (
+        "Not updated: local/start (0 comparable runs); it needs 3 runs that settled,"
+        " had no failed request and saw what their runtime expects"
+    ) in " ".join(capsys.readouterr().err.split())
+
+
+def test_an_initialize_with_no_answer_stops_the_workload_early_and_the_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stopped: list[str] = []
+
+    async def start(self: AppServer) -> None:
+        self.stderr_path.write_text("Traceback (most recent call last):\nboom\n")
+
+    async def initialize(self: AppServer, *_args: Any, **_kwargs: Any) -> None:
+        raise NoAnswer.of("initialize", TimeoutError("nothing in 30 s"))
+
+    async def stop(self: AppServer, *_args: Any, **_kwargs: Any) -> None:
+        stopped.append(self.tag)
+
+    monkeypatch.setattr(AppServer, "start", start)
+    monkeypatch.setattr(AppServer, "initialize", initialize)
+    monkeypatch.setattr(AppServer, "stop", stop)
+
+    report = workload.run_workload(python="python", keep=tmp_path / "run")
+
+    assert report["stopped"] == (
+        "first server: initialize: client_TimeoutError: nothing in 30 s"
+    )
+    assert report["phases"] == {}
+    assert stopped == ["first"]
+    assert "--- server-first.stderr ---\nTraceback (most recent call last):\nboom" in (
+        capsys.readouterr().err
+    )
+
+
+def test_a_server_that_stops_answering_mid_run_stops_the_workload_early(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stopped: list[str] = []
+
+    async def nothing(self: AppServer, *_args: Any, **_kwargs: Any) -> Any:
+        return {}
+
+    async def stop(self: AppServer, *_args: Any, **_kwargs: Any) -> None:
+        stopped.append(self.tag)
+
+    async def snapshot(self: ProbedServer, **_kwargs: Any) -> dict[str, Any]:
+        raise NoAnswer.of("counters snapshot", ConnectionError("app server exited"))
+
+    for name in ("start", "initialize", "request"):
+        monkeypatch.setattr(AppServer, name, nothing)
+    monkeypatch.setattr(AppServer, "stop", stop)
+    monkeypatch.setattr(ProbedServer, "snapshot", snapshot)
+
+    report = asyncio.run(Workload(tmp_path, "python", None).run())
+
+    assert report["stopped"] == (
+        "counters snapshot: client_ConnectionError: app server exited"
+    )
+    assert stopped == ["first"]
+
+
+def test_check_of_a_run_that_stopped_early_says_so_instead_of_raise_the_budget(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    after = {"counts": {"fsync:a": 1}, "callers": {}, "stalls": []}
+    report = tmp_path / "report.json"
+    report.write_text(
+        json.dumps({
+            "runtime": "local",
+            "stopped": "first server: initialize: client_TimeoutError: nothing",
+            "phases": {"start": {"before": None, "after": after}},
+        })
+    )
+    budgets = tmp_path / "b.toml"
+    budgets.write_text(
+        '[runtimes.local.phases.start.limits]\n"fsync:a" = 1\n\n'
+        '[runtimes.local.phases.turns.limits]\n"fsync:a" = 1\n'
+    )
+
+    code = cli.main(["check", str(report), "--budgets", str(budgets)])
+
+    err = capsys.readouterr().err
+    assert code == 1
+    assert (
+        "The workload stopped early (first server: initialize: client_TimeoutError:"
+        " nothing): no budget was compared for the phases after it."
+    ) in err
+    assert "raise the number" not in err
+
+
+def test_check_points_a_violation_at_recalibrating_from_ci_not_a_local_update(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    after = {"counts": {"fsync:a": 2}, "callers": {}, "stalls": []}
+    report = tmp_path / "report.json"
+    report.write_text(
+        json.dumps({
+            "runtime": "local",
+            "phases": {"start": {"before": None, "after": after}},
+        })
+    )
+    budgets = tmp_path / "b.toml"
+    budgets.write_text('[runtimes.local.phases.start.limits]\n"fsync:a" = 1\n')
+
+    code = cli.main(["check", str(report), "--budgets", str(budgets)])
+
+    err = " ".join(capsys.readouterr().err.split())
+    assert code == 1
+    assert (
+        f"1 budget(s) exceeded. If the extra work is intended, raise the number in"
+        f" {budgets} (or recalibrate from the CI lanes' reports, see the README) so"
+        " reviewers see it."
+    ) in err
+    assert "--update" not in err
+
+
+def test_parse_ps_tree_extracts_root_rss_and_nested_descendants() -> None:
+    ps_output = (
+        "  100     1  12000\n"
+        "  200   100   4096\n"
+        "  201   100   2048\n"
+        "  300   200   1024\n"
+        "  400     1   8192\n"
+    )
+
+    assert workload.parse_ps_tree(ps_output, 100) == (12000, 3)
+    assert workload.parse_ps_tree(ps_output, 400) == (8192, 0)
+    assert workload.parse_ps_tree(ps_output, 999) == (None, None)

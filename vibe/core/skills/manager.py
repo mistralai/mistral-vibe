@@ -48,6 +48,7 @@ class _ParsedSkillFile:
     issues: tuple[SkillConfigIssue, ...]
     # Kept with the file's stamp: repointing a link changes the inode it stats.
     skill_dir: Path
+    had_io_error: bool = False
 
 
 type _FileStamp = tuple[int, int, int] | None
@@ -59,7 +60,17 @@ type _FileStamp = tuple[int, int, int] | None
 _parsed_skill_files: LRUCache[
     Path, tuple[tuple[_FileStamp, _FileStamp], _ParsedSkillFile]
 ] = LRUCache(maxsize=1024)
+_interned_skill_prompts: LRUCache[str, str] = LRUCache(maxsize=1024)
 _parsed_skill_files_lock = threading.Lock()
+
+
+def intern_skill_prompt(text: str) -> str:
+    with _parsed_skill_files_lock:
+        existing = _interned_skill_prompts.get(text)
+        if existing is not None:
+            return existing
+        _interned_skill_prompts[text] = text
+        return text
 
 
 def _file_stamp(path: Path) -> _FileStamp:
@@ -80,8 +91,9 @@ def _parse_skill_file(skill_path: Path) -> _ParsedSkillFile:
     if cached is not None and cached[0] == stamp:
         return cached[1]
     parsed = _read_skill_file(skill_path)
-    with _parsed_skill_files_lock:
-        _parsed_skill_files[skill_path] = (stamp, parsed)
+    if not parsed.had_io_error:
+        with _parsed_skill_files_lock:
+            _parsed_skill_files[skill_path] = (stamp, parsed)
     return parsed
 
 
@@ -95,9 +107,12 @@ def _read_skill_file(skill_path: Path) -> _ParsedSkillFile:
     metadata = SkillMetadata.model_validate(frontmatter)
 
     issues: tuple[SkillConfigIssue, ...] = ()
+    had_io_error = False
     try:
         openai_metadata = load_openai_skill_metadata(skill_path)
     except SkillParseError as e:
+        if isinstance(e.__cause__, OSError):
+            had_io_error = True
         metadata_path = openai_skill_metadata_path(skill_path)
         logger.warning("Failed to parse skill metadata at %s: %s", metadata_path, e)
         allows_implicit_invocation = False
@@ -112,10 +127,11 @@ def _read_skill_file(skill_path: Path) -> _ParsedSkillFile:
         )
     return _ParsedSkillFile(
         metadata=metadata,
-        prompt=body.strip(),
+        prompt=intern_skill_prompt(body.strip()),
         openai_allows_implicit_invocation=allows_implicit_invocation,
         issues=issues,
         skill_dir=skill_path.parent.resolve(),
+        had_io_error=had_io_error,
     )
 
 

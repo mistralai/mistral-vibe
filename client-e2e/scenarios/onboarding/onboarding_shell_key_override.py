@@ -35,7 +35,7 @@ timeline: Timeline = [
     take_snapshot(),  # theme -> auth method: the shell-key warning shows
     "\r",
     take_snapshot(),  # auth: Launch browser -> sign-in target, the shell-key warning shows
-    "\r",
+    "\x1b[A\r",
     take_snapshot(),  # Mistral AI: the override confirm arms and replaces the shell-key warning
     "\x1b[B",
     take_snapshot(),  # navigating disarms the confirm: the shell-key warning is back

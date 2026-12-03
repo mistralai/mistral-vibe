@@ -4,7 +4,7 @@ from pydantic import BaseModel, Field
 
 from vibe.core.config import DEFAULT_MISTRAL_API_ENV_KEY, VibeConfigSchema
 from vibe.core.tools.base import BaseTool, BaseToolConfig, BaseToolState, ToolPermission
-from vibe.utils.api_keys import resolve_api_key
+from vibe.utils.api_keys import has_resolved_credential
 
 
 class WebSearchSource(BaseModel):
@@ -36,14 +36,7 @@ class WebSearch(
 ):
     @classmethod
     def is_available(cls, config: VibeConfigSchema | None = None) -> bool:
-        if config is None:
-            return bool(resolve_api_key(DEFAULT_MISTRAL_API_ENV_KEY))
-
-        provider = config.get_mistral_provider()
-        if provider is None:
-            return bool(resolve_api_key(DEFAULT_MISTRAL_API_ENV_KEY))
-
-        return bool(resolve_api_key(cls._api_key_env_var(config)))
+        return has_resolved_credential(cls._api_key_env_var(config))
 
     @classmethod
     def _api_key_env_var(cls, config: VibeConfigSchema | None) -> str:

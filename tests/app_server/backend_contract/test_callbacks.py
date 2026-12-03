@@ -165,6 +165,49 @@ async def test_user_input_callback_round_trips_through_the_backend(
 
 @pytest.mark.one_path
 @pytest.mark.asyncio
+async def test_ask_user_question_rejects_unknown_llm_arguments(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_session: AppServerSession,
+) -> None:
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            backend_contract_mistral_response(
+                "",
+                tool_calls=[
+                    {
+                        "id": "question-bad-args",
+                        "index": 0,
+                        "function": {
+                            "name": "ask_user_question",
+                            "arguments": (
+                                '{"questions":[{"question":"Ship it?",'
+                                '"description":"CI is green","multiple":true,'
+                                '"options":[{"label":"Yes"},{"label":"No"}]}]}'
+                            ),
+                        },
+                    }
+                ],
+            ),
+            backend_contract_mistral_response("Fixed"),
+        ]
+    )
+    callbacks: list[CallbackRequested] = []
+
+    async for event in backend_contract_session.act("ask me"):
+        if isinstance(event, CallbackRequested):
+            callbacks.append(event)
+
+    assert callbacks == []
+    body = json.loads(backend_contract_mistral_api.calls[-1].request.content)
+    [tool_message] = [m for m in body["messages"] if m["role"] == "tool"]
+    assert "additional" in tool_message["content"].lower() or (
+        "description" in tool_message["content"]
+    )
+
+
+@pytest.mark.one_path
+@pytest.mark.asyncio
 async def test_an_answer_the_runtime_did_not_take_leaves_the_question_open(
     backend_contract_mistral_api: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
@@ -1115,11 +1158,12 @@ async def test_a_refusal_after_the_question_closed_keeps_the_connection(
     "output",
     [
         {"type": "user_input", "result": {"answers": "Yes"}},
+        {"type": "user_input", "result": {"answers": [], "canceled": True}},
         {"type": "approval", "decision": {"type": "approve"}},
         "Yes",
         None,
     ],
-    ids=["malformed", "another_kind", "not_an_object", "missing"],
+    ids=["malformed", "unknown_field", "another_kind", "not_an_object", "missing"],
 )
 @pytest.mark.asyncio
 async def test_a_malformed_answer_is_refused_and_the_question_stays_open(

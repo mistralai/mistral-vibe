@@ -36,7 +36,7 @@ import logging
 import os
 from pathlib import Path
 import secrets
-from typing import IO, Any, Literal
+from typing import IO, Any, Literal, Protocol
 import uuid
 
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -72,7 +72,8 @@ type Method = Literal[
 # owner signed in, so its left turns count. ``answer`` comes with
 # ``pending_callback_answer`` only.
 type AnswerHere = Callable[
-    [Owner, bool, Method, PendingCallbackAnswerParams | None], Awaitable[ProtocolModel]
+    [Owner, bool, Method, PendingCallbackAnswerParams | None, str | None],
+    Awaitable[ProtocolModel],
 ]
 
 # What each request asks a peer, as a warning names it.
@@ -83,9 +84,18 @@ _ASKED: dict[Method, str] = {
     "pending_callback_answer": "the answer to an open callback",
     "states_changed": "that the owner's session states changed",
 }
-# A request about one session, answered by the channel holding it; None when
-# none does.
-type AnswerHeld = Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any] | None]]
+
+
+class AnswerHeld(Protocol):
+    async def __call__(
+        self,
+        session_id: str,
+        method: str,
+        params: dict[str, Any],
+        *,
+        owner: Owner | None = None,
+    ) -> dict[str, Any] | None: ...
+
 
 # Under the Vibe home.
 APP_SERVERS = Path("active") / "app-servers"
@@ -96,7 +106,6 @@ _REQUEST_TIMEOUT_S = 5.0
 # The holder may first settle an attach of the session, which takes long for a
 # large one; under the send tool's own limit.
 HELD_TIMEOUT_S = 150.0
-# What another session's tools ask of the session a process holds.
 HELD_METHODS: frozenset[str] = frozenset({
     "session/read",
     "session/turn/enqueue",
@@ -104,6 +113,9 @@ HELD_METHODS: frozenset[str] = frozenset({
     "session/rename",
     "session/pin",
     "session/markAsSeen",
+    "session/markAsUnseen",
+    "session/move",
+    "session/relocate",
 })
 
 
@@ -145,6 +157,7 @@ class _Request(BaseModel):
     # What the owner's turns count; a notice of changed states carries none.
     account: bool = False
     answer: PendingCallbackAnswerParams | None = None
+    session_id: str | None = None
 
 
 class _HeldRequest(BaseModel):
@@ -155,6 +168,7 @@ class _HeldRequest(BaseModel):
     session_id: str
     request: str
     params: dict[str, Any]
+    owner: Owner | None = None
 
 
 class _HeldReply(BaseModel):
@@ -253,7 +267,7 @@ class TurnsInFlightPeers:
             params=answer,
         )
 
-    def tell_states_changed(self, owner: Owner) -> None:
+    def tell_states_changed(self, owner: Owner, session_id: str) -> None:
         """Tell the listening peers, once this process answers them, that the
         state of one of ``owner``'s sessions here changed; nothing waits for them.
         """
@@ -265,6 +279,7 @@ class TurnsInFlightPeers:
                 "states_changed",
                 SessionStatesChangeHeard,
                 READ_TIMEOUT_S,
+                session_id=session_id,
                 states_only=True,
             )
         )
@@ -283,7 +298,13 @@ class TurnsInFlightPeers:
         )
 
     async def answer_held(
-        self, process_id: int, session_id: str, method: str, params: dict[str, Any]
+        self,
+        process_id: int,
+        session_id: str,
+        method: str,
+        params: dict[str, Any],
+        *,
+        owner: Owner | None = None,
     ) -> dict[str, Any] | None:
         """``method`` answered by the process ``process_id`` that holds the
         session; None when it does not hold it. Raises ``ProcessUnreachable``
@@ -297,7 +318,11 @@ class TurnsInFlightPeers:
         if peer is None:
             raise ProcessUnreachable(process_id)
         request = _HeldRequest(
-            token=peer.token, session_id=session_id, request=method, params=params
+            token=peer.token,
+            session_id=session_id,
+            request=method,
+            params=params,
+            owner=owner,
         )
         try:
             reader, writer = await asyncio.wait_for(
@@ -337,6 +362,7 @@ class TurnsInFlightPeers:
         *,
         account: bool = False,
         params: PendingCallbackAnswerParams | None = None,
+        session_id: str | None = None,
         states_only: bool = False,
     ) -> tuple[list[T], list[UnansweredProcess]]:
         peers = await asyncio.to_thread(
@@ -346,7 +372,9 @@ class TurnsInFlightPeers:
             return [], []
         asked = await asyncio.gather(
             *(
-                _ask_one(peer, owner, account, method, answer, timeout, params)
+                _ask_one(
+                    peer, owner, account, method, answer, timeout, params, session_id
+                )
                 for peer in peers
             )
         )
@@ -373,7 +401,11 @@ class TurnsInFlightPeers:
                 reply: BaseModel = await self._held_reply(request)
             else:
                 reply = await self._answer_here(
-                    request.owner, request.account, request.method, request.answer
+                    request.owner,
+                    request.account,
+                    request.method,
+                    request.answer,
+                    request.session_id,
                 )
             writer.write(reply.model_dump_json(by_alias=True).encode() + b"\n")
             await writer.drain()
@@ -390,7 +422,7 @@ class TurnsInFlightPeers:
             return _HeldReply(held=False)
         try:
             result = await self._answer_held(
-                request.session_id, request.request, request.params
+                request.session_id, request.request, request.params, owner=request.owner
             )
         except (RequestFailure, SessionBackendError) as exc:
             return _HeldReply(
@@ -449,9 +481,15 @@ async def _ask_one[T: ProtocolModel](
     answer: type[T],
     timeout: float,
     params: PendingCallbackAnswerParams | None = None,
+    session_id: str | None = None,
 ) -> T | UnansweredProcess:
     request = _Request(
-        token=peer.token, method=method, owner=owner, account=account, answer=params
+        token=peer.token,
+        method=method,
+        owner=owner,
+        account=account,
+        answer=params,
+        session_id=session_id,
     )
     reason: Literal["timed_out", "unreachable", "failed"]
     try:

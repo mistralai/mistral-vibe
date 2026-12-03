@@ -16,6 +16,8 @@ from tests.app_server.backend_contract.conftest import (
 )
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server.models import (
+    CompletedEffectState,
+    PublicEffectEntry,
     PublicMessageEntry,
     PublicNoticeEntry,
     ScheduledLoopFiredNoticeDetail,
@@ -24,6 +26,7 @@ from vibe.app_server.protocol import (
     AppServerResponseError,
     ClientCapabilities,
     ProtocolErrorCode,
+    ScheduledLoopSchedule,
     SessionOptions,
     SessionReadParams,
     SessionReadResponse,
@@ -54,6 +57,413 @@ async def test_loop_resource_supports_crud(
     assert deleted == first
     assert cleared == 1
     assert await backend_contract_session.resources.loops.list() == []
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+async def test_loop_update_keeps_the_legacy_string_schedule_without_a_base(
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_session: AppServerSession,
+) -> None:
+    """*Prepare*: A loop, edited elsewhere since an older CLI listed it.
+    *Do*: Send that CLI's `interval` string update, which carries no base.
+    *Assert*: The edit applies, as it did before typed schedules.
+    """
+    session = backend_contract_session
+    original = await session.resources.loops.create("10m", "original")
+    edited = ScheduledLoopSchedule(interval_seconds=600, cron=None)
+    await session.resources.loops.update(
+        original.id,
+        "edited elsewhere",
+        schedule=edited,
+        expected_prompt="original",
+        expected_schedule=edited,
+    )
+
+    response = await backend_contract_connection.client.request(
+        "loops/update",
+        {
+            "sessionId": session.session_id,
+            "loopId": original.id,
+            "interval": "1h",
+            "prompt": "legacy edit",
+        },
+    )
+
+    assert (response["loop"]["prompt"], response["loop"]["intervalSeconds"]) == (
+        "legacy edit",
+        3600,
+    )
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("schedule", "expected"),
+    [
+        ({"schedule": {"intervalSeconds": 600, "cron": None}}, (600, None)),
+        (
+            {"schedule": {"intervalSeconds": None, "cron": "0  9 * * 1-5"}},
+            (None, "0 9 * * 1-5"),
+        ),
+        ({"interval": "10m"}, (600, None)),
+        ({"cron": "0  9 * * 1-5"}, (None, "0 9 * * 1-5")),
+    ],
+)
+async def test_loop_create_takes_a_typed_or_an_older_clients_string_schedule(
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_session: AppServerSession,
+    schedule: dict[str, object],
+    expected: tuple[int | None, str | None],
+) -> None:
+    """*Prepare*: An attached session with no loops.
+    *Do*: Create a loop with a typed schedule, or the strings older CLIs send.
+    *Assert*: Both shapes create the same loop.
+    """
+    session = backend_contract_session
+
+    response = await backend_contract_connection.client.request(
+        "loops/create", {"sessionId": session.session_id, "prompt": "check", **schedule}
+    )
+
+    loop = response["loop"]
+    assert (loop["intervalSeconds"], loop.get("cron")) == expected
+    assert [item.id for item in await session.resources.loops.list()] == [loop["id"]]
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("params", "reason"),
+    [
+        (
+            {"schedule": {"intervalSeconds": 600, "cron": None}, "interval": "10m"},
+            "not both",
+        ),
+        (
+            {
+                "schedule": {"intervalSeconds": None, "cron": "0 9 * * *"},
+                "cron": "0 9 * * *",
+            },
+            "not both",
+        ),
+        ({"schedule": {"intervalSeconds": 366 * 86_400, "cron": None}}, "at most 365d"),
+        ({"interval": "366d"}, "at most 365d"),
+        ({"schedule": {"intervalSeconds": None, "cron": "0 0 30 2 *"}}, "Invalid cron"),
+        ({"cron": "0 0 30 2 *"}, "Invalid cron"),
+        (
+            {"schedule": {"intervalSeconds": 600, "cron": None}, "prompt": "/x"},
+            "start with '/'",
+        ),
+        ({"interval": "10m", "prompt": "/x"}, "start with '/'"),
+    ],
+)
+async def test_loop_create_validates_typed_and_string_schedules_alike(
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_session: AppServerSession,
+    params: dict[str, object],
+    reason: str,
+) -> None:
+    """*Prepare*: An attached session with no loops.
+    *Do*: Create loops that are invalid, in either schedule shape or both at once.
+    *Assert*: Each is invalid params with the same reason, and no loop exists.
+    """
+    session = backend_contract_session
+
+    with pytest.raises(AppServerResponseError) as exc_info:
+        await backend_contract_connection.client.request(
+            "loops/create",
+            {"sessionId": session.session_id, "prompt": "check", **params},
+        )
+
+    assert exc_info.value.error.code is ProtocolErrorCode.INVALID_PARAMS
+    assert reason in str(exc_info.value)
+    assert await session.resources.loops.list() == []
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"expectedPrompt": None},
+        {"expectedSchedule": None},
+        {"schedule": None},
+        {"interval": "1h"},
+    ],
+)
+async def test_loop_update_rejects_a_typed_edit_without_its_base(
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_session: AppServerSession,
+    change: dict[str, object],
+) -> None:
+    """*Prepare*: A loop.
+    *Do*: Send a typed update missing its schedule or base, or mixing in a string.
+    *Assert*: It is invalid and the loop is unchanged.
+    """
+    session = backend_contract_session
+    original = await session.resources.loops.create("10m", "original")
+    wire_schedule = {"intervalSeconds": 600, "cron": None}
+    params: dict[str, object] = {
+        "sessionId": session.session_id,
+        "loopId": original.id,
+        "prompt": "edited",
+        "schedule": wire_schedule,
+        "expectedPrompt": "original",
+        "expectedSchedule": wire_schedule,
+    }
+    params.update(change)
+    params = {key: value for key, value in params.items() if value is not None}
+
+    with pytest.raises(AppServerResponseError) as exc_info:
+        await backend_contract_connection.client.request("loops/update", params)
+
+    assert exc_info.value.error.code is ProtocolErrorCode.INVALID_PARAMS
+    assert await session.resources.loops.list() == [original]
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+async def test_a_stale_legacy_loop_update_with_a_base_conflicts(
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_session: AppServerSession,
+) -> None:
+    """*Prepare*: A loop, then edited elsewhere.
+    *Do*: Update it with an older client's `interval` string and the prompt it
+    last read as `expectedPrompt`.
+    *Assert*: The update conflicts rather than overwriting the other edit.
+    """
+    # Prepare
+    session = backend_contract_session
+    loops = session.resources.loops
+    original = await loops.create("10m", "original")
+    schedule = ScheduledLoopSchedule(interval_seconds=600, cron=None)
+    edited = await loops.update(
+        original.id,
+        "edited elsewhere",
+        schedule=schedule,
+        expected_prompt="original",
+        expected_schedule=schedule,
+    )
+
+    # Do
+    with pytest.raises(AppServerResponseError) as exc_info:
+        await backend_contract_connection.client.request(
+            "loops/update",
+            {
+                "sessionId": session.session_id,
+                "loopId": original.id,
+                "prompt": "stale edit",
+                "interval": "1h",
+                "expectedPrompt": "original",
+            },
+        )
+
+    # Assert
+    assert exc_info.value.error.code is ProtocolErrorCode.CONFLICT
+    assert await loops.list() == [edited]
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cron", [None, "0 9 * * 1-5"])
+async def test_loop_update_rpc_is_prompt_only_and_retry_safe(
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_session: AppServerSession,
+    cron: str | None,
+) -> None:
+    """The real camelCase RPC edits in place, rejects stale edits and permits retries."""
+    session = backend_contract_session
+    loops = session.resources.loops
+    original = await loops.create(
+        "10m" if cron is None else None, "original", cron=cron
+    )
+    schedule = ScheduledLoopSchedule(
+        interval_seconds=original.interval_seconds, cron=original.cron
+    )
+    wire_schedule = {"intervalSeconds": original.interval_seconds, "cron": cron}
+    params = {
+        "sessionId": session.session_id,
+        "loopId": original.id,
+        "prompt": "edited",
+        "schedule": wire_schedule,
+        "expectedPrompt": "original",
+        "expectedSchedule": wire_schedule,
+    }
+    response = await backend_contract_connection.client.request("loops/update", params)
+    updated = type(original).model_validate(response["loop"])
+    assert updated.prompt == "edited"
+    assert updated.model_dump(exclude={"prompt"}) == original.model_dump(
+        exclude={"prompt"}
+    )
+    assert (
+        await backend_contract_connection.client.request("loops/update", params)
+        == response
+    )
+    with pytest.raises(AppServerResponseError) as exc_info:
+        await backend_contract_connection.client.request(
+            "loops/update", {**params, "prompt": "stale edit"}
+        )
+    assert exc_info.value.error.code is ProtocolErrorCode.CONFLICT
+    assert await loops.list() == [updated]
+    assert await loops.update(
+        original.id,
+        "resource edit",
+        schedule=schedule,
+        expected_prompt="edited",
+        expected_schedule=schedule,
+    ) == (original.model_copy(update={"prompt": "resource edit"}))
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+async def test_loop_update_rpc_refuses_an_edit_whose_schedule_changed_since_opened(
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_session: AppServerSession,
+) -> None:
+    """*Prepare*: A loop every 10 minutes, rescheduled hourly elsewhere.
+    *Do*: Save a prompt edit opened on the 10-minute schedule, keeping it.
+    *Assert*: The stale base is a conflict and the hourly loop is unchanged.
+    """
+    # Prepare
+    loops = backend_contract_session.resources.loops
+    original = await loops.create("10m", "original")
+    opened = {"intervalSeconds": 600, "cron": None}
+    hourly = await loops.update(
+        original.id,
+        "original",
+        schedule=ScheduledLoopSchedule(interval_seconds=3600, cron=None),
+        expected_prompt="original",
+        expected_schedule=ScheduledLoopSchedule(interval_seconds=600, cron=None),
+    )
+
+    # Do
+    with pytest.raises(AppServerResponseError) as exc_info:
+        await backend_contract_connection.client.request(
+            "loops/update",
+            {
+                "sessionId": backend_contract_session.session_id,
+                "loopId": original.id,
+                "prompt": "edited",
+                "schedule": opened,
+                "expectedPrompt": "original",
+                "expectedSchedule": opened,
+            },
+        )
+
+    # Assert
+    assert exc_info.value.error.code is ProtocolErrorCode.CONFLICT
+    assert await loops.list() == [hourly]
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"prompt": "  "},
+        {"prompt": "/command"},
+        {"interval": "5s"},
+        {"cron": "0 0 31 2 *"},
+        {"loopId": "missing"},
+        {"sessionId": "another-session"},
+    ],
+)
+async def test_loop_update_rpc_rejects_invalid_edits_without_mutating(
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_session: AppServerSession,
+    changes: dict[str, str],
+) -> None:
+    """Prompt editing neither changes schedules nor reaches another session."""
+    session = backend_contract_session
+    loop = await session.resources.loops.create("10m", "original")
+    with pytest.raises(AppServerResponseError) as exc_info:
+        await backend_contract_connection.client.request(
+            "loops/update",
+            {
+                "sessionId": session.session_id,
+                "loopId": loop.id,
+                "prompt": "edited",
+                "expectedPrompt": "original",
+                **changes,
+            },
+        )
+    assert exc_info.value.error.code in {
+        ProtocolErrorCode.INVALID_PARAMS,
+        ProtocolErrorCode.NOT_FOUND,
+    }
+    assert await session.resources.loops.list() == [loop]
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["loops/update", "loops/delete", "loops/run"])
+async def test_a_loop_removed_meanwhile_is_not_found(
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_session: AppServerSession,
+    method: str,
+) -> None:
+    """*Prepare*: A loop an editor opened, then deleted elsewhere.
+    *Do*: Save, delete or run it by its id.
+    *Assert*: The app server answers not_found, not invalid params.
+    """
+    session = backend_contract_session
+    loop = await session.resources.loops.create("10m", "original")
+    await session.resources.loops.delete(loop.id)
+    opened = {"intervalSeconds": 600, "cron": None}
+    params: dict[str, object] = {"sessionId": session.session_id, "loopId": loop.id}
+    if method == "loops/update":
+        params |= {
+            "prompt": "edited",
+            "schedule": opened,
+            "expectedPrompt": "original",
+            "expectedSchedule": opened,
+        }
+
+    with pytest.raises(AppServerResponseError) as exc_info:
+        await backend_contract_connection.client.request(method, params)
+
+    assert exc_info.value.error.code is ProtocolErrorCode.NOT_FOUND
+    # Tells a missing loop from a missing session, which is not_found too.
+    assert isinstance(exc_info.value.error.data, dict)
+    assert exc_info.value.error.data.get("harnessCode") == "loop_not_found"
+    assert await session.resources.loops.list() == []
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "schedule",
+    [
+        {"interval": "29s"},
+        {"interval": "30.5s"},
+        {"interval": True},
+        {"interval": "60s", "cron": "0 9 * * *"},
+        {"cron": " "},
+        {"cron": "0 0 31 2 *"},
+        {"schedule": {"intervalSeconds": 29, "cron": None}},
+    ],
+)
+async def test_loop_update_rejects_invalid_schedule_atomically(
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_session: AppServerSession,
+    schedule: dict[str, object],
+) -> None:
+    """Invalid recurrences reject the entire prompt and schedule edit."""
+    session = backend_contract_session
+    original = await session.resources.loops.create("10m", "original")
+    with pytest.raises(AppServerResponseError) as exc_info:
+        await backend_contract_connection.client.request(
+            "loops/update",
+            {
+                "sessionId": session.session_id,
+                "loopId": original.id,
+                "prompt": "edited",
+                **schedule,
+            },
+        )
+    assert exc_info.value.error.code is ProtocolErrorCode.INVALID_PARAMS
+    assert await session.resources.loops.list() == [original]
 
 
 @pytest.mark.both_paths
@@ -197,6 +607,17 @@ async def test_loop_mutations_reach_the_subscribed_session_state(
         loop = await loops.create("10m", "Build watch\nCheck the build.")
         await asyncio.wait_for(reported(1), timeout=5)
         assert session.state.session.loops == [loop]
+        ten_minutes = ScheduledLoopSchedule(interval_seconds=600, cron=None)
+        updated = await loops.update(
+            loop.id,
+            "Updated watch\nCheck the tests.",
+            schedule=ten_minutes,
+            expected_prompt="Build watch\nCheck the build.",
+            expected_schedule=ten_minutes,
+        )
+        async with asyncio.timeout(5):
+            while session.state.session.loops != [updated]:
+                await asyncio.sleep(0.01)
         await loops.delete(loop.id)
         await asyncio.wait_for(reported(0), timeout=5)
         await loops.create("10m", "Build watch\nCheck the build.")
@@ -254,7 +675,7 @@ async def test_a_loop_keeps_a_session_closed_before_its_first_prompt(
 ) -> None:
     """*Prepare*: A new persisted session that has sent no prompt.
     *Do*: Create a loop, close the session, then resume it from a new Host.
-    *Assert*: The session is listed and resumes with its loop and no history.
+    *Assert*: The session resumes with its loop and host card, without a model turn.
     """
     # Prepare
     session = await backend_contract_persistent_connection.host.open_session()
@@ -276,6 +697,7 @@ async def test_a_loop_keeps_a_session_closed_before_its_first_prompt(
         try:
             restored = await resumed.resources.loops.list()
             history = resumed.history
+            assert resumed.state.latest_turn is None
         finally:
             await resumed.close()
     finally:
@@ -284,7 +706,13 @@ async def test_a_loop_keeps_a_session_closed_before_its_first_prompt(
     # Assert
     assert session_id in {item.id for item in listed}
     assert restored == [loop]
-    assert history == []
+    [card] = history
+    assert isinstance(card, PublicEffectEntry)
+    assert card.turn_id is None
+    assert card.tool_call_id is None
+    assert card.detail.tool_name == "vibe.cron"
+    assert isinstance(card.state, CompletedEffectState)
+    assert loop.id in card.state.output_text
 
 
 @pytest.mark.one_path

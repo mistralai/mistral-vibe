@@ -2,6 +2,7 @@ use crate::core::capabilities::HookBindingIndex;
 use crate::core::error::CoreError;
 use crate::core::features::large_output;
 use crate::core::features::programmatic_tool_calling::{ProgramContext, ResolvedProgramOperation};
+use crate::core::features::repeated_tool_failure::{ProgramCalls, ProgramLimit};
 use crate::core::features::tool_discovery::{SearchRequest, ToolDiscoveryResult};
 use crate::core::hooks::HookPoint;
 use crate::core::hooks::HookToolKey;
@@ -28,6 +29,7 @@ pub(crate) struct ToolContext<'a> {
     /// Context length at dispatch time. Seeds replay-stable execution ids.
     pub(crate) message_count: usize,
     permission_policy: Option<&'a PermissionPolicy>,
+    program_limit: Option<ProgramLimit<'a>>,
 }
 
 impl<'a> ToolContext<'a> {
@@ -37,6 +39,7 @@ impl<'a> ToolContext<'a> {
         turn_id: &'a str,
         message_count: usize,
         permission_policy: Option<&'a PermissionPolicy>,
+        program_limit: Option<ProgramLimit<'a>>,
     ) -> Self {
         Self {
             tools,
@@ -44,6 +47,7 @@ impl<'a> ToolContext<'a> {
             turn_id,
             message_count,
             permission_policy,
+            program_limit,
         }
     }
 
@@ -96,6 +100,14 @@ impl<'a> ToolContext<'a> {
     }
 
     pub(crate) fn with_program_context<R>(&self, apply: impl FnOnce(ProgramContext<'_>) -> R) -> R {
+        self.with_program_context_after(&[], apply)
+    }
+
+    pub(crate) fn with_program_context_after<R>(
+        &self,
+        earlier_siblings: &[Option<ProgramCalls>],
+        apply: impl FnOnce(ProgramContext<'_>) -> R,
+    ) -> R {
         let resolve_operation = |name: &str, arguments: Value| {
             let tool = self.tools.resolve_program_call(name, arguments)?;
             let pre_hook_binding_ids =
@@ -111,6 +123,7 @@ impl<'a> ToolContext<'a> {
         let admit = |call: &ExternalToolCall| self.admit(call);
         apply(ProgramContext::new(
             self.tools.program_descriptors(),
+            self.tools.agent_types(),
             self.tools.programmatic_settings(),
             self.turn_id,
             self.message_count,
@@ -118,6 +131,18 @@ impl<'a> ToolContext<'a> {
             &post_hook_binding_ids,
             &effective_call,
             &admit,
+            self.program_limit,
+            earlier_siblings,
         ))
+    }
+
+    pub(crate) fn counts_repeated_failures(&self) -> bool {
+        self.program_limit.is_some()
+    }
+
+    pub(crate) fn stored_program_calls(&self, call_id: &str) -> Option<ProgramCalls> {
+        self.program_limit
+            .and_then(|limit| limit.stored(call_id))
+            .cloned()
     }
 }

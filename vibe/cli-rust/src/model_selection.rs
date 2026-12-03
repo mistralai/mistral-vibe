@@ -80,7 +80,8 @@ fn event_model(alias: &str) -> String {
     }
 }
 
-fn with_base(properties: Value) -> BTreeMap<String, Value> {
+/// The base properties every Vibe CLI picker event shares.
+pub fn with_base(properties: Value) -> BTreeMap<String, Value> {
     let mut map = bmap(json!({"source": "session", "host_kind": "local"}));
     map.extend(bmap(properties));
     map

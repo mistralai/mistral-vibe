@@ -18,4 +18,5 @@ MOUSE_OFF_ENV = {
     "PATH": f"{_bin}{os.pathsep}{os.environ['PATH']}",
     "TMUX": "/tmp/vibe-e2e-tmux/default,1,0",
     "TMUX_PANE": "%1",
+    "TERM_PROGRAM": "tmux",
 }

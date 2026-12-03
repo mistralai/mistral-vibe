@@ -284,7 +284,11 @@ fn subagent_list_event(app: &mut App, event: MouseEvent) {
 }
 
 /// Selecting an owned region copies its text; it has no click action.
-fn owned_region_event(app: &mut App, event: MouseEvent, press: fn(&mut App, (u16, u16))) {
+pub(crate) fn owned_region_event(
+    app: &mut App,
+    event: MouseEvent,
+    press: fn(&mut App, (u16, u16)),
+) {
     let at = (event.column, event.row);
     match event.kind {
         MouseEventKind::Down(MouseButton::Left) => press(app, at),
@@ -483,13 +487,13 @@ pub fn toggle_effect_at(app: &mut App, row: u16) {
         let Some(reveal) = child.transcript.toggle_fold(expanded, &id) else {
             return;
         };
-        child.transcript_cache.invalidate_layouts();
+        child.transcript_cache.invalidate_layout();
         reveal
     } else {
         let Some(reveal) = app.view.transcript.toggle_fold(expanded, &id) else {
             return;
         };
-        app.view.transcript_cache.invalidate_layouts();
+        app.view.transcript_cache.invalidate_layout();
         reveal
     };
     // A toggling click ends the chain, so the next click toggles again instead of selecting a word.

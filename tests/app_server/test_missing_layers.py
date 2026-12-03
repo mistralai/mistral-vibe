@@ -60,18 +60,20 @@ from vibe.core.identity_cache import IdentityCache
 from vibe.core.model_catalog import ModelCatalogResponse, parse_model_catalog_response
 from vibe.core.platform_auth import PlatformCredentialProvider
 from vibe.core.trusted_folders import TrustedFoldersManager
-from vibe.setup.auth import _oidc_runtime
+from vibe.setup.auth import _oidc_runtime, _oidc_tenant
 from vibe.setup.auth._oidc_config import OidcConfig
 from vibe.setup.auth._oidc_credentials import (
     OidcCredentialStore,
-    OidcTenant,
+    OidcTenant as StoredOidcTenant,
     OidcTokens,
 )
+from vibe.setup.auth._oidc_tenant import OidcTenant
 from vibe.setup.auth.whoami import WhoAmICache
 
 
 @pytest.fixture
 def oidc_credentials(monkeypatch):
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
     monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID", raising=False)
@@ -90,25 +92,26 @@ def oidc_credentials(monkeypatch):
         )
     ]
     monkeypatch.setattr(OidcCredentialStore, "_load", lambda self: current[0])
+    monkeypatch.setattr(
+        OidcCredentialStore, "_save", lambda self, value: current.__setitem__(0, value)
+    )
+    monkeypatch.setattr(
+        _oidc_runtime,
+        "_resolve_id_token",
+        lambda: current[0].id_token.get_secret_value(),
+    )
 
-    async def headers(url):
+    async def discover(audience, id_token, workspace_id):
+        del audience, id_token, workspace_id
         tokens = current[0]
         assert tokens is not None
-        tenant = OidcTenant(
-            selection="",
+        return OidcTenant(
             organization_id="org-" + tokens.subject,
             workspace_id="workspace-" + tokens.subject,
         )
-        # What discovery does: the tenant is stored with the session.
-        current[0] = tokens.model_copy(update={"tenant": tenant})
-        return {
-            "Authorization": "Bearer " + tokens.id_token.get_secret_value(),
-            "x-external-organization-id": tenant.organization_id,
-            "x-external-workspace-id": tenant.workspace_id,
-        }
 
-    resolve = AsyncMock(side_effect=headers)
-    monkeypatch.setattr(_oidc_runtime, "oidc_headers", resolve)
+    resolve = AsyncMock(side_effect=discover)
+    monkeypatch.setattr(_oidc_tenant, "discover_tenant", resolve)
     return current, resolve
 
 
@@ -187,6 +190,10 @@ class _Remote:
             ),
         )
         monkeypatch.setattr(WhoAmICache, "resolve", AsyncMock(return_value=None))
+        monkeypatch.setattr(
+            "vibe.setup.auth.whoami.SharedAccountGateway.resolve_cached",
+            AsyncMock(return_value=None),
+        )
         # Every model catalog server of the test answers here.
         monkeypatch.setattr(
             FakeModelCatalogServer,
@@ -287,6 +294,7 @@ def _handler(*, process_services: ProcessServices) -> HostRequestHandler:
         worktrees=process_services.worktrees,
         experiments=process_services.experiments,
         model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
     )
 
 
@@ -353,7 +361,8 @@ async def test_oidc_tenant_resolution_timeout_keeps_local_defaults(
 ):
     _, resolve = oidc_credentials
 
-    async def blocked(url):
+    async def blocked(audience, id_token, workspace_id):
+        del audience, id_token, workspace_id
         await asyncio.Event().wait()
 
     resolve.side_effect = blocked
@@ -375,6 +384,7 @@ async def test_tenant_timeout_does_not_wait_for_discovery_worker(
 
     from vibe.app_server._cached_layers import apply_cached_layers
     from vibe.core.config import build_default_orchestrator
+    from vibe.core.telemetry.send import mistral_credential_cache_key
 
     _, resolve = oidc_credentials
     started = asyncio.Event()
@@ -382,11 +392,11 @@ async def test_tenant_timeout_does_not_wait_for_discovery_worker(
     loop = asyncio.get_running_loop()
 
     def discover():
-        with _oidc_runtime._tenant_lock:
-            loop.call_soon_threadsafe(started.set)
-            assert release.wait(2)
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(2)
 
-    async def blocked(url):
+    async def blocked(audience, id_token, workspace_id):
+        del audience, id_token, workspace_id
         await asyncio.to_thread(discover)
 
     resolve.side_effect = blocked
@@ -403,7 +413,7 @@ async def test_tenant_timeout_does_not_wait_for_discovery_worker(
         await asyncio.wait_for(started.wait(), 1)
         assert await asyncio.wait_for(pending, 0.2) == (None, None, None)
         # A repeated cache lookup must not stall the app-server loop either.
-        assert _oidc_runtime.stored_oidc_cache_key() is None
+        assert mistral_credential_cache_key(orchestrator.config) is None
     finally:
         release.set()
         await asyncio.gather(pending, return_exceptions=True)
@@ -439,9 +449,16 @@ async def test_account_switch_during_picker_fetch_never_caches_previous_response
     tokens = current[0]
     assert tokens is not None
     current[0] = tokens.model_copy(
-        update={"subject": "user-b", "id_token": SecretStr("id-b")}
+        update={
+            "subject": "user-b",
+            "id_token": SecretStr("id-b"),
+            "tenant": StoredOidcTenant(
+                selection="",
+                organization_id="org-user-b",
+                workspace_id="workspace-user-b",
+            ),
+        }
     )
-    await resolve("https://api.mistral.ai/v1")
     release.set()
     await pending
     config = VibeConfigSchema()
@@ -838,6 +855,7 @@ class _RecordingHost(HostRequestHandler):
             worktrees=process_services.worktrees,
             experiments=process_services.experiments,
             model_catalog=process_services.model_catalog,
+            session_configs=process_services.session_configs,
         )
         self.dispatched: list[tuple[str, str | None, ClientInfo | None]] = []
 

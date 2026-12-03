@@ -289,7 +289,7 @@ pub fn cells(grid: Option<Grid>, event: MouseEvent) -> (MouseEvent, f64) {
     (cells, row)
 }
 
-/// Drops motion reports on the previous cell, or the previous eighth of a cell for drags.
+/// Drops motion reports on the previous cell, or for drags on the previous reported row (a pixel row under pixel reports).
 #[derive(Default)]
 pub struct Coalesce(Option<(MouseEventKind, u16, u16, KeyModifiers)>);
 
@@ -301,8 +301,13 @@ impl Coalesce {
         };
         let (cell, row) = cells(grid, *mouse);
         let drag = matches!(mouse.kind, MouseEventKind::Drag(_));
-        // Unclamped, so a move into the padding below the last row is not dropped as the footer's cell.
-        let row = if drag { (row * 8.0) as u16 } else { row as u16 };
+        let row = if drag {
+            // Raw rows: a scrollbar drag, the only gesture left on pixel reports, scrolls per pixel.
+            mouse.row
+        } else {
+            // Unclamped, so a move into the padding below the last row is not dropped as the footer's cell.
+            row as u16
+        };
         let key = (mouse.kind, cell.column, row, mouse.modifiers);
         if (drag || mouse.kind == MouseEventKind::Moved) && self.0 == Some(key) {
             return false;

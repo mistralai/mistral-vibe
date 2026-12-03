@@ -3,6 +3,7 @@ use std::sync::Arc;
 use pyo3::create_exception;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyBytes;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -135,6 +136,18 @@ impl PyHarnessSession {
         .map_err(PyValueError::new_err)
     }
 
+    /// Returns active-turn user and context messages in commit order as JSON
+    /// (excludes notifications; returns `[]` when idle).
+    fn pending_model_input(&self, py: Python<'_>) -> PyResult<String> {
+        let engine = Arc::clone(&self.engine);
+        let handle = self.required_handle()?;
+        py.detach(move || {
+            let messages = engine.pending_model_input(handle)?;
+            encode_json(&messages)
+        })
+        .map_err(PyValueError::new_err)
+    }
+
     fn export_conversation(&self, py: Python<'_>, context: &str) -> PyResult<String> {
         let engine = Arc::clone(&self.engine);
         let handle = self.required_handle()?;
@@ -200,7 +213,31 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
         unmatched_permission_tool_patterns,
         module
     )?)?;
-    module.add_function(wrap_pyfunction!(validate_permission_pattern, module)?)
+    module.add_function(wrap_pyfunction!(validate_permission_pattern, module)?)?;
+    module.add_function(wrap_pyfunction!(normalize_image, module)?)
+}
+
+/// The image `data` of media type `mime_type` within the limits Core keeps for
+/// an inline image in history, as bytes and their media type: `data` and
+/// `mime_type` themselves when the image already fits, a shrunk copy when it
+/// does not, or `None` when it cannot be brought within them. See
+/// `normalize_image_bytes` in Core.
+#[pyfunction]
+fn normalize_image<'py>(
+    py: Python<'py>,
+    data: Bound<'py, PyBytes>,
+    mime_type: String,
+) -> Option<(Bound<'py, PyBytes>, String)> {
+    use crate::core::NormalizedImage;
+
+    let bytes = data.as_bytes();
+    match py.detach(|| crate::core::normalize_image_bytes(bytes)) {
+        NormalizedImage::Unchanged => Some((data, mime_type)),
+        NormalizedImage::Replaced { data, mime_type } => {
+            Some((PyBytes::new(py, &data), mime_type.to_owned()))
+        }
+        NormalizedImage::Omitted => None,
+    }
 }
 
 #[pyfunction]

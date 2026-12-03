@@ -115,7 +115,7 @@ fn short_dialog_clamps_the_scroll_area_to_painted_rows() {
         available_decisions: vec!["trust_repo".to_owned(), "trust_cwd".to_owned()],
     });
     app.trust.scroll = usize::MAX;
-    let mut terminal = Terminal::new(TestBackend::new(80, 8)).expect("terminal");
+    let mut terminal = Terminal::new(TestBackend::new(80, 16)).expect("terminal");
 
     terminal
         .draw(|frame| ui::draw(&mut app, frame))

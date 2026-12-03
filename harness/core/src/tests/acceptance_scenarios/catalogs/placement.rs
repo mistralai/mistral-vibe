@@ -7,9 +7,9 @@ use crate::core::testing::message_text;
 /// *Prepare*: The same skills, with and without the setting left at its
 /// default.
 /// *Do*: Start a Turn in each Session.
-/// *Assert*: The default sends the catalog at the end of the system prompt and
-/// no catalog message, byte for byte the request of a configuration without
-/// the setting.
+/// *Assert*: The default sends the catalogs at the end of the system prompt,
+/// the connector inventory last, and no catalog message, byte for byte the
+/// request of a configuration without the setting.
 #[test]
 fn the_default_keeps_the_catalogs_in_the_system_prompt() {
     // Prepare
@@ -35,12 +35,78 @@ fn the_default_keeps_the_catalogs_in_the_system_prompt() {
     let (messages, tools) = with_default.last_model_request();
     assert_eq!((messages, tools), without.last_model_request());
     assert_eq!(messages.len(), 2);
-    assert!(system_text(messages).ends_with(&skills_catalog(&["review"])));
+    assert!(system_text(messages).ends_with(&system_prompt_tail(&["review"])));
     assert!(tools.iter().any(|tool| {
         tool["description"]
             .as_str()
             .is_some_and(|text| text.contains("listed in your system prompt"))
     }));
+}
+
+/// *Prepare*: Two users of the same product with the same skills, knowledge
+/// folder and plugin, and different connectors, catalogs in the system prompt.
+/// *Do*: Start a Turn for each.
+/// *Assert*: Their system prompts are identical up to the end of the plugins
+/// catalog and differ only in the connector inventory that ends them, so the
+/// second request reuses the first one's prompt cache up to there.
+#[test]
+fn users_with_different_connectors_share_the_system_prompt_up_to_the_connector_inventory() {
+    // Prepare
+    let with_connector = |name: &str| {
+        let mut config = catalog_config(CatalogPlacement::SystemPrompt, &["review"]);
+        config.capabilities.tool_groups = serde_json::from_value(json!([{
+            "name": name,
+            "description": format!("{name} tools"),
+            "tools": [{
+                "name": "search",
+                "description": format!("Search {name}"),
+                "input_schema": {"type": "object"},
+                "exposure": "programmatic",
+            }],
+        }]))
+        .unwrap();
+        config.capabilities.knowledge_folders = serde_json::from_value(json!([{
+            "name": "atlas",
+            "description": "Atlas notes.",
+            "path": "/knowledge/atlas/KNOWLEDGE.md",
+            "access": "read_only",
+        }]))
+        .unwrap();
+        config.plugins = serde_json::from_value(json!([{
+            "name": "briefing",
+            "description": "Daily briefing.",
+            "path": "/plugins/briefing",
+        }]))
+        .unwrap();
+        config
+    };
+    let mut ada = SynchronousRuntime::new(with_connector("github"));
+    let mut grace = SynchronousRuntime::new(with_connector("linear"));
+
+    // Do
+    start(&mut ada, "turn", "hello");
+    start(&mut grace, "turn", "hello");
+
+    // Assert
+    let split = |runtime: &SynchronousRuntime| {
+        let system = system_text(runtime.last_model_request().0);
+        let (shared, inventory) = system
+            .rsplit_once(
+                "
+
+### Searchable connector groups
+
+",
+            )
+            .expect("the connector inventory ends the system prompt");
+        (shared.to_string(), inventory.to_string())
+    };
+    let (ada_shared, ada_inventory) = split(&ada);
+    let (grace_shared, grace_inventory) = split(&grace);
+    assert_eq!(ada_shared, grace_shared);
+    assert!(ada_shared.ends_with("</available-plugins>"));
+    assert!(ada_inventory.contains("- github") && !ada_inventory.contains("- linear"));
+    assert!(grace_inventory.contains("- linear") && !grace_inventory.contains("- github"));
 }
 
 /// *Prepare*: Two users of the same product with different skills, catalogs
@@ -68,8 +134,8 @@ fn users_with_different_catalogs_share_the_system_prompt_and_tools() {
         "replace",
         &[
             model_system(),
-            connectors_message(true),
             skills_message(&["review"]),
+            connectors_message(true),
             model_user_text("hello"),
         ],
     );
@@ -78,8 +144,8 @@ fn users_with_different_catalogs_share_the_system_prompt_and_tools() {
         "replace",
         &[
             model_system(),
-            connectors_message(true),
             skills_message(&["deploy", "audit"]),
+            connectors_message(true),
             model_user_text("hello"),
         ],
     );
@@ -107,8 +173,8 @@ fn users_with_different_catalogs_share_the_system_prompt_and_tools() {
 fn a_seeded_session_sends_its_first_instructions_before_the_history() {
     // Prepare
     let notes = [
-        connectors_message(true),
         skills_message(&["review"]),
+        connectors_message(true),
         note("product.user", "lang: fr"),
     ];
     let mut history = Vec::new();

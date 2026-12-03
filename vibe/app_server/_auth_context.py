@@ -15,6 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from vibe.app_server._cached_layers import apply_cached_layers
+from vibe.app_server._experiments_service import ExperimentsService
 from vibe.app_server._model_catalog_service import ModelCatalogService
 from vibe.app_server._org_config_service import OrgConfigService
 from vibe.app_server._session_config_cache import (
@@ -29,7 +30,7 @@ from vibe.core.config.harness_files import (
     get_harness_files_manager,
 )
 from vibe.core.platform_auth import PlatformCredentialFactory
-from vibe.core.platform_auth._mistral import api_key_credentials
+from vibe.core.platform_auth._mistral import default_platform_credentials
 from vibe.observability.logging import logger
 from vibe.setup.auth.onboarding_context import (
     CONFIG_ERROR_MODEL_INVALID,
@@ -44,43 +45,57 @@ class OnboardingContextReader:
         self,
         *,
         org_config: OrgConfigService | None,
+        session_configs: SessionConfigCache,
         model_catalog: ModelCatalogService | None = None,
+        experiments: ExperimentsService | None = None,
         harness_files: HarnessFilesManager | None = None,
         credentials: PlatformCredentialFactory | None = None,
     ) -> None:
         self._org_config = org_config
         self._model_catalog = model_catalog
+        self._experiments = experiments
         self._harness_files = harness_files or get_harness_files_manager()
-        self._credentials = credentials or api_key_credentials
+        self._credentials = credentials or default_platform_credentials
         self._cwd = self._harness_files.cwd or Path.cwd()
-        self._configs = SessionConfigCache()
-        self._key = SessionConfigKey.of(
-            self._cwd, {}, org_config=org_config is not None
-        )
+        self._configs = session_configs
 
     async def load(self) -> OnboardingContext:
         files = self._harness_files.for_session(self._cwd)
+        key = SessionConfigKey.of(
+            self._cwd,
+            {},
+            org_config=self._org_config is not None,
+            harness_files=files,
+            credentials=self._credentials,
+        )
 
         async def build() -> BuiltSessionConfig:
             orchestrator = await build_default_orchestrator(harness_files=files)
             pre_org_config = orchestrator.config
-            key, tried, failure = await apply_cached_layers(
+            org_key, tried, failure = await apply_cached_layers(
                 orchestrator,
                 self._org_config,
                 self._credentials,
                 model_catalog=self._model_catalog,
+                experiments=self._experiments,
             )
             return BuiltSessionConfig(
                 orchestrator,
                 pre_org_config=pre_org_config,
-                org_config_key=key,
+                org_config_key=org_key,
                 org_config_tried=tried,
                 org_config_failure=failure,
             )
 
         try:
             config = await self._configs.config(
-                self._key, files, self._org_config, build, self._credentials
+                key,
+                files,
+                self._org_config,
+                build,
+                self._credentials,
+                experiments=self._experiments,
+                model_catalog=self._model_catalog,
             )
         except Exception:
             # A config that cannot be built must not block ACP auth: status,

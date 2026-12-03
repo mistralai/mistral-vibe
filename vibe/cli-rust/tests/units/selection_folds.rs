@@ -129,6 +129,49 @@ fn wrapped_list_items_copy_as_one_line_each() {
 }
 
 #[test]
+fn rows_a_hard_break_opens_in_a_list_item_copy_without_their_indent() {
+    let text = "- **Title**  \n  second line  \n  `third line`";
+    let linked = command_result_linked(text, 30);
+    let area = Rect::new(0, 0, 30, linked.len() as u16);
+    let mut buf = Buffer::empty(area);
+    for (y, line) in linked.lines().iter().enumerate() {
+        buf.set_line(0, y as u16, line, area.width);
+    }
+    let rows: Vec<_> = linked
+        .folds()
+        .iter()
+        .enumerate()
+        .filter_map(|(y, fold)| Some((y as u16, (*fold)?)))
+        .collect();
+    assert!(
+        rows.iter().all(|(_, fold)| fold.breaks && fold.hang > 0),
+        "{rows:?}"
+    );
+    let spans: Vec<_> = (0..area.height).map(|y| (y, 0, 29)).collect();
+    let copied = fold::extract(&buf, &spans, &Folds { x: 0, rows });
+    assert_eq!(copied.trim(), "• Title\nsecond line\nthird line");
+}
+
+#[test]
+fn rows_a_hard_break_opens_in_a_quote_keep_their_bar() {
+    let linked = command_result_linked("> quoted one  \n> quoted two", 30);
+    let area = Rect::new(0, 0, 30, linked.len() as u16);
+    let mut buf = Buffer::empty(area);
+    for (y, line) in linked.lines().iter().enumerate() {
+        buf.set_line(0, y as u16, line, area.width);
+    }
+    let rows = linked
+        .folds()
+        .iter()
+        .enumerate()
+        .filter_map(|(y, fold)| Some((y as u16, (*fold)?)))
+        .collect();
+    let spans: Vec<_> = (0..area.height).map(|y| (y, 2, 29)).collect();
+    let copied = fold::extract(&buf, &spans, &Folds { x: 0, rows });
+    assert_eq!(copied.trim(), "▌ quoted one\n▌ quoted two");
+}
+
+#[test]
 fn gaps_open_lines_for_a_source_that_starts_with_newlines() {
     let gaps = fold::gaps("\n\nb", &["", "", "b"]);
     assert_eq!(gaps, vec![None, None, None]);

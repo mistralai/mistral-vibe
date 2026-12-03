@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import base64
 
-from acp.helpers import ImageContentBlock, TextContentBlock
+from acp.schema import ImageContentBlock, TextContentBlock
 import pytest
 
 from vibe.acp.exceptions import INVALID_IMAGE_ATTACHMENT, InvalidImageAttachmentError

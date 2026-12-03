@@ -120,7 +120,10 @@ _FORMER_TOOL_DEFAULTS: Mapping[str, Mapping[str, Any]] = {
 # Settings dropped along with the feature they toggled: no value left in a file
 # asks for anything Vibe still does, so none is reported. Each maps to the JSON
 # type it had, for the editor schema.
-_RETIRED_WITHOUT_NOTICE: Mapping[str, str] = {"show_greeting": "boolean"}
+_RETIRED_WITHOUT_NOTICE: Mapping[str, str] = {
+    "installed_agents": "array",
+    "show_greeting": "boolean",
+}
 
 # Keys a model's ``mode="before"`` validator reads and rewrites, so they are
 # not fields but are still used.

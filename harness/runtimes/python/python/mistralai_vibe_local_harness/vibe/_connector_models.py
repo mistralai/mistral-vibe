@@ -154,6 +154,25 @@ class ConnectorRuntimeFailure(Exception):
         super().__init__(message)
 
 
+def connector_authorization_required() -> ConnectorRuntimeFailure:
+    """The connector needs authorization; the runtime withdraws it for the turn."""
+    return ConnectorRuntimeFailure(
+        "connector_authorization_required", "Connector authorization is required"
+    )
+
+
+def connector_sign_in_unavailable() -> ConnectorRuntimeFailure:
+    """The host's platform sign-in is briefly out of reach; the call may succeed later.
+
+    Unlike ``connector_authorization_required``, the connector stays routed.
+    """
+    return ConnectorRuntimeFailure(
+        "connector_sign_in_unavailable",
+        "The Mistral sign-in is briefly unavailable",
+        retryable=True,
+    )
+
+
 class ConnectorGateway(Protocol):
     async def call(
         self,
@@ -199,5 +218,7 @@ __all__ = [
     "ResolvedConnectorSelection",
     "ResolvedConnectorSetting",
     "ResolvedConnectorTool",
+    "connector_authorization_required",
+    "connector_sign_in_unavailable",
     "empty_connector_snapshot",
 ]

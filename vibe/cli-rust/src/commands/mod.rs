@@ -9,7 +9,6 @@ mod commands;
 pub mod compact;
 mod dispatch;
 pub mod event;
-pub mod leanstall;
 pub mod provider_auth;
 mod raw;
 pub mod retry;

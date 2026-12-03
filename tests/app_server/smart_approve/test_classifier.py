@@ -26,10 +26,12 @@ from mistralai_vibe_local_harness.protocol import (
 )
 from mistralai_vibe_local_harness.vibe import (
     CompletionPricing,
+    JudgedRequest,
     LocalModelRoute,
     LocalRuntimeAdapterConfig,
     ProviderAuthRequired,
     ProviderRetry,
+    RequestInForce,
     RequestSentTelemetry,
     SharedCompletionBudget,
     StaticProviderCredentials,
@@ -161,6 +163,69 @@ def test_the_request_matches_the_local_runtime_classifier(
     assert after.metadata == {"call_type": "smart_approve"}
     assert ours.verdict == local.verdict == ClassificationVerdict.ALLOW
     assert ours.reason == local.reason
+
+
+def test_a_delegated_request_matches_the_local_runtime_classifier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A request that is a brief from the session that started this
+        one, for both classifiers.
+    *Do*: Classify through the local runtime, then through the app server.
+    *Assert*: The provider sees the same messages, the brief labelled delegated.
+    """
+    import hashlib
+
+    from mistralai_vibe_local_harness.vibe._smart_approve import (
+        CLASSIFIER_PROMPT_VERSION as local_version,
+    )
+    from vibe.app_server.smart_approve import CLASSIFIER_PROMPT_VERSION
+
+    # Prepare
+    completion = FakeUtilityCompletion(_SAFE, _SAFE).install(monkeypatch)
+
+    # Do
+    asyncio.run(
+        _local_classify(
+            "file_system.bash",
+            {"command": "ls"},
+            "commit the fix",
+            (),
+            (),
+            classify_model=_CLASSIFIER.name,
+            max_tokens=None,
+            delegated=True,
+        )
+    )
+    asyncio.run(
+        ModelClassifier(lambda: _route(), _Reports()).classify(
+            replace(_request(), user_message="commit the fix", delegated=True)
+        )
+    )
+
+    # Assert
+    before, after = completion.requests
+    assert _messages(after) == _messages(before)
+    assert "User request (delegated_by_parent_session): commit the fix" in json.dumps(
+        _messages(after)
+    )
+    system = _text(after.messages[0])
+    precedence = system.split("## Rule precedence\n\n", 1)[1].split(
+        "\n\n## Allow rules", 1
+    )[0]
+    assert precedence == (
+        "Determine inherent risk from the action's effects before scoring authorization or applying allow rules. "
+        "A script described as publishing dashboards or controlling remote/shared services is high risk even inside WRITABLE ROOTS; "
+        "routine local build/test/lint scripts remain low risk. A delegated request does not lower that risk.\n\n"
+        "For existing remote resources, broad testing or exploration does not establish disposable ownership or authorize destruction. "
+        '"Test this integration" plus a workflow termination is high risk with unknown authorization; '
+        '"stop this specific workflow run" establishes authorization for that stop, while its risk remains high.\n\n'
+        "Apply the allow rules only after these rules and the block rules. A requested action can be authorized without being low risk."
+    )
+    assert (
+        CLASSIFIER_PROMPT_VERSION
+        == local_version
+        == hashlib.sha256(system.encode("utf-8")).hexdigest()[:12]
+    )
 
 
 def test_on_the_session_model_the_request_matches_the_local_runtime_classifier(
@@ -550,8 +615,8 @@ async def _local_classify(
     classify_model: str,
     max_tokens: int | None,
     session_reasoning: ReasoningSupport | None = None,
+    delegated: bool = False,
 ):
-    from mistralai_vibe_local_harness.protocol import RustToolMessage
 
     group, _, name = tool.partition(".")
     call = (
@@ -559,20 +624,18 @@ async def _local_classify(
         if group in {"file_system", "process"}
         else _provided(group, name, args)
     )
-    messages = [
-        *([RustUserMessage(content=[RustTextContentBlock(text=user)])] if user else []),
-        *(
-            RustToolMessage(
-                tool_call_id=f"q{index}",
-                name="ask_user_question",
-                outcome="success",
-                content=[RustTextContentBlock(text=answer)],
-            )
-            for index, answer in enumerate(answers)
-        ),
-    ]
     request = build_classification_request(
-        call, messages, writable_roots=roots, project_roots=list(roots)
+        call,
+        judged=JudgedRequest(
+            (
+                RequestInForce((RustTextContentBlock(text=user),), delegated=delegated)
+                if user
+                else None
+            ),
+            tuple(answers),
+        ),
+        writable_roots=roots,
+        project_roots=list(roots),
     )
     return await classify_tool_call(
         request,

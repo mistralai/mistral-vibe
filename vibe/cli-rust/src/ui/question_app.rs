@@ -5,19 +5,18 @@
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::Frame;
-use unicode_width::UnicodeWidthStr;
 
 use super::bottom_app::Kind;
 use super::question_layout::{chrome_gaps, draw_box, visible_folds, Row};
 use super::question_other::{self, other_rows};
 use super::question_rows::{help_rows, option_prefix, style_marker, submit_row};
+use super::question_tabs::{self, TabRow};
 use super::theme;
 use crate::app::App;
 use crate::question_app::{
     answered_option, current_question, other_option_idx, submit_option_idx, OtherField,
 };
 use crate::selection::fold;
-use crate::utils::text::ellipsize;
 
 /// The box takes at most 70% of the screen height.
 const MAX_HEIGHT_RATIO: (u16, u16) = (7, 10);
@@ -33,12 +32,6 @@ type FoldRows = Vec<(u16, u16)>;
 /// evenly left/right of the content.
 const BORDER_WIDTH: u16 = 4;
 
-/// The spaces between two question tabs on the same row.
-const TAB_GAP: &str = "  ";
-
-/// The suffix of an answered question's tab.
-const ANSWERED: &str = " ✓";
-
 fn content_width(area: Rect) -> usize {
     area.width.saturating_sub(BORDER_WIDTH) as usize
 }
@@ -50,7 +43,8 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     if let Some(text_width) = text_width {
         question_other::follow_caret(app, text_width);
     }
-    let (rows, option_rows, chrome, folds) = rows(app, content_width(area));
+    let tabs = question_tabs::rows(app, content_width(area));
+    let (rows, option_rows, chrome, folds) = rows(app, &tabs, content_width(area));
     let max_height = (area.height * MAX_HEIGHT_RATIO.0 / MAX_HEIGHT_RATIO.1).max(2);
     let total_rows = rows.len().min(u16::MAX as usize) as u16;
     let box_height = total_rows.saturating_add(2).min(max_height);
@@ -59,6 +53,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         let content = super::bottom_app::content(area);
         let scroll = app.question_app.list.layout(&option_rows, content) as u16;
         app.question_app.other_field = other_field(app, &option_rows, content, scroll, text_width);
+        app.question_app.tab_areas = question_tabs::areas(&tabs, content, scroll);
         app.view.bottom_app_selection_chrome = chrome_gaps(&chrome, content, scroll, visible_rows);
         app.view.bottom_app_selection_folds = visible_folds(&folds, content, scroll, visible_rows);
         draw_box(app, f, area, &rows, scroll, total_rows);
@@ -86,7 +81,7 @@ fn other_field(
 
 /// Every content row of the box, in Textual compose order with its margins, the
 /// option on each row, selection chrome, and folds.
-fn rows(app: &App, width: usize) -> (Vec<Row>, OptionRows, ChromeRows, FoldRows) {
+fn rows(app: &App, tabs: &[TabRow], width: usize) -> (Vec<Row>, OptionRows, ChromeRows, FoldRows) {
     let state = &app.question_app;
     let question = current_question(app);
     let multi_selected = state.multi_selections.get(&state.current_question_idx);
@@ -95,10 +90,8 @@ fn rows(app: &App, width: usize) -> (Vec<Row>, OptionRows, ChromeRows, FoldRows)
     let mut chrome: ChromeRows = Vec::new();
     let mut folds: FoldRows = Vec::new();
 
-    if state.questions.len() > 1 {
-        for tab_row in tab_rows(app, width) {
-            rows.push(vec![(tab_row, theme::text(theme::primary()))]);
-        }
+    if !tabs.is_empty() {
+        rows.extend(tabs.iter().map(|(row, _)| row.clone()));
         rows.push(Vec::new());
     }
     let title = theme::text(theme::primary()).add_modifier(Modifier::BOLD);
@@ -187,42 +180,4 @@ fn option_style(focused: bool) -> Style {
     } else {
         theme::text(theme::foreground())
     }
-}
-
-/// The question tabs, e.g. ` DB ✓   [Framework]`, wrapped between tabs to fit `width`.
-fn tab_rows(app: &App, width: usize) -> Vec<String> {
-    let mut rows: Vec<String> = Vec::new();
-    for tab in tabs(app, width) {
-        match rows.last_mut() {
-            Some(row) if row.width() + TAB_GAP.width() + tab.width() <= width => {
-                row.push_str(TAB_GAP);
-                row.push_str(&tab);
-            }
-            _ => rows.push(tab),
-        }
-    }
-    rows
-}
-
-/// One label per question, the header ellipsized so its brackets and `✓` fit in `width`.
-fn tabs(app: &App, width: usize) -> impl Iterator<Item = String> + '_ {
-    app.question_app
-        .questions
-        .iter()
-        .enumerate()
-        .map(move |(index, question)| {
-            let mut header = match question.header.is_empty() {
-                true => format!("Q{}", index + 1),
-                false => question.header.clone(),
-            };
-            let answered = app.question_app.answers.contains_key(&index);
-            let check = if answered { ANSWERED } else { "" };
-            header = ellipsize(&header, width.saturating_sub(2 + check.width()));
-            header.push_str(check);
-            if index == app.question_app.current_question_idx {
-                format!("[{header}]")
-            } else {
-                format!(" {header} ")
-            }
-        })
 }

@@ -81,6 +81,7 @@ def title_completion(
     credentials: Callable[[], UtilityCredentials | None],
     telemetry: TelemetryClient | None,
     launch_context: Callable[[], LaunchContext | None],
+    http_transport_pool: object | None = None,
 ) -> TitleCompletion:
     """The title call of one Session, through ``run_utility_completion``.
 
@@ -110,6 +111,7 @@ def title_completion(
             fixed_model=(model, provider),
             use_model_temperature=True,
             thinking=thinking,
+            http_transport_pool=http_transport_pool,
         )
 
     return complete

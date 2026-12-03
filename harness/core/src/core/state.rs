@@ -8,6 +8,7 @@ use crate::core::features::compaction::{
     EstimateCorrection, ExactRequestTokens, PendingCompaction,
 };
 use crate::core::features::notifications::Notification;
+use crate::core::features::repeated_tool_failure::{ProgramCalls, ProgramLimit};
 use crate::core::features::usage::CommittedTokenUsage;
 use crate::core::hooks::HookPoint;
 use crate::core::hooks::HookToolKey;
@@ -135,13 +136,23 @@ impl HarnessState {
     }
 
     pub(crate) fn tool_context(&self) -> Result<ToolContext<'_>, CoreError> {
+        let active = self.require_active()?;
         Ok(ToolContext::new(
             self.resolved_tools(),
             self.hook_binding_index(),
-            self.require_active()?.turn_id.as_str(),
+            active.turn_id.as_str(),
             self.context.message_count(),
             self.config().settings.tools.permissions.as_ref(),
+            self.program_limit(active),
         ))
+    }
+
+    pub(crate) fn program_limit<'a>(&'a self, active: &'a ActiveTurn) -> Option<ProgramLimit<'a>> {
+        self.config()
+            .settings
+            .turn
+            .max_identical_tool_failures
+            .map(|limit| ProgramLimit::new(&self.context, &active.program_calls, limit))
     }
 
     pub(crate) fn receive_notification(
@@ -181,6 +192,21 @@ impl HarnessState {
             || self
                 .active()
                 .is_some_and(|active| !active.pending_context.is_empty())
+    }
+
+    /// The user and context messages admitted to the active Turn but not yet in the model
+    /// context, in the order Core will commit them: the context waiting alone, then the
+    /// steering queue. Notifications are left out. Empty when no Turn is active.
+    pub(crate) fn pending_model_input(&self) -> Vec<Message> {
+        let Some(active) = self.active() else {
+            return Vec::new();
+        };
+        active
+            .pending_context
+            .iter()
+            .chain(self.pending_input.steering())
+            .map(|stored| stored.message.clone())
+            .collect()
     }
 
     pub(crate) fn defer_steer(&mut self, message: StoredMessage) -> Result<(), CoreError> {
@@ -659,6 +685,8 @@ pub(crate) struct ActiveTurn {
     /// steering, replies or tool results) only in its reduced view, so the input,
     /// or the replies that keep it, may no longer be messages of their own.
     pub input_reduced: bool,
+    /// Failing calls of this turn's programs that the identical-failure count still reads.
+    pub program_calls: Vec<ProgramCalls>,
 }
 
 /// What the Runtime is currently waiting on for the active turn.

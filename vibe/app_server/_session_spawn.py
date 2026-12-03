@@ -27,6 +27,7 @@ from vibe.observability.logging import logger
 if TYPE_CHECKING:
     from vibe.core.agents.manager import AgentManager
     from vibe.core.config.vibe_schema import VibeConfigSchema
+    from vibe.core.platform_auth import PlatformCredentialFactory
 
 START_SESSION_TOOL_NAME = "start_session"
 
@@ -121,14 +122,16 @@ class SpawnModel:
     levels: tuple[ThinkingLevel, ...]
 
 
-def spawn_models(config: VibeConfigSchema) -> tuple[SpawnModel, ...]:
+def spawn_models(
+    config: VibeConfigSchema, *, credentials: PlatformCredentialFactory | None = None
+) -> tuple[SpawnModel, ...]:
     from vibe.app_server._projection import offered_levels
 
     return tuple(
         SpawnModel(
             alias=model.alias,
             display_name=model.display_name,
-            levels=tuple(offered_levels(config, model)),
+            levels=tuple(offered_levels(config, model, credentials=credentials)),
         )
         for model in config.runnable_models().values()
     )
@@ -176,7 +179,8 @@ class SessionSettings:
     """What a session runs on, which a session it starts inherits."""
 
     model: str
-    # None when the config leaves it unset: the model's lowest setting applies.
+    # None when the config leaves it unset: the child session then starts on
+    # its model's default level.
     reasoning_effort: ThinkingLevel | None
     approval_policy: str
     agent: str | None = None

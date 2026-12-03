@@ -13,7 +13,6 @@ from typing import cast
 
 import pytest
 
-import vibe.app_server._cached_layers as cached_layers_module
 from vibe.app_server._connection_protocol import ClientInfo
 from vibe.app_server._host import HostRequestHandler
 from vibe.app_server._process_services import ProcessServices
@@ -38,8 +37,8 @@ async def test_agents_list_offers_smart_approve_from_cached_experiment(
     monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
 ) -> None:
     monkeypatch.setattr(
-        cached_layers_module,
-        "load_cached_eval_response",
+        process_services.experiments,
+        "cached_eval_response",
         lambda _config, _credentials=None: _smart_approve_available_response(),
     )
     handler = HostRequestHandler(
@@ -48,6 +47,7 @@ async def test_agents_list_offers_smart_approve_from_cached_experiment(
         worktrees=process_services.worktrees,
         experiments=process_services.experiments,
         model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
     )
 
     result = await handler.dispatch(

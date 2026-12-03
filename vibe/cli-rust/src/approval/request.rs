@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use super::Event;
 use crate::app::App;
-use crate::server::{method, ApprovalCallback, ApprovalDecisionType, CallbackOutput, Client};
+use crate::server::{
+    method, ApprovalCallback, ApprovalDecisionType, CallbackOutput, Client, RequestFailure,
+};
 
 pub(super) fn send(
     app: &App,
@@ -32,6 +34,13 @@ pub(super) fn send(
     crate::work::spawn(async move {
         let event = match client.request(method::CALLBACK_RESULT, params).await {
             Ok(_) => Event::Responded { callback_id },
+            Err(error)
+                if error
+                    .downcast_ref::<RequestFailure>()
+                    .is_some_and(RequestFailure::is_callback_gone) =>
+            {
+                Event::Gone { callback_id }
+            }
             Err(error) => {
                 tracing::warn!(%error, "failed to answer approval callback");
                 Event::Failed {

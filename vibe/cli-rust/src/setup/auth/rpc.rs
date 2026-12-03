@@ -65,10 +65,17 @@ pub struct SetupStatus {
     /// the server resolved one: the wizard locks its sign-in domain to it.
     #[serde(default)]
     pub pinned_console_url: Option<String>,
+    /// The provider's sign-in URLs come from `console_base_url`, not from
+    /// the config.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sign_in_urls_derived: bool,
     /// The Mistral provider `--setup` also offers when `provider` has no
     /// browser sign-in.
     #[serde(default)]
     pub mistral_provider: Option<ProviderView>,
+    /// `sign_in_urls_derived` for `mistral_provider`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mistral_sign_in_urls_derived: bool,
     /// The credential source in use, as `/status` reports it: `process_env`
     /// means a key the wizard saves is shadowed by the shell.
     #[serde(default)]
@@ -136,13 +143,18 @@ pub struct SubmitChoices {
 }
 
 /// `setup/store-credential`'s params (`SetupStoreCredentialParams`):
-/// `provider` is a single word, the other two ride the camelCase wire.
+/// `provider` is a single word, the others ride the camelCase wire. `cwd`
+/// names a session's folder, so the server resolves the provider against
+/// that session's config; `None` (the wizard) uses its own and is left off
+/// the wire, since an older server's strict params reject an unknown field.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoreCredential<'a> {
     pub provider: &'a str,
     pub api_key: &'a str,
     pub custom_domain: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<&'a str>,
 }
 
 /// A `setup/*` call failure: `Unavailable` is the old-server skew (the
@@ -173,11 +185,13 @@ pub async fn store_credential(
     provider: &str,
     api_key: &str,
     custom_domain: bool,
+    cwd: Option<&str>,
 ) -> Result<StoreOutcome, SetupError> {
     let params = serde_json::to_value(StoreCredential {
         provider,
         api_key,
         custom_domain,
+        cwd,
     })
     .map_err(|error| SetupError::Failed(error.to_string()))?;
     let value = call(client, method::SETUP_STORE_CREDENTIAL, params).await?;

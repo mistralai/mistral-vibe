@@ -12,7 +12,7 @@ use vibe_rs::proxy_setup::ProxySetupApp;
 use vibe_rs::skills_browser::{self, Tab};
 
 use crate::skills_browser_support::{opened, registry, shared};
-use crate::support::{key, stub};
+use crate::support::{key, question, stub};
 
 fn back_tab() -> KeyEvent {
     KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)
@@ -98,6 +98,26 @@ fn shift_tab_switches_the_skills_tabs_back() {
     );
     skills_browser::handle_key(&mut app, &client, back_tab());
     assert_eq!(app.skills_browser.tab, Tab::Mine);
+}
+
+#[test]
+fn shift_tab_switches_the_question_tabs_back() {
+    let client = stub();
+    let mut app = ready();
+    app.question_app.open = true;
+    app.question_app.questions = vec![question("Pick", &["Alpha"], false)];
+    assert!(!tab_navigates(&app), "a single question has no tabs");
+    app.question_app
+        .questions
+        .push(question("Pick", &["Beta"], false));
+    assert!(tab_navigates(&app));
+    assert_eq!(handle_priority_key(&mut app, &client, back_tab()), None);
+    vibe_rs::question_input::handle_key(&mut app, &client, back_tab());
+    assert_eq!(
+        app.question_app.current_question_idx, 1,
+        "wraps to the last question"
+    );
+    assert!(app.agents.desired.is_none());
 }
 
 #[test]

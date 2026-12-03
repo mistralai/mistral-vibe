@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
-from e2e.app_server.agents import WITH_LEAN, runtime_read
+from e2e.app_server.agents import WITH_REVIEWER, runtime_read
 from e2e.app_server.scenario import Timeline
 
-handshake = {"runtime/read": runtime_read(WITH_LEAN)}
+handshake = {"runtime/read": runtime_read(WITH_REVIEWER)}
 request_methods = {"session/agent/update"}
 
-timeline: Timeline = ["/agent\r", "/agent lean\r"]
+timeline: Timeline = ["/agent\r", "/agent reviewer\r"]
 
 screen_contains = (
     "default (active)",
     "Switch with /agent <name>.",
-    "Switched to agent lean.",
-    "lean · accept edits",
+    "Switched to agent reviewer.",
+    "reviewer · accept edits",
 )
 screen_excludes = ("explore",)

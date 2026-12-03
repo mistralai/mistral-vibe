@@ -2,8 +2,9 @@
 
 ## Decision
 
-The Runtime-owned accepted queue, exposed through the app server, contains
-structured user turns only. App-server modules enforce product command policy.
+The accepted prompt queue contains structured user turns only. The app server
+owns it on the Session API path; on the direct path the local runtime still
+does, until that path moves to the app server's queue. App-server modules enforce product command policy.
 The terminal client does not keep a second queue for slash commands, shell
 commands or deferred settings writes.
 
@@ -32,13 +33,18 @@ Shell commands also require an idle session. They are rejected while an agent
 turn, another shell command, or accepted queued prompt is active.
 
 Settings a turn reads open their picker only while idle; settings no turn reads
-may be side-channel commands. Once the user confirms a choice, the client sends
-the app-server request directly, and the app server decides whether a running
-turn blocks that write. There is no deferred client-side persistence queue.
+may be side-channel commands. The exception is the model and its thinking level
+(`/model`, `/thinking`, and clicks on them in the composer and navigation mode):
+their pickers open while a turn runs, since the Core binds them at turn start.
+A pick goes through `config/model/write`, session-only ones included, which
+saves it at once and parks it until the turn ends; the running turn keeps its
+model. Once the user confirms a choice, the client sends the app-server request
+directly, and the app server decides whether a running turn blocks that write.
+There is no deferred client-side persistence queue.
 
 ## Rationale
 
-Runtime is the single owner of accepted turn ordering; the app server enforces
+One queue owns accepted turn ordering for a Session; the app server enforces
 command policy through its session capabilities. A second client-side queue for
 commands and shell work duplicates scheduling rules and forces the UI to keep a
 drain task, command barriers, discard callbacks, and picker coordination.
@@ -96,7 +102,9 @@ queued-message UI.
 - Keep lifecycle commands such as `/clear`, `/compact`, `/rewind`, `/resume`,
   and `/retry` on the idle-only path.
 - Keep settings commands that a turn reads on the idle-only path and write
-  config directly after the user confirms the picker.
+  config directly after the user confirms the picker. Model and thinking picks
+  are the exception: send them through `config/model/write`, never
+  `config/write`, so a running turn parks them.
 - Do not add command, shell, callback, or barrier variants to the prompt queue.
   New queued work belongs in an explicit app-server API.
 - Preserve the submitted input when rejecting a busy command so the user can

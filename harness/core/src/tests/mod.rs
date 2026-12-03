@@ -19,6 +19,7 @@ mod filesystem;
 mod history_and_rejections;
 mod lifecycle_hooks;
 mod programmatic_tools;
+mod repeated_program_failures;
 mod skills;
 mod subagents;
 mod tools_and_hooks;

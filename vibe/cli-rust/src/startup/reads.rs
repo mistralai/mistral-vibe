@@ -111,6 +111,11 @@ pub fn read_enable_sticky_prompt(result: &Value) -> bool {
     config(result).enable_sticky_prompt
 }
 
+/// Whether user hints show while waiting or after a turn (config `enable_user_hints`).
+pub fn read_enable_user_hints(result: &Value) -> bool {
+    config(result).enable_user_hints
+}
+
 /// Whether a turn's details collapse into a `Worked for` group (config `collapse_turn_details`).
 pub fn read_collapse_turn_details(result: &Value) -> bool {
     config(result).collapse_turn_details

@@ -41,8 +41,7 @@ fn a_running_group_shows_no_duration() {
     let mut call = effect("e2", 11_000, 22_000);
     call["state"]["status"] = json!("running");
     let running = live(&[effect("e1", 10_000, 10_500), call]);
-    // The settled command folds the running one in: what matters is the missing ` · ` duration.
-    assert_eq!(header(&running), "Ran 2 commands");
+    assert_eq!(header(&running), "Running 1 command, ran 1 command");
 }
 
 /// A running wait is hidden and leaves the group reading as done, but its end is not known yet.

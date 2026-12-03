@@ -8,9 +8,14 @@ use std::collections::HashSet;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Prompts {
     pub description: String,
+    /// `description` for a Session that offers no `search_tool_functions`.
+    pub description_without_discovery: String,
     /// Stable usage guidance rendered before product instructions.
     pub tool_use: String,
-    /// Connector inventory rendered after product instructions; requires `{groups}`.
+    /// `tool_use` for a Session that offers no `search_tool_functions`.
+    pub tool_use_without_discovery: String,
+    /// Connector inventory, which ends the system prompt after product instructions and
+    /// the other catalogs; requires `{groups}`.
     pub tool_groups: String,
     /// Names the direct-only tools after the connector inventory; requires `{tools}`.
     pub direct_tools: String,
@@ -19,9 +24,15 @@ pub(crate) struct Prompts {
 
 impl Prompts {
     pub(crate) fn validate(&self) -> Result<(), CoreError> {
-        if [&self.description, &self.tool_use, &self.current_time]
-            .iter()
-            .any(|value| value.trim().is_empty())
+        if [
+            &self.description,
+            &self.description_without_discovery,
+            &self.tool_use,
+            &self.tool_use_without_discovery,
+            &self.current_time,
+        ]
+        .iter()
+        .any(|value| value.trim().is_empty())
         {
             return Err(CoreError::invalid_configuration(
                 "settings.prompts.programs",

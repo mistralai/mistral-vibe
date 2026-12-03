@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from vibe.app_server._admin_config import apply_held_admin_config
+from vibe.app_server._experiments_service import ExperimentsService
 from vibe.app_server._model_catalog_service import ModelCatalogKey, ModelCatalogService
 from vibe.app_server._org_config_service import OrgConfigKey, OrgConfigService
 from vibe.core.config import VibeConfigSchema
@@ -53,6 +54,7 @@ async def apply_cached_layers(
     credentials: PlatformCredentialFactory | None = None,
     *,
     model_catalog: ModelCatalogService | None,
+    experiments: ExperimentsService | None = None,
 ) -> tuple[OrgConfigKey | None, str | None, AdminConfigApplyResult | None]:
     """Apply the held org config, the cached experiment variants and the held
     model catalog.
@@ -72,7 +74,9 @@ async def apply_cached_layers(
         if org_config is not None
         else (None, None)
     )
-    await _apply_cached_experiment_variants(orchestrator, credentials)
+    await _apply_cached_experiment_variants(
+        orchestrator, credentials, experiments=experiments
+    )
     if model_catalog is not None:
         await apply_held_model_catalog(orchestrator, model_catalog, credentials)
     return org_key, tried, failure
@@ -100,9 +104,15 @@ async def apply_held_model_catalog(
 async def _apply_cached_experiment_variants(
     config_orchestrator: ConfigOrchestrator[VibeConfigSchema],
     credentials: PlatformCredentialFactory | None = None,
+    *,
+    experiments: ExperimentsService | None = None,
 ) -> None:
     """Apply the last cached experiment variants to config before first render."""
-    cached = load_cached_eval_response(config_orchestrator.config, credentials)
+    cached = (
+        experiments.cached_eval_response(config_orchestrator.config, credentials)
+        if experiments is not None
+        else load_cached_eval_response(config_orchestrator.config, credentials)
+    )
     if cached is None:
         return
     variants = config_variants_from_response(cached)

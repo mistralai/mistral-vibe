@@ -6,7 +6,9 @@ use serde_json::Value;
 use crate::core::wire::completion::{
     CompletionCandidate, CompletionFinishReason, TokenUsage, validate_token_usage,
 };
-use crate::core::wire::message::{AssistantPart, AssistantSemanticPart, ToolArguments};
+use crate::core::wire::message::{
+    AssistantPart, AssistantSemanticPart, ToolArguments, validate_assistant_parts,
+};
 
 use super::message::CheckpointCandidateMessage;
 
@@ -113,18 +115,11 @@ impl CheckpointCompletionCandidate {
 
 fn validate_restored_candidate(candidate: &CompletionCandidate) -> Result<(), String> {
     validate_token_usage(candidate.usage.as_ref()).map_err(str::to_string)?;
-    if candidate.message.content.is_empty() {
-        return Err("assistant completion must contain at least one part".to_string());
-    }
+    validate_assistant_parts(&candidate.message.content).map_err(|error| error.to_string())?;
 
     let mut tool_call_ids = HashSet::new();
     for part in &candidate.message.content {
         match part {
-            AssistantPart::Semantic(AssistantSemanticPart::Reasoning { content, .. })
-                if content.is_empty() =>
-            {
-                return Err("completion reasoning must contain at least one item".to_string());
-            }
             AssistantPart::Semantic(AssistantSemanticPart::ToolCall {
                 id,
                 name,

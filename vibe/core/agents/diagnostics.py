@@ -30,15 +30,6 @@ def excluded_agent_message(
             f"Agent '{name}' is unavailable: the auto-approve mode is disabled "
             "('enable_auto_approve' is false)."
         )
-    if (
-        profile is not None
-        and profile.install_required
-        and name not in config.installed_agents
-    ):
-        return (
-            f"Agent '{name}' requires installation. Run it once via --agent "
-            f"'{name}', or add it to 'installed_agents'."
-        )
     key, default = (
         ("default_approval_policy", config.default_approval_policy)
         if policy

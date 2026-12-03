@@ -841,10 +841,13 @@ async def test_a_process_that_cannot_answer_is_named_with_why(
         answer: Any,
         timeout: float,
         params: Any = None,
+        session_id: str | None = None,
     ) -> Any:
         if peer.process_id == 101:
             timeout = 0.3
-        return await ask_one(peer, owner, account, method, answer, timeout, params)
+        return await ask_one(
+            peer, owner, account, method, answer, timeout, params, session_id
+        )
 
     monkeypatch.setattr(_turns_in_flight_peers, "_ask_one", hung_one_times_out_soon)
 
@@ -1071,8 +1074,10 @@ async def test_tell_states_changed_contacts_only_listening_peers(
     async def answer_a(*_args: Any) -> SessionStatesChangeHeard:
         return SessionStatesChangeHeard()
 
-    async def answer_b(_owner: Any, _acct: bool, method: str, _ans: Any) -> Any:
-        calls.append(method)
+    async def answer_b(
+        _owner: Any, _acct: bool, method: str, _ans: Any, session_id: str | None = None
+    ) -> Any:
+        calls.append(f"{method}:{session_id}")
         heard.set()
         return SessionStatesChangeHeard()
 
@@ -1102,7 +1107,7 @@ async def test_tell_states_changed_contacts_only_listening_peers(
     try:
         # 1. Neither peer listens: zero .states files, zero json parses, zero TCP.
         assert list(tmp_path.glob("*.states")) == []
-        peer_a.tell_states_changed(owner)
+        peer_a.tell_states_changed(owner, "s-1")
         if peer_a._telling:
             await asyncio.gather(*tuple(peer_a._telling))
         assert parsed == 0
@@ -1112,9 +1117,9 @@ async def test_tell_states_changed_contacts_only_listening_peers(
         # 2. Peer B starts listening: marker exists, relay reaches peer B.
         peer_b.set_listening_states(True)
         assert len(list(tmp_path.glob("*.states"))) == 1
-        peer_a.tell_states_changed(owner)
+        peer_a.tell_states_changed(owner, "s-1")
         await asyncio.wait_for(heard.wait(), timeout=3)
-        assert calls == ["states_changed"]
+        assert calls == ["states_changed:s-1"]
         assert opened == 1
 
         # 3. Peer B stops listening: marker unlinked, no further TCP / parses.
@@ -1122,7 +1127,7 @@ async def test_tell_states_changed_contacts_only_listening_peers(
         opened_before = opened
         peer_b.set_listening_states(False)
         assert list(tmp_path.glob("*.states")) == []
-        peer_a.tell_states_changed(owner)
+        peer_a.tell_states_changed(owner, "s-1")
         if peer_a._telling:
             await asyncio.gather(*tuple(peer_a._telling))
         assert parsed == parsed_before
@@ -1136,6 +1141,32 @@ async def test_tell_states_changed_contacts_only_listening_peers(
         await peer_a.close()
 
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_answer_for_process_forwards_states_changed_without_session_id() -> None:
+    """*Prepare*: ``answer_for_process`` wired to a ``states_changed`` callback.
+    *Do*: Deliver a ``states_changed`` request with ``session_id=None`` (as an
+    older multiplexed peer sends).
+    *Assert*: The callback is still invoked with ``(owner, None)``.
+    """
+    from vibe.app_server._left_turns import LeftTurns
+    from vibe.app_server._open_sessions import OpenSessions
+    from vibe.app_server._session_hosts import NO_SESSION_HOSTS
+    from vibe.app_server._turns_in_flight import answer_for_process
+
+    owner = ("desktop", "o", "w", "u")
+    received: list[tuple[Any, str | None]] = []
+    answer = answer_for_process(
+        OpenSessions(),
+        LeftTurns(),
+        NO_SESSION_HOSTS,
+        lambda o, sid: received.append((o, sid)),
+    )
+
+    await answer(owner, False, "states_changed", None, None)
+
+    assert received == [(owner, None)]
 
 
 @pytest.mark.asyncio
@@ -1483,7 +1514,7 @@ async def test_a_paused_queue_is_reported_from_memory_as_a_read_reports_it(
             TurnInterruptParams(session_id=adapter.session_id, expected_turn_id=turn_id)
         )
         await until(
-            lambda: session.active_turn_id is None and session.turn_queue.paused
+            lambda: session.active_turn_id is None and adapter._queue_view().paused
         )
         state = await _reported_alike(adapter)
 
@@ -1676,12 +1707,12 @@ async def test_a_request_about_a_session_reaches_the_process_holding_it(
     async def nothing(*_args: Any) -> TurnsInFlightReadResponse:
         return TurnsInFlightReadResponse(status="listed")
 
-    asked: list[tuple[str, str, dict[str, Any]]] = []
+    asked: list[tuple[str, str, dict[str, Any], Any]] = []
 
     async def held_here(
-        session_id: str, method: str, params: dict[str, Any]
+        session_id: str, method: str, params: dict[str, Any], *, owner: Any = None
     ) -> dict[str, Any] | None:
-        asked.append((session_id, method, params))
+        asked.append((session_id, method, params, owner))
         if session_id == "refused":
             raise RequestFailure(
                 ProtocolErrorCode.CONFLICT, "archived", {"refusal": "archived"}
@@ -1696,7 +1727,18 @@ async def test_a_request_about_a_session_reaches_the_process_holding_it(
     try:
         # Do
         answered = await asker.answer_held(
-            222, "held", "session/turn/enqueue", {"sessionId": "held"}
+            222,
+            "held",
+            "session/turn/enqueue",
+            {"sessionId": "held"},
+            owner=("desktop", "org", "ws", "alice"),
+        )
+        unseen = await asker.answer_held(
+            222,
+            "held",
+            "session/markAsUnseen",
+            {"sessionId": "held"},
+            owner=("desktop", "org", "ws", "alice"),
         )
         gone = await asker.answer_held(222, "gone", "session/read", {})
         with pytest.raises(RequestFailure) as refused:
@@ -1709,7 +1751,19 @@ async def test_a_request_about_a_session_reaches_the_process_holding_it(
 
     # Assert: the holder answered as it holds them; no process 333 answers.
     assert answered == {"queueItemId": "q-1", "waits": True}
-    assert asked[0] == ("held", "session/turn/enqueue", {"sessionId": "held"})
+    assert unseen == {"queueItemId": "q-1", "waits": True}
+    assert asked[0] == (
+        "held",
+        "session/turn/enqueue",
+        {"sessionId": "held"},
+        ("desktop", "org", "ws", "alice"),
+    )
+    assert asked[1] == (
+        "held",
+        "session/markAsUnseen",
+        {"sessionId": "held"},
+        ("desktop", "org", "ws", "alice"),
+    )
     assert gone is None
     assert refused.value.code is ProtocolErrorCode.CONFLICT
     assert refused.value.data == {"refusal": "archived"}
@@ -1734,7 +1788,9 @@ async def test_a_holder_that_takes_a_request_then_never_answers_may_have_acted(
 
     took: list[str] = []
 
-    async def slow(session_id: str, *_args: Any) -> dict[str, Any] | None:
+    async def slow(
+        session_id: str, *_args: Any, **_kwargs: Any
+    ) -> dict[str, Any] | None:
         took.append(session_id)
         await asyncio.sleep(5)
         return {}

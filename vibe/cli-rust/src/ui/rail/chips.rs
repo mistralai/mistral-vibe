@@ -4,11 +4,10 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 
 use crate::app::App;
-use crate::artifacts::Standing;
 use crate::goal::format;
 use crate::rail::{self, Item};
 use crate::server::GoalStatus;
-use crate::ui::{goal_row, theme};
+use crate::ui::{goal_row, pr_row, theme};
 
 /// An item's glyph, the glyph's style, and the text after it: `count noun` with the noun muted, or the count alone when compact.
 pub(super) fn content(
@@ -73,7 +72,7 @@ fn spinner(app: &App) -> &'static str {
     }
 }
 
-/// `● PR #123` with its state dot, or `● 2 PRs` counting every PR its window lists; unseen ones stand out until the list opens.
+/// `● PR #123` with its state dot and a red `✗` when it needs action, or `● 2 PRs` counting every PR its window lists; unseen ones stand out until the list opens.
 fn prs(app: &App, compact: bool) -> (&'static str, Style, Vec<Span<'static>>) {
     let shown: Vec<_> = app.session.artifacts.iter().collect();
     let unseen = shown.iter().any(|a| crate::artifacts::is_unseen(app, a));
@@ -89,12 +88,7 @@ fn prs(app: &App, compact: bool) -> (&'static str, Style, Vec<Span<'static>>) {
             counted_as(shown.len(), noun, compact, number),
         );
     };
-    let dot = theme::text(match crate::artifacts::standing(artifact) {
-        Standing::Ready => theme::text_success(),
-        Standing::Blocked => theme::text_error(),
-        Standing::Merged => theme::merged(),
-        Standing::Pending => theme::muted(),
-    });
+    let dot = theme::text(pr_row::color(artifact));
     let label = crate::artifacts::label(artifact);
     let mut rest = Vec::new();
     let id = match label.split_once(' ') {
@@ -107,6 +101,12 @@ fn prs(app: &App, compact: bool) -> (&'static str, Style, Vec<Span<'static>>) {
         None => label,
     };
     rest.push(Span::styled(id, number));
+    if crate::artifacts::needs_action(artifact) {
+        rest.push(Span::styled(
+            format!(" {}", pr_row::FAILED),
+            theme::text(theme::text_error()),
+        ));
+    }
     ("●", dot, rest)
 }
 

@@ -27,14 +27,15 @@ constraints = [
 
 [[package]]
 name = "agent-client-protocol"
-version = "0.11.0"
+version = "1.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
+    { name = "pydantic-core" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/6c/93/396d02c91b387b2678f23081869ca47bd495fc6c78789022c683180cf5f1/agent_client_protocol-0.11.0.tar.gz", hash = "sha256:8920a3b27bdcc852fd7c73066f47ab53257dbfbe57b505e20a40c69f80a5391c", size = 87402, upload-time = "2026-07-05T17:07:56.803Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/14/e2/085f4857cb864c3a423d76e205f75e1da1643862fd452e5cec47c3078d79/agent_client_protocol-1.0.0.tar.gz", hash = "sha256:24914d9996aaeeb08931191382d0ca1028b83743e2797cc05ded39b3bb754425", size = 187237, upload-time = "2026-11-09T00:34:01.706Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a0/48/a1367dded7765f5489f9840389949d5aeac53a73aeb1b4e6c0ab61e1617a/agent_client_protocol-0.11.0-py3-none-any.whl", hash = "sha256:2d8570cd4911f8af9fbab4808f7b05f09204a756f346c7409ecdcae3f37cdb2f", size = 68089, upload-time = "2026-07-05T17:07:55.518Z" },
+    { url = "https://files.pythonhosted.org/packages/30/a1/7e29d00f01fede44ffdc84099552720727f8bfda942fea79a4f7d5ef1294/agent_client_protocol-1.0.0-py3-none-any.whl", hash = "sha256:179c14266997841438ee15245a2668d31b2c695c13bff87d01c36e016185ddd0", size = 128090, upload-time = "2026-11-09T00:34:00.324Z" },
 ]
 
 [[package]]
@@ -1000,7 +1001,7 @@ wheels = [
 
 [[package]]
 name = "mistral-vibe"
-version = "3.2.0"
+version = "3.2.1"
 source = { editable = "." }
 dependencies = [
     { name = "agent-client-protocol" },
@@ -1020,6 +1021,7 @@ dependencies = [
     { name = "croniter" },
     { name = "cryptography" },
     { name = "eval-type-backport" },
+    { name = "filelock" },
     { name = "gitdb" },
     { name = "gitpython" },
     { name = "giturlparse" },
@@ -1049,6 +1051,7 @@ dependencies = [
     { name = "mcp-types" },
     { name = "miniaudio" },
     { name = "mistralai" },
+    { name = "mistralai-otel-observability" },
     { name = "mistralai-vibe-harness" },
     { name = "more-itertools" },
     { name = "opentelemetry-api" },
@@ -1140,7 +1143,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "agent-client-protocol", specifier = "==0.11.0" },
+    { name = "agent-client-protocol", specifier = "==1.0.0" },
     { name = "annotated-types", specifier = "==0.7.0" },
     { name = "anyio", specifier = "==4.15.1" },
     { name = "attrs", specifier = "==26.1.0" },
@@ -1157,6 +1160,7 @@ requires-dist = [
     { name = "croniter", specifier = "==6.2.4" },
     { name = "cryptography", specifier = "==50.0.0" },
     { name = "eval-type-backport", specifier = "==0.3.1" },
+    { name = "filelock", specifier = "==4.2.1" },
     { name = "gitdb", specifier = "==4.0.12" },
     { name = "gitpython", specifier = "==3.2.1" },
     { name = "giturlparse", specifier = "==0.15.0" },
@@ -1186,7 +1190,8 @@ requires-dist = [
     { name = "mcp-types", specifier = "==2.3.0" },
     { name = "miniaudio", specifier = "==1.73" },
     { name = "mistralai", specifier = "==3.5.0" },
-    { name = "mistralai-vibe-harness", specifier = "==0.1.28", index = "https://pypi.org/simple" },
+    { name = "mistralai-otel-observability", specifier = "==0.5.2" },
+    { name = "mistralai-vibe-harness", specifier = "==0.1.33", index = "https://pypi.org/simple" },
     { name = "more-itertools", specifier = "==11.0.2" },
     { name = "opentelemetry-api", specifier = "==1.45.1" },
     { name = "opentelemetry-exporter-http-transport", specifier = "==0.66b1" },
@@ -1295,8 +1300,22 @@ wheels = [
 ]
 
 [[package]]
+name = "mistralai-otel-observability"
+version = "0.5.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "opentelemetry-api" },
+    { name = "opentelemetry-exporter-otlp-proto-http" },
+    { name = "opentelemetry-sdk" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/33/b0/d081b7324b4c750922501e3b09a53363e1b0d8833a6a5b63ae41fe0f8cd8/mistralai_otel_observability-0.5.2.tar.gz", hash = "sha256:8f3c22361e31594552fd14753bb8dcf83617b39fab1dc3f3912b8f5080e1d6d9", size = 125293, upload-time = "2026-11-12T10:01:45.967Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a9/53/735e125476740043b5f5978b6989defbeea57e40f514c2c30798f409b1c7/mistralai_otel_observability-0.5.2-py3-none-any.whl", hash = "sha256:a682bee9d2352f3f63078a7ccf1de8d3a4c6f5e8c6d33593d216a8aa60b0629e", size = 48991, upload-time = "2026-11-12T10:01:43.786Z" },
+]
+
+[[package]]
 name = "mistralai-vibe-harness"
-version = "0.1.28"
+version = "0.1.33"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
@@ -1309,11 +1328,12 @@ dependencies = [
     { name = "tenacity" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/de/16/59eaccf77bf9c8a3ddfeb6628319f0dd7c3fce58b8281bb4faf8606a7dda/mistralai_vibe_harness-0.1.28-cp312-abi3-macosx_10_12_x86_64.whl", hash = "sha256:0e57c484395af010f804745f5f820c9cdf8735e8fb81420acd794e31f6dc7dc0", size = 24078778, upload-time = "2026-11-26T13:42:59.232Z" },
-    { url = "https://files.pythonhosted.org/packages/28/1d/c6286ae90d9d9b46d37ea705b8c2bfe006550f075ad539fbe12693853526/mistralai_vibe_harness-0.1.28-cp312-abi3-macosx_11_0_arm64.whl", hash = "sha256:a6e370d768aa912f38224336d9e957eea6af4ca7e6f94f653f67cb59d0d087dc", size = 22643334, upload-time = "2026-11-26T13:43:03.229Z" },
-    { url = "https://files.pythonhosted.org/packages/de/c5/0529f86bc5946b2798dc460447481a796bd70384bb6102841e83ccecf6a0/mistralai_vibe_harness-0.1.28-cp312-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:f1c48c2f3c8de02af8c4f605f8d3fae2850f42929b044f37a7c6924575a79fd4", size = 24012628, upload-time = "2026-11-26T13:43:07.92Z" },
-    { url = "https://files.pythonhosted.org/packages/be/fe/52d03dbb4178ee7ea5792fc0353a1564c841ca37044134fbed36251ab3dc/mistralai_vibe_harness-0.1.28-cp312-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:2d71404d5d24f160c35fed2287fd5cd0519176bc669a857f8061806c78da1662", size = 25398141, upload-time = "2026-11-26T13:43:13.278Z" },
-    { url = "https://files.pythonhosted.org/packages/5f/3d/4bb94c8ffcd8e32463a2a6c9509e4a32f06d2c5926c9da021f28c88a93d1/mistralai_vibe_harness-0.1.28-cp312-abi3-win_amd64.whl", hash = "sha256:20e24475edba1885dd9487cec39ae90e2f726af0d704c512b3a8f314c005b2b1", size = 24789051, upload-time = "2026-11-26T13:43:17.56Z" },
+    { url = "https://files.pythonhosted.org/packages/9f/2e/2096bc612700f467b3b81287a66b590edbc323d1c8999e753e5298ab10e7/mistralai_vibe_harness-0.1.33-cp312-abi3-macosx_10_12_x86_64.whl", hash = "sha256:6f36c5f15142a9dff6ba569db4a461f595f757ab154cd94b8c66e98565dad07c", size = 24138922, upload-time = "2026-12-02T11:57:36.754Z" },
+    { url = "https://files.pythonhosted.org/packages/31/e3/61ee4de4ab5ba874bc86111afb6b8859a71550024eb199ef0bff97d68ae3/mistralai_vibe_harness-0.1.33-cp312-abi3-macosx_11_0_arm64.whl", hash = "sha256:2cbded3d8acd14ecad27d54ce3a25e1e29efdb12ee64c8373e4663e41e36736d", size = 22775126, upload-time = "2026-12-02T11:57:39.775Z" },
+    { url = "https://files.pythonhosted.org/packages/71/3b/d88527b0a4097c612d8d88548bcafa4b297dcf91495263e74d596dd052d4/mistralai_vibe_harness-0.1.33-cp312-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:81381656160eece80eceb359174a48d9b2ec1cef4f1f46314b7ff242af1d4724", size = 24045926, upload-time = "2026-12-02T11:57:43.36Z" },
+    { url = "https://files.pythonhosted.org/packages/f5/6a/01aed3ea62c34268728093cb66111a01e41660419d108954d530c1905cd3/mistralai_vibe_harness-0.1.33-cp312-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:07440898b39beb6b13b9a7ef681091b4de36abbe1c40221512f6c9f7e85bdcf7", size = 25551678, upload-time = "2026-12-02T11:57:46.703Z" },
+    { url = "https://files.pythonhosted.org/packages/7a/d0/3c3bc6d79dba384cfbe5d7a84e8512d66024752aa5334984d7460b5d964e/mistralai_vibe_harness-0.1.33-cp312-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:327a290d06f13e3b621b7e15836ee32eb26142c553fa7451d8ad82b4d9707f87", size = 25548645, upload-time = "2026-12-02T11:57:50.486Z" },
+    { url = "https://files.pythonhosted.org/packages/47/5d/d149070acfe057e5a321fb6036fcbfa718196df0895bea5b64bbd989e85b/mistralai_vibe_harness-0.1.33-cp312-abi3-win_amd64.whl", hash = "sha256:0d8a97ee6877a3327c39c85d1edd13dd60c297491698c0528c0172c0eadacc94", size = 24879015, upload-time = "2026-12-02T11:57:53.41Z" },
 ]
 
 [[package]]

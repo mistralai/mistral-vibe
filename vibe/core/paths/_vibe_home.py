@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import os
-import stat
-
 from vibe import VIBE_ROOT
 from vibe.core.experiments._constants import (
     EVAL_CACHE_FILE_NAME,
@@ -16,6 +13,8 @@ from vibe.utils.vibe_home import get_vibe_home
 VIBE_HOME = GlobalPath(get_vibe_home)
 GLOBAL_ENV_FILE = GlobalPath(lambda: VIBE_HOME.path / ".env")
 AUTH_MECHANISM_FILE = GlobalPath(lambda: VIBE_HOME.path / "auth_mechanism.json")
+OIDC_TOKENS_FILE = GlobalPath(lambda: VIBE_HOME.path / "oidc_tokens.json")
+MCP_OAUTH_TOKENS_FILE = GlobalPath(lambda: VIBE_HOME.path / "mcp_oauth_tokens.json")
 SESSION_LOG_DIR = GlobalPath(lambda: VIBE_HOME.path / "logs" / "session")
 WORKTREES_DIR = GlobalPath(lambda: VIBE_HOME.path / "worktrees")
 # Every plugin's ``${PLUGIN_DATA}``: one folder per installed plugin, kept
@@ -53,8 +52,6 @@ HISTORY_FILE = GlobalPath(lambda: VIBE_HOME.path / "vibehistory")
 
 DEFAULT_TOOL_DIR = GlobalPath(lambda: VIBE_ROOT / "core" / "tools" / "builtins")
 
-_GROUP_OTHER = 0o077
-
 
 def restrict_vibe_home_permissions() -> None:
     """Create the Vibe home owner-only and strip group/other bits from it.
@@ -66,12 +63,10 @@ def restrict_vibe_home_permissions() -> None:
     """
     if is_windows():
         return
-    home = VIBE_HOME.path
+    from vibe.utils.io import ensure_private_dir
+
     try:
-        home.mkdir(mode=0o700, parents=True, exist_ok=True)
-        mode = stat.S_IMODE(os.lstat(home).st_mode)
-        if mode & _GROUP_OTHER:
-            os.chmod(home, mode & ~_GROUP_OTHER)
+        ensure_private_dir(VIBE_HOME.path)
     except OSError as e:
         logger.debug("Could not restrict Vibe home permissions: %s", e)
 

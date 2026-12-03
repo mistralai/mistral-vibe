@@ -81,6 +81,7 @@ def _handler(builtin_roots: list[Path] | None = None) -> HostRequestHandler:
         worktrees=fake_process_services().worktrees,
         experiments=fake_process_services().experiments,
         model_catalog=fake_process_services().model_catalog,
+        session_configs=fake_process_services().session_configs,
     )
 
 
@@ -675,6 +676,7 @@ def _handler_with_catalog(
         worktrees=fake_process_services().worktrees,
         experiments=fake_process_services().experiments,
         model_catalog=fake_process_services().model_catalog,
+        session_configs=fake_process_services().session_configs,
         connector_catalog=read,
     )
 

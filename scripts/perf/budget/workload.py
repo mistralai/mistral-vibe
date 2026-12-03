@@ -23,6 +23,7 @@ import tempfile
 import time
 from typing import Any
 
+from scripts.perf.budget.check import EXPECTED_NAMES, LEFT_TURNS_CLAIM_NAME
 from scripts.perf.budget.fake_model import FakeModel
 from scripts.perf.client import (
     CATALOGUE_CHANNEL,
@@ -39,13 +40,15 @@ VIEWS_PER_SESSION = 2
 SIDEBAR_LISTINGS = 5
 # Desktop's sidebar listing. The first one a server answers on the catalogue
 # channel lets it take the left-turns claim and list the turns left at once.
-SIDEBAR_LISTING = {"includeArchived": True, "limit": 50}
+SIDEBAR_LISTING = {"includeArchived": True, "includeStartedSessions": True, "limit": 50}
 IN_FLIGHT_POLLS = 6
 IDLE_SECONDS = 5.0
 SETTLE_QUIET_SECONDS = 0.3
 SETTLE_LIMIT_SECONDS = 10.0
-# How long a settle waits for work it expects that a runtime may never do.
-EXPECTED_WORK_SECONDS = 2.0
+# How long a settle waits for work it expects that a runtime may never do. The
+# left-turns claim comes STARTUP_GRACE_S (3 s, vibe/app_server/_left_turns.py)
+# after the first sidebar listing is answered.
+EXPECTED_WORK_SECONDS = 6.0
 RPC_TIMEOUT_SECONDS = 120.0
 INITIALIZE_TIMEOUT_SECONDS = 30.0
 STOP_GRACE_SECONDS = 30.0
@@ -137,8 +140,15 @@ class Expected:
     name: str
     seen: Callable[[dict[str, int]], bool]
 
+    def __post_init__(self) -> None:
+        if self.name not in EXPECTED_NAMES:
+            raise ValueError(
+                f"expected work {self.name!r} is not in EXPECTED_NAMES (check.py), so"
+                " runtimes.<runtime>.expects could not list it"
+            )
 
-LEFT_TURNS_CLAIM = Expected("left-turns-claim", left_turns_claimed)
+
+LEFT_TURNS_CLAIM = Expected(LEFT_TURNS_CLAIM_NAME, left_turns_claimed)
 
 
 def driver_counts(app: AppServer) -> dict[str, int]:
@@ -225,11 +235,16 @@ class ProbedServer:
         await self._drain_stdout()
         snapshot["counts"].update(driver_counts(self.app))
         model_bytes = self.model.received_bytes - self.model_baseline
-        snapshot["outside"] = outside_file_counts(
+        outside = outside_file_counts(
             outside_counts(pid),
             sent_to_driver=self.app.stdout_bytes + self.probe_bytes + model_bytes,
             probe_writes=self.probe_writes,
         )
+        if "open_fds" not in outside and snapshot.get("open_fds") is not None:
+            outside["open_fds"] = int(snapshot["open_fds"])
+        if snapshot.get("cpu_ms") is not None:
+            outside["cpu_ms"] = int(snapshot["cpu_ms"])
+        snapshot["outside"] = outside
         return snapshot
 
     async def settled(self, *, expect: Expected | None = None) -> dict[str, Any]:
@@ -310,19 +325,55 @@ def outside_file_counts(
     return counts
 
 
+_PS_TREE_COLUMNS = 3
+
+
+def parse_ps_tree(text: str, root_pid: int) -> tuple[int | None, int | None]:
+    """``(rss_kib, live_children)`` for ``root_pid`` from ``ps -A -o pid=,ppid=,rss=``."""
+    rss_by_pid: dict[int, int] = {}
+    children: dict[int, list[int]] = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < _PS_TREE_COLUMNS:
+            continue
+        with suppress(ValueError):
+            pid, ppid, rss = int(parts[0]), int(parts[1]), int(parts[2])
+            rss_by_pid[pid] = rss
+            children.setdefault(ppid, []).append(pid)
+    if root_pid not in rss_by_pid:
+        return None, None
+    descendants = 0
+    stack = list(children.get(root_pid, ()))
+    seen = {root_pid}
+    while stack:
+        pid = stack.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        descendants += 1
+        stack.extend(children.get(pid, ()))
+    return rss_by_pid[root_pid], descendants
+
+
 def outside_counts(pid: int) -> dict[str, int]:
-    """What the OS counted for the process: its I/O syscalls and bytes (Linux) and RSS."""
+    """What the OS counted for the process: I/O (Linux), open FDs, RSS, and live children."""
     counts: dict[str, int] = {}
     with suppress(OSError):
         counts.update(parse_proc_io(Path(f"/proc/{pid}/io").read_text()))
+    with suppress(OSError):
+        counts["open_fds"] = len(os.listdir(f"/proc/{pid}/fd"))
     with suppress(OSError, ValueError, subprocess.SubprocessError):
-        rss = subprocess.run(
-            ["ps", "-o", "rss=", "-p", str(pid)],
+        ps_out = subprocess.run(
+            ["ps", "-A", "-o", "pid=,ppid=,rss="],
             capture_output=True,
             text=True,
             check=True,
         ).stdout
-        counts["rss_kib"] = int(rss.strip())
+        rss_kib, live_children = parse_ps_tree(ps_out, pid)
+        if rss_kib is not None:
+            counts["rss_kib"] = rss_kib
+        if live_children is not None:
+            counts["live_children"] = live_children
     return counts
 
 
@@ -377,9 +428,7 @@ class Workload:
             [*git, "commit", "-q", "-m", "initial"], cwd=self.project, check=True
         )
 
-    async def launch(self, label: str) -> ProbedServer:
-        control = self.root / f"control-{label}"
-        control.mkdir()
+    def server_env(self, control: Path) -> dict[str, str]:
         env = {
             key: value
             for key, value in os.environ.items()
@@ -393,15 +442,22 @@ class Workload:
             "VIBE_TEST_DISABLE_KEYRING": "1",
             "LOG_LEVEL": "WARNING",
             "PYTHONUNBUFFERED": "1",
+            # __pycache__ writes would land in outside:bytes_written.
+            "PYTHONDONTWRITEBYTECODE": "1",
             "SHELL": "/bin/bash",
             "VIBE_PERF_COUNTERS_DIR": str(control),
             "VIBE_PERF_ROOTS": f"home={self.home},project={self.project}",
         })
         env["PYTHONPATH"] = self.pythonpath or str(VIBE_ROOT)
+        return env
+
+    async def launch(self, label: str) -> ProbedServer:
+        control = self.root / f"control-{label}"
+        control.mkdir()
         app = AppServer(
             tag=label,
             command=[self.python, "-c", BOOT.format(perf=str(PERF_DIR)), "--multiplex"],
-            env=env,
+            env=self.server_env(control),
             cwd=self.root,
             stderr_path=self.root / f"server-{label}.stderr",
             client_info=CLIENT_INFO,
@@ -409,18 +465,28 @@ class Workload:
             capabilities=SESSION_CAPABILITIES,
         )
         server = ProbedServer(app, control, self.model, self.model.received_bytes)
-        await app.start()
-        await app.initialize(
-            CATALOGUE_CHANNEL,
-            resume_left_turns=True,
-            timeout=INITIALIZE_TIMEOUT_SECONDS,
-        )
-        for method, params in (
-            ("config/subscribe", {}),
-            ("projects/list", {}),
-            ("session/list", {"owesReply": True, "includeArchived": True, "limit": 20}),
-        ):
-            await self.rpc(server, CATALOGUE_CHANNEL, method, params)
+        try:
+            await app.start()
+            try:
+                await app.initialize(
+                    CATALOGUE_CHANNEL,
+                    resume_left_turns=True,
+                    timeout=INITIALIZE_TIMEOUT_SECONDS,
+                )
+            except RpcError as error:
+                raise WorkloadStopped(f"{label} server: {error}") from error
+            for method, params in (
+                ("config/subscribe", {}),
+                ("projects/list", {}),
+                (
+                    "session/list",
+                    {"owesReply": True, "includeArchived": True, "limit": 20},
+                ),
+            ):
+                await self.rpc(server, CATALOGUE_CHANNEL, method, params)
+        except BaseException:
+            await server.stop(graceful=False)
+            raise
         return server
 
     async def rpc(
@@ -528,7 +594,9 @@ class Workload:
         stopped = None
         try:
             await self._both_servers()
-        except WorkloadStopped as reason:
+        except (WorkloadStopped, NoAnswer) as reason:
+            # NoAnswer: the server stopped answering (a timeout or a lost
+            # connection), so nothing after it can be measured.
             stopped = str(reason)
             print(f"budget workload: stopped early: {reason}", file=sys.stderr)
         finally:
@@ -729,10 +797,15 @@ def run_workload(
         root.mkdir(parents=True, exist_ok=True)
         workload = Workload(root, python, pythonpath, runtime)
         try:
-            return asyncio.run(workload.run())
+            report = asyncio.run(workload.run())
         except BaseException:
             _print_server_logs(root)
             raise
+        if report["stopped"]:
+            # A server that crashed or stopped answering says why in its logs,
+            # and ``root`` goes away with this function.
+            _print_server_logs(root)
+        return report
 
 
 def _print_server_logs(root: Path) -> None:

@@ -34,6 +34,9 @@ class TurnStartGate:
 
     def __init__(self, runtime_boundary: RuntimeBoundary | None = None) -> None:
         self._lock = asyncio.Lock()
+        # Starts and holds queued for the lock: it can be free while one is
+        # still to wake up and take it.
+        self._waiting = 0
         self._open = asyncio.Event()
         self._open.set()
         self._runtime_boundary = runtime_boundary
@@ -47,8 +50,21 @@ class TurnStartGate:
         start still preparing its prompt does not delay a fork. On the local
         runtime that call also runs the settle callback.
         """
-        async with self._lock:
+        async with self._taken():
             yield
+
+    @contextlib.asynccontextmanager
+    async def admit_now(self) -> AsyncIterator[bool]:
+        """``admit`` without waiting: yields whether it admitted, and admits
+        nothing while a fork, a move or another start holds the gate.
+        """
+        if self._lock.locked() or self._waiting:
+            yield False
+            return
+        # A free lock no one waits for is taken without suspending: nothing
+        # can take it between the check and here.
+        async with self._lock:
+            yield True
 
     @contextlib.asynccontextmanager
     async def hold(self) -> AsyncIterator[None]:
@@ -58,7 +74,7 @@ class TurnStartGate:
         runtime is already opening, to reach the runtime first, so the caller
         then reads a state that includes its Turn.
         """
-        async with self._lock:
+        async with self._taken():
             await self._close()
             try:
                 yield
@@ -70,6 +86,18 @@ class TurnStartGate:
         opens on its own, which never takes ``admit``.
         """
         await self._open.wait()
+
+    @contextlib.asynccontextmanager
+    async def _taken(self) -> AsyncIterator[None]:
+        self._waiting += 1
+        try:
+            await self._lock.acquire()
+        finally:
+            self._waiting -= 1
+        try:
+            yield
+        finally:
+            self._lock.release()
 
     async def _close(self) -> None:
         if self._runtime_boundary is None:

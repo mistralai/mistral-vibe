@@ -29,6 +29,7 @@ from mistralai_vibe_local_harness.vibe._runtime_config import RequestSentTelemet
 from mistralai_vibe_local_harness.vibe._session_api_extensions import (
     NOTICE,
     TOOL_CLASSIFICATION,
+    TOOL_GATE,
 )
 from tests.app_server._session_api_harness import (
     StreamBatches,
@@ -780,3 +781,215 @@ async def test_stats_seed_from_a_resumed_sessions_usage(
     # Assert
     assert {key: getattr(stats, key) for key in expected} == expected
     assert stats.input_price_per_million > 0
+
+
+@pytest.mark.asyncio
+async def test_a_gated_call_finishes_with_the_reason_the_gate_published(
+    tmp_path: Path,
+    telemetry_events: list[dict[str, Any]],
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A real adapter, and the gate's ``vibe.tool_gate`` item for a
+        shell call a session grant covered.
+    *Do*: Publish the item, then the call's completion.
+    *Assert*: No client event and no telemetry for the item itself; the call's
+        ``vibe.tool_call_finished`` carries the reason and the grant's kind.
+    """
+    # Prepare
+    async with api_adapter(tmp_path, process_services=process_services) as harness:
+        adapter = harness.adapter
+        batches = StreamBatches(adapter.session_id)
+        gate: dict[str, JsonValue] = {
+            "type": "tool_gate",
+            "turn_id": "turn-root",
+            "action_id": "ls-1",
+            "call_id": "call-ls",
+            "entry_id": "effect-ls-1",
+            "tool_name": "file_system.bash",
+            "approval_reason": "session_grant_matched",
+            "grant_scope_kind": "reads_under",
+            "classifier_risk_level": None,
+        }
+        detail: dict[str, JsonValue] = {
+            "kind": "tool",
+            "toolName": "file_system.bash",
+            "input": {"command": "ls ~/notes"},
+            "display": {"summary": "ls", "statusText": "Run"},
+        }
+        common: dict[str, Any] = {
+            "turn_id": "turn-root",
+            "created_at": 1,
+            "updated_at": 2,
+            "tool_call_id": "call-ls",
+        }
+        entries = [
+            ToolCallHistoryEntry(
+                id="effect-ls-1:call",
+                index=0,
+                generation_status="complete",
+                tool_kind="local",
+                name="file_system.bash",
+                arguments=detail["input"],
+                **common,
+            ),
+            ToolResultHistoryEntry(
+                id="effect-ls-1:result",
+                index=1,
+                generation_status="complete",
+                name="file_system.bash",
+                result={"type": "success", "content": []},
+                annotations={
+                    "vibe.effect": {
+                        "detail": detail,
+                        "state": {
+                            "status": "completed",
+                            "outputText": "",
+                            "durationMs": 1,
+                            "display": {"success": True, "message": "ok"},
+                            "decision": "execute",
+                            "approvalType": "always",
+                            "approvalSource": "smart",
+                        },
+                        "title": "ls",
+                    }
+                },
+                **common,
+            ),
+        ]
+
+        # Do
+        gate_events = await publish(
+            adapter, batches.batch(extensions=[(TOOL_GATE, gate)])
+        )
+        await publish(
+            adapter,
+            batches.batch(*(HistoryEntryCompletedEvent(entry=e) for e in entries)),
+        )
+
+        # Assert
+        assert gate_events == []
+        assert not [
+            event
+            for event in telemetry_events
+            if event["event_name"] == "vibe.tool_gate"
+        ]
+        [finished] = [
+            event["properties"]
+            for event in telemetry_events
+            if event["event_name"] == "vibe.tool_call_finished"
+        ]
+        assert (finished["approval_reason"], finished["grant_scope_kind"]) == (
+            "session_grant_matched",
+            "reads_under",
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_signal_only_child_batch_skips_child_state_update_and_metadata_reads(
+    tmp_path: Path, process_services: ProcessServices, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A real adapter with a tracked child Session on the Session API
+        path.
+    *Do*: Publish a ``vibe.tool_gate``-only batch for the child, then a
+        state-changing ``TurnStartedEvent`` batch for the child.
+    *Assert*: The signal-only batch records the gate without calling
+        ``_child_update`` or ``read_session_metadata``; the state-changing
+        batch still runs ``_child_update``.
+    """
+    from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+        Session,
+        SessionState,
+    )
+    from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
+        SessionReadResponse,
+    )
+    from mistralai_vibe_local_harness.vibe._session_api_extensions import (
+        VibeSessionReadResponse,
+    )
+    from vibe.app_server import _unified_harness_backend_adapter as adapter_module
+
+    async with api_adapter(tmp_path, process_services=process_services) as harness:
+        adapter = harness.adapter
+        api_path = adapter._api_path
+        assert api_path is not None
+
+        child_id = f"{adapter.session_id}-child"
+        await adapter._event_id_ceilings.load(child_id)
+        await api_path._adopt_child(
+            child_id,
+            SessionReadResponse(
+                state=SessionState(
+                    session=Session(
+                        id=child_id,
+                        root_session_id=adapter.session_id,
+                        parent_session_id=adapter.session_id,
+                        status="waiting",
+                        created_at=1,
+                        updated_at=1,
+                    )
+                ),
+                last_event_id="0",
+            ),
+            VibeSessionReadResponse(
+                session_id=child_id, last_event_id="0", extensions={}
+            ),
+        )
+
+        child_updates = 0
+        metadata_reads = 0
+        original_child_update = api_path._child_update
+        original_read_metadata = adapter_module.read_session_metadata
+
+        async def counted_child_update(*args: Any, **kwargs: Any) -> Any:
+            nonlocal child_updates
+            child_updates += 1
+            return await original_child_update(*args, **kwargs)
+
+        def counted_read_metadata(*args: Any, **kwargs: Any) -> Any:
+            nonlocal metadata_reads
+            metadata_reads += 1
+            return original_read_metadata(*args, **kwargs)
+
+        monkeypatch.setattr(api_path, "_child_update", counted_child_update)
+        monkeypatch.setattr(
+            adapter_module, "read_session_metadata", counted_read_metadata
+        )
+
+        child_batches = StreamBatches(child_id)
+        gate: dict[str, JsonValue] = {
+            "type": "tool_gate",
+            "turn_id": "turn-child",
+            "action_id": "ls-1",
+            "call_id": "call-ls",
+            "entry_id": "effect-ls-1",
+            "tool_name": "file_system.bash",
+            "approval_reason": "classifier_prompt",
+            "grant_scope_kind": None,
+            "classifier_risk_level": "medium",
+        }
+
+        # Do: signal-only batch
+        gate_events = await publish(
+            adapter,
+            child_batches.batch(extensions=[(TOOL_GATE, gate)]),
+            session_id=child_id,
+        )
+
+        # Assert: signal recorded, zero child updates / metadata reads
+        assert gate_events == []
+        assert child_updates == 0
+        assert metadata_reads == 0
+        assert adapter._gate_record(child_id, "effect-ls-1") is not None
+
+        # Do: real state-changing batch still updates the child
+        await publish(
+            adapter,
+            child_batches.batch(
+                TurnStartedEvent(
+                    turn=TurnState(id="turn-child", status="running", started_at=2)
+                )
+            ),
+            session_id=child_id,
+        )
+        assert child_updates == 1
+        assert metadata_reads == 1

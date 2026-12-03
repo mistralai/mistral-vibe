@@ -146,6 +146,7 @@ async def initialize_experiments(
     resolve_whoami: WhoAmIResolver | None = None,
     experiment_system_prompt_id: str | None = None,
     credentials: PlatformCredentialFactory | None = None,
+    persist_cache: bool = True,
 ) -> tuple[bool, str | None]:
     """Evaluate into *manager*; answers whether it holds an eval now, and the
     user plan.
@@ -186,7 +187,7 @@ async def initialize_experiments(
         return False, user_plan
     # Without the hash attribute the response carries no assignment: caching
     # it would overwrite a good entry.
-    if attributes.userId is not None:
+    if persist_cache and attributes.userId is not None:
         try:
             store_cached_eval_response(
                 config, state, fetched_for=cache_key, credentials=credentials

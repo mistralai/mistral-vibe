@@ -1,0 +1,11 @@
+[
+ {
+  "method": "setup/store-credential",
+  "params": {
+   "apiKey": "test-key",
+   "customDomain": false,
+   "cwd": "<cwd>",
+   "provider": "mistral-ai-gateway"
+  }
+ }
+]

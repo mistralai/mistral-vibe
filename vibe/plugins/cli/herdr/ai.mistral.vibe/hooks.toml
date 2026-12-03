@@ -1,0 +1,62 @@
+# Every hook runs the same reporter, which maps the payload to a herdr state.
+# Outside herdr the shell test exits before Python starts.
+
+[[hooks]]
+name = "session-start"
+type = "session_start"
+command = '[ "$HERDR_ENV" = 1 ] || exit 0; exec python3 -I -S "$PLUGIN_ROOT/scripts/report_herdr.py"'
+timeout = 2.0
+description = "Report the new session idle, with the command that resumes it"
+
+[[hooks]]
+name = "turn-start"
+type = "pre_agent"
+match = "main"
+command = '[ "$HERDR_ENV" = 1 ] || exit 0; exec python3 -I -S "$PLUGIN_ROOT/scripts/report_herdr.py"'
+timeout = 2.0
+description = "Report working when a turn starts"
+
+[[hooks]]
+name = "model-call"
+type = "pre_llm"
+match = "main"
+command = '[ "$HERDR_ENV" = 1 ] || exit 0; exec python3 -I -S "$PLUGIN_ROOT/scripts/report_herdr.py"'
+timeout = 2.0
+description = "Report working when the main agent calls the model, as after a denied tool"
+
+[[hooks]]
+name = "tool-start"
+type = "pre_tool"
+command = '[ "$HERDR_ENV" = 1 ] || exit 0; exec python3 -I -S "$PLUGIN_ROOT/scripts/report_herdr.py"'
+timeout = 2.0
+description = "Report working, with the tool's name"
+
+[[hooks]]
+name = "tool-done"
+type = "post_tool"
+command = '[ "$HERDR_ENV" = 1 ] || exit 0; exec python3 -I -S "$PLUGIN_ROOT/scripts/report_herdr.py"'
+timeout = 2.0
+description = "Report working when a tool finishes"
+
+[[hooks]]
+name = "needs-user"
+type = "notification"
+match = "re:approval_requested|question_asked|turn_failed"
+command = '[ "$HERDR_ENV" = 1 ] || exit 0; exec python3 -I -S "$PLUGIN_ROOT/scripts/report_herdr.py"'
+timeout = 2.0
+description = "Report blocked on an approval or a question, idle when a turn fails"
+
+[[hooks]]
+name = "turn-end"
+type = "post_agent"
+match = "main"
+command = '[ "$HERDR_ENV" = 1 ] || exit 0; exec python3 -I -S "$PLUGIN_ROOT/scripts/report_herdr.py"'
+timeout = 2.0
+description = "Report idle when the main agent's turn ends"
+
+[[hooks]]
+name = "exit"
+type = "session_end"
+command = '[ "$HERDR_ENV" = 1 ] || exit 0; exec python3 -I -S "$PLUGIN_ROOT/scripts/report_herdr.py"'
+timeout = 2.0
+description = "Release the pane when the session closes; the session that replaces it claims the pane again"

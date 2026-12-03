@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from vibe.acp.utils import (
     ToolOption,
     build_agent_config,
@@ -7,8 +9,34 @@ from vibe.acp.utils import (
     build_permission_options,
 )
 from vibe.agents import AgentSafety, AgentType
-from vibe.app_server.models import AgentSummary, ApprovalPolicySummary
+from vibe.app_server._grant_scope_text import grant_scope_text
+from vibe.app_server.models import (
+    AgentSummary,
+    ApprovalCallbackDetail,
+    ApprovalDecisionType,
+    ApprovalPolicySummary,
+    GenericEffectDetail,
+    GrantScope,
+    GrantScopeKind,
+)
 from vibe.permissions import PathGrantScope, PermissionScope, RequiredPermission
+from vibe.utils.tool_presentation import EffectCallDisplay
+
+
+def _detail(
+    required_permissions: list[RequiredPermission] | None = None,
+    path_scope_choices: list[PathGrantScope] | None = None,
+    **fields: object,
+) -> ApprovalCallbackDetail:
+    return ApprovalCallbackDetail.model_validate({
+        "effect": GenericEffectDetail(
+            tool_name="bash",
+            display=EffectCallDisplay(summary="run", status_text="running"),
+        ),
+        "required_permissions": required_permissions or [],
+        "path_scope_choices": path_scope_choices or [],
+        **fields,
+    })
 
 
 def test_build_permission_options_serializes_scopes_with_snake_case_keys() -> None:
@@ -21,7 +49,7 @@ def test_build_permission_options_serializes_scopes_with_snake_case_keys() -> No
         )
     ]
 
-    options = build_permission_options(required)
+    options = build_permission_options(_detail(required))
 
     session_options = [option for option in options if option.kind == "allow_always"]
     assert session_options
@@ -48,7 +76,7 @@ def test_build_permission_options_exposes_exact_file_scope() -> None:
         )
     ]
 
-    options = build_permission_options(required, [PathGrantScope.EXACT])
+    options = build_permission_options(_detail(required, [PathGrantScope.EXACT]))
 
     assert [option.option_id for option in options] == [
         ToolOption.ALLOW_ONCE,
@@ -65,7 +93,9 @@ def test_build_permission_options_exposes_exact_file_scope() -> None:
 
 
 def test_build_permission_options_exposes_recursive_folder_scope() -> None:
-    options = build_permission_options([], [PathGrantScope.DIRECTORY_RECURSIVE])
+    options = build_permission_options(
+        _detail([], [PathGrantScope.DIRECTORY_RECURSIVE])
+    )
 
     assert [option.name for option in options] == [
         "Allow once",
@@ -87,7 +117,9 @@ def test_build_permission_options_names_every_recursive_folder() -> None:
         for path in ("/etc", "/var/log")
     ]
 
-    options = build_permission_options(required, [PathGrantScope.DIRECTORY_RECURSIVE])
+    options = build_permission_options(
+        _detail(required, [PathGrantScope.DIRECTORY_RECURSIVE])
+    )
 
     assert [option.name for option in options] == [
         "Allow once",
@@ -95,6 +127,127 @@ def test_build_permission_options_names_every_recursive_folder() -> None:
         "Always allow these folders",
         "Deny",
     ]
+
+
+def test_build_permission_options_offers_only_the_offered_choices() -> None:
+    options = build_permission_options(
+        _detail(
+            choices=[
+                ApprovalDecisionType.APPROVE,
+                ApprovalDecisionType.APPROVE_FOR_SESSION,
+                ApprovalDecisionType.DENY,
+                ApprovalDecisionType.CANCEL_TURN,
+            ]
+        )
+    )
+
+    assert [option.option_id for option in options] == [
+        ToolOption.ALLOW_ONCE,
+        ToolOption.ALLOW_ALWAYS,
+        ToolOption.REJECT_ONCE,
+    ]
+
+
+def test_build_permission_options_offers_only_the_offered_path_choices() -> None:
+    options = build_permission_options(
+        _detail(
+            [],
+            [PathGrantScope.EXACT],
+            choices=[ApprovalDecisionType.APPROVE, ApprovalDecisionType.DENY],
+        )
+    )
+
+    assert [option.option_id for option in options] == [
+        ToolOption.ALLOW_ONCE,
+        ToolOption.REJECT_ONCE,
+    ]
+
+
+def test_build_permission_options_names_each_answer_s_own_scope() -> None:
+    options = build_permission_options(
+        _detail(
+            grant_scopes={
+                ApprovalDecisionType.APPROVE_FOR_SESSION: [
+                    GrantScope(kind=GrantScopeKind.READS_UNDER, subject="~/notes")
+                ],
+                ApprovalDecisionType.APPROVE_PERMANENTLY: [
+                    GrantScope(kind=GrantScopeKind.PATH, subject="~/notes/a.md")
+                ],
+            }
+        )
+    )
+
+    assert [option.name for option in options] == [
+        "Allow once",
+        "Allow for remainder of this session (reading files under ~/notes)",
+        "Always allow (~/notes/a.md)",
+        "Deny",
+    ]
+
+
+def test_build_permission_options_keeps_plain_labels_without_scopes() -> None:
+    options = build_permission_options(
+        _detail(grant_scopes={ApprovalDecisionType.APPROVE_FOR_SESSION: []})
+    )
+
+    assert [option.name for option in options] == [
+        "Allow once",
+        "Allow for remainder of this session",
+        "Always allow",
+        "Deny",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("scope", "text"),
+    [
+        (
+            GrantScope(kind=GrantScopeKind.READS_UNDER, subject="~/notes"),
+            "reading files under ~/notes",
+        ),
+        (
+            GrantScope(kind=GrantScopeKind.PATHS_UNDER, subject="~/notes"),
+            "files under ~/notes",
+        ),
+        (
+            GrantScope(kind=GrantScopeKind.PATH, subject="~/notes/todo.md"),
+            "~/notes/todo.md",
+        ),
+        (
+            GrantScope(kind=GrantScopeKind.COMMAND_PREFIX, subject="grep"),
+            'commands starting with "grep"',
+        ),
+        (
+            GrantScope(kind=GrantScopeKind.EXACT_COMMAND, subject="ls -la"),
+            "this exact command",
+        ),
+        (GrantScope(kind=GrantScopeKind.EXACT_COMMAND), "this exact command"),
+        (
+            GrantScope(kind=GrantScopeKind.WORKSPACE_EDITS),
+            "edits inside this workspace",
+        ),
+        (
+            GrantScope(kind=GrantScopeKind.TOOL, subject="Create issue"),
+            "every Create issue call",
+        ),
+        (
+            GrantScope(kind=GrantScopeKind.PERMISSION, subject="Network access"),
+            "Network access",
+        ),
+    ],
+)
+def test_grant_scope_text_words_each_kind(scope: GrantScope, text: str) -> None:
+    assert grant_scope_text([scope]) == text
+
+
+def test_grant_scope_text_joins_scopes() -> None:
+    assert (
+        grant_scope_text([
+            GrantScope(kind=GrantScopeKind.COMMAND_PREFIX, subject="grep"),
+            GrantScope(kind=GrantScopeKind.EXACT_COMMAND),
+        ])
+        == 'commands starting with "grep", this exact command'
+    )
 
 
 def _policy(

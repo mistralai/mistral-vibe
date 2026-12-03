@@ -101,6 +101,7 @@ from vibe.app_server.models import (
     PublicTurn,
     PublicTurnQueue,
     PublicTurnStatus,
+    ReadOnlyReason,
     RunningSessionStatus as VibeRunningSessionStatus,
     ScheduledLoop,
     TokenUsage as VibeTokenUsage,
@@ -442,6 +443,7 @@ def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-on
     plugin_owners: SessionPluginOwners | None,
     started_by_session_id: str | None,
     projected_history: ProjectedHistory | None = None,
+    read_only_reason: ReadOnlyReason | None = None,
 ) -> SessionReadResponse:
     display_roots = display_roots_for(cwd, workspace_roots)
     if projected_history is not None:
@@ -485,6 +487,7 @@ def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-on
             scheduled_loops=scheduled_loops,
             goal=goal,
             started_by_session_id=started_by_session_id,
+            read_only_reason=read_only_reason,
         ),
         history_before_cursor=history[0].id if history and has_older else None,
         turns=(
@@ -657,6 +660,7 @@ def public_session(
     scheduled_loops: Sequence[ScheduledPrompt] = (),
     goal: PublicGoal | None = None,
     started_by_session_id: str | None,
+    read_only_reason: ReadOnlyReason | None = None,
 ) -> PublicSession:
     return PublicSession(
         id=session.id,
@@ -688,7 +692,10 @@ def public_session(
             if metadata is not None and metadata.project is not None
             else None
         ),
-        owes_reply=metadata is not None and bool(metadata.owed_replies),
+        # A session this server only reads cannot send the reply it owes.
+        owes_reply=read_only_reason is None
+        and metadata is not None
+        and bool(metadata.owed_replies),
         retried_turn_ids=(
             list(metadata.retried_turn_ids) if metadata is not None else []
         ),
@@ -699,6 +706,7 @@ def public_session(
         ),
         repository_root=metadata.repository_root if metadata is not None else None,
         checkout_root=metadata.checkout_root if metadata is not None else None,
+        read_only_reason=read_only_reason,
     )
 
 
@@ -828,6 +836,201 @@ def listed_order_key(
     return (session.updated_at, 0, session.id)
 
 
+@dataclass(frozen=True, slots=True)
+class ListedSessionPage:
+    items: list[PublicSession]
+    next_cursor: str | None
+    total: int
+
+
+@dataclass(frozen=True, slots=True)
+class _ListedSessionGroup:
+    visible_members: list[PublicSession]
+    sort_key: tuple[int, int, str]
+    sort_session: PublicSession
+
+
+def _matches_scope(
+    session: PublicSession,
+    params: SessionListParams,
+    projects: frozenset[tuple[str, str | None]] | None,
+    claimed_projects: frozenset[tuple[str, str | None]],
+) -> bool:
+    return (
+        (not params.has_cwd or bool(session.cwd))
+        and (projects is None or _project_key(session.project) in projects)
+        and not (
+            params.projectless and _project_key(session.project) in claimed_projects
+        )
+    )
+
+
+def _tree_preorder(
+    root: PublicSession,
+    children_of: Mapping[str, list[PublicSession]],
+    child_order: SessionListOrder,
+) -> list[PublicSession]:
+    ordered: list[PublicSession] = []
+    visited: set[str] = set()
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        if current.id in visited:
+            continue
+        visited.add(current.id)
+        ordered.append(current)
+        children = sorted(
+            children_of.get(current.id, ()),
+            key=lambda session: listed_order_key(session, child_order),
+        )
+        stack.extend(children)
+    return ordered
+
+
+def _resolve_root_id(
+    session: PublicSession,
+    by_id: Mapping[str, PublicSession],
+    order: SessionListOrder,
+    starters: frozenset[str] | None = None,
+) -> str:
+    if session.archived_at is not None:
+        return session.id
+    path: list[PublicSession] = [session]
+    seen_at: dict[str, int] = {session.id: 0}
+    current = session
+    while current.started_by_session_id is not None:
+        if starters is not None and current.started_by_session_id in starters:
+            return current.id
+        starter = by_id.get(current.started_by_session_id)
+        if starter is None or starter.archived_at is not None:
+            return current.id
+        if starter.id in seen_at:
+            cycle = path[seen_at[starter.id] :]
+            return max(cycle, key=lambda item: listed_order_key(item, order)).id
+        seen_at[starter.id] = len(path)
+        path.append(starter)
+        current = starter
+    return current.id
+
+
+def _matches_root_filters(
+    session: PublicSession, params: SessionListParams, starters: frozenset[str] | None
+) -> bool:
+    return (params.unseen is None or session.is_unseen is params.unseen) and (
+        starters is None or session.started_by_session_id in starters
+    )
+
+
+def _pinned_groups(
+    all_visible: Sequence[PublicSession],
+    params: SessionListParams,
+    starters: frozenset[str] | None,
+    projects: frozenset[tuple[str, str | None]] | None,
+    claimed_projects: frozenset[tuple[str, str | None]],
+    child_order: SessionListOrder,
+) -> list[list[PublicSession]]:
+    children_of: dict[str, list[PublicSession]] = {}
+    for session in all_visible:
+        if (
+            session.archived_at is None
+            and session.pinned_at is None
+            and session.started_by_session_id is not None
+            and _matches_scope(session, params, projects, claimed_projects)
+        ):
+            children_of.setdefault(session.started_by_session_id, []).append(session)
+    return [
+        [session]
+        if session.archived_at is not None
+        else _tree_preorder(session, children_of, child_order)
+        for session in all_visible
+        if session.pinned_at is not None
+        and _matches_scope(session, params, projects, claimed_projects)
+        and _matches_root_filters(session, params, starters)
+    ]
+
+
+def _unpinned_groups(
+    all_visible: Sequence[PublicSession],
+    params: SessionListParams,
+    starters: frozenset[str] | None,
+    projects: frozenset[tuple[str, str | None]] | None,
+    claimed_projects: frozenset[tuple[str, str | None]],
+    child_order: SessionListOrder,
+) -> list[list[PublicSession]]:
+    eligible = [
+        session
+        for session in all_visible
+        if (params.pinned is None or session.pinned_at is None)
+        and _matches_scope(session, params, projects, claimed_projects)
+    ]
+    eligible_by_id = {session.id: session for session in eligible}
+    root_ids: dict[str, str] = {}
+    members_by_root: dict[str, list[PublicSession]] = {}
+    for session in eligible:
+        root_id = _resolve_root_id(session, eligible_by_id, params.order, starters)
+        root_ids[session.id] = root_id
+        members_by_root.setdefault(root_id, []).append(session)
+    raw_groups: list[list[PublicSession]] = []
+    for root_id, members in members_by_root.items():
+        root = eligible_by_id[root_id]
+        if not _matches_root_filters(root, params, starters):
+            continue
+        if root.archived_at is not None:
+            raw_groups.append([root])
+            continue
+        children_of: dict[str, list[PublicSession]] = {}
+        for member in members:
+            if member.id == root_id or member.archived_at is not None:
+                continue
+            parent_id = member.started_by_session_id
+            if parent_id is not None and root_ids.get(parent_id) == root_id:
+                children_of.setdefault(parent_id, []).append(member)
+        raw_groups.append(_tree_preorder(root, children_of, child_order))
+    return raw_groups
+
+
+def _select_listed_groups(
+    merged: Sequence[PublicSession],
+    params: SessionListParams,
+    claimed_projects: frozenset[tuple[str, str | None]] = frozenset(),
+) -> list[_ListedSessionGroup]:
+    projects = _project_keys(params.projects)
+    excluded_ids = frozenset(params.exclude_session_ids or ())
+    starters = None if params.started_by is None else frozenset(params.started_by)
+    all_visible = [
+        session for session in merged if not params.has_cwd or bool(session.cwd)
+    ]
+    child_order: SessionListOrder = (
+        "bumped" if params.order == "pinned" else params.order
+    )
+    raw_groups = (
+        _pinned_groups(
+            all_visible, params, starters, projects, claimed_projects, child_order
+        )
+        if params.pinned is True
+        else _unpinned_groups(
+            all_visible, params, starters, projects, claimed_projects, child_order
+        )
+    )
+    groups: list[_ListedSessionGroup] = []
+    for members in raw_groups:
+        visible = [member for member in members if member.id not in excluded_ids]
+        if not visible:
+            continue
+        sort_session = max(
+            members, key=lambda session: listed_order_key(session, params.order)
+        )
+        groups.append(
+            _ListedSessionGroup(
+                visible_members=visible,
+                sort_key=listed_order_key(sort_session, params.order),
+                sort_session=sort_session,
+            )
+        )
+    groups.sort(key=lambda group: group.sort_key, reverse=True)
+    return groups
+
+
 def encode_listed_cursor(session: PublicSession, params: SessionListParams) -> str:
     """A cursor naming ``session``'s place in a listing sorted by ``params.order``.
 
@@ -835,12 +1038,41 @@ def encode_listed_cursor(session: PublicSession, params: SessionListParams) -> s
     it, so a selection that changed between pages, such as a project that got
     a cloud backing, goes on where it was.
     """
-    return base64.urlsafe_b64encode(
-        json.dumps({
-            "order": params.order,
-            "after": listed_order_key(session, params.order),
-        }).encode()
-    ).decode()
+    payload: dict[str, object] = {
+        "order": params.order,
+        "after": listed_order_key(session, params.order),
+    }
+    if params.include_started_sessions:
+        payload["grouped"] = True
+    return base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
+
+
+def _decode_listed_cursor(params: SessionListParams) -> tuple[int, int, str] | None:
+    if params.cursor is None:
+        return None
+    try:
+        cursor = json.loads(base64.urlsafe_b64decode(params.cursor))
+        first, second, session_id = cursor["after"]
+        after = (int(first), int(second), str(session_id))
+        order = _LISTING_ORDER.validate_python(cursor["order"])
+        raw_grouped = cursor.get("grouped", False)
+        if not isinstance(raw_grouped, bool):
+            raise TypeError("grouped must be a bool")
+    except (ValueError, TypeError, KeyError, UnicodeDecodeError) as exc:
+        raise _cursor_refused(
+            SESSION_LIST_CURSOR_INVALID, "That cursor cannot be read."
+        ) from exc
+    if order != params.order:
+        raise _cursor_refused(
+            SESSION_LIST_CURSOR_MISMATCH,
+            f"That cursor walks the {order} order, not {params.order}; list again without it.",
+        )
+    if raw_grouped != params.include_started_sessions:
+        raise _cursor_refused(
+            SESSION_LIST_CURSOR_MISMATCH,
+            "That cursor walks a different grouping; list again without it.",
+        )
+    return after
 
 
 def listed_cursor_index(
@@ -852,26 +1084,53 @@ def listed_cursor_index(
     goes on past it even when that item has left the listing since. A cursor
     of another order is refused, and so is one this server cannot read.
     """
-    if params.cursor is None:
+    after = _decode_listed_cursor(params)
+    if after is None:
         return 0
-    try:
-        cursor = json.loads(base64.urlsafe_b64decode(params.cursor))
-        first, second, session_id = cursor["after"]
-        after = (int(first), int(second), str(session_id))
-        order = _LISTING_ORDER.validate_python(cursor["order"])
-    except (ValueError, TypeError, KeyError, UnicodeDecodeError) as exc:
-        raise _cursor_refused(
-            SESSION_LIST_CURSOR_INVALID, "That cursor cannot be read."
-        ) from exc
-    if order != params.order:
-        raise _cursor_refused(
-            SESSION_LIST_CURSOR_MISMATCH,
-            f"That cursor walks the {order} order, not {params.order}; list again without it.",
-        )
     for index, session in enumerate(selected):
         if listed_order_key(session, params.order) < after:
             return index
     return len(selected)
+
+
+def paginate_listed_sessions(
+    merged: Sequence[PublicSession],
+    params: SessionListParams,
+    claimed_projects: frozenset[tuple[str, str | None]] = frozenset(),
+) -> ListedSessionPage:
+    if not params.include_started_sessions:
+        selected = select_listed_sessions(merged, params, claimed_projects)
+        start = listed_cursor_index(selected, params)
+        page = selected[start : start + params.limit]
+        return ListedSessionPage(
+            items=page,
+            next_cursor=(
+                encode_listed_cursor(page[-1], params)
+                if start + len(page) < len(selected) and page
+                else None
+            ),
+            total=len(selected),
+        )
+
+    groups = _select_listed_groups(merged, params, claimed_projects)
+    after = _decode_listed_cursor(params)
+    start = 0
+    if after is not None:
+        start = next(
+            (index for index, group in enumerate(groups) if group.sort_key < after),
+            len(groups),
+        )
+    page_groups = groups[start : start + params.limit]
+    items = [session for group in page_groups for session in group.visible_members]
+    return ListedSessionPage(
+        items=items,
+        next_cursor=(
+            encode_listed_cursor(page_groups[-1].sort_session, params)
+            if start + len(page_groups) < len(groups) and page_groups
+            else None
+        ),
+        total=sum(len(group.visible_members) for group in groups),
+    )
 
 
 _LISTING_ORDER: Final = TypeAdapter(SessionListOrder)
@@ -910,11 +1169,13 @@ def project_scheduled_loop(loop: ScheduledPrompt) -> ScheduledLoop:
 _BUDGET_STOP_REASONS: Final = frozenset(get_args(BudgetStopReason))
 # The runtime's reason for an interrupt a client asked for.
 CLIENT_INTERRUPT: Final = "client interrupt"
+USER_STOP_INTERRUPT: Final = "Stopped by user"
 # The reason of the interrupt that carries out a "cancel the Turn" approval answer.
 APPROVAL_CANCEL_TURN_REASON: Final = "approval cancel_turn"
 # Interrupts the user asked for. A restart or a disconnect is not one.
 USER_INTERRUPT_REASONS: Final = frozenset({
     CLIENT_INTERRUPT,
+    USER_STOP_INTERRUPT,
     APPROVAL_CANCEL_TURN_REASON,
 })
 
@@ -1286,6 +1547,7 @@ __all__ = [
     "HISTORY_PAGE_WINDOW",
     "HistoryProjections",
     "HistoryWindows",
+    "ListedSessionPage",
     "ManualShellEffect",
     "ProjectedHistory",
     "SessionPins",
@@ -1302,6 +1564,7 @@ __all__ = [
     "metadata_archived_at_ms",
     "metadata_bumped_at_ms",
     "metadata_pinned_at_ms",
+    "paginate_listed_sessions",
     "project_scheduled_loop",
     "public_preview",
     "public_session",

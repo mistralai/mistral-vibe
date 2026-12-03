@@ -5,7 +5,7 @@ use crate::core::helpers::{
 };
 use crate::core::model_input_projection::{embedded_image, project_model_input_messages};
 use crate::core::step_protocol::ModelMessageUpdate;
-use crate::core::wire::content::{ContentBlock, ResourceContents};
+use crate::core::wire::content::{ContentBlock, ResourceContents, is_source_image};
 use crate::core::wire::message::{AssistantPart, Message, StoredMessage, StoredMessageSource};
 
 /// Gives every message except the generated system prompt a Turn group, numbered from zero.
@@ -694,7 +694,11 @@ pub(crate) fn normalize_images(message: &mut StoredMessage) -> bool {
 }
 
 /// The block history keeps in place of an image block over the limits, if any.
+/// A source image holds no bytes; the Runtime normalizes the ones it puts in.
 fn normalized_image_block(block: &ContentBlock) -> Option<ContentBlock> {
+    if is_source_image(block) {
+        return None;
+    }
     let (data, uri) = match block {
         ContentBlock::Image(image) => (image.data.as_str(), None),
         ContentBlock::Resource(resource) => {
@@ -744,6 +748,29 @@ fn normalized_image_block(block: &ContentBlock) -> Option<ContentBlock> {
 mod tests {
     use super::*;
     use crate::core::wire::message::InstructionsNote;
+
+    /// *Prepare*: A user message that holds a source image.
+    /// *Do*: Normalize its images.
+    /// *Assert*: The source image is left as it is: it holds no bytes.
+    #[test]
+    fn normalizing_images_leaves_a_source_image() {
+        // Prepare
+        let image = serde_json::from_value::<ContentBlock>(serde_json::json!({
+            "type": "image",
+            "data": "",
+            "mimeType": "image/png",
+            "_meta": {"ai.mistral.agents/source": {"version": 1, "type": "uri", "uri": "upload://agents/x"}},
+        }))
+        .expect("the source image decodes");
+        let mut message = StoredMessage::visible(Message::user(vec![image.clone()]));
+
+        // Do
+        let changed = normalize_images(&mut message);
+
+        // Assert
+        assert!(!changed);
+        assert_eq!(message.message, Message::user(vec![image]));
+    }
 
     fn note(key: &str) -> StoredMessage {
         StoredMessage::instructions(InstructionsNote::Upsert { key: key.into() }, key.into())

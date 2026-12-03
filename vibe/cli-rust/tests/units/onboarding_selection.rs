@@ -171,22 +171,6 @@ fn theme_selection_preview_excludes_box_table_and_quote_bars() {
         screen_text(&terminal).contains("Copied"),
         "copy notice missing"
     );
-    // Clicking a theme row clears any active selection and updates the theme.
-    let (rect, index) = wizard.theme_rows[1];
-    handle_mouse(
-        &mut app,
-        &mut wizard,
-        mouse(MouseEventKind::Down(MouseButton::Left), rect.x + 2, rect.y),
-        MouseTarget::OnboardingThemeList,
-    );
-    handle_mouse(
-        &mut app,
-        &mut wizard,
-        mouse(MouseEventKind::Up(MouseButton::Left), rect.x + 2, rect.y),
-        MouseTarget::OnboardingThemeList,
-    );
-    assert_eq!(wizard.theme_index, index);
-    assert!(app.selection.region.is_none());
 }
 
 #[test]

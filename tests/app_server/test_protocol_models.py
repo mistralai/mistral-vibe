@@ -45,6 +45,7 @@ from vibe.app_server.protocol import (
     PageRequest,
     ProtocolError,
     ProtocolErrorCode,
+    PublicSubscription,
     SessionContinueResponse,
     SessionEmbeddedResourceContentBlock,
     SessionForkResponse,
@@ -58,6 +59,9 @@ from vibe.app_server.protocol import (
     SessionStartParams,
     SessionStartResponse,
     SessionTextContentBlock,
+    SubscriptionsListResponse,
+    SubscriptionsSetParams,
+    SubscriptionsUpdatedParams,
     TurnContextInputEntry,
     TurnEnqueueParams,
     TurnEnqueueResponse,
@@ -1116,6 +1120,55 @@ def test_validate_backend_wire_still_requires_fields_without_defaults() -> None:
         validate_backend_wire(_Needs, {"unrelated": 1})
 
 
+def test_subscription_methods_are_advertised_and_hide_the_ledger() -> None:
+    """*Prepare*: A session's subscription as the app-server projects it.
+    *Do*: Serialize the list response and the updated notification.
+    *Assert*: The methods are advertised, the wire names are camelCase, and
+    no ledger reaches the client.
+    """
+    # Prepare
+    subscription = PublicSubscription(
+        external_key="github.com/o/r/pull/1",
+        enabled=True,
+        state="paused",
+        pause_reason="budget_exhausted",
+    )
+
+    # Do
+    listed = SubscriptionsListResponse(
+        available=True, subscriptions=[subscription]
+    ).model_dump(mode="json", by_alias=True)
+    updated = SubscriptionsUpdatedParams(
+        event_id=0,
+        session_id="s1",
+        emitted_at=1,
+        available=False,
+        subscriptions=[subscription],
+    ).model_dump(mode="json", by_alias=True)
+    set_params = validate_wire(
+        SubscriptionsSetParams,
+        {"sessionId": "s1", "externalKey": "github.com/o/r/pull/1", "enabled": False},
+    )
+
+    # Assert
+    assert {"subscriptions/list", "subscriptions/set"}.issubset(SERVER_METHODS)
+    assert listed == {
+        "available": True,
+        "subscriptions": [
+            {
+                "externalKey": "github.com/o/r/pull/1",
+                "enabled": True,
+                "state": "paused",
+                "pauseReason": "budget_exhausted",
+            }
+        ],
+        "autoFixable": [],
+    }
+    assert updated["available"] is False
+    assert "ledger" not in str(updated)
+    assert set_params.enabled is False
+
+
 def test_cumulative_budgets_validate_values_in_every_mode() -> None:
     """*Prepare*: Interactive and headless session configs with cumulative budgets.
     *Do*: Validate zero, interactive, negative, and non-finite budget values.
@@ -1140,12 +1193,65 @@ def test_cumulative_budgets_validate_values_in_every_mode() -> None:
 def test_loops_create_takes_exactly_one_schedule(schedule: dict[str, str]) -> None:
     with pytest.raises(ValidationError, match="Exactly one of interval or cron"):
         LoopsCreateParams.model_validate({"sessionId": "s", "prompt": "p", **schedule})
-    with pytest.raises(ValidationError, match="Exactly one of interval or cron"):
+
+
+@pytest.mark.parametrize(
+    "schedule",
+    [
+        {"schedule": {"intervalSeconds": None, "cron": "0 9 * * *"}},
+        {"interval": "30s"},
+        {"cron": "0 9 * * *"},
+    ],
+)
+def test_loops_update_takes_a_typed_or_one_legacy_recurrence(
+    schedule: dict[str, object],
+) -> None:
+    params = LoopsUpdateParams.model_validate({
+        "sessionId": "s",
+        "loopId": "l",
+        "prompt": "p",
+        **schedule,
+        "expectedPrompt": "old",
+        "expectedSchedule": {"intervalSeconds": 30, "cron": None},
+    })
+    assert params.expected_prompt == "old"
+    assert params.expected_schedule is not None
+    assert params.expected_schedule.interval_seconds == 30
+
+
+def test_loops_update_takes_a_legacy_recurrence_without_a_base() -> None:
+    params = LoopsUpdateParams.model_validate({
+        "sessionId": "s",
+        "loopId": "l",
+        "prompt": "p",
+        "interval": "30s",
+    })
+    assert (params.interval, params.expected_prompt) == ("30s", None)
+
+
+@pytest.mark.parametrize("missing", ["schedule", "expectedPrompt", "expectedSchedule"])
+def test_loops_update_typed_recurrence_requires_its_base(missing: str) -> None:
+    fields: dict[str, object] = {
+        "sessionId": "s",
+        "loopId": "l",
+        "prompt": "p",
+        "schedule": {"intervalSeconds": 60, "cron": None},
+        "expectedPrompt": "old",
+        "expectedSchedule": {"intervalSeconds": 30, "cron": None},
+    }
+    del fields[missing]
+    with pytest.raises(ValidationError, match="expectedSchedule are required"):
+        LoopsUpdateParams.model_validate(fields)
+
+
+def test_loops_update_rejects_both_recurrences() -> None:
+    with pytest.raises(ValidationError, match="At most one of interval or cron"):
         LoopsUpdateParams.model_validate({
             "sessionId": "s",
             "loopId": "l",
             "prompt": "p",
-            **schedule,
+            "interval": "30s",
+            "cron": "0 9 * * *",
         })
 
 
@@ -1272,3 +1378,120 @@ def test_peer_rename_trims_mixed_ecmascript_whitespace_only_at_the_ends(
     assert params.title == title
     with pytest.raises(ValidationError):
         model(session_id="other", title=whitespace)
+
+
+def test_validate_history_entry_tolerates_unknown_question_fields() -> None:
+    from vibe.app_server.models import (
+        AnsweredCallbackState,
+        PublicCallbackEntry,
+        PublicEffectEntry,
+        UserInputCallbackDetail,
+        UserInputCallbackOutput,
+        UserQuestionEffectDetail,
+    )
+
+    request_payload = {
+        "questions": [
+            {
+                "question": "Enqueue the PR?",
+                "context": "CI is green.",
+                "options": [{"label": "Yes", "recommended": True}, {"label": "No"}],
+            }
+        ],
+        "futureRequestField": True,
+    }
+    open_callback = validate_history_entry({
+        "type": "callback",
+        "id": "callback-open",
+        "sessionId": "session-1",
+        "turnId": "turn-1",
+        "createdAt": 1,
+        "updatedAt": 1,
+        "generationStatus": "in_progress",
+        "callbackId": "callback-open",
+        "title": "User input required",
+        "detail": {"kind": "user_input", "request": request_payload},
+        "state": {"status": "open"},
+    })
+    assert isinstance(open_callback, PublicCallbackEntry)
+    assert isinstance(open_callback.detail, UserInputCallbackDetail)
+    assert open_callback.detail.request.questions[0].question == "Enqueue the PR?"
+
+    answered_callback = validate_history_entry({
+        "type": "callback",
+        "id": "callback-answered",
+        "sessionId": "session-1",
+        "turnId": "turn-1",
+        "createdAt": 1,
+        "updatedAt": 2,
+        "generationStatus": "completed",
+        "callbackId": "callback-answered",
+        "title": "User input required",
+        "detail": {"kind": "user_input", "request": request_payload},
+        "state": {
+            "status": "answered",
+            "output": {
+                "type": "user_input",
+                "result": {
+                    "answers": [
+                        {
+                            "question": "Enqueue the PR?",
+                            "answer": "Yes",
+                            "isOther": False,
+                            "futureAnswerField": "extra",
+                        }
+                    ],
+                    "cancelled": False,
+                    "futureResultField": True,
+                },
+            },
+        },
+    })
+    assert isinstance(answered_callback, PublicCallbackEntry)
+    assert isinstance(answered_callback.state, AnsweredCallbackState)
+    assert isinstance(answered_callback.state.output, UserInputCallbackOutput)
+    assert answered_callback.state.output.result.answers[0].answer == "Yes"
+
+    effect = validate_history_entry({
+        "type": "effect",
+        "id": "effect-question",
+        "sessionId": "session-1",
+        "turnId": "turn-1",
+        "createdAt": 1,
+        "updatedAt": 1,
+        "generationStatus": "completed",
+        "title": "ask_user_question",
+        "detail": {
+            "kind": "user_question",
+            "toolName": "ui.ask_user_question",
+            "input": request_payload,
+            "display": {
+                "summary": "Asking: Enqueue the PR?",
+                "statusText": "Waiting for user input",
+            },
+        },
+        "state": {"status": "running", "outputText": ""},
+    })
+    assert isinstance(effect, PublicEffectEntry)
+    assert isinstance(effect.detail, UserQuestionEffectDetail)
+    assert effect.detail.input is not None
+    assert effect.detail.input.questions[0].question == "Enqueue the PR?"
+
+    with pytest.raises(ValidationError):
+        validate_history_entry({
+            "type": "callback",
+            "id": "callback-bad-envelope",
+            "sessionId": "session-1",
+            "turnId": "turn-1",
+            "createdAt": 1,
+            "updatedAt": 1,
+            "generationStatus": "in_progress",
+            "callbackId": "callback-bad-envelope",
+            "title": "User input required",
+            "detail": {
+                "kind": "user_input",
+                "request": request_payload,
+                "unknownEnvelopeField": True,
+            },
+            "state": {"status": "open"},
+        })

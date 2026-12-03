@@ -49,7 +49,6 @@ async def test_subscriptions_persist_and_restore(tmp_path: Path) -> None:
     await restored.restore()
 
     assert recorded is not None
-    assert recorded.budget_used == 1
     assert restored.snapshot() == [recorded]
     assert read_stored_subscriptions(path) == [recorded]
     assert json.loads(path.read_text(encoding="utf-8"))["format"] == (
@@ -74,7 +73,7 @@ async def test_upsert_replaces_a_subscription_by_id(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_skipped_event_does_not_spend_the_budget(tmp_path: Path) -> None:
+async def test_a_skipped_event_is_recorded_as_skipped(tmp_path: Path) -> None:
     store = SessionSubscriptions(
         tmp_path / "subscriptions.json", persistent=lambda: False
     )
@@ -83,7 +82,6 @@ async def test_a_skipped_event_does_not_spend_the_budget(tmp_path: Path) -> None
     recorded = await store.record("sub", "review_comment:1", "skipped_untrusted")
 
     assert recorded is not None
-    assert recorded.budget_used == 0
     assert recorded.ledger["review_comment:1"].outcome == "skipped_untrusted"
     assert await store.record("missing", "review_comment:1", "delivered") is None
 
@@ -154,6 +152,32 @@ async def test_the_size_cap_never_drops_a_live_key(tmp_path: Path) -> None:
 
     [subscription] = store.snapshot()
     assert len(subscription.ledger) == MAX_LEDGER_ENTRIES + 5
+
+
+@pytest.mark.asyncio
+async def test_fields_a_newer_build_added_are_ignored_not_read_as_corrupt(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "subscriptions.json"
+    stored = _subscription().model_dump(mode="json")
+    stored["ledger"] = {
+        "conflicting:abc": {"outcome": "delivered", "at": 1.0, "by": "x"}
+    }
+    path.write_text(
+        json.dumps({
+            "format": "vibe.subscriptions/v1",
+            "subscriptions": [{**stored, "added_later": True}],
+            "also_added_later": 1,
+        }),
+        encoding="utf-8",
+    )
+    store = SessionSubscriptions(path, persistent=lambda: True)
+
+    await store.restore()
+
+    [restored] = store.snapshot()
+    assert restored.external_key == "github.com/o/r/pull/1"
+    assert list(restored.ledger) == ["conflicting:abc"]
 
 
 @pytest.mark.asyncio
@@ -238,9 +262,31 @@ async def test_a_fork_starts_with_its_parents_subscriptions_disabled(
 
 
 @pytest.mark.asyncio
-async def test_a_fork_does_not_inherit_its_parents_spent_budget_or_pause(
-    tmp_path: Path,
-) -> None:
+async def test_turning_a_subscription_on_resumes_it(tmp_path: Path) -> None:
+    store = SessionSubscriptions(
+        tmp_path / "subscriptions.json", persistent=lambda: True
+    )
+    await store.upsert(_subscription())
+    await store.pause("sub", "checkout_mismatch")
+
+    off = await store.set_enabled("sub", False)
+    on = await store.set_enabled("sub", True)
+
+    assert off is not None
+    assert (off.enabled, off.state, off.pause_reason) == (
+        False,
+        "paused",
+        "checkout_mismatch",
+    )
+    assert on is not None
+    assert (on.enabled, on.state, on.pause_reason) == (True, "active", None)
+    assert store.find("github.com/o/r/pull/1") == on
+    assert store.find("github.com/o/r/pull/2") is None
+    assert await store.pause("missing", "superseded") is None
+
+
+@pytest.mark.asyncio
+async def test_a_fork_does_not_inherit_its_parents_pause(tmp_path: Path) -> None:
     parent_path = tmp_path / "parent" / "subscriptions.json"
     parent = SessionSubscriptions(parent_path, persistent=lambda: True)
     await parent.upsert(
@@ -249,7 +295,6 @@ async def test_a_fork_does_not_inherit_its_parents_spent_budget_or_pause(
         )
     )
     await parent.upsert(_subscription("ended", 2).model_copy(update={"state": "ended"}))
-    await parent.record("paused", "conflicting:abc", "delivered", now=1.0)
     fork = SessionSubscriptions(
         tmp_path / "fork" / "subscriptions.json", persistent=lambda: True
     )
@@ -257,11 +302,7 @@ async def test_a_fork_does_not_inherit_its_parents_spent_budget_or_pause(
     await fork.copy_from_fork(parent_path)
 
     copied = {item.id: item for item in fork.snapshot()}
-    assert copied["paused"].budget_used == 0
     assert copied["paused"].state == "active"
     assert copied["paused"].pause_reason is None
     assert copied["ended"].state == "ended"
-    assert {item.id: item.budget_used for item in parent.snapshot()} == {
-        "paused": 1,
-        "ended": 0,
-    }
+    assert [item.state for item in parent.snapshot()] == ["paused", "ended"]

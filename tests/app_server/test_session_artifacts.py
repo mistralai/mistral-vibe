@@ -73,6 +73,7 @@ from vibe.core.skills.registry import SharedSkillCatalog
 from vibe.core.telemetry.send import TelemetryClient
 from vibe.core.telemetry.session import SessionTelemetry
 from vibe.core.tools.mcp.registry import MCPRegistry
+from vibe.core.tools.permissions import PermissionStore
 from vibe.core.trusted_folders import TrustedFoldersManager
 from vibe.core.types import SessionMetadata
 
@@ -1216,7 +1217,10 @@ def _artifact_adapter(
         agents=cast(Any, None),
         derive=cast(Any, None),
         permissions=cast(
-            Any, SimpleNamespace(follow_widened_roots=lambda _roots: None)
+            Any,
+            SimpleNamespace(
+                store=PermissionStore(), follow_widened_roots=lambda _roots: None
+            ),
         ),
         mcp_catalog=ResolvedMCPCatalog(revision="test", servers=()),
         mcp_authorization_provider=MCPAuthenticationService(),
@@ -1232,12 +1236,15 @@ def _artifact_adapter(
         config_changes=ConfigChanges(),
         skill_catalog=SharedSkillCatalog(),
     )
+    from vibe.app_server._unified_harness_backend_adapter import RemoteValuesRun
+
     derivation = UnifiedRuntimeDerivation(
         runtime=cast(Any, object()),
         core_config=_core_config(SESSION_ID),
         adapter_config=LocalRuntimeAdapterConfig(),
         skill_payloads={},
         registry_versions={},
+        remote_values=RemoteValuesRun("", None, None),
     )
     return UnifiedHarnessBackendAdapter(
         cast(Any, _ArtifactSession(SESSION_ID, cwd=cwd, ephemeral=ephemeral)),

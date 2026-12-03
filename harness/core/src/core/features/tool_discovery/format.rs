@@ -315,7 +315,7 @@ pub(crate) fn format_empty_search_result(message: &str, mode: &str) -> String {
 pub(crate) fn format_no_summary_results(connectors: &[String], query: &str) -> String {
     let message = if !connectors.is_empty() && !query.is_empty() {
         format!(
-            "No matching tool functions found for query \"{query}\" in connectors: {}. Try a broader search query or omit the connector filter.",
+            "No matching tool functions found for query \"{query}\" in connectors: {}. Search again without the connector filter, or continue without a tool function.",
             connectors.join(", ")
         )
     } else if !connectors.is_empty() {
@@ -325,7 +325,7 @@ pub(crate) fn format_no_summary_results(connectors: &[String], query: &str) -> S
         )
     } else {
         format!(
-            "No matching tool functions found for query \"{query}\". Try a broader search query."
+            "No matching tool functions found for query \"{query}\". If no other connector applies, continue without a tool function."
         )
     };
     format_empty_search_result(&message, "best_match")

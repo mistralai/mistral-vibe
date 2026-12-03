@@ -15,7 +15,6 @@ from vibe.core.platform_auth._credentials_port import (
     TelemetryCredentialSource,
 )
 from vibe.utils.api_keys import ApiKeySource, resolve_api_key_with_origin
-from vibe.utils.oidc_marker import is_oidc_authorization, is_oidc_marker
 
 
 class ApiKeyPlatformCredentialProvider:
@@ -25,18 +24,13 @@ class ApiKeyPlatformCredentialProvider:
         self,
         env_var: str,
         *,
-        cli_oidc: bool = True,
         bypass_oidc: bool = False,
         mechanism_source: TelemetryAuthMechanismSource | None = None,
     ) -> None:
         self._env_var = env_var
-        # Whether the CLI OIDC marker may stand for the CLI user's session. A
-        # non-CLI connection never borrows it, even when the flag is set.
-        self._cli_oidc = cli_oidc
         # When True (a CLI connection bound to API-key mode), read API-key
         # sources directly even if the ambient CLI flag or persisted mechanism
-        # is OIDC. When False and ``cli_oidc`` is False (a non-CLI connection),
-        # never borrow the CLI OIDC session and return None if OIDC would answer.
+        # is OIDC. When False, never read an API key while CLI OIDC is active.
         self._bypass_oidc = bypass_oidc
         self._mechanism_source: TelemetryAuthMechanismSource | None = mechanism_source
         self._fixed_api_key: str | None = None
@@ -64,10 +58,6 @@ class ApiKeyPlatformCredentialProvider:
         resolved = resolve_api_key_with_origin(
             self._env_var, allow_oidc=not self._bypass_oidc
         )
-        if resolved is not None and not self._cli_oidc and is_oidc_marker(resolved[0]):
-            return ApiKeyPlatformCredentialProvider.from_api_key(
-                "", mechanism_source=self._mechanism_source
-            )
         return ApiKeyPlatformCredentialProvider.from_api_key(
             resolved[0] if resolved is not None else "",
             mechanism_source=self._mechanism_source,
@@ -76,9 +66,7 @@ class ApiKeyPlatformCredentialProvider:
     async def resolve(
         self, target: PlatformCredentialTarget
     ) -> PlatformCredentialResult:
-        snapshot = await self._snapshot_for_target(target)
-        if isinstance(snapshot, PlatformCredentialRequired):
-            return snapshot
+        snapshot = await asyncio.to_thread(self._resolve_snapshot)
         if snapshot is None:
             return PlatformCredentialRequired(reason="missing")
         async with self._lock:
@@ -97,9 +85,7 @@ class ApiKeyPlatformCredentialProvider:
     ) -> PlatformCredentialResult:
         del reason
         async with self._lock:
-            current = await self._snapshot_for_target(target)
-            if isinstance(current, PlatformCredentialRequired):
-                return current
+            current = await asyncio.to_thread(self._resolve_snapshot)
             if current is not None and current.identity != observed:
                 return current
             self._rejected[target] = observed
@@ -107,65 +93,30 @@ class ApiKeyPlatformCredentialProvider:
                 reason="rejected", observed_revision=observed.revision
             )
 
-    async def _snapshot_for_target(
-        self, target: PlatformCredentialTarget
-    ) -> PlatformCredentialSnapshot | PlatformCredentialRequired | None:
-        snapshot = await asyncio.to_thread(self._resolve_snapshot)
-        if snapshot is None or not is_oidc_authorization(
-            snapshot.headers.get("Authorization")
-        ):
-            return snapshot
-        from vibe.setup.auth._oidc_config import OidcError
-        from vibe.setup.auth._oidc_runtime import oidc_headers
-
-        try:
-            headers = await oidc_headers(target.base_url)
-        except OidcError:
-            # Expired, refused, or misconfigured sessions need a new sign-in.
-            return PlatformCredentialRequired(reason="reauthentication_required")
-        revision = sha256(repr(sorted(headers.items())).encode()).hexdigest()
-        return PlatformCredentialSnapshot(
-            kind="oidc_id_token",
-            headers=headers,
-            cache_namespace="cli-oidc",
-            revision=revision,
-            source="the CLI OIDC session",
-            principal=await asyncio.to_thread(_marker_principal),
-        )
-
     def has_credential(self) -> bool:
         return self._resolve_snapshot() is not None
+
+    def current_api_key(self) -> str | None:
+        if self._fixed_api_key is not None:
+            return self._fixed_api_key or None
+        resolved = resolve_api_key_with_origin(
+            self._env_var, allow_oidc=not self._bypass_oidc
+        )
+        return resolved[0] if resolved is not None else None
 
     def auth_telemetry(self) -> AuthTelemetry | None:
         if self._fixed_api_key is not None:
             if not self._fixed_api_key:
                 return None
-            return (
-                AuthTelemetry(
-                    auth_mechanism="oidc",
-                    auth_mechanism_source=self._mechanism_source,
-                    credential_source="cli_oidc",
-                )
-                if is_oidc_marker(self._fixed_api_key)
-                else AuthTelemetry(
-                    auth_mechanism="api_key",
-                    auth_mechanism_source=self._mechanism_source,
-                )
+            return AuthTelemetry(
+                auth_mechanism="api_key", auth_mechanism_source=self._mechanism_source
             )
         resolved = resolve_api_key_with_origin(
             self._env_var, allow_oidc=not self._bypass_oidc
         )
         if resolved is None:
             return None
-        api_key, origin = resolved
-        if origin.source is ApiKeySource.OIDC or is_oidc_marker(api_key):
-            if not self._cli_oidc:
-                return None
-            return AuthTelemetry(
-                auth_mechanism="oidc",
-                auth_mechanism_source=self._mechanism_source,
-                credential_source="cli_oidc",
-            )
+        _api_key, origin = resolved
         credential_source: TelemetryCredentialSource
         if origin.source is ApiKeySource.SESSION:
             credential_source = "session"
@@ -189,13 +140,7 @@ class ApiKeyPlatformCredentialProvider:
 
     def cached_principal(self) -> str | None:
         snapshot = self._resolve_snapshot()
-        if snapshot is None:
-            return None
-        if snapshot.principal is None and is_oidc_authorization(
-            snapshot.headers.get("Authorization")
-        ):
-            return _marker_principal()
-        return snapshot.principal
+        return snapshot.principal if snapshot is not None else None
 
     def _resolve_snapshot(self) -> PlatformCredentialSnapshot | None:
         if self._fixed_api_key is not None:
@@ -206,16 +151,9 @@ class ApiKeyPlatformCredentialProvider:
                 cache_namespace="api_key:fixed",
                 source="the provided credential",
             )
-        snapshot = _resolve_api_key_snapshot(
+        return _resolve_api_key_snapshot(
             self._env_var, allow_oidc=not self._bypass_oidc
         )
-        if (
-            snapshot is not None
-            and not self._cli_oidc
-            and is_oidc_authorization(snapshot.headers.get("Authorization"))
-        ):
-            return None
-        return snapshot
 
 
 def _resolve_api_key_snapshot(
@@ -239,16 +177,8 @@ def _snapshot(
         cache_namespace=cache_namespace,
         revision=f"api_key:{sha256(api_key.encode()).hexdigest()}",
         source=source,
-        # The CLI OIDC marker is shared by every account: it names nobody.
-        principal=None if is_oidc_marker(api_key) else api_key_principal(api_key),
+        principal=api_key_principal(api_key),
     )
-
-
-def _marker_principal() -> str | None:
-    # Transitional: the marker resolves the stored CLI session per request.
-    from vibe.setup.auth._oidc_runtime import stored_oidc_cache_key
-
-    return stored_oidc_cache_key()
 
 
 def api_key_principal(api_key: str) -> str:

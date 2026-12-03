@@ -396,6 +396,7 @@ async def test_store_credential_save_error_does_not_rebind_oidc_connection(
 
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
     monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
 
     def _unavailable(service: str, username: str, password: str) -> None:
         raise KeyringError("no keyring")
@@ -456,6 +457,7 @@ async def test_store_credential_cancels_in_flight_oidc_only_when_mistral_api_key
         config_dir / "config.toml", api_key_env_var="CUSTOM_API_KEY"
     )
     monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.setattr(keyring, "set_password", lambda s, u, p: None)
     clear_api_key_keyring_cache()
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
@@ -539,3 +541,75 @@ async def test_store_credential_omits_cli_auth_mechanism_for_desktop_connection(
     finally:
         await client_transport.close()
         await server_transport.close()
+
+
+@pytest.mark.asyncio
+async def test_store_credential_rejects_mistral_key_when_persisted_oidc_overridden_by_shell_key(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """With ``VIBE_CLI_OIDC_ENABLED=true`` and persisted ``oidc``, an exported
+    shell ``MISTRAL_API_KEY`` must not let ``setup/store-credential`` store a
+    Mistral API key or overwrite ``auth_mechanism.json`` to ``api_key``.
+    """
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        read_persisted_auth_mechanism,
+        write_persisted_auth_mechanism,
+    )
+
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setenv("MISTRAL_API_KEY", "editor-key")
+    written: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        keyring, "set_password", lambda s, u, p: written.append((s, u, p))
+    )
+    clear_api_key_keyring_cache()
+
+    client, client_transport, server_transport = await setup_client(
+        entrypoint="cli", process_services=process_services
+    )
+    try:
+        with pytest.raises(AppServerResponseError) as exc_info:
+            await _store(client, provider="mistral", api_key="new-key")
+    finally:
+        await client_transport.close()
+        await server_transport.close()
+
+    assert exc_info.value.error.code is ProtocolErrorCode.INVALID_PARAMS
+    assert written == []
+    assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
+
+
+@pytest.mark.asyncio
+async def test_store_credential_rejects_mistral_key_on_fresh_flag_on_with_shell_key(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """On a fresh install (no ``auth_mechanism.json``) with
+    ``VIBE_CLI_OIDC_ENABLED=true``, an exported shell ``MISTRAL_API_KEY`` must
+    not let ``setup/store-credential`` store a Mistral API key or write
+    ``auth_mechanism.json = api_key``.
+    """
+    from vibe.setup.auth._auth_mechanism import read_persisted_auth_mechanism
+
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setenv("MISTRAL_API_KEY", "editor-key")
+    written: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        keyring, "set_password", lambda s, u, p: written.append((s, u, p))
+    )
+    clear_api_key_keyring_cache()
+
+    client, client_transport, server_transport = await setup_client(
+        entrypoint="cli", process_services=process_services
+    )
+    try:
+        with pytest.raises(AppServerResponseError) as exc_info:
+            await _store(client, provider="mistral", api_key="new-key")
+    finally:
+        await client_transport.close()
+        await server_transport.close()
+
+    assert exc_info.value.error.code is ProtocolErrorCode.INVALID_PARAMS
+    assert written == []
+    assert read_persisted_auth_mechanism() is None

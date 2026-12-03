@@ -63,6 +63,7 @@ SESSION_START_CONTEXT_BINDING_ID = "builtin:session_start_context"
 # The ``_meta`` key marking a block a hook added for the model (see the harness
 # projection), so public history leaves it out.
 _HOOK_CONTEXT_META_KEY = "vibe.hookContext"
+_OMIT_FROM_CUT_META_KEY = "core.omitFromCut"
 
 
 class NotificationType(StrEnum):
@@ -448,7 +449,7 @@ def session_start_context_handler(
             block = RustTextContentBlock.model_validate({
                 "type": "text",
                 "text": extra,
-                "_meta": {_HOOK_CONTEXT_META_KEY: True},
+                "_meta": {_HOOK_CONTEXT_META_KEY: True, _OMIT_FROM_CUT_META_KEY: True},
             })
             content = [*content, block]
         return RustPreAgentTurnHookResult(

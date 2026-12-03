@@ -44,7 +44,6 @@ from vibe.app_server.session import AppServerSession
 from vibe.core.config import VibeConfigSchema
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.config.types import ConcurrencyConflictError
-from vibe.setup.auth.whoami import WhoAmICache
 
 pytestmark = pytest.mark.usefixtures("connectors_enabled")
 
@@ -252,11 +251,8 @@ async def test_connector_catalog_read_flags_hidden_private_connectors(
     backend_contract_connection: BackendContractConnection,
     backend_contract_mistral_api,
     respx_mock: respx.MockRouter,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A shared_only API key surfaces privateConnectorsHidden on the wire."""
-    monkeypatch.setattr(connector_catalog_module, "_WHOAMI_CACHE", WhoAmICache())
-    monkeypatch.setattr(connector_catalog_module, "_WHOAMI_FAILED_AT", {})
     respx_mock.get("https://console.mistral.ai/api/vibe/whoami").mock(
         return_value=httpx.Response(
             200,

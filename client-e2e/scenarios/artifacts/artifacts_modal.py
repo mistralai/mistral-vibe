@@ -9,7 +9,7 @@ from __future__ import annotations
 from e2e.app_server.config import ROWS
 from e2e.app_server.events import artifact
 from e2e.app_server.scenario import Action, Timeline
-from scenarios.artifacts._rail import ESCAPE, FOOTER, OPEN_PRS
+from scenarios.artifacts._rail import ESCAPE, NAV_FOOTER, OPEN_PRS
 
 _LISTED_URL = "https://github.com/mistral-ai/vibe/pull/123"
 _LIVE_URL = "https://github.com/mistral-ai/vibe/pull/124"
@@ -37,9 +37,9 @@ request_methods = {"artifacts/list", "artifacts/sync", "artifacts/markViewed"}
 
 # Enter opens the highlighted (older) PR; the window is closed by then.
 expected_actions = [Action("open_url", _LISTED_URL)]
-screen_contains = ("● 2 PRs",)
+screen_contains = ("p 2 PRs",)
 screen_excludes = ("Pull Requests",)
 # The footer no longer carries the PRs.
-screen_rows = {ROWS - 1: FOOTER}
+screen_rows = {ROWS - 1: NAV_FOOTER}
 
 timeline: Timeline = [*OPEN_PRS, ESCAPE, *OPEN_PRS, "\x1b[B", "\r"]

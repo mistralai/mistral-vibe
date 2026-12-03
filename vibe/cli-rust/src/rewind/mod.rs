@@ -1,6 +1,7 @@
 //! Rewind mode: pick an earlier user message, then rewind the session to it.
 
 mod done;
+mod older;
 mod request;
 mod stop;
 mod unanswered;
@@ -18,6 +19,7 @@ use crate::commands::submission::new_message_id;
 use crate::server::{Client, PublicSessionState};
 use crate::transcript::local;
 use done::apply_done;
+pub use older::page_landed;
 use request::{confirm, select};
 pub use unanswered::{give_up_take_back, take_back_on_interrupt, turn_settled};
 
@@ -95,18 +97,11 @@ pub fn prev(app: &mut App, client: &Arc<Client>) {
         return wait_for_the_rewind(app);
     }
     let messages = app.view.transcript.user_messages();
-    if messages.is_empty() {
-        return;
-    }
+    // No message loaded yet, or the first one loaded: page older history in and move on once it lands.
     let index = match current_index(app, &messages) {
+        None if messages.is_empty() => return older::page(app, false),
         None => messages.len() - 1,
-        // Above the first message there is nothing to select, so scroll the
-        // transcript home instead.
-        Some(0) => {
-            app.view.scroll_target = u16::MAX;
-            app.view.scroll = u16::MAX;
-            return;
-        }
+        Some(0) => return older::page(app, true),
         Some(index) => index - 1,
     };
     select(app, client, &messages, index);
@@ -151,6 +146,7 @@ pub fn next(app: &mut App, client: &Arc<Client>) {
 /// Leave rewind mode, restoring the input box.
 pub fn quit(app: &mut App) {
     app.rewind.open = false;
+    app.rewind.older = false;
     app.rewind.entry_id = None;
     app.rewind.preview = Collapsed::default();
     app.rewind.step = Step::Action;

@@ -16,9 +16,35 @@ pub fn apply_sign_in_event(state: &mut BrowserSignInState, event: SignInEvent) {
     match event {
         SignInEvent::Started { sign_in_url } => {
             state.sign_in_url = Some(sign_in_url);
+            state.device_flow = false;
+            state.device_code = None;
             // Replay pins the help visible so captures stay deterministic;
             // live, the copy help appears after the 4s help delay.
             state.show_url_help = crate::utils::is_replaying();
+            state.reveal_sign_in_url = false;
+            state.sign_in_started_at = Some(crate::clock::now());
+        }
+        SignInEvent::DeviceFlowStarted => {
+            state.device_flow = true;
+            state.device_code = None;
+            state.message = "Getting things ready...".into();
+        }
+        SignInEvent::DeviceCodeReady {
+            verification_uri,
+            verification_uri_complete,
+            user_code,
+        } => {
+            let copy_url = verification_uri_complete
+                .clone()
+                .unwrap_or_else(|| verification_uri.clone());
+            state.sign_in_url = Some(copy_url);
+            state.device_flow = true;
+            state.device_code = Some(DeviceCodeInfo {
+                verification_uri,
+                verification_uri_complete,
+                user_code,
+            });
+            state.show_url_help = true;
             state.reveal_sign_in_url = false;
             state.sign_in_started_at = Some(crate::clock::now());
         }
@@ -66,6 +92,14 @@ pub enum SignInStep {
     Finish,
 }
 
+/// RFC 8628 device-authorization prompt data shown for headless/SSH sign-in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceCodeInfo {
+    pub verification_uri: String,
+    pub verification_uri_complete: Option<String>,
+    pub user_code: String,
+}
+
 /// Browser sign-in view state.
 #[derive(Debug, Clone)]
 pub struct BrowserSignInState {
@@ -74,6 +108,8 @@ pub struct BrowserSignInState {
     pub variant: SignInVariant,
     pub running: bool,
     pub sign_in_url: Option<String>,
+    pub device_flow: bool,
+    pub device_code: Option<DeviceCodeInfo>,
     pub show_url_help: bool,
     /// The copy key revealed the raw URL.
     pub reveal_sign_in_url: bool,
@@ -85,6 +121,11 @@ pub struct BrowserSignInState {
 }
 
 impl BrowserSignInState {
+    /// Whether the active sign-in is waiting on user confirmation.
+    pub fn is_waiting(&self) -> bool {
+        self.variant == SignInVariant::Pending && self.step == SignInStep::Confirm
+    }
+
     fn finish(&mut self, action: Action) {
         self.finished = Some((crate::clock::now() + SUCCESS_DWELL, action));
     }
@@ -110,6 +151,8 @@ impl Default for BrowserSignInState {
             variant: SignInVariant::Pending,
             running: false,
             sign_in_url: None,
+            device_flow: false,
+            device_code: None,
             show_url_help: false,
             reveal_sign_in_url: false,
             sign_in_started_at: None,
@@ -145,7 +188,7 @@ pub fn step_detail_lines(
         vec![STEP_DONE_DETAILS[index].to_owned()]
     } else if index > step_idx {
         vec![STEP_PENDING_DETAILS[index].to_owned()]
-    } else if state.variant == SignInVariant::Pending && state.step == SignInStep::Confirm {
+    } else if state.is_waiting() {
         vec![WAITING_FOR_AUTHENTICATION.to_owned()]
     } else {
         let mut lines = crate::utils::text::wrap_hard(

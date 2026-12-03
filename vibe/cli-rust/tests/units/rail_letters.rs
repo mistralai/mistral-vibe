@@ -26,8 +26,11 @@ fn ctrl_x_toggles_the_rail_from_anywhere_in_the_prompt() {
     assert_eq!(rail::selected(&app), Some(Item::Goal));
 
     send_key(&mut app, ctrl('x'));
-    assert!(!app.rail.letters, "Ctrl+X again hides the letters");
-    assert_eq!(app.focus(), Focus::Rail, "and stays on the rail");
+    assert_eq!(
+        app.focus(),
+        Focus::Rail,
+        "Ctrl+X again stays on the rail, letters shown"
+    );
     press(&mut app, KeyCode::Esc);
     assert_eq!(app.focus(), Focus::Composer);
     assert_eq!(app.chat_input.input, "ab");
@@ -49,10 +52,10 @@ fn a_letter_opens_its_item_and_hides_the_letters() {
     press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Esc);
     rail::enter(&mut app);
-    press(&mut app, KeyCode::Char('x'));
+    press(&mut app, KeyCode::Char('q'));
     assert_eq!(app.focus(), Focus::Composer);
     assert_eq!(
-        app.chat_input.input, "x",
+        app.chat_input.input, "q",
         "with no window, other keys reach the prompt"
     );
 }
@@ -97,16 +100,12 @@ fn ctrl_x_over_the_subagent_list_opens_another_item() {
 }
 
 #[test]
-fn letters_show_only_from_ctrl_x_until_an_item_opens() {
+fn back_on_the_rail_from_a_window_the_letters_show_again() {
     let mut app = with_items(true);
     send_key(&mut app, ctrl('x'));
     assert!(app.rail.letters, "Ctrl+X from the prompt letters the items");
 
     press(&mut app, KeyCode::Char('t'));
     press(&mut app, KeyCode::Esc);
-    assert_eq!(app.focus(), Focus::Rail);
-    assert!(
-        !app.rail.letters,
-        "back on the rail from a window: no letters"
-    );
+    assert_eq!(app.focus(), Focus::Rail, "the bare rail shows its letters");
 }

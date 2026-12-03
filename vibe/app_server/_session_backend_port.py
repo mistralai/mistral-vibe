@@ -21,15 +21,12 @@ from vibe.app_server.models import (
 )
 from vibe.app_server.protocol import (
     AgentConfig,
-    AgentInstallParams,
-    AgentsListResponse,
     AgentSwitchParams,
     ApprovalPolicySwitchParams,
     ArtifactsListParams,
     ArtifactsListResponse,
     ArtifactsMarkViewedParams,
     ArtifactsSyncParams,
-    ArtifactUpdatedParams,
     CallbackResultError,
     CallbackResultParams,
     CallbackResultResponse,
@@ -42,6 +39,7 @@ from vibe.app_server.protocol import (
     ContextInjectParams,
     ContextInjectResponse,
     EmptyResponse,
+    EventNotificationParams,
     ModelConfigWriteParams,
     ProtocolErrorCode,
     RuntimeMutationResponse,
@@ -77,6 +75,10 @@ from vibe.app_server.protocol import (
     SessionStartParams,
     SessionTitleUpdateParams,
     SessionTitleUpdateResponse,
+    SubscriptionsListParams,
+    SubscriptionsListResponse,
+    SubscriptionsSetParams,
+    SubscriptionsSetResponse,
     TurnEnqueueParams,
     TurnEnqueueResponse,
     TurnInterruptParams,
@@ -126,6 +128,7 @@ class MCPAuthorizationRef:
     # Carried rather than inferred: resolving a plugin's reference against a
     # configured server would hand the plugin that server's credentials.
     owner: MCPCatalogOwner = "config"
+    principal_scope: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -482,14 +485,6 @@ class SessionBackend(Protocol):
         self, params: ApprovalPolicySwitchParams
     ) -> SessionBackendResult[RuntimeMutationResponse]: ...
 
-    async def install_agent(
-        self, params: AgentInstallParams
-    ) -> SessionBackendResult[AgentsListResponse]: ...
-
-    async def uninstall_agent(
-        self, params: AgentInstallParams
-    ) -> SessionBackendResult[AgentsListResponse]: ...
-
     async def update_settings(
         self, params: SessionSettingsUpdateParams
     ) -> SessionBackendResult[EmptyResponse]: ...
@@ -715,6 +710,14 @@ class SessionBackendTreeTurnWork(Protocol):
 
 
 @runtime_checkable
+class SessionBackendSubscriptionWork(Protocol):
+    """Optional report that a subscription evaluation is on its way to a turn."""
+
+    @property
+    def has_subscription_work(self) -> bool: ...
+
+
+@runtime_checkable
 class SessionBackendActiveWork(Protocol):
     @property
     def has_tree_active_work(self) -> bool: ...
@@ -746,6 +749,28 @@ class SessionBackendScheduledWork(Protocol):
     def runs_loop_turn(self) -> bool:
         """The running turn is one a scheduled loop started here."""
         ...
+
+
+@runtime_checkable
+class SessionBackendLoopScheduling(Protocol):
+    @property
+    def has_child_scheduled_loops(self) -> bool: ...
+
+    @property
+    def unpersisted_defer_until(self) -> float | None: ...
+
+    def next_root_loop_due_in(self) -> float: ...
+
+    async def fire_due_scheduled_loop(self) -> bool: ...
+
+
+@runtime_checkable
+class SessionBackendParkedWork(Protocol):
+    @property
+    def has_active_goal(self) -> bool: ...
+
+    @property
+    def has_owed_reply(self) -> bool: ...
 
 
 @runtime_checkable
@@ -828,6 +853,11 @@ class SessionBackendHostStorageRoot(Protocol):
 
 
 @runtime_checkable
+class SessionBackendHostListingCache(Protocol):
+    def invalidate_listings(self) -> None: ...
+
+
+@runtime_checkable
 class SessionBackendHostLeaseWatch(Protocol):
     def watch_leases(self) -> AsyncGenerator[dict[str, SessionLeaseHolder | None]]: ...
 
@@ -879,8 +909,23 @@ class SessionBackendHostArtifacts(Protocol):
     async def sync_artifacts(self, params: ArtifactsSyncParams) -> EmptyResponse: ...
 
     def subscribe_artifacts(
-        self, notify: Callable[[str, ArtifactUpdatedParams], None]
+        self, notify: Callable[[str, EventNotificationParams], None]
     ) -> Callable[[], None]: ...
+
+
+@runtime_checkable
+class SessionBackendHostSubscriptions(Protocol):
+    """Optional selected-backend ownership of a session's subscriptions, which
+    a stored session answers from its persisted state like ``artifacts/``.
+    """
+
+    async def list_subscriptions(
+        self, params: SubscriptionsListParams
+    ) -> SubscriptionsListResponse: ...
+
+    async def set_subscription(
+        self, params: SubscriptionsSetParams
+    ) -> SubscriptionsSetResponse: ...
 
 
 @runtime_checkable

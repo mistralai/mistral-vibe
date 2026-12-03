@@ -46,7 +46,11 @@ def parse_arguments() -> Arguments:
     parser.add_argument(
         "-v", "--version", action="version", version=f"%(prog)s {__version__}"
     )
-    parser.add_argument("--setup", action="store_true", help="Setup API key and exit")
+    parser.add_argument(
+        "--setup",
+        action="store_true",
+        help="Sign in to Mistral or register an API key, then exit",
+    )
     args = parser.parse_args()
     return Arguments(setup=args.setup)
 

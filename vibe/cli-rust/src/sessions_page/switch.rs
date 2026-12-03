@@ -29,7 +29,7 @@ pub(super) fn start(app: &mut App, id: String) {
         }
         None => app.view.transcript.clear(),
     }
-    app.view.transcript_cache.invalidate_layouts();
+    app.view.transcript_cache.invalidate_layout();
     if app.begin_command_loading() {
         app.view.loading.set_label(OPENING_SESSION_STATUS);
     }
@@ -61,7 +61,7 @@ pub(super) fn abandon(app: &mut App) -> bool {
     };
     app.view.transcript.restore(switching.previous);
     (app.view.scroll, app.view.scroll_target) = switching.scroll;
-    app.view.transcript_cache.invalidate_layouts();
+    app.view.transcript_cache.invalidate_layout();
     app.view.command_loading = false;
     true
 }

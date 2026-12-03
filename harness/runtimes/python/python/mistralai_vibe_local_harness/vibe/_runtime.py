@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 import secrets
 import time
-from typing import TYPE_CHECKING, Literal, TypeGuard, cast
+from typing import TYPE_CHECKING, Literal, Protocol, TypeGuard, cast
 
 from pydantic import JsonValue, TypeAdapter
 
@@ -25,7 +25,9 @@ from mistralai_vibe_local_harness.protocol import (
     RustAction,
     RustActionDirective,
     RustActionsNextAction,
+    RustAgentCompletionCandidateDiscardedObservation,
     RustAgentMessageEvent,
+    RustAssistantMessageCommittedObservation,
     RustBackgroundProcessNotificationSource,
     RustBashTimeoutSettings,
     RustBlobResourceContents,
@@ -49,6 +51,7 @@ from mistralai_vibe_local_harness.protocol import (
     RustFilesystemFailedEvent,
     RustHarnessCapabilitySet,
     RustHarnessConfig,
+    RustHarnessHookBinding,
     RustHarnessInput,
     RustHarnessNotification,
     RustHarnessSettings,
@@ -60,6 +63,8 @@ from mistralai_vibe_local_harness.protocol import (
     RustInvalidStateRejection,
     RustKeepActionDirective,
     RustLLMCallAction,
+    RustMessage,
+    RustModelToolCallPart,
     RustNotificationEvent,
     RustPendingAction,
     RustPendingCompletionAction,
@@ -117,6 +122,7 @@ from mistralai_vibe_local_harness.vibe._errors import (
     HarnessForkEntryRequiredError,
     HarnessHistoryEntryConflictError,
     HarnessInvalidSessionStoreError,
+    HarnessPluginRewriteBusyError,
     HarnessSessionError,
     HarnessStaleTurnError,
 )
@@ -256,6 +262,7 @@ _STRING_ADAPTER = TypeAdapter(str)
 _SETTINGS_RECONFIGURE_METHOD = "runtime/settings/reconfigure"
 _INSTRUCTIONS_RECONFIGURE_METHOD = "runtime/instructions/reconfigure"
 _EVENT_ADAPTER = TypeAdapter(RustEvent)
+_MESSAGES_ADAPTER = TypeAdapter(list[RustMessage])
 _PROCESS_ACTION_OVERHEAD_BYTES = 256 * 1024
 _PROCESS_LIFETIME_OVERHEAD_BYTES = 128 * 1024
 # Half the 64 MiB per-segment cap: far enough below it that a single transition's
@@ -283,6 +290,14 @@ _PROCESS_DURABILITY_RETRY_DELAYS_SECONDS = (1, 2, 4, 8, 16, 30)
 
 logger = logging.getLogger(__name__)
 process_logger = logging.getLogger("vibe.unified_harness.processes")
+
+
+class _AcceptConfiguration(Protocol):
+    """Adopts a reconfiguration Core took, folding the journal unless told not to."""
+
+    def __call__(
+        self, params: dict[str, JsonValue], *, compact: bool
+    ) -> Awaitable[None]: ...
 
 
 class _CoreRejectedInputError(RuntimeError):
@@ -427,6 +442,9 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         # ``_answer_restored_turn_starts_locked``).
         self._turn_start_response = turn_start_response
         self._post_recovery_capabilities: RustHarnessCapabilitySet | None = None
+        self._deferred_capability_updates: list[
+            Callable[[RustHarnessCapabilitySet], RustHarnessCapabilitySet]
+        ] = []
         self._post_recovery_plugins: list[RustPluginContextDefinition] | None = None
         self._post_recovery_settings: RustHarnessSettings | None = None
         self._post_recovery_system_instructions: str | None = None
@@ -457,6 +475,24 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             replayed_transitions[-1] if replayed_transitions else None
         )
         self._replayed_core_inputs = replayed_core_inputs
+        self._completion_models: dict[str, tuple[str, str]] = {}
+        self._pending_tool_models: dict[tuple[str, str], str] = {}
+        self._active_tool_models: dict[tuple[str, str], str] = {}
+        self._execution_capture_enabled = False
+        self._execution_metadata: dict[
+            str, tuple[str | None, int | None, int | None]
+        ] = {}
+        self._execution_rollback: (
+            tuple[
+                tuple[
+                    dict[str, tuple[str, str]],
+                    dict[tuple[str, str], str],
+                    dict[tuple[str, str], str],
+                ],
+                set[str],
+            ]
+            | None
+        ) = None
         self._use_action_executor(execute_action or _unavailable_action)
         self._recover_action = recover_action
         # Provided tool calls a client answers, asked of it again after a restart.
@@ -464,6 +500,9 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         self._event_sink = event_sink
         self._process_manager = process_manager
         self._process_config = process_config
+        self._execution_metadata_limit = (
+            process_config or LocalRuntimeAdapterConfig()
+        ).execution_metadata_limit
         if process_config is not None:
             validate_process_config(process_config)
             if (
@@ -646,9 +685,20 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         runtime._automatic_turn_id = automatic_turn_id
         return runtime
 
+    def _replace_core(self, replacement: HarnessSession) -> None:
+        # Native reads release the GIL while borrowing the Core. Let the binding
+        # close the old handle on drop, once those readers release it.
+        self._core = replacement
+
     @property
     def inspection(self) -> RustSessionInspection:
         return RustSessionInspection.model_validate_json(self._core.inspect())
+
+    def pending_model_input(self) -> list[RustMessage]:
+        """What the running Turn admitted that the model has not seen yet, in
+        the order Core commits it; empty while idle.
+        """
+        return _MESSAGES_ADAPTER.validate_json(self._core.pending_model_input())
 
     @property
     def projection(self) -> PublicSessionState:
@@ -694,6 +744,9 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
 
     def stored_session(self) -> StoredSession:
         return self._store.load()
+
+    def stored_session_loader(self) -> Callable[[], StoredSession]:
+        return self._store.load
 
     async def _loaded_store(self) -> StoredSession:
         """``load`` for the event loop: from memory while the lease holds the
@@ -880,6 +933,112 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
     @property
     def config(self) -> RustHarnessConfig:
         return self._config.model_copy(deep=True)
+
+    def _capture_execution_model(self, action: RustLLMCallAction, model: str) -> None:
+        if not self._execution_capture_enabled:
+            return
+        if action.purpose == "agent" and action.turn_id is not None:
+            self._completion_models[action.action_id] = (action.turn_id, model)
+        elif action.purpose == "compaction" and action.compaction_id is not None:
+            self._capture_compaction_execution(action)
+
+    def _capture_execution_metadata(self, transition: RustSessionTransition) -> None:
+        for observation in transition.observations:
+            if isinstance(observation, RustAssistantMessageCommittedObservation):
+                captured = self._completion_models.pop(observation.action_id, None)
+                for part in observation.candidate.message.content:
+                    if isinstance(part, RustModelToolCallPart):
+                        key = (observation.turn_id, part.id)
+                        self._pending_tool_models.pop(key, None)
+                        self._active_tool_models.pop(key, None)
+                        if captured is not None:
+                            self._pending_tool_models[key] = captured[1]
+            elif isinstance(
+                observation, RustAgentCompletionCandidateDiscardedObservation
+            ):
+                self._completion_models.pop(observation.action_id, None)
+
+    def _capture_tool_execution(
+        self, entry_id: str, turn_id: str, call_id: str, parent_call_id: str | None
+    ) -> None:
+        if not self._execution_capture_enabled:
+            return
+        model = self._pending_tool_models.pop((turn_id, call_id), None)
+        if model is None and parent_call_id is not None:
+            model = self._pending_tool_models.get((
+                turn_id,
+                parent_call_id,
+            )) or self._active_tool_models.get((turn_id, parent_call_id))
+        if model is not None:
+            self._active_tool_models[(turn_id, call_id)] = model
+            self._retain_execution_metadata(entry_id, (model, None, None))
+
+    def _retain_execution_metadata(
+        self, entry_id: str, metadata: tuple[str | None, int | None, int | None]
+    ) -> None:
+        self._execution_metadata.setdefault(entry_id, metadata)
+        while len(self._execution_metadata) > self._execution_metadata_limit:
+            del self._execution_metadata[next(iter(self._execution_metadata))]
+
+    def _capture_tool_metadata(self, update: ProjectionUpdate) -> None:
+        for entry_id, turn_id, call_id, parent_call_id in update.tool_calls:
+            self._capture_tool_execution(entry_id, turn_id, call_id, parent_call_id)
+        turn = update.projection.snapshot.latest_turn
+        if turn is not None and turn.status != "in_progress":
+            self._completion_models = {
+                key: value
+                for key, value in self._completion_models.items()
+                if value[0] != turn.id
+            }
+            self._pending_tool_models = {
+                key: value
+                for key, value in self._pending_tool_models.items()
+                if key[0] != turn.id
+            }
+            self._active_tool_models = {
+                key: value
+                for key, value in self._active_tool_models.items()
+                if key[0] != turn.id
+            }
+
+    def _capture_compaction_execution(self, action: RustLLMCallAction) -> None:
+        if not self._execution_capture_enabled or action.compaction_id is None:
+            return
+        from mistralai_vibe_local_harness.vibe._session_api_state import (
+            context_from_public,
+        )
+
+        self._retain_execution_metadata(
+            f"checkpoint-compaction-{action.compaction_id}",
+            (
+                None,
+                self._config.settings.context.model_facts.compaction_threshold,
+                context_from_public(self._projector.projection.snapshot),
+            ),
+        )
+
+    def _capture_compaction_metadata(self, transition: RustSessionTransition) -> None:
+        if not isinstance(transition.next, RustActionsNextAction):
+            return
+        if not self._execution_capture_enabled:
+            return
+        state = self._projector.projection.snapshot
+        for directive in transition.next.directives:
+            if not isinstance(directive, RustDispatchActionDirective):
+                continue
+            action = directive.action
+            if (
+                isinstance(action, RustLLMCallAction)
+                and action.purpose == "compaction"
+                and action.compaction_id is not None
+            ):
+                entry_id = f"checkpoint-compaction-{action.compaction_id}"
+                if (
+                    entry_id not in self._execution_metadata
+                    and entry_index(state.history.entries, entry_id) is not None
+                ):
+                    continue
+                self._capture_compaction_execution(action)
 
     def configure_action_executor(self, execute_action: ActionExecutor) -> None:
         self._use_action_executor(execute_action)
@@ -2583,6 +2742,16 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             )
             self._facts.mark_saved(facts)
 
+    def effect_entry_id(self, action_id: str, turn_id: str) -> str:
+        """The ID of the history entry a running tool Action reports under.
+
+        Ask only while the Action runs: once its entry settles, the same IDs
+        name the next run's entry.
+        """
+        return effect_entry_id(
+            self._projector.projection.snapshot.history.entries, action_id, turn_id
+        )
+
     async def append_public_history_entries(self, entries: list[JsonObject]) -> None:
         if not entries:
             return
@@ -2608,9 +2777,14 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         checkpoint: JsonObject,
         *,
         plugin_lock: PluginLockV1,
+        hook_bindings: Sequence[RustHarnessHookBinding],
         model: str | None = None,
     ) -> SessionMetadataV1:
-        """Persist a cwd change and its public checkpoint as one journal record."""
+        """Persist a cwd change and its public checkpoint as one journal record.
+
+        ``hook_bindings`` are the Session's own bindings, without the template's:
+        a restore composes the template's bindings on top of the stored ones.
+        """
         async with self._lock:
             self._guard_open()
             await self._catch_up_projection()
@@ -2630,9 +2804,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             )
             metadata = stored.runtime_state.session_metadata.relocated_to(
                 cwd
-            ).model_copy(
-                update={"hook_bindings": list(self._config.capabilities.hook_bindings)}
-            )
+            ).model_copy(update={"hook_bindings": list(hook_bindings)})
             record = await asyncio.to_thread(
                 self._store.relocate_session,
                 metadata,
@@ -2805,11 +2977,12 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             await self._reconfigure_configuration_locked(config)
 
     async def _reconfigure_configuration_locked(
-        self, config: RustHarnessConfig
+        self, config: RustHarnessConfig, *, compact: bool = True
     ) -> None:
         params = _configuration_reconfigure_params(config)
-        pending = await self._flush_pending_configuration_command()
+        pending = await self._flush_pending_configuration_command(compact=compact)
         self._post_recovery_capabilities = None
+        self._deferred_capability_updates = []
         self._post_recovery_plugins = None
         self._post_recovery_settings = None
         self._post_recovery_system_instructions = None
@@ -2823,7 +2996,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             response_factory=lambda _transition: {},
             compact=False,
         )
-        await self._accept_configuration(params)
+        await self._accept_configuration(params, compact=compact)
 
     async def reconfigure_plugins(
         self, plugins: Sequence[RustPluginContextDefinition]
@@ -2851,6 +3024,12 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         async with self._lock_after_settling_stranded_turn():
             self._guard_open()
             await self._flush_pending_capability_command()
+            # A set the restore deferred replaces Core's at the settle: it
+            # takes the change too, or the settle reverts it.
+            if self._post_recovery_capabilities is not None:
+                self._post_recovery_capabilities = update(
+                    self._post_recovery_capabilities
+                )
             live = self._config.capabilities
             merged = update(live)
             if merged == live:
@@ -3048,9 +3227,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             refreshed = self._store.load()
             self._config = refreshed.replayed_config(self._config)
             replacement = _rebuilt_core(refreshed.restore_core(self._config), 0)
-            previous = self._core
-            self._core = replacement
-            previous.close()
+            self._replace_core(replacement)
             self._projector = SessionProjector(refreshed.projection_state, self._facts)
             self._published = self._projector.projection
             self._replayed_transition = None
@@ -3076,52 +3253,64 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             self._guard_open()
             pending = await self._flush_pending_capability_command()
             self._post_recovery_capabilities = None
+            self._deferred_capability_updates = []
             if pending is not None and pending.params == params:
                 return
             await self._reconfigure_capabilities_locked(capabilities, revision)
 
-    async def _flush_pending_capability_command(self) -> PendingInternalCommand | None:
+    async def _flush_pending_capability_command(
+        self, *, compact: bool = True
+    ) -> PendingInternalCommand | None:
         return await self._flush_pending_internal_command(
             namespace="capabilities",
             method=_CAPABILITY_RECONFIGURE_METHOD,
             command=_capability_reconfigure_command,
             accept=self._accept_capability_config,
+            compact=compact,
         )
 
     async def _flush_pending_configuration_command(
-        self,
+        self, *, compact: bool = True
     ) -> PendingInternalCommand | None:
         return await self._flush_pending_internal_command(
             namespace="configuration",
             method=_CONFIGURATION_RECONFIGURE_METHOD,
             command=_configuration_reconfigure_command,
             accept=self._accept_configuration,
+            compact=compact,
         )
 
-    async def _flush_pending_settings_command(self) -> PendingInternalCommand | None:
+    async def _flush_pending_settings_command(
+        self, *, compact: bool = True
+    ) -> PendingInternalCommand | None:
         return await self._flush_pending_internal_command(
             namespace="settings",
             method=_SETTINGS_RECONFIGURE_METHOD,
             command=_settings_reconfigure_command,
             accept=self._accept_settings_config,
+            compact=compact,
         )
 
-    async def _flush_pending_plugin_command(self) -> PendingInternalCommand | None:
+    async def _flush_pending_plugin_command(
+        self, *, compact: bool = True
+    ) -> PendingInternalCommand | None:
         return await self._flush_pending_internal_command(
             namespace="plugins",
             method=_PLUGIN_RECONFIGURE_METHOD,
             command=_plugin_reconfigure_command,
             accept=self._accept_plugin_config,
+            compact=compact,
         )
 
     async def _flush_pending_instructions_command(
-        self,
+        self, *, compact: bool = True
     ) -> PendingInternalCommand | None:
         return await self._flush_pending_internal_command(
             namespace="instructions",
             method=_INSTRUCTIONS_RECONFIGURE_METHOD,
             command=_instructions_reconfigure_command,
             accept=self._accept_system_instructions,
+            compact=compact,
         )
 
     async def _flush_pending_internal_command(
@@ -3130,7 +3319,8 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         namespace: str,
         method: str,
         command: Callable[[dict[str, JsonValue]], RustEvent],
-        accept: Callable[[dict[str, JsonValue]], Awaitable[None]],
+        accept: _AcceptConfiguration,
+        compact: bool = True,
     ) -> PendingInternalCommand | None:
         """Finish the namespace's interrupted operation, or abandon what cannot be.
 
@@ -3158,7 +3348,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             response_factory=lambda _transition: {},
             compact=False,
         )
-        await accept(pending.params)
+        await accept(pending.params, compact=compact)
         return pending
 
     async def _abandon_orphaned_internal_commands(self, namespace: str) -> None:
@@ -3309,7 +3499,11 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             )
 
     async def _reconfigure_capabilities_locked(
-        self, capabilities: RustHarnessCapabilitySet, revision: str
+        self,
+        capabilities: RustHarnessCapabilitySet,
+        revision: str,
+        *,
+        compact: bool = True,
     ) -> None:
         params = _capability_reconfigure_params(capabilities, revision)
         await self._command_without_actions_locked(
@@ -3320,7 +3514,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             response_factory=lambda _transition: {},
             compact=False,
         )
-        await self._accept_capability_config(params)
+        await self._accept_capability_config(params, compact=compact)
 
     async def guard_plugin_rewrite(self) -> PluginLockV1:
         """Reject a re-pin this session cannot accept, and report the lock in force.
@@ -3455,6 +3649,9 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                 return
             await self._fail_unadmitted_commands_locked()
             await self._answer_abandoned_commands_locked()
+            self._completion_models.clear()
+            self._pending_tool_models.clear()
+            self._active_tool_models.clear()
             self._closed = True
             self._core.close()
             if self._drove_recovery:
@@ -3558,14 +3755,16 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             await self._compact_store()
         return DurableCommandResult(response=response, transition=transition)
 
-    async def _accept_capability_config(self, params: dict[str, JsonValue]) -> None:
+    async def _accept_capability_config(
+        self, params: dict[str, JsonValue], *, compact: bool = True
+    ) -> None:
         capabilities = RustHarnessCapabilitySet.model_validate(
             params.get("capabilities")
         )
         self._config = self._config.model_copy(
             update={"capabilities": capabilities}, deep=True
         )
-        if not self.inspection.pending_actions:
+        if compact and not self.inspection.pending_actions:
             await self._compact_store()
 
     async def _settle_idle_locked(self) -> None:
@@ -3573,7 +3772,13 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         await self._fail_unadmitted_commands_locked()
         if self.inspection.pending_actions:
             return
-        await self._restore_current_configuration_locked()
+        # One fold for every part of the configuration that changed, also when a
+        # later part is refused after earlier ones were applied.
+        try:
+            await self._restore_current_configuration_locked()
+        except HarnessConfigurationRejectedError:
+            await self._compact_store()
+            raise
         await self._compact_store()
 
     async def _restore_current_configuration_locked(self) -> None:
@@ -3585,15 +3790,15 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         # capability one does, and nothing else on a restore path answers it.
         # Flushing may itself install the deferred set, which
         # ``_take_deferred_capabilities`` then reports as done.
-        await self._flush_pending_configuration_command()
-        await self._flush_pending_settings_command()
-        await self._flush_pending_capability_command()
-        await self._flush_pending_plugin_command()
-        await self._flush_pending_instructions_command()
+        await self._flush_pending_configuration_command(compact=False)
+        await self._flush_pending_settings_command(compact=False)
+        await self._flush_pending_capability_command(compact=False)
+        await self._flush_pending_plugin_command(compact=False)
+        await self._flush_pending_instructions_command(compact=False)
         capabilities = self._take_deferred_capabilities()
         if capabilities is not None:
             await self._reconfigure_capabilities_locked(
-                capabilities, _capability_revision(capabilities)
+                capabilities, _capability_revision(capabilities), compact=False
             )
         await self._restore_current_settings_locked()
         await self._restore_current_plugins_locked()
@@ -3611,7 +3816,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         self._post_recovery_settings = None
         if settings is None or settings == self._config.settings:
             return
-        await self._flush_pending_settings_command()
+        await self._flush_pending_settings_command(compact=False)
         params = _settings_reconfigure_params(settings)
         await self._command_without_actions_locked(
             client_command_id=self._store.resolve_internal_command_id("settings"),
@@ -3621,25 +3826,44 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             response_factory=lambda _transition: {},
             compact=False,
         )
-        await self._accept_settings_config(params)
+        await self._accept_settings_config(params, compact=False)
+
+    def defer_capability_update(
+        self, update: Callable[[RustHarnessCapabilitySet], RustHarnessCapabilitySet]
+    ) -> None:
+        """Fold ``update`` into the capability set the restored Session adopts
+        once it settles idle, so both reach Core, and the store, at once. It
+        runs at the settle, on the set the restore deferred, else on Core's.
+        """
+        self._deferred_capability_updates.append(update)
 
     def _take_deferred_capabilities(self) -> RustHarnessCapabilitySet | None:
         """Claim the live capability set ``restore`` deferred, if Core still lacks it."""
         capabilities = self._post_recovery_capabilities
+        updates = self._deferred_capability_updates
         self._post_recovery_capabilities = None
+        self._deferred_capability_updates = []
+        if updates:
+            capabilities = capabilities or self._config.capabilities
+            for update in updates:
+                capabilities = update(capabilities)
         if capabilities is None or capabilities == self._config.capabilities:
             return None
         return capabilities
 
-    async def _accept_settings_config(self, params: dict[str, JsonValue]) -> None:
+    async def _accept_settings_config(
+        self, params: dict[str, JsonValue], *, compact: bool = True
+    ) -> None:
         settings = parse_stored_settings(params.get("settings"))
         previous = self._config.settings
         self._config = self._config.model_copy(update={"settings": settings}, deep=True)
         await self._clear_stale_context_measurement(previous, settings)
-        if not self.inspection.pending_actions:
+        if compact and not self.inspection.pending_actions:
             await self._compact_store()
 
-    async def _accept_configuration(self, params: dict[str, JsonValue]) -> None:
+    async def _accept_configuration(
+        self, params: dict[str, JsonValue], *, compact: bool = True
+    ) -> None:
         previous = self._config.settings
         self._config = self._config.model_copy(
             update={
@@ -3657,7 +3881,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             deep=True,
         )
         await self._clear_stale_context_measurement(previous, self._config.settings)
-        if not self.inspection.pending_actions:
+        if compact and not self.inspection.pending_actions:
             await self._compact_store()
 
     async def _clear_stale_context_measurement(
@@ -3683,7 +3907,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         self._post_recovery_plugins = None
         if plugins is None or plugins == self._config.plugins:
             return
-        await self._flush_pending_plugin_command()
+        await self._flush_pending_plugin_command(compact=False)
         params = _plugin_reconfigure_params(plugins)
         await self._command_without_actions_locked(
             client_command_id=self._store.resolve_internal_command_id("plugins"),
@@ -3693,7 +3917,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             response_factory=lambda _transition: {},
             compact=False,
         )
-        await self._accept_plugin_config(params)
+        await self._accept_plugin_config(params, compact=False)
 
     async def _restore_current_system_instructions_locked(self) -> None:
         instructions = self._post_recovery_system_instructions
@@ -3701,10 +3925,13 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         if instructions is None or instructions == self._config.system_instructions:
             return
         await self._reconfigure_configuration_locked(
-            self._config.model_copy(update={"system_instructions": instructions})
+            self._config.model_copy(update={"system_instructions": instructions}),
+            compact=False,
         )
 
-    async def _accept_system_instructions(self, params: dict[str, JsonValue]) -> None:
+    async def _accept_system_instructions(
+        self, params: dict[str, JsonValue], *, compact: bool = True
+    ) -> None:
         self._config = self._config.model_copy(
             update={
                 "system_instructions": _STRING_ADAPTER.validate_python(
@@ -3712,15 +3939,17 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                 )
             }
         )
-        if not self.inspection.pending_actions:
+        if compact and not self.inspection.pending_actions:
             await self._compact_store()
 
-    async def _accept_plugin_config(self, params: dict[str, JsonValue]) -> None:
+    async def _accept_plugin_config(
+        self, params: dict[str, JsonValue], *, compact: bool = True
+    ) -> None:
         plugins = _PLUGIN_CONTEXTS_ADAPTER.validate_python(params.get("plugins"))
         self._config = self._config.model_copy(
             update={"plugins": list(plugins)}, deep=True
         )
-        if not self.inspection.pending_actions:
+        if compact and not self.inspection.pending_actions:
             await self._compact_store()
 
     async def _drive(  # noqa: PLR0914 - one loop owns the in-flight Actions
@@ -5729,10 +5958,21 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             entry_index(self._projector.projection.snapshot.history.entries, entry_id)
             is not None
         ):
+            if not isinstance(action, RustLLMCallAction):
+                try:
+                    self._capture_tool_execution(
+                        entry_id, action.turn_id, action.call_id, action.parent_call_id
+                    )
+                except Exception:
+                    logger.debug("Tool execution capture failed", exc_info=True)
             return
         update = self._projector.apply_action_started(
             action, observed_at=time.time_ns() // 1_000_000
         )
+        try:
+            self._capture_tool_metadata(update)
+        except Exception:
+            logger.debug("Tool execution capture failed", exc_info=True)
         await self._record_projection_update(update)
 
     async def _settle_unasked_approval(self, action: RustAction) -> None:
@@ -5898,9 +6138,24 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             raise _CoreRejectedInputError(result)
         transition = result.transition
         previous_transition = self._replayed_transition
+        execution_before = (
+            dict(self._completion_models),
+            dict(self._pending_tool_models),
+            dict(self._active_tool_models),
+        )
+        metadata_before = set(self._execution_metadata)
+        try:
+            self._capture_execution_metadata(transition)
+        except Exception:
+            logger.debug("Model execution capture failed", exc_info=True)
         update = self._projector.apply(
             transition, observed_at=payload.determinism.time_unix_ms
         )
+        try:
+            self._capture_tool_metadata(update)
+            self._capture_compaction_metadata(transition)
+        except Exception:
+            logger.debug("Execution metadata capture failed", exc_info=True)
         # Track the Core's just-applied transition and idle-start state before
         # persisting. A last-resort compaction inside projection journaling
         # (capacity error on the projection append) folds a checkpoint that
@@ -5910,6 +6165,10 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             previous_transition, transition
         )
         self._track_idle_starts(command, transition)
+        self._execution_rollback = (
+            execution_before,
+            set(self._execution_metadata) - metadata_before,
+        )
         if self._store.current_journal_reservation_owner is None:
             # Once the Core input record lands, its projection update is
             # journaled too, even if an interrupt cancels the Turn between them.
@@ -5927,6 +6186,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             await self._persist_process_core_transition(
                 command, payload, transition, update
             )
+        self._execution_rollback = None
         await self._publish_core_warnings(transition)
         return transition
 
@@ -6011,6 +6271,19 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             # later input lands under an ID replay rejects, stranding the session.
             # Only the write is compensated -- once the record lands the input is
             # durable, and a projection append that then fails is repaired by replay.
+            rollback, self._execution_rollback = self._execution_rollback, None
+            if rollback is not None:
+                (
+                    (
+                        completion_models,
+                        self._pending_tool_models,
+                        self._active_tool_models,
+                    ),
+                    owned,
+                ) = rollback
+                self._completion_models = completion_models | self._completion_models
+                for key in owned:
+                    self._execution_metadata.pop(key, None)
             await asyncio.to_thread(
                 self._discard_undurable_core_input, previous_transition
             )
@@ -6024,9 +6297,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         # must not observe a Runtime holding a Core it has already retired.
         stored = self._store.load()
         replacement, transitions = stored.restore_core_with_transitions(self._config)
-        previous = self._core
-        self._core = replacement
-        previous.close()
+        self._replace_core(replacement)
         # _apply advanced the projector before attempting the write, and SessionProjector
         # advances in place, so the discarded input has to be rolled out of it too.
         # Not ``rebased``: this rolls an input back rather than resyncing around one, and
@@ -6539,12 +6810,12 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
 
     def _reject_running_core(self) -> None:
         if self.inspection.status == "running":
-            raise RuntimeError("cannot re-pin the plugins of a running Core")
+            raise HarnessPluginRewriteBusyError(("a turn is running",))
 
     def _load_quiescent(self) -> StoredSession:
         stored = self._store.load()
         if not stored.runtime_state.quiescent:
-            raise RuntimeError("cannot re-pin the plugins of a non-quiescent session")
+            raise HarnessPluginRewriteBusyError(stored.runtime_state.unsettled_work())
         return stored
 
     def _rewrite_plugins_sync(
@@ -6594,9 +6865,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             replacement.close()
             raise
         refreshed = self._store.load()
-        previous = self._core
-        self._core = replacement
-        previous.close()
+        self._replace_core(replacement)
         self._config = config
         self._projector = SessionProjector(refreshed.projection_state, self._facts)
         self._replayed_transition = None

@@ -2,6 +2,7 @@
 //! preview it started in, and a copy reads a row without its marks.
 
 use vibe_rs::app::{App, Status};
+use vibe_rs::selection::RegionId;
 use vibe_rs::sessions_page::row::Session;
 use vibe_rs::sessions_page::{self, Trigger};
 
@@ -183,4 +184,77 @@ fn a_wrapped_preview_reply_copies_as_its_own_paragraphs() {
     let end = find(&mut app, "Nothing else", pane);
     let text = select(&mut app, start, (end.0 + 20, end.1));
     assert_eq!(text, REPLY);
+}
+
+#[test]
+fn a_drag_over_the_title_and_filters_copies_them_without_the_search() {
+    let mut app = page();
+    let pane = pane_column(&mut app);
+    let start = find_in(&mut app, "Sessions", 0, pane);
+    let end = find_in(&mut app, "archived", 0, pane);
+    let text = select(&mut app, start, (end.0 + 8, end.1));
+    assert!(text.starts_with("Sessions\n"), "{text:?}");
+    assert!(text.contains("sorted by activity"), "{text:?}");
+    assert!(text.ends_with("archived"), "{text:?}");
+    assert!(!text.contains("Search sessions"), "{text:?}");
+}
+
+/// The preview's facts copy with the wrapped folder rejoined, down to the short ID.
+#[test]
+fn a_drag_over_the_preview_facts_copies_them() {
+    let mut app = page();
+    let pane = pane_column(&mut app);
+    let start = find(&mut app, "Fix the login flow", pane);
+    let end = find(&mut app, "ession-1", pane);
+    let text = select(&mut app, start, (end.0 + 8, end.1));
+    assert!(text.starts_with("Fix the login flow\n"), "{text:?}");
+    assert!(text.contains(FOLDER), "{text:?}");
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("Id ") && line.ends_with(" ession-1")),
+        "{text:?}"
+    );
+    assert_eq!(
+        sessions_page::selected(&app).map(|session| session.id.as_str()),
+        Some("session-1")
+    );
+}
+
+#[test]
+fn a_press_on_the_search_row_selects_nothing() {
+    let mut app = page();
+    let pane = pane_column(&mut app);
+    let start = find_in(&mut app, "Search sessions", 0, pane);
+    select(&mut app, start, (start.0 + 6, start.1));
+    assert!(app.selection.region.is_none());
+}
+
+#[test]
+fn a_drag_from_the_list_over_the_title_keeps_to_the_list() {
+    let mut app = page();
+    let pane = pane_column(&mut app);
+    let start = find_in(&mut app, "Docs refresh", 0, pane);
+    let title = find_in(&mut app, "Sessions", 0, pane);
+    let text = select(&mut app, start, title);
+    let owner = app
+        .selection
+        .region
+        .as_ref()
+        .map(|selection| selection.owner);
+    assert_eq!(owner, Some(RegionId::BottomApp));
+    assert!(!text.contains("sorted by"), "{text:?}");
+}
+
+#[test]
+fn a_click_on_the_preview_facts_keeps_the_highlight() {
+    let mut app = page();
+    let pane = pane_column(&mut app);
+    let (x, y) = find(&mut app, "Folder", pane);
+    send_mouse(&mut app, down(x, y));
+    send_mouse(&mut app, up(x, y));
+    assert!(app.selection.region.is_none());
+    assert_eq!(
+        sessions_page::selected(&app).map(|session| session.id.as_str()),
+        Some("session-1")
+    );
 }

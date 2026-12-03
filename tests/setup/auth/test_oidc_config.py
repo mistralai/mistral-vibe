@@ -4,7 +4,13 @@ import os
 
 import pytest
 
-from vibe.setup.auth._oidc_config import OidcConfig, OidcError, oidc_enabled
+from vibe.setup.auth._oidc_config import (
+    OidcConfig,
+    OidcError,
+    is_explicit_oidc_flow,
+    oidc_enabled,
+    resolve_oidc_flow,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -79,3 +85,89 @@ def test_defaults_do_not_enable_experiment():
     assert oidc_enabled() is False
     with pytest.raises(OidcError, match="disabled"):
         OidcConfig.from_env()
+
+
+@pytest.mark.parametrize(
+    ("env", "platform", "expected"),
+    [
+        ({}, "darwin", "browser"),
+        ({}, "win32", "browser"),
+        ({"DISPLAY": ":0"}, "linux", "browser"),
+        ({"WAYLAND_DISPLAY": "wayland-0"}, "linux", "browser"),
+        ({}, "linux", "device"),
+        ({"SSH_CONNECTION": "10.0.0.1 1234 10.0.0.2 22"}, "darwin", "device"),
+        ({"SSH_TTY": "/dev/pts/0"}, "darwin", "device"),
+        ({"SSH_TTY": "/dev/pts/0", "DISPLAY": ":0"}, "linux", "browser"),
+        (
+            {"SSH_CONNECTION": "1 2 3 4", "WAYLAND_DISPLAY": "wayland-0"},
+            "linux",
+            "browser",
+        ),
+        ({"SSH_CONNECTION": "1 2 3 4"}, "win32", "device"),
+        ({"VIBE_CLI_OIDC_FLOW": "device"}, "darwin", "device"),
+        ({"VIBE_CLI_OIDC_FLOW": "device", "DISPLAY": ":0"}, "linux", "device"),
+        (
+            {"VIBE_CLI_OIDC_FLOW": "browser", "SSH_CONNECTION": "1 2 3 4"},
+            "linux",
+            "browser",
+        ),
+        ({"VIBE_CLI_OIDC_FLOW": "browser"}, "linux", "browser"),
+        ({"VIBE_CLI_OIDC_FLOW": "auto", "SSH_TTY": "/dev/pts/0"}, "darwin", "device"),
+        ({"VIBE_CLI_OIDC_FLOW": "auto", "DISPLAY": ":0"}, "linux", "browser"),
+        ({"VIBE_CLI_OIDC_FLOW": "  DEVICE  "}, "darwin", "device"),
+    ],
+)
+def test_resolve_oidc_flow_auto_selects_and_honors_env_override(
+    env: dict[str, str], platform: str, expected: str
+) -> None:
+    assert resolve_oidc_flow(environ=env, platform=platform) == expected
+
+
+def test_resolve_oidc_flow_explicit_argument_wins_over_env() -> None:
+    assert (
+        resolve_oidc_flow(
+            "browser",
+            environ={"VIBE_CLI_OIDC_FLOW": "device", "SSH_TTY": "/dev/pts/0"},
+            platform="linux",
+        )
+        == "browser"
+    )
+    assert (
+        resolve_oidc_flow(
+            "device",
+            environ={"VIBE_CLI_OIDC_FLOW": "browser", "DISPLAY": ":0"},
+            platform="darwin",
+        )
+        == "device"
+    )
+    assert (
+        resolve_oidc_flow(
+            "auto", environ={"VIBE_CLI_OIDC_FLOW": "device"}, platform="darwin"
+        )
+        == "device"
+    )
+
+
+def test_resolve_oidc_flow_rejects_invalid_env_value() -> None:
+    with pytest.raises(OidcError, match="VIBE_CLI_OIDC_FLOW"):
+        resolve_oidc_flow(environ={"VIBE_CLI_OIDC_FLOW": "magic"}, platform="darwin")
+
+
+@pytest.mark.parametrize(
+    ("requested", "env", "expected"),
+    [
+        (None, {}, False),
+        ("auto", {}, False),
+        (None, {"VIBE_CLI_OIDC_FLOW": "auto"}, False),
+        ("auto", {"VIBE_CLI_OIDC_FLOW": "auto"}, False),
+        ("device", {}, True),
+        ("browser", {}, True),
+        (None, {"VIBE_CLI_OIDC_FLOW": "device"}, True),
+        (None, {"VIBE_CLI_OIDC_FLOW": "browser"}, True),
+        ("auto", {"VIBE_CLI_OIDC_FLOW": "device"}, True),
+    ],
+)
+def test_is_explicit_oidc_flow(
+    requested: str | None, env: dict[str, str], expected: bool
+) -> None:
+    assert is_explicit_oidc_flow(requested, environ=env) is expected  # type: ignore[arg-type]

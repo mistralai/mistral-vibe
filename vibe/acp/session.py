@@ -24,6 +24,7 @@ class AcpSession:
         self.cwd = cwd
         self.commands = commands
         self._accepting_tasks = True
+        self.closing = False
         self._closed = False
         self._close_lock = asyncio.Lock()
         self._tasks: set[asyncio.Task[None]] = set()
@@ -43,6 +44,7 @@ class AcpSession:
         await self.app_server.interrupt()
 
     async def close(self) -> None:
+        self.closing = True
         async with self._close_lock:
             if self._closed:
                 return

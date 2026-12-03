@@ -415,6 +415,25 @@ def test_entry_dumps_ignore_a_version_replaced_outside_reconciliation() -> None:
     assert _entry_patch(replaced, after, entry_dumps) == _fresh_patch(replaced, after)
 
 
+def test_reconciling_mutated_completed_entry_emits_patch_without_retaining_dumps() -> (
+    None
+):
+    completed = _streaming_entry(
+        "settled", updated_at=1, status=PublicEntryGenerationStatus.COMPLETED
+    )
+    mutated = _streaming_entry(
+        "settled (annotated)",
+        updated_at=2,
+        status=PublicEntryGenerationStatus.COMPLETED,
+    )
+    entry_dumps: EntryDumps = {}
+
+    assert _entry_patch(completed, mutated, entry_dumps) == _fresh_patch(
+        completed, mutated
+    )
+    assert entry_dumps == {}
+
+
 def test_reconciling_states_that_share_a_prefix_emits_only_what_follows() -> None:
     """*Prepare*: Two states that share their first entry object; after it, the
         current state changes the second entry, adds a third, and drops nothing.

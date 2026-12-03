@@ -121,6 +121,11 @@ class ScriptedRules:
         self.granted = True
         self.grants.append(permanent)
 
+    async def remember_call(
+        self, session_id: str, route: str, arguments: Any, *, grant_follows: bool
+    ) -> None:
+        """Unused: no policy reads a remembered call here."""
+
     def builtin_mode(self, route: str) -> ToolMode:
         return "ask"
 

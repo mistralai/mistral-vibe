@@ -2,7 +2,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::context::{configured_custom_api_base, configured_custom_domain};
+use super::context::configured_custom_target;
 use super::domain::{
     apply_mistral_default, handle_custom_domain, reset_custom_domain_inputs,
     validate_custom_domain_input,
@@ -105,6 +105,8 @@ fn handle_auth_method(state: &mut OnboardingState, key: KeyEvent) -> Option<Acti
                     state.screen = Screen::CustomDomain;
                     return None;
                 }
+                state.sign_in_target_selected =
+                    usize::from(configured_custom_target(&state.config.provider).is_some());
                 state.screen = Screen::SignInTarget;
                 None
             } else {
@@ -142,8 +144,7 @@ fn handle_sign_in_target(state: &mut OnboardingState, key: KeyEvent) -> Option<A
                 // the second one proceeds. This reads the immutable launch
                 // snapshot — never a domain
                 // the wizard itself configured and then backed out of.
-                let configured = configured_custom_domain(&state.config.provider)
-                    .or_else(|| configured_custom_api_base(&state.config.provider));
+                let configured = configured_custom_target(&state.config.provider);
                 if let Some(domain) = configured.filter(|_| !state.override_confirm_armed) {
                     state.override_confirm_domain = domain;
                     state.override_confirm_armed = true;

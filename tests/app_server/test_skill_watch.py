@@ -484,7 +484,9 @@ async def test_a_deleted_skills_folder_leaves_the_other_sessions_watched(
         await _until_watching(watch, first_skills, second_skills)
 
         first_skills.rmdir()
-        await asyncio.sleep(0.5)
+        async with asyncio.timeout(10):
+            while watch.watching != (second_skills.resolve(),):
+                await asyncio.sleep(0.02)
         _write_skill(second_skills)
 
         await asyncio.wait_for(second, timeout=10)

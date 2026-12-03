@@ -6,7 +6,9 @@ use serde_json::json;
 
 use crate::core::wire::content::ContentBlock;
 use crate::core::wire::content::text_content;
-use crate::core::wire::content::validate_non_empty_content;
+use crate::core::wire::content::{
+    is_source_image, validate_image_sources, validate_non_empty_content,
+};
 use crate::core::wire::tool::ToolCall;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -337,29 +339,52 @@ impl Message {
             }
             Self::User { content, .. } => {
                 validate_non_empty_content(content, "user message content")?;
+                validate_image_sources(content)?;
             }
-            Self::Assistant { content } => {
-                if content.is_empty() {
-                    return Err(CoreError::invalid_command(
-                        "assistant message must contain at least one assistant part",
-                    ));
-                }
-                for part in content {
-                    if let AssistantPart::Semantic(AssistantSemanticPart::Reasoning {
-                        content, ..
-                    }) = part
-                        && content.is_empty()
-                    {
-                        return Err(CoreError::invalid_command(
-                            "reasoning part must contain at least one reasoning item",
-                        ));
-                    }
-                }
-            }
-            Self::Tool { .. } => {}
+            Self::Assistant { content } => validate_assistant_parts(content)?,
+            Self::Tool { content, .. } => validate_image_sources(content)?,
         }
         Ok(())
     }
+}
+
+/// Refuses assistant parts no assistant message may hold: none at all, a
+/// reasoning part without items, or a source image. Only a Runtime gives Core a
+/// source image, for bytes it holds; a model, or a Hook or an import speaking
+/// for one, cannot.
+pub(crate) fn validate_assistant_parts(parts: &[AssistantPart]) -> Result<(), CoreError> {
+    if parts.is_empty() {
+        return Err(CoreError::invalid_command(
+            "assistant message must contain at least one assistant part",
+        ));
+    }
+    for part in parts {
+        match part {
+            AssistantPart::Content(block) => validate_assistant_content([block])?,
+            AssistantPart::Semantic(AssistantSemanticPart::Reasoning { content, .. })
+                if content.is_empty() =>
+            {
+                return Err(CoreError::invalid_command(
+                    "reasoning part must contain at least one reasoning item",
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a source image in assistant content, well-formed or not; see
+/// `validate_assistant_parts`.
+pub(crate) fn validate_assistant_content<'a>(
+    content: impl IntoIterator<Item = &'a ContentBlock>,
+) -> Result<(), CoreError> {
+    if content.into_iter().any(is_source_image) {
+        return Err(CoreError::invalid_command(
+            "assistant content cannot hold a source image",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn tool_calls_from_parts(parts: &[AssistantPart]) -> Vec<ToolCall> {

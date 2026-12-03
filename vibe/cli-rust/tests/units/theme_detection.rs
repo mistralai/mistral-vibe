@@ -16,6 +16,7 @@ fn classifies_dark_and_light_backgrounds() {
             true,
         ),
         ("short light, ST", b"\x1b]11;rgb:ff/ff/ff\x1b\\", false),
+        ("one digit light", b"\x1b]11;rgb:f/f/f\x07", false),
     ] {
         assert_eq!(classify_osc11_response(response), Some(dark), "{case}");
     }
@@ -26,6 +27,7 @@ fn rejects_incomplete_or_unrelated_responses() {
     assert_eq!(classify_osc11_response(b""), None);
     assert_eq!(classify_osc11_response(b"\x1b]10;rgb:00/00/00\x07"), None);
     assert_eq!(classify_osc11_response(b"\x1b]11;rgb:00/00"), None);
+    assert_eq!(classify_osc11_response(b"\x1b]11;rgb:0/0\x07"), None);
 }
 
 #[test]
@@ -73,7 +75,44 @@ mod unix {
     use std::os::fd::FromRawFd;
     use std::thread;
 
-    use vibe_rs::theme_detection::{detect_terminal_dark_from, OSC11_QUERY};
+    use vibe_rs::theme_detection::{
+        detect_terminal_dark_from, detect_terminal_dark_in_tmux_from, OSC11_QUERY,
+    };
+
+    /// Answer the tmux query, OSC 11 then DA1, with `reply`; returns what the reader sees.
+    fn tmux_answers(reply: &'static [u8]) -> Option<bool> {
+        let (master, slave) = pty();
+        let mut responder = master.try_clone().unwrap();
+        let thread = thread::spawn(move || {
+            let mut query = [0; OSC11_QUERY.len() + 3];
+            responder.read_exact(&mut query).unwrap();
+            assert_eq!(&query[..OSC11_QUERY.len()], OSC11_QUERY);
+            assert_eq!(&query[OSC11_QUERY.len()..], b"\x1b[c");
+            responder.write_all(reply).unwrap();
+        });
+        let dark = detect_terminal_dark_in_tmux_from(slave);
+        thread.join().unwrap();
+        dark
+    }
+
+    #[test]
+    fn tmux_relays_the_attached_terminal_background() {
+        assert_eq!(
+            tmux_answers(b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?1;2;4c"),
+            Some(false)
+        );
+        assert_eq!(
+            tmux_answers(b"\x1b]11;rgb:1e1e/1e1e/1e1e\x07\x1b[?1;2;4c"),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn a_tmux_without_a_background_ends_the_query_at_da1() {
+        let started = vibe_rs::clock::real_now();
+        assert_eq!(tmux_answers(b"\x1b[?1;2;4c"), None);
+        assert!(vibe_rs::clock::real_now() - started < std::time::Duration::from_millis(400));
+    }
 
     fn pty() -> (File, File) {
         let mut master = 0;

@@ -15,11 +15,20 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Hashable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from contextlib import suppress
 from dataclasses import dataclass
 import json
 import logging
+import os
 from pathlib import Path
 import shutil
 from types import MappingProxyType
@@ -110,6 +119,7 @@ if TYPE_CHECKING:
     )
     from vibe.app_server._plugin_mcp import PluginMCPCatalog
     from vibe.app_server._sandbox_skills import SandboxSkills
+    from vibe.app_server._workspace_assets import WorkspaceAssetsCache
     from vibe.core.config.models import MCPServer
     from vibe.core.platform_auth import PlatformCredentialFactory
     from vibe.core.tools.connectors.connector_registry import ConnectorRegistry
@@ -174,6 +184,7 @@ async def resolve_session_plugins(
     connector_registry: ConnectorRegistry | None = None,
     builtin_plugin_roots: list[Path] | None = None,
     credentials: PlatformCredentialFactory | None = None,
+    workspace_assets: WorkspaceAssetsCache | None = None,
 ) -> SessionPlugins:
     """Resolve, materialize, and project the plugins visible to a session.
 
@@ -198,6 +209,7 @@ async def resolve_session_plugins(
         config_orchestrator,
         builtin_plugin_roots,
         credentials,
+        workspace_assets,
     )
     materialized = await _materialize(
         resolution,
@@ -217,6 +229,7 @@ def _resolve_installed(
     config_orchestrator: ConfigOrchestrator[VibeConfigSchema] | None,
     builtin_roots: list[Path],
     credentials: PlatformCredentialFactory | None = None,
+    workspace_assets: WorkspaceAssetsCache | None = None,
 ) -> ResolvedPluginSet:
     """Discover and resolve the installed plugin tree, off the event loop.
 
@@ -238,6 +251,7 @@ def _resolve_installed(
         remote_data_root=library_plugin_data_root(config, credentials),
         config_orchestrator=config_orchestrator,
         credentials=credentials,
+        asset_cache=workspace_assets,
     ).resolve()
 
 
@@ -247,6 +261,7 @@ async def resolve_plugin_hooks(
     config_orchestrator: ConfigOrchestrator[VibeConfigSchema],
     builtin_plugin_roots: Sequence[Path],
     credentials: PlatformCredentialFactory | None = None,
+    workspace_assets: WorkspaceAssetsCache | None = None,
 ) -> tuple[RuntimeHookDefinition, ...]:
     """The hooks installed plugins ship, Vibe-protocol or not, for listing."""
     resolution = await asyncio.to_thread(
@@ -255,6 +270,7 @@ async def resolve_plugin_hooks(
         config_orchestrator,
         list(builtin_plugin_roots),
         credentials,
+        workspace_assets,
     )
     return resolution.runtime_hooks
 
@@ -265,6 +281,7 @@ async def resolve_plugin_skills(
     config_orchestrator: ConfigOrchestrator[VibeConfigSchema],
     builtin_plugin_roots: Sequence[Path] | None = None,
     credentials: PlatformCredentialFactory | None = None,
+    workspace_assets: WorkspaceAssetsCache | None = None,
 ) -> tuple[Mapping[str, SkillInfo], list[RustPluginContextDefinition]]:
     """Plugin skills only: listing must not connect MCP servers or seed libraries."""
     roots = (
@@ -273,7 +290,12 @@ async def resolve_plugin_skills(
         else list(builtin_plugin_roots)
     )
     resolution = await asyncio.to_thread(
-        _resolve_installed, harness_files, config_orchestrator, roots, credentials
+        _resolve_installed,
+        harness_files,
+        config_orchestrator,
+        roots,
+        credentials,
+        workspace_assets,
     )
     return resolution.skills, _plugin_contexts(resolution, knowledge={}, agents={})
 
@@ -320,6 +342,24 @@ async def _materialize(
     return await materializer.materialize(resolution)
 
 
+def _requested_definitions_from_resolution(
+    resolution: ResolvedPluginSet,
+) -> list[ResolvedPluginDefinition]:
+    from mistralai_vibe_local_harness.session_protocol import ResolvedPluginDefinition
+
+    return [
+        ResolvedPluginDefinition(
+            name=plugin.name,
+            namespace=plugin.namespace,
+            version=plugin.version,
+            source_format=plugin.source_format.value,
+            manifest_digest=plugin.manifest_digest,
+            content_digest=plugin.content_digest,
+        )
+        for plugin in sorted(resolution.plugins, key=lambda item: item.name)
+    ]
+
+
 def requested_plugin_definitions(
     plugins: SessionPlugins,
 ) -> list[ResolvedPluginDefinition]:
@@ -333,21 +373,7 @@ def requested_plugin_definitions(
     Only plugins that survived resolution are named. Pinning a dropped one would
     record a package the session never had.
     """
-    from mistralai_vibe_local_harness.session_protocol import ResolvedPluginDefinition
-
-    return [
-        ResolvedPluginDefinition(
-            name=plugin.name,
-            namespace=plugin.namespace,
-            version=plugin.version,
-            source_format=plugin.source_format.value,
-            manifest_digest=plugin.manifest_digest,
-            content_digest=plugin.content_digest,
-        )
-        for plugin in sorted(
-            plugins.materialized.resolution.plugins, key=lambda item: item.name
-        )
-    ]
+    return _requested_definitions_from_resolution(plugins.materialized.resolution)
 
 
 # Next to a session's staged files: the name of the account folder its library
@@ -397,6 +423,58 @@ class PluginReloadUnavailableError(Exception):
     """This Runtime has no way to go looking for plugins a second time."""
 
 
+def plugin_scan_inputs(
+    harness_files: HarnessFilesManager, *, config_inputs: Hashable | None = None
+) -> Hashable:
+    from vibe.app_server._session_config_cache import session_config_inputs
+    from vibe.core.plugins._compatibility import PLUGIN_MANIFEST_REL_PATHS
+    from vibe.core.plugins.remote import remote_plugins_state_path
+    from vibe.utils.io import file_signature
+
+    def _dir_sig(path: Path) -> tuple[object, ...] | None:
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        return (
+            st.st_dev,
+            st.st_ino,
+            st.st_mode,
+            st.st_nlink,
+            st.st_mtime_ns,
+            st.st_size,
+        )
+
+    def _plugins_root_sig(root: Path) -> tuple[object, ...] | None:
+        root_sig = _dir_sig(root)
+        if root_sig is None:
+            return None
+        children: list[tuple[str, tuple[object, ...] | None, tuple[object, ...]]] = []
+        try:
+            with os.scandir(root) as entries:
+                for entry in entries:
+                    if not entry.is_dir():
+                        continue
+                    child = Path(entry.path)
+                    manifests = tuple(
+                        file_signature(child / rel) for rel in PLUGIN_MANIFEST_REL_PATHS
+                    )
+                    children.append((entry.name, _dir_sig(child), manifests))
+        except OSError:
+            return (root_sig, None)
+        children.sort(key=lambda item: item[0])
+        return (root_sig, tuple(children))
+
+    return (
+        session_config_inputs(harness_files)
+        if config_inputs is None
+        else config_inputs,
+        tuple(_plugins_root_sig(path) for path in harness_files.project_plugins_dirs),
+        tuple(_plugins_root_sig(path) for path in harness_files.user_plugins_dirs),
+        file_signature(remote_plugins_state_path()),
+    )
+
+
 class UnifiedPluginProvider:
     """Vibe's implementation of the Session Runtime's plugin port.
 
@@ -434,14 +512,24 @@ class UnifiedPluginProvider:
         client_tools_in_core: bool = True,
         credentials: PlatformCredentialFactory | None = None,
         supported_parts: frozenset[UnsupportedPart] = frozenset(),
+        installed_definitions: Sequence[ResolvedPluginDefinition] | None = None,
+        scanned_config_inputs: object = None,
+        workspace_assets: WorkspaceAssetsCache | None = None,
     ) -> None:
         self._plugins_root = _plugins_root(storage_root)
         # Kept so ``plugin/reload`` reads the library plugins of the same account.
         self._credentials = credentials
+        self._workspace_assets = workspace_assets
         self._workdir = workdir
         self._installed_roots = dict(installed_roots)
         self._plugin_scopes = dict(installed_scopes or {})
+        self._installed_definitions: tuple[ResolvedPluginDefinition, ...] | None = (
+            None if installed_definitions is None else tuple(installed_definitions)
+        )
         self._config_orchestrator = config_orchestrator
+        self._scanned_config_inputs: object = (
+            None if installed_definitions is None else scanned_config_inputs
+        )
         self._plugin_mcp = plugin_mcp
         self._connector_registry = connector_registry
         self._harness_files = harness_files
@@ -529,6 +617,17 @@ class UnifiedPluginProvider:
         """
         return dict(self._installed_roots)
 
+    async def current_installed_definitions(self) -> list[ResolvedPluginDefinition]:
+        if (
+            self._installed_definitions is not None
+            and self._harness_files is not None
+            and self._scanned_config_inputs is not None
+            and await asyncio.to_thread(plugin_scan_inputs, self._harness_files)
+            == self._scanned_config_inputs
+        ):
+            return list(self._installed_definitions)
+        return await self.rescan()
+
     async def rescan(self) -> list[ResolvedPluginDefinition]:
         """Re-read the installed roots and report the pin they would produce now.
 
@@ -548,22 +647,35 @@ class UnifiedPluginProvider:
                 "this Runtime cannot rescan for plugins: no discovery roots were "
                 "configured"
             )
+        # Capture discovery inputs before reading/resolving so a concurrent edit
+        # forces the next check to rescan instead of stamping the new stat onto
+        # an older resolution.
+        scanned_inputs = await asyncio.to_thread(
+            plugin_scan_inputs, self._harness_files
+        )
         # The switches the Plugins page saved from another process, read without
         # re-merging the session's own config.
-        plugins = await resolve_session_plugins(
+        current_orchestrator = await _with_current_files(self._config_orchestrator)
+        resolution = await asyncio.to_thread(
+            _resolve_installed,
             self._harness_files,
-            config_orchestrator=await _with_current_files(self._config_orchestrator),
-            plugin_mcp=self._plugin_mcp,
-            connector_registry=self._connector_registry,
-            builtin_plugin_roots=self._builtin_plugin_roots,
-            credentials=self._credentials,
+            current_orchestrator,
+            packaged_builtin_plugin_roots()
+            if self._builtin_plugin_roots is None
+            else list(self._builtin_plugin_roots),
+            self._credentials,
+            self._workspace_assets,
         )
         self._installed_roots = {
-            plugin.name: plugin.root
-            for plugin in plugins.materialized.resolution.plugins
+            plugin.name: plugin.root for plugin in resolution.plugins
         }
-        self._plugin_scopes = installed_plugin_scopes(plugins)
-        return requested_plugin_definitions(plugins)
+        self._plugin_scopes = {
+            plugin.name: plugin.scope for plugin in resolution.plugins
+        }
+        definitions = _requested_definitions_from_resolution(resolution)
+        self._installed_definitions = tuple(definitions)
+        self._scanned_config_inputs = scanned_inputs
+        return definitions
 
     async def pin(
         self, requested: Sequence[ResolvedPluginDefinition], *, session_id: str
@@ -909,6 +1021,7 @@ class UnifiedPluginProvider:
             remote_data_root=self._library_data_root(session_id, pinned),
             config_orchestrator=self._config_orchestrator,
             apply_switches=False,
+            asset_cache=self._workspace_assets,
         ).resolve()
         for plugin in resolution.plugins:
             # ${PLUGIN_DATA} is handed out as writable, so it has to exist first.

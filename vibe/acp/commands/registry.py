@@ -12,8 +12,6 @@ class AcpCommandKind(StrEnum):
     MCP = auto()
     PROXY_SETUP = auto()
     RETRY = auto()
-    LEANSTALL = auto()
-    UNLEANSTALL = auto()
     DATA_RETENTION = auto()
     USAGE = auto()
 
@@ -91,16 +89,6 @@ def _build_commands() -> dict[str, AcpCommand]:
             ),
             kind=AcpCommandKind.RETRY,
             input_hint="Optional additional instructions for the retry",
-        ),
-        "leanstall": AcpCommand(
-            name="leanstall",
-            description="Install the Lean 4 agent (leanstral)",
-            kind=AcpCommandKind.LEANSTALL,
-        ),
-        "unleanstall": AcpCommand(
-            name="unleanstall",
-            description="Uninstall the Lean 4 agent",
-            kind=AcpCommandKind.UNLEANSTALL,
         ),
         "data-retention": AcpCommand(
             name="data-retention",

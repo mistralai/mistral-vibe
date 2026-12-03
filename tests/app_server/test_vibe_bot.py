@@ -13,6 +13,7 @@ from typing import Any, cast
 import httpx2
 import pytest
 
+from tests.stubs.fake_platform_credentials import FakePlatformCredentials
 from vibe.app_server._connection_protocol import ClientCapabilities
 from vibe.app_server._host import HostRequestHandler
 from vibe.app_server._open_sessions import OpenSessions
@@ -57,7 +58,6 @@ from vibe.app_server.server import (
 )
 from vibe.app_server.transport import memory_transport_pair
 from vibe.core.config.harness_files import HarnessFilesManager
-from vibe.core.platform_auth import ApiKeyPlatformCredentialProvider
 from vibe.core.types import OwedReply, ReplyOutcome
 
 ORCH = "01a1e9c9-97cb-734e-944f-fdbc80cb80d2"
@@ -98,6 +98,7 @@ class _FakeSessionApi:
     def __init__(self, callbacks: list[dict[str, Any]]) -> None:
         self.callbacks = callbacks
         self.answers: list[dict[str, Any]] = []
+        self.answer_received = asyncio.Event()
         self.reads = 0
         self.stream_opens = 0
         self.ended = False
@@ -116,6 +117,7 @@ class _FakeSessionApi:
             self.callbacks = [
                 c for c in self.callbacks if c["callback"]["id"] != result["callbackId"]
             ]
+            self.answer_received.set()
             return httpx2.Response(200, json={})
         return httpx2.Response(404)
 
@@ -262,7 +264,8 @@ def _controller(
     session_states: dict[str, tuple[str | None, list[PublicCallbackEntry]]]
     | None = None,
 ) -> VibeBotController:
-    credentials = ApiKeyPlatformCredentialProvider.from_api_key("test-key")
+    # The mocked API does not need the production provider's worker thread.
+    credentials = FakePlatformCredentials()
 
     async def origin() -> str:
         return api_origin
@@ -2363,7 +2366,7 @@ async def test_a_call_of_a_retired_local_session_tool_is_answered_with_what_repl
     controller = _controller(api, client, sessions)
     try:
         await _follow(controller)
-        await _until(lambda: bool(api.answers))
+        await api.answer_received.wait()
 
         [answer] = api.answers
         assert answer["callbackId"] == "cb-old"
@@ -2613,6 +2616,7 @@ def _app_server(host: object, process_services: ProcessServices) -> AppServer:
             worktrees=process_services.worktrees,
             experiments=process_services.experiments,
             model_catalog=process_services.model_catalog,
+            session_configs=process_services.session_configs,
         ),
         oidc_tenants=process_services.oidc_tenants,
         platform_credential_lenders=process_services.platform_credential_lenders,

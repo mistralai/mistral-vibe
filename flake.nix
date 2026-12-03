@@ -258,6 +258,13 @@
             cargoVendorDir = craneLib.vendorCargoDeps {
               cargoLock = ./vibe/cli-rust/Cargo.lock;
             };
+            # The dependency-only build stubs out every crate in `src`, including
+            # the crossterm that [patch.crates-io] points at vendor/crossterm.
+            # Restore its real sources so the crates built on it compile.
+            extraDummyScript = ''
+              rm -rf $out/cli-rust/vendor/crossterm
+              cp -r ${./vibe/cli-rust/vendor/crossterm} $out/cli-rust/vendor/crossterm
+            '';
             # The default `voice` feature compiles the vendored miniaudio, which
             # loads ALSA at runtime on Linux. The darwin stdenv SDK resolves the
             # CoreAudio frameworks on its own.

@@ -1,8 +1,8 @@
 """The ``RuntimeSessionPort`` of a target runtime Session.
 
 Turns, approvals, reads and events use the Session API path. This class serves
-the rest: identity, active Turn, context between Turns, empty answers for MCP,
-connectors, plugins and pins, and refusals for everything else. There is no
+the rest: identity, active Turn, context between Turns, pins, empty answers for
+MCP, connectors and plugins, and refusals for everything else. There is no
 prompt queue: a prompt is started if the Session is idle and refused otherwise.
 """
 
@@ -49,17 +49,18 @@ from mistralai_vibe_local_harness.session_protocol import (
 )
 from mistralai_vibe_local_harness.vibe import (
     ConnectorRouteSnapshot,
+    HarnessConfigurationRejectedError,
     HarnessSessionError,
     HarnessTurnConflictError,
     MCPRouteSnapshot,
     SessionWorkspace,
 )
-from mistralai_vibe_local_harness.vibe._storage import PluginLockV1
+from mistralai_vibe_local_harness.vibe._storage import PluginLockV1, SessionPin
 from vibe.app_server._runtime_host_port import LocalOnlyOperation, target_unsupported
 from vibe.app_server._session_api_commands import api_blocks
 from vibe.app_server._session_api_session import ApiSessionState
 from vibe.app_server._session_commands import CommandResult
-from vibe.app_server._target_session_errors import process_refusals
+from vibe.app_server._target_session_errors import process_refusals, session_refusals
 from vibe.app_server.protocol import ContextInjectParams, ProtocolErrorCode
 from vibe.observability.logging import logger
 
@@ -85,9 +86,13 @@ if TYPE_CHECKING:
         MCPReadAdmit,
         MCPToolDescriptor,
     )
-    from mistralai_vibe_local_harness.vibe._storage import SessionPin
     from vibe.app_server._target_observations import TargetObservationQueue
+    from vibe.app_server._target_session_pins import TargetSessionPins
     from vibe.app_server._target_session_transport import TargetSessionApiTransport
+    from vibe.app_server._unified_harness_backend_adapter import (
+        UnifiedRuntimeDerivation,
+        UnifiedSessionContext,
+    )
 
 _MOVING: LocalOnlyOperation = "Moving a Session to another folder"
 _EMPTY_QUEUE = TurnQueue(items=[], paused=False, max_items=TURN_QUEUE_MAX_ITEMS)
@@ -133,17 +138,27 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         started_by_session_id: str | None,
         ended_left_turn: bool,
         on_shutdown: Callable[[], None],
-        derived: LocalRuntimeAdapterConfig,
+        derived: SessionConfig,
+        provider: str | None,
         observations: TargetObservationQueue,
+        pins: TargetSessionPins,
     ) -> None:
         self._transport = transport
         self._observations = observations
+        self._pins = pins
         self._derived = derived
+        self._context: UnifiedSessionContext | None = None
+        self.provider = provider
+        """The provider the Session runs on; ``None`` until it starts."""
+        self.check_by_writing: Callable[[SessionConfig], Awaitable[None]] | None = None
+        """Writes a configuration's model, which the target refuses when the
+        context does not fit it; set by the store once its commands exist."""
         self._on_shutdown = on_shutdown
         self._workspace = SessionWorkspace(cwd=Path(cwd))
         self._ephemeral = ephemeral
         self._started_by_session_id = started_by_session_id
         self._ended_left_turn = ended_left_turn
+        self._shutdown_done = False
 
     # Reads and Turn state
 
@@ -193,6 +208,13 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
     @property
     def has_active_work(self) -> bool:
         return self.active_turn_id is not None
+
+    @property
+    def has_subagent_turn_work(self) -> bool:
+        """Whether a subagent the app server follows runs a Turn: the tree
+        still works while the root waits, so it is not released.
+        """
+        return self._transport.subagent_turns_run
 
     async def read(self, params: SessionReadParams) -> SessionReadResult:
         """The Session as the local runtime would report it."""
@@ -254,13 +276,19 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
     def configure_waiting_turn_steer(self, steered: Callable[[], None]) -> None:
         return None
 
-    async def start_turn(self, params: object) -> Never:
+    async def start_turn(
+        self, params: object, *, content_meta: JsonObject | None = None
+    ) -> Never:
         target_unsupported("A Turn with Vibe display content")
 
-    async def start_scheduled_turn(self, params: object, loop_id: str) -> Never:
+    async def start_scheduled_turn(
+        self, params: object, loop_id: str, *, content_meta: JsonObject | None = None
+    ) -> Never:
         target_unsupported("Scheduled prompts")
 
-    async def steer_turn(self, params: object) -> Never:
+    async def steer_turn(
+        self, params: object, *, content_meta: JsonObject | None = None
+    ) -> Never:
         target_unsupported("Steering with Vibe display content")
 
     async def interrupt_turn(self, params: object) -> Never:
@@ -273,7 +301,13 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         target_unsupported("Compaction outside the Session API")
 
     async def shutdown(self) -> None:
-        self._on_shutdown()
+        if self._shutdown_done:
+            return
+        self._shutdown_done = True
+        try:
+            await self._transport.close()
+        finally:
+            self._on_shutdown()
 
     # Background processes
 
@@ -356,15 +390,16 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
             message.append(TextContentBlock(text=block.text))
         entry_id = entry.entry_id or str(uuid4())
         try:
-            await self._transport.start_queued_turn(
-                ApiTurnStartParams(
-                    idempotency_key=params.idempotency_key,
-                    session_id=self.session_id,
-                    message_entry_id=entry_id,
-                    message=message,
-                ),
-                entry_id=entry_id,
-            )
+            with session_refusals(self.session_id):
+                await self._transport.start_queued_turn(
+                    ApiTurnStartParams(
+                        idempotency_key=params.idempotency_key,
+                        session_id=self.session_id,
+                        message_entry_id=entry_id,
+                        message=message,
+                    ),
+                    entry_id=entry_id,
+                )
         except SessionTurnActiveError as exc:
             target_unsupported(
                 "Queueing a prompt while a Turn runs",
@@ -416,6 +451,42 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
     def next_workspace(self) -> SessionWorkspace:
         return self._workspace
 
+    @property
+    def started(self) -> bool:
+        """Whether the Session exists in the runtime; it starts at its first command."""
+        return self._transport.started
+
+    @property
+    def context(self) -> UnifiedSessionContext:
+        """The context of its folder, whose configuration it starts with; the
+        store sets it when it opens the Session, and a move replaces it.
+        """
+        if self._context is None:
+            raise RuntimeError(
+                f"No context was set for target Session {self.session_id!r}"
+            )
+        return self._context
+
+    @context.setter
+    def context(self, context: UnifiedSessionContext) -> None:
+        self._context = context
+
+    def moved_to(
+        self,
+        cwd: str,
+        context: UnifiedSessionContext,
+        derivation: UnifiedRuntimeDerivation,
+    ) -> None:
+        """Record a move to ``cwd``, with the ``context`` and ``derivation`` built there.
+
+        A started Session moved in the runtime first; one not started yet starts
+        where it opened, from them, and moves here at its first message
+        (``TargetSessionStore._start``).
+        """
+        self._workspace = SessionWorkspace(cwd=Path(cwd))
+        self._context = context
+        self._derived = derivation.session_config
+
     def move_workspace(
         self,
         workspace: SessionWorkspace,
@@ -439,10 +510,30 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         return ()
 
     def pin(self, pin: SessionPin) -> str | None:
-        return None
+        return self._pins.get(pin)
 
     async def persist_pin(self, pin: SessionPin, value: str) -> bool:
-        return False
+        return await self._pins.persist(pin, value)
+
+    async def save_pins(self, started_on: SessionConfig) -> None:
+        """Save the pins picked before the Session started, and each later one.
+
+        The model pin names the model it started on, whatever started it: a
+        Turn, a ``!`` command or added context.
+        """
+        await self.pin_model(started_on)
+        await self._pins.save_started()
+
+    async def pin_model(self, config: SessionConfig) -> None:
+        """Pin the model ``config`` runs, which the Session runs from now on.
+
+        A started target Session keeps the model it runs across a reopen, so a
+        reopen derives that model, not the current default, which the next
+        model write would otherwise send to it.
+        """
+        alias = config.local.active_model_alias
+        if alias is not None:
+            await self._pins.persist(SessionPin.ACTIVE_MODEL, alias)
 
     async def promote(self) -> Never:
         target_unsupported("Saving a Session from the server")
@@ -540,7 +631,8 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
     async def read_plugin_lock(self) -> PluginLockV1:
         return PluginLockV1(plugins=[])
 
-    # Config and instructions: the Session keeps the Agent it started with.
+    # Config and instructions: the Session keeps the Agent it started with, but
+    # for its model, which ``SessionApiCommands`` writes.
 
     @property
     def core_config(self) -> RustHarnessConfig | None:
@@ -551,8 +643,8 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         return None
 
     @property
-    def derived(self) -> LocalRuntimeAdapterConfig:
-        """The settings Vibe derived last, such as the model's output bounds.
+    def derived(self) -> SessionConfig:
+        """The settings Vibe derived last, such as the model's window and output bounds.
 
         The Agent is built from them when the Session starts, at its first
         command, so a model picked before it brings its own bounds.
@@ -562,13 +654,52 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
     async def apply_config(
         self, config: SessionConfig, *, allow_reserved_turn: bool = False
     ) -> None:
-        self._derived = config.local
+        """Adopt ``config``, whose model settings the target accepted once started.
+
+        Its model is pinned only when the target took it: one of another
+        provider writes nothing, and on a Session saved without its provider
+        record, which keeps the model it runs, a reopen reads that model from
+        the target instead (``TargetRuntimeHost.session_pins``).
+        """
+        self._derived = config
+        provider = self.provider
+        if self._transport.started and provider == config.local.provider:
+            await self.pin_model(config)
 
     def apply_adapter_config(self, adapter_config: LocalRuntimeAdapterConfig) -> None:
         return None
 
     async def check_config_fits(self, config: SessionConfig) -> None:
-        return None
+        """Refuse a model of another provider once the Session starts, and a
+        model the conversation does not fit once it has started.
+
+        The Session keeps the provider, and so the credential, it started with.
+        The fit is checked by writing the model (``check_by_writing``): the
+        target refuses one the context cannot move to, and leaves the Session
+        as it was, so the pick is refused before it is saved, as Core refuses it
+        on a local Session. During a Turn nothing is written: the pick waits
+        for the Turn to end, where a refusal is reported.
+        """
+        provider = self.provider
+        if provider is not None and config.local.provider != provider:
+            raise model_change_refusal(provider, config.local.provider)
+        write = self.check_by_writing
+        if write is None or not self._transport.started:
+            return
+        try:
+            await write(config)
+        except HarnessConfigurationRejectedError:
+            raise
+        except HarnessTurnConflictError:
+            # The pick waits for the Turn to end, where a refusal is reported.
+            return
+        except HarnessSessionError:
+            # Only a refusal refuses the change; the apply meets anything else.
+            logger.warning(
+                "Could not check a configuration on target Session %s",
+                self.session_id,
+                exc_info=True,
+            )
 
     async def reconfigure_subagents(
         self, adapter_config: LocalRuntimeAdapterConfig
@@ -585,7 +716,9 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
 
     # Context, notices and host effects
 
-    async def inject_context(self, params: object) -> CommandResult[JsonObject]:
+    async def inject_context(
+        self, params: object, *, content_meta: JsonObject | None = None
+    ) -> CommandResult[JsonObject]:
         """Give the model context it reads at the next Turn's start; start no Turn.
 
         It is a context-only ``turn/steer`` of no running Turn, which the
@@ -593,6 +726,8 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         history records nothing. While a Turn runs it is refused, as on the
         local runtime.
         """
+        if content_meta is not None:
+            target_unsupported("Adding context with content meta")
         if not isinstance(params, ContextInjectParams):
             raise TypeError(
                 f"Expected ContextInjectParams, got {type(params).__name__}"
@@ -750,4 +885,23 @@ async def _next_chunk(
         return None
 
 
-__all__ = ["TargetRuntimeSession"]
+def model_change_refusal(
+    provider: str | None, picked: str
+) -> HarnessConfigurationRejectedError:
+    """Why a started Session cannot take a model of provider ``picked``.
+
+    ``provider`` is the one it started on; None for a Session saved without
+    its provider record, which keeps the model it runs.
+    """
+    if provider is None:
+        return HarnessConfigurationRejectedError(
+            "This Session was saved without the provider it runs on, so its"
+            " model cannot change: start a new Session to use another model"
+        )
+    return HarnessConfigurationRejectedError(
+        f"This Session runs on provider '{provider}' and cannot switch to a model"
+        f" of provider '{picked}': start a new Session to use it"
+    )
+
+
+__all__ = ["TargetRuntimeSession", "model_change_refusal"]

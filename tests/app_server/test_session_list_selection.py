@@ -13,6 +13,7 @@ from vibe.app_server._session_projection import (
     claimed_project_stamps,
     encode_listed_cursor,
     listed_cursor_index,
+    paginate_listed_sessions,
     select_listed_sessions,
     sessions_using_folders,
 )
@@ -40,8 +41,11 @@ def _session(
     created_at: int = 1,
     bumped_at: int | None = None,
     pinned_at: int | None = None,
+    archived_at: int | None = None,
     is_unseen: bool = False,
     project: PublicSessionProject | None = None,
+    started_by_session_id: str | None = None,
+    cwd: str | None = "/work",
 ) -> PublicSession:
     return PublicSession(
         id=session_id,
@@ -50,8 +54,11 @@ def _session(
         updated_at=updated_at,
         bumped_at=bumped_at,
         pinned_at=pinned_at,
+        archived_at=archived_at,
         is_unseen=is_unseen,
         project=project,
+        started_by_session_id=started_by_session_id,
+        cwd=cwd,
     )
 
 
@@ -153,10 +160,7 @@ def test_pinned_unseen_and_excluded_ids_narrow_the_listing() -> None:
 
 
 def test_has_cwd_keeps_the_sessions_that_run_in_a_folder() -> None:
-    merged = [
-        _session("in-a-folder").model_copy(update={"cwd": "/work"}),
-        _session("folderless"),
-    ]
+    merged = [_session("in-a-folder", cwd="/work"), _session("folderless", cwd=None)]
 
     selected = select_listed_sessions(merged, SessionListParams(has_cwd=True))
 
@@ -191,7 +195,7 @@ def test_using_folders_keeps_the_sessions_in_or_under_them_as_resolved(
         _session("in-a-sibling").model_copy(
             update={"cwd": str(tmp_path / "worktree-sibling")}
         ),
-        _session("folderless"),
+        _session("folderless", cwd=None),
     ]
 
     selected = sessions_using_folders(sessions, [str(alias)])
@@ -346,3 +350,582 @@ def test_a_cursor_of_another_order_or_unreadable_is_refused(
 
     assert refused.value.code is ProtocolErrorCode.INVALID_PARAMS
     assert refused.value.data == {"reason": reason}
+
+
+def test_include_started_sessions_reads_from_the_wire_and_stays_off_it_unset() -> None:
+    params = SessionListParams.model_validate(
+        {"includeStartedSessions": True}, by_alias=True
+    )
+
+    assert params.include_started_sessions is True
+    assert "includeStartedSessions" not in SessionListParams().model_dump()
+
+
+def test_grouped_paging_returns_parent_with_all_older_children_and_pages_cleanly() -> (
+    None
+):
+    parent = _session("parent", bumped_at=100, project=LOCAL)
+    children = [
+        _session(
+            f"child-{index}",
+            bumped_at=index,
+            project=LOCAL,
+            started_by_session_id="parent",
+        )
+        for index in range(1, 6)
+    ]
+    unrelated = [
+        _session(f"other-{index:02d}", bumped_at=20 + index, project=LOCAL)
+        for index in range(1, 26)
+    ]
+    merged = [parent, *unrelated, *children]
+
+    page1 = paginate_listed_sessions(
+        merged,
+        SessionListParams(
+            projects=[LOCAL], order="bumped", limit=20, include_started_sessions=True
+        ),
+    )
+
+    page1_ids = _ids(page1.items)
+    assert page1_ids[:6] == [
+        "parent",
+        "child-5",
+        "child-4",
+        "child-3",
+        "child-2",
+        "child-1",
+    ]
+    assert len(page1_ids) == 25
+    assert page1.next_cursor is not None
+    assert page1.total == 31
+
+    page2 = paginate_listed_sessions(
+        merged,
+        SessionListParams(
+            projects=[LOCAL],
+            order="bumped",
+            limit=20,
+            cursor=page1.next_cursor,
+            include_started_sessions=True,
+        ),
+    )
+
+    page2_ids = _ids(page2.items)
+    assert page2_ids == [f"other-{index:02d}" for index in range(6, 0, -1)]
+    assert page2.next_cursor is None
+    assert set(page1_ids).isdisjoint(page2_ids)
+    assert len(page1_ids) + len(page2_ids) == len(merged)
+
+
+def test_grouped_paging_ranks_group_by_newest_descendant_and_keeps_siblings() -> None:
+    parent = _session("parent", bumped_at=2, project=LOCAL)
+    recent_child = _session(
+        "child-recent", bumped_at=100, project=LOCAL, started_by_session_id="parent"
+    )
+    old_child = _session(
+        "child-old", bumped_at=1, project=LOCAL, started_by_session_id="parent"
+    )
+    grandchild = _session(
+        "grandchild", bumped_at=0, project=LOCAL, started_by_session_id="child-old"
+    )
+    unrelated = [
+        _session(f"other-{index:02d}", bumped_at=10 + index, project=LOCAL)
+        for index in range(1, 26)
+    ]
+    merged = [recent_child, *unrelated, parent, old_child, grandchild]
+
+    page1 = paginate_listed_sessions(
+        merged,
+        SessionListParams(
+            projects=[LOCAL], order="bumped", limit=20, include_started_sessions=True
+        ),
+    )
+
+    assert _ids(page1.items)[:4] == [
+        "parent",
+        "child-recent",
+        "child-old",
+        "grandchild",
+    ]
+    assert page1.next_cursor is not None
+
+
+def test_grouped_cursor_uses_group_sort_key_not_oldest_child_key() -> None:
+    merged = [
+        _session("p1", bumped_at=100, project=LOCAL),
+        _session("c1", bumped_at=1, project=LOCAL, started_by_session_id="p1"),
+        _session("p2", bumped_at=50, project=LOCAL),
+        _session("c2", bumped_at=2, project=LOCAL, started_by_session_id="p2"),
+        _session("p3", bumped_at=40, project=LOCAL),
+    ]
+    base = SessionListParams(
+        projects=[LOCAL], order="bumped", limit=1, include_started_sessions=True
+    )
+
+    first = paginate_listed_sessions(merged, base)
+    second = paginate_listed_sessions(
+        merged, base.model_copy(update={"cursor": first.next_cursor})
+    )
+    third = paginate_listed_sessions(
+        merged, base.model_copy(update={"cursor": second.next_cursor})
+    )
+
+    assert _ids(first.items) == ["p1", "c1"]
+    assert _ids(second.items) == ["p2", "c2"]
+    assert _ids(third.items) == ["p3"]
+    assert third.next_cursor is None
+
+
+def test_grouped_and_flat_cursors_refuse_each_other() -> None:
+    merged = [
+        _session("s2", bumped_at=2, project=LOCAL),
+        _session("s1", bumped_at=1, project=LOCAL),
+    ]
+    grouped = paginate_listed_sessions(
+        merged,
+        SessionListParams(order="bumped", limit=1, include_started_sessions=True),
+    )
+    flat_cursor = encode_listed_cursor(merged[0], SessionListParams(order="bumped"))
+
+    with pytest.raises(SessionBackendError) as flat_refused:
+        paginate_listed_sessions(
+            merged,
+            SessionListParams(
+                order="bumped",
+                limit=1,
+                cursor=grouped.next_cursor,
+                include_started_sessions=False,
+            ),
+        )
+    with pytest.raises(SessionBackendError) as grouped_refused:
+        paginate_listed_sessions(
+            merged,
+            SessionListParams(
+                order="bumped",
+                limit=1,
+                cursor=flat_cursor,
+                include_started_sessions=True,
+            ),
+        )
+
+    assert flat_refused.value.data == {"reason": "cursor_mismatch"}
+    assert grouped_refused.value.data == {"reason": "cursor_mismatch"}
+
+
+def test_grouped_paging_keeps_orphaned_children_as_top_level_roots() -> None:
+    merged = [
+        _session(
+            "child-of-deleted",
+            bumped_at=30,
+            project=LOCAL,
+            started_by_session_id="missing-parent",
+        ),
+        _session(
+            "child-of-archived",
+            bumped_at=20,
+            project=LOCAL,
+            started_by_session_id="archived-parent",
+        ),
+        _session(
+            "grandchild-of-archived",
+            bumped_at=1,
+            project=LOCAL,
+            started_by_session_id="child-of-archived",
+        ),
+        _session("archived-parent", bumped_at=99, archived_at=50, project=LOCAL),
+        _session("other-project-parent", bumped_at=80, project=OTHER),
+        _session(
+            "child-of-other-project",
+            bumped_at=10,
+            project=LOCAL,
+            started_by_session_id="other-project-parent",
+        ),
+    ]
+
+    page = paginate_listed_sessions(
+        [s for s in merged if s.archived_at is None],
+        SessionListParams(
+            projects=[LOCAL], order="bumped", limit=10, include_started_sessions=True
+        ),
+    )
+
+    assert _ids(page.items) == [
+        "child-of-deleted",
+        "child-of-archived",
+        "grandchild-of-archived",
+        "child-of-other-project",
+    ]
+
+
+def test_grouped_paging_handles_pinned_parent_and_pinned_child_trees() -> None:
+    merged = [
+        _session("pinned-parent", bumped_at=10, pinned_at=200, project=LOCAL),
+        _session(
+            "pinned-parent-child-old",
+            bumped_at=1,
+            project=LOCAL,
+            started_by_session_id="pinned-parent",
+        ),
+        _session(
+            "pinned-parent-child-other-project",
+            bumped_at=2,
+            project=OTHER,
+            started_by_session_id="pinned-parent",
+        ),
+        _session(
+            "pinned-child-of-pinned-parent",
+            bumped_at=3,
+            pinned_at=150,
+            project=LOCAL,
+            started_by_session_id="pinned-parent",
+        ),
+        _session(
+            "grandchild-of-pinned-child",
+            bumped_at=1,
+            project=LOCAL,
+            started_by_session_id="pinned-child-of-pinned-parent",
+        ),
+        _session("unpinned-parent", bumped_at=50, project=LOCAL),
+        _session(
+            "unpinned-sibling",
+            bumped_at=1,
+            project=LOCAL,
+            started_by_session_id="unpinned-parent",
+        ),
+        _session(
+            "pinned-child-of-unpinned",
+            bumped_at=4,
+            pinned_at=100,
+            project=LOCAL,
+            started_by_session_id="unpinned-parent",
+        ),
+        _session(
+            "grandchild-of-pinned-child-2",
+            bumped_at=1,
+            project=LOCAL,
+            started_by_session_id="pinned-child-of-unpinned",
+        ),
+        *[
+            _session(f"other-{index:02d}", bumped_at=20 + index, project=LOCAL)
+            for index in range(1, 26)
+        ],
+    ]
+
+    pinned_page1 = paginate_listed_sessions(
+        merged,
+        SessionListParams(
+            pinned=True,
+            order="pinned",
+            has_cwd=True,
+            limit=2,
+            include_started_sessions=True,
+        ),
+    )
+    pinned_page2 = paginate_listed_sessions(
+        merged,
+        SessionListParams(
+            pinned=True,
+            order="pinned",
+            has_cwd=True,
+            limit=2,
+            cursor=pinned_page1.next_cursor,
+            include_started_sessions=True,
+        ),
+    )
+
+    assert _ids(pinned_page1.items) == [
+        "pinned-parent",
+        "pinned-parent-child-other-project",
+        "pinned-parent-child-old",
+        "pinned-child-of-pinned-parent",
+        "grandchild-of-pinned-child",
+    ]
+    assert _ids(pinned_page2.items) == [
+        "pinned-child-of-unpinned",
+        "grandchild-of-pinned-child-2",
+    ]
+    assert pinned_page2.next_cursor is None
+
+    unpinned_page1 = paginate_listed_sessions(
+        merged,
+        SessionListParams(
+            projects=[LOCAL],
+            pinned=False,
+            order="bumped",
+            has_cwd=True,
+            limit=20,
+            include_started_sessions=True,
+        ),
+    )
+
+    unpinned_ids = _ids(unpinned_page1.items)
+    assert unpinned_ids[:2] == ["unpinned-parent", "unpinned-sibling"]
+    assert "pinned-parent" not in unpinned_ids
+    assert "pinned-child-of-pinned-parent" not in unpinned_ids
+    assert "pinned-child-of-unpinned" not in unpinned_ids
+    assert len(unpinned_ids) == 21
+
+    unpinned_page2 = paginate_listed_sessions(
+        merged,
+        SessionListParams(
+            projects=[LOCAL],
+            pinned=False,
+            order="bumped",
+            has_cwd=True,
+            limit=20,
+            cursor=unpinned_page1.next_cursor,
+            include_started_sessions=True,
+        ),
+    )
+    all_unpinned = unpinned_ids + _ids(unpinned_page2.items)
+    assert "pinned-parent-child-old" in all_unpinned
+    assert "grandchild-of-pinned-child" in all_unpinned
+    assert "grandchild-of-pinned-child-2" in all_unpinned
+    assert unpinned_page2.next_cursor is None
+
+
+def test_grouped_paging_keeps_excluded_open_parent_children_on_page_1() -> None:
+    merged = [
+        _session("open-parent", bumped_at=100, project=LOCAL),
+        _session(
+            "closed-child",
+            bumped_at=1,
+            project=LOCAL,
+            started_by_session_id="open-parent",
+        ),
+        _session("open-standalone", bumped_at=95, project=LOCAL),
+        _session("p2", bumped_at=50, project=LOCAL),
+        _session("p3", bumped_at=40, project=LOCAL),
+    ]
+
+    page1 = paginate_listed_sessions(
+        merged,
+        SessionListParams(
+            projects=[LOCAL],
+            order="bumped",
+            limit=1,
+            exclude_session_ids=["open-parent", "open-standalone"],
+            include_started_sessions=True,
+        ),
+    )
+    page2 = paginate_listed_sessions(
+        merged,
+        SessionListParams(
+            projects=[LOCAL],
+            order="bumped",
+            limit=1,
+            cursor=page1.next_cursor,
+            exclude_session_ids=["open-parent", "open-standalone"],
+            include_started_sessions=True,
+        ),
+    )
+
+    assert _ids(page1.items) == ["closed-child"]
+    assert _ids(page2.items) == ["p2"]
+
+
+def test_grouped_paging_handles_started_by_cycles_without_looping() -> None:
+    merged = [
+        _session("a", bumped_at=20, project=LOCAL, started_by_session_id="b"),
+        _session("b", bumped_at=10, project=LOCAL, started_by_session_id="a"),
+    ]
+
+    page = paginate_listed_sessions(
+        merged,
+        SessionListParams(
+            projects=[LOCAL], order="bumped", limit=10, include_started_sessions=True
+        ),
+    )
+
+    assert _ids(page.items) == ["a", "b"]
+    assert page.next_cursor is None
+
+
+def test_grouped_paging_keeps_archived_pinned_root_standalone() -> None:
+    merged = [
+        _session(
+            "archived-pinned",
+            bumped_at=50,
+            pinned_at=100,
+            archived_at=90,
+            project=LOCAL,
+        ),
+        _session(
+            "live-child",
+            bumped_at=10,
+            project=LOCAL,
+            started_by_session_id="archived-pinned",
+        ),
+    ]
+
+    pinned = paginate_listed_sessions(
+        merged,
+        SessionListParams(
+            include_archived=True,
+            pinned=True,
+            order="pinned",
+            include_started_sessions=True,
+        ),
+    )
+    unpinned = paginate_listed_sessions(
+        merged,
+        SessionListParams(
+            include_archived=True,
+            pinned=False,
+            order="bumped",
+            include_started_sessions=True,
+        ),
+    )
+
+    assert _ids(pinned.items) == ["archived-pinned"]
+    assert _ids(unpinned.items) == ["live-child"]
+
+
+def test_grouped_paging_filters_unseen_roots_consistently_across_pinned_and_unpinned() -> (
+    None
+):
+    merged = [
+        _session("pinned-unseen", bumped_at=50, pinned_at=200, is_unseen=True),
+        _session(
+            "pinned-seen-child",
+            bumped_at=10,
+            is_unseen=False,
+            started_by_session_id="pinned-unseen",
+        ),
+        _session("unpinned-unseen", bumped_at=40, is_unseen=True),
+        _session(
+            "unpinned-seen-child",
+            bumped_at=5,
+            is_unseen=False,
+            started_by_session_id="unpinned-unseen",
+        ),
+        _session("unpinned-seen-root", bumped_at=30, is_unseen=False),
+    ]
+
+    pinned = paginate_listed_sessions(
+        merged,
+        SessionListParams(
+            pinned=True, unseen=True, order="pinned", include_started_sessions=True
+        ),
+    )
+    unpinned = paginate_listed_sessions(
+        merged,
+        SessionListParams(
+            pinned=False, unseen=True, order="bumped", include_started_sessions=True
+        ),
+    )
+
+    assert _ids(pinned.items) == ["pinned-unseen", "pinned-seen-child"]
+    assert _ids(unpinned.items) == ["unpinned-unseen", "unpinned-seen-child"]
+
+
+def test_grouped_paging_with_started_by_keeps_matching_subtrees() -> None:
+    merged = [
+        _session("parent", bumped_at=50, project=LOCAL),
+        _session("child", bumped_at=20, project=LOCAL, started_by_session_id="parent"),
+        _session(
+            "grandchild", bumped_at=5, project=LOCAL, started_by_session_id="child"
+        ),
+        _session("other", bumped_at=40, project=LOCAL),
+    ]
+
+    page = paginate_listed_sessions(
+        merged,
+        SessionListParams(
+            projects=[LOCAL],
+            started_by=["parent"],
+            order="bumped",
+            include_started_sessions=True,
+        ),
+    )
+
+    assert _ids(page.items) == ["child", "grandchild"]
+
+
+def test_grouped_paging_keeps_archived_child_of_pinned_parent_in_unpinned_list() -> (
+    None
+):
+    merged = [
+        _session("pinned-parent", bumped_at=50, pinned_at=200, project=LOCAL),
+        _session(
+            "archived-child",
+            bumped_at=10,
+            archived_at=30,
+            project=LOCAL,
+            started_by_session_id="pinned-parent",
+        ),
+        _session(
+            "live-child",
+            bumped_at=5,
+            project=LOCAL,
+            started_by_session_id="pinned-parent",
+        ),
+    ]
+
+    pinned = paginate_listed_sessions(
+        merged,
+        SessionListParams(
+            include_archived=True,
+            pinned=True,
+            order="pinned",
+            include_started_sessions=True,
+        ),
+    )
+    unpinned = paginate_listed_sessions(
+        merged,
+        SessionListParams(
+            projects=[LOCAL],
+            include_archived=True,
+            pinned=False,
+            order="bumped",
+            include_started_sessions=True,
+        ),
+    )
+
+    assert _ids(pinned.items) == ["pinned-parent", "live-child"]
+    assert _ids(unpinned.items) == ["archived-child", "live-child"]
+
+
+def test_grouped_paging_keeps_unpinned_children_of_pinned_parent_in_both_lists() -> (
+    None
+):
+    merged = [
+        _session("pinned-other-project", bumped_at=50, pinned_at=200, project=OTHER),
+        _session(
+            "child-in-local",
+            bumped_at=20,
+            project=LOCAL,
+            started_by_session_id="pinned-other-project",
+        ),
+        _session(
+            "grandchild-in-local",
+            bumped_at=1,
+            project=LOCAL,
+            started_by_session_id="child-in-local",
+        ),
+    ]
+
+    pinned = paginate_listed_sessions(
+        merged,
+        SessionListParams(
+            pinned=True, order="pinned", has_cwd=True, include_started_sessions=True
+        ),
+    )
+    unpinned_local = paginate_listed_sessions(
+        merged,
+        SessionListParams(
+            projects=[LOCAL],
+            pinned=False,
+            order="bumped",
+            has_cwd=True,
+            include_started_sessions=True,
+        ),
+    )
+
+    assert _ids(pinned.items) == [
+        "pinned-other-project",
+        "child-in-local",
+        "grandchild-in-local",
+    ]
+    assert _ids(unpinned_local.items) == ["child-in-local", "grandchild-in-local"]

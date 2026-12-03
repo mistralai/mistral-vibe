@@ -11,7 +11,7 @@ pub struct EntryGeometry {
 #[derive(Default)]
 struct EntryHeights {
     rev: u64,
-    by_width: [Option<EntryGeometry>; 2],
+    geometry: Option<EntryGeometry>,
 }
 
 pub struct LayoutEntry {
@@ -73,12 +73,12 @@ impl QueueSpacer {
 pub struct TranscriptCache {
     history_from: Option<usize>,
     heights: Vec<EntryHeights>,
-    layouts: [TranscriptLayout; 2],
-    widths: (u16, u16),
+    layout: TranscriptLayout,
+    width: u16,
     theme: usize,
     queue_paused: bool,
     raw: bool,
-    /// The `collapse_turn_details` state the layouts were built for: whether a turn was running then.
+    /// The `collapse_turn_details` state the layout was built for: whether a turn was running then.
     details: Option<bool>,
 }
 
@@ -87,13 +87,13 @@ impl TranscriptCache {
     pub fn ensure_details(&mut self, details: Option<bool>) {
         if self.details != details {
             self.details = details;
-            self.invalidate_layouts();
+            self.invalidate_layout();
         }
     }
 
     pub fn start_history(&mut self, entries: usize) {
         self.history_from = Some(entries);
-        self.invalidate_layouts();
+        self.invalidate_layout();
     }
 
     /// Keep cached heights on their shifted entries and prepare `count` prepended ones.
@@ -123,74 +123,62 @@ impl TranscriptCache {
             return false;
         }
         self.history_from = Some(transcript.history_batch_start(end));
-        self.invalidate_layouts();
+        self.invalidate_layout();
         true
     }
 
     /// Drop cached geometry when width, theme, queue-header copy, or `/raw` changes.
-    pub fn ensure_context(
-        &mut self,
-        full: u16,
-        content: u16,
-        theme: usize,
-        queue_paused: bool,
-        raw: bool,
-    ) {
-        let context_changed = self.widths != (full, content)
+    pub fn ensure_context(&mut self, width: u16, theme: usize, queue_paused: bool, raw: bool) {
+        let context_changed = self.width != width
             || self.theme != theme
             || self.queue_paused != queue_paused
             || self.raw != raw;
         if context_changed {
             self.heights.clear();
-            self.invalidate_layouts();
-            self.widths = (full, content);
+            self.invalidate_layout();
+            self.width = width;
             self.theme = theme;
             self.queue_paused = queue_paused;
             self.raw = raw;
         }
     }
 
-    /// Cached height and wrapping mode for an ordered entry revision.
+    /// Cached height and wrapping mode for an ordered entry revision, at the context's width.
     pub fn geometry(
         &mut self,
         index: usize,
         rev: u64,
-        width: u16,
         compute: impl FnOnce() -> EntryGeometry,
     ) -> EntryGeometry {
-        let slot = self.width_slot(width);
         if self.heights.len() <= index {
             self.heights.resize_with(index + 1, EntryHeights::default);
         }
         let heights = &mut self.heights[index];
         if heights.rev != rev {
             heights.rev = rev;
-            heights.by_width = [None, None];
+            heights.geometry = None;
         }
-        if let Some(geometry) = heights.by_width[slot] {
-            return geometry;
-        }
-        let geometry = compute();
-        heights.by_width[slot] = Some(geometry);
-        geometry
+        *heights.geometry.get_or_insert_with(compute)
     }
 
-    pub fn layout(&self, revision: u64, width: u16) -> Option<&TranscriptLayout> {
-        let layout = &self.layouts[self.width_slot(width)];
-        (layout.revision == revision).then_some(layout)
+    /// The width the context lays entries out at.
+    pub fn width(&self) -> u16 {
+        self.width
+    }
+
+    pub fn layout(&self, revision: u64) -> Option<&TranscriptLayout> {
+        (self.layout.revision == revision).then_some(&self.layout)
     }
 
     pub fn store_layout(
         &mut self,
         revision: u64,
-        width: u16,
         height: u16,
         entries: Vec<LayoutEntry>,
         queue_top: Option<u16>,
         prompts: Vec<usize>,
     ) -> &mut TranscriptLayout {
-        let slot = self.width_slot(width);
-        self.layouts[slot] = TranscriptLayout {
+        self.layout = TranscriptLayout {
             revision,
             height,
             entries,
@@ -199,17 +187,10 @@ impl TranscriptCache {
             steers: Vec::new(),
             details: Vec::new(),
         };
-        &mut self.layouts[slot]
+        &mut self.layout
     }
 
-    pub fn invalidate_layouts(&mut self) {
-        for layout in &mut self.layouts {
-            layout.revision = 0;
-        }
-    }
-
-    fn width_slot(&self, width: u16) -> usize {
-        debug_assert!(width == self.widths.0 || width == self.widths.1);
-        usize::from(width != self.widths.0)
+    pub fn invalidate_layout(&mut self) {
+        self.layout.revision = 0;
     }
 }

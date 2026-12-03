@@ -35,6 +35,10 @@ judges it like any other command.
   closed-world Python check (``_python_read_only``).
 
 Nothing else is a read: any other line, however harmless, gets main's scan.
+
+Both the protected-write guard and the secret-print guard rely on the shared
+building blocks exported here (``ALLOWLIST_SHAPES``, ``line_structure``,
+``harmless_redirect``, ``program_words``, and ``command_reads_only``).
 """
 
 from __future__ import annotations
@@ -67,7 +71,7 @@ from vibe.core.utils.bash_parser import walk
 # Commands with no effect but their exit status (``|| true``).
 _NO_OPS = frozenset({"true", "false", ":"})
 # Structure a read-only line may have; anything else is not on the list.
-_SHAPES = frozenset({
+ALLOWLIST_SHAPES = frozenset({
     "program",
     "list",
     "pipeline",
@@ -127,17 +131,17 @@ def _allowlisted_commands(command: str) -> list[list[str]] | None:
     root = parsed_line(command)
     if root is None or not literal_line(root):
         return None
-    structure = _structure(root)
-    if not all(node.type in _SHAPES for node in structure):
+    structure = line_structure(root)
+    if not all(node.type in ALLOWLIST_SHAPES for node in structure):
         return None
     # An unquoted glob may expand to any name in the directory, an option
     # that writes included (a file named ``-o``).
     if any(node.type == "word" and GLOB & set(node_text(node)) for node in structure):
         return None
     commands = [node for node in walk(root) if node.type == "command"]
-    if not commands or not all(_command_reads_only(command) for command in commands):
+    if not commands or not all(command_reads_only(command) for command in commands):
         return None
-    programs = [_program_words(command) for command in commands]
+    programs = [program_words(command) for command in commands]
     if not _git_writes_after_cd_stay_plain(programs):
         return None
     redirects = [
@@ -145,10 +149,12 @@ def _allowlisted_commands(command: str) -> list[list[str]] | None:
         for node in walk(root)
         if node.type in {"file_redirect", "heredoc_redirect"}
     ]
-    return programs if all(_harmless(redirect) for redirect in redirects) else None
+    return (
+        programs if all(harmless_redirect(redirect) for redirect in redirects) else None
+    )
 
 
-def _structure(root: Node) -> list[Node]:
+def line_structure(root: Node) -> list[Node]:
     """Every node of the line but a quoted heredoc's body."""
     found: list[Node] = []
     pending = [root]
@@ -160,14 +166,14 @@ def _structure(root: Node) -> list[Node]:
     return found
 
 
-def _command_reads_only(command: Node) -> bool:
+def command_reads_only(command: Node) -> bool:
     """Whether a command, named plainly with literal words, only reads, or
     writes only git's own data: by the bash tool's shared read-only policy
     (its read-only commands and their option policies), git's read and
     ``add``/``commit`` policy, or ``cd``, ``echo``, a no-op, or a read-only
     ``python3 -`` heredoc.
     """
-    found = _program_words(command)
+    found = program_words(command)
     if not found:
         return False
     program, *tokens = found
@@ -187,7 +193,7 @@ def _command_reads_only(command: Node) -> bool:
     )
 
 
-def _program_words(command: Node) -> list[str]:
+def program_words(command: Node) -> list[str]:
     """The program, named plainly, and its literal words; empty when either
     is not.
     """
@@ -248,7 +254,7 @@ def _reads_python(command: Node, tokens: list[str]) -> bool:
     return body is not None and python_only_reads(node_text(body))
 
 
-def _harmless(redirect: Node) -> bool:
+def harmless_redirect(redirect: Node) -> bool:
     """A redirect to ``/dev/null`` or another descriptor, or the quoted
     heredoc a read-only ``python3 -`` reads.
     """
@@ -265,4 +271,12 @@ def _harmless(redirect: Node) -> bool:
     )
 
 
-__all__ = ["shell_line_reads_only"]
+__all__ = [
+    "ALLOWLIST_SHAPES",
+    "command_reads_only",
+    "harmless_redirect",
+    "line_structure",
+    "program_words",
+    "shell_line_reads_only",
+    "shell_line_writes_nothing",
+]

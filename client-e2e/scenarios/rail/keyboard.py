@@ -1,4 +1,4 @@
-"""Ctrl+X swaps each rail glyph for its jump letter without moving anything; any key, even an arrow, hides the letters: Down reaches the chips, and four Rights wrap back to the first item."""
+"""Ctrl+X swaps each rail glyph for its jump letter without moving anything; the letters stay through the mode: Down reaches the chips, and four Rights wrap back to the first item."""
 
 from __future__ import annotations
 
@@ -16,5 +16,5 @@ timeline: Timeline = [
     take_snapshot("wrapped"),
 ]
 
-screen_contains = ("◐ 1 agent · ▪ 2 tasks · ▶ goal 4m · ≡ 1/3",)
-screen_excludes = ("s 1 agent",)
+screen_contains = ("s 1 agent · b 2 tasks · g goal 4m · t 1/3",)
+screen_excludes = ("◐ 1 agent",)

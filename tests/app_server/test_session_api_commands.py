@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from dataclasses import fields, replace
 import json
 from pathlib import Path
@@ -56,7 +57,7 @@ from mistralai_vibe_local_harness.vibe._session_api_transport import (
     LocalSessionApiTransport,
 )
 from tests.app_server._session_api_harness import use_model_calling_one_tool
-from vibe.app_server._session_api_commands import SessionApiCommands
+from vibe.app_server._session_api_commands import SessionApiCommands, _is_model_switch
 from vibe.app_server.models import TextContentBlock
 from vibe.app_server.protocol import (
     CallbackResult,
@@ -377,6 +378,44 @@ async def test_a_turn_start_reply_without_a_start_time_gets_the_current_time(
     # Assert
     assert result.response.started_at >= before
     await session._wait_for_pending_turns()
+    await commands.close()
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_turn_start_with_content_meta_reaches_the_session(
+    tmp_path: Path, model_using_one_tool: None
+) -> None:
+    """*Prepare*: Session API commands of a session another one started.
+    *Do*: Start a Turn whose content meta names that starter, which the API's
+        Turn start has no field for.
+    *Assert*: The Turn reaches the Session with its meta, so smart approve
+        takes it as the starter's delegated request.
+    """
+    # Prepare
+    host = UnifiedHarnessSessionBackendHost(tmp_path)
+    host.configure_runtime(
+        _core_config("runtime-template"),
+        LocalRuntimeAdapterConfig.at(cwd=tmp_path, session_api=True),
+    )
+    session = await host.start(SessionStartParams(history_limit=50))
+    commands = SessionApiCommands.local(session)
+
+    # Do
+    result = await commands.start_turn(
+        _start(session.session_id, "Read a"),
+        content_meta={
+            "vibe.fromSession": {"sessionId": "starter-1", "role": "starter"}
+        },
+    )
+    if result.after_response is not None:
+        result.after_response()
+    await session._wait_for_pending_turns()
+
+    # Assert
+    request = session.request_in_force()
+    assert request is not None
+    assert (request.text, request.delegated) == ("Read a", True)
     await commands.close()
     await host.shutdown()
 
@@ -764,6 +803,22 @@ async def test_a_subagent_approval_is_answered_through_the_session_api(
     await host.shutdown()
 
 
+@pytest.mark.parametrize("change", ["model", "budget", "both"])
+def test_execution_metadata_policy_is_not_a_model_switch(change: str) -> None:
+    core = _core_config("policy-model-switch")
+    local = LocalRuntimeAdapterConfig(execution_metadata_limit=7)
+    pushed = replace(
+        local,
+        active_model=replace(local.active_model, model="changed-model")
+        if change != "budget"
+        else local.active_model,
+        execution_metadata_limit=8 if change != "model" else 7,
+    )
+    assert _is_model_switch(core, local, SessionConfig(core=core, local=pushed)) == (
+        change == "model"
+    )
+
+
 # What a model switch through ``config/write`` was designed against. Model
 # switches are recognised by comparing the pushed configuration with the
 # running one (``_is_model_switch``), so a new field decides, by default, that
@@ -796,7 +851,9 @@ _KNOWN_LOCAL_FIELDS = frozenset({
     "enable_system_trust_store",
     "env",
     "extra_headers",
+    "execution_metadata_limit",
     "helper_crashes",
+    "http_transport_pool",
     "idle_starts",
     "malformed_tool_calls_sink",
     "max_tokens",
@@ -1041,6 +1098,33 @@ def test_a_question_answer_without_its_result_is_refused() -> None:
         question_answer("api-callback-1", result)
 
 
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"answers": [], "canceled": True},
+        {
+            "answers": [{"question": "Ship?", "answer": "Yes", "isOtherr": True}],
+            "cancelled": False,
+        },
+    ],
+    ids=["misspelled-cancelled", "misspelled-answer-field"],
+)
+def test_a_question_answer_with_unknown_fields_is_refused(
+    answer: dict[str, Any],
+) -> None:
+    from pydantic import ValidationError
+
+    from vibe.app_server._session_api_commands import question_answer
+    from vibe.app_server.protocol import CallbackResult
+
+    result = CallbackResult(
+        callback_id="user-input-call-1", output={"type": "user_input", "result": answer}
+    )
+
+    with pytest.raises(ValidationError):
+        question_answer("api-callback-1", result)
+
+
 def test_a_refused_question_fails_its_call_with_a_fixed_code() -> None:
     """*Prepare*: A client's refusal of a question, with a code of its own.
     *Do*: Build the tool result.
@@ -1067,3 +1151,187 @@ def test_a_refused_question_fails_its_call_with_a_fixed_code() -> None:
         QUESTION_DELIVERY_FAILED,
         "Cannot show it",
     )
+
+
+@pytest.mark.asyncio
+async def test_target_session_api_commands_forward_content_meta_over_transport(
+    tmp_path: Path,
+) -> None:
+    from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+        ImageContentBlock as ApiImageContentBlock,
+        TextContentBlock as ApiTextContentBlock,
+        TurnState,
+    )
+    from vibe.app_server._session_api_projection import INJECTED
+    from vibe.app_server._session_backend_port import SessionBackendError
+    from vibe.app_server._target_runtime_session import TargetRuntimeSession
+    from vibe.app_server.models import (
+        ImageAttachment,
+        ImageContentBlock,
+        InlineImageSource,
+    )
+    from vibe.app_server.protocol import TurnSteerParams
+    from vibe.user_content import UserDisplayContent
+
+    sent: list[tuple[str, Any]] = []
+
+    class _FakeTargetTransport:
+        session_id = "s-target"
+        idle_admission = staticmethod(contextlib.nullcontext)
+
+        async def open(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+        async def request(self, method: str, params: Any, result_type: Any) -> Any:
+            sent.append((method, params))
+            if method == "app_server/session/turn/start":
+                return result_type(
+                    turn=TurnState(id="turn-1", status="running", started_at=100),
+                    last_event_id="e1",
+                )
+            return result_type(last_event_id="e2")
+
+    transport = _FakeTargetTransport()
+    session = TargetRuntimeSession(
+        cast(Any, transport),
+        cwd=str(tmp_path),
+        ephemeral=False,
+        started_by_session_id="starter-1",
+        ended_left_turn=False,
+        on_shutdown=lambda: None,
+        derived=cast(Any, object()),
+        provider=None,
+        pins=cast(Any, None),
+        observations=cast(Any, object()),
+    )
+    commands = SessionApiCommands.for_target(
+        session, cast(Any, transport), cast(Any, object()), lambda _: None
+    )
+    sender_meta: dict[str, Any] = {
+        "vibe.fromSession": {"sessionId": "starter-1", "role": "starter"}
+    }
+
+    started = await commands.start_turn(
+        TurnStartParams(
+            session_id="s-target",
+            message=[TextContentBlock(text="handed task")],
+            injected=True,
+        ),
+        content_meta=sender_meta,
+    )
+    assert started.response.id == "turn-1"
+
+    image_only = ImageContentBlock(
+        attachment=ImageAttachment(
+            alias="shot",
+            source=InlineImageSource(data="aW1hZ2U="),
+            mime_type="image/png",
+        )
+    )
+    await commands.start_turn(
+        TurnStartParams(session_id="s-target", message=[image_only]),
+        content_meta=sender_meta,
+    )
+
+    await commands.steer_turn(
+        TurnSteerParams(
+            session_id="s-target",
+            expected_turn_id="turn-1",
+            message=[TextContentBlock(text="follow-up from starter")],
+        ),
+        content_meta=sender_meta,
+    )
+
+    assert [method for method, _ in sent] == [
+        "app_server/session/turn/start",
+        "app_server/session/turn/start",
+        "app_server/session/turn/steer",
+    ]
+    start_text_block = sent[0][1].message[0]
+    assert isinstance(start_text_block, ApiTextContentBlock)
+    assert start_text_block.meta == {INJECTED: True, **sender_meta}
+
+    start_image_block = sent[1][1].message[0]
+    assert isinstance(start_image_block, ApiImageContentBlock)
+    assert start_image_block.meta == sender_meta
+
+    steer_text_block = sent[2][1].message[0]
+    assert isinstance(steer_text_block, ApiTextContentBlock)
+    assert steer_text_block.meta == sender_meta
+
+    with pytest.raises(SessionBackendError):
+        await commands.start_turn(
+            TurnStartParams(
+                session_id="s-target",
+                message=[TextContentBlock(text="with display")],
+                user_display_content=UserDisplayContent(
+                    version="1", host="vibe", content=[]
+                ),
+            ),
+            content_meta=sender_meta,
+        )
+
+
+@pytest.mark.asyncio
+async def test_interrupt_turn_treats_unloaded_known_child_as_stale_turn_on_both_command_paths() -> (
+    None
+):
+    """*Prepare*: A root session whose child is known by the host but not
+    currently loaded (``live_child`` returns ``None``).
+    *Do*: Call ``interrupt_turn`` for that child on both ``DirectSessionCommands``
+    and ``SessionApiCommands``.
+    *Assert*: Both raise ``HarnessStaleTurnError`` with ``active_turn_id=None``
+    rather than reporting the child as not found or unsupported.
+    """
+    from types import SimpleNamespace
+
+    from mistralai_vibe_local_harness.session_api.app_server.session import (
+        UnsupportedSessionProcedureError,
+    )
+    from mistralai_vibe_local_harness.vibe import HarnessStaleTurnError
+    from vibe.app_server._session_commands import DirectCommands
+    from vibe.app_server.protocol import TurnInterruptParams
+
+    class _UnloadedChildHost:
+        def references_child(self, root_session_id: str, child_session_id: str) -> bool:
+            return root_session_id == "root" and child_session_id == "child-unloaded"
+
+        def live_child(self, root_session_id: str, child_session_id: str) -> None:
+            del root_session_id, child_session_id
+            return None
+
+    class _UnloadedChildTransport:
+        async def open(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+        async def request(self, method: str, _params: Any, _result_type: Any) -> Any:
+            raise UnsupportedSessionProcedureError(
+                method=method,
+                backend="local",
+                reason="subagent Session 'child-unloaded' is not loaded",
+            )
+
+    root = SimpleNamespace(session_id="root")
+    host = _UnloadedChildHost()
+    params = TurnInterruptParams(
+        session_id="child-unloaded", expected_turn_id="child-turn-1"
+    )
+
+    direct = DirectCommands(cast(Any, root), host=cast(Any, host))
+    api = SessionApiCommands(
+        cast(Any, root), cast(Any, host), transport=cast(Any, _UnloadedChildTransport())
+    )
+
+    with pytest.raises(HarnessStaleTurnError) as direct_error:
+        await direct.interrupt_turn(params)
+    with pytest.raises(HarnessStaleTurnError) as api_error:
+        await api.interrupt_turn(params)
+
+    assert direct_error.value.details == {"active_turn_id": None}
+    assert api_error.value.details == {"active_turn_id": None}

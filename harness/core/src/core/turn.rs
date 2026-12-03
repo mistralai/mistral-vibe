@@ -648,6 +648,7 @@ fn apply_completion_event(
             &active.turn_id,
             state.context.message_count() + 1,
             state.config().settings.tools.permissions.as_ref(),
+            state.program_limit(active),
         );
         resolve_completion(
             CandidateContext::new(
@@ -845,7 +846,12 @@ fn apply_tool_batch_transition(
     let ToolBatchTransition {
         resolution,
         observations,
+        program_calls,
     } = transition;
+    state
+        .require_active_mut()?
+        .program_calls
+        .extend(program_calls);
     let mut outcome = Outcome::quiet();
     for observation in observations {
         outcome.observe(observation);
@@ -861,6 +867,7 @@ fn apply_tool_batch_transition(
                 .extend_current_turn(messages.into_iter().map(StoredMessage::visible));
             state.mark_model_input_ready()?;
             let turn_settings = &state.config().settings.turn;
+            let program_calls = state.require_active()?.program_calls.as_slice();
             let max_iterations = turn_settings.max_iterations;
             // Pending steering or a notification can change the model's next call, so it
             // reaches the model before the turn stops.
@@ -868,10 +875,19 @@ fn apply_tool_batch_transition(
                 && turn_settings
                     .max_identical_tool_failures
                     .is_some_and(|limit| {
-                        repeated_tool_failure::limit_reached(&state.context, limit)
+                        repeated_tool_failure::limit_reached(&state.context, program_calls, limit)
                     });
             let iterations = state.require_active()?.iterations;
+            if !repeated_failure
+                && let Some(limit) = state.config().settings.turn.max_identical_tool_failures
+            {
+                let mut programs = std::mem::take(&mut state.require_active_mut()?.program_calls);
+                repeated_tool_failure::retain_counted(&state.context, &mut programs, limit);
+                state.require_active_mut()?.program_calls = programs;
+            }
             if repeated_failure {
+                // TODO: this stop does not say whether a program or a direct call reached the
+                // limit, so a host cannot count the two apart.
                 finish_completed_turn(
                     state,
                     vec![ContentBlock::text(repeated_tool_failure::STOP_MESSAGE)],
@@ -1228,6 +1244,7 @@ fn start_turn(
             output_type,
             delivered_steering: 0,
             input_reduced: false,
+            program_calls: Vec::new(),
         });
         return Ok(Outcome::action(pending_single_action(state)?));
     }
@@ -1339,6 +1356,7 @@ fn commit_turn(
         output_type,
         delivered_steering: 0,
         input_reduced: false,
+        program_calls: Vec::new(),
     });
     let action = pending_single_action(state)?;
     outcome.absorb(outcome_for_action(state, action)?);

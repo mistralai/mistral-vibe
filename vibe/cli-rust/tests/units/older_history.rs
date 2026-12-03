@@ -147,16 +147,16 @@ fn shifted_entries_keep_their_cached_heights() {
     let mut transcript = loaded();
     let rev = transcript.entry(1).unwrap().rev;
     let mut cache = TranscriptCache::default();
-    cache.ensure_context(80, 79, 0, false, false);
+    cache.ensure_context(80, 0, false, false);
     let geometry = EntryGeometry {
         height: 7,
         prewrapped: false,
     };
-    cache.geometry(1, rev, 80, || geometry);
+    cache.geometry(1, rev, || geometry);
     transcript.prepend_history(&cursor("message-4"), (2..4).map(message).collect(), None);
     cache.start_older_history(2);
     assert_eq!(transcript.entry(3).unwrap().rev, rev);
-    let cached = cache.geometry(3, rev, 80, || unreachable!("height was cached"));
+    let cached = cache.geometry(3, rev, || unreachable!("height was cached"));
     assert_eq!(cached.height, 7);
     assert_eq!(cache.history_from(), 2);
     assert!(cache.advance_history(&transcript));

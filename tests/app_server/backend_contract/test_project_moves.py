@@ -186,7 +186,9 @@ async def test_a_queued_turn_does_not_lose_the_move(
 ) -> None:
     """*Prepare*: The agent asks to move, and the user queues a message meanwhile.
     *Do*: Let both turns run.
-    *Assert*: The session ends up in the project's folder.
+    *Assert*: The session ends up in the project's folder, and the queued
+        message runs too. The app server's queue starts it once the move has
+        landed, so it may run just after the folder changes.
     """
     # Prepare
     scratch, folder, project_id = _two_folders(tmp_path)
@@ -220,6 +222,8 @@ async def test_a_queued_turn_does_not_lose_the_move(
         # Assert
         async with asyncio.timeout(10):
             while Path(session.state.session.cwd or "") != folder:
+                await asyncio.sleep(0.02)
+            while len(backend_contract_mistral_api.calls) < 3:
                 await asyncio.sleep(0.02)
         assert len(backend_contract_mistral_api.calls) == 3
     finally:

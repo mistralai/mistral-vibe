@@ -59,7 +59,12 @@ def _should_use_macos_security() -> bool:
     return sys.platform == "darwin"
 
 
-def _run_security(args: list[str]) -> subprocess.CompletedProcess[str]:
+_SECURITY_ERR_ITEM_NOT_FOUND = 44
+
+
+def _run_security(
+    args: list[str], *, redact_exception: bool = False
+) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
             ["/usr/bin/security", *args],
@@ -69,15 +74,19 @@ def _run_security(args: list[str]) -> subprocess.CompletedProcess[str]:
             timeout=SECURITY_TIMEOUT_SECONDS,
         )
     except FileNotFoundError as exc:
-        raise KeyringError("Can't run macOS Keychain security command") from exc
+        raise KeyringError("Can't run macOS Keychain security command") from (
+            None if redact_exception else exc
+        )
     except subprocess.TimeoutExpired as exc:
         raise _KeychainTimeoutError(
             f"macOS Keychain did not answer within {SECURITY_TIMEOUT_SECONDS}s; "
             "it may be locked or waiting for approval"
-        ) from exc
+        ) from (None if redact_exception else exc)
 
 
 def _is_security_not_found(exc: subprocess.CalledProcessError) -> bool:
+    if exc.returncode == _SECURITY_ERR_ITEM_NOT_FOUND:
+        return True
     output = f"{exc.stdout or ''}\n{exc.stderr or ''}".lower()
     return _SECURITY_NOT_FOUND in output
 
@@ -91,7 +100,9 @@ def _delete_macos_password(service: str, username: str) -> None:
         raise KeyringError("Can't delete password in macOS Keychain") from exc
 
 
-def _set_password(service: str, username: str, password: str) -> None:
+def _set_password(
+    service: str, username: str, password: str, *, allow_any_app: bool = True
+) -> None:
     if not _should_use_macos_security():
         try:
             keyring.set_password(service, username, password)
@@ -103,19 +114,14 @@ def _set_password(service: str, username: str, password: str) -> None:
         _delete_macos_password(service, username)
     except PasswordDeleteError:
         pass
+    args = ["add-generic-password", "-s", service, "-a", username, "-w", password]
+    if allow_any_app:
+        args.append("-A")
     try:
-        _run_security([
-            "add-generic-password",
-            "-s",
-            service,
-            "-a",
-            username,
-            "-w",
-            password,
-            "-A",
-        ])
-    except subprocess.CalledProcessError as exc:
-        raise KeyringError("Can't store password in macOS Keychain") from exc
+        _run_security(args, redact_exception=True)
+    except subprocess.CalledProcessError:
+        # Never chain ``CalledProcessError``: its ``cmd`` holds ``-w <secret>``.
+        raise KeyringError("Can't store password in macOS Keychain") from None
 
 
 def _may_hold_secret_service_item(service: str, username: str) -> bool:
@@ -194,6 +200,37 @@ def _delete_password(service: str, username: str) -> None:
         keyring.delete_password(service, username)
     except ImportError as exc:
         raise NoKeyringError("Can't load keyring backend") from exc
+
+
+def read_keyring_secret(service: str, username: str) -> str | None:
+    """Read a secret for ``(service, username)`` using Vibe's OS keyring backend.
+
+    On macOS, routes through ``/usr/bin/security`` with a bounded timeout so
+    items are not pinned to a single Python binary's ``cdhash`` ACL. On Linux,
+    checks Secret Service availability without unlocking an empty collection.
+    """
+    if _is_keyring_disabled():
+        return None
+    return _get_password(service, username)
+
+
+def write_keyring_secret(service: str, username: str, secret: str) -> None:
+    """Store a secret for ``(service, username)`` using Vibe's OS keyring backend.
+
+    On macOS, recreates the item via ``/usr/bin/security add-generic-password``
+    without ``-A`` so macOS Keychain trusts ``/usr/bin/security`` across Python
+    and binary upgrades without granting every application silent access.
+    """
+    if _is_keyring_disabled():
+        raise KeyringError("keyring disabled")
+    _set_password(service, username, secret, allow_any_app=False)
+
+
+def delete_keyring_secret(service: str, username: str) -> None:
+    """Delete a secret for ``(service, username)`` using Vibe's OS keyring backend."""
+    if _is_keyring_disabled():
+        return
+    _delete_password(service, username)
 
 
 def _migrate_legacy_password(username: str, password: str, legacy_service: str) -> None:

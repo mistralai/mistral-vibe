@@ -41,9 +41,11 @@ pub struct Transcript {
     /// Whether reasoning entries are shown (`show_thinking_nodes` config).
     show_reasoning: bool,
     /// Whether the live trailing tool group still spins: the group stays open
-    /// across a successful turn, and finalizes only on a non-grouping entry, a
+    /// across a successful turn, and leaves the tail on a non-grouping entry, a
     /// failed/interrupted turn, or a rebuild.
     live_tail_open: bool,
+    /// The running turn: a group off the tail stays live while one of its calls still runs.
+    active_turn: Option<String>,
     /// Highest `[Image #N]` a user message has shown, so a new paste numbers past it.
     highest_image_label: usize,
     /// Where paging resumes when older server history is not loaded yet.
@@ -172,6 +174,11 @@ impl Transcript {
     /// one leaves it spinning.
     pub fn finalize_tool_group(&mut self) {
         self.live_tail_open = false;
+    }
+
+    /// Track the running turn; set through `App::set_active_turn`.
+    pub fn set_active_turn(&mut self, turn: Option<String>) {
+        self.active_turn = turn;
     }
 
     /// Most recent non-empty assistant text, for `/copy`, skipping hidden entries
@@ -687,10 +694,19 @@ impl Transcript {
             })
             .peekable();
         let running = live.peek().is_some();
-        let only_waits = running && live.all(|stored| self.is_live_wait(stored));
+        // A steer or a reply can split a group off the tail while its call still runs.
+        let (mut only_waits, mut in_flight) = (running, false);
+        for stored in live {
+            let wait = self.is_live_wait(stored);
+            only_waits &= wait;
+            in_flight |= !wait
+                && self.active_turn.is_some()
+                && stored.raw["turnId"].as_str() == self.active_turn.as_deref();
+        }
+        let tail = end == self.entries.len() && self.live_tail_open;
         GroupSpan {
             end,
-            open: end == self.entries.len() && self.live_tail_open && !only_waits,
+            open: !only_waits && (tail || in_flight),
             reasoning: visible
                 .iter()
                 .any(|(_, entry)| matches!(entry.typed, HistoryEntry::Reasoning(_))),
@@ -877,18 +893,8 @@ impl Transcript {
         Some((effect.status_text().to_owned(), effect.is_terminal()))
     }
 
-    /// Whether a server-owned tool call other than `skip` is still running
-    /// (the loading label resets only when none is).
-    pub fn has_live_tool_calls(&self, skip: &str) -> bool {
-        self.entries.iter().any(|stored| {
-            !stored.local
-                && stored.id != skip
-                && matches!(&stored.typed, HistoryEntry::Effect(effect) if !effect.is_terminal())
-        })
-    }
-
-    /// The `statusText` of the latest call of `turn_id` still running, for a
-    /// loader adopted mid-turn. A call an earlier turn left unsettled never counts.
+    /// The `statusText` of the latest call of `turn_id` still running, which the loading line
+    /// shows whenever no newer call claims it. A call an earlier turn left unsettled never counts.
     pub fn live_status_text<'a>(&'a self, turn_id: &str) -> Option<&'a str> {
         self.turn_entries(turn_id)
             .find_map(|stored| match &stored.typed {
@@ -896,6 +902,17 @@ impl Transcript {
                     Some(effect.status_text()).filter(|text| !text.is_empty())
                 }
                 _ => None,
+            })
+    }
+
+    /// Whether `turn_id` produced a non-empty assistant reply.
+    pub fn turn_has_answer(&self, turn_id: &str) -> bool {
+        self.turn_entries(turn_id)
+            .any(|stored| match &stored.typed {
+                HistoryEntry::Message(msg) => {
+                    msg.role == "assistant" && !msg.text("").trim().is_empty()
+                }
+                _ => false,
             })
     }
 

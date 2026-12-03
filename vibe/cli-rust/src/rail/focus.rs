@@ -48,6 +48,7 @@ pub fn leave(app: &mut App) {
     app.rail.focused = false;
     app.rail.letters = false;
     app.rail.chrome = None;
+    app.rail.back = None;
     crate::session_nav::leave(app);
 }
 

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+import json
 from typing import Any
 
 from pydantic import JsonValue
@@ -102,21 +103,39 @@ class FakeRules:
         default_factory=list
     )
     raises: bool = False
+    remembered: set[tuple[str, str, str]] = field(default_factory=set)
+    """(session, route, arguments) of each call a user approved."""
 
     async def decide(
         self, route: str, arguments: Mapping[str, JsonValue], *, profile: str | None
     ) -> RuleAnswer:
         if self.raises:
             raise RuntimeError("the rules failed")
+        remembered_by = frozenset(
+            session
+            for session, remembered_route, call in self.remembered
+            if (remembered_route, call) == (route, _call(arguments))
+        )
         if any(granted_route == route for granted_route, _, _ in self.granted):
-            return RuleAnswer("allow")
-        return self.answers.get(
+            return RuleAnswer("allow", remembered_by=remembered_by)
+        answer = self.answers.get(
             (route, profile),
             self.answers.get(
                 (route, None),
                 RuleAnswer("ask", required_permissions=(COMMAND_PERMISSION,)),
             ),
         )
+        return replace(answer, remembered_by=remembered_by)
+
+    async def remember_call(
+        self,
+        session_id: str,
+        route: str,
+        arguments: Mapping[str, JsonValue],
+        *,
+        grant_follows: bool,
+    ) -> None:
+        self.remembered.add((session_id, route, _call(arguments)))
 
     async def grant(
         self,
@@ -143,6 +162,10 @@ class FakeRules:
         return (("/work",), ("/work",))
 
 
+def _call(arguments: Mapping[str, JsonValue]) -> str:
+    return json.dumps(dict(arguments), sort_keys=True)
+
+
 @dataclass
 class FakePrompts:
     """Answers prompts from a queue; records what was shown."""
@@ -151,6 +174,7 @@ class FakePrompts:
     shown: list[tuple[str, str | None, tuple[Mapping[str, JsonValue], ...]]] = field(
         default_factory=list
     )
+    expired: list[tuple[str, str]] = field(default_factory=list)
     hold: asyncio.Event | None = None
 
     async def ask(
@@ -164,6 +188,9 @@ class FakePrompts:
         if self.hold is not None:
             await self.hold.wait()
         return self.replies.pop(0)
+
+    def mark_expired(self, callback_id: str, reason: str) -> None:
+        self.expired.append((callback_id, reason))
 
 
 @dataclass
@@ -202,6 +229,8 @@ class Harness:
     smart: bool = False
     headless: bool = False
     policy: FakePolicy | None = None
+    timeouts: Any = None
+    on_timeout: Any = None
 
     def gate(self) -> ApprovalGate:
         async def record(line: ApprovalLine) -> None:
@@ -220,6 +249,8 @@ class Harness:
             record=record,
             facts=lambda _: ConversationFacts("do it", ()),
             policy=self.policy,
+            timeouts=self.timeouts,
+            on_timeout=self.on_timeout,
         )
 
 
@@ -230,6 +261,7 @@ def approval(
     session_id: str = ROOT,
     arguments: Mapping[str, JsonValue] | None = None,
     builtin: bool | None = None,
+    opened_at_ms: int | None = None,
 ) -> OpenApproval:
     """``builtin`` defaults to whether ``tool_id`` is in a runtime namespace."""
     namespace = tool_id.partition(".")[0]
@@ -245,6 +277,7 @@ def approval(
             if builtin is not None
             else namespace in {"file_system", "process", "skill", "agents", "self"}
         ),
+        opened_at_ms=opened_at_ms,
     )
 
 
@@ -809,7 +842,7 @@ async def test_a_session_approval_of_an_allowlisted_secret_print_covers_it_again
     prompts = FakePrompts(replies=[UserAnswer("approve_for_session")])
     harness = Harness(policy=policy, smart=True, prompts=prompts)
     harness.rules.answers[("file_system.bash", None)] = RuleAnswer(
-        "allow", secret_dump="all of .git/config"
+        "allow", secret_dump="prints all of .git/config"
     )
     gate = harness.gate()
     command = {"command": "cat .git/config"}
@@ -840,7 +873,7 @@ async def test_a_tool_wide_grant_reaches_the_policy_as_rules_for_another_secret_
     )
     harness = Harness(policy=policy, smart=True, prompts=prompts)
     harness.rules.answers[("file_system.bash", None)] = RuleAnswer(
-        "ask", secret_dump="all of ~/.zshrc"
+        "ask", secret_dump="prints all of ~/.zshrc"
     )
     gate = harness.gate()
 
@@ -860,14 +893,14 @@ async def test_the_policy_sees_the_allowlist_match_and_the_secret_print() -> Non
     policy = FakePolicy(decision=Allow(None))
     harness = Harness(policy=policy, smart=True)
     harness.rules.answers[("file_system.bash", None)] = RuleAnswer(
-        "ask", shell_read_allowlisted=True, secret_dump="all of ~/.zshrc"
+        "ask", shell_read_allowlisted=True, secret_dump="prints all of ~/.zshrc"
     )
 
     await settle(harness.gate(), approval())
 
     [(_, rules)] = policy.decided
     assert rules.shell_read_allowlisted
-    assert rules.secret_dump == "all of ~/.zshrc"
+    assert rules.secret_dump == "prints all of ~/.zshrc"
 
 
 @pytest.mark.asyncio
@@ -1252,7 +1285,7 @@ def _smart_policy(classifier: Any) -> Any:
     return SmartApprovePolicy(classifier, _NoTelemetry(), SmartApproveSessions())
 
 
-_ZSHRC_DUMP = "all of ~/.zshrc, which often holds API keys"
+_ZSHRC_READ_DUMP = "reads all of ~/.zshrc, which often holds API keys"
 
 
 @pytest.mark.asyncio
@@ -1284,8 +1317,8 @@ _ZSHRC_DUMP = "all of ~/.zshrc, which often holds API keys"
         (
             "file_system.read_file",
             {"path": "/home/me/.zshrc"},
-            RuleAnswer("ask", secret_dump=_ZSHRC_DUMP),
-            f"This reads {_ZSHRC_DUMP}.",
+            RuleAnswer("ask", secret_dump=_ZSHRC_READ_DUMP),
+            f"This {_ZSHRC_READ_DUMP}.",
         ),
     ],
 )
@@ -1331,7 +1364,7 @@ async def test_a_held_call_released_by_another_grant_still_meets_the_policy() ->
                     base.decision,
                     required_permissions=base.required_permissions,
                     shell_read_allowlisted=True,
-                    secret_dump="lines of ~/.git-credentials",
+                    secret_dump="prints lines of ~/.git-credentials",
                 )
             return base
 
@@ -1352,3 +1385,569 @@ async def test_a_held_call_released_by_another_grant_still_meets_the_policy() ->
     await gate.wait_idle()
 
     assert len(harness.prompts.shown) == 2
+
+
+@pytest.mark.asyncio
+async def test_gate_times_out_unanswered_prompt_and_settles_policy() -> None:
+    from vibe.app_server._approval_timeout import ApprovalTimeoutState
+
+    hold = asyncio.Event()
+    timed_out: list[tuple[str, bool]] = []
+    policy = FakePolicy(decision=AskUser("Risky command"))
+    timeouts = ApprovalTimeoutState(lambda: 0.02)
+    harness = Harness(
+        smart=True,
+        policy=policy,
+        prompts=FakePrompts(replies=[UserAnswer("approve")], hold=hold),
+        timeouts=timeouts,
+        on_timeout=lambda item, fast: timed_out.append((item.callback_id, fast)),
+    )
+
+    await settle(harness.gate(), approval(number=1))
+
+    assert len(harness.transport.answers) == 1
+    _, cb_id, output = harness.transport.answers[0]
+    assert cb_id == "callback-1"
+    assert output["decision"] == "deny"
+    assert "timed out" in str(output["reason"]).lower()
+    assert policy.settled_calls == [("call-1", Settlement("denied", "timeout", None))]
+    assert timed_out == [("callback-1", False)]
+    assert timeouts.consecutive_timeouts == 1
+
+
+@pytest.mark.asyncio
+async def test_gate_fast_fails_after_three_consecutive_timeouts_until_user_activity() -> (
+    None
+):
+    from vibe.app_server._approval_timeout import ApprovalTimeoutState
+
+    timeout_s = 0.01
+    hold = asyncio.Event()
+    timed_out: list[tuple[str, bool]] = []
+    timeouts = ApprovalTimeoutState(lambda: timeout_s)
+    harness = Harness(
+        prompts=FakePrompts(replies=[UserAnswer("approve")] * 5, hold=hold),
+        timeouts=timeouts,
+        on_timeout=lambda item, fast: timed_out.append((item.callback_id, fast)),
+    )
+    gate = harness.gate()
+
+    for idx in (1, 2, 3):
+        await settle(gate, approval(number=idx))
+    assert [fast for _, fast in timed_out] == [False, False, False]
+    assert len(harness.prompts.shown) == 3
+
+    # 4th prompt fast-fails without showing a prompt even under a long timeout.
+    timeout_s = 300.0
+    await settle(gate, approval(number=4))
+    assert len(harness.prompts.shown) == 3
+    assert timed_out[-1] == ("callback-4", True)
+    assert "without waiting" in str(harness.transport.answers[-1][2]["reason"]).lower()
+    assert [cb_id for cb_id, _ in harness.prompts.expired] == [
+        "callback-1",
+        "callback-2",
+        "callback-3",
+    ]
+
+    # User activity resets the counter so the 5th prompt waits and accepts user answer.
+    timeouts.record_user_activity()
+    hold.set()
+    await settle(gate, approval(number=5))
+    assert len(harness.prompts.shown) == 4
+    assert harness.transport.answers[-1][2] == {"decision": "allow", "scope": "once"}
+    assert timeouts.consecutive_timeouts == 0
+
+
+@pytest.mark.asyncio
+async def test_gate_preserves_opened_at_deadline_and_honors_live_disable() -> None:
+    from vibe.app_server._approval_timeout import ApprovalTimeoutState
+
+    now_ms = 2_000_000
+    timeout_s: float | None = 60.0
+    hold = asyncio.Event()
+    timeouts = ApprovalTimeoutState(lambda: timeout_s, now_ms=lambda: now_ms)
+    harness = Harness(
+        prompts=FakePrompts(replies=[UserAnswer("approve")], hold=hold),
+        timeouts=timeouts,
+    )
+    gate = harness.gate()
+
+    # Opened 2 minutes ago with a 60s timeout -> expires immediately without showing.
+    await settle(gate, approval(number=1, opened_at_ms=now_ms - 120_000))
+    assert len(harness.prompts.shown) == 0
+    assert harness.transport.answers[0][2]["decision"] == "deny"
+
+    # Disabling timeout mid-wait lets the prompt wait for the user answer.
+    timeouts.record_user_activity()
+    timeout_s = 0.05
+    gate.opened(approval(number=2, opened_at_ms=now_ms))
+    await asyncio.sleep(0.01)
+    timeout_s = None
+    timeouts.notify_changed()
+    await asyncio.sleep(0.08)
+    assert len(harness.transport.answers) == 1
+    hold.set()
+    await gate.wait_idle()
+    assert harness.transport.answers[1][2] == {"decision": "allow", "scope": "once"}
+
+
+@pytest.mark.asyncio
+async def test_gate_attach_uses_opened_at_lookup_to_preserve_deadline() -> None:
+    from vibe.app_server._approval_timeout import ApprovalTimeoutState
+
+    now_ms = 5_000_000
+    hold = asyncio.Event()
+    timeouts = ApprovalTimeoutState(lambda: 60.0, now_ms=lambda: now_ms)
+    harness = Harness(
+        prompts=FakePrompts(replies=[UserAnswer("approve")], hold=hold),
+        timeouts=timeouts,
+    )
+    harness.transport.open = [approval(number=1)]
+    gate = harness.gate()
+    gate.opened_at_lookup = lambda _sid, cb_id: (
+        now_ms - 120_000 if cb_id == "callback-1" else None
+    )
+
+    await gate.attach()
+    await gate.wait_idle()
+
+    assert harness.prompts.shown == []
+    assert harness.prompts.expired == []
+    assert len(harness.transport.answers) == 1
+    assert harness.transport.answers[0][2]["decision"] == "deny"
+    assert "timed out" in str(harness.transport.answers[0][2]["reason"]).lower()
+
+
+@pytest.mark.asyncio
+async def test_gate_one_way_expire_keeps_marked_and_releases_prompt_lock_during_retry() -> (
+    None
+):
+    from vibe.app_server._approval_timeout import ApprovalTimeoutState
+
+    hold = asyncio.Event()
+    first_failed = asyncio.Event()
+    second_shown = asyncio.Event()
+    cb1_attempts = 0
+    timeouts = ApprovalTimeoutState(lambda: 0.01)
+
+    class TwoPromptFake(FakePrompts):
+        async def ask(
+            self,
+            approval: OpenApproval,
+            tool: GatedTool,
+            rules: RuleAnswer,
+            reason: str | None,
+        ) -> UserAnswer:
+            self.shown.append((
+                approval.callback_id,
+                reason,
+                rules.required_permissions,
+            ))
+            if approval.callback_id == "callback-1":
+                await hold.wait()
+                return UserAnswer("approve")
+            second_shown.set()
+            return UserAnswer("approve")
+
+    harness = Harness(prompts=TwoPromptFake(), timeouts=timeouts)
+    orig_answer = harness.transport.answer
+
+    async def flaky_answer(
+        session_id: str, callback_id: str, output: Mapping[str, JsonValue]
+    ) -> None:
+        nonlocal cb1_attempts
+        if callback_id == "callback-1":
+            cb1_attempts += 1
+            if cb1_attempts == 1:
+                first_failed.set()
+                raise RuntimeError("transient rpc error")
+        await orig_answer(session_id, callback_id, output)
+
+    harness.transport.answer = flaky_answer  # type: ignore[method-assign]
+    gate = harness.gate()
+    gate.timeout_retry_delay_s = 0.4
+
+    gate.opened(approval(number=1))
+    await asyncio.wait_for(first_failed.wait(), timeout=1.0)
+    # One-way expire: expired marker stays set and _prompt_lock is released so
+    # a subsequent prompt is not blocked during retry backoff.
+    assert [cb_id for cb_id, _ in harness.prompts.expired] == ["callback-1"]
+    gate.opened(approval(number=2))
+    await asyncio.wait_for(second_shown.wait(), timeout=0.15)
+    await asyncio.wait_for(gate.wait_idle(), timeout=1.5)
+
+    assert cb1_attempts == 2
+    answers_by_id = {cid: out for _, cid, out in harness.transport.answers}
+    assert answers_by_id["callback-1"]["decision"] == "deny"
+    assert answers_by_id["callback-2"] == {"decision": "allow", "scope": "once"}
+    # Answering #2 reset the streak; #1's late retry commit must not re-increment it.
+    assert timeouts.consecutive_timeouts == 0
+
+    # When streak is 2 and #3 times out while #4 is queued on _prompt_lock,
+    # #4 must observe the incremented streak and fast-fail even while #3's deny
+    # RPC is still in flight.
+    deliver_hold = asyncio.Event()
+    cb3_in_flight = asyncio.Event()
+    timeouts_2 = ApprovalTimeoutState(lambda: 0.01)
+    timeouts_2.record_timeout()
+    timeouts_2.record_timeout()
+    harness_2 = Harness(
+        prompts=FakePrompts(replies=[UserAnswer("approve")] * 2, hold=asyncio.Event()),
+        timeouts=timeouts_2,
+    )
+    orig_answer_2 = harness_2.transport.answer
+
+    async def slow_cb3_answer(
+        session_id: str, callback_id: str, output: Mapping[str, JsonValue]
+    ) -> None:
+        if callback_id == "callback-3":
+            cb3_in_flight.set()
+            await deliver_hold.wait()
+        await orig_answer_2(session_id, callback_id, output)
+
+    harness_2.transport.answer = slow_cb3_answer  # type: ignore[method-assign]
+    gate_2 = harness_2.gate()
+    gate_2.opened(approval(number=3))
+    gate_2.opened(approval(number=4))
+    await asyncio.wait_for(cb3_in_flight.wait(), timeout=1.0)
+    await asyncio.sleep(0.02)
+    assert [cid for cid, _, _ in harness_2.prompts.shown] == ["callback-3"]
+    assert any(
+        cid == "callback-4" and "without waiting" in str(out.get("reason", "")).lower()
+        for _, cid, out in harness_2.transport.answers
+    )
+    deliver_hold.set()
+    await asyncio.wait_for(gate_2.wait_idle(), timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_gate_retries_timeout_deliver_after_transient_rpc_failure() -> None:
+    from vibe.app_server._approval_timeout import ApprovalTimeoutState
+
+    hold = asyncio.Event()
+    attempts = 0
+    timeouts = ApprovalTimeoutState(lambda: 0.01)
+    harness = Harness(
+        prompts=FakePrompts(replies=[UserAnswer("approve")], hold=hold),
+        timeouts=timeouts,
+    )
+    orig_answer = harness.transport.answer
+
+    async def flaky_answer(
+        session_id: str, callback_id: str, output: Mapping[str, JsonValue]
+    ) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("transient rpc error")
+        await orig_answer(session_id, callback_id, output)
+
+    harness.transport.answer = flaky_answer  # type: ignore[method-assign]
+    gate = harness.gate()
+    gate.timeout_retry_delay_s = 0.02
+
+    await settle(gate, approval(number=1))
+
+    assert attempts == 2
+    assert harness.transport.answers[-1][2]["decision"] == "deny"
+    assert [cb_id for cb_id, _ in harness.prompts.expired] == ["callback-1"]
+    assert timeouts.consecutive_timeouts == 1
+
+
+@pytest.mark.asyncio
+async def test_gate_stops_on_answer_rejected_and_cancels_on_resolved_during_backoff() -> (
+    None
+):
+    from vibe.app_server._approval_timeout import ApprovalTimeoutState
+
+    # Terminal AnswerRejectedError on timeout delivery must not retry.
+    rejected_attempts = 0
+    timeouts_a = ApprovalTimeoutState(lambda: 0.01)
+    harness_a = Harness(
+        prompts=FakePrompts(replies=[UserAnswer("approve")], hold=asyncio.Event()),
+        timeouts=timeouts_a,
+    )
+
+    async def reject_answer(
+        session_id: str, callback_id: str, output: Mapping[str, JsonValue]
+    ) -> None:
+        nonlocal rejected_attempts
+        rejected_attempts += 1
+        raise AnswerRejectedError("callback already closed")
+
+    harness_a.transport.answer = reject_answer  # type: ignore[method-assign]
+    gate_a = harness_a.gate()
+    gate_a.timeout_retry_delay_s = 0.01
+    await asyncio.wait_for(settle(gate_a, approval(number=1)), timeout=1.0)
+    # _answer tries with and without `reason` once; the retry loop must not re-run.
+    assert rejected_attempts == 2
+    assert timeouts_a.consecutive_timeouts == 0
+
+    # Runtime closing the callback during retry backoff cancels the retry task.
+    first_failed = asyncio.Event()
+    timeouts_b = ApprovalTimeoutState(lambda: 0.01)
+    harness_b = Harness(
+        prompts=FakePrompts(replies=[UserAnswer("approve")], hold=asyncio.Event()),
+        timeouts=timeouts_b,
+    )
+
+    async def transient_answer(
+        session_id: str, callback_id: str, output: Mapping[str, JsonValue]
+    ) -> None:
+        first_failed.set()
+        raise RuntimeError("transient rpc error")
+
+    harness_b.transport.answer = transient_answer  # type: ignore[method-assign]
+    gate_b = harness_b.gate()
+    gate_b.timeout_retry_delay_s = 30.0
+    gate_b.opened(approval(number=2))
+    await asyncio.wait_for(first_failed.wait(), timeout=1.0)
+    await asyncio.sleep(0)
+    gate_b.resolved("callback-2")
+    await asyncio.sleep(0)
+    await asyncio.wait_for(gate_b.wait_idle(), timeout=1.0)
+    assert timeouts_b.consecutive_timeouts == 0
+
+
+@pytest.mark.asyncio
+async def test_gate_retries_fast_fail_deliver_after_transient_rpc_failure() -> None:
+    from vibe.app_server._approval_timeout import ApprovalTimeoutState
+
+    now_ms = 5_000_000
+    attempts = 0
+    timeouts = ApprovalTimeoutState(lambda: 60.0, now_ms=lambda: now_ms)
+    harness = Harness(
+        prompts=FakePrompts(replies=[UserAnswer("approve")], hold=asyncio.Event()),
+        timeouts=timeouts,
+    )
+    orig_answer = harness.transport.answer
+
+    async def flaky_answer(
+        session_id: str, callback_id: str, output: Mapping[str, JsonValue]
+    ) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("transient rpc error")
+        await orig_answer(session_id, callback_id, output)
+
+    harness.transport.answer = flaky_answer  # type: ignore[method-assign]
+    gate = harness.gate()
+    gate.timeout_retry_delay_s = 0.01
+
+    await asyncio.wait_for(
+        settle(gate, approval(number=1, opened_at_ms=now_ms - 120_000)), timeout=1.0
+    )
+
+    assert attempts == 2
+    assert harness.prompts.shown == []
+    assert harness.transport.answers[-1][2]["decision"] == "deny"
+    assert timeouts.consecutive_timeouts == 1
+
+
+@pytest.mark.asyncio
+async def test_gate_starts_queued_prompt_clock_when_shown_and_preserves_restart_deadline() -> (
+    None
+):
+    from vibe.app_server._approval_timeout import ApprovalTimeoutState
+
+    now_ms = 10_000_000
+    holds = {f"callback-{idx}": asyncio.Event() for idx in range(1, 12)}
+    shown_events = {key: asyncio.Event() for key in holds}
+
+    class PerCallbackPrompts(FakePrompts):
+        async def ask(
+            self,
+            approval: OpenApproval,
+            tool: GatedTool,
+            rules: RuleAnswer,
+            reason: str | None,
+        ) -> UserAnswer:
+            self.shown.append((
+                approval.callback_id,
+                reason,
+                rules.required_permissions,
+            ))
+            shown_events[approval.callback_id].set()
+            await holds[approval.callback_id].wait()
+            return self.replies.pop(0)
+
+    # Subcase A: Two approvals open together under a 60s timeout. User spends 55s on #1;
+    # #2 must get a fresh 60s window from when shown rather than expiring after 5s.
+    timeouts = ApprovalTimeoutState(lambda: 60.0, now_ms=lambda: now_ms)
+    harness = Harness(
+        prompts=PerCallbackPrompts(replies=[UserAnswer("approve")] * 2),
+        timeouts=timeouts,
+    )
+    gate = harness.gate()
+    opened_a = now_ms
+    gate.opened(approval(number=1, opened_at_ms=opened_a))
+    gate.opened(approval(number=2, opened_at_ms=opened_a))
+    await asyncio.wait_for(shown_events["callback-1"].wait(), timeout=1.0)
+    now_ms += 55_000
+    holds["callback-1"].set()
+
+    await asyncio.wait_for(shown_events["callback-2"].wait(), timeout=1.0)
+    now_ms += 10_000
+    timeouts.notify_changed()
+    await asyncio.sleep(0.02)
+    assert len(harness.transport.answers) == 1
+    holds["callback-2"].set()
+    await asyncio.wait_for(gate.wait_idle(), timeout=1.0)
+    assert [ans[2] for ans in harness.transport.answers] == [
+        {"decision": "allow", "scope": "once"},
+        {"decision": "allow", "scope": "once"},
+    ]
+
+    # Subcase B: When #3 times out while #4 was queued behind it, #4 must still be
+    # shown with its own full timeout window rather than expiring immediately at 0s.
+    timeouts_b = ApprovalTimeoutState(lambda: 60.0, now_ms=lambda: now_ms)
+    harness_b = Harness(
+        prompts=PerCallbackPrompts(replies=[UserAnswer("approve")] * 2),
+        timeouts=timeouts_b,
+    )
+    gate_b = harness_b.gate()
+    opened_b = now_ms
+    gate_b.opened(approval(number=3, opened_at_ms=opened_b))
+    gate_b.opened(approval(number=4, opened_at_ms=opened_b))
+    await asyncio.wait_for(shown_events["callback-3"].wait(), timeout=1.0)
+    now_ms += 61_000
+    timeouts_b.notify_changed()
+    await asyncio.wait_for(shown_events["callback-4"].wait(), timeout=1.0)
+    holds["callback-4"].set()
+    await asyncio.wait_for(gate_b.wait_idle(), timeout=1.0)
+    assert [cid for cid, _, _ in harness_b.prompts.shown] == [
+        "callback-3",
+        "callback-4",
+    ]
+    assert harness_b.transport.answers[0][2]["decision"] == "deny"
+    assert harness_b.transport.answers[1][2] == {"decision": "allow", "scope": "once"}
+
+    # Subcase C: Restart/reattach still preserves already-expired opened_at_ms for
+    # multiple pre-existing prompts (neither is shown and neither gets a fresh window).
+    timeouts_c = ApprovalTimeoutState(lambda: 60.0, now_ms=lambda: now_ms)
+    harness_c = Harness(
+        prompts=FakePrompts(replies=[UserAnswer("approve")] * 2, hold=asyncio.Event()),
+        timeouts=timeouts_c,
+    )
+    harness_c.transport.open = [
+        approval(number=5, opened_at_ms=now_ms - 120_000),
+        approval(number=6, opened_at_ms=now_ms - 120_000),
+    ]
+    gate_c = harness_c.gate()
+    await gate_c.attach()
+    await asyncio.wait_for(gate_c.wait_idle(), timeout=1.0)
+    assert harness_c.prompts.shown == []
+    assert [ans[2]["decision"] for ans in harness_c.transport.answers] == [
+        "deny",
+        "deny",
+    ]
+
+    # Subcase D: On restart, if a live prompt #7 finishes showing before an already-
+    # expired prompt #8 acquires _prompt_lock, #8 must still expire without showing.
+    timeouts_d = ApprovalTimeoutState(lambda: 60.0, now_ms=lambda: now_ms)
+    harness_d = Harness(
+        prompts=PerCallbackPrompts(replies=[UserAnswer("approve")] * 2),
+        timeouts=timeouts_d,
+    )
+    gate_d = harness_d.gate()
+    gate_d.opened(approval(number=7, opened_at_ms=now_ms))
+    await asyncio.wait_for(shown_events["callback-7"].wait(), timeout=1.0)
+    gate_d.opened(approval(number=8, opened_at_ms=now_ms - 120_000))
+    now_ms += 5_000
+    holds["callback-7"].set()
+    await asyncio.wait_for(gate_d.wait_idle(), timeout=1.0)
+    assert [cid for cid, _, _ in harness_d.prompts.shown] == ["callback-7"]
+    assert harness_d.transport.answers[0][2] == {"decision": "allow", "scope": "once"}
+    assert harness_d.transport.answers[1][2]["decision"] == "deny"
+
+    # Subcase E: 3 queued approvals spanning >1 timeout window (#9 times out at 61s,
+    # #10 is approved at 65s) -> #11 still gets its full timeout window once shown.
+    timeouts_e = ApprovalTimeoutState(lambda: 60.0, now_ms=lambda: now_ms)
+    harness_e = Harness(
+        prompts=PerCallbackPrompts(replies=[UserAnswer("approve")] * 3),
+        timeouts=timeouts_e,
+    )
+    gate_e = harness_e.gate()
+    opened_e = now_ms
+    gate_e.opened(approval(number=9, opened_at_ms=opened_e))
+    gate_e.opened(approval(number=10, opened_at_ms=opened_e))
+    gate_e.opened(approval(number=11, opened_at_ms=opened_e))
+    await asyncio.wait_for(shown_events["callback-9"].wait(), timeout=1.0)
+    now_ms += 61_000
+    timeouts_e.notify_changed()
+    await asyncio.wait_for(shown_events["callback-10"].wait(), timeout=1.0)
+    now_ms += 4_000
+    holds["callback-10"].set()
+    await asyncio.wait_for(shown_events["callback-11"].wait(), timeout=1.0)
+    holds["callback-11"].set()
+    await asyncio.wait_for(gate_e.wait_idle(), timeout=1.0)
+    assert [cid for cid, _, _ in harness_e.prompts.shown] == [
+        "callback-9",
+        "callback-10",
+        "callback-11",
+    ]
+    assert harness_e.transport.answers[0][2]["decision"] == "deny"
+    assert harness_e.transport.answers[1][2] == {"decision": "allow", "scope": "once"}
+    assert harness_e.transport.answers[2][2] == {"decision": "allow", "scope": "once"}
+
+
+@pytest.mark.asyncio
+async def test_gate_unshown_timeout_retry_does_not_block_prompt_lock_for_later_approval() -> (
+    None
+):
+    from vibe.app_server._approval_timeout import ApprovalTimeoutState
+
+    now_ms = 5_000_000
+    first_failed = asyncio.Event()
+    second_shown = asyncio.Event()
+    cb1_attempts = 0
+    timeouts = ApprovalTimeoutState(lambda: 60.0, now_ms=lambda: now_ms)
+
+    class TrackingPrompts(FakePrompts):
+        async def ask(
+            self,
+            approval: OpenApproval,
+            tool: GatedTool,
+            rules: RuleAnswer,
+            reason: str | None,
+        ) -> UserAnswer:
+            if approval.callback_id == "callback-2":
+                second_shown.set()
+            return await super().ask(approval, tool, rules, reason)
+
+    harness = Harness(
+        prompts=TrackingPrompts(replies=[UserAnswer("approve")]), timeouts=timeouts
+    )
+    orig_answer = harness.transport.answer
+
+    async def flaky_answer(
+        session_id: str, callback_id: str, output: Mapping[str, JsonValue]
+    ) -> None:
+        nonlocal cb1_attempts
+        if callback_id == "callback-1":
+            cb1_attempts += 1
+            if cb1_attempts == 1:
+                first_failed.set()
+                raise RuntimeError("transient rpc error")
+        await orig_answer(session_id, callback_id, output)
+
+    harness.transport.answer = flaky_answer  # type: ignore[method-assign]
+    gate = harness.gate()
+    gate.timeout_retry_delay_s = 0.5
+
+    # #1 is pre-expired and its first deny fails transiently, entering retry backoff.
+    gate.opened(approval(number=1, opened_at_ms=now_ms - 120_000))
+    await asyncio.wait_for(first_failed.wait(), timeout=1.0)
+
+    # #2 opens while #1 is in backoff and must acquire _prompt_lock immediately,
+    # well before #1's 0.5s retry delay elapses.
+    gate.opened(approval(number=2, opened_at_ms=now_ms))
+    await asyncio.wait_for(second_shown.wait(), timeout=0.15)
+    await asyncio.wait_for(gate.wait_idle(), timeout=1.5)
+
+    assert cb1_attempts == 2
+    assert [cid for cid, _, _ in harness.prompts.shown] == ["callback-2"]
+    answers_by_id = {cid: out for _, cid, out in harness.transport.answers}
+    assert answers_by_id["callback-2"] == {"decision": "allow", "scope": "once"}
+    assert answers_by_id["callback-1"]["decision"] == "deny"

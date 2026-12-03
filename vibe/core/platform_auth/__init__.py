@@ -20,7 +20,6 @@ from vibe.core.platform_auth._credentials_port import (
     TelemetryAuthMechanismSource,
     TelemetryCredentialSource,
     conflicting_oidc_api_key,
-    has_explicit_shell_api_key,
     is_mistral_platform_host,
 )
 from vibe.core.platform_auth._http import (
@@ -29,7 +28,12 @@ from vibe.core.platform_auth._http import (
     PlatformCredentialUnavailable,
     UntrustedPlatformDestination,
 )
-from vibe.core.platform_auth._scope import CredentialScope, ScopeKey, credential_scope
+from vibe.core.platform_auth._scope import (
+    CredentialScope,
+    PrincipalInvalidationTracker,
+    ScopeKey,
+    credential_scope,
+)
 
 __all__ = [
     "UNAUTHORIZED_AFTER_REFRESH_MESSAGE",
@@ -50,6 +54,7 @@ __all__ = [
     "PlatformCredentialSnapshot",
     "PlatformCredentialTarget",
     "PlatformCredentialUnavailable",
+    "PrincipalInvalidationTracker",
     "ResolvedCredentialProvider",
     "ScopeKey",
     "TelemetryAuthMechanism",
@@ -58,6 +63,5 @@ __all__ = [
     "UntrustedPlatformDestination",
     "conflicting_oidc_api_key",
     "credential_scope",
-    "has_explicit_shell_api_key",
     "is_mistral_platform_host",
 ]

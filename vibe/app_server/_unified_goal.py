@@ -55,6 +55,7 @@ from vibe.app_server.models import (
     PublicEffectEntry,
     PublicGoal,
     PublicHistoryEntry,
+    PublicSession,
     PublicSessionState,
     PublicTurn,
     PublicTurnStatus,
@@ -849,11 +850,11 @@ class GoalTurnClock:
         self.turns.pop(turn_id, None)
 
 
-def billable_tokens(
-    root: PublicSessionState, children: Iterable[PublicSessionState]
-) -> int:
+def billable_tokens(root: PublicSessionState, children: Iterable[PublicSession]) -> int:
     """Prompt minus cached plus completion tokens, root and subagents together."""
-    return sum(_billable(state.session.token_usage) for state in (root, *children))
+    return _billable(root.session.token_usage) + sum(
+        _billable(child.token_usage) for child in children
+    )
 
 
 def _billable(usage: TokenUsage | None) -> int:

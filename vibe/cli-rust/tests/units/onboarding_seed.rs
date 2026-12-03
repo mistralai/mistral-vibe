@@ -7,7 +7,10 @@
 pub(crate) mod status;
 
 use vibe_rs::setup::auth::rpc::{ProviderView, SetupStatus};
-use vibe_rs::setup::wizard::{self, OnboardingState};
+use vibe_rs::setup::wizard::context::matches_launch_snapshot;
+use vibe_rs::setup::wizard::{self, screens, Action, OnboardingState, Screen};
+
+use super::onboarding_screens::keys::{down, enter, esc};
 
 fn status() -> SetupStatus {
     // The shared mistral default, with the theme the seeding test varies.
@@ -90,4 +93,66 @@ fn a_shell_key_in_use_arms_the_override_warning() {
         );
         assert_eq!(wizard.context.shell_key_override, None, "{source:?}");
     }
+}
+
+fn configured_console_status() -> SetupStatus {
+    SetupStatus {
+        provider: ProviderView {
+            browser_auth_base_url: Some("https://console.acme.internal".into()),
+            browser_auth_api_base_url: Some("https://console.acme.internal/api".into()),
+            ..status().provider
+        },
+        console_base_url: "https://console.acme.internal".into(),
+        sign_in_urls_derived: true,
+        ..status()
+    }
+}
+
+/// Seed, then take *Launch browser* to the sign-in target screen.
+fn at_sign_in_target(status: &SetupStatus) -> OnboardingState {
+    let mut wizard = OnboardingState::default();
+    wizard::seed(&mut wizard, status);
+    wizard.screen = Screen::AuthMethod;
+    screens::handle_key(&mut wizard, enter());
+    assert_eq!(wizard.screen, Screen::SignInTarget);
+    wizard
+}
+
+#[test]
+fn a_configured_custom_domain_preselects_other() {
+    assert_eq!(
+        at_sign_in_target(&configured_console_status()).sign_in_target_selected,
+        1
+    );
+}
+
+#[test]
+fn the_mistral_default_preselects_mistral_ai() {
+    assert_eq!(at_sign_in_target(&status()).sign_in_target_selected, 0);
+}
+
+#[test]
+fn reentering_the_sign_in_target_preselects_again() {
+    let mut wizard = at_sign_in_target(&configured_console_status());
+    screens::handle_key(&mut wizard, down());
+    assert_eq!(wizard.sign_in_target_selected, 0);
+    screens::handle_key(&mut wizard, esc());
+    assert_eq!(wizard.screen, Screen::AuthMethod);
+    screens::handle_key(&mut wizard, enter());
+    assert_eq!(wizard.sign_in_target_selected, 1);
+}
+
+#[test]
+fn confirming_the_derived_console_still_resolves_the_tenant() {
+    let mut wizard = at_sign_in_target(&configured_console_status());
+    screens::handle_key(&mut wizard, enter());
+    assert_eq!(wizard.screen, Screen::CustomDomain);
+    assert!(matches!(
+        screens::handle_key(&mut wizard, enter()),
+        Some(Action::StartBrowserSignIn)
+    ));
+    // The prefilled console keeps the seeded provider, yet its sign-in URLs
+    // are not in the config: completion must still fetch /whoami.
+    assert_eq!(wizard.context.provider, wizard.config.provider);
+    assert!(!matches_launch_snapshot(&wizard.context, &wizard.config));
 }

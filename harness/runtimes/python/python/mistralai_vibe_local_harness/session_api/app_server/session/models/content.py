@@ -333,15 +333,15 @@ that ``ClientEvent`` reads the event as unknown, as it did before ``UnknownConte
 
 
 def refuse_unsupported_blocks(
-    blocks: list[ContentBlock], *, refuse_audio: bool = True
+    blocks: list[ContentBlock], *, refuse_unsupported_media: bool = True
 ) -> list[ContentBlock]:
     """Return ``blocks``; raise ``ValueError`` if a Turn cannot run one of them.
 
     A reader keeps a block of a type it does not know, audio, and an audience it does not
     know, and drops a priority outside 0 to 1 and a ``meta`` that is not an object, but a
-    request must only send what a Turn can run. No completion provider takes audio yet.
-    ``refuse_audio=False`` leaves audio to the Turn, for content this check accepted it in
-    before, such as a tool result or a client tool answer.
+    request must only send what a Turn can run. No completion provider takes audio or an
+    inline SVG image yet. ``refuse_unsupported_media=False`` leaves them to the Turn, for
+    content this check accepted them in before, such as a tool result or a client tool answer.
     """
     for block in blocks:
         if isinstance(block, UnknownContentBlock):
@@ -353,8 +353,10 @@ def refuse_unsupported_blocks(
         if block._core_origin is not None:
             # Read from the Turn, so the Turn runs it; ``to_core_content`` refuses it if changed.
             continue
-        if refuse_audio and isinstance(block, AudioContentBlock):
+        if refuse_unsupported_media and isinstance(block, AudioContentBlock):
             raise ValueError(AUDIO_NOT_SUPPORTED)
+        if refuse_unsupported_media and _is_inline_svg(block):
+            raise ValueError(SVG_NOT_SUPPORTED)
         if block._dropped_meta:
             raise ValueError("content block meta must be an object")
         refusal = _annotations_refusal(block.annotations)
@@ -364,6 +366,15 @@ def refuse_unsupported_blocks(
 
 
 AUDIO_NOT_SUPPORTED = "audio content is not supported yet"
+SVG_NOT_SUPPORTED = "SVG images are not supported; send a PNG, JPEG, GIF or WebP image instead"
+
+
+def _is_inline_svg(block: ContentBlock) -> bool:
+    # The data URI's media type, not ``media_type``, which a Turn does not read for it.
+    if not isinstance(block, ImageContentBlock):
+        return False
+    scheme_and_media_type = block.uri.partition(";")[0].partition(",")[0]
+    return scheme_and_media_type.lower() == "data:image/svg+xml"
 
 
 def drop_refused_metadata(block: ContentBlock) -> ContentBlock:

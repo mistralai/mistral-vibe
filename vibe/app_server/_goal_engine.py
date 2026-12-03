@@ -49,6 +49,7 @@ class TurnOrigin(StrEnum):
     CONTINUATION = auto()
     USER = auto()
     LOOP = auto()
+    SUBSCRIPTION = auto()
 
 
 class TurnOutcome(StrEnum):
@@ -116,11 +117,13 @@ def bind_turn(
     turn_id: str,
     origin: TurnOrigin,
 ) -> GoalAccounting:
-    """Bind a starting turn to the active goal. Loop turns are never bound."""
+    """Bind a starting turn to the active goal. Loop and auto-fix turns are
+    never bound.
+    """
     if (
         goal is None
         or goal.status is not GoalStatus.ACTIVE
-        or origin is TurnOrigin.LOOP
+        or origin in {TurnOrigin.LOOP, TurnOrigin.SUBSCRIPTION}
         or turn_id in accounting.turns
         or turn_id in accounting.charged_turn_ids
     ):

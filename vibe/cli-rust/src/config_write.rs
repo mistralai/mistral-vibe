@@ -55,29 +55,59 @@ pub async fn write(
     }
 }
 
-/// Write a saved model/thinking pick through `config/model/write`, which a
-/// running turn parks until it ends (see `is_parked`). A server without that
-/// method gets `fallback` through the idle-only `config/write`.
+/// Why a run of picks stopped after its first `landed` ones were written; `answer` is the last landed one's.
+pub struct Stopped {
+    pub landed: usize,
+    pub answer: Value,
+    pub error: String,
+}
+
+impl From<String> for Stopped {
+    fn from(error: String) -> Self {
+        Self {
+            landed: 0,
+            answer: Value::Null,
+            error,
+        }
+    }
+}
+
+/// Write model/thinking picks through `config/model/write`, in order, which a
+/// running turn parks until it ends (see `is_parked`); answers the last one.
+/// A server without that method gets `fallback` through the idle-only `config/write`.
 pub async fn write_model(
     client: &Client,
     session_id: &str,
-    mut pick: Value,
+    picks: Vec<Value>,
     fallback: Vec<Value>,
     reason: &str,
-) -> Result<Value, String> {
-    pick["sessionId"] = json!(session_id);
-    let value = match client.request_err(method::CONFIG_MODEL_WRITE, pick).await {
-        Ok(value) => value,
-        Err(error) if error.is_method_not_found() => {
-            return write(client, session_id, fallback, reason).await;
-        }
-        Err(error) if error.message.is_empty() => return Err(error.code()),
-        Err(error) => return Err(error.message),
-    };
-    match mutation_error(&value) {
-        Some(error) => Err(error),
-        None => Ok(value),
+) -> Result<Value, Stopped> {
+    let mut answer = Value::Null;
+    for (landed, mut pick) in picks.into_iter().enumerate() {
+        pick["sessionId"] = json!(session_id);
+        let error = match client.request_err(method::CONFIG_MODEL_WRITE, pick).await {
+            Ok(value) => match mutation_error(&value) {
+                Some(error) => error,
+                None => {
+                    answer = value;
+                    continue;
+                }
+            },
+            Err(error) if error.is_method_not_found() => {
+                return write(client, session_id, fallback, reason)
+                    .await
+                    .map_err(Stopped::from);
+            }
+            Err(error) if error.message.is_empty() => error.code(),
+            Err(error) => error.message,
+        };
+        return Err(Stopped {
+            landed,
+            answer,
+            error,
+        });
     }
+    Ok(answer)
 }
 
 /// Whether a write answer holds the pick until the running turn ends.

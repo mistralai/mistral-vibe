@@ -61,16 +61,7 @@ pub(super) fn build(
     scrolled.truncate(scroll_rows);
     let scroll_rows = scrolled.len();
     let mut rows = scrolled;
-    rows.extend(footer_warning(trust, content_width));
-    let path_margin = trust.repo_root().is_none();
-    rows.extend(block(
-        &details.cwd,
-        content_width,
-        theme::text(theme::primary()),
-        path_margin,
-    ));
-    rows.extend(repo_line(trust, content_width));
-    rows.push(options_row(trust));
+    rows.extend(decision_rows(trust, content_width));
     rows.push(Row::default());
     rows.extend(help_rows(trust, content_width as u16));
     rows.push(Row::default());
@@ -89,6 +80,24 @@ pub(super) fn build(
         scroll,
         scroll_max,
     }
+}
+
+/// The title, folder and options: the rows a short terminal must keep visible.
+pub(super) fn decision_rows(trust: &TrustFolders, content_width: usize) -> Vec<Row> {
+    let Some(details) = trust.details.as_ref() else {
+        return Vec::new();
+    };
+    let mut rows = footer_warning(trust, content_width);
+    let path_margin = trust.repo_root().is_none();
+    rows.extend(block(
+        &details.cwd,
+        content_width,
+        theme::text(theme::primary()),
+        path_margin,
+    ));
+    rows.extend(repo_line(trust, content_width));
+    rows.push(options_row(trust));
+    rows
 }
 
 /// `#trust-dialog-content`: the warning plus the detected-file sections.

@@ -1,11 +1,14 @@
-//! What the preview says about the highlighted session above its conversation: how it began, where it works, what runs it, what it spent, who started it.
+//! What the preview says about the highlighted session above its conversation: how it began, where it works, what runs it, what it spent, who started it, its short ID.
 
+use ratatui::layout::Rect;
 use ratatui::style::Style;
+use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
 use super::super::theme;
 use crate::app::App;
-use crate::sessions_page::Session;
+use crate::selection::{fold, Fold, Folds};
+use crate::sessions_page::{short_id, Session};
 use crate::utils::paths::collapse_home;
 use crate::utils::text::{ellipsize, format_compact_count};
 
@@ -55,6 +58,7 @@ pub(super) fn of(app: &App, session: &Session) -> Vec<(&'static str, String)> {
         ("Model", model),
         ("Tokens", tokens),
         ("Started by", starter),
+        ("Id", short_id(&session.id).to_owned()),
     ]
     .into_iter()
     .filter(|(_, value)| !value.is_empty())
@@ -82,13 +86,40 @@ fn model(app: &App, session: &Session) -> String {
     }
 }
 
-/// One fact as a painted row of `width` cells: a muted label, then the value, cut with `…`.
-pub(super) fn row(label: &str, value: &str, width: usize) -> Vec<(String, Style)> {
-    let value = ellipsize(value, width.saturating_sub(LABEL));
+/// Paint the facts from row `y`, values wrapped under their column, as many rows as fit; returns the next row.
+pub(super) fn draw(
+    app: &App,
+    session: &Session,
+    f: &mut Frame,
+    area: Rect,
+    mut y: u16,
+    folds: &mut Folds,
+) -> u16 {
+    let width = usize::from(area.width);
+    let room = width.saturating_sub(LABEL).max(1);
+    // Values wrap uncapped: long ones can fill the preview and leave no room for the conversation.
+    for (label, value) in of(app, session) {
+        for (index, (value, gap)) in fold::wrap_hard(&value, room).into_iter().enumerate() {
+            if y >= area.bottom() {
+                return y;
+            }
+            let label = if index == 0 { label } else { "" };
+            super::super::runs::draw(f, area.x, y, area.right(), &row(label, &value, width));
+            if let Some(fold) = Fold::hung(gap, LABEL as u16) {
+                folds.rows.push((y, fold));
+            }
+            y += 1;
+        }
+    }
+    y
+}
+
+/// One fact row of `width` cells: a muted label, then the value row `draw` wrapped to fit.
+fn row(label: &str, value: &str, width: usize) -> Vec<(String, Style)> {
     let label = ellipsize(label, width.min(LABEL));
     let pad = LABEL.min(width).saturating_sub(label.width());
     vec![
         (format!("{label}{}", " ".repeat(pad)), theme::muted_style()),
-        (value, theme::text(theme::foreground())),
+        (value.to_owned(), theme::text(theme::foreground())),
     ]
 }

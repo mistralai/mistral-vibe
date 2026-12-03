@@ -17,6 +17,7 @@ from vibe.core.config.harness_files._paths import GLOBAL_SKILLS_DIR
 from vibe.core.platform_auth import (
     PlatformCredentialFactory,
     PlatformCredentialProvider,
+    PrincipalInvalidationTracker,
     ScopeKey,
     credential_scope,
 )
@@ -420,6 +421,14 @@ class SharedSkillCatalog:
         self._listings: KeyedCache[ScopeKey, list[CatalogItem]] = KeyedCache(
             reuse_seconds, clock=clock
         )
+        self._invalidations = PrincipalInvalidationTracker()
+
+    def invalidate_principal(self, principal: str | None) -> None:
+        self._invalidations.record(principal)
+        if principal is None:
+            self._listings.invalidate(lambda _key: True)
+            return
+        self._listings.invalidate(lambda key: key.matches_principal(principal))
 
     async def list(
         self,
@@ -427,6 +436,7 @@ class SharedSkillCatalog:
         *,
         credentials: PlatformCredentialFactory | None = None,
     ) -> list[CatalogItem]:
+        started_seq = self._invalidations.seq
         endpoint = await asyncio.to_thread(_resolve_endpoint, config, credentials)
         if endpoint is None:
             return []
@@ -434,6 +444,8 @@ class SharedSkillCatalog:
         if scope is None:
             return await _list_endpoint_catalog(endpoint)
         pinned = _Endpoint(endpoint.api_base, scope.credentials)
+        if self._invalidations.scope_was_invalidated(scope.key, started_seq):
+            return await _list_endpoint_catalog(pinned)
         return list(
             await self._listings.get(scope.key, lambda: _list_endpoint_catalog(pinned))
         )

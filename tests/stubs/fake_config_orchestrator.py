@@ -296,6 +296,9 @@ class FakeConfigOrchestrator[C: VibeConfigSchema](ConfigOrchestrator[C]):
     async def reload_files(self) -> None:
         await self.reload()
 
+    async def read_shared_stores(self) -> C:
+        return self._config
+
     async def _persistence_orchestrator(self) -> ConfigOrchestrator[C]:
         layer = UserConfigLayer()
         return await ConfigOrchestrator.create(

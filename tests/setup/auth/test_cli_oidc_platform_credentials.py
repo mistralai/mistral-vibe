@@ -983,3 +983,253 @@ async def test_session_generation_sync_only_invalidates_cli_users_tenant_on_shar
         "https://api.mistral.ai", cli_principal, TenantSelection()
     ) == OidcTenant("cli-org-2", "cli-ws-2")
     assert discover.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_default_resolver_invalidates_on_generation_advance_even_without_last_user(
+    tokens, monkeypatch
+):
+    from vibe.setup.auth import _oidc_tenant
+    from vibe.setup.auth._cli_oidc_platform_credentials import (
+        default_cli_tenant_resolver,
+    )
+
+    monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
+    monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID", raising=False)
+    discover = AsyncMock(
+        side_effect=[OidcTenant("org-1", "ws-1"), OidcTenant("org-2", "ws-2")]
+    )
+    monkeypatch.setattr(_oidc_tenant, "discover_tenant", discover)
+
+    resolver = default_cli_tenant_resolver()
+    provider_a = CliOidcPlatformCredentialProvider(
+        resolver,
+        id_token=lambda: tokens.id_token.get_secret_value(),
+        stored_tokens=lambda: tokens,
+    )
+    # Constructed before logout, never resolved yet (_last_user is None).
+    provider_b = CliOidcPlatformCredentialProvider(
+        resolver,
+        id_token=lambda: tokens.id_token.get_secret_value(),
+        stored_tokens=lambda: tokens,
+    )
+    first = await provider_a.resolve(API)
+    assert isinstance(first, PlatformCredentialSnapshot)
+    assert first.headers["x-external-organization-id"] == "org-1"
+
+    bump_oidc_slot_generation()
+    # provider_b has _last_user is None, yet must still invalidate the default resolver.
+    second = await provider_b.resolve(API)
+    assert isinstance(second, PlatformCredentialSnapshot)
+    assert second.headers["x-external-organization-id"] == "org-2"
+    assert discover.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_snapshot_leaves_principal_none_when_subject_is_empty(tokens):
+    no_subject = tokens.model_copy(update={"subject": ""})
+    provider, _ = _provider(no_subject)
+    resolved = await provider.resolve(API)
+    assert isinstance(resolved, PlatformCredentialSnapshot)
+    assert resolved.principal is None
+
+
+@pytest.mark.asyncio
+async def test_offline_discovery_failure_is_transient(monkeypatch, tokens):
+    import httpx2
+
+    monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
+    discover = AsyncMock(
+        side_effect=httpx2.ConnectError(
+            "offline", request=httpx2.Request("GET", "https://api.mistral.ai")
+        )
+    )
+    provider, _ = _provider(tokens, discover)
+    assert await provider.resolve(API) == PlatformCredentialRequired(reason="transient")
+
+
+@pytest.mark.asyncio
+async def test_transient_refresh_failure_in_resolve_is_transient(tokens):
+    def offline() -> str:
+        raise OidcError(
+            "OIDC credential resolution temporarily unavailable; retry later",
+            reason="network_error",
+        )
+
+    provider = CliOidcPlatformCredentialProvider(
+        OidcTenantResolver(), id_token=offline, stored_tokens=lambda: tokens
+    )
+    assert await provider.resolve(API) == PlatformCredentialRequired(reason="transient")
+
+
+@pytest.mark.asyncio
+async def test_transient_refresh_failure_in_reject_is_transient_without_withholding(
+    tokens,
+):
+    first_token = tokens.id_token.get_secret_value()
+    current = [tokens]
+    fail_refresh = [True]
+    now = [100.0]
+    refresh_calls = 0
+
+    def refresh(_rejected_revision: str) -> str:
+        nonlocal refresh_calls
+        refresh_calls += 1
+        if fail_refresh[0]:
+            raise OidcError(
+                "OIDC credential resolution temporarily unavailable; retry later",
+                reason="network_error",
+            )
+        refreshed = tokens.model_copy(update={"id_token": SecretStr("fresh-id-token")})
+        current[0] = refreshed
+        return refreshed.id_token.get_secret_value()
+
+    provider = CliOidcPlatformCredentialProvider(
+        OidcTenantResolver(AsyncMock(return_value=OidcTenant("org-1", "ws-1"))),
+        id_token=lambda: current[0].id_token.get_secret_value(),
+        refresh_id_token=refresh,
+        stored_tokens=lambda: current[0],
+        clock=lambda: now[0],
+    )
+    snap = await provider.resolve(API)
+    assert isinstance(snap, PlatformCredentialSnapshot)
+    assert snap.revision == sha256(first_token.encode()).hexdigest()
+
+    transient = await provider.reject(
+        API, observed=snap.identity, reason="http_unauthorized"
+    )
+    assert transient == PlatformCredentialRequired(
+        reason="transient", observed_revision=snap.revision
+    )
+    assert refresh_calls == 1
+
+    # Within the retry cooldown, resolve() returns transient without another
+    # network refresh or returning the refused token unchanged.
+    still_offline = await provider.resolve(API)
+    assert still_offline == PlatformCredentialRequired(
+        reason="transient", observed_revision=snap.revision
+    )
+    assert refresh_calls == 1
+
+    # Once back online and past the cooldown, resolve() retries and recovers.
+    fail_refresh[0] = False
+    now[0] += 10.0
+    recovered = await provider.resolve(API)
+    assert isinstance(recovered, PlatformCredentialSnapshot)
+    assert recovered.headers["Authorization"] == "Bearer fresh-id-token"
+    assert refresh_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_concurrent_offline_rejects_and_resolves_trigger_a_single_refresh(tokens):
+    now = [100.0]
+    refresh_calls = 0
+    refresh_started = threading.Event()
+    release_refresh = threading.Event()
+
+    def slow_offline_refresh(_rejected_revision: str) -> str:
+        nonlocal refresh_calls
+        refresh_calls += 1
+        refresh_started.set()
+        release_refresh.wait(timeout=5.0)
+        raise OidcError(
+            "OIDC credential resolution temporarily unavailable; retry later",
+            reason="network_error",
+        )
+
+    provider = CliOidcPlatformCredentialProvider(
+        OidcTenantResolver(AsyncMock(return_value=OidcTenant("org-1", "ws-1"))),
+        id_token=lambda: tokens.id_token.get_secret_value(),
+        refresh_id_token=slow_offline_refresh,
+        stored_tokens=lambda: tokens,
+        clock=lambda: now[0],
+    )
+    snap = await provider.resolve(API)
+    assert isinstance(snap, PlatformCredentialSnapshot)
+    expected = PlatformCredentialRequired(
+        reason="transient", observed_revision=snap.revision
+    )
+
+    # 3 concurrent 401s while offline must share one refresh attempt.
+    first = asyncio.create_task(
+        provider.reject(API, observed=snap.identity, reason="http_unauthorized")
+    )
+    await asyncio.to_thread(refresh_started.wait, 2.0)
+    assert refresh_started.is_set()
+    others = [
+        asyncio.create_task(
+            provider.reject(API, observed=snap.identity, reason="http_unauthorized")
+        )
+        for _ in range(2)
+    ]
+    await asyncio.sleep(0.02)
+    release_refresh.set()
+
+    reject_results = await asyncio.wait_for(asyncio.gather(first, *others), 5)
+    assert reject_results == [expected] * 3
+    assert refresh_calls == 1
+
+    # Even after the cooldown passes, 10 concurrent resolve() calls for the
+    # pending revision must trigger exactly one refresh attempt.
+    now[0] += 10.0
+    refresh_started.clear()
+    release_refresh.clear()
+
+    first_resolve = asyncio.create_task(provider.resolve(API))
+    await asyncio.to_thread(refresh_started.wait, 2.0)
+    assert refresh_started.is_set()
+    other_resolves = [asyncio.create_task(provider.resolve(API)) for _ in range(9)]
+    await asyncio.sleep(0.02)
+    release_refresh.set()
+
+    resolve_results = await asyncio.wait_for(
+        asyncio.gather(first_resolve, *other_resolves), 5
+    )
+    assert resolve_results == [expected] * 10
+    assert refresh_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_pending_refresh_is_scoped_per_target(tokens):
+    console = PlatformCredentialTarget(base_url="https://console.mistral.ai")
+    fail_mode = ["transient"]
+    now = [100.0]
+
+    def refresh(_rejected_revision: str) -> str:
+        if fail_mode[0] == "transient":
+            raise OidcError(
+                "OIDC credential resolution temporarily unavailable; retry later",
+                reason="network_error",
+            )
+        raise OidcError("OIDC re-login required: refresh token rejected")
+
+    provider = CliOidcPlatformCredentialProvider(
+        OidcTenantResolver(AsyncMock(return_value=OidcTenant("org-1", "ws-1"))),
+        id_token=lambda: tokens.id_token.get_secret_value(),
+        refresh_id_token=refresh,
+        stored_tokens=lambda: tokens,
+        clock=lambda: now[0],
+    )
+    snap = await provider.resolve(API)
+    assert isinstance(snap, PlatformCredentialSnapshot)
+
+    # API target rejects while offline -> pending refresh recorded for API only.
+    assert await provider.reject(
+        API, observed=snap.identity, reason="http_unauthorized"
+    ) == PlatformCredentialRequired(reason="transient", observed_revision=snap.revision)
+
+    # Another target (console) is unaffected and does not clear API's pending
+    # refresh or leave API un-withheld.
+    console_snap = await provider.resolve(console)
+    assert isinstance(console_snap, PlatformCredentialSnapshot)
+
+    # When API retries after cooldown and refresh permanently fails, API is
+    # withheld as rejected.
+    fail_mode[0] = "permanent"
+    now[0] += 10.0
+    assert await provider.resolve(API) == PlatformCredentialRequired(
+        reason="rejected", observed_revision=snap.revision
+    )
+    assert await provider.resolve(API) == PlatformCredentialRequired(
+        reason="rejected", observed_revision=snap.revision
+    )

@@ -16,7 +16,7 @@ pub mod schedule;
 
 use rpc::request;
 
-pub use form::{Editing, FieldArea, Form, FormField, INSTRUCTIONS_ROWS};
+pub use form::{request_error, Editing, FieldArea, Form, FormField, INSTRUCTIONS_ROWS, STALE_EDIT};
 pub use input::{edit, handle_key, paste};
 pub use run::run;
 

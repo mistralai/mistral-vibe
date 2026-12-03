@@ -38,6 +38,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import resource
 import stat
 import subprocess
 import sys
@@ -49,8 +50,14 @@ from types import FrameType
 from typing import Any
 import weakref
 
+try:
+    from scripts.perf import _probe_hooks
+except ImportError:
+    import _probe_hooks  # type: ignore[no-redef]
+
 STORE_LOGGER = "mistralai_vibe_local_harness.vibe._storage"
 PROBE_EVENT = "vibe.perf.count"
+HTTP_CLIENT_COUNTER = "probe:http_client_created"
 _STORE_READ = re.compile(
     r"Session store read session=\S+ kind=(?P<kind>\S+) bytes=(?P<bytes>\d+)"
     r" caller=(?P<caller>\S+)(?P<outcome>.*)"
@@ -173,15 +180,20 @@ class Counters:
             weakref.WeakKeyDictionary()
         )
         self._this_file = os.path.abspath(__file__)
+        self._probe_cpu_s = 0.0
 
     def install(self) -> None:
         sys.addaudithook(self._audit)
         self._wrap_fsync()
         self._mark_popen_launches()
+        self._watch_http_clients()
         self._watch_store_reads()
         self._track_loops()
 
     def snapshot(self) -> dict[str, Any]:
+        ru_start = resource.getrusage(resource.RUSAGE_SELF)
+        start_cpu_s = ru_start.ru_utime + ru_start.ru_stime
+        cpu_ms = round(max(0.0, start_cpu_s - self._probe_cpu_s) * 1000)
         with self._store.lock:
             counts = dict(self._store.counts)
             callers = {k: dict(v) for k, v in self._store.callers.items()}
@@ -190,13 +202,18 @@ class Counters:
         traced = (
             tracemalloc.get_traced_memory()[0] if tracemalloc.is_tracing() else None
         )
-        return {
+        result = {
             "counts": counts,
             "callers": callers,
             "stalls": stalls,
             "gc_objects": len(gc.get_objects()),
             "traced_bytes": traced,
+            "cpu_ms": cpu_ms,
+            "open_fds": _probe_hooks.open_fd_count(),
         }
+        ru_end = resource.getrusage(resource.RUSAGE_SELF)
+        self._probe_cpu_s += max(0.0, (ru_end.ru_utime + ru_end.ru_stime) - start_cpu_s)
+        return result
 
     def _audit(self, event: str, args: tuple[Any, ...]) -> None:
         handler = _AUDITED.get(event)
@@ -336,6 +353,13 @@ class Counters:
                 inside.popen = outer
 
         subprocess.Popen._execute_child = marked_execute_child  # type: ignore[attr-defined]
+
+    def _watch_http_clients(self) -> None:
+        _probe_hooks.register_http_watcher(self)
+
+    def _on_http_client_created(self, _label: str) -> None:
+        caller = self._caller(sys._getframe(2))
+        self._store.add(HTTP_CLIENT_COUNTER, 1, caller)
 
     def _watch_store_reads(self) -> None:
         counters = self

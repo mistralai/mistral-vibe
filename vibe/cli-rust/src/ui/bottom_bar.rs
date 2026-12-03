@@ -11,6 +11,7 @@ use super::bottom_bar_parts::{sessions_hint, spans};
 use super::footer_fit::{self, Tone, COPY_ICON, GAUGE_SEP};
 use super::theme;
 use crate::app::App;
+use crate::rail::nav::{self, Chrome};
 use crate::selection::{cells, Granularity};
 use crate::utils::paths::collapse_home;
 use unicode_width::UnicodeWidthStr;
@@ -65,8 +66,13 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         .then(sessions_hint)
         .unwrap_or_default();
     let lead_width = lead_spans.iter().map(Span::width).sum::<usize>();
+    // Navigation mode's letters lead the cwd and the context gauge, when shown; the rest fits beside them.
+    let letter = |chrome, shown: bool| super::rail::chrome_letter(app, chrome).filter(|_| shown);
+    let cwd_letter = letter(Chrome::Cwd, quit.is_none() && path.is_some());
+    let context_letter = letter(Chrome::Context, app.session.tokens.1 > 0);
+    let letters = [&cwd_letter, &context_letter].into_iter().flatten();
     let fitted = footer_fit::fit(footer_fit::Inputs {
-        width: area.width as usize,
+        width: (area.width as usize).saturating_sub(letters.map(Span::width).sum()),
         cwd: &cwd,
         lead: lead_width,
         copy_icon: path.is_some(),
@@ -82,8 +88,10 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let mut links = Vec::new();
     let cwd_start = left.len();
     if !fitted.cwd.is_empty() {
+        left.extend(cwd_letter);
         left.push(Span::styled(fitted.cwd, muted));
     }
+    let cwd_end = left.len();
     if let Some(path) = path.filter(|_| fitted.copy_icon) {
         left.push(Span::raw(" "));
         let start = left.len();
@@ -91,18 +99,17 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         links.push((start, left.len(), BarLinkAction::CopyPath(path)));
     }
     let mut right = Vec::new();
-    let context_width = fitted
-        .context
-        .iter()
-        .map(|(text, _)| text.width())
-        .sum::<usize>() as u16;
-    for gauge in [fitted.usage, fitted.context] {
+    let gauge = fitted.context.iter().map(|(text, _)| text.width());
+    let context_width =
+        (gauge.sum::<usize>() + context_letter.iter().map(Span::width).sum::<usize>()) as u16;
+    for (gauge, letter) in [(fitted.usage, None), (fitted.context, context_letter)] {
         if gauge.is_empty() {
             continue;
         }
         if !right.is_empty() {
             right.push(Span::styled(GAUGE_SEP, muted));
         }
+        right.extend(letter);
         right.extend(spans(gauge));
     }
     let left = Line::from(left);
@@ -114,7 +121,8 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
             .iter()
             .map(Span::width)
             .sum::<usize>() as u16;
-    let cwd_width = left.spans.get(cwd_start).map_or(0, Span::width) as u16;
+    let cwd_spans = left.spans.get(cwd_start..cwd_end).unwrap_or_default();
+    let cwd_width = cwd_spans.iter().map(Span::width).sum::<usize>() as u16;
     app.view.footer_cwd_area =
         match app.session.cwd.is_some() && cwd_width > 0 && cwd_x < area.right() {
             true => Rect::new(cwd_x, area.y, cwd_width.min(area.right() - cwd_x), 1),
@@ -170,7 +178,6 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     if app.view.mouse_position.is_some_and(|at| tokens_at(app, at)) {
         super::list_hover::paint_button(f.buffer_mut(), app.view.footer_tokens_area);
     }
-    use crate::rail::nav::{self, Chrome};
     if let Some(chrome @ (Chrome::Cwd | Chrome::Context)) = nav::focused(app) {
         super::list_hover::paint_button(f.buffer_mut(), nav::area(app, chrome));
     }

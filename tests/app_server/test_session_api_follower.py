@@ -790,7 +790,7 @@ async def test_hidden_approval_callbacks_do_not_change_followed_state_while_show
     watch.follow(follower, idle, owner)
     notices = 0
 
-    def on_change() -> None:
+    def on_change(_session_id: str | None) -> None:
         nonlocal notices
         notices += 1
 
@@ -970,7 +970,7 @@ async def test_approval_shown_before_callback_opened_still_updates_followed_stat
     watch.follow(follower, idle, owner)
     notices = 0
 
-    def on_change() -> None:
+    def on_change(_session_id: str | None) -> None:
         nonlocal notices
         notices += 1
 

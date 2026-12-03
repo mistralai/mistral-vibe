@@ -38,6 +38,10 @@ _BUCKET_AND_NAME_PARTS = 2
 _STARTING_HOLDER = ".starting"
 REMOVING_HOLDER = ".removing"
 _PRUNE_LOCK_FILENAME = ".prune"
+# A new worktree's folder exists, empty and unclaimed, until its claim is
+# written, and its claim names no session until the session starting in it
+# joins: either, younger than this, may be about to be used.
+RESERVATION_GRACE_S = 10 * 60
 _HELD_FILES: dict[Path, tuple[BinaryIO, int]] = {}
 _HELD_FILES_LOCK = Lock()
 
@@ -60,6 +64,9 @@ class WorktreeRecord(BaseModel):
     # Every session that worked here. The worktree is reaped once all of them
     # are archived or deleted, read from their own saved state.
     session_dirs: set[Path] = Field(default_factory=set)
+    # Set once any session holds the worktree, so a no-logging session
+    # (empty session_dirs) is kept until prune() rather than auto-reaped.
+    ever_held: bool = False
     # A removal an older Vibe requested and had not finished. Honoured, never
     # set, and withdrawn when a session joins.
     reap_requested: bool = False
@@ -137,6 +144,28 @@ class UnremovableMark(BaseModel):
 def managed_bucket_name(repo_root: Path, common_git_dir: Path) -> str:
     repo_hash = hashlib.sha256(str(common_git_dir).encode()).hexdigest()[:12]
     return f"{repo_root.name}-{repo_hash}"
+
+
+def unattached_and_young(
+    claim: WorktreeClaim,
+    record: WorktreeRecord,
+    now_s: float,
+    grace_s: float = RESERVATION_GRACE_S,
+) -> bool:
+    """A claim no session ever joined, made or rewritten less than
+    ``grace_s`` ago: the session it was made for may not have joined yet.
+    The newer of ``claimed_at`` and the record's file time counts, so a
+    checkout that took long, or a skewed clock, still gets the grace.
+    A checkout already moved to trash is never a young reservation.
+    """
+    if record.session_dirs or record.moved_checkout_admin is not None:
+        return False
+    newest = record.claimed_at.timestamp()
+    try:
+        newest = max(newest, os.stat(claim.directory / RECORD_FILENAME).st_mtime)
+    except OSError:
+        pass
+    return now_s - newest < grace_s
 
 
 def _claims_root() -> Path:
@@ -273,6 +302,13 @@ class WorktreeClaim:
         if not (self.directory / RECORD_FILENAME).exists():
             (self.directory / UNREMOVABLE_FILENAME).unlink(missing_ok=True)
             self._discard_empty_directories()
+
+    def clear_unremovable(self) -> None:
+        try:
+            (self.directory / UNREMOVABLE_FILENAME).unlink(missing_ok=True)
+        except OSError:
+            return
+        self._discard_empty_directories()
 
     def delete_recovery(self) -> None:
         (self.directory / RECOVERY_FILENAME).unlink(missing_ok=True)

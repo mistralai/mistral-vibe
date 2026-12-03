@@ -14,23 +14,25 @@ from vibe.core.paths._vibe_home import VIBE_HOME
 _POLL_SECONDS = 0.005
 
 
-def acquire_file_lock(file: Any, *, blocking: bool = False) -> None:
-    """Take an exclusive OS lock on an open file; raise BlockingIOError when held."""
+def acquire_file_lock(
+    file: Any, *, blocking: bool = False, shared: bool = False
+) -> None:
+    """Take an exclusive OS lock on an open file; raise BlockingIOError when held.
+
+    *shared* takes a POSIX shared lock instead, which other shared holders
+    can take at the same time and an exclusive one excludes. Windows has no
+    shared lock, so there it stays exclusive.
+
+    Never writes the file. On Windows the lock covers its first byte, past
+    the end of an empty file, which Windows allows and which conflicts with
+    another handle's lock on that byte all the same. POSIX locks the whole
+    file.
+    """
     if _is_windows():
         msvcrt = cast(Any, __import__("msvcrt"))
 
-        # Check the size, not a read, and write through the raw descriptor:
-        # a read or buffered write of the locked byte raises a raw
-        # PermissionError that must not escape this except.
-        descriptor = file.fileno()
-        try:
-            if os.fstat(descriptor).st_size == 0:
-                os.write(descriptor, b"\0")
-        except PermissionError:
-            # Byte 0 is locked by another handle; skip the seed and let the
-            # lock call below report the contention.
-            pass
-        os.lseek(descriptor, 0, os.SEEK_SET)
+        # Raw lseek: the lock starts at the descriptor's position.
+        os.lseek(file.fileno(), 0, os.SEEK_SET)
         try:
             mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
             msvcrt.locking(file.fileno(), mode, 1)
@@ -40,7 +42,9 @@ def acquire_file_lock(file: Any, *, blocking: bool = False) -> None:
     import fcntl
 
     try:
-        operation = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+        operation = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        if not blocking:
+            operation |= fcntl.LOCK_NB
         fcntl.flock(file.fileno(), operation)
     except OSError as exc:
         raise BlockingIOError from exc

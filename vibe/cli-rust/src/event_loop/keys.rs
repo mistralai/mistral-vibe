@@ -155,7 +155,20 @@ fn handle_input_event(
                 crate::code_preview::telemetry::closed(app, close);
                 return InputOutcome::Redraw { reset_blink: false };
             }
+            let copying_tip = app
+                .selection
+                .region
+                .as_ref()
+                .is_some_and(|sel| sel.owner == crate::selection::RegionId::Loading)
+                && input::is_copy_key(&key);
+            if !copying_tip {
+                app.user_hints.dismiss_completion();
+            }
             let exit = dispatch_key(app, client, config_tx, key, vim_pending);
+            // Typing into the composer dismisses a working tip for the rest of the turn.
+            if !app.chat_input.input.is_empty() {
+                app.user_hints.dismiss_active();
+            }
             // Recorded after the key acts, so a copy key's copy counts toward the preview.
             crate::code_preview::telemetry::closed(app, close);
             if exit {
@@ -175,6 +188,7 @@ fn handle_input_event(
         Some(Event::Paste(text)) => {
             drop_box_selection(app);
             crate::ui::notice::answered(app);
+            app.user_hints.dismiss_completion();
             match app.focus() {
                 // These surfaces take no text input and hide the composer; the paste is dropped.
                 Focus::Trust
@@ -197,6 +211,7 @@ fn handle_input_event(
                 Focus::Goal => crate::goal::paste(app, &text),
                 Focus::Question => crate::question_input::handle_paste(app, text),
                 Focus::ProxySetup => crate::proxy_setup::paste(app, &text),
+                Focus::ProviderKey => crate::provider_key::paste(app, &text),
                 Focus::Config => config::handle_paste(app, text),
                 Focus::ReleaseNotes => crate::release_notes::paste(app, &text),
                 Focus::Mcp => crate::mcp::search::paste(app, &text),
@@ -211,6 +226,9 @@ fn handle_input_event(
                     input::handle_paste(app, text);
                 }
                 Focus::SubagentList | Focus::Composer => input::handle_paste(app, text),
+            }
+            if !app.chat_input.input.is_empty() {
+                app.user_hints.dismiss_active();
             }
             InputOutcome::Redraw { reset_blink: false }
         }
@@ -303,6 +321,7 @@ pub(crate) fn dispatch_key(
         Focus::McpOAuth => input::handle_mcp_oauth_key(app, client, key),
         Focus::ConnectorAuth => input::handle_connector_auth_key(app, client, key),
         Focus::Rewind => crate::rewind::handle_key(app, client, key),
+        Focus::ProviderKey => crate::provider_key::handle_key(app, client, key),
         Focus::ThemePicker => input::handle_theme_key(app, client, key),
         Focus::ModelPicker => input::handle_model_key(app, client, key),
         Focus::LogLevelPicker => input::handle_log_level_key(app, client, key),

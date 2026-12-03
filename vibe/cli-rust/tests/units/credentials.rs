@@ -3,7 +3,7 @@
 //! against a real keychain — e2e runs pin `VIBE_TEST_DISABLE_KEYRING=1`.
 
 use super::setup_probe::locked_and_keyring_disabled;
-use vibe_rs::credentials::{oidc, resolve_api_key, resolve_api_key_for_client};
+use vibe_rs::credentials::{resolve_api_key, resolve_request_credential, RequestCredential};
 use vibe_rs::server::{CliAuthMechanism, Client};
 
 #[test]
@@ -65,14 +65,14 @@ fn bound_oidc_mechanism_overrides_disabled_rollout_flag() {
     let client = Client::stub();
     client.set_cli_auth_mechanism(CliAuthMechanism::Oidc);
     assert_eq!(
-        resolve_api_key_for_client("MISTRAL_API_KEY", Some(&client)).as_deref(),
-        Some(oidc::API_KEY_MARKER)
+        resolve_request_credential("MISTRAL_API_KEY", Some(&client)),
+        Some(RequestCredential::Oidc)
     );
-    // Custom providers never use the CLI OIDC marker.
+    // Custom providers never use CLI OIDC.
     std::env::set_var("CUSTOM_API_KEY", "custom-key");
     assert_eq!(
-        resolve_api_key_for_client("CUSTOM_API_KEY", Some(&client)).as_deref(),
-        Some("custom-key")
+        resolve_request_credential("CUSTOM_API_KEY", Some(&client)),
+        Some(RequestCredential::ApiKey("custom-key".into()))
     );
     std::env::remove_var("MISTRAL_API_KEY");
     std::env::remove_var("CUSTOM_API_KEY");
@@ -86,14 +86,14 @@ fn bound_api_key_mechanism_overrides_enabled_rollout_flag() {
     let client = Client::stub();
     client.set_cli_auth_mechanism(CliAuthMechanism::ApiKey);
     assert_eq!(
-        resolve_api_key_for_client("MISTRAL_API_KEY", Some(&client)).as_deref(),
-        Some("persisted-api-key")
+        resolve_request_credential("MISTRAL_API_KEY", Some(&client)),
+        Some(RequestCredential::ApiKey("persisted-api-key".into()))
     );
     // Legacy server (no cliAuthMechanism set) still falls back to env flag.
     let legacy = Client::stub();
     assert_eq!(
-        resolve_api_key_for_client("MISTRAL_API_KEY", Some(&legacy)).as_deref(),
-        Some(oidc::API_KEY_MARKER)
+        resolve_request_credential("MISTRAL_API_KEY", Some(&legacy)),
+        Some(RequestCredential::Oidc)
     );
     std::env::remove_var("VIBE_CLI_OIDC_ENABLED");
     std::env::remove_var("MISTRAL_API_KEY");

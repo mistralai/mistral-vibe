@@ -1,0 +1,46 @@
+[
+ {
+  "method": "session/continue",
+  "params": {
+   "agentConfig": {
+    "cwd": "<cwd>",
+    "terminalKey": "e2e-terminal"
+   },
+   "historyLimit": 200
+  }
+ },
+ {
+  "method": "telemetry/record",
+  "params": {
+   "correlateLastRequest": false,
+   "name": "vibe.navigation_mode.started",
+   "properties": {
+    "has_mouse_capture": true,
+    "landed_on": "conversation"
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000003"
+  }
+ },
+ {
+  "method": "session/history/list",
+  "params": {
+   "page": {
+    "cursor": "saved-40",
+    "direction": "backward",
+    "limit": 200
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000003"
+  }
+ },
+ {
+  "method": "session/history/list",
+  "params": {
+   "page": {
+    "cursor": "saved-20",
+    "direction": "backward",
+    "limit": 200
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000003"
+  }
+ }
+]

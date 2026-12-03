@@ -62,7 +62,12 @@ class _Parked:
         return None
 
     async def answer_held(
-        self, session_id: str, method: str, params: dict[str, object]
+        self,
+        session_id: str,
+        method: str,
+        params: dict[str, object],
+        *,
+        owner: Any = None,
     ) -> dict[str, object] | None:
         await asyncio.sleep(0.3)
         self.running = not self.stopped
@@ -100,11 +105,16 @@ class _ParkedUnderEarlierId(_Parked):
         return SimpleNamespace(session_id="after")
 
     async def answer_held(
-        self, session_id: str, method: str, params: dict[str, object]
+        self,
+        session_id: str,
+        method: str,
+        params: dict[str, object],
+        *,
+        owner: Any = None,
     ) -> dict[str, object] | None:
         if session_id != "after":
             return None
-        return await super().answer_held(session_id, method, params)
+        return await super().answer_held(session_id, method, params, owner=owner)
 
 
 @pytest.mark.asyncio
@@ -128,3 +138,19 @@ async def test_a_parked_session_is_reached_by_the_id_it_has_now(
     assert answered == {"queueItemId": "q-1"}
     assert not parked.stopped
     parked.running = False
+
+
+@pytest.mark.asyncio
+async def test_a_request_waits_for_a_channel_closing_the_session() -> None:
+    sessions = OpenSessions()
+    with sessions.closing("target"):
+        asking = asyncio.create_task(
+            sessions.answer_held(
+                "target", "session/rename", {}, owner=("desktop", "o", "w", "u")
+            )
+        )
+        await asyncio.sleep(0.05)
+        waited = not asking.done()
+
+    assert waited
+    assert await asking is None

@@ -88,7 +88,7 @@ fn the_light_glides_without_steps_between_cells_or_frames() {
 
 #[test]
 fn the_gradient_runs_from_the_selection_to_a_lighter_shade_tinted_toward_the_accent() {
-    let plain = Gradient::new(SELECTION, None, None);
+    let plain = Gradient::new(SELECTION, SELECTION, SELECTION);
     assert_eq!(plain.at(0.0), rgb(SELECTION));
     assert_eq!(plain.at(1.0), plain.light);
     let Color::Rgb(r, g, b) = plain.light else {
@@ -97,7 +97,7 @@ fn the_gradient_runs_from_the_selection_to_a_lighter_shade_tinted_toward_the_acc
     assert!(b > g && g > r, "same blue hue");
     assert!(luminance(plain.light) > luminance(rgb(SELECTION)));
     let (Color::Rgb(tinted_r, ..), Color::Rgb(plain_r, ..)) = (
-        Gradient::new(SELECTION, Some(ACCENT), None).light,
+        Gradient::new(SELECTION, ACCENT, SELECTION).light,
         plain.light,
     ) else {
         panic!("the light shade is RGB");
@@ -107,7 +107,7 @@ fn the_gradient_runs_from_the_selection_to_a_lighter_shade_tinted_toward_the_acc
 
 #[test]
 fn mid_animation_only_the_background_changes_brightest_where_the_light_is() {
-    let gradient = Gradient::new(SELECTION, Some(ACCENT), None);
+    let gradient = Gradient::new(SELECTION, ACCENT, SELECTION);
     let mut buf = selected_row();
     wave::paint(&mut buf, &ROW, MID_MS, FRAME_MS, gradient);
     assert!((0..60).all(|x| buf[(x, 0)].modifier == selected_row()[(x, 0)].modifier));
@@ -118,8 +118,20 @@ fn mid_animation_only_the_background_changes_brightest_where_the_light_is() {
 }
 
 #[test]
+fn a_stepped_gradient_sweeps_named_colors_across_the_selection() {
+    let gradient = Gradient::stepped(Color::Cyan, Color::LightCyan);
+    let mut buf = Buffer::empty(Rect::new(0, 0, 60, 1));
+    buf.set_style(buf.area, Style::default().bg(Color::Cyan));
+    wave::paint(&mut buf, &ROW, MID_MS, FRAME_MS, gradient);
+    let peak = brightest(Light::new(&ROW), 0, MID_MS);
+    assert_eq!(buf[(peak, 0)].bg, Color::LightCyan);
+    assert!((0..60).any(|x| buf[(x, 0)].bg == Color::Cyan));
+    assert!((0..60).all(|x| [Color::Cyan, Color::LightCyan].contains(&buf[(x, 0)].bg)));
+}
+
+#[test]
 fn the_selection_is_untouched_before_and_after_the_animation() {
-    let gradient = Gradient::new(SELECTION, Some(ACCENT), None);
+    let gradient = Gradient::new(SELECTION, ACCENT, SELECTION);
     for ms in [0.0, wave::DURATION_MS + FRAME_MS] {
         let mut buf = selected_row();
         wave::paint(&mut buf, &ROW, ms, FRAME_MS, gradient);
@@ -227,7 +239,7 @@ fn theme_gradients() -> Vec<(&'static str, Color, Color, Gradient)> {
         .filter_map(|t| {
             let selection = theme::channels(t.selection_bg)?;
             let text = theme::channels(theme::selection_fg_of(t))?;
-            let gradient = Gradient::new(selection, theme::channels(t.primary), Some(text));
+            let gradient = Gradient::new(selection, theme::channels(t.primary)?, text);
             Some((t.name, rgb(selection), rgb(text), gradient))
         })
         .collect()

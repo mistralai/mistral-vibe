@@ -49,6 +49,7 @@ question request."""
 NOTICE = "vibe.notice"
 AUTHORIZATION_REQUIRED = "vibe.authorization_required"
 TOOL_CLASSIFICATION = "vibe.tool_classification"
+TOOL_GATE = "vibe.tool_gate"
 SUBAGENT_REGISTERED = "vibe.subagent_registered"
 
 VIBE_SESSION_READ = "vibe/session/read"
@@ -57,6 +58,7 @@ _PASSED_THROUGH = {
     "mcp_authorization_required": AUTHORIZATION_REQUIRED,
     "connector_authorization_required": AUTHORIZATION_REQUIRED,
     "tool_classification": TOOL_CLASSIFICATION,
+    "tool_gate": TOOL_GATE,
 }
 """Runtime events carried whole, their ``type`` kept inside ``data``."""
 
@@ -299,6 +301,12 @@ def _callback_details(callback: JsonObject) -> dict[str, JsonValue] | None:
         details["openedAt"] = opened_at
     if detail.get("requiredPermissions"):
         details["requiredPermissions"] = detail["requiredPermissions"]
+    if detail.get("kind") != "user_input":
+        # The API callback has no choices, and a prompt may offer only some.
+        if isinstance(choices := detail.get("choices"), list):
+            details["choices"] = choices
+        if isinstance(gate := detail.get("gate"), str):
+            details["gate"] = gate
     return details if len(details) > 1 else None
 
 
@@ -327,6 +335,7 @@ __all__ = [
     "NOTICE",
     "SUBAGENT_REGISTERED",
     "TOOL_CLASSIFICATION",
+    "TOOL_GATE",
     "TURN_DETAILS",
     "TURN_QUEUE_UPDATED",
     "VIBE_SESSION_READ",

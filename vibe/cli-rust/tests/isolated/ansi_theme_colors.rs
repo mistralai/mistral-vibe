@@ -1,6 +1,7 @@
 //! Semantic color bindings for both ANSI themes.
 
 use ratatui::style::Color;
+use vibe_rs::ui::copy_light::gradient::{gradient, Gradient};
 use vibe_rs::ui::theme;
 
 #[test]
@@ -16,7 +17,7 @@ fn semantic_colors_match_theme_bindings() {
     theme::prepare_active("ansi-light", "ansi-light");
     assert_eq!(theme::chip_background(), Color::Gray);
     assert_eq!(theme::selection_bg(), Color::Cyan);
-    assert_eq!(theme::selection_fg(), Color::White);
+    assert_eq!(theme::selection_fg(), Color::Black);
     assert_eq!(theme::link_hover_style().fg, Some(Color::Gray));
     assert_eq!(theme::link_hover_style().bg, Some(Color::LightBlue));
     assert_eq!(theme::block_hover_bg(Color::Reset), Color::Gray);
@@ -53,5 +54,16 @@ fn semantic_colors_match_theme_bindings() {
     ] {
         theme::prepare_active(name, "ansi-dark");
         assert_eq!(theme::chip_background(), expected, "{name}");
+    }
+}
+
+#[test]
+fn the_copy_light_sweeps_a_bright_band_on_both_ansi_themes() {
+    for (name, selection, band) in [
+        ("ansi-dark", Color::LightBlue, Color::White),
+        ("ansi-light", Color::Cyan, Color::LightCyan),
+    ] {
+        theme::prepare_active(name, name);
+        assert_eq!(gradient(), Gradient::stepped(selection, band), "{name}");
     }
 }

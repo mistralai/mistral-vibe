@@ -22,6 +22,12 @@ pub enum SignInEvent {
     Started {
         sign_in_url: String,
     },
+    DeviceFlowStarted,
+    DeviceCodeReady {
+        verification_uri: String,
+        verification_uri_complete: Option<String>,
+        user_code: String,
+    },
     StatusChanged(SignInStatus),
     Completed {
         api_key: String,

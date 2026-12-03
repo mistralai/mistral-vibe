@@ -1929,21 +1929,26 @@ class SubagentController:
             )
 
     async def _adopt_current_bindings(self) -> None:
-        """Move every restored child onto its type's current binding.
+        """Move each restored child with work to recover onto its type's
+        current binding.
 
         A child continues under the current binding the way a resumed root
         continues under the current configuration: a Turn the stop cut is ended
         by the child's own recovery, not by its parent. Only a child that cannot
         take a binding, because its type is gone or its Host cannot write it, is
-        settled here, since nothing can reopen it to recover its own work.
+        settled here, since nothing can reopen it to recover its own work. Every
+        other child adopts its binding when it is next opened, so a resume does
+        not touch the store of each subagent the Session ever had.
         """
         async with self._graph_lock:
             previous = self._subagents()
             state = previous.model_copy(deep=True)
+            recoverable = _recoverable_children(state)
             stale = [
                 name
                 for name, child in state.children.items()
-                if _may_have_child_store(child.state)
+                if name in recoverable
+                and _may_have_child_store(child.state)
                 and (binding := self._bindings.get(child.agent_type)) is not None
                 and not _binding_matches(binding, child)
             ]
@@ -2366,6 +2371,19 @@ def _unbindable_recoverable_children(
     instead of failing preflight, and keeps their receipts from reaching a
     ``_binding`` that would reject them.
     """
+    unbindable: set[str] = set()
+    for name in _recoverable_children(state):
+        child = state.children[name]
+        binding = bindings.get(child.agent_type)
+        if binding is None or not _binding_matches(binding, child):
+            unbindable.add(name)
+    return frozenset(unbindable)
+
+
+def _recoverable_children(state: SubagentRuntimeState) -> frozenset[str]:
+    """Children a resume reaches: running, being created or closed, or the
+    target of an operation still open (an idle close needs only the store).
+    """
     open_operations = {
         receipt.agent_name
         for receipt in state.operation_receipts.values()
@@ -2374,14 +2392,11 @@ def _unbindable_recoverable_children(
         )
         and not isinstance(active.target, CloseIdleTarget)
     }
-    unbindable: set[str] = set()
-    for name, child in state.children.items():
-        if name not in open_operations and not is_unsettled(child):
-            continue
-        binding = bindings.get(child.agent_type)
-        if binding is None or not _binding_matches(binding, child):
-            unbindable.add(name)
-    return frozenset(unbindable)
+    return frozenset(
+        name
+        for name, child in state.children.items()
+        if name in open_operations or is_unsettled(child)
+    )
 
 
 def _settle_children_for_restore(

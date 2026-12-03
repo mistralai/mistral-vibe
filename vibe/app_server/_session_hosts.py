@@ -52,6 +52,10 @@ class HostedSendParams(SessionPeerSendParams):
 
 
 class SessionHost(Protocol):
+    """A host's sessions relay their user's words, so ``_sender_meta`` gives
+    their messages the ``relays_user`` role.
+    """
+
     @property
     def max_reply_chars(self) -> int: ...
 

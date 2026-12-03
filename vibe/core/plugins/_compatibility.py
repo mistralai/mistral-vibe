@@ -148,8 +148,29 @@ class PluginFormatAdapter(Protocol):
     ) -> PluginAdapterResult: ...
 
 
+NATIVE_MANIFEST_REL_PATH = "plugin.json"
+FOREIGN_MANIFEST_MARKERS: tuple[tuple[DetectedPluginFormat, str], ...] = (
+    (DetectedPluginFormat.CODEX, ".codex-plugin/plugin.json"),
+    (DetectedPluginFormat.CLAUDE_CODE, ".claude-plugin/plugin.json"),
+    (DetectedPluginFormat.KIMI_CODE, "kimi.plugin.json"),
+    (DetectedPluginFormat.KIMI_CODE, ".kimi-plugin/plugin.json"),
+)
+OPENCODE_CONFIG_REL_PATHS: tuple[str, ...] = (
+    "opencode.json",
+    "opencode.jsonc",
+    ".opencode/opencode.json",
+    ".opencode/opencode.jsonc",
+)
+PLUGIN_MANIFEST_REL_PATHS: tuple[str, ...] = (
+    NATIVE_MANIFEST_REL_PATH,
+    *(rel_path for _, rel_path in FOREIGN_MANIFEST_MARKERS),
+    "package.json",
+    *OPENCODE_CONFIG_REL_PATHS,
+)
+
+
 def detect_plugin_source_format(root: Path) -> PluginFormatDetection:
-    native_manifest = root / "plugin.json"
+    native_manifest = root / NATIVE_MANIFEST_REL_PATH
     native_schema = _read_schema_id(native_manifest)
     if native_schema == _NATIVE_SCHEMA:
         return PluginFormatDetection(
@@ -166,12 +187,8 @@ def detect_plugin_source_format(root: Path) -> PluginFormatDetection:
         )
 
     markers: list[tuple[DetectedPluginFormat, Path]] = []
-    for source_format, marker in (
-        (DetectedPluginFormat.CODEX, root / ".codex-plugin" / "plugin.json"),
-        (DetectedPluginFormat.CLAUDE_CODE, root / ".claude-plugin" / "plugin.json"),
-        (DetectedPluginFormat.KIMI_CODE, root / "kimi.plugin.json"),
-        (DetectedPluginFormat.KIMI_CODE, root / ".kimi-plugin" / "plugin.json"),
-    ):
+    for source_format, rel_path in FOREIGN_MANIFEST_MARKERS:
+        marker = root / rel_path
         if marker.is_file():
             markers.append((source_format, marker))
     markers.extend(
@@ -273,12 +290,8 @@ def _opencode_markers(root: Path) -> tuple[Path, ...]:
     package_marker = _opencode_package_marker(root, package_path)
     if package_marker is not None and package_marker not in markers:
         markers.append(package_marker)
-    for path in (
-        root / "opencode.json",
-        root / "opencode.jsonc",
-        root / ".opencode" / "opencode.json",
-        root / ".opencode" / "opencode.jsonc",
-    ):
+    for rel_path in OPENCODE_CONFIG_REL_PATHS:
+        path = root / rel_path
         if path.is_file() and path not in markers:
             markers.append(path)
     skill_dir = root / ".opencode" / "skills"

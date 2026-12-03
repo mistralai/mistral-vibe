@@ -16,13 +16,15 @@ from acp.schema import (
     ToolCallStart,
 )
 
+from vibe.app_server._grant_scope_text import grant_scope_text
 from vibe.app_server.config import ConfigView, ProxySettingsView
 from vibe.app_server.models import (
     AgentSummary,
     AgentType,
+    ApprovalCallbackDetail,
+    ApprovalDecisionType,
     ApprovalPolicySummary,
     PathGrantScope,
-    RequiredPermission,
 )
 from vibe.utils.tool_presentation import path_scope_label
 
@@ -42,16 +44,36 @@ _KIND_ALLOW_ONCE: PermissionOptionKind = "allow_once"
 _KIND_ALLOW_ALWAYS: PermissionOptionKind = "allow_always"
 _KIND_REJECT_ONCE: PermissionOptionKind = "reject_once"
 
+_ANSWERS = {
+    ToolOption.ALLOW_ONCE: ApprovalDecisionType.APPROVE,
+    ToolOption.ALLOW_ALWAYS: ApprovalDecisionType.APPROVE_FOR_SESSION,
+    ToolOption.ALLOW_SESSION_EXACT: ApprovalDecisionType.APPROVE_FOR_SESSION,
+    ToolOption.ALLOW_SESSION_DIRECTORY_RECURSIVE: ApprovalDecisionType.APPROVE_FOR_SESSION,
+    ToolOption.ALLOW_ALWAYS_PERMANENT: ApprovalDecisionType.APPROVE_PERMANENTLY,
+    ToolOption.ALLOW_PERMANENT_EXACT: ApprovalDecisionType.APPROVE_PERMANENTLY,
+    ToolOption.ALLOW_PERMANENT_DIRECTORY_RECURSIVE: ApprovalDecisionType.APPROVE_PERMANENTLY,
+    ToolOption.REJECT_ONCE: ApprovalDecisionType.DENY,
+}
 
-def build_permission_options(
-    required_permissions: list[RequiredPermission],
-    path_scope_choices: list[PathGrantScope] | None = None,
-) -> list[PermissionOption]:
+
+def build_permission_options(detail: ApprovalCallbackDetail) -> list[PermissionOption]:
+    return [
+        option
+        for option in _permission_options(detail)
+        if _ANSWERS[ToolOption(option.option_id)] in detail.choices
+    ]
+
+
+def _permission_options(detail: ApprovalCallbackDetail) -> list[PermissionOption]:
+    required_permissions = detail.required_permissions
+    path_scope_choices = detail.path_scope_choices
     # The webview parses these snake_case keys (invocation_pattern,
     # session_pattern); RequiredPermission has a camel alias generator, so
     # dumping by_alias would emit camelCase and blank the displayed patterns.
     permissions_meta = [
-        permission.model_dump(mode="json", exclude_none=True)
+        permission.model_dump(
+            mode="json", exclude_none=True, exclude={"reads_only", "secret"}
+        )
         for permission in required_permissions
     ]
     session_meta = (
@@ -105,13 +127,19 @@ def build_permission_options(
         ),
         PermissionOption(
             option_id=ToolOption.ALLOW_ALWAYS,
-            name="Allow for remainder of this session",
+            name=_scoped(
+                "Allow for remainder of this session",
+                detail,
+                ApprovalDecisionType.APPROVE_FOR_SESSION,
+            ),
             kind=_KIND_ALLOW_ALWAYS,
             field_meta=session_meta,
         ),
         PermissionOption(
             option_id=ToolOption.ALLOW_ALWAYS_PERMANENT,
-            name="Always allow",
+            name=_scoped(
+                "Always allow", detail, ApprovalDecisionType.APPROVE_PERMANENTLY
+            ),
             kind=_KIND_ALLOW_ALWAYS,
             field_meta=session_meta,
         ),
@@ -119,6 +147,13 @@ def build_permission_options(
             option_id=ToolOption.REJECT_ONCE, name="Deny", kind=_KIND_REJECT_ONCE
         ),
     ]
+
+
+def _scoped(
+    label: str, detail: ApprovalCallbackDetail, answer: ApprovalDecisionType
+) -> str:
+    scope = grant_scope_text(detail.grant_scopes.get(answer, []))
+    return f"{label} ({scope})" if scope else label
 
 
 def is_jetbrains_client(client_info: Implementation | None) -> bool:

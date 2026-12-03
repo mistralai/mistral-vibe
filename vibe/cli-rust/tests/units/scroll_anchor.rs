@@ -6,7 +6,7 @@ const VIEWPORT: u16 = 20;
 
 /// Top document line rendered after a frame whose document grew to `total`.
 fn top_line(scroll: &mut u16, target: &mut u16, total: u16, last_total: u16) -> u16 {
-    absorb_growth(scroll, target, total, last_total);
+    absorb_growth(scroll, target, total, last_total, false);
     scroll_view(total, VIEWPORT, *scroll).position
 }
 

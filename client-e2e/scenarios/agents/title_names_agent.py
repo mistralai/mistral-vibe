@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from e2e.app_server.agents import LEAN, WITH_LEAN, runtime_read
+from e2e.app_server.agents import REVIEWER, WITH_REVIEWER, runtime_read
 from e2e.app_server.scenario import Timeline, take_snapshot
 
-handshake = {"runtime/read": runtime_read(WITH_LEAN, active=LEAN)}
+handshake = {"runtime/read": runtime_read(WITH_REVIEWER, active=REVIEWER)}
 
 timeline: Timeline = ["", take_snapshot()]
 
-screen_contains = ("lean · accept edits",)
+screen_contains = ("reviewer · accept edits",)

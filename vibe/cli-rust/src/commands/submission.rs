@@ -133,14 +133,9 @@ pub fn submit(
     if !matches!(
         &classified,
         ClassifiedInput::SlashCommand { .. } | ClassifiedInput::RemovedCommand { .. }
-    ) {
-        if reject_while_shell_runs(app, &value) {
-            return false;
-        }
-        if app.agents.installing {
-            reject_input(app, &value, "Wait for the agent install to finish.".into());
-            return false;
-        }
+    ) && reject_while_shell_runs(app, &value)
+    {
+        return false;
     }
     match classified {
         ClassifiedInput::SlashCommand { command } => {
@@ -256,23 +251,16 @@ fn command_hint(app: &App, command: &str) -> Option<&'static str> {
     if !is_side_channel(command) {
         return idle_hint(app, drops_queue(command));
     }
-    let job_running = app.compacting || app.agents.installing;
-    (job_running && waits_for_jobs(command)).then_some("wait for the current job to finish.")
+    (app.compacting && waits_for_jobs(command)).then_some("wait for the current job to finish.")
 }
 
-/// What a typed `/model` or `/thinking` would say now, `None` when it would run at once.
-pub(crate) fn idle_command_refusal(app: &App) -> Option<String> {
-    if accepts_idle_command(app) {
-        return None;
-    }
+/// Why a click or navigation-mode Enter cannot open `/model` or `/thinking` now.
+/// A failed session keeps every typed draft without a word; a click and navigation mode say why.
+pub(crate) fn model_command_refusal(app: &App) -> Option<String> {
     if matches!(app.session.status, Status::Starting | Status::Failed) {
         return Some("The session is not ready yet; try again in a moment.".to_owned());
     }
-    if shell_in_flight(app) {
-        return Some(SHELL_REFUSAL.to_owned());
-    }
-    let hint = idle_hint(app, false).unwrap_or("wait for the current job to finish.");
-    Some(format!("Slash commands cannot be queued — {hint}"))
+    command_hint(app, "/model").map(|hint| format!("Slash commands cannot be queued — {hint}"))
 }
 
 /// Why rewind mode, which drops the queue, cannot open now: double-Esc follows typed `/rewind`'s gate.
@@ -280,7 +268,7 @@ pub(crate) fn rewind_hint(app: &App) -> Option<&'static str> {
     idle_hint(app, true)
 }
 
-/// Whether a typed non-side-channel command such as `/model` would run at once: `submit`'s gates, without deferring or rejecting.
+/// Whether a typed non-side-channel command such as `/config` would run at once: `submit`'s gates, without deferring or rejecting.
 pub(crate) fn accepts_idle_command(app: &App) -> bool {
     !matches!(app.session.status, Status::Starting | Status::Failed)
         && !shell_in_flight(app)
@@ -306,11 +294,9 @@ fn reject_hint(app: &App) -> Option<&'static str> {
     (!app.queue.is_empty()).then_some("wait for the current job to finish.")
 }
 
-/// A turn, a compaction or an agent install is running.
+/// A turn or a compaction is running.
 fn working(app: &App) -> bool {
-    matches!(app.session.status, Status::Generating { .. })
-        || app.compacting
-        || app.agents.installing
+    matches!(app.session.status, Status::Generating { .. }) || app.compacting
 }
 
 pub(super) fn clear_and_remember(app: &mut App, value: &str) {
@@ -359,10 +345,11 @@ pub fn interrupt_turn(app: &mut App, client: &Arc<Client>) {
 pub fn send_interrupt(app: &mut App, client: &Arc<Client>) {
     let (Some(session_id), Some(turn_id)) = (
         app.session.session_id.clone(),
-        app.session.active_turn_id.take(),
+        app.session.active_turn_id.clone(),
     ) else {
         return;
     };
+    app.set_active_turn(None);
     let client = client.clone();
     crate::work::spawn(async move {
         let params = TurnInterruptParams {

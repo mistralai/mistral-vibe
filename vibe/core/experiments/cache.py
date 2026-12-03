@@ -19,7 +19,11 @@ from vibe.core.config._self_hosted import experiments_allowed
 from vibe.core.experiments._constants import EVAL_CACHE_TTL_SECONDS
 from vibe.core.experiments.models import EvalResponse
 from vibe.core.paths import EXPERIMENT_EVAL_CACHE_FILE, EXPERIMENT_HELD_EVAL_CACHE_FILE
-from vibe.core.utils.keyed_json_cache import load_keyed_entry, store_keyed_entry
+from vibe.core.utils.keyed_json_cache import (
+    load_all_keyed_records,
+    load_keyed_entry,
+    store_keyed_entry,
+)
 from vibe.observability.logging import logger
 
 if TYPE_CHECKING:
@@ -57,6 +61,16 @@ def store_cached_eval_response(
     store_keyed_entry(
         EXPERIMENT_EVAL_CACHE_FILE.path, key, response.model_dump(mode="json")
     )
+
+
+def load_all_cached_eval_records() -> dict[str, tuple[EvalResponse, int]]:
+    return load_all_keyed_records(
+        EXPERIMENT_EVAL_CACHE_FILE.path, parse=_parse_eval_payload
+    )
+
+
+def is_eval_record_fresh(stored_at: int, *, now: float) -> bool:
+    return stored_at > int(now) - EVAL_CACHE_TTL_SECONDS
 
 
 def clear_cached_eval_responses() -> None:

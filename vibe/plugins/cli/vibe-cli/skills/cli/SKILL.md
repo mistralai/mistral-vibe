@@ -70,7 +70,7 @@ popup, reverse-search matches and the queued prompts.
 | `Ctrl+Shift+C`, `Cmd+C`, `Ctrl+C` | Copy the selection (`Ctrl+C` without a selection interrupts or quits) |
 | `Cmd+Z` / `Cmd+Y` | Undo / redo (`Ctrl+Z` / `Ctrl+Y` on Windows) |
 | `Enter` | Send |
-| `Ctrl+J`, `Shift+Enter`, `Alt+Enter`, `Ctrl+M` | Insert a newline (`Shift+Enter` and `Ctrl+M` only where the terminal reports them) |
+| `Ctrl+J`, `Shift+Enter`, `Alt+Enter`, `Ctrl+M` | Insert a newline (`Shift+Enter` and `Ctrl+M` only where the terminal reports them; inside tmux, `Shift+Enter` needs `set -s extended-keys on` in `~/.tmux.conf`, plus `set -as terminal-features '*:extkeys'` when the outer terminal lacks `extkeys`) |
 | `Tab` | Complete `/` commands and `@` file and plugin mentions |
 | `Ctrl+R` / `Ctrl+S` | Search prompt history / stash the draft |
 | `Ctrl+G` | Edit the draft in `$VISUAL`, `$EDITOR` or `nano` |
@@ -82,10 +82,10 @@ Other keys in the main view:
 | --- | --- |
 | `Esc` | Interrupt the turn; twice on an empty prompt opens rewind, twice on a draft clears it |
 | `Ctrl+C` / `Ctrl+D` / `Ctrl+Z` | Interrupt or quit / quit on an empty prompt / suspend (see Exit) |
-| `Shift+Tab` | Cycle the approval policy; clicking the mode on the input box, or `Enter` on it in navigation mode, opens the mode picker: `Enter` switches the session and saves it as `default_approval_policy`, `s` switches this session only |
+| `Shift+Tab` | Cycle the approval policy; clicking the mode on the input box, or `Enter` on it in navigation mode, opens the mode picker: `Enter` switches the session and saves it as `default_approval_policy`, `s` switches this session only. While the agent asks several questions at once, `Tab`/`Shift+Tab` (or `←→`, or a click on a tab) switch between them instead |
 | `Shift+Up/Down` | Scroll the transcript |
 | `Ctrl+O` | Expand or collapse every tool group and result |
-| `Ctrl+X` | Navigation mode. It starts on the conversation's newest item, its whole block tinted (inside an open group, from the item's own column): `↑↓` (or `jk`) walk messages, tool calls, groups and `Worked for` groups, `→`/`l` unfolds an item then steps into an open group, `←`/`h` folds it then steps back to its group, `Space`/`Enter` folds or unfolds (on a subagent call, `Enter` opens its view and `Space` folds it), `c` copies the item as shown, `m` copies an answer's Markdown, `r` rewinds to a prompt. `↓` past the newest item reaches the status rail chips (their jump letters work throughout), then the input box's model, thinking level and mode, then the footer's working directory and context gauge, where `Enter` opens the chip, `/model`, `/thinking`, the mode picker or `/context`, or copies the working directory. `Esc` leaves. Without mouse capture, the empty input box shows `Ctrl+X navigate` |
+| `Ctrl+X` | Navigation mode. It starts on the conversation's newest item, its whole block tinted (inside an open group, from the item's own column): `↑↓` (or `jk`) walk messages, tool calls, groups and `Worked for` groups, `→`/`l` unfolds an item then steps into an open group, `←`/`h` folds it then steps back to its group, `Space`/`Enter` folds or unfolds (on a subagent call, `Enter` opens its view and `Space` folds it), `c` copies the item as shown, `m` copies an answer's Markdown, `r` rewinds to a prompt; in a resumed session, `↑` on the oldest loaded item pages older history in, as scrolling to the top does. `↓` past the newest item reaches the status rail chips (their jump letters work throughout), then the input box's model, thinking level and mode, then the footer's working directory and context gauge, where `Enter` opens the chip, `/model`, `/thinking`, the mode picker or `/context`, or copies the working directory. Throughout the mode a letter leads each of these targets, shifting them by two cells: `e` model, `i` thinking level, `a` mode, `w` copies the working directory, `x` context; like the chips' letters they work from anywhere in the mode, the conversation included, and closing what a letter opened (or a copy) puts the cursor back where it was, on the message, chip or target. `Esc` leaves. Without mouse capture, the empty input box shows `Ctrl+X navigate` |
 | `Ctrl+T` | Start or stop voice recording (with voice mode on) |
 | `Cmd+\`, `Alt+\` | Dock the todo list on the right |
 | `Ctrl+\` | Toggle the debug console |
@@ -150,6 +150,17 @@ transcript rows. A prompt a scheduled loop sent pins as its folded title
 scrolls the transcript back to that prompt. Set it to `false` through `/config`,
 or edit `config.toml` and run `/reload`; no restart is needed.
 
+`enable_user_hints` (default `true`) shows occasional one- or two-line tips
+about Vibe CLI shortcuts and commands: on the reserved row above the loading
+line once a turn has been running for 30 seconds, and occasionally above the
+composer after a completed reply (starting from the third turn, spaced by at
+least three turns, at most twice per session, and skipped when a tip already
+appeared while waiting). Tips are filtered to active features, never repeat
+within a session until exhausted, stay selectable for copying, hide on cramped
+terminals or when another overlay is open, and dismiss as soon as you start
+typing. Set `enable_user_hints = false` through `/config` or `config.toml` +
+`/reload` to turn them off live without restarting.
+
 `collapse_turn_details = true` collapses a turn once its final answer arrives:
 the intermediate assistant messages, reasoning and tool calls move into one
 group above the answer, headed `⏵ Worked for 1m 12s · 2 messages · 3 tool calls`.
@@ -180,7 +191,7 @@ mode, yank/paste, count or `:` command.
 - **Copy shortcuts**: `Ctrl+Y` and `Ctrl+Shift+C` both copy the current selection to the clipboard. On macOS and Linux, with nothing selected, `Ctrl+Y` yanks (pastes back) the text the last `Ctrl+K`, `Ctrl+Shift+K`, `Ctrl+U`, `Ctrl+W`, `Alt+D` or word delete removed from the input box. Each kill replaces the previous one. When autocopy is enabled (default), releasing the mouse over a selection also copies automatically, as does a drag that ends without a release (the terminal losing focus, or a key other than `Esc`, which aborts the drag without copying). Each successful copy flashes a brief inline "Copied to clipboard" notice, on the row above the status rail while the rail shows.
 - **Multi-click selection**: Double-click selects a word, triple-click selects the current paragraph; dragging extends the selection at the same granularity. Clicking a collapsible transcript entry (tool group, tool call, reasoning) toggles it on every click; drag to select its text.
 - **Code link preview**: Resting the pointer on a transcript link to a local file (a path, `file://` or editor link such as `vscode://file/...:12`) for 300 ms opens a popup with the file's code around the linked lines, as it is on disk. The wheel and scrollbar scroll it, its code can be selected and copied without line numbers, and moving off the link, `Esc`, any other key or a click outside it closes it.
-- **Terminal-native selection**: `enable_mouse_capture = false` (or `VIBE_ENABLE_MOUSE_CAPTURE=false`) turns mouse capture off, so the terminal's own selection and copy work instead of in-app selection; depending on the terminal, some other mouse interactions such as clicks are disabled too. It applies live from `/config` or `/reload`. Inside a tmux session whose `mouse` option is off (the default before tmux 3.8), Vibe behaves as if this setting were `false`, re-reading the option at startup and when resuming from suspend or an external editor. At startup it also shows a warning explaining that the wheel then scrolls the terminal instead of the conversation (fix with `set -g mouse on` in `~/.tmux.conf`, or scroll with `Shift+Up/Down`); `Ctrl+X` then `h` removes it and stores the dismissal in `cache.toml` (`[tmux_mouse_hint]`), so it never shows again. The warning also goes away when tmux's `mouse` is found on after a suspend or the external editor, or when `enable_mouse_capture` is turned off. Native selection only covers the visible screen; `Shift+Up/Down` always scrolls the transcript. In some terminals the mouse wheel then sends Up/Down keys, which recall prompt history in the input box.
+- **Terminal-native selection**: `enable_mouse_capture = false` (or `VIBE_ENABLE_MOUSE_CAPTURE=false`) turns mouse capture off, so the terminal's own selection and copy work instead of in-app selection; depending on the terminal, some other mouse interactions such as clicks are disabled too. It applies live from `/config` or `/reload`. Inside a tmux session whose `mouse` option is off (the default before tmux 3.8), Vibe behaves as if this setting were `false`, re-reading the option at startup and when resuming from suspend or an external editor. At startup it also shows a warning explaining that the wheel then scrolls the terminal instead of the conversation (fix with `set -g mouse on` in `~/.tmux.conf`, or scroll with `Shift+Up/Down`); `Ctrl+X` then `h` removes it, with the Shift+Enter warning when both show, and stores the dismissal in `cache.toml` (`[tmux_mouse_hint]`), so it never shows again. The warning also goes away when tmux's `mouse` is found on after a suspend or the external editor, or when `enable_mouse_capture` is turned off. Native selection only covers the visible screen; `Shift+Up/Down` always scrolls the transcript. In some terminals the mouse wheel then sends Up/Down keys, which recall prompt history in the input box.
 - **Warnings**: Config issues, config validation warnings, and the warnings the
   app server reports before the first turn (an MCP server or connector that
   failed to load, a model whose context window is unknown) are listed together in one
@@ -189,13 +200,33 @@ mode, yank/paste, count or `:` command.
   `⚠` line in the conversation. Errors always appear as their own `✗` line.
 - **Clipboard tools**: Copies use `pbcopy` on macOS and `clip` on Windows; on Linux they try `wl-copy`, then `xclip`, then `xsel`. Vibe always also sends the text through OSC 52, and over SSH it relies on OSC 52 alone. Inside tmux, it instead runs `tmux load-buffer -w` to fill a tmux paste buffer and forward the text to the attached terminal's clipboard. If tmux's `set-clipboard` is `off`, or the terminal lacks the `Ms` capability, it falls back to OSC 52 passthrough. When no native copy succeeds, the notice reads `Copied · <hint>` instead (auth URL copies read `Auth URL copied · <hint>`). On local Linux the hint is `if paste fails, Shift+select or install xclip`; elsewhere, including over SSH, it is `if paste fails, Shift+select (Option in iTerm2, Fn in Terminal.app)`. Shift+select uses the terminal's native selection.
 - **Opening links**: Clicked web links open with `open` on macOS, `rundll32` on Windows and `xdg-open` on Linux and BSD. On Linux and BSD, a set `BROWSER` environment variable takes precedence: `:`-separated commands tried in order, `%s` replaced by the URL (appended when absent), `%c` by `:` and `%%` by `%`; each runs detached from the terminal. Over SSH, point `BROWSER` at a command that forwards the URL to your local machine. Editor and `file://` links always use the platform opener.
+### tmux
+
+Vibe's tmux integration needs tmux 3.2 or later, which sets `TERM_PROGRAM=tmux` in its panes; a terminal started from a pane, such as VS Code's, keeps `TMUX` but names itself, so Vibe treats it as that terminal. Recommended `~/.tmux.conf` for Vibe; restart tmux after changing it, since `terminal-features` and `focus-events` apply only when a client attaches:
+
+```tmux
+set -s extended-keys on
+set -as terminal-features '*:extkeys'
+set -g focus-events on
+set -g mouse on
+set -as terminal-features '*:hyperlinks'
+set -g set-titles on
+set -g set-titles-string '#T'
+```
+
+- **Shift+Enter**: tmux swallows the kitty keyboard request, so Vibe asks for modifyOtherKeys when tmux's `extended-keys` is on or always; then `Shift+Enter` inserts a newline in either `extended-keys-format` (`CSI 13;2u` or xterm's `CSI 27;2;13~`, which Vibe's vendored crossterm decodes). With `extended-keys off`, the default, tmux sends a plain Enter; `Ctrl+J` always inserts a newline. When a setting or the outer terminal's `extkeys` feature is missing, a startup warning lists the lines to add; `Ctrl+X` then `h` hides it for good, along with the `mouse off` warning when both show (`[tmux_keys_hint]` and `[tmux_mouse_hint]` in `cache.toml`), and it goes away once tmux reports the settings after a suspend or the external editor.
+- **Notifications**: with `focus-events on`, tmux forwards the terminal's focus changes. With it off (the default), Vibe polls tmux every second and treats its pane as focused when it is the active pane of the active window of an attached session, so the bell and the `Action Required`/`Task Complete` title fire when another tmux window, pane or session is shown, but not when another application has focus.
+- **Theme**: `theme = "auto"` reads the attached terminal's background, which tmux answers for it.
+- **Terminal detection**: tmux sets `TERM_PROGRAM=tmux`, so Vibe names the outer terminal (iTerm2, Ghostty, kitty, WezTerm, Alacritty, VS Code or Cursor) from tmux's `client_termtype`.
+- **Mouse**: `mouse on` lets the wheel scroll the conversation (see Terminal-native selection); tmux drops pointer-shape changes, so the pointer keeps its shape.
+- **Links and titles**: `terminal-features '*:hyperlinks'` keeps links clickable, and `set-titles on` shows Vibe's title in the outer terminal's window.
+
 ## CLI Parameters
 
 ```
 vibe [PROMPT]                       # Start interactive session with optional prompt
 vibe -p TEXT / --prompt TEXT         # Programmatic mode using `default_agent` and `default_approval_policy`, one-shot, exit. Calls needing approval are denied, so an agent's `[tools.bash] allowlist` limits the shell to those commands
 vibe -p TEXT --auto-approve          # Programmatic mode with all tool calls approved
-vibe -p TEXT --agent lean --yolo      # Lean agent with all tool calls approved
 vibe --agent NAME                   # Select the agent (falls back to `default_agent` config). A policy name still selects that approval policy
 vibe --approval-policy NAME         # Select the approval policy: ask, accept-edits, smart-approve, auto-approve (falls back to `default_approval_policy`, whatever the agent)
 vibe --smart-approve                # Same as --approval-policy smart-approve
@@ -232,8 +263,8 @@ A text run whose agent finishes without an answer says so on stderr.
 
 - `/help` - Show help message
 - `/config` - Full-screen settings browser. Fields show their value and origin layer (default / TOML / env / override). Type to filter, arrows to move, Enter to edit; booleans toggle, closed-set fields (theme, models) pick from a list, scalars edit inline, complex fields open a JSON editor. The edit modal shows an inspector of the layers setting the field; edits persist to the user config (`~/.vibe/config.toml`) by default, `Tab` cycles the save target through the project config (`.vibe/config.toml`, when the project layer is active) and the ephemeral session override (until restart), and `Ctrl+R` clears the field one writable layer at a time toward the default. The `tools` field opens a grouped tool list with a per-tool config editor (permission, allow/deny lists, `Ctrl+E` for raw JSON). Enabling/disabling whole MCP servers or connectors stays in `/mcp`.
-- `/model` - Select active model. The picker's `/` focuses a fuzzy search that filters the list live; arrows move, Enter saves to config, `s` keeps the pick for this session only, Esc leaves search, clears the filter, then closes. When your plan locks a model, opening the picker checks for models a plan upgrade unlocked ("· Checking for new models…" next to the title) and adds them to the open list. The footer shows the active model and its thinking level (`Name[level]`) before the context gauge; clicking it opens `/model` and keeps the prompt being typed (only while idle, like the typed command).
-- `/thinking` - Select thinking level; `/thinking <level>` (e.g. `/thinking high`) saves a level the model offers without opening the picker
+- `/model` - Select active model. The picker's `/` focuses a fuzzy search that filters the list live; arrows move, Enter saves to config, `s` keeps the pick for this session only, Esc leaves search, clears the filter, then closes. When your plan locks a model, opening the picker checks for models a plan upgrade unlocked ("· Checking for new models…" next to the title) and adds them to the open list. Models whose provider key is missing are listed last under "Add an API key to use"; picking one asks for the key in a masked field and stores it (system keyring, or `~/.vibe/.env` when there is none) before switching. The footer shows the active model and its thinking level (`Name[level]`) before the context gauge; clicking it opens `/model` and keeps the prompt being typed (also while a turn runs, like the typed command).
+- `/thinking`, `/effort` - Select thinking level; `/thinking <level>` (e.g. `/thinking high`) saves a level the model offers without opening the picker
 - `/theme` - Select UI theme; `auto` follows terminal/OS appearance, `mistral-dark` and `mistral-light` use the Mistral brand palette (persisted in config)
 - `/reload` - Reload configuration, agent instructions, agent and subagent profiles, and skills from disk (skills added or edited on disk are also picked up on their own while `file_watcher_for_autocomplete` is on, except in sandboxed sessions)
 - `/clear`, `/new` - Start a new conversation. Optionally pass a prompt to seed it
@@ -343,7 +374,9 @@ A text run whose agent finishes without an answer says so on stderr.
   twice on an empty input; if the input has content, the first double-`Esc`
   clears it instead. In the rewind panel: `↑/↓` pick option, `Shift+↑/↓`
   scroll, `←`/`Esc` edit previous message, `→` edit next message, `Enter`
-  accept, `q` quit.
+  accept, `q` quit. In a resumed session, walking back past the loaded history
+  (or a double-`Esc` before any prompt is loaded) pages older history in and
+  moves on to the previous prompt once it lands.
 - `/branch` (alias `/fork`) - Fork the current conversation into a new resumable
   session, leaving this session unchanged. A panel in place of the input shows
   the `vibe --resume <id>` command that resumes the copy; `Esc` or `Enter`
@@ -354,8 +387,15 @@ A text run whose agent finishes without an answer says so on stderr.
   schedule a recurring prompt, e.g. `/loop every two minutes check the build`
   or `/loop weekdays at 9am review CI`.
   - With arguments, the full message is sent unchanged to the model, which uses
-    the `cron` tool to schedule, list, cancel, or clear prompts. Busy
+    the `cron` tool to schedule, list, update by ID, cancel, or clear prompts. Busy
     submissions queue.
+  - Natural-language requests use the same `cron` tool:
+    "show ongoing loops" uses `action: "list"`; "change its schedule" uses
+    `action: "update"` with `id` and `schedule`, leaving `prompt` omitted.
+    Updates accept a prompt, a schedule, or both; omitted fields stay unchanged.
+    The schedule has `interval_seconds` and `cron`, exactly one non-null.
+    Prompt-only and unchanged-schedule edits keep the next run; changing the
+    schedule calculates the next run from now.
   - Bare `/loop` opens the loop manager in place of the input, even while the
     agent works: one row per loop (its title, recurrence such as `every 20m` or
     `weekdays 09:00`, and next run), soonest first. The highlighted loop's full
@@ -379,15 +419,15 @@ A text run whose agent finishes without an answer says so on stderr.
     `←→` (or `Tab`/`Shift+Tab`) move to the next item's window. The chip is the
     rail's leftmost: on a narrow terminal it is the first to shrink (`◷ 5m`)
     and the first to drop.
-  - Fixed intervals have a 30-second minimum; calendar schedules use five-field
-    cron in the machine's local timezone. Maximum 50 schedules per session.
+  - Fixed intervals run from every 30 seconds to once a year (365 days);
+    calendar schedules use five-field cron in the machine's local timezone. Maximum 50 schedules per session.
   - Prompts run only while the session is live and idle, without catch-up bursts.
     Schedules persist in `scheduled-loops.json` beside the Unified session and
     are restored on resume. They do not run while Vibe is closed. `/clear`
     starts a conversation with no schedules; the cleared session keeps its own
     and runs them again when resumed. `/branch` copies them.
   - Each agent has its own schedules: a subagent calling `cron` schedules,
-    lists, cancels, and clears only its own prompts, never its parent's or a
+    lists, updates, cancels, and clears only its own prompts, never its parent's or a
     sibling's. A subagent's prompt fires as a message to that subagent once it
     is idle, and its result reaches the parent like any other subagent result,
     without starting a parent turn. Its schedules persist beside the subagent's
@@ -417,8 +457,9 @@ A text run whose agent finishes without an answer says so on stderr.
     `Ctrl+X` focuses the rail and letters its items (`o` loops, `s` subagents, `b`
     background tasks, `p` PRs/MRs, `g` goal, `t` todo): a letter opens that item's window
     in place of the input box, `←→` (or `Tab`/`Shift+Tab`) and `Enter` do the same step by step, `Esc` goes
-    back. The letters show only until the next key: any key, even an arrow or
-    `Ctrl+X` again, hides them; `Ctrl+X` once they are gone shows them again. With a window open its button stays lit, `←→` (or `Tab`/`Shift+Tab`) move to
+    back. The letters show throughout navigation mode. Over an open window they
+    show only until the next key: any key, even an arrow or `Ctrl+X` again,
+    hides them; `Ctrl+X` once they are gone shows them again. With a window open its button stays lit, `←→` (or `Tab`/`Shift+Tab`) move to
     the previous or next item's window, and `Ctrl+X` with a letter jumps to one.
     Clicking an item opens its window; clicking it again closes it. A click,
     like `Ctrl+X`, works even while a picker such as `/model` or `/context`
@@ -459,8 +500,6 @@ A text run whose agent finishes without an answer says so on stderr.
     and a goal set without a budget gets that one.
 - `/proxy-setup` - Configure proxy and SSL certificate settings
 - `/agent` - List the agents; `/agent <name>` switches the session to one
-- `/leanstall` - Install the Lean 4 agent (leanstral)
-- `/unleanstall` - Uninstall the Lean 4 agent
 - `/plugins` - Display the plugins this session is running (Unified Harness only). Shows each plugin's name, scope, source format, content digest, and
   components (skills, MCP servers, agents, hooks, knowledge, connectors, tools).
   `Enter` opens a plugin's page: its description, then Author, Version, Scope,
@@ -689,11 +728,11 @@ The bottom row of the CLI reads, left to right:
 - On the right, with a Vibe key (chat plan) and a Mistral model, the monthly Vibe Code usage gauge `usage ██▍    40%`: the organization's spend against its allowance, re-read after each turn (at most once a minute), right after a rate limit and when the model changes. Without pay-as-you-go its fill turns yellow from 75% and red from 90% (Vibe Code stops at 100%); with pay-as-you-go it keeps its color and reads `· PAYG`, since usage past the allowance is billed. It is absent for API and Codestral keys, non-Mistral models, members without permission to see the organization's usage, and platforms without the billing API.
 - Then the context gauge `ctx ▍      23k/600k`.
 
-The session's PRs/MRs live on the status rail above the input box, with `enable_pr_monitoring` (on by default): `● PR #123`. The dot's color gives its state (green mergeable, red action needed or closed, purple merged, grey draft or waiting). Several PRs/MRs show their count, `● 2 PRs`, whatever their state, like the list it opens. A bold label means a new PR/MR or a status change not seen yet. Clicking it, or `Ctrl+X` then `p`, opens the `/pr` list and refreshes the statuses, which name the cause when known (`CI failing`, `changes requested`, `conflicts`). PRs/MRs are found when the session starts, after turns (at most once a minute), and when a `gh pr create`/`glab mr create` runs; statuses refresh about every minute.
+The session's PRs/MRs live on the status rail above the input box, with `enable_pr_monitoring` (on by default): `● PR #123`. The dot's color gives its state like GitHub (green open, red closed, purple merged, yellow in the merge queue, grey draft), and a red `✗` marks a PR that needs action. The `/pr` list uses the same colors and shows an open PR's status after its state (`open · ✗ CI failing`). Several PRs/MRs show their count, `● 2 PRs`, whatever their state, like the list it opens. A bold label means a new PR/MR or a status change not seen yet. Clicking it, or `Ctrl+X` then `p`, opens the `/pr` list and refreshes the statuses, which name the cause when known (`CI failing`, `changes requested`, `conflicts`). PRs/MRs are found when the session starts, after turns (at most once a minute), and when a `gh pr create`/`glab mr create` runs; statuses refresh about every minute.
 
 On narrow terminals the footer first turns the context then usage gauges into one-cell levels (`ctx ▁ 4%`), then shortens the working directory to its last folder (`…/cli-rust ⧉`), then drops the gauges' numbers. The working directory, its copy icon and the gauges stay.
 
-The input box's top border names the active model with its thinking level (`mistral-medium-3.5[medium]`, the level muted) before the mode label, which is colored by the agent's safety; the borders themselves are neutral. Clicking the model opens `/model` while the session is idle. On narrow terminals the border drops the thinking level, then elides and hides the model; the mode stays whole.
+The input box's top border names the active model with its thinking level (`mistral-medium-3.5[medium]`, the level muted) before the mode label, which is colored by the agent's safety; the borders themselves are neutral. Clicking the model opens `/model`, also while a turn runs. On narrow terminals the border drops the thinking level, then elides and hides the model; the mode stays whole.
 
 ## Input Queue
 
@@ -720,11 +759,14 @@ are saved at once, `/branch`, which forks the conversation as it was before
 the running turn, and `/sessions`, whose page lists and edits other sessions
 but refuses to switch sessions until the turn ends. These still wait for a compaction or agent install to finish.
 `/goal` and its subcommands also work while a turn runs: the app server tells
-the model about the change before its next turn.
+the model about the change before its next turn. `/model` and `/thinking` open
+while a turn runs too: a pick is saved at once and applies when the current
+turn ends, which keeps its model. The pickers offer the pick at once (the input
+border can name it before the turn ends), and `Saved; it applies when the
+current turn ends.` stays on the loading row until the turn ends.
 
-Commands that change what a turn reads (e.g. `/config`, `/model`,
-`/thinking`, `/clear`, `/compact`, `/rewind`, `/resume`,
-`/reload`, `/leanstall`, `/unleanstall`, `/retry`, `/mcp`,
+Commands that change what a turn reads (e.g. `/config`, `/clear`, `/compact`, `/rewind`, `/resume`,
+`/reload`, `/retry`, `/mcp`,
 `/connectors`, `/plugins`, `/reload-plugins`, `/skills`) are rejected while
 busy and can be retried when the session is idle. A paused queue does not count
 as busy: these commands run, and `/retry` re-runs the interrupted or failed

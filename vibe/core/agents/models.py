@@ -11,7 +11,6 @@ from vibe.core.agents._migration import (
     LEGACY_BASE_DISABLED_KEY,
     migrate_agent_profile_config,
 )
-from vibe.core.config._defaults import SHELL_TOOLS
 
 # A post_agent hook's `match = "main"` selects the user's agent, whatever its mode,
 # so no agent profile may take that name.
@@ -28,7 +27,6 @@ class ApprovalPolicyName(StrEnum):
 class BuiltinAgentName(StrEnum):
     DEFAULT = "default"
     EXPLORE = "explore"
-    LEAN = "lean"
 
 
 @dataclass(frozen=True)
@@ -39,7 +37,6 @@ class AgentProfile:
     safety: AgentSafety
     agent_type: AgentType = AgentType.AGENT
     overrides: dict[str, Any] = field(default_factory=dict)
-    install_required: bool = False
     instructions: str | None = None
     source_path: Path | None = None
     """The file this profile was parsed from, or ``None`` when it is built in.
@@ -223,55 +220,9 @@ EXPLORE = AgentProfile(
     },
 )
 
-LEAN = AgentProfile(
-    name=BuiltinAgentName.LEAN,
-    display_name="Lean",
-    description="Specialized mode for Lean 4 code analysis, proof assistance, and theorem proving",
-    safety=AgentSafety.NEUTRAL,
-    agent_type=AgentType.AGENT,
-    install_required=True,
-    overrides={
-        "system_prompt_id": "lean",
-        "active_model": "leanstral",
-        "allowed_models": ["labs-leanstral-1-5"],
-        "providers": [
-            {
-                "name": "mistral-testing",
-                "api_base": "https://api.mistral.ai/v1",
-                "api_key_env_var": "MISTRAL_API_KEY",
-                "backend": "mistral",
-            }
-        ],
-        "models": [
-            {
-                "name": "labs-leanstral-1-5",
-                "provider": "mistral-testing",
-                "alias": "leanstral",
-                "thinking": "high",
-                "temperature": 1.0,
-                "auto_compact_threshold": 200_000,
-            }
-        ],
-        "compaction_model": {
-            "name": "mistral-small-latest",
-            "provider": "mistral-testing",
-            "alias": "devstral-compact",
-            "temperature": 0.2,
-            "thinking": "off",
-        },
-        # Every shell tool: the command environment picks one (git_bash or
-        # powershell on Windows), whose settings give Core's bash timeouts.
-        "tools": {
-            name: {"default_timeout": 1200, "max_timeout_seconds": 1200}
-            for name in SHELL_TOOLS
-        },
-    },
-)
-
 BUILTIN_AGENTS: dict[str, AgentProfile] = {
     BuiltinAgentName.DEFAULT: DEFAULT,
     BuiltinAgentName.EXPLORE: EXPLORE,
-    BuiltinAgentName.LEAN: LEAN,
 }
 
 # A file in an agents directory named after one of these overrides the policy,
@@ -287,3 +238,7 @@ BUILTIN_APPROVAL_POLICIES: dict[str, AgentProfile] = {
 # names one as `default_agent` starts on. Plan was read-only: ask runs no tool
 # without approval, so the fallback grants no permission the user did not have.
 REMOVED_BUILTIN_AGENTS: dict[str, str] = {"plan": ApprovalPolicyName.ASK}
+
+# Builtin agents dropped from the product. A config that still names one as
+# `default_agent` starts on the default agent, unless a custom agent took its name.
+RETIRED_BUILTIN_AGENTS: frozenset[str] = frozenset({"lean"})

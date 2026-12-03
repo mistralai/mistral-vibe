@@ -12,6 +12,7 @@ pub(crate) mod testing;
 pub(crate) use self::assembly::RESERVED_TOOL_NAMESPACES;
 use self::contracts::{ToolContracts, validate_model_input};
 use self::program::ResolvedProgramTools;
+pub(crate) use self::program::offers_discovery;
 use crate::core::config::{HarnessConfig, ToolGroupMetadata};
 use crate::core::error::CoreError;
 use crate::core::features::large_output;
@@ -117,6 +118,10 @@ impl ResolvedTools {
         self.program.tool_group_inventory_prompt_section()
     }
 
+    pub(crate) fn agent_types(&self) -> &[String] {
+        self.contracts.agent_types()
+    }
+
     pub(crate) fn program_descriptors(&self) -> &[TypeScriptTool] {
         self.program.descriptors()
     }
@@ -153,7 +158,13 @@ impl ResolvedTools {
                         call.name
                     ))
                 })?;
-            validate_model_input(Some(name), &call.name, input_schema, &call.arguments)?;
+            validate_model_input(
+                Some(name),
+                &call.name,
+                input_schema,
+                &call.arguments,
+                self.contracts.agent_types(),
+            )?;
         } else {
             self.contracts
                 .validate_input(&target, &call.name, &call.arguments)?;
@@ -464,12 +475,16 @@ fn build_top_level_tools(config: &HarnessConfig) -> Vec<ToolDefinition> {
         })
         .collect();
     if config.settings.tools.programmatic.is_enabled() {
-        tools.push(tool_discovery::direct_tool(
-            &config.settings.prompts.discovery_description,
-        ));
-        tools.extend(programmatic_tool_calling::direct_tools(
-            &config.settings.prompts.programs.description,
-        ));
+        let programs = &config.settings.prompts.programs;
+        let description = if program::offers_discovery(config) {
+            tools.push(tool_discovery::direct_tool(
+                &config.settings.prompts.discovery_description,
+            ));
+            &programs.description
+        } else {
+            &programs.description_without_discovery
+        };
+        tools.extend(programmatic_tool_calling::direct_tools(description));
     }
     tools.extend(assembly::builtin_direct_tools(config));
     tools

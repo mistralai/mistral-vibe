@@ -1,4 +1,4 @@
-"""The caret stays visible after the last cell of a full composer row."""
+"""The caret after a full composer row starts the next row, so it never takes the terminal's last column."""
 
 from __future__ import annotations
 
@@ -11,7 +11,9 @@ handshake = {
     "runtime/read": {"runtime": {"config": {"theme": "textual-dark"}}},
 }
 
-# The `> ` marker takes 2 columns and the last one is kept for the caret.
+# The `> ` marker takes 2 columns and the right margin the last one.
 _FULL_ROW = "a" * (COLUMNS - 3)
 
-timeline: Timeline = [_FULL_ROW, "b", take_snapshot()]
+timeline: Timeline = [_FULL_ROW, take_snapshot()]
+
+screen_cursor = (36, 2)

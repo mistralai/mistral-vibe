@@ -79,7 +79,9 @@ async def test_only_local_desktop_sessions_receive_file_link_guidance(
     process = runtime_module.HarnessProcess(services=process_services)
     try:
         context = await process.build_unified_session_context(
-            SessionOptions(cwd=str(tmp_path)), entrypoint=entrypoint
+            SessionOptions(cwd=str(tmp_path)),
+            entrypoint=entrypoint,
+            require_api_key=False,
         )
         instructions = context.derive(
             UnifiedSessionSettings()
@@ -110,7 +112,9 @@ async def test_sandboxed_desktop_sessions_do_not_receive_local_file_link_guidanc
     )
     try:
         context = await process.build_unified_session_context(
-            SessionOptions(cwd=str(tmp_path)), entrypoint="desktop"
+            SessionOptions(cwd=str(tmp_path)),
+            entrypoint="desktop",
+            require_api_key=False,
         )
         instructions = context.derive(
             UnifiedSessionSettings()

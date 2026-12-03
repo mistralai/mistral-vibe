@@ -697,11 +697,28 @@ class ModelConfig(BaseModel):
         return self.thinking_levels[-1]
 
     @property
+    def levels_default(self) -> ThinkingLevel | None:
+        """The level a narrowed set starts on, wherever the model is defined.
+
+        None for the default five: they say nothing about the model, so there
+        is no default to start on.
+        """
+        return self.default_thinking if self.thinking_levels_curated else None
+
+    @property
+    def route_thinking(self) -> ThinkingLevel | None:
+        """The level a session asks for: the configured one, else the narrowed
+        set's default. None leaves it to the model's lowest setting.
+        """
+        return self.thinking if self.thinking_is_set else self.levels_default
+
+    @property
     def thinking_is_set(self) -> bool:
         """Whether the config chose a thinking level.
 
-        An unset level is not a request for off: the session thinks at the
-        model's lowest setting, which is off only where the model can stop.
+        An unset level is not a request for off: the session starts on a
+        narrowed set's default (``route_thinking``), else on the model's lowest
+        setting, which is off only where the model can stop.
         """
         return "thinking" in self.model_fields_set
 
@@ -860,3 +877,4 @@ class OtelSpanExporterConfig(BaseModel):
 
     endpoint: str
     headers: dict[str, str] | None = None
+    use_cli_oidc: bool = False

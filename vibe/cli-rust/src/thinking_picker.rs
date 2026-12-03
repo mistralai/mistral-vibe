@@ -3,15 +3,18 @@
 //! saves and `s` keeps the level for the session. A chained `/model` pick is
 //! written with the level in one write.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::app::{App, Severity, ThinkingPicker};
 use crate::config_write::{self, Scope};
 use crate::model_selection;
 use crate::server::Client;
+use crate::ui::notice::Notice;
+
+mod write;
+use write::{commit, model_writes};
 
 /// Shown when a running turn parks a saved pick until it ends.
 pub const PARKED_MESSAGE: &str = "Saved; it applies when the current turn ends.";
@@ -49,26 +52,37 @@ impl Default for ThinkingPicker {
 pub enum Event {
     /// The session runs the pick: the write's runtime, and the status to show.
     Applied(Value, String),
-    /// A running turn parked the pick; `runtime/updated` announces it once it lands.
-    Parked,
+    /// The server's turn holds the pick until it ends: the runtime the next turn runs.
+    Parked(Value),
     /// The write was rejected or failed; show why.
     Failed(String),
+    /// The pick's first write landed, the later one failed: apply the first, then show why.
+    Partly(Box<Event>, String),
 }
 
 /// Apply the server's answer and release the commit that was in flight.
 pub fn apply_event(app: &mut App, event: Event) {
-    let id = crate::commands::submission::new_message_id();
     match event {
         Event::Applied(runtime, status) => {
+            turn_ended(app);
             crate::event_handler::apply_runtime_value(app, &runtime);
+            let id = crate::commands::submission::new_message_id();
             crate::transcript::local::add_status(&mut app.view.transcript, &id, &status);
         }
-        Event::Parked => {
-            show_active_model(app);
-            crate::transcript::local::add_status(&mut app.view.transcript, &id, PARKED_MESSAGE);
+        Event::Parked(runtime) => {
+            // The pickers offer what the next turn runs; the border and gauges keep the running turn's model.
+            crate::model_picker::apply_runtime(app, &runtime);
+            apply_runtime(app, &runtime);
+            // Fixed on the loading row, not a transcript row the streamed reply moves.
+            let notice = Notice::new(Severity::Information, PARKED_MESSAGE, None);
+            app.overlays.next_turn = Some(notice);
         }
         Event::Failed(error) => {
             show_active_model(app);
+            crate::notices::inline(app, Severity::Error, &error);
+        }
+        Event::Partly(landed, error) => {
+            apply_event(app, *landed);
             crate::notices::inline(app, Severity::Error, &error);
         }
     }
@@ -142,97 +156,35 @@ pub fn select(app: &mut App, client: &Arc<Client>, scope: Scope) {
         None => app.model_picker.current_model.clone(),
     };
     let mut ops = pick.as_ref().map(model_ops).unwrap_or_default();
-    let mut saved = json!({});
-    if let Some(pick) = &pick {
-        saved["modelAlias"] = json!(pick.alias);
-    }
-    if !target.is_empty() {
+    let thinking = (!target.is_empty()).then_some(level.as_str());
+    if thinking.is_some() {
         let path = format!("/models/{}/thinking", escape_json_pointer(&target));
         ops.extend(config_write::pick_ops(&path, &level, scope));
-        saved["reasoningEffort"] = json!(level);
     }
-    let all_saved = scope == Scope::Saved && pick.as_ref().is_none_or(|p| p.scope == Scope::Saved);
+    let writes = model_writes(pick.as_ref(), thinking, scope);
     let selections = model_selection::picks(app, pick.as_ref(), Some(&level));
-    let (reason, what) = match &pick {
-        Some(pick) => (
-            "app-server config update",
-            format!("model {}, thinking {level}", model_label(pick)),
-        ),
-        None => ("app-server thinking update", format!("thinking {level}")),
+    let reason = match &pick {
+        Some(_) => "app-server config update",
+        None => "app-server thinking update",
     };
-    commit(
-        app,
-        client,
-        ops,
-        all_saved.then_some(saved),
-        reason,
-        what,
-        selections,
-    );
+    commit(app, client, (ops, writes), reason, selections);
 }
 
 /// Commit a `/model` pick without a thinking level (its model is unresolved).
 pub fn commit_model(app: &mut App, client: &Arc<Client>, pick: &ModelPick) {
-    let what = format!("model {}", model_label(pick));
-    let saved = (pick.scope == Scope::Saved).then(|| json!({"modelAlias": pick.alias}));
+    let writes = model_writes(Some(pick), None, pick.scope);
     let selections = model_selection::picks(app, Some(pick), None);
-    commit(
-        app,
-        client,
-        model_ops(pick),
-        saved,
-        "app-server config update",
-        what,
-        selections,
-    );
+    let reason = "app-server config update";
+    commit(app, client, (model_ops(pick), writes), reason, selections);
 }
 
-fn model_label(pick: &ModelPick) -> &str {
-    match pick.alias.as_str() {
-        crate::model_picker::UNPINNED_ACTIVE_MODEL => "Default",
-        alias => alias,
-    }
+/// The server's turn ended, or the session changed: no pick waits on it anymore.
+pub fn turn_ended(app: &mut App) {
+    app.overlays.next_turn = None;
 }
 
 fn model_ops(pick: &ModelPick) -> Vec<Value> {
     config_write::pick_ops("/active_model", &pick.alias, pick.scope)
-}
-
-/// Write the pick, which applies it: no idle-only `config/reload` follows for a new turn to refuse.
-/// A saved pick goes through `config/model/write`, which a running turn parks; a session-only one through `config/write`.
-fn commit(
-    app: &mut App,
-    client: &Arc<Client>,
-    ops: Vec<Value>,
-    saved: Option<Value>,
-    reason: &'static str,
-    what: String,
-    selections: Vec<BTreeMap<String, Value>>,
-) {
-    if ops.is_empty() {
-        return;
-    }
-    let Some(session_id) = app.session.session_id.clone() else {
-        return;
-    };
-    let client = client.clone();
-    let telemetry = app.telemetry_tx.clone();
-    crate::ui_event::spawn(app, async move {
-        let written =
-            crate::model_enforcement::write(&client, &session_id, saved, ops, reason).await;
-        // Recorded once the session takes the write, a parked one included.
-        if written.is_ok() {
-            for properties in selections {
-                let name = crate::telemetry::event::MODEL_SELECTION_SELECTED;
-                crate::telemetry::enqueue(telemetry.as_ref(), name, properties);
-            }
-        }
-        match written {
-            Err(error) => Event::Failed(format!("Failed to apply: {what} — {error}")),
-            Ok(written) if config_write::is_parked(&written) => Event::Parked,
-            Ok(written) => Event::Applied(written, format!("Applied: {what}.")),
-        }
-    });
 }
 
 /// Escape a JSON pointer token.

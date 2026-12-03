@@ -60,6 +60,46 @@ async def test_new_session_without_a_key_is_unauthenticated(
 
 
 @pytest.mark.asyncio
+async def test_new_session_succeeds_with_editor_api_key_when_oidc_is_persisted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """*Prepare*: Persisted ``auth_mechanism.json = oidc`` on disk, and an
+    editor-configured ``MISTRAL_API_KEY`` in the ACP process environment
+    (VIBE-6326).
+    *Do*: Start an ACP session over a real backend.
+    *Assert*: Session start succeeds using the explicit key, and
+    ``auth_mechanism.json`` remains ``oidc``.
+    """
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        read_persisted_auth_mechanism,
+        write_persisted_auth_mechanism,
+    )
+
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setenv("MISTRAL_API_KEY", "editor-provided-api-key")
+    harness_host = LocalHarnessHost()
+
+    async def start_session(options: LocalHarnessOptions) -> AppServerSession:
+        return await harness_host.start(options)
+
+    agent = VibeAcpAgent(session_starter=start_session)
+    client = FakeClient()
+    agent.on_connect(client)
+    client.on_connect(agent)
+
+    try:
+        response = await agent.new_session(cwd=str(tmp_path), mcp_servers=[])
+    finally:
+        await agent.close()
+        await harness_host.close()
+
+    assert response.session_id
+    assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
+
+
+@pytest.mark.asyncio
 async def test_new_session_error_surfaces_invalid_params_detail(tmp_path: Path) -> None:
     """*Prepare*: An ACP agent whose app server rejects the session with a
     field-level ``INVALID_PARAMS`` issue. *Do*: Open a session. *Assert*: The

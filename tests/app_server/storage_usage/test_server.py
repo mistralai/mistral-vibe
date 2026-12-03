@@ -199,6 +199,7 @@ async def test_archive_and_delete_touch_the_stale_marker(
             worktrees=process_services.worktrees,
             experiments=process_services.experiments,
             model_catalog=process_services.model_catalog,
+            session_configs=process_services.session_configs,
         ),
         session_hosts=NO_SESSION_HOSTS,
     )
@@ -354,6 +355,7 @@ async def test_storage_sessions_delete_deletes_each_and_answers_what_it_freed(
             worktrees=process_services.worktrees,
             experiments=process_services.experiments,
             model_catalog=process_services.model_catalog,
+            session_configs=process_services.session_configs,
         ),
         storage_usage=service,
         session_hosts=NO_SESSION_HOSTS,
@@ -399,6 +401,7 @@ def _storage_server(
             worktrees=process_services.worktrees,
             experiments=process_services.experiments,
             model_catalog=process_services.model_catalog,
+            session_configs=process_services.session_configs,
         ),
         storage_usage=process_services.storage_usage,
         session_hosts=NO_SESSION_HOSTS,
@@ -709,6 +712,7 @@ async def test_a_bulk_delete_probes_only_the_leases_of_the_sessions_it_deletes(
     names = [f"s{index}" for index in range(10)]
     active = tree.sessions_root / "active"
     active.mkdir(parents=True)
+    (active / ".registry").write_bytes(b"\0")
     for name in names:
         tree.session(name, archived=True)
         (active / f"{name}.lock").write_bytes(b"\0")

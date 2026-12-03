@@ -363,12 +363,16 @@ def backend_contract_mistral_response() -> Callable[..., httpx.Response]:
         *,
         tool_calls: list[dict[str, Any]] | None = None,
         finish_reason: str | None = None,
+        completion_tokens: int = 50,
     ) -> httpx.Response:
         return httpx.Response(
             200,
             stream=httpx.ByteStream(
                 stream=mistral_sse_payload(
-                    content, tool_calls, finish_reason=finish_reason
+                    content,
+                    tool_calls,
+                    finish_reason=finish_reason,
+                    completion_tokens=completion_tokens,
                 )
             ),
             headers={"Content-Type": "text/event-stream"},

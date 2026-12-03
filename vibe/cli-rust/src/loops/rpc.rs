@@ -27,8 +27,7 @@ pub(super) fn request(
     crate::ui_event::spawn(app, async move {
         let result = client.request(method, params).await;
         let code = result.as_ref().err().map(error_type);
-        let answered =
-            answer(result.map_err(|error| crate::server::request_error::describe(&error)));
+        let answered = answer(result.map_err(|error| super::form::request_error(&error)));
         if let Some(properties) = properties.as_mut() {
             outcome(properties, &answered, code);
             enqueue(telemetry.as_ref(), event::SCHEDULE_DONE, properties.clone());
@@ -74,11 +73,7 @@ pub fn properties(app: &App, method: &str, params: &Value) -> Option<BTreeMap<St
     if !matches!(action, "create" | "update") {
         return Some(properties);
     }
-    let kind = if params.get("cron").is_some() {
-        "cron"
-    } else {
-        "interval"
-    };
+    let kind = requested(params).map_or("interval", |(kind, _)| kind);
     let original = params["loopId"].as_str().and_then(|id| {
         app.session
             .loops
@@ -101,7 +96,7 @@ pub fn properties(app: &App, method: &str, params: &Value) -> Option<BTreeMap<St
     Some(properties)
 }
 
-/// Whether the requested schedule text differs from the loop's as the form writes it (`10m`, single-spaced cron): `60m` over a 1h loop counts as a change.
+/// Whether the requested schedule differs from the loop's as the form writes it (`10m`, single-spaced cron): a `60m` string over a 1h loop counts as a change, a typed 3600 seconds does not.
 fn schedule_changed(scheduled: &ScheduledLoop, params: &Value) -> bool {
     let before = match (&scheduled.cron, scheduled.interval_seconds) {
         (Some(cron), _) => (
@@ -111,5 +106,24 @@ fn schedule_changed(scheduled: &ScheduledLoop, params: &Value) -> bool {
         (None, Some(seconds)) => ("interval", schedule::interval(seconds)),
         (None, None) => return true,
     };
-    params[before.0].as_str() != Some(before.1.as_str())
+    requested(params).is_none_or(|after| after.0 != before.0 || after.1 != before.1)
+}
+
+/// The requested schedule as the form writes it, from the typed `schedule` of an edit or the `interval`/`cron` string of a create.
+fn requested(params: &Value) -> Option<(&'static str, String)> {
+    let single_spaced = |cron: &str| cron.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some(schedule) = params.get("schedule") {
+        if let Some(cron) = schedule["cron"].as_str() {
+            return Some(("cron", single_spaced(cron)));
+        }
+        return schedule["intervalSeconds"]
+            .as_u64()
+            .map(|seconds| ("interval", schedule::interval(seconds)));
+    }
+    if let Some(cron) = params["cron"].as_str() {
+        return Some(("cron", single_spaced(cron)));
+    }
+    params["interval"]
+        .as_str()
+        .map(|interval| ("interval", interval.to_owned()))
 }

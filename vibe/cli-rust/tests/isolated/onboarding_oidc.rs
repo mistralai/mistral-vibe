@@ -286,3 +286,297 @@ async fn cancelling_during_discovery_never_opens_a_browser() {
     );
     assert!(sandbox.recorded_opens().is_empty());
 }
+
+#[test]
+#[ignore]
+fn server_device_completed() {
+    let polls = std::cell::Cell::new(0);
+    fake_server::serve_scripted(|method, _| {
+        Ok(match method {
+            "setup/oidc-start" => {
+                json!({"attemptId": "device-attempt", "flow": "device"})
+            }
+            "setup/oidc-poll" => {
+                polls.set(polls.get() + 1);
+                if polls.get() == 1 {
+                    json!({
+                        "status": "waiting",
+                        "authorizationUrl": null,
+                        "verificationUri": "https://auth.mistral.ai/device",
+                        "verificationUriComplete": "https://auth.mistral.ai/device?user_code=WDJB-MJHT",
+                        "userCode": "WDJB-MJHT",
+                        "expiresIn": 600,
+                    })
+                } else {
+                    json!({
+                        "status": "completed",
+                        "authorizationUrl": null,
+                        "verificationUri": "https://auth.mistral.ai/device",
+                        "verificationUriComplete": "https://auth.mistral.ai/device?user_code=WDJB-MJHT",
+                        "userCode": "WDJB-MJHT",
+                        "expiresIn": 600,
+                        "cliAuthMechanism": "oidc",
+                    })
+                }
+            }
+            _ => json!({}),
+        })
+    });
+}
+
+#[test]
+#[ignore]
+fn server_device_waiting() {
+    fake_server::serve_scripted(|method, _| {
+        Ok(match method {
+            "setup/oidc-start" => {
+                json!({"attemptId": "device-cancel", "flow": "device"})
+            }
+            "setup/oidc-poll" => json!({
+                "status": "waiting",
+                "authorizationUrl": null,
+                "verificationUri": "https://auth.mistral.ai/device",
+                "userCode": "WDJB-MJHT",
+                "expiresIn": 600,
+            }),
+            _ => json!({}),
+        })
+    });
+}
+
+#[test]
+#[ignore]
+fn server_device_early_failed() {
+    fake_server::serve_scripted(|method, _| {
+        Ok(match method {
+            "setup/oidc-start" => {
+                json!({"attemptId": "device-early-fail", "flow": "device"})
+            }
+            "setup/oidc-poll" => json!({
+                "status": "failed",
+                "authorizationUrl": null,
+                "detail": "OIDC issuer does not support the device authorization flow",
+            }),
+            _ => json!({}),
+        })
+    });
+}
+
+#[tokio::test]
+async fn device_flow_completes_without_opening_browser() {
+    let sandbox = sandbox::sandbox();
+    let (client, _child) = fake_server::spawn(&test_name!("server_device_completed")).await;
+    let mut handle = oidc::spawn(client.clone());
+    assert!(matches!(
+        timeout(Duration::from_secs(2), handle.recv())
+            .await
+            .unwrap(),
+        Some(SignInEvent::DeviceFlowStarted)
+    ));
+    match timeout(Duration::from_secs(2), handle.recv())
+        .await
+        .unwrap()
+    {
+        Some(SignInEvent::DeviceCodeReady {
+            verification_uri,
+            verification_uri_complete,
+            user_code,
+        }) => {
+            assert_eq!(verification_uri, "https://auth.mistral.ai/device");
+            assert_eq!(
+                verification_uri_complete.as_deref(),
+                Some("https://auth.mistral.ai/device?user_code=WDJB-MJHT")
+            );
+            assert_eq!(user_code, "WDJB-MJHT");
+        }
+        other => panic!("expected DeviceCodeReady, got {other:?}"),
+    }
+    assert!(matches!(
+        timeout(Duration::from_secs(2), handle.recv())
+            .await
+            .unwrap(),
+        Some(SignInEvent::StatusChanged(SignInStatus::Waiting))
+    ));
+    assert!(matches!(
+        timeout(Duration::from_secs(2), handle.recv())
+            .await
+            .unwrap(),
+        Some(SignInEvent::StatusChanged(SignInStatus::Completed))
+    ));
+    assert!(matches!(
+        timeout(Duration::from_secs(2), handle.recv())
+            .await
+            .unwrap(),
+        Some(SignInEvent::OidcCompleted {
+            cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
+        })
+    ));
+    assert!(sandbox.recorded_opens().is_empty());
+}
+
+#[tokio::test]
+async fn device_flow_early_failure_emits_device_flow_started_and_retry_keeps_chrome() {
+    let sandbox = sandbox::sandbox();
+    let (client, _child) = fake_server::spawn(&test_name!("server_device_early_failed")).await;
+    let mut handle = oidc::spawn(client.clone());
+    assert!(matches!(
+        timeout(Duration::from_secs(2), handle.recv())
+            .await
+            .unwrap(),
+        Some(SignInEvent::DeviceFlowStarted)
+    ));
+    match timeout(Duration::from_secs(2), handle.recv())
+        .await
+        .unwrap()
+    {
+        Some(SignInEvent::Failed { message }) => {
+            assert_eq!(
+                message,
+                "OIDC issuer does not support the device authorization flow"
+            );
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    assert!(sandbox.recorded_opens().is_empty());
+
+    // Pressing retry (`r`) on a failed device flow preserves device chrome while restarting.
+    let mut wizard = OnboardingState {
+        open: true,
+        screen: Screen::BrowserSignIn,
+        ..Default::default()
+    };
+    wizard.context.oidc_enabled = true;
+    wizard.browser_sign_in.device_flow = true;
+    wizard.browser_sign_in.variant = vibe_rs::setup::wizard::SignInVariant::Error;
+    let mut sign_in_rx = None;
+    let close = actions::handle_onboarding_action(
+        &mut wizard,
+        &mut sign_in_rx,
+        &client,
+        Action::RetrySignIn,
+    )
+    .await;
+    assert!(close.is_none());
+    assert!(wizard.browser_sign_in.device_flow);
+    assert!(wizard.browser_sign_in.device_code.is_none());
+    assert!(wizard.browser_sign_in.running);
+    if let Some(rx) = sign_in_rx {
+        rx.abort();
+    }
+}
+
+#[tokio::test]
+async fn device_flow_abort_cancels_attempt_without_opening_browser() {
+    let sandbox = sandbox::sandbox();
+    let (client, _child) = fake_server::spawn(&test_name!("server_device_waiting")).await;
+    let mut handle = oidc::spawn(client.clone());
+    waiting(&mut handle).await;
+    handle.abort();
+    let requests = cancelled(&client).await;
+    assert_eq!(
+        requests.last().unwrap()["params"],
+        json!({"attemptId": "device-cancel"})
+    );
+    assert!(sandbox.recorded_opens().is_empty());
+}
+
+#[test]
+#[ignore]
+fn server_device_fallback_to_browser() {
+    let polls = std::cell::Cell::new(0);
+    fake_server::serve_scripted(|method, _| {
+        Ok(match method {
+            "setup/oidc-start" => {
+                json!({"attemptId": "device-fallback", "flow": "device"})
+            }
+            "setup/oidc-poll" => {
+                polls.set(polls.get() + 1);
+                if polls.get() == 1 {
+                    json!({
+                        "status": "waiting",
+                        "authorizationUrl": "https://auth.mistral.ai/authorize",
+                    })
+                } else {
+                    json!({
+                        "status": "completed",
+                        "authorizationUrl": "https://auth.mistral.ai/authorize",
+                        "cliAuthMechanism": "oidc",
+                    })
+                }
+            }
+            _ => json!({}),
+        })
+    });
+}
+
+#[tokio::test]
+async fn device_flow_auto_fallback_to_browser_emits_started_and_opens_url() {
+    let sandbox = sandbox::sandbox();
+    let (client, _child) =
+        fake_server::spawn(&test_name!("server_device_fallback_to_browser")).await;
+    let mut handle = oidc::spawn(client.clone());
+    assert!(matches!(
+        timeout(Duration::from_secs(2), handle.recv())
+            .await
+            .unwrap(),
+        Some(SignInEvent::DeviceFlowStarted)
+    ));
+    match timeout(Duration::from_secs(2), handle.recv())
+        .await
+        .unwrap()
+    {
+        Some(SignInEvent::Started { sign_in_url }) => {
+            assert_eq!(sign_in_url, "https://auth.mistral.ai/authorize");
+        }
+        other => panic!("expected Started after fallback, got {other:?}"),
+    }
+    assert!(matches!(
+        timeout(Duration::from_secs(2), handle.recv())
+            .await
+            .unwrap(),
+        Some(SignInEvent::StatusChanged(SignInStatus::OpeningBrowser))
+    ));
+    assert!(matches!(
+        timeout(Duration::from_secs(2), handle.recv())
+            .await
+            .unwrap(),
+        Some(SignInEvent::StatusChanged(SignInStatus::Waiting))
+    ));
+    assert!(matches!(
+        timeout(Duration::from_secs(2), handle.recv())
+            .await
+            .unwrap(),
+        Some(SignInEvent::StatusChanged(SignInStatus::Completed))
+    ));
+    assert!(matches!(
+        timeout(Duration::from_secs(2), handle.recv())
+            .await
+            .unwrap(),
+        Some(SignInEvent::OidcCompleted {
+            cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
+        })
+    ));
+    assert_eq!(sandbox.recorded_opens().len(), 1);
+}
+
+#[tokio::test]
+async fn start_with_flow_sends_explicit_override_and_omits_when_none() {
+    let _sandbox = sandbox::sandbox();
+    let (client, _child) = fake_server::spawn(&test_name!("server_device_waiting")).await;
+    oidc::start(&client).await.unwrap();
+    oidc::start_with_flow(&client, Some("device"))
+        .await
+        .unwrap();
+    oidc::start_with_flow(&client, Some("browser"))
+        .await
+        .unwrap();
+    let requests = fake_server::requests(&client).await;
+    assert_eq!(
+        requests,
+        vec![
+            json!({"method": "setup/oidc-start", "params": {}}),
+            json!({"method": "setup/oidc-start", "params": {"flow": "device"}}),
+            json!({"method": "setup/oidc-start", "params": {"flow": "browser"}}),
+        ]
+    );
+}

@@ -27,6 +27,7 @@ proto  ── serde types for the SUBSET of methods/notifications we use
 - No files with >300 lines of code allowed, simplicity is very important, keep things in separate modules.
 - No multi line comments ! Very short module docstrings
 - Unit tests are welcome, but never inline in source files: no `#[cfg(test)] mod tests { ... }` blocks under `src/`. Test through the crate API from `tests/` (see the layout rule above). When a test needs private items, put it in a child module file under the module's directory (`src/foo/tests.rs` for `src/foo.rs` or `src/foo/mod.rs`), declared with `#[cfg(test)] mod tests;`.
+- These rules cover Vibe's code. `vendor/` holds third-party sources kept as upstream ships them, except the patches a `VIBE.md` beside them lists (`vendor/crossterm/VIBE.md`); read it before changing one.
 
 ## Client end-to-end scenarios
 

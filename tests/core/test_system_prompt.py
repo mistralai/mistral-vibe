@@ -26,7 +26,7 @@ from vibe.utils.platform import WindowsShell, WindowsShellKind
     "prompt_id", sorted(path.stem for path in PROMPTS_DIR.glob("*.md"))
 )
 def test_bundled_prompts_state_no_date(prompt_id: str) -> None:
-    # Agent profiles such as Lean load their prompt as written, so a date
+    # Agent profiles load their prompt as written, so a date
     # placeholder would reach the model unsubstituted.
     prompt = load_system_prompt(prompt_id)
 

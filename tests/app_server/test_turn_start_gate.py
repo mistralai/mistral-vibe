@@ -157,3 +157,54 @@ async def test_a_hold_waits_for_a_turn_the_runtime_is_still_opening() -> None:
     # Assert
     assert not held_while_opening
     assert boundary_free_during_hold
+
+
+@pytest.mark.asyncio
+async def test_admit_now_admits_only_while_nothing_holds_the_gate() -> None:
+    gate = TurnStartGate()
+    holding = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fork() -> None:
+        async with gate.hold():
+            holding.set()
+            await release.wait()
+
+    async with gate.admit_now() as admitted_while_free:
+        pass
+    forking = asyncio.create_task(fork())
+    await holding.wait()
+    async with gate.admit_now() as admitted_during_hold:
+        pass
+    release.set()
+    await asyncio.wait_for(forking, timeout=1)
+    async with gate.admit_now() as admitted_after:
+        pass
+
+    assert (admitted_while_free, admitted_during_hold, admitted_after) == (
+        True,
+        False,
+        True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_admit_now_admits_nothing_while_a_fork_waits_for_the_gate() -> None:
+    gate = TurnStartGate()
+    forked = asyncio.Event()
+
+    async def fork() -> None:
+        async with gate.hold():
+            forked.set()
+
+    async with gate.admit():
+        forking = asyncio.create_task(fork())
+        await _settled()
+    # Released, and the fork is woken but has not run yet: the lock is free
+    # with a waiter still to take it.
+    async with gate.admit_now() as admitted_while_the_fork_waits:
+        pass
+    await asyncio.wait_for(forking, timeout=1)
+
+    assert admitted_while_the_fork_waits is False
+    assert forked.is_set()

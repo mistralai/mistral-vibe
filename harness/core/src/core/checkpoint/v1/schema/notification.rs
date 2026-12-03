@@ -1,12 +1,12 @@
 use serde::{Deserialize, Serialize};
 
+use super::CheckpointContent;
 use super::agent_result::CheckpointAgentResultTermination;
 use crate::core::features::notifications::Notification;
 use crate::core::features::notifications::{
     AsyncToolNotificationStatus, NotificationLevel, NotificationSource, ProcessTerminalStatus,
     SubagentNotificationStatus,
 };
-use crate::core::wire::content::ContentBlock;
 
 /// The kind that earlier checkpoints record for queued agent input. Only messages are queued
 /// now, so a saved queued task restores as a message from the same sender.
@@ -224,8 +224,8 @@ pub(in crate::core::checkpoint::v1) struct CheckpointNotification {
     source: CheckpointNotificationSource,
     level: CheckpointNotificationLevel,
     message: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    content: Vec<ContentBlock>,
+    #[serde(default, skip_serializing_if = "CheckpointContent::is_empty")]
+    content: CheckpointContent,
 }
 
 impl CheckpointNotification {
@@ -235,17 +235,17 @@ impl CheckpointNotification {
             source: CheckpointNotificationSource::capture(&notification.source),
             level: CheckpointNotificationLevel::capture(&notification.level),
             message: notification.message.clone(),
-            content: notification.content.clone(),
+            content: CheckpointContent::capture(&notification.content),
         }
     }
 
-    pub(in crate::core::checkpoint::v1) fn restore(self) -> Notification {
-        Notification {
+    pub(in crate::core::checkpoint::v1) fn restore(self) -> Result<Notification, String> {
+        Ok(Notification {
             id: self.id,
             source: self.source.restore(),
             level: self.level.restore(),
             message: self.message,
-            content: self.content,
-        }
+            content: self.content.restore("pending notification content")?,
+        })
     }
 }

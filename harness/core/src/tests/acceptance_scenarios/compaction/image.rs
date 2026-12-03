@@ -75,6 +75,68 @@ fn compaction_uses_the_placeholder_then_resumes_the_agent_with_the_image() {
     assert_eq!(image["data"].as_str().map(str::len), Some(200_000));
 }
 
+/// *Prepare*: A model that reads images, a compaction model without image input,
+/// and history whose user message holds a source image.
+/// *Do*: Queue a turn that compacts, then complete the summary.
+/// *Assert*: The summary request shows the source image as `[Image]` and its
+/// source, and the rebuilt agent request carries the source image again.
+#[test]
+fn compaction_shows_a_source_image_as_its_link_then_carries_the_image() {
+    let turn_id = "turn-compaction-source-image";
+    let config = with_text_only_compaction_model(automatic_compaction_config_with_image_cost(
+        80_000,
+        LARGE_IMAGE_TOKENS,
+    ));
+    let source_image = json!({
+        "type": "image",
+        "data": "",
+        "mimeType": "image/png",
+        "_meta": {"ai.mistral.agents/source": {"version": 1, "type": "uri", "uri": "upload://agents/screenshot"}},
+    });
+    let image_message =
+        Message::user(serde_json::from_value(json!([source_image])).expect("source image content"));
+    let mut runtime = SynchronousRuntime::new_with_history(
+        config,
+        vec![
+            Message::user_text(large_text("old request")),
+            assistant_text("old answer"),
+            image_message,
+            assistant_text("seen the screenshot"),
+        ],
+    );
+
+    let action = runtime
+        .apply(
+            user_message(turn_id, "next", "queue"),
+            running(turn_id)
+                .dispatch(compaction_call("automatic", 0, 1))
+                .observe(turn_started(turn_id, "next")),
+        )
+        .only_action();
+
+    assert_eq!(action["purpose"], "compaction");
+    assert!(
+        action_text_blocks(&action).contains(&"[Image] [resource: upload://agents/screenshot]")
+    );
+
+    let summary = "preserve the latest image";
+    let resumed = runtime
+        .apply(
+            summary_completion(&action, summary),
+            running(turn_id)
+                .dispatch(llm_call(0))
+                .observe(context_compacted(turn_id, &action, summary)),
+        )
+        .only_action();
+
+    assert_eq!(resumed["purpose"], "agent");
+    assert_eq!(resumed["model_input"]["messages"]["type"], "replace");
+    assert_eq!(
+        first_action_block_with_type(&resumed, "image"),
+        &source_image
+    );
+}
+
 #[test]
 fn impossible_native_replacement_fails_before_placeholder_compaction_call() {
     let turn_id = "turn-unfittable-native-image-replacement";

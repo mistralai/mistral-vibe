@@ -40,6 +40,6 @@ timeline: Timeline = [
 ]
 
 screen_contains = (
-    "│  Database ✓   [Framework]   Authentication     │",
+    "│  Database ✓    Framework    Authentication     │",
     "│  Deployment    Monitoring                      │",
 )

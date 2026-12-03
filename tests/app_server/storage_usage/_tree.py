@@ -97,6 +97,9 @@ class Tree:
         admin = self.home / "repo" / ".git" / "worktrees" / (admin_name or name)
         admin.mkdir(parents=True, exist_ok=True)
         (admin / "index").write_bytes(b"index")
+        (admin / "gitdir").write_text(f"{folder / '.git'}\n")
+        (admin / "commondir").write_text("../..\n")
+        (admin / "HEAD").write_text(f"ref: refs/heads/vibe/{name}\n")
         if copy_on_write:
             (admin / "config.worktree").write_text(
                 "[core]\n\tcheckStat = minimal\n\ttrustctime = false\n"

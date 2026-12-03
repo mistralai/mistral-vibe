@@ -164,25 +164,12 @@ pub fn short_label(artifact: &PublicSessionArtifact) -> String {
     }
 }
 
-/// How a PR/MR stands, for the bar's state dot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Standing {
-    Ready,
-    Blocked,
-    Merged,
-    Pending,
-}
-
-/// Read from the wire state and synced status, not the display label.
-pub fn standing(artifact: &PublicSessionArtifact) -> Standing {
-    match (state(artifact), pr_status(artifact)) {
-        (Some(PrState::Merged), _) => Standing::Merged,
-        (Some(PrState::Closed), _) | (Some(PrState::Open) | None, Some(PrStatus::ActionNeeded)) => {
-            Standing::Blocked
-        }
-        (Some(PrState::Open) | None, Some(PrStatus::Mergeable)) => Standing::Ready,
-        _ => Standing::Pending,
-    }
+/// An open PR/MR the server flags as needing action: failing CI, requested changes or conflicts.
+pub fn needs_action(artifact: &PublicSessionArtifact) -> bool {
+    matches!(
+        state(artifact),
+        Some(PrState::Open | PrState::Unknown) | None
+    ) && pr_status(artifact) == Some(PrStatus::ActionNeeded)
 }
 
 /// The status label: the lifecycle state for merged, closed and draft PRs;

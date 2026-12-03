@@ -23,6 +23,10 @@ from vibe.app_server._session_hosts import NO_SESSION_HOSTS
 from vibe.app_server.protocol import SessionOptions
 
 _SAFE = '{"safe": true, "risk_level": "low", "user_authorization": "high", "reason": "lists"}'
+_HIGH_RISK_ASKED_FOR = (
+    '{"safe": true, "risk_level": "high", "user_authorization": "high", '
+    '"reason": "pushes the branch"}'
+)
 
 
 @pytest.mark.asyncio
@@ -166,6 +170,48 @@ async def test_a_classification_reaches_the_sessions_telemetry_and_request_log(
 
 
 @pytest.mark.asyncio
+async def test_a_starters_brief_reaches_the_policy_as_delegated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """*Prepare*: A Session in Smart Approve mode, and a provider that allows a
+        high-risk call the request authorizes highly.
+    *Do*: Decide the call on a request the runtime marks delegated.
+    *Assert*: The user is asked, as for any high-risk call only a brief asks for.
+    """
+    from mistralai_vibe_local_harness.vibe import (
+        ToolPolicyAskUser,
+        ToolPolicyCall,
+        ToolPolicyFacts,
+        ToolPolicyRules,
+    )
+
+    FakeUtilityCompletion(_HIGH_RISK_ASKED_FOR).install(monkeypatch)
+    context = await _context(tmp_path, monkeypatch, process_services, switch=True)
+    assert context.agents is not None
+    context.agents.switch_policy("smart-approve")
+    policy = context.derive(_settings()).adapter_config.tool_policy
+    assert policy is not None
+
+    decision = await policy.decide(
+        ToolPolicyCall(
+            "session-1",
+            "t1",
+            "c1",
+            "file_system.bash",
+            {"command": "git push --force"},
+            True,
+        ),
+        ToolPolicyRules(None, (), (), (), ()),
+        ToolPolicyFacts("force-push the branch", (), delegated=True),
+    )
+
+    assert isinstance(decision, ToolPolicyAskUser)
+    assert decision.reason.startswith(
+        "A high-risk call that only another session's brief asks for"
+    )
+
+
+@pytest.mark.asyncio
 async def test_the_classifier_is_charged_to_the_sessions_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
 ) -> None:
@@ -271,7 +317,9 @@ async def test_the_running_policy_classifies_on_the_derivation_the_session_adopt
         runtime_host=LOCAL_RUNTIME,
         session_hosts=NO_SESSION_HOSTS,
     )
-    adapter._adopt_derivation(context.derive(UnifiedSessionSettings(max_tokens=321)))
+    adapter._adopt_derivation(
+        _derive_recorded(context, UnifiedSessionSettings(max_tokens=321))
+    )
     running = first.adapter_config.tool_policy
     assert running is not None
 
@@ -348,7 +396,9 @@ async def test_a_fork_sharing_a_context_does_not_overwrite_its_sources_classifie
         [ReplaceOperationPatch(path="/active_model", value=other_model.alias)],
         reason="test",
     )
-    source_after_switch = context.derive(UnifiedSessionSettings(max_tokens=321))
+    source_after_switch = _derive_recorded(
+        context, UnifiedSessionSettings(max_tokens=321)
+    )
     source._adopt_derivation(source_after_switch)
     await _decide(fork_first)
     await _decide(source_first)
@@ -404,7 +454,8 @@ async def test_a_mid_turn_agent_switch_keeps_the_turns_classifier_route(
 
     # Do
     adapter._adopt_derivation(
-        context.derive(UnifiedSessionSettings(max_tokens=321)), turn_settings=False
+        _derive_recorded(context, UnifiedSessionSettings(max_tokens=321)),
+        turn_settings=False,
     )
     await _decide(first)
 
@@ -448,7 +499,9 @@ async def test_a_rebuilt_context_keeps_the_counters_and_the_route_the_policy_rea
 
     # Do
     await adapter.adopt_context(rebuilt)
-    adapter._adopt_derivation(rebuilt.derive(UnifiedSessionSettings(max_tokens=321)))
+    adapter._adopt_derivation(
+        _derive_recorded(rebuilt, UnifiedSessionSettings(max_tokens=321))
+    )
     await _decide(first)
 
     # Assert
@@ -587,6 +640,19 @@ async def _context(
         reason="test",
     )
     return context
+
+
+def _derive_recorded(context: Any, settings: Any = None) -> Any:
+    """A derivation that records the remote values its context was built from."""
+    from vibe.app_server._unified_harness_backend_adapter import (
+        _built_from,
+        _remote_values_of,
+    )
+
+    return _built_from(
+        context.derive(settings if settings is not None else _settings()),
+        _remote_values_of(context),
+    )
 
 
 def _settings():

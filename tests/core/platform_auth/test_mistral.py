@@ -171,3 +171,24 @@ async def test_no_credential_raises_before_any_request(monkeypatch) -> None:
             "GET",
             "https://api.mistral.ai/v1/models",
         )
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_credential_request_overrides_auth_headers_case_insensitively() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200)
+
+    respx.get("https://api.mistral.ai/v1/models").mock(side_effect=handler)
+    await credential_request(
+        _UserToken(f"{OIDC_PRINCIPAL_PREFIX}a", token="fresh-token"),
+        "GET",
+        "https://api.mistral.ai/v1/models",
+        headers={"authorization": "Bearer stale-token", "X-Custom": "keep"},
+    )
+    assert len(captured) == 1
+    assert captured[0].headers.get_list("authorization") == ["Bearer fresh-token"]
+    assert captured[0].headers["X-Custom"] == "keep"

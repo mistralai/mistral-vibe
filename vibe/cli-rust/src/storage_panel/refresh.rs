@@ -1,5 +1,7 @@
 //! New numbers: a finished scan replaces the panel's, keeping the highlight and pruning an open review.
 
+use std::collections::HashSet;
+
 use serde_json::Value;
 
 use super::{actions, bulk, model, review, suggestions, target, Confirm, ReviewKind, Target, View};
@@ -30,6 +32,13 @@ pub fn replace(app: &mut App, usage: StorageUsage) {
         Some(Target::Session(row)) => Some(row.session.session_id.clone()),
         _ => None,
     };
+    let prev_unchecked = app
+        .storage
+        .usage
+        .snapshot
+        .as_ref()
+        .map(review::unchecked_cleanup_ids)
+        .unwrap_or_default();
     app.storage.usage = usage;
     let Some(snapshot) = app.storage.usage.snapshot.as_ref() else {
         return;
@@ -44,12 +53,12 @@ pub fn replace(app: &mut App, usage: StorageUsage) {
     if app.storage.view == View::Details && !matches!(target(app), Some(Target::Session(_))) {
         app.storage.view = View::Panel;
     }
-    prune_review(app);
+    prune_review(app, &prev_unchecked);
 }
 
 /// Keep the open review to what the new snapshot still offers, so a stale id is never sent; with
 /// nothing left the review closes with a note. Once its request is sent, its answer closes it.
-fn prune_review(app: &mut App) {
+fn prune_review(app: &mut App, prev_unchecked: &HashSet<String>) {
     let (Some(snapshot), View::Review) = (app.storage.usage.snapshot.as_ref(), app.storage.view)
     else {
         return;
@@ -62,16 +71,32 @@ fn prune_review(app: &mut App) {
         return;
     }
     let order = review::still_offered(snapshot, review.kind, &review.order);
-    if order.len() == review.order.len() {
+    let newly_unchecked: HashSet<String> = if review.kind == ReviewKind::Cleanup {
+        review::unchecked_cleanup_ids(snapshot)
+            .into_iter()
+            .filter(|id| !prev_unchecked.contains(id))
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let deselecting = review
+        .selected
+        .iter()
+        .any(|id| newly_unchecked.contains(id));
+    if order == review.order && !deselecting {
         return;
     }
     let kept = review.order.get(review.list.selected()).cloned();
-    review.selected.retain(|id| order.contains(id));
+    review
+        .selected
+        .retain(|id| order.contains(id) && !newly_unchecked.contains(id));
     review.order = order;
-    let index = kept.and_then(|id| review.order.iter().position(|o| *o == id));
+    let index = kept
+        .and_then(|id| review.order.iter().position(|o| *o == id))
+        .unwrap_or_else(|| review.list.selected());
     review
         .list
-        .select(index.unwrap_or(0).min(review.order.len().saturating_sub(1)));
+        .highlight(index.min(review.order.len().saturating_sub(1)));
     if review.order.is_empty() {
         app.storage.view = View::Panel;
         app.storage.confirm = None;
@@ -82,6 +107,14 @@ fn prune_review(app: &mut App) {
         );
     } else if matches!(app.storage.confirm, Some(Confirm::Review { .. })) {
         app.storage.confirm = None;
-        actions::ask_review(app);
+        if review.selected.is_empty() {
+            crate::notices::inline(
+                app,
+                Severity::Information,
+                "The selection changed: review and select again.",
+            );
+        } else {
+            actions::ask_review(app);
+        }
     }
 }

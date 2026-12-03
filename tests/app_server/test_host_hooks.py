@@ -230,6 +230,7 @@ def test_the_builtin_hook_adds_the_pending_context_once(tmp_path: Path) -> None:
 
     # Assert
     assert [block.text for block in first] == ["hi", "branch: main"]
+    assert first[1].meta == {"vibe.hookContext": True, "core.omitFromCut": True}
     assert displayed_user_content(first) == message
     assert second == message
 

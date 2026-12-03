@@ -31,6 +31,10 @@ pub enum RegionId {
     CodePreview,
     /// The Sessions page preview's conversation, selected like the transcript.
     Preview,
+    /// The Sessions page title and filters rows.
+    SessionsTitle,
+    /// The Sessions page preview's title, state and facts.
+    PreviewHeader,
 }
 
 /// The screen region a drag can select, published by whichever surface painted it.
@@ -104,6 +108,8 @@ pub fn get(app: &App, id: RegionId) -> Region {
         RegionId::RailWindow => app.view.rail_window_selection_region,
         RegionId::CodePreview => app.code_preview.selection,
         RegionId::Preview => app.sessions_page.preview.view.selection,
+        RegionId::SessionsTitle => app.sessions_page.title_selection,
+        RegionId::PreviewHeader => app.sessions_page.header_selection,
     }
 }
 
@@ -159,6 +165,7 @@ pub fn spans(app: &App, buf: &Buffer, chat: Rect) -> Vec<RowSpan> {
         let gaps = match selection.owner {
             RegionId::BottomApp => &app.view.bottom_app_selection_chrome,
             RegionId::CodePreview => &app.code_preview.gutters,
+            RegionId::SessionsTitle => &app.sessions_page.title_chrome,
             _ => return spans,
         };
         return spans
@@ -250,6 +257,7 @@ pub fn selectable(app: &App, at: (u16, u16), owner: RegionId) -> bool {
         RegionId::BottomApp => &app.view.bottom_app_selection_chrome,
         RegionId::CodePreview => &app.code_preview.gutters,
         RegionId::Preview => &app.sessions_page.preview.view.gaps,
+        RegionId::SessionsTitle => &app.sessions_page.title_chrome,
         _ => return true,
     };
     !chrome
@@ -313,10 +321,12 @@ pub fn folds(app: &App, id: RegionId) -> Folds {
     match id {
         RegionId::BottomApp => app.view.bottom_app_selection_folds.clone(),
         RegionId::Preview => app.sessions_page.preview.view.folds.clone(),
+        RegionId::PreviewHeader => app.sessions_page.header_folds.clone(),
         RegionId::Main
         | RegionId::Loading
         | RegionId::CodePreview
         | RegionId::Goal
+        | RegionId::SessionsTitle
         | RegionId::RailWindow => Folds::default(),
     }
 }

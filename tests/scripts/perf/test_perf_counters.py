@@ -298,3 +298,117 @@ def test_a_snapshot_that_fails_is_answered_with_its_error(
     assert json.loads((tmp_path / "snapshot-1.json").read_text()) == {
         "error": "snapshot failed: RuntimeError: boom"
     }
+
+
+_HTTP_PROBED = """
+import asyncio, json, sys
+from pathlib import Path
+sys.path.insert(0, {perf!r})
+import counters
+probe = counters.Counters({{"home": Path({home!r})}}, source_roots=(Path({source!r}),))
+probe.install()
+before_imports = ("httpx" in sys.modules, "httpx2" in sys.modules)
+import httpx
+import httpx2
+
+async def run():
+    async with httpx.AsyncClient():
+        pass
+    async with httpx2.AsyncClient():
+        pass
+
+with httpx.Client():
+    pass
+asyncio.run(run())
+snap = probe.snapshot()
+print(json.dumps({{
+    "before_imports": list(before_imports),
+    "counts": snap["counts"],
+    "cpu_ms": snap.get("cpu_ms"),
+    "open_fds": snap.get("open_fds"),
+}}))
+"""
+
+
+@pytest.mark.timeout(60)
+def test_http_client_creations_and_snapshot_os_fields_are_counted_lazily(
+    tmp_path: Path,
+) -> None:
+    script = tmp_path / "http_probed.py"
+    script.write_text(
+        textwrap.dedent(_HTTP_PROBED).format(
+            perf=str(Path(counters.__file__).parent),
+            home=str(tmp_path),
+            source=str(tmp_path),
+        )
+    )
+
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+
+    output = json.loads(result.stdout)
+    assert output["before_imports"] == [False, False]
+    assert output["counts"].get("probe:http_client_created") == 3
+    assert "loop:probe:http_client_created" not in output["counts"]
+    assert isinstance(output["cpu_ms"], int) and output["cpu_ms"] >= 0
+    assert isinstance(output["open_fds"], int) and output["open_fds"] >= 3
+
+
+_HTTP_FAILED_INIT = """
+import json, sys
+from pathlib import Path
+sys.path.insert(0, {perf!r})
+import counters
+
+class BrokenWatcher:
+    def _on_http_client_created(self, _label: str) -> None:
+        raise RuntimeError("watcher exploded")
+
+probe = counters.Counters({{"home": Path({home!r})}}, source_roots=(Path({source!r}),))
+probe.install()
+broken = BrokenWatcher()
+counters._probe_hooks.register_http_watcher(broken)
+import httpx
+
+try:
+    httpx.Client(not_a_real_kwarg=True)
+except TypeError:
+    pass
+
+with httpx.Client():
+    pass
+
+print(json.dumps({{
+    "count": probe.snapshot()["counts"].get("probe:http_client_created", 0),
+    "kept": broken is not None,
+}}))
+"""
+
+
+@pytest.mark.timeout(60)
+def test_http_hook_ignores_failed_inits_and_swallows_watcher_errors(
+    tmp_path: Path,
+) -> None:
+    script = tmp_path / "http_failed_init.py"
+    script.write_text(
+        textwrap.dedent(_HTTP_FAILED_INIT).format(
+            perf=str(Path(counters.__file__).parent),
+            home=str(tmp_path),
+            source=str(tmp_path),
+        )
+    )
+
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+
+    assert json.loads(result.stdout)["count"] == 1

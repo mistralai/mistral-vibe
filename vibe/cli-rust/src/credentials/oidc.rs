@@ -6,9 +6,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::credentials::RequestCredential;
 use crate::server::{CliAuthMechanism, Client};
-
-pub const API_KEY_MARKER: &str = "vibe-cli-oidc";
 
 /// Whether the connection uses CLI OIDC for first-party Mistral requests.
 /// Prefers the server-bound mechanism from `initialize` / setup rebinds;
@@ -38,9 +37,9 @@ struct HeadersResponse {
 pub async fn headers(
     client: Option<&Client>,
     url: &str,
-    api_key: &str,
+    credential: &RequestCredential,
 ) -> Result<BTreeMap<String, String>, String> {
-    if api_key != API_KEY_MARKER {
+    if let RequestCredential::ApiKey(api_key) = credential {
         return Ok(BTreeMap::from([(
             "Authorization".into(),
             format!("Bearer {api_key}"),

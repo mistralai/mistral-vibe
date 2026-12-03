@@ -8,7 +8,7 @@ use crate::utils::paths::collapse_home;
 const DIGEST_WIDTH: usize = 8;
 pub const UNKNOWN: &str = "—";
 pub const NOTHING_CHANGED: &str = "Plugins reloaded. Nothing changed.";
-pub const DEFERRED: &str = "Plugins will reload when the current turn ends.";
+pub const DEFERRED: &str = "Plugins will reload once the session is idle.";
 
 /// One plugin whose pinned content digest moved across a reload.
 #[derive(Debug, Clone, PartialEq, Eq)]

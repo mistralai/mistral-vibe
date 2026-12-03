@@ -45,4 +45,4 @@ timeline: Timeline = [
     _RIGHT,
 ]
 
-screen_contains = ("[Framework]", "Which framework?")
+screen_contains = ("│  DB ✓    Framework ", "Which framework?")

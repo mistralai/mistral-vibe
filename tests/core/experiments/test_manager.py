@@ -454,7 +454,7 @@ async def test_initialize_twice_replaces_response() -> None:
     second = _response({
         ExperimentName.SYSTEM_PROMPT.value: {
             "defaultValue": "cli",
-            "rules": [{"force": "lean", "tracks": []}],
+            "rules": [{"force": "tests", "tracks": []}],
         }
     })
 
@@ -478,7 +478,7 @@ async def test_initialize_twice_replaces_response() -> None:
     await manager.initialize(_attrs())
     assert manager.get_variant(ExperimentName.SYSTEM_PROMPT) == "explore"
     await manager.initialize(_attrs())
-    assert manager.get_variant(ExperimentName.SYSTEM_PROMPT) == "lean"
+    assert manager.get_variant(ExperimentName.SYSTEM_PROMPT) == "tests"
     assert client.call_count == 2
 
 

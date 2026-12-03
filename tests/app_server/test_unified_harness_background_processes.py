@@ -120,6 +120,7 @@ def _sleep_command(profile: _ShellProfile) -> str:
 class _ScriptedCompletion:
     def __init__(self) -> None:
         self.next_program: str | None = None
+        self.program_call_id: str | None = None
         self.final_inputs: list[list[dict[str, Any]]] = []
 
     async def __call__(
@@ -136,9 +137,10 @@ class _ScriptedCompletion:
         self.next_program = None
         parts: list[RustCompletionResultPart]
         if program is not None:
+            self.program_call_id = f"program-{action.action_id}"
             parts = [
                 RustCompletionResultToolCallPart(
-                    id=f"program-{action.action_id}",
+                    id=self.program_call_id,
                     name="run_typescript",
                     arguments_json=json.dumps({"code": program}),
                 )
@@ -203,6 +205,7 @@ async def test_vibe_enables_background_processes_for_every_host_shell_profile(
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_vibe_background_process_survives_adapter_replacement_and_is_session_scoped(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -249,34 +252,71 @@ async function main() {{
         "list another session",
         "async function main() { return tools.process.list({}); }",
     )
+    scripted.program_call_id = None
     final_state = await _run_turn(
         replacement,
         scripted,
         "manage the process",
         f"""
 async function main() {{
+  const processId = {json.dumps(process_id)};
   const before = await tools.process.list({{}});
-  // Input written before the shell is reading can be lost (pwsh on Windows
-  // starts slowly), so write only once the command has printed "ready".
-  let output = await tools.process.output({{
-    processId: {json.dumps(process_id)}, waitMs: 3000
-  }});
-  let seen = output.output;
-  for (let i = 0; i < 20 && !seen.includes("ready") && output.status === "running"; i++) {{
-    output = await tools.process.output({{
-      processId: {json.dumps(process_id)}, cursor: output.nextCursor, waitMs: 3000
-    }});
-    seen += output.output;
+  let cursor = 0;
+  async function readUntil(marker) {{
+    const deadline = Date.now() + 5000;
+    let seen = "";
+    let status;
+    do {{
+      const waitMs = Math.max(0, deadline - Date.now());
+      const page = await tools.process.output({{processId, cursor, waitMs}});
+      cursor = page.nextCursor;
+      status = page.status;
+      seen += page.output;
+      if (seen.includes(marker)) return seen;
+    }} while (status === "running" && Date.now() < deadline);
+    throw new Error(`Expected process output ${{marker}}, got ${{JSON.stringify(seen)}} (${{status}})`);
   }}
-  const written = await {_interactive_process_writes(shell_profile, process_id)};
-  const after = await tools.process.output({{
-    processId: {json.dumps(process_id)}, cursor: output.nextCursor, waitMs: 3000
-  }});
-  const stopped = await tools.process.stop({{processId: {json.dumps(process_id)}}});
+  let output, written, after, stopped;
+  let exchangeSucceeded = false;
+  try {{
+    // A late-starting PowerShell may lose early input; terminal echo isn't the reply.
+    output = await readUntil("ready");
+    written = await {_interactive_process_writes(shell_profile, process_id)};
+    after = await readUntil("got:hello");
+    exchangeSucceeded = true;
+  }} finally {{
+    try {{
+      stopped = await tools.process.stop({{processId}});
+    }} catch (error) {{
+      // Don't replace the read or write failure with a cleanup error.
+      if (exchangeSucceeded) throw error;
+    }}
+  }}
   return {{before, output, written, after, stopped}};
 }}
 """,
+        # Two 5s reads and up to 4s for termination and drain leave little room at 15s.
+        timeout_seconds=20,
     )
+    assert scripted.program_call_id is not None, (
+        "Process management program was not called"
+    )
+    for result in scripted.final_inputs[-1]:
+        if (
+            result.get("role") == "tool"
+            and result.get("name") == "run_typescript"
+            and result.get("tool_call_id") == scripted.program_call_id
+        ):
+            break
+    else:
+        pytest.fail(
+            f"Missing run_typescript result for call {scripted.program_call_id}"
+        )
+    assert result["outcome"] == "success", result["content"]
+    assert {"before", "output", "written", "after", "stopped"} <= json.loads(
+        result["content"][0]["text"]
+    ).keys()
+
     output_page = await cast(Any, replacement).dispatch_extension(
         "session/backgroundProcess/output",
         {
@@ -303,11 +343,6 @@ async function main() {{
 
     # Assert
     assert r"{\"processes\":[]}" in _model_input_text(scripted.final_inputs[1])
-    final_input = _model_input_text(scripted.final_inputs[-1])
-    assert all(
-        field in final_input
-        for field in ("before", "output", "written", "after", "stopped")
-    )
     stored = (
         UnifiedSessionStore(storage_root, replacement.session_id).load().runtime_state
     )
@@ -475,7 +510,12 @@ def _resume_params(session_id: str) -> SessionResumeParams:
 
 
 async def _run_turn(
-    backend: SessionBackend, scripted: _ScriptedCompletion, prompt: str, program: str
+    backend: SessionBackend,
+    scripted: _ScriptedCompletion,
+    prompt: str,
+    program: str,
+    *,
+    timeout_seconds: float = 15,
 ) -> PublicSessionState:
     subscription = await backend.subscribe(
         SessionReadParams(session_id=backend.session_id, history=PageRequest(limit=100))
@@ -488,7 +528,7 @@ async def _run_turn(
     )
     assert result.after_response is not None
     result.after_response()
-    await asyncio.wait_for(_wait_for_turn(subscription.events), timeout=15)
+    await asyncio.wait_for(_wait_for_turn(subscription.events), timeout=timeout_seconds)
     await cast(Any, subscription.events).aclose()
     return (
         await backend.read(

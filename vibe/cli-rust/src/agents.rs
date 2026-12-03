@@ -180,9 +180,6 @@ pub fn switching(app: &App) -> bool {
 /// not the active one; after a refused switch, the press cycles from the
 /// refused target so the cycle can pass it.
 pub fn cycle(app: &mut App, client: &Arc<Client>) {
-    if app.agents.installing {
-        return;
-    }
     let refused = app.agents.refused.take();
     let base = app
         .agents

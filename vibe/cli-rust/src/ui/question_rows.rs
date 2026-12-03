@@ -6,7 +6,7 @@ use super::{list_cursor, theme};
 use crate::app::App;
 use crate::hints::{self, action, key};
 use crate::question_app::{
-    current_question, is_submit_selected, other_editing, other_locked, other_typing,
+    current_question, has_tabs, is_submit_selected, other_editing, other_locked, other_typing,
 };
 
 /// `  1. ` / `  1. [x] `, or `› 1. ` on the last answer; the cursor is the row's bar.
@@ -55,12 +55,12 @@ pub(super) fn submit_row(app: &App) -> Row {
     vec![(format!("     {text} →"), style)]
 }
 
-/// The hint line for the current question; an editable free-text row owns ←→ and the letters.
+/// The hint line for the current question; an editable free-text row owns ←→ and the letters, and hides the tab hint like a focused `/skills` search.
 pub(super) fn help_rows(app: &App, width: u16) -> Vec<Row> {
     let typing = other_typing(app);
     let mut list = Vec::new();
-    if app.question_app.questions.len() > 1 && !typing {
-        list.push((key::LEFT_RIGHT, action::QUESTIONS));
+    if has_tabs(app) && !typing {
+        list.push((key::TAB_LEFT_RIGHT, action::SWITCH_TAB));
     }
     list.push(match typing {
         true => (key::ARROWS, action::NAVIGATE),

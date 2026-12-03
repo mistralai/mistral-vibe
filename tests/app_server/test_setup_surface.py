@@ -67,6 +67,7 @@ async def test_setup_status_seeds_the_wizard_from_the_resolved_config(
     )
     assert response.provider.browser_auth_allow_origin_rewrite is False
     assert response.console_base_url == DEFAULT_CONSOLE_BASE_URL
+    assert response.sign_in_urls_derived is False
     assert response.vibe_base_url == DEFAULT_VIBE_BASE_URL
     assert response.active_model == "devstral-latest"
     assert response.theme == DEFAULT_THEME
@@ -281,6 +282,102 @@ async def test_setup_submit_choices_writes_nothing_without_drift(
     assert response.outcome == "completed"
     assert response.failures == []
     assert "theme" not in tomllib.loads((config_dir / "config.toml").read_text())
+
+
+def _write_console_base_url(config_dir: Path, console_base_url: str) -> str:
+    config_file = config_dir / "config.toml"
+    base = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    base["console_base_url"] = console_base_url
+    content = tomli_w.dumps(base)
+    config_file.write_text(content, encoding="utf-8")
+    return content
+
+
+@pytest.mark.asyncio
+async def test_setup_status_signs_in_on_the_configured_console(
+    config_dir: Path, process_services: ProcessServices
+) -> None:
+    _write_console_base_url(config_dir, "https://console.acme.internal")
+    client, client_transport, server_transport = await setup_client(
+        process_services=process_services
+    )
+    try:
+        response = await _status(client)
+    finally:
+        await client_transport.close()
+        await server_transport.close()
+
+    assert response.provider.browser_auth_base_url == "https://console.acme.internal"
+    assert response.provider.browser_auth_api_base_url == (
+        "https://console.acme.internal/api"
+    )
+    assert response.provider.browser_auth_allow_origin_rewrite is False
+    assert response.sign_in_urls_derived is True
+
+
+@pytest.mark.asyncio
+async def test_setup_submit_choices_does_not_persist_urls_derived_from_the_console(
+    config_dir: Path, process_services: ProcessServices
+) -> None:
+    written = _write_console_base_url(config_dir, "https://console.acme.internal")
+    client, client_transport, server_transport = await setup_client(
+        process_services=process_services
+    )
+    try:
+        status = await _status(client)
+        response = validate_wire(
+            SetupSubmitChoicesResponse,
+            await client.request(
+                "setup/submit-choices",
+                SetupSubmitChoicesParams(
+                    provider=status.provider,
+                    console_base_url=status.console_base_url,
+                    vibe_base_url=status.vibe_base_url,
+                ),
+            ),
+        )
+    finally:
+        await client_transport.close()
+        await server_transport.close()
+
+    assert response.outcome == "completed"
+    assert (config_dir / "config.toml").read_text(encoding="utf-8") == written
+
+
+@pytest.mark.asyncio
+async def test_setup_submit_choices_with_a_tenant_api_base_keeps_urls_derived(
+    config_dir: Path, process_services: ProcessServices
+) -> None:
+    # The wizard adopts the tenant's api_base from /whoami after an on-prem sign-in.
+    _write_console_base_url(config_dir, "https://console.acme.internal")
+    client, client_transport, server_transport = await setup_client(
+        process_services=process_services
+    )
+    try:
+        status = await _status(client)
+        response = validate_wire(
+            SetupSubmitChoicesResponse,
+            await client.request(
+                "setup/submit-choices",
+                SetupSubmitChoicesParams(
+                    provider=status.provider.model_copy(
+                        update={"api_base": "https://api.acme.internal/v1"}
+                    ),
+                    console_base_url=status.console_base_url,
+                    vibe_base_url=status.vibe_base_url,
+                ),
+            ),
+        )
+    finally:
+        await client_transport.close()
+        await server_transport.close()
+
+    assert response.outcome == "completed"
+    persisted = tomllib.loads((config_dir / "config.toml").read_text(encoding="utf-8"))
+    mistral = next(p for p in persisted["providers"] if p["name"] == "mistral")
+    assert mistral["api_base"] == "https://api.acme.internal/v1"
+    assert "browser_auth_base_url" not in mistral
+    assert "browser_auth_api_base_url" not in mistral
 
 
 @pytest.mark.asyncio
@@ -749,6 +846,41 @@ async def test_setup_status_offers_mistral_next_to_a_non_mistral_active_provider
     assert response.mistral_provider.browser_auth_base_url == (
         "https://console.mistral.ai"
     )
+
+
+@pytest.mark.asyncio
+async def test_setup_status_offers_mistral_on_the_configured_console(
+    config_dir: Path, process_services: ProcessServices
+) -> None:
+    config = get_base_config()
+    config["console_base_url"] = "https://console.acme.internal"
+    config["providers"].append({
+        "name": "litellm",
+        "api_base": "http://localhost:4000/v1",
+        "api_key_env_var": "LITELLM_API_KEY",
+    })
+    config["models"].append({
+        "name": "gpt-5",
+        "provider": "litellm",
+        "alias": "litellm-gpt",
+    })
+    config["active_model"] = "litellm-gpt"
+    (config_dir / "config.toml").write_text(tomli_w.dumps(config), encoding="utf-8")
+    client, client_transport, server_transport = await setup_client(
+        process_services=process_services
+    )
+    try:
+        response = await _status(client)
+    finally:
+        await client_transport.close()
+        await server_transport.close()
+
+    assert response.sign_in_urls_derived is False
+    assert response.mistral_provider is not None
+    assert response.mistral_provider.browser_auth_base_url == (
+        "https://console.acme.internal"
+    )
+    assert response.mistral_sign_in_urls_derived is True
 
 
 @pytest.mark.asyncio

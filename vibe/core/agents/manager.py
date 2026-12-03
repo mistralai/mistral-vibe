@@ -8,6 +8,7 @@ from vibe.core.agents.diagnostics import excluded_agent_message
 from vibe.core.agents.models import (
     BUILTIN_AGENTS,
     REMOVED_BUILTIN_AGENTS,
+    RETIRED_BUILTIN_AGENTS,
     AgentProfile,
     AgentSafety,
     AgentType,
@@ -15,6 +16,7 @@ from vibe.core.agents.models import (
     BuiltinAgentName,
 )
 from vibe.core.agents.registry import (
+    AgentDiscoveryCache,
     AgentFileIssue,
     AgentLoadFailure,
     AgentRegistry,
@@ -53,7 +55,6 @@ class SelectionRefusal(StrEnum):
     NOT_FOUND = "not_found"
     DISABLED_BY_ORGANIZATION = "disabled_by_organization"
     AUTO_APPROVE_DISABLED = "auto_approve_disabled"
-    INSTALL_REQUIRED = "install_required"
     SUBAGENT = "subagent"
     UNAVAILABLE = "unavailable"
 
@@ -83,13 +84,17 @@ class AgentManager:
         harness_files: HarnessFilesManager | None = None,
         *,
         initial_policy: str | None = None,
+        agent_cache: AgentDiscoveryCache | None = None,
     ) -> None:
         """``None`` starts the configured default. A policy name given as
         ``initial_agent`` is read as ``initial_policy``, as before the split.
         """
         self._orchestrator = orchestrator
         self._harness_files = harness_files or get_harness_files_manager()
-        self._registry = AgentRegistry(orchestrator, self._harness_files)
+        self._agent_cache = agent_cache
+        self._registry = AgentRegistry(
+            orchestrator, self._harness_files, agent_cache=agent_cache
+        )
         # Policies chosen explicitly at startup (e.g. --smart-approve) stay in the
         # picker/cycle for the whole session even when the rollout gate would hide
         # them, so cycling away and back still returns to them.
@@ -129,6 +134,13 @@ class AgentManager:
                 " '%s' policy",
                 default,
                 REMOVED_BUILTIN_AGENTS[default],
+            )
+            default = BuiltinAgentName.DEFAULT
+        elif default in RETIRED_BUILTIN_AGENTS and default not in self._discovered:
+            logger.warning(
+                "default_agent '%s' is no longer a builtin agent; starting on '%s'",
+                default,
+                BuiltinAgentName.DEFAULT,
             )
             default = BuiltinAgentName.DEFAULT
         desired = requested if requested is not None else default
@@ -199,6 +211,12 @@ class AgentManager:
         profile = self._discovered.get(name)
         if profile is None and name in REMOVED_BUILTIN_AGENTS:
             return self._policy_refusal(name)
+        if profile is None and name in RETIRED_BUILTIN_AGENTS:
+            return AgentSelectionError(
+                f"Agent '{name}' is no longer built in. Use another agent, or add"
+                f" a custom agent named '{name}'.",
+                SelectionRefusal.NOT_FOUND,
+            )
         if profile is None:
             return AgentSelectionError(
                 f"Agent '{name}' not found.", SelectionRefusal.NOT_FOUND
@@ -208,13 +226,9 @@ class AgentManager:
                 f"Agent '{name}' is disabled by your organization.",
                 SelectionRefusal.DISABLED_BY_ORGANIZATION,
             )
-        reason = (
-            SelectionRefusal.INSTALL_REQUIRED
-            if profile.install_required and name not in self.config.installed_agents
-            else SelectionRefusal.UNAVAILABLE
-        )
         return AgentSelectionError(
-            excluded_agent_message(name, self.config, self._discovered), reason
+            excluded_agent_message(name, self.config, self._discovered),
+            SelectionRefusal.UNAVAILABLE,
         )
 
     @property
@@ -238,7 +252,7 @@ class AgentManager:
         return {
             name: profile
             for name, profile in self._discovered.items()
-            if self._is_agent_available(name, profile)
+            if self._is_agent_available(name)
         }
 
     def primary_agents(self) -> list[AgentProfile]:
@@ -256,10 +270,8 @@ class AgentManager:
         )
         return [*([default] if default is not None else []), *custom]
 
-    def _is_agent_available(self, name: str, profile: AgentProfile) -> bool:
+    def _is_agent_available(self, name: str) -> bool:
         if self.org_excludes(name):
-            return False
-        if profile.install_required and name not in self.config.installed_agents:
             return False
         if (enabled := self.config.enabled_agents) and self._names_any_agent(enabled):
             return name_matches(name, enabled) or self._keeps_default_agent(
@@ -542,7 +554,9 @@ class AgentManager:
         stay installed as they are: switching to them again reads the new file.
         Off the event loop only: it reads every agent file.
         """
-        self._registry = AgentRegistry(self._orchestrator, self._harness_files)
+        self._registry = AgentRegistry(
+            self._orchestrator, self._harness_files, agent_cache=self._agent_cache
+        )
 
     def switch_agent(self, name: str) -> None:
         """Off the event loop only; code on it uses ``aswitch_agent``."""

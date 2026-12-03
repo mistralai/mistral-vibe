@@ -80,6 +80,7 @@ class _KeyState[V]:
     failures: int = 0
     retry_at: float = 0.0
     error: Exception | None = None
+    invalidated: bool = False
 
 
 class RemoteCache[K: Hashable, V]:
@@ -95,14 +96,42 @@ class RemoteCache[K: Hashable, V]:
         *,
         store: CacheStore[K, V],
         clock: Callable[[], float] = time.time,
+        notify_on_cold_load: bool = False,
+        accept_stored: Callable[[K, Cached[V]], bool] | None = None,
     ) -> None:
         self._name = name
         self._policy = policy
         self._fetch = fetch
         self._store = store
         self._clock = clock
+        self._notify_on_cold_load = notify_on_cold_load
+        self._accept_stored = accept_stored
         self._states: dict[K, _KeyState[V]] = {}
+        self._tasks: set[asyncio.Task[object]] = set()
         self._change_listeners: list[Callable[[K], None]] = []
+        self._adopt_listeners: list[Callable[[K], None]] = []
+        self._evicted_at: dict[K, float] = {}
+
+    def _track_task(self, task: asyncio.Task[object]) -> None:
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    def on_adopted(self, callback: Callable[[K], None]) -> Callable[[], None]:
+        self._adopt_listeners.append(callback)
+
+        def unsubscribe() -> None:
+            if callback in self._adopt_listeners:
+                self._adopt_listeners.remove(callback)
+
+        return unsubscribe
+
+    def cached_items(self) -> list[tuple[K, Cached[V]]]:
+        items: list[tuple[K, Cached[V]]] = []
+        for key, state in list(self._states.items()):
+            entry = self._servable(state)
+            if entry is not None:
+                items.append((key, entry))
+        return items
 
     def on_changed(self, callback: Callable[[K], None]) -> Callable[[], None]:
         """Be told when a key's held value changes: after a refresh, or when
@@ -138,6 +167,7 @@ class RemoteCache[K: Hashable, V]:
                 name=f"vibe-load-{self._name}",
                 context=contextvars.Context(),
             )
+            self._track_task(loading)
             state.loading = loading
 
             def settle(task: asyncio.Task[None]) -> None:
@@ -219,6 +249,7 @@ class RemoteCache[K: Hashable, V]:
                 name=f"vibe-refresh-{self._name}",
                 context=contextvars.Context(),
             )
+            self._track_task(queued)
             state.queued = queued
 
             def settle(task: asyncio.Task[Cached[V]]) -> None:
@@ -238,7 +269,16 @@ class RemoteCache[K: Hashable, V]:
             with contextlib.suppress(Exception):
                 await asyncio.shield(state.flight)
         state.queued = None
+        if state.invalidated or self._states.get(key) is not state:
+            raise RemoteFetchFailedError(RuntimeError("Cache entry invalidated"))
         return await self._start(key, state, force=True, backoff=state.queued_backoff)
+
+    def invalidate(self, predicate: Callable[[K], bool]) -> None:
+        now = self._clock()
+        for key in [k for k in list(self._states) if predicate(k)]:
+            state = self._states.pop(key)
+            state.invalidated = True
+            self._evicted_at[key] = now
 
     def failure(self, key: K) -> Exception | None:
         """Why the last fetch of ``key`` failed, while it is not retried yet."""
@@ -253,16 +293,14 @@ class RemoteCache[K: Hashable, V]:
 
     async def close(self) -> None:
         """Cancel the fetches in flight and forget every value."""
-        flights = [
-            flight
-            for state in self._states.values()
-            for flight in (state.flight, state.queued)
-            if flight is not None
-        ]
+        for state in self._states.values():
+            state.invalidated = True
         self._states.clear()
-        for flight in flights:
-            flight.cancel()
-        await asyncio.gather(*flights, return_exceptions=True)
+        self._evicted_at.clear()
+        tasks = list(self._tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     def _state(self, key: K) -> _KeyState[V]:
         state = self._states.get(key)
@@ -316,6 +354,7 @@ class RemoteCache[K: Hashable, V]:
             name=f"vibe-refresh-{self._name}",
             context=contextvars.Context(),
         )
+        self._track_task(flight)
         state.flight = flight
 
         def settle(task: asyncio.Task[Cached[V]]) -> None:
@@ -341,10 +380,14 @@ class RemoteCache[K: Hashable, V]:
         if not force:
             # Another process may have refreshed it: its copy saves a request.
             await self._load_once(key, state)
+            if state.invalidated or self._states.get(key) is not state:
+                raise RemoteFetchFailedError(RuntimeError("Cache entry invalidated"))
             if state.entry is not None and not self._stale(
                 state.entry, refresh_after_s=refresh_after_s
             ):
                 return state.entry
+        if state.invalidated or self._states.get(key) is not state:
+            raise RemoteFetchFailedError(RuntimeError("Cache entry invalidated"))
         failed: Exception | None = None
         value: V | None = None
         try:
@@ -355,6 +398,8 @@ class RemoteCache[K: Hashable, V]:
             # it was raised through, the fetch's and its first caller's.
             failed = copy_error(exc)
         if failed is not None:
+            if state.invalidated or self._states.get(key) is not state:
+                raise RemoteFetchFailedError(failed)
             if force:
                 state.doubted = True
             if backoff:
@@ -372,14 +417,25 @@ class RemoteCache[K: Hashable, V]:
             )
             raise RemoteFetchFailedError(failed)
         entry = Cached(value=cast("V", value), stored_at=self._clock())
+        if state.invalidated or self._states.get(key) is not state:
+            return entry
         state.doubted = False
         state.failures = 0
         state.retry_at = 0.0
         state.error = None
+
+        def save_if_current() -> None:
+            if state.invalidated:
+                return
+            self._store.save(key, entry)
+
         try:
-            await asyncio.to_thread(self._store.save, key, entry)
+            await asyncio.to_thread(save_if_current)
         except Exception:
             logger.warning("%s cache write failed", self._name, exc_info=True)
+        if state.invalidated or self._states.get(key) is not state:
+            return entry
+        self._evicted_at.pop(key, None)
         self._adopt(key, state, entry)
         return entry
 
@@ -389,14 +445,39 @@ class RemoteCache[K: Hashable, V]:
         except Exception:
             logger.debug("%s cache read failed", self._name, exc_info=True)
             return
-        if stored is not None and (
-            state.entry is None or stored.stored_at > state.entry.stored_at
-        ):
-            self._adopt(key, state, stored)
+        if state.invalidated or self._states.get(key) is not state:
+            return
+        if stored is None:
+            return
+        evicted_at = self._evicted_at.get(key)
+        if evicted_at is not None and stored.stored_at <= evicted_at:
+            return
+        if self._accept_stored is not None and not self._accept_stored(key, stored):
+            return
+        if state.entry is None or stored.stored_at > state.entry.stored_at:
+            self._adopt(
+                key,
+                state,
+                stored,
+                notify_adopted=self._notify_on_cold_load or state.entry is not None,
+            )
 
-    def _adopt(self, key: K, state: _KeyState[V], entry: Cached[V]) -> None:
+    def _adopt(
+        self,
+        key: K,
+        state: _KeyState[V],
+        entry: Cached[V],
+        *,
+        notify_adopted: bool = True,
+    ) -> None:
         previous = state.entry
         state.entry = entry
+        if notify_adopted:
+            for listener in tuple(self._adopt_listeners):
+                try:
+                    listener(key)
+                except Exception:
+                    logger.debug("%s adopt listener failed", self._name, exc_info=True)
         if previous is not None and entry.value != previous.value:
             self._notify_changed(key)
 

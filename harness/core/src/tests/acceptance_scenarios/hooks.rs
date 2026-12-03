@@ -1209,3 +1209,68 @@ fn context_sent_during_a_retry_pre_llm_hook_reaches_the_retried_model_call() {
         ],
     );
 }
+
+///
+/// *Prepare*: One session binds a post-LLM hook and a post-agent hook, and the post-LLM hook reviews the model's text answer.
+/// *Do*: The post-LLM hook replaces the assistant content with a text block and a source image.
+/// *Assert*: Core rejects the post-LLM hook result, so the post-agent hook never receives an invalid candidate, and the post-LLM hook can still accept the original candidate.
+///
+#[test]
+fn a_post_llm_hook_cannot_hand_a_source_image_to_the_post_agent_hook() {
+    // Prepare
+    let turn_id = "turn-hook-source-chain";
+    let source_image = json!({
+        "type": "image",
+        "data": "",
+        "mimeType": "image/png",
+        "_meta": {"ai.mistral.agents/source": {"version": 1, "type": "uri", "uri": "upload://agents/picture"}},
+    });
+    let mut config = config();
+    config.capabilities.hook_bindings = serde_json::from_value(json!([
+        {"id": "source-post-llm", "point": "post_llm_call", "order": 0, "selector": {"type": "always"}},
+        {"id": "source-post-agent", "point": "post_agent_turn", "order": 1, "selector": {"type": "always"}}
+    ]))
+    .expect("completion hook bindings configure");
+    let mut runtime = SynchronousRuntime::new(config);
+    let completion = runtime.start_turn(turn_id, "show me the picture");
+    let post_llm = runtime
+        .apply(
+            text_completion(&completion, "here it is"),
+            running(turn_id).dispatch(hook_call(
+                "post_llm_call",
+                &["source-post-llm"],
+                json!({"candidate": text_candidate("here it is")}),
+            )),
+        )
+        .only_action();
+
+    // Do / Assert
+    runtime.reject(
+        hook_completed(
+            &post_llm,
+            "post_llm_call",
+            json!({"type": "accept", "acceptance": {
+                "type": "replace_assistant_content",
+                "content": [{"type": "text", "text": "here it is"}, source_image],
+            }}),
+        ),
+        json!({"code": "invalid_command", "error": {
+            "code": "invalid_command",
+            "message": "assistant content cannot hold a source image",
+            "retryable": false,
+            "details": null,
+        }}),
+    );
+    runtime.apply(
+        hook_completed(
+            &post_llm,
+            "post_llm_call",
+            json!({"type": "accept", "acceptance": {"type": "candidate"}}),
+        ),
+        running(turn_id).dispatch(hook_call(
+            "post_agent_turn",
+            &["source-post-agent"],
+            json!({"candidate": text_candidate("here it is")}),
+        )),
+    );
+}

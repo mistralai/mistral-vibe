@@ -21,8 +21,8 @@ impl Switch {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
-    /// Whether the Session exposes `run_typescript`, `search_tool_functions`,
-    /// and the `tools.<group>.<function>` catalog.
+    /// Whether the Session exposes `run_typescript` and the `tools.<group>.<function>` catalog,
+    /// with `search_tool_functions` when the catalog has more than `tools.self`.
     #[serde(default, skip_serializing_if = "Switch::is_enabled")]
     pub mode: Switch,
     /// Whether the programmatic catalog includes `tools.self.sleep`.

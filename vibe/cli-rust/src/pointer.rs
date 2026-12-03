@@ -39,6 +39,11 @@ pub fn sync(app: &mut App) {
 }
 
 pub fn emit(shape: Shape) {
+    // tmux drops OSC 22 rather than forwarding it.
+    static IN_TMUX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *IN_TMUX.get_or_init(crate::tmux::inside) {
+        return;
+    }
     let mut out = std::io::stdout();
     let _ = write!(out, "\x1b]22;{}\x07", shape.name());
     let _ = out.flush();

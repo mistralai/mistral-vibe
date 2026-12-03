@@ -16,7 +16,7 @@ from collections.abc import (
 )
 import concurrent.futures
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dataclass_replace
 from functools import lru_cache, partial, wraps
 import inspect
 import json
@@ -106,6 +106,7 @@ from mistralai_vibe_local_harness.vibe._declared_tools import (
     tool_groups_from_definitions,
 )
 from mistralai_vibe_local_harness.vibe._errors import (
+    STORE_REQUIRES_NEWER_WRITER,
     HarnessBackgroundProcessesRunningError,
     HarnessChildSessionRequiresParentError,
     HarnessForkEntryNotFoundError,
@@ -116,7 +117,9 @@ from mistralai_vibe_local_harness.vibe._errors import (
     HarnessSessionDeleteError,
     HarnessSessionError,
     HarnessSessionNotFoundError,
+    HarnessStoreRequiresNewerWriterError,
     HarnessUnfinishedMigrationError,
+    ReadOnlyReason,
 )
 from mistralai_vibe_local_harness.vibe._fact_recorder import NO_FACTS
 from mistralai_vibe_local_harness.vibe._file_images import (
@@ -140,6 +143,7 @@ from mistralai_vibe_local_harness.vibe._history import (
     history_window,
     materialized_history,
 )
+from mistralai_vibe_local_harness.vibe._http_pool import HttpTransportPool
 from mistralai_vibe_local_harness.vibe._local_actions import (
     HookHandlers,
     ProvidedToolApproval,
@@ -160,6 +164,7 @@ from mistralai_vibe_local_harness.vibe._mcp_models import (
     MCPRouteSnapshot,
     MCPRuntimeEventSink,
     MCPSamplingCompletion,
+    McpStdioPoolPolicy,
     MCPTransportFactory,
     ResolvedMCPCatalog,
 )
@@ -186,8 +191,11 @@ from mistralai_vibe_local_harness.vibe._processes._output import (
 from mistralai_vibe_local_harness.vibe._projection import (
     HOOK_CONTEXT_META_KEY,
     HOOK_ORIGINAL_TEXT_META_KEY,
+    LOOP_INSTRUCTIONS_META_KEY,
+    OMIT_FROM_CUT_META_KEY,
     SessionProjector,
     displayed_user_content,
+    preserve_resuming_projection,
     renamed_session_state,
     settle_stalled_projection,
     with_session_preview,
@@ -197,6 +205,7 @@ from mistralai_vibe_local_harness.vibe._recovery_attempts import (
     interrupted_turn_id,
     recovery_exhausted,
 )
+from mistralai_vibe_local_harness.vibe._request_origin import RequestInForce
 from mistralai_vibe_local_harness.vibe._route_profile import default_model_facts
 from mistralai_vibe_local_harness.vibe._runtime import (
     USER_QUESTION_GROUP,
@@ -220,7 +229,10 @@ from mistralai_vibe_local_harness.vibe._session_catalog import (
     UnifiedSessionCatalog,
     shared_session_catalog_cache,
 )
-from mistralai_vibe_local_harness.vibe._session_id import generate_session_id
+from mistralai_vibe_local_harness.vibe._session_id import (
+    generate_fork_session_id,
+    generate_session_id,
+)
 from mistralai_vibe_local_harness.vibe._session_owner import read_owner, write_owner
 from mistralai_vibe_local_harness.vibe._shell_tools import BASH_TIMEOUT
 from mistralai_vibe_local_harness.vibe._storage import (
@@ -303,6 +315,7 @@ from mistralai_vibe_local_harness.vibe._tool_schemas import (
 )
 from mistralai_vibe_local_harness.vibe.plugins import (
     PluginPackageStore,
+    PluginPackageStorePolicy,
     PluginRestoreDiagnostic,
     PluginRestoreDiagnosticCode,
     PluginRestoreError,
@@ -402,6 +415,9 @@ class HarnessSessionListItem:
     cwd: str | None
     origin_cwd: str | None = None
     started_by_session_id: str | None = None
+    active_model: str | None = None
+    reasoning_effort: str | None = None
+    read_only_reason: ReadOnlyReason | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -428,6 +444,7 @@ class HarnessSessionReadResult:
     snapshot: SessionSnapshot
     cwd: str | None
     started_by_session_id: str | None
+    read_only_reason: ReadOnlyReason | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -722,23 +739,24 @@ def _changes_stored_sessions[**P, R](
     return decorate
 
 
-def _persisted_runtime(
+def _closed_session_loader(
     session: UnifiedHarnessSessionBackend,
-) -> DurableSessionRuntime | None:
-    # Taken before shutdown, which lets the runtime go. Only a catalogue
-    # optimization depends on it, so it never fails a close.
+) -> Callable[[], StoredSession] | None:
+    # Return the store loader rather than the runtime so shutdown and the
+    # background thread running remember_closed never retain the closed runtime.
+    # Only a catalogue optimization depends on it, so it never fails a close.
     try:
         if session.ephemeral:
             return None
         _public, runtime = session._listing_for_host()
+        return None if runtime is None else runtime.stored_session_loader()
     except Exception:
         logger.debug(
-            "Could not take a closing session's runtime",
+            "Could not take a closing session's store loader",
             extra={"session_id": session.session_id},
             exc_info=True,
         )
         return None
-    return runtime
 
 
 def _listed_to(
@@ -891,9 +909,13 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         storage_root: Path | None = None,
         *,
         history_policy: HistoryLoadPolicy | None = None,
+        http_transport_pool: HttpTransportPool | None = None,
+        plugin_store_policy: PluginPackageStorePolicy | None = None,
     ) -> None:
         self._storage_root = storage_root or _default_storage_root()
         self._history_policy = history_policy or HistoryLoadPolicy()
+        self._http_transport_pool = http_transport_pool
+        self._plugin_store_policy = plugin_store_policy
         self._catalog_cache = shared_session_catalog_cache(self._storage_root)
         self._sessions: dict[str, _LoadedSessionEntry] = {}
         self._read_stores: OrderedDict[str, UnifiedSessionStore] = OrderedDict()
@@ -915,6 +937,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         self._hook_handlers = HookHandlers()
         self._provided_tool_groups: dict[str, _ProvidedToolGroup] = {}
         self._plugin_provider: SessionPluginProvider | None = None
+        self._plugin_store: PluginPackageStore | None = None
         self._requested_plugins: tuple[ResolvedPluginDefinition, ...] = ()
         self._mcp_catalog: ResolvedMCPCatalog | None = None
         self._mcp_open_from_cache = False
@@ -922,9 +945,14 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         self._mcp_authorization_provider: MCPAuthorizationProvider | None = None
         self._mcp_cache_root = self._storage_root / "mcp-descriptors"
         self._mcp_cache_policy = MCPDescriptorCachePolicy()
-        self._mcp_http_transport_policy = MCPHTTPTransportPolicy()
+        self._mcp_http_transport_policy = MCPHTTPTransportPolicy(
+            http_transport_pool=http_transport_pool
+        )
         self._mcp_sampling_completion: MCPSamplingCompletion | None = None
+        self._mcp_principal_scope: str = ""
         self._mcp_transport_factory: MCPTransportFactory | None = None
+        self._mcp_stdio_pool_policy: McpStdioPoolPolicy | None = None
+        self._borrowed_mcp_stdio_pool: MCPStdioPool | None = None
         self._mcp_stdio_pool: MCPStdioPool | None = None
         self._retired_mcp_stdio_pools: list[MCPStdioPool] = []
         # Guards the two fields above. ``_stdio_pool`` runs on ``asyncio.to_thread``
@@ -977,6 +1005,12 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             raise RuntimeError("cannot change storage root while sessions are bound")
         if root != self._storage_root:
             self._catalog_cache = shared_session_catalog_cache(root)
+            if (
+                self._plugin_store is not None
+                and self._plugin_store.root.expanduser().resolve(strict=False)
+                != (root / "plugins").resolve(strict=False)
+            ):
+                self._plugin_store = None
         self._storage_root = root
 
     def configure_legacy_source_loader(self, loader: LegacySourceLoader) -> None:
@@ -1009,6 +1043,14 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                 self._connector_selection,
                 self._connector_gateway_authority_digest,
             )
+            if (
+                adapter_config is not None
+                and adapter_config.http_transport_pool is None
+                and self._http_transport_pool is not None
+            ):
+                adapter_config = dataclass_replace(
+                    adapter_config, http_transport_pool=self._http_transport_pool
+                )
             self._configured_runtime_config = config
             self._configured_adapter_config = adapter_config
             if adapter_config is not None:
@@ -1019,6 +1061,8 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         self,
         provider: SessionPluginProvider,
         requested: Sequence[ResolvedPluginDefinition] = (),
+        *,
+        store: PluginPackageStore | None = None,
     ) -> None:
         """Install the plugin seam and the set every new session pins.
 
@@ -1028,6 +1072,8 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         """
         self._plugin_provider = provider
         self._requested_plugins = tuple(requested)
+        if store is not None:
+            self._plugin_store = store
 
     def implemented_procedures(self) -> tuple[Procedure, ...]:
         """The Session procedures this Host serves, for ``app_server/info``.
@@ -1079,7 +1125,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                 self._provided_tool_groups[name] = group
             self._subagent_configuration_stale = True
 
-    def configure_mcp(
+    def configure_mcp(  # noqa: PLR0913 - keyword-only MCP runtime seams
         self,
         catalog: ResolvedMCPCatalog,
         authorization_provider: MCPAuthorizationProvider,
@@ -1091,6 +1137,9 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         transport_factory: MCPTransportFactory | None = None,
         open_from_cache: bool = False,
         discovery_flights: MCPDiscoveryFlights | None = None,
+        stdio_pool: MCPStdioPool | None = None,
+        stdio_pool_policy: McpStdioPoolPolicy | None = None,
+        principal_scope: str | None = None,
     ) -> None:
         """Install the MCP catalog every session opened from now on resolves.
 
@@ -1102,6 +1151,10 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         this host or on others in the process, contact a server once when they
         discover it at the same time with the same credential, and share the
         outcome.
+
+        With ``stdio_pool`` this Host borrows the caller-owned pool without
+        closing it on Host shutdown; omitted, it falls back to a Host-owned
+        pool configured with ``stdio_pool_policy``.
         """
         self._mcp_open_from_cache = open_from_cache
         self._mcp_discovery_flights = discovery_flights
@@ -1111,10 +1164,28 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         if cache_policy is not None:
             self._mcp_cache_policy = cache_policy
         if http_transport_policy is not None:
+            if (
+                http_transport_policy.http_transport_pool is None
+                and self._http_transport_pool is not None
+            ):
+                http_transport_policy = dataclass_replace(
+                    http_transport_policy, http_transport_pool=self._http_transport_pool
+                )
             self._mcp_http_transport_policy = http_transport_policy
-        self._retire_stdio_pool_if_stale(sampling_completion, transport_factory)
+        with self._mcp_stdio_pool_lock:
+            self._borrowed_mcp_stdio_pool = stdio_pool
+            next_policy = (
+                stdio_pool_policy
+                if stdio_pool_policy is not None
+                else self._mcp_stdio_pool_policy
+            )
+            if stdio_pool is None:
+                self._retire_stdio_pool_if_stale_locked(transport_factory, next_policy)
+            self._mcp_stdio_pool_policy = next_policy
+            self._mcp_transport_factory = transport_factory
         self._mcp_sampling_completion = sampling_completion
-        self._mcp_transport_factory = transport_factory
+        if principal_scope is not None:
+            self._mcp_principal_scope = principal_scope
         with self._subagent_configuration_lock:
             self._mcp_catalog = catalog
             self._subagent_configuration_stale = True
@@ -1477,6 +1548,8 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                 session_id = session.session_id
             else:
                 stored = await asyncio.to_thread(store.load)
+                if stored.is_log:
+                    raise HarnessStoreRequiresNewerWriterError(session_id)
                 if isinstance(stored.runtime_state.identity, SubagentSessionIdentity):
                     raise HarnessChildSessionRequiresParentError(session_id, "resumed")
                 if isinstance(stored.runtime_state.lifecycle, DeletingSessionTree):
@@ -1616,16 +1689,48 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         # Ready the integration routes before recovery so a fresh MCP or
         # connector call in the continued turn can dispatch, but defer the
         # Core capability reconfigure: Core rejects reconfigure while the
-        # in-flight turn is running. Publish the capabilities once recovery
-        # leaves Core idle.
+        # in-flight turn is running.
         await self._initialize_integrations(session, push_to_core=False)
-        await session.recover(
-            once_idle=partial(self._push_integration_capabilities, session)
-        )
-        # An idle root carries on only its subagents' turns: a stop of the left
-        # turn then ends those.
-        if not root_left_turn:
+        if root_left_turn:
+            # The continued turn can change the routes before it ends, so they
+            # are pushed then, as they are at that point.
+            await session.recover(
+                once_idle=partial(self._push_integration_capabilities, session)
+            )
+        else:
+            # The routes join the capability set the restore adopts, so the
+            # resume publishes them and the configuration in one generation.
+            self._defer_integration_capabilities(session, stored)
+            await session.recover()
+            # An idle root carries on only its subagents' turns: a stop of the
+            # left turn then ends those.
             session._carried_on_children_only(left_children)
+
+    def _defer_integration_capabilities(
+        self, session: UnifiedHarnessSessionBackend, stored: StoredSession
+    ) -> None:
+        """Hand the restore the routes readied for ``session``, to adopt with
+        the rest of its configuration once Core is idle.
+        """
+        mcp_runtime = session._mcp_runtime
+        connector_runtime = session._connector_runtime
+        if mcp_runtime is not None or connector_runtime is not None:
+            session._runtime_for_host().defer_capability_update(
+                _integration_capability_update(
+                    self._capabilities_with_hooks(
+                        stored.runtime_state.session_metadata.hook_bindings
+                    ),
+                    declared=session._client_tools,
+                    mcp_snapshot=lambda: (
+                        mcp_runtime.snapshot if mcp_runtime is not None else None
+                    ),
+                    connector_snapshot=lambda: (
+                        connector_runtime.snapshot
+                        if connector_runtime is not None
+                        else None
+                    ),
+                )
+            )
 
     def _turn_left_for_another_owner(
         self, session_id: str, stored: StoredSession, owner: JsonValue
@@ -1868,12 +1973,14 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         try:
             if source_snapshot is None:
                 temporary_lease = await self._acquire_session_lease(source_session_id)
-                source = await asyncio.to_thread(self._store(source_session_id).load)
+                source = await asyncio.to_thread(self._fork_source, source_session_id)
                 if isinstance(source.runtime_state.identity, SubagentSessionIdentity):
                     raise HarnessChildSessionRequiresParentError(
                         source_session_id, "forked"
                     )
-                importable_history = self._importable_history(source, "fork")
+                importable_history = self._importable_history(
+                    source, "fork", besides_running_processes=source.is_log
+                )
                 source_snapshot = SessionForkSnapshot(
                     source=UnifiedInteropSourceV1(
                         session_id=source_session_id,
@@ -1894,7 +2001,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                     plugin_lock=source.runtime_state.plugin_lock.model_copy(deep=True),
                 )
             history = list(source_snapshot.history)
-            session_id = generate_session_id()
+            session_id = generate_fork_session_id(source_session_id)
             target_lease = await asyncio.to_thread(
                 SessionLease(self._storage_root, session_id).acquire
             )
@@ -2093,7 +2200,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         hook_handlers: HookHandlers | None,
         session_config: SessionConfig | None,
     ) -> HarnessSessionForkResult:
-        session_id = generate_session_id()
+        session_id = generate_fork_session_id(source_session_id)
         target_lease = await asyncio.to_thread(
             SessionLease(self._storage_root, session_id).acquire
         )
@@ -2180,7 +2287,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             raise
         return plugins
 
-    async def list(
+    async def list(  # noqa: PLR0913 - every filter of the public listing
         self,
         *,
         limit: int,
@@ -2192,6 +2299,8 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         interrupted: bool = False,
         owner: JsonValue = None,
         unheld_owned: bool = False,
+        resuming_owner: JsonValue = None,
+        resuming_session_ids: Collection[str] | None = None,
     ) -> HarnessSessionListResult:
         """With `session_ids`, only those sessions are read, so the cost
         follows the ids asked for rather than every stored session.
@@ -2220,6 +2329,8 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             interrupted,
             owner,
             unheld_owned=unheld_owned,
+            resuming_owner=resuming_owner,
+            resuming_session_ids=resuming_session_ids,
         )
 
     async def stamp_owner(
@@ -2255,7 +2366,13 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         if await asyncio.to_thread((session_root / "CURRENT").is_file):
             await asyncio.to_thread(write_owner, session_root, owner)
 
-    async def read(self, params: SessionReadParams) -> HarnessSessionReadResult:
+    async def read(
+        self,
+        params: SessionReadParams,
+        *,
+        resuming_owner: JsonValue = None,
+        resuming_session_ids: Collection[str] | None = None,
+    ) -> HarnessSessionReadResult:
         if session := self._live_session(params.session_id):
             result = await session.read(params)
             return HarnessSessionReadResult(
@@ -2288,27 +2405,77 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         ):
             projection = tail.projection_state
             metadata = tail.session_metadata
+            is_log = tail.is_log
         else:
             stored = await asyncio.to_thread(store.load)
             projection = stored.projection_state
             metadata = stored.runtime_state.session_metadata
+            is_log = stored.is_log
+        # From the history returned, not a separate read of the pointer.
+        read_only_reason: ReadOnlyReason | None = (
+            STORE_REQUIRES_NEWER_WRITER if is_log else None
+        )
         if self._read_store_retirements == retirements:
             self._admit_read_store(store)
         # No live runtime here, and if no process holds the lease the session is
-        # not executing anywhere: settle its stalled projection.
+        # not executing anywhere: preserve as running only while its left turn
+        # is being carried on, else settle its stalled projection.
         snapshot = projection.snapshot
         if not await asyncio.to_thread(
             session_is_live, self._storage_root, params.session_id
         ):
-            snapshot = settle_stalled_projection(
-                snapshot, observed_at=_now_milliseconds()
-            )
+            if read_only_reason is None and await asyncio.to_thread(
+                self._is_resuming_left_turn,
+                params.session_id,
+                metadata.root_session_id or params.session_id,
+                metadata.parent_session_id,
+                snapshot,
+                resuming_owner,
+                resuming_session_ids,
+            ):
+                snapshot = preserve_resuming_projection(snapshot)
+            else:
+                snapshot = settle_stalled_projection(
+                    snapshot, observed_at=_now_milliseconds()
+                )
         projection = projection.model_copy(update={"snapshot": snapshot})
         return HarnessSessionReadResult(
             snapshot=_snapshot(projection, params.history_limit),
             cwd=metadata.cwd,
             started_by_session_id=metadata.started_by_session_id,
+            read_only_reason=read_only_reason,
         )
+
+    def _is_resuming_left_turn(
+        self,
+        session_id: str,
+        root_session_id: str,
+        parent_session_id: str | None,
+        snapshot: PublicSessionState,
+        resuming_owner: JsonValue,
+        resuming_session_ids: Collection[str] | None,
+    ) -> bool:
+        status = snapshot.session.status
+        if not isinstance(status, RunningSessionStatus | BlockedSessionStatus):
+            return False
+        latest_turn = snapshot.latest_turn
+        if latest_turn is None or latest_turn.status != "in_progress":
+            return False
+        if resuming_session_ids is not None:
+            if (
+                session_id not in resuming_session_ids
+                and root_session_id not in resuming_session_ids
+            ):
+                return False
+        elif resuming_owner is None or not _offers_left_turns(
+            resuming_owner, read_owner(self._session_root(root_session_id))
+        ):
+            return False
+        if parent_session_id is not None and not self._runs_child(
+            parent_session_id, session_id
+        ):
+            return False
+        return not recovery_exhausted(self._session_root(session_id), latest_turn.id)
 
     @_changes_stored_sessions(None)
     async def relocate(
@@ -2444,6 +2611,8 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                     if binder is not None
                     else None
                 ),
+                unpromoted_core=self._resolved_subagents().template,
+                hook_bindings=hook_bindings,
                 hook_handlers=handlers,
                 foreign_hook_handlers=foreign_handlers,
             )
@@ -2470,7 +2639,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         provider = self._plugin_provider
         if provider is None:
             return empty_plugin_binding(), None, None
-        binder = SessionPluginBinder(provider, PluginPackageStore(self._storage_root))
+        binder = SessionPluginBinder(provider, self._resolved_plugin_store())
         plugins = await binder.create(self._requested_plugins, session_id=session_id)
         return plugins, provider, binder
 
@@ -2790,6 +2959,11 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         if controller is None:
             return ()
         return await controller.interrupt_running_children(reason, turn_ids=turn_ids)
+
+    def request_in_force(self, session_id: str) -> RequestInForce | None:
+        """What smart approve judges a live session's calls against now."""
+        session = self._live_session(session_id)
+        return None if session is None else session.request_in_force()
 
     async def message_idle_child(
         self,
@@ -3383,6 +3557,15 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             # configuration it runs by then.
             await entry.session.reconfigure_subagents(adapter)
 
+    def _tree_holds_a_log(self, state: RuntimeStateV3, session_root: Path) -> bool:
+        lifecycle = state.lifecycle
+        children = (
+            lifecycle.ordered_child_session_ids
+            if isinstance(lifecycle, DeletingSessionTree)
+            else _tree_child_session_ids(state, session_root)
+        )
+        return any(self._store(child_id).is_log for child_id in children)
+
     @_changes_stored_sessions("session_id")
     async def delete(self, session_id: str) -> HarnessSessionDeleteResult:  # noqa: PLR0912, PLR0914, PLR0915 - one cohesive delete path
         """Delete one root and every durable child, with the root removed last."""
@@ -3397,9 +3580,16 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         retained = self._tree_deletion_leases.get(session_id)
         attached_root_lease: SessionLease | None = None
         if live is not None:
-            identity = live._runtime_for_host().identity
-            if isinstance(identity, SubagentSessionIdentity):
+            runtime = live._runtime_for_host()
+            if isinstance(runtime.identity, SubagentSessionIdentity):
                 raise HarnessChildSessionRequiresParentError(session_id, "deleted")
+            # Before anything closes: refused, the session stays open.
+            if await asyncio.to_thread(
+                lambda: self._tree_holds_a_log(
+                    runtime.runtime_state, runtime.session_root
+                )
+            ):
+                raise HarnessStoreRequiresNewerWriterError(session_id)
             await self._prepare_live_tree_delete(live)
             attached_root_lease = live._detach_lease_for_tree_deletion()
             try:
@@ -3428,6 +3618,11 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             if not store.exists:
                 raise HarnessSessionNotFoundError(session_id)
             stored = await asyncio.to_thread(store.load)
+            # A newer build's forks may still read this log's pool.
+            if stored.is_log or await asyncio.to_thread(
+                self._tree_holds_a_log, stored.runtime_state, store.session_root
+            ):
+                raise HarnessStoreRequiresNewerWriterError(session_id)
             if isinstance(stored.runtime_state.identity, SubagentSessionIdentity):
                 raise HarnessChildSessionRequiresParentError(session_id, "deleted")
             stored = await asyncio.to_thread(
@@ -3492,7 +3687,11 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             return HarnessSessionDeleteResult(
                 root_session_id=session_id, deleted_session_ids=deleted
             )
-        except (HarnessChildSessionRequiresParentError, HarnessSessionNotFoundError):
+        except (
+            HarnessChildSessionRequiresParentError,
+            HarnessSessionNotFoundError,
+            HarnessStoreRequiresNewerWriterError,
+        ):
             raise
         except (HarnessSessionDeleteError, asyncio.CancelledError):
             raise
@@ -3614,6 +3813,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             pools = [*self._retired_mcp_stdio_pools, self._mcp_stdio_pool]
             self._retired_mcp_stdio_pools.clear()
             self._mcp_stdio_pool = None
+            self._borrowed_mcp_stdio_pool = None
         for pool in pools:
             if pool is None:
                 continue
@@ -3898,25 +4098,25 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             base_capabilities = self._capabilities_with_hooks(
                 metadata.hook_bindings, config=runtime_config_template
             )
-            runtime_config = runtime_config_template.model_copy(
-                update={"task_id": session_id, "plugins": list(plugins.definitions)},
-                deep=True,
-            )
-            mcp_snapshot = mcp_runtime.snapshot if mcp_runtime is not None else None
-            connector_snapshot = (
-                connector_runtime.snapshot if connector_runtime is not None else None
-            )
             # Fold the session's hook bindings into the base capabilities so a later
             # MCP/connector snapshot reconfigure preserves them (see the durable ``_bind``
             # path). Connectors are NOT folded here: the merge re-adds them from the live
             # snapshot, so a connector-bearing base would double-register a tool group.
-            runtime_config = runtime_config.model_copy(
+            runtime_config = runtime_config_template.model_copy(
                 update={
+                    "task_id": session_id,
+                    "plugins": list(plugins.definitions),
                     "capabilities": _merge_integration_capabilities(
                         base_capabilities,
-                        mcp_snapshot=mcp_snapshot,
-                        connector_snapshot=connector_snapshot,
-                    )
+                        mcp_snapshot=(
+                            mcp_runtime.snapshot if mcp_runtime is not None else None
+                        ),
+                        connector_snapshot=(
+                            connector_runtime.snapshot
+                            if connector_runtime is not None
+                            else None
+                        ),
+                    ),
                 },
                 deep=True,
             )
@@ -4038,6 +4238,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                 )
                 action_adapter.bind_notice_sink(runtime.append_public_history_entries)
                 action_adapter.bind_classification_sink(publish_event)
+                action_adapter.bind_gate_sink(publish_event, runtime.effect_entry_id)
                 if streams_provisional_content(handlers, metadata.hook_bindings):
                     action_adapter.bind_completion_delta_sink(
                         runtime.append_provisional_completion_content
@@ -4224,9 +4425,11 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         Only a quiescent session with an empty journal is rebound: there is nothing to
         replay, so changing the Core's bindings cannot diverge. A crash-mid-turn session
         (non-empty journal) keeps its persisted bindings so replay stays deterministic;
-        the edited hooks then apply on its next clean session. The fresh set is persisted
-        (a compaction-style generation write) so a subsequent crash replays against the
-        bindings the Core actually ran with.
+        the edited hooks then apply on its next clean session. The fresh set is
+        journalled, so a subsequent crash replays against the bindings the Core
+        actually ran with, and the resume's own fold publishes it. A resume that
+        fails before that fold leaves the record in the journal: the next resume
+        keeps those hooks and, the journal not being empty, loads in full once.
         """
         fresh = list(hook_bindings)
         metadata = stored.runtime_state.session_metadata
@@ -4234,15 +4437,11 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             return stored
         if not stored.runtime_state.quiescent or stored.journal:
             return stored
-        updated_state = stored.runtime_state.model_copy(
-            update={
-                "session_metadata": metadata.model_copy(update={"hook_bindings": fresh})
-            }
-        )
-        store.write_generation(
-            checkpoint=stored.checkpoint,
-            runtime_state=updated_state,
-            projection_state=stored.projection_state,
+        store.relocate_session(
+            metadata.model_copy(update={"hook_bindings": fresh}),
+            stored.runtime_state.plugin_lock,
+            stored.projection_state.watermark,
+            (),
         )
         return store.load()
 
@@ -4582,6 +4781,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             )
             action_adapter.bind_notice_sink(runtime.append_public_history_entries)
             action_adapter.bind_classification_sink(publish_event)
+            action_adapter.bind_gate_sink(publish_event, runtime.effect_entry_id)
             if streams_provisional_content(
                 handlers, stored.runtime_state.session_metadata.hook_bindings
             ):
@@ -4628,8 +4828,10 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         With ``push_to_core`` false the routes are readied on the Runtime without
         a Core capability reconfigure. Resume uses this to make provided-tool
         routes available before recovering an in-flight turn (Core rejects
-        reconfigure while a turn is running); ``_push_integration_capabilities``
-        then publishes them once recovery leaves Core idle.
+        reconfigure while a turn is running). Once recovery leaves Core idle,
+        the restore of a root that left no turn adopts them with the rest of its
+        configuration; otherwise ``_push_integration_capabilities`` publishes
+        them then.
 
         With ``mcp_from_cache`` and a catalog configured to open from cache, MCP
         servers resolve from cached descriptors only and one without them is
@@ -4794,6 +4996,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             http_transport_policy=self._mcp_http_transport_policy,
             authorization_provider=provider,
             sampling_completion=self._mcp_sampling_completion,
+            principal_scope=self._mcp_principal_scope,
             transport_factory=self._mcp_transport_factory,
             stdio_pool=self._stdio_pool(),
             event_sink=event_sink,
@@ -4803,43 +5006,34 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         )
 
     def _stdio_pool(self) -> MCPStdioPool:
-        # Created once and deliberately kept across ``configure_mcp``: reconfiguration runs
-        # on every start, resume, fork and list, and rebuilding the pool there would orphan
-        # the subprocesses every live Session is still holding.
-        #
-        # Sessions are created off the loop via ``asyncio.to_thread``, so two overlapping
-        # creates can reach this check-then-act on different worker threads. Without the
-        # lock each builds a pool, the second overwrites the Host pointer, and the first
-        # is orphaned: never leased to a shared process, never retired, never closed.
         with self._mcp_stdio_pool_lock:
+            if self._borrowed_mcp_stdio_pool is not None:
+                return self._borrowed_mcp_stdio_pool
             if self._mcp_stdio_pool is None:
-                self._mcp_stdio_pool = MCPStdioPool(
-                    self._mcp_transport_factory,
-                    sampling_completion=self._mcp_sampling_completion,
-                )
+                if self._mcp_stdio_pool_policy is not None:
+                    self._mcp_stdio_pool = MCPStdioPool(
+                        self._mcp_transport_factory, policy=self._mcp_stdio_pool_policy
+                    )
+                else:
+                    self._mcp_stdio_pool = MCPStdioPool(self._mcp_transport_factory)
             return self._mcp_stdio_pool
 
-    def _retire_stdio_pool_if_stale(
+    def _retire_stdio_pool_if_stale_locked(
         self,
-        sampling_completion: MCPSamplingCompletion | None,
         transport_factory: MCPTransportFactory | None,
+        policy: McpStdioPoolPolicy | None,
     ) -> None:
-        """Stop handing out leases on a pool built from superseded transport wiring.
-
-        The retired pool is kept rather than closed: Sessions already leasing it keep
-        their processes until they close, and shutdown reaps whatever is left.
-        """
-        with self._mcp_stdio_pool_lock:
-            pool = self._mcp_stdio_pool
-            if pool is None:
-                return
-            if (
-                sampling_completion is self._mcp_sampling_completion
-                and transport_factory is self._mcp_transport_factory
-            ):
-                return
-            self._retired_mcp_stdio_pools.append(pool)
-            self._mcp_stdio_pool = None
+        """Stop handing out leases on a Host-owned pool built from a superseded factory or policy."""
+        pool = self._mcp_stdio_pool
+        if pool is None:
+            return
+        if (
+            transport_factory is self._mcp_transport_factory
+            and policy == self._mcp_stdio_pool_policy
+        ):
+            return
+        self._retired_mcp_stdio_pools.append(pool)
+        self._mcp_stdio_pool = None
 
     def _new_connector_runtime(
         self,
@@ -4866,11 +5060,25 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             session_id=session_id,
         )
 
+    def _resolved_plugin_store(self) -> PluginPackageStore:
+        expected_root = (self._storage_root.expanduser() / "plugins").resolve(
+            strict=False
+        )
+        if (
+            self._plugin_store is not None
+            and self._plugin_store.root.expanduser().resolve(strict=False)
+            == expected_root
+        ):
+            return self._plugin_store
+        store = PluginPackageStore(self._storage_root, policy=self._plugin_store_policy)
+        self._plugin_store = store
+        return store
+
     def _plugin_binder(self) -> SessionPluginBinder | None:
         provider = self._plugin_provider
         if provider is None:
             return None
-        return SessionPluginBinder(provider, PluginPackageStore(self._storage_root))
+        return SessionPluginBinder(provider, self._resolved_plugin_store())
 
     async def _pin_plugins(self, session_id: str) -> SessionPluginBinding:
         """Create path: pin what the caller requested, or bind nothing at all."""
@@ -4947,6 +5155,40 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                 },
                 exc_info=True,
             )
+
+    def _fork_source(self, session_id: str) -> StoredSession:
+        """The stored session, its journal replayed into the Core checkpoint
+        when it is a log.
+
+        A log session keeps the records since its last checkpoint, and this
+        build may not write it, so a fork takes the folded checkpoint from a
+        Core restored here instead of from a folded store.
+        """
+        stored = self._store(session_id).load()
+        if not stored.is_log:
+            return stored
+        # Nothing here can settle a turn the newer build left running, so the
+        # fork ends before it; a checkpoint taken mid-turn leaves nothing to
+        # fork from.
+        settled = stored.settled_prefix()
+        if settled is None:
+            raise HarnessStoreRequiresNewerWriterError(session_id)
+        stored = settled
+        if stored.journal:
+            config = self._runtime_config(
+                stored.manifest.session_id,
+                stored.runtime_state.session_metadata.hook_bindings,
+            )
+            core = stored.restore_core(config)
+            try:
+                checkpoint = cast(JsonObject, json.loads(core.checkpoint()))
+            finally:
+                core.close()
+            stored = dataclass_replace(stored, checkpoint=checkpoint, journal=())
+        # Settled up to the processes the newer build still runs, which a fork
+        # never takes over.
+        manifest = stored.manifest.model_copy(update={"execution_state": "quiescent"})
+        return dataclass_replace(stored, manifest=manifest)
 
     def _preflight_restore(
         self,
@@ -5247,7 +5489,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
     def _attachments_root(self, session_id: str) -> Path:
         return self._session_root(session_id) / "attachments"
 
-    def _list(  # noqa: PLR0913 - every filter of the public listing
+    def _list(  # noqa: PLR0913, PLR0914 - every filter of the public listing
         self,
         limit: int,
         cursor: str | None,
@@ -5261,6 +5503,8 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         owner: JsonValue = None,
         *,
         unheld_owned: bool = False,
+        resuming_owner: JsonValue = None,
+        resuming_session_ids: Collection[str] | None = None,
     ) -> HarnessSessionListResult:
         if limit < 1:
             raise ValueError("session list limit must be positive")
@@ -5295,10 +5539,13 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             "exhausted": set(),
         }
         stamped = self._owner_stamps()
+        read_only: set[str] = set()
         for entry in entries:
             session_id = entry.session_id
             if session_id in ephemeral_session_ids:
                 continue
+            if entry.key.is_log:
+                read_only.add(session_id)
             # Prefer this process's live projection; otherwise settle a mid-turn
             # row only when no process holds the lease (``_list`` runs in a thread).
             live = live_sessions.get(session_id)
@@ -5309,17 +5556,17 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                 if isinstance(
                     public.status, RunningSessionStatus | BlockedSessionStatus
                 ) and not session_is_live(self._storage_root, session_id):
-                    # Only the roots `owner` stamped are listed, so another
-                    # owner's left work is never read.
-                    if (
-                        interrupted
-                        and _offers_left_turns(
-                            owner, stamped(entry.metadata.root_session_id or session_id)
-                        )
-                        and (work := self._left_work(session_id, entry.identity))
-                    ):
-                        left[work].add(session_id)
-                    public = public.model_copy(update={"status": IdleSessionStatus()})
+                    public = self._settle_or_preserve_listed_row(
+                        entry,
+                        public,
+                        stamped,
+                        left,
+                        interrupted=interrupted,
+                        owner=owner,
+                        resuming_owner=resuming_owner,
+                        resuming_session_ids=resuming_session_ids,
+                        read_only=session_id in read_only,
+                    )
             rows.append((public, entry.metadata, entry.identity))
         if interrupted:
             rows = _interrupted_roots(
@@ -5375,10 +5622,18 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                     cwd=item[3].cwd,
                     origin_cwd=item[3].origin_cwd,
                     started_by_session_id=item[3].started_by_session_id,
+                    active_model=item[3].pin(SessionPin.ACTIVE_MODEL),
+                    reasoning_effort=item[3].pin(SessionPin.REASONING_EFFORT),
+                    read_only_reason=(
+                        STORE_REQUIRES_NEWER_WRITER if item[1] in read_only else None
+                    ),
                 )
                 for item in page
             ),
-            continue_session_id=stored_sessions[0][1] if stored_sessions else None,
+            # A session this build only reads cannot be continued here.
+            continue_session_id=next(
+                (item[1] for item in stored_sessions if item[1] not in read_only), None
+            ),
             next_cursor=next_cursor,
             previous_cursor=previous_cursor,
         )
@@ -5405,6 +5660,62 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             return owners[root_id]
 
         return stamped
+
+    def _settle_or_preserve_listed_row(
+        self,
+        entry: SessionCatalogEntryV1,
+        public: PublicSession,
+        stamped: Callable[[str], JsonValue],
+        left: dict[str, set[str]],
+        *,
+        interrupted: bool,
+        owner: JsonValue,
+        resuming_owner: JsonValue,
+        resuming_session_ids: Collection[str] | None,
+        read_only: bool = False,
+    ) -> PublicSession:
+        status = public.status
+        assert isinstance(status, RunningSessionStatus | BlockedSessionStatus)
+        if read_only:
+            return public.model_copy(update={"status": IdleSessionStatus()})
+        session_id = entry.session_id
+        root_session_id = entry.metadata.root_session_id or session_id
+        if (
+            interrupted
+            and _offers_left_turns(owner, stamped(root_session_id))
+            and (work := self._left_work(session_id, entry.identity))
+        ):
+            left[work].add(session_id)
+        # Skip ``_left_work`` / ``_runs_child`` here so ``session/list`` never
+        # does a full store load; ``recovery_exhausted`` only reads the sidecar
+        # if present.
+        preserving = (
+            not interrupted
+            and status.active_turn_id is not None
+            and (
+                (
+                    resuming_session_ids is not None
+                    and (
+                        session_id in resuming_session_ids
+                        or root_session_id in resuming_session_ids
+                    )
+                )
+                or (
+                    resuming_session_ids is None
+                    and resuming_owner is not None
+                    and _offers_left_turns(resuming_owner, stamped(root_session_id))
+                )
+            )
+            and not recovery_exhausted(
+                self._session_root(session_id), status.active_turn_id
+            )
+        )
+        next_status = (
+            RunningSessionStatus(active_turn_id=status.active_turn_id)
+            if preserving
+            else IdleSessionStatus()
+        )
+        return public.model_copy(update={"status": next_status})
 
     def _left_work(
         self, session_id: str, identity: SessionIdentity
@@ -5574,9 +5885,14 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
 
     @staticmethod
     def _importable_history(
-        stored: StoredSession, operation: Literal["rewind", "fork"]
+        stored: StoredSession,
+        operation: Literal["rewind", "fork"],
+        *,
+        besides_running_processes: bool = False,
     ) -> list[InteropHistoryMessageV1]:
-        unsettled = stored.runtime_state.unsettled_work()
+        unsettled = stored.runtime_state.unsettled_work(
+            besides_running_processes=besides_running_processes
+        )
         if not unsettled and not _journal_preserves_interop_history(stored.journal):
             unsettled = ("recent changes to the session are still being saved",)
         history = stored.interop_history
@@ -5794,9 +6110,9 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             await closed.wait()
             return
         try:
-            runtime = _persisted_runtime(session)
+            load_closed = _closed_session_loader(session)
             await session.shutdown()
-            await self._remember_closed(session.session_id, runtime)
+            await self._remember_closed(session.session_id, load_closed)
         finally:
             if closed is not None:
                 async with self._registry_lock:
@@ -5817,18 +6133,16 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             logger.debug("Could not flush session listing summaries", exc_info=True)
 
     async def _remember_closed(
-        self, session_id: str, runtime: DurableSessionRuntime | None
+        self, session_id: str, load: Callable[[], StoredSession] | None
     ) -> None:
         """Keep a closed session's catalogue entry from its store's memory,
         so the next listing, in this process or after a restart, loads none.
         """
-        if runtime is None:
+        if load is None:
             return
         try:
             await asyncio.to_thread(
-                self._session_catalog().remember_closed,
-                session_id,
-                runtime.stored_session,
+                self._session_catalog().remember_closed, session_id, load
             )
         except Exception:
             logger.debug(
@@ -5863,9 +6177,9 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         self._held_plugins.pop(session_id, None)
         error: BaseException | None = None
         try:
-            runtime = _persisted_runtime(entry.session)
+            load_closed = _closed_session_loader(entry.session)
             await entry.session.shutdown()
-            await self._remember_closed(session_id, runtime)
+            await self._remember_closed(session_id, load_closed)
         except BaseException as exc:
             error = exc
         finally:
@@ -6159,10 +6473,12 @@ def create_harness_host(
     storage_root: str | os.PathLike[str] | None = None,
     *,
     history_policy: HistoryLoadPolicy | None = None,
+    http_transport_pool: HttpTransportPool | None = None,
 ) -> UnifiedHarnessSessionBackendHost:
     return UnifiedHarnessSessionBackendHost(
         Path(storage_root).expanduser().resolve() if storage_root is not None else None,
         history_policy=history_policy,
+        http_transport_pool=http_transport_pool,
     )
 
 
@@ -6633,7 +6949,12 @@ def _core_content_block(
     if display is not None:
         kept[_USER_DISPLAY_CONTENT_META_KEY] = display
     if isinstance(meta, dict):
-        for key in (HOOK_ORIGINAL_TEXT_META_KEY, HOOK_CONTEXT_META_KEY):
+        for key in (
+            HOOK_ORIGINAL_TEXT_META_KEY,
+            HOOK_CONTEXT_META_KEY,
+            LOOP_INSTRUCTIONS_META_KEY,
+            OMIT_FROM_CUT_META_KEY,
+        ):
             if key in meta:
                 kept[key] = cast(JsonValue, meta[key])
     if kept:

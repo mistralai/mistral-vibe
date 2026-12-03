@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
     from vibe.core.config import ModelConfig, ProviderConfig
     from vibe.core.llm.model_availability_port import ModelAvailabilitySource
+    from vibe.core.telemetry.types import LaunchContext
 
 __all__ = [
     "MODEL_AVAILABILITY",
@@ -87,6 +88,8 @@ class CompletionProbeSource:
         models: Sequence[ModelConfig],
         timeout_seconds: float,
         credentials: UtilityCredentials | None = None,
+        http_transport_pool: object | None = None,
+        launch_context: LaunchContext | None = None,
     ) -> Mapping[str, bool]:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_seconds
@@ -100,6 +103,8 @@ class CompletionProbeSource:
                 model=model,
                 timeout_seconds=remaining,
                 credentials=credentials,
+                http_transport_pool=http_transport_pool,
+                launch_context=launch_context,
             )
             if available is None:
                 continue
@@ -181,6 +186,8 @@ class ModelAvailabilityCache:
         models: Sequence[ModelConfig],
         timeout_seconds: float = PROBE_TIMEOUT_SECONDS,
         credentials: UtilityCredentials | None = None,
+        http_transport_pool: object | None = None,
+        launch_context: LaunchContext | None = None,
     ) -> None:
         """Ask about the unknown models (in preference order) ahead of the first available one.
 
@@ -207,6 +214,8 @@ class ModelAvailabilityCache:
                     models=askable,
                     timeout_seconds=remaining,
                     credentials=credentials,
+                    http_transport_pool=http_transport_pool,
+                    launch_context=launch_context,
                 )
             except _SignInRefusedError:
                 return
@@ -276,6 +285,8 @@ async def _probe(
     model: ModelConfig,
     timeout_seconds: float,
     credentials: UtilityCredentials | None = None,
+    http_transport_pool: object | None = None,
+    launch_context: LaunchContext | None = None,
 ) -> bool | None:
     """True if served, False on a client error, None when inconclusive.
 
@@ -295,9 +306,12 @@ async def _probe(
                 messages=[LLMMessage(role=Role.user, content=_PROBE_PROMPT)],
                 temperature=0.0,
                 max_tokens=_PROBE_MAX_TOKENS,
-                # Labelled so it is never counted as a model turn.
+                # Labelled as a utility probe so it is excluded from model-turn
+                # and WAU counting in fact_vibe_code_requests.
                 metadata=build_request_metadata(
-                    launch_context=None, session_id=None, call_type="secondary_call"
+                    launch_context=launch_context,
+                    session_id=None,
+                    call_type="model_probe",
                 ).model_dump(exclude_none=True),
                 transport=CompletionTransport(
                     timeout_s=timeout_seconds,
@@ -305,6 +319,7 @@ async def _probe(
                     stream_idle_timeout_s=None,
                     enable_system_trust_store=system_trust_store_enabled(),
                     client_certificate=client_certificate(),
+                    http_transport_pool=http_transport_pool,
                 ),
                 credentials=None
                 if credentials is None

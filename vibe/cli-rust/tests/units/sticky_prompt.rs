@@ -33,11 +33,11 @@ fn pin_in(history: Vec<Value>, rows: &[(u16, u16)], position: u16, height: u16) 
         .filter(|&index| transcript.settled_prompt(index).is_some())
         .partition(|&index| transcript.entry(index).is_some_and(|entry| entry.steer));
     let mut cache = TranscriptCache::default();
-    cache.ensure_context(80, 79, 0, false, false);
+    cache.ensure_context(80, 0, false, false);
     cache
-        .store_layout(transcript.revision(), 80, 80, entries, None, prompts)
+        .store_layout(transcript.revision(), 80, entries, None, prompts)
         .steers = steers;
-    let layout = cache.layout(transcript.revision(), 80)?;
+    let layout = cache.layout(transcript.revision())?;
     pin(layout, &transcript, TOP, position, height)
 }
 

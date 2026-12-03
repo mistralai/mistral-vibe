@@ -7,15 +7,19 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from fnmatch import fnmatch
 from functools import lru_cache
+import math
 from pathlib import Path
 import re
 from types import MappingProxyType
-from typing import Final, Literal, Protocol
+from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 from pydantic import JsonValue
 
 from mistralai_vibe_local_harness.vibe._ssl import ClientCertificate
 from mistralai_vibe_local_harness.vibe._tool_schemas import ToolsLeftOutSignal
+
+if TYPE_CHECKING:
+    from mistralai_vibe_local_harness.vibe._http_pool import HttpTransportPool
 
 type JsonObject = dict[str, JsonValue]
 type JsonSchema = bool | JsonObject
@@ -185,6 +189,48 @@ class MCPHTTPTransportPolicy:
     client_certificate: ClientCertificate | None = None
     # Sent when the server config sets none; None sends the Vibe CLI's.
     user_agent: str | None = None
+    http_transport_pool: HttpTransportPool | None = field(
+        default=None, compare=False, repr=False
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class McpStdioPoolPolicy:
+    idle_ttl_seconds: float | None = None
+    max_consecutive_crashes: int = 3
+    crash_backoff_base_s: float = 1.0
+    crash_backoff_max_s: float = 30.0
+    circuit_reset_seconds: float = 60.0
+    shutdown_timeout_s: float = 5.0
+
+    def __post_init__(self) -> None:
+        if self.idle_ttl_seconds is not None and not (
+            self.idle_ttl_seconds > 0 and math.isfinite(self.idle_ttl_seconds)
+        ):
+            raise ValueError(
+                "idle_ttl_seconds must be None or a positive finite number"
+            )
+        if self.max_consecutive_crashes < 1:
+            raise ValueError("max_consecutive_crashes must be at least 1")
+        if not (
+            self.crash_backoff_base_s >= 0 and math.isfinite(self.crash_backoff_base_s)
+        ):
+            raise ValueError(
+                "crash_backoff_base_s must be a non-negative finite number"
+            )
+        if not (
+            self.crash_backoff_max_s >= self.crash_backoff_base_s
+            and math.isfinite(self.crash_backoff_max_s)
+        ):
+            raise ValueError(
+                "crash_backoff_max_s must be finite and at least crash_backoff_base_s"
+            )
+        if not (
+            self.circuit_reset_seconds > 0 and math.isfinite(self.circuit_reset_seconds)
+        ):
+            raise ValueError("circuit_reset_seconds must be a positive finite number")
+        if not (self.shutdown_timeout_s > 0 and math.isfinite(self.shutdown_timeout_s)):
+            raise ValueError("shutdown_timeout_s must be a positive finite number")
 
 
 # Bumped when a cached descriptor gains a field: a record written before is a
@@ -420,6 +466,7 @@ __all__ = [
     "MCPToolRoute",
     "MCPTransportDisconnected",
     "MCPTransportFactory",
+    "McpStdioPoolPolicy",
     "ResolvedMCPCatalog",
     "ResolvedMCPServerConfig",
 ]

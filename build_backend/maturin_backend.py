@@ -469,15 +469,8 @@ def _exclusive_build_lock() -> Iterator[None]:
 
 def _acquire_build_lock(lock_file: IO[bytes]) -> None:
     if os.name == "nt":
-        # Seed byte 0 like the other msvcrt lock helpers, so the locked range
-        # exists. The CRT emulates append as seek-then-write, so a racing
-        # build can land this write on byte 0 after another build locked it;
-        # skip the seed then and let the lock loop below wait for it.
-        try:
-            if os.fstat(lock_file.fileno()).st_size == 0:
-                os.write(lock_file.fileno(), b"\0")
-        except PermissionError:
-            pass
+        # Byte 0, past the end of an empty file: Windows locks it all the
+        # same, so the file is never written.
         while True:
             lock_file.seek(0)
             try:

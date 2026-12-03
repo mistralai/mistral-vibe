@@ -45,7 +45,7 @@ async def test_unified_config_reload_reports_a_refused_config_as_a_configuration
     from vibe.app_server.protocol import ConfigReloadParams
     from vibe.core.config.builder import InvalidConfigError
 
-    refusal = "The 'lean' agent runs tools.bash with max_timeout_seconds 1200"
+    refusal = "The 'reviewer' agent runs tools.bash with max_timeout_seconds 1200"
 
     class RefusingOrchestrator(FakeConfigOrchestrator[VibeConfigSchema]):
         async def reload(self, **_kwargs: object) -> None:
@@ -90,7 +90,7 @@ async def test_a_config_write_the_running_agent_refuses_returns_the_refusal(
     from vibe.app_server.protocol import ConfigWriteOpWire, ConfigWriteParams
     from vibe.core.config.builder import InvalidConfigError
 
-    refusal = "The 'lean' agent runs tools.bash with max_timeout_seconds 1200"
+    refusal = "The 'reviewer' agent runs tools.bash with max_timeout_seconds 1200"
 
     class RefusingOrchestrator(FakeConfigOrchestrator[VibeConfigSchema]):
         async def apply_patch(self, *_args: object, **_kwargs: object) -> list:
@@ -131,7 +131,7 @@ async def test_a_config_write_the_running_agent_refuses_returns_the_refusal(
 @pytest.mark.parametrize(
     ("reason", "message"),
     [
-        ("lean clashes", "Invalid configuration edit: lean clashes"),
+        ("reviewer clashes", "Invalid configuration edit: reviewer clashes"),
         (None, "Invalid configuration edit"),
     ],
 )

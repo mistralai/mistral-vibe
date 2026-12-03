@@ -1,6 +1,6 @@
 [package]
 name = "vibe-rs"
-version = "3.2.0"
+version = "3.2.1"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
@@ -28,7 +28,8 @@ futures = "0.3"
 ignore = "0.4"
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 # Native poll avoids the mio EOF spin; libc is required by Crossterm's wake path.
-crossterm = { version = "0.29", features = ["use-dev-tty", "libc"] }
+# Exact version: [patch.crates-io] replaces only 0.29.0 with vendor/crossterm.
+crossterm = { version = "=0.29.0", features = ["use-dev-tty", "libc"] }
 pulldown-cmark = { version = "0.10", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -107,3 +108,7 @@ incremental = false
 # Crossterm parses an SGR-pixels edge report (pixel 0) as `0 - 1`: wrap like release instead of panicking.
 [profile.dev.package.crossterm]
 overflow-checks = false
+
+# crossterm 0.29.0 with the patches listed in vendor/crossterm/VIBE.md.
+[patch.crates-io]
+crossterm = { path = "vendor/crossterm" }

@@ -68,6 +68,7 @@ class SessionImageDescriber:
         session_id: Callable[[], str | None],
         record_event: Callable[[str, dict[str, Any]], None],
         credentials: Callable[[str], ProviderCredentialProvider] | None = None,
+        http_transport_pool: object | None = None,
     ) -> None:
         self._config = config
         self._notice = notice
@@ -75,6 +76,7 @@ class SessionImageDescriber:
         self._record_event = record_event
         # The session's credential for a provider by name; None reads the key.
         self._credentials = credentials
+        self._http_transport_pool = http_transport_pool
         self._describer = ImageDescriber(self._complete)
 
     async def described_blocks(self, blocks: list[ContentBlock]) -> list[ContentBlock]:
@@ -185,7 +187,9 @@ class SessionImageDescriber:
             model=model,
             provider=provider,
             messages=messages,
-            transport=CompletionTransport.from_config(config),
+            transport=CompletionTransport.from_config(
+                config, http_transport_pool=self._http_transport_pool
+            ),
             session_id=self._session_id(),
             credentials=self._credentials(provider.name) if self._credentials else None,
         )

@@ -24,7 +24,10 @@ pytest.importorskip("mistralai_vibe_local_harness.vibe")
 from mistralai_vibe_local_harness.session_protocol import JsonObject
 from mistralai_vibe_local_harness.vibe._permissions import PermissionOutcome
 from vibe.app_server._subagent_permissions import SubagentPermissions, narrower
-from vibe.app_server._unified_permissions import UnifiedPermissionResolver
+from vibe.app_server._unified_permissions import (
+    PermissionConfig,
+    UnifiedPermissionResolver,
+)
 
 
 def _permissions(
@@ -285,6 +288,63 @@ async def test_a_reloaded_allowlist_reaches_a_subagent_that_already_made_a_call(
 
     # Assert
     assert after.decision == "allow"
+
+
+@pytest.mark.asyncio
+async def test_an_always_rule_written_to_the_config_file_reaches_a_subagent_at_once(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """*Prepare*: A session that asks for commands, wired to read the config
+    files at each call, and a subagent whose profile leaves the command rules
+    to the session and has already asked once.
+    *Do*: Add the command to the user config's ``allowlist_extra``, as another
+    session, Settings or a hand edit does, with no reload; then remove it.
+    *Assert*: The subagent's next call is allowed, then asks again.
+    """
+    # Prepare
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+
+    def write_bash(settings: dict[str, Any]) -> None:
+        config["tools"] = {"bash": {"permission": "ask", **settings}}
+        config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+
+    write_bash({})
+    orchestrator = await build_default_orchestrator()
+    store = PermissionStore()
+
+    def tools_for(config: Callable[[], VibeConfigSchema]) -> ToolManager:
+        return ToolManager(
+            config,
+            defer_mcp=True,
+            cwd=tmp_path,
+            harness_files=HarnessFilesManager().for_session(tmp_path),
+            permission_getter=store.get_tool_permission,
+        )
+
+    live = PermissionConfig(orchestrator)
+    session = UnifiedPermissionResolver(
+        tools_for(lambda: live.config), store, orchestrator, permission_config=live
+    )
+    resolve = SubagentPermissions(session, orchestrator, tools_for).resolver_for(
+        _profile(bash={"denylist": ["rm -rf /"]})
+    )
+    npm_test: JsonObject = {"command": "npm test"}
+    before = await resolve("file_system.bash", npm_test)
+
+    # Do
+    write_bash({"allowlist_extra": ["npm test"]})
+    added = await resolve("file_system.bash", npm_test)
+    write_bash({})
+    removed = await resolve("file_system.bash", npm_test)
+
+    # Assert
+    assert (await session.resolve("file_system.bash", npm_test)).decision == "ask"
+    assert [before.decision, added.decision, removed.decision] == [
+        "ask",
+        "allow",
+        "ask",
+    ]
 
 
 @pytest.mark.asyncio

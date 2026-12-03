@@ -26,6 +26,7 @@ from mistralai_vibe_local_harness.protocol import (
     RustTextResourceContents,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+    AudioContentBlock,
     ContentBlock,
     EmbeddedResourceContentBlock,
     ImageContentBlock,
@@ -33,6 +34,7 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     TextContentBlock,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.models.content import (
+    AUDIO_NOT_SUPPORTED,
     refuse_unsupported_blocks,
 )
 
@@ -51,9 +53,10 @@ def tool_result_blocks(blocks: Sequence[ContentBlock]) -> list[RustContentBlock]
 
     Raises ``ValueError`` for content the model cannot be given: audio, a block
     of an unknown type, an annotation or ``meta`` a request refuses, or an image
-    that is neither a base64 data URI nor an HTTP(S) URL.
+    that is neither a base64 data URI nor an HTTP(S) URL. An inline SVG image
+    passes, so that a tool answer may show one to its user.
     """
-    refuse_unsupported_blocks(list(blocks))
+    refuse_unsupported_blocks(list(blocks), refuse_unsupported_media=False)
     return [_with_metadata(_tool_result_block(block), block) for block in blocks]
 
 
@@ -83,6 +86,9 @@ def _tool_result_block(block: ContentBlock) -> RustContentBlock:
                 )
             )
             return RustEmbeddedResourceContentBlock(resource=resource)
+        case AudioContentBlock():
+            # Until a completion provider takes it.
+            raise ValueError(AUDIO_NOT_SUPPORTED)
         case _:
             raise ValueError(f"content block type {block.type!r} is not supported")
 

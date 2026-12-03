@@ -13,18 +13,15 @@ pub const ENFORCED_MESSAGE: &str =
 pub async fn write(
     client: &Client,
     session_id: &str,
-    saved: Option<Value>,
+    picks: Vec<Value>,
     ops: Vec<Value>,
     reason: &str,
-) -> Result<Value, String> {
+) -> Result<Value, config_write::Stopped> {
     let picks_model = ops.iter().any(|op| op["path"] == "/active_model");
     if picks_model && is_active_model_enforced(client, session_id).await {
-        return Err(ENFORCED_MESSAGE.to_owned());
+        return Err(ENFORCED_MESSAGE.to_owned().into());
     }
-    match saved {
-        Some(pick) => config_write::write_model(client, session_id, pick, ops, reason).await,
-        None => config_write::write(client, session_id, ops, reason).await,
-    }
+    config_write::write_model(client, session_id, picks, ops, reason).await
 }
 
 /// Whether the admin layer sets `active_model`; an unreadable answer does not block the pick.

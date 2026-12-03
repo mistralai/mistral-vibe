@@ -43,6 +43,7 @@ async def _relocate(
         worktrees=process_services.worktrees,
         experiments=process_services.experiments,
         model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
     )
     result = await handler.dispatch(
         "session/relocate",

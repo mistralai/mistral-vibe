@@ -45,7 +45,7 @@ pub fn open(app: &mut App) {
 
 /// Whether a switch can run now; when not, say so.
 fn ready(app: &mut App) -> bool {
-    if app.session.session_id.is_some() && !app.agents.installing {
+    if app.session.session_id.is_some() {
         return true;
     }
     let text = "The session is not ready yet; try again in a moment.";

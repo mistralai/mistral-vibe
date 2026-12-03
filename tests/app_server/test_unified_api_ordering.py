@@ -297,15 +297,7 @@ async def _enqueue_behind_a_running_turn(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("publish", "item_type", "client_event"),
-    [
-        pytest.param(_publish_notice, NOTICE, ServerWarning, id="notice"),
-        pytest.param(
-            _enqueue_behind_a_running_turn,
-            TURN_QUEUE_UPDATED,
-            TurnQueueUpdated,
-            id="queue",
-        ),
-    ],
+    [pytest.param(_publish_notice, NOTICE, ServerWarning, id="notice")],
 )
 async def test_flush_events_returns_after_a_batch_of_only_vibe_items(
     tmp_path: Path,
@@ -340,6 +332,45 @@ async def test_flush_events_returns_after_a_batch_of_only_vibe_items(
                 batches = await _batches_until(adapter, before, last_event_id)
                 assert batches[-1] == [(VibeExtensionEvent, item_type)]
                 assert len(_of_type(forwarded, client_event)) == 1
+        finally:
+            model_gate.set()
+
+
+@pytest.mark.asyncio
+async def test_a_prompt_queued_behind_a_running_turn_reaches_the_client_once(
+    tmp_path: Path, model_gate: asyncio.Event, process_services: ProcessServices
+) -> None:
+    """*Prepare*: A subscribed adapter whose events are forwarded, with the model
+        held so a running Turn stays running.
+    *Do*: Queue a prompt, then flush events.
+    *Assert*: The app server's queue sends one ``turn/queueUpdated`` holding the
+        prompt, the flush returns, and the runtime sends no queue item of its own.
+    """
+    # Prepare
+    model_gate.clear()
+    async with api_adapter(tmp_path, process_services=process_services) as harness:
+        adapter = harness.adapter
+        try:
+            async with forwarding(harness) as forwarded:
+                await adapter.flush_events()
+                before = await _last_api_event_id(adapter)
+
+                # Do
+                await _enqueue_behind_a_running_turn(harness, forwarded)
+                await until(lambda: bool(_of_type(forwarded, TurnQueueUpdated)))
+                await asyncio.wait_for(adapter.flush_events(), timeout=2)
+
+                # Assert
+                updates = _of_type(forwarded, TurnQueueUpdated)
+                assert len(updates) == 1
+                assert [item.id for item in updates[0].queue.items] == [
+                    adapter._public_prompt_queue().items[0].id
+                ]
+                last_event_id = await _last_api_event_id(adapter)
+                batches = await _batches_until(adapter, before, last_event_id)
+                assert (VibeExtensionEvent, TURN_QUEUE_UPDATED) not in [
+                    item for batch in batches for item in batch
+                ]
         finally:
             model_gate.set()
 

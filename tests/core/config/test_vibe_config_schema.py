@@ -493,6 +493,17 @@ def test_removed_plan_default_agent_emits_validation_warning() -> None:
     assert "'ask'" in config.validation_warnings[0]
 
 
+def test_retired_lean_default_agent_emits_validation_warning() -> None:
+    config = VibeConfigSchema.model_validate({"default_agent": "lean"})
+
+    assert config.default_agent == "lean"
+    assert len(config.validation_warnings) == 1
+    assert (
+        "Default agent 'lean' is no longer built in" in (config.validation_warnings[0])
+    )
+    assert "'default' agent" in config.validation_warnings[0]
+
+
 def test_builtin_default_agent_emits_no_validation_warning() -> None:
     config = VibeConfigSchema.model_validate({"default_agent": "ask"})
 

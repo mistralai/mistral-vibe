@@ -28,6 +28,7 @@ from vibe.setup.auth._auth_mechanism import (
     AuthMechanism,
     write_persisted_auth_mechanism,
 )
+from vibe.setup.auth.onboarding_context import without_console_sign_in_urls
 from vibe.utils.keyring import delete_api_key_from_keyring, set_api_key_in_keyring
 from vibe.utils.platform import is_windows
 
@@ -86,6 +87,13 @@ async def apply_provider_to_config(
     *,
     reason: str = "onboarding",
 ) -> bool:
+    # Sign-in URLs that only come from console_base_url are left out, so they
+    # keep following it.
+    config = orchestrator.config
+    configured = next((p for p in config.providers if p.name == provider.name), None)
+    provider = without_console_sign_in_urls(
+        provider, configured, config.console_base_url
+    )
     # exclude_defaults avoids pinning today's field defaults (api_style,
     # reasoning_field_name, empty project_id/region, extra_headers) into config.toml.
     payload = provider.model_dump(mode="json", exclude_none=True, exclude_defaults=True)
@@ -227,13 +235,10 @@ def persist_api_key(
     custom_domain: bool = False,
     orchestrator: ConfigOrchestrator[VibeConfigSchema] | None = None,
 ) -> str:
+    loaded = load_api_key(provider, api_key)
+    if loaded != "completed":
+        return loaded
     env_key = provider.api_key_env_var
-    if not env_key:
-        return "env_var_error:<empty>"
-    try:
-        os.environ[env_key] = api_key
-    except ValueError:
-        return f"env_var_error:{env_key}"
     try:
         set_api_key_in_keyring(env_key, api_key)
     except KeyringError:
@@ -287,6 +292,23 @@ def persist_api_key(
             telemetry.send_onboarding_api_key_added(custom_domain=custom_domain)
         except Exception:
             pass
+    return "completed"
+
+
+def load_api_key(provider: ProviderConfig, api_key: str) -> str:
+    """Make a key another process already stored usable in this one.
+
+    Nothing is written: writing the keyring again from several processes at
+    once can fail and fall back to a plaintext copy in the ``.env`` file.
+    Returns the same outcomes as ``persist_api_key``.
+    """
+    env_key = provider.api_key_env_var
+    if not env_key:
+        return "env_var_error:<empty>"
+    try:
+        os.environ[env_key] = api_key
+    except ValueError:
+        return f"env_var_error:{env_key}"
     return "completed"
 
 

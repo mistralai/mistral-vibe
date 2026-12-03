@@ -41,10 +41,11 @@ pub(super) fn apply_done(
     {
         app.session.session_persisted = true;
     }
-    app.session.active_turn_id = None;
+    app.set_active_turn(None);
     // Drop the queued prompts and rebuild every row from the returned
     // history, so no client-owned entry survives the rewind.
     app.view.transcript.clear();
+    app.user_hints.on_session_reset();
     // Either rewind mode leaves the harness session without its todo list.
     app.todo_tracker.clear();
     crate::goal::adopt(app, state.session.goal.clone(), false);

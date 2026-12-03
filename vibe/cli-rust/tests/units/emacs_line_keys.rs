@@ -27,8 +27,8 @@ fn ctrl_p_and_ctrl_n_move_between_lines() {
     send_key(&mut app, ctrl('n'));
     assert_eq!(
         app.chat_input.cursor,
-        "first\nfirst".len(),
-        "the caret keeps its column"
+        "first\nsecond".len(),
+        "the caret returns to the column it started from"
     );
     assert!(!app.rail.focused, "Ctrl+N no longer reaches the rail");
 }

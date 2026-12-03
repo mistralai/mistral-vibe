@@ -20,11 +20,13 @@ Vibe application codes:
   -31006            Compaction failed
   -31007            Invalid image attachment
   -31008            Images not supported by the active model
+  -31009            Sign-in could not be checked right now (retryable)
 """
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from http import HTTPStatus
 from typing import Any
 
 from acp import RequestError
@@ -47,6 +49,7 @@ REFUSAL = -31005
 COMPACTION_FAILED = -31006
 INVALID_IMAGE_ATTACHMENT = -31007
 IMAGES_NOT_SUPPORTED = -31008
+CREDENTIAL_UNAVAILABLE = -31009
 
 
 class VibeRequestError(RequestError):
@@ -63,7 +66,11 @@ class UnauthenticatedError(VibeRequestError):
         super().__init__(message=detail)
 
     @classmethod
-    def for_provider(cls, provider_name: str) -> UnauthenticatedError:
+    def for_provider(
+        cls, provider_name: str, *, oidc: bool = False
+    ) -> UnauthenticatedError:
+        if oidc:
+            return cls("Sign in to Mistral to continue.")
         return cls(f"Missing API key for {provider_name} provider.")
 
 
@@ -188,6 +195,13 @@ class ConfigurationError(VibeRequestError):
         super().__init__(message=detail)
 
 
+class CredentialUnavailableError(VibeRequestError):
+    code = CREDENTIAL_UNAVAILABLE
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(message=detail, data={"retryable": True})
+
+
 class InvalidImageAttachmentError(VibeRequestError):
     code = INVALID_IMAGE_ATTACHMENT
 
@@ -226,6 +240,23 @@ _USAGE_LIMIT_CODES = frozenset({TurnErrorCode.USAGE_LIMIT, "model_billing_denied
 
 def is_usage_limit(error: PublicError) -> bool:
     return error.code in _USAGE_LIMIT_CODES
+
+
+def _is_forbidden_turn_error(details: dict[str, Any]) -> bool:
+    # HTTP 403 refuses the account or request (model tier, org restriction,
+    # key scope), not the sign-in itself: prompting sign-in again cannot fix it.
+    # When the harness explicitly classified a 403 as ``http_unauthorized``
+    # (e.g. expired AWS Bedrock credentials), keep it on ``auth_required``.
+    # Local runtime carries ``httpStatus``; target runtime emits
+    # ``completion_unauthorized`` with ``status_code``.
+    reason = details.get("reason")
+    return reason == "http_forbidden" or (
+        reason is None
+        and (
+            details.get("httpStatus") == HTTPStatus.FORBIDDEN
+            or details.get("status_code") == HTTPStatus.FORBIDDEN
+        )
+    )
 
 
 def from_public_error(
@@ -269,7 +300,13 @@ def from_public_error(
             mapped = ImagesNotSupportedError(model)
         case TurnErrorCode.COMPACTION_FAILED if isinstance(reason, str):
             mapped = CompactionError(reason, error.message)
-        case TurnErrorCode.INVALID_MODEL | TurnErrorCode.INVALID_API_KEY:
+        case TurnErrorCode.INVALID_API_KEY if _is_forbidden_turn_error(details):
+            mapped = ConfigurationError(error.message)
+        case TurnErrorCode.INVALID_API_KEY:
+            mapped = UnauthenticatedError(error.message)
+        case TurnErrorCode.CREDENTIAL_UNAVAILABLE:
+            mapped = CredentialUnavailableError(error.message)
+        case TurnErrorCode.INVALID_MODEL:
             mapped = ConfigurationError(error.message)
         case _:
             mapped = InternalError(error.message)

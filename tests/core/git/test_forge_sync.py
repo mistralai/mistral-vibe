@@ -56,6 +56,7 @@ def _github_page(
         "state": "OPEN",
         "isDraft": False,
         "headRefName": "fix/login",
+        "headRepository": {"nameWithOwner": "o/r"},
         "baseRefName": "main",
         "author": {"login": "pierre"},
         "createdAt": "2026-10-20T10:00:00Z",
@@ -85,11 +86,18 @@ def _github_page(
 
 
 class TestParseGithubPullRequest:
+    def test_a_pull_request_whose_head_repository_is_gone(self):
+        snapshot = parse_github_pull_request(
+            [_github_page(headRepository=None)], checked_at="T1"
+        )
+        assert snapshot.source_repository is None
+
     def test_open_pr(self):
         snapshot = parse_github_pull_request([_github_page()], checked_at="T1")
         assert snapshot.state == "open"
         assert snapshot.title == "Fix login bug"
         assert snapshot.source_branch == "fix/login"
+        assert snapshot.source_repository == "o/r"
         assert snapshot.target_branch == "main"
         assert snapshot.author == "pierre"
         assert snapshot.created_at == "2026-10-20T10:00:00Z"
@@ -704,7 +712,7 @@ class TestSubscribedGitHubReads:
         "d9fdd634da9bd67eebf3e3678cf8dac8f27581e5d207acc3ee0bd76fb352746e"
     )
     _FULL_QUERY_SHA256 = (
-        "b1055da68e54921a016b7a23f8a5f614363485ef2ad7af30121c583e9e07faf0"
+        "0cda97820356b915e298b0b6f89a188961e3c1e6646539b715a8d26936f7f7e0"
     )
     _REF = GitHubPullRequestRef("MistralAI", "Dashboard", 40557)
 

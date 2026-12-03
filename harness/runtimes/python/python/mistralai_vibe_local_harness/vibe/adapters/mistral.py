@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Mapping, Sequence
-from contextlib import aclosing
+from contextlib import AbstractAsyncContextManager, aclosing
 from functools import partial
 from html import escape
 from http import HTTPStatus
@@ -13,6 +13,7 @@ from typing import Any, cast
 import httpx2
 from mistralai.client import Mistral, models
 from mistralai.client.errors import ResponseValidationError
+from mistralai.client.httpclient import AsyncHttpClient, HttpClient
 from mistralai.client.models.chatcompletionstreamrequest import (
     ChatCompletionStreamRequestMessageTypedDict,
 )
@@ -45,6 +46,7 @@ from mistralai_vibe_local_harness.protocol import (
     tool_call_wire_arguments,
 )
 from mistralai_vibe_local_harness.vibe._credentials import ProviderCredentialSnapshot
+from mistralai_vibe_local_harness.vibe._http_pool import UNUSED_SYNC_HTTP_CLIENT
 from mistralai_vibe_local_harness.vibe._http_transport import (
     env_proxy_transport,
     keepalive_socket_options,
@@ -129,26 +131,49 @@ async def execute_mistral_completion(
     """
     notices = RetryNotices(on_retry)
     read_timeout_s = config.stream_guard().read_timeout_seconds
-    async with httpx2.AsyncClient(
-        timeout=httpx2.Timeout(config.timeout_s, read=read_timeout_s),
-        transport=env_proxy_transport(
-            proxies=proxy_settings(),
-            verify=build_ssl_context(
+    timeout = httpx2.Timeout(config.timeout_s, read=read_timeout_s)
+    response_hooks = (correlation_hook(config), notices.clear_on_success)
+    if config.http_transport_pool is not None:
+        http_client_cm: AbstractAsyncContextManager[AsyncHttpClient] = cast(
+            AbstractAsyncContextManager[AsyncHttpClient],
+            config.http_transport_pool.borrow_client(
+                pool_class="completion",
+                timeout=timeout,
                 use_system_trust_store=config.enable_system_trust_store,
                 client_certificate=config.client_certificate,
+                follow_redirects=credential.follow_redirects,
+                headers=credential.headers,
+                response_hooks=response_hooks,
             ),
-            socket_options=keepalive_socket_options(),
-        ),
-        follow_redirects=credential.follow_redirects,
-        headers=dict(credential.headers),
-        # Capture the provider correlation id at the transport level so both the
-        # streaming and non-streaming paths report it; the parsed complete_async
-        # response drops headers.
-        event_hooks={"response": [correlation_hook(config), notices.clear_on_success]},
-    ) as http_client:
+        )
+        sync_client: HttpClient | None = cast(HttpClient, UNUSED_SYNC_HTTP_CLIENT)
+    else:
+        http_client_cm = cast(
+            AbstractAsyncContextManager[AsyncHttpClient],
+            httpx2.AsyncClient(
+                timeout=timeout,
+                transport=env_proxy_transport(
+                    proxies=proxy_settings(),
+                    verify=build_ssl_context(
+                        use_system_trust_store=config.enable_system_trust_store,
+                        client_certificate=config.client_certificate,
+                    ),
+                    socket_options=keepalive_socket_options(),
+                ),
+                follow_redirects=credential.follow_redirects,
+                headers=dict(credential.headers),
+                # Capture the provider correlation id at the transport level so both the
+                # streaming and non-streaming paths report it; the parsed complete_async
+                # response drops headers.
+                event_hooks={"response": list(response_hooks)},
+            ),
+        )
+        sync_client = None
+    async with http_client_cm as http_client:
         client = Mistral(
             api_key=credential.token,
             server_url=_server_url_from_api_base(config.base_url),
+            client=sync_client,
             async_client=http_client,
             retry_config=_NO_SDK_RETRIES,
             # The SDK applies this one timeout to every phase of a request.

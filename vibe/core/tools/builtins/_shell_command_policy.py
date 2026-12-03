@@ -1631,7 +1631,10 @@ def _jq_has_an_unknown_option(args: list[str]) -> bool:
         if token == "--":
             return False
         if token.startswith("--"):
-            if token.partition("=")[0] not in _JQ_LONG_OPTIONS:
+            option, has_value, _ = token.partition("=")
+            if option not in _JQ_LONG_OPTIONS or (
+                has_value and option in _JQ_TWO_VALUE_OPTIONS
+            ):
                 return True
         elif token.startswith("-") and token != "-":
             if not set(token[1:].partition("L")[0]) <= _JQ_SHORT_OPTIONS:
@@ -1647,7 +1650,7 @@ def _jq_operands(args: list[str]) -> _JqOperands:
     index = 0
     while index < len(args):
         token = args[index]
-        option, _, attached = token.partition("=")
+        option, has_value, attached = token.partition("=")
         if options_ended or not token.startswith("-") or token == "-":
             if program is None and not program_from_file:
                 program = token
@@ -1655,17 +1658,17 @@ def _jq_operands(args: list[str]) -> _JqOperands:
                 files.append(token)
         elif token == "--":
             options_ended = True
-        elif option in _JQ_TWO_VALUE_OPTIONS:
+        elif option in _JQ_TWO_VALUE_OPTIONS and not has_value:
             if option in _JQ_FILE_OPTIONS and index + 2 < len(args):
                 option_paths.append(args[index + 2])
             index += 2
         elif option in _JQ_PROGRAM_FILE_OPTIONS or option == "--indent":
             value = (
                 attached
-                if attached
+                if has_value
                 else (args[index + 1] if index + 1 < len(args) else None)
             )
-            index += 0 if attached else 1
+            index += 0 if has_value else 1
             if option in _JQ_PROGRAM_FILE_OPTIONS:
                 program_from_file = True
                 if value is not None:
@@ -1676,7 +1679,9 @@ def _jq_operands(args: list[str]) -> _JqOperands:
             index = _jq_short_options(args, index, option_paths)
             program_from_file = program_from_file or "f" in token.partition("L")[0]
         index += 1
-    return _JqOperands(tuple(option_paths), tuple(files), program)
+    return _JqOperands(
+        tuple(option_paths), tuple(files), None if program_from_file else program
+    )
 
 
 def _jq_short_options(args: list[str], index: int, option_paths: list[str]) -> int:
@@ -2084,3 +2089,190 @@ def path_candidates(
             continue
         candidates.append(token)
     return tuple(candidates)
+
+
+_GH_READ_SUBCOMMANDS = {
+    "pr": frozenset({"view", "checks", "list", "diff", "status"}),
+    "run": frozenset({"view", "list"}),
+    "issue": frozenset({"view", "list"}),
+    "repo": frozenset({"view"}),
+}
+_GH_BROWSER_OPTIONS = frozenset({"-w", "--web"})
+_GH_API_VALUE_OPTIONS = frozenset({
+    "-X",
+    "--method",
+    "-H",
+    "--header",
+    "-f",
+    "--raw-field",
+    "-F",
+    "--field",
+    "-q",
+    "--jq",
+    "-t",
+    "--template",
+    "--cache",
+    "-p",
+    "--preview",
+    "--input",
+})
+_GH_API_FLAGS = frozenset({
+    "--paginate",
+    "--slurp",
+    "-i",
+    "--include",
+    "--silent",
+    "--verbose",
+})
+_GH_GROUP_AND_SUBCOMMAND = 2
+_GRAPHQL_READ = re.compile(r"\s*(?:#[^\n]*\n\s*)*(?:query\b|\{)")
+_GRAPHQL_WRITE = re.compile(r"\b(?:mutation|subscription)\b")
+
+
+_SHELL_SPECIAL = frozenset("$`\\{}*?[]~<>()|;&!\n")
+_DOUBLE_QUOTE_SPECIAL = frozenset("$`\\")
+
+
+def plain_shell_words(text: str) -> bool:
+    """Whether the shell passes these words on as written: nothing outside
+    single quotes expands, globs or redirects.
+    """
+    quote: str | None = None
+    for char in text:
+        if quote == "'":
+            if char == "'":
+                quote = None
+        elif quote == '"':
+            if char == '"':
+                quote = None
+            elif char in _DOUBLE_QUOTE_SPECIAL:
+                return False
+        elif char in "'\"":
+            quote = char
+        elif char in _SHELL_SPECIAL:
+            return False
+    return quote is None
+
+
+def _off_host(arg: str) -> bool:
+    return "://" in arg or arg.startswith("//")
+
+
+def _repo_on_another_host(args: list[str]) -> bool:
+    for index, arg in enumerate(args):
+        if arg in {"-R", "--repo"}:
+            value = args[index + 1] if index + 1 < len(args) else ""
+        elif arg.startswith("--repo="):
+            value = arg.removeprefix("--repo=")
+        elif arg.startswith("-R") and len(arg) > len("-R"):
+            value = arg.removeprefix("-R")
+        else:
+            continue
+        if value.count("/") > 1:
+            return True
+    return False
+
+
+def runs_gh(command: str) -> bool:
+    """Whether ``command``'s first word is the GitHub CLI, by any path."""
+    first = command.split(maxsplit=1)[:1]
+    if not first:
+        return False
+    name = first[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return name.removesuffix(".exe") == "gh"
+
+
+def gh_reads(args: list[str]) -> bool:
+    """Whether ``gh <args>`` only reads from GitHub.
+
+    ``gh api`` reads when nothing sets a method other than GET, sends a body,
+    or overrides the method in a header. Fields are a body except on
+    ``graphql``, where the one ``query`` must be a query, read inline.
+    """
+    if len(args) < _GH_GROUP_AND_SUBCOMMAND:
+        return False
+    group, subcommand = args[0], args[1]
+    # A read stays on the user's GitHub host: a URL or another host is a channel out.
+    if any(_off_host(arg) for arg in args) or _repo_on_another_host(args):
+        return False
+    if group == "repo" and any(arg.count("/") > 1 for arg in args[2:]):
+        return False
+    if group == "api":
+        return _gh_api_reads(args[1:])
+    if subcommand not in _GH_READ_SUBCOMMANDS.get(group, frozenset()):
+        return False
+    return not any(_gh_opens_browser(arg) for arg in args[2:])
+
+
+def _gh_opens_browser(arg: str) -> bool:
+    """``--web``, or ``-w`` alone or bundled with other shorthands (``-cw``)."""
+    if arg.startswith("--"):
+        return arg in _GH_BROWSER_OPTIONS or arg.startswith("--web=")
+    return arg.startswith("-") and "w" in arg[1:]
+
+
+def _gh_api_reads(args: list[str]) -> bool:
+    parsed = _gh_api_arguments(args)
+    if parsed is None:
+        return False
+    options, endpoint = parsed
+    fields: list[str] = []
+    for name, value in options:
+        if (
+            (name in {"-X", "--method"} and value.upper() != "GET")
+            or name == "--input"
+            or (name in {"-H", "--header"} and "override" in value.casefold())
+        ):
+            return False
+        if name in {"-f", "--raw-field", "-F", "--field"}:
+            fields.append(value)
+    if not fields:
+        return endpoint != "graphql"
+    return endpoint == "graphql" and _graphql_reads(fields)
+
+
+def _gh_api_arguments(args: list[str]) -> tuple[list[tuple[str, str]], str] | None:
+    """``gh api``'s options with their values, and its one endpoint."""
+    options: list[tuple[str, str]] = []
+    endpoints: list[str] = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        if arg in _GH_API_FLAGS:
+            continue
+        name, value = _gh_option(arg)
+        if name is None:
+            endpoints.append(arg)
+            continue
+        if name not in _GH_API_VALUE_OPTIONS:
+            return None
+        if value is None:
+            if index >= len(args):
+                return None
+            value = args[index]
+            index += 1
+        options.append((name, value))
+    return (options, endpoints[0]) if len(endpoints) == 1 else None
+
+
+def _gh_option(arg: str) -> tuple[str | None, str | None]:
+    if arg.startswith("--"):
+        name, sep, value = arg.partition("=")
+        return name, value if sep else None
+    if arg.startswith("-") and len(arg) > 1:
+        return arg[:2], arg[2:] or None
+    return None, None
+
+
+def _graphql_reads(fields: list[str]) -> bool:
+    queries = 0
+    for field in fields:
+        key, _, value = field.partition("=")
+        if value.startswith("@"):
+            return False
+        if key == "query":
+            queries += 1
+            if not _GRAPHQL_READ.match(value) or _GRAPHQL_WRITE.search(value):
+                return False
+    return queries == 1

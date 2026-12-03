@@ -462,6 +462,180 @@ async def test_a_detached_start_shows_its_task_as_a_message_from_its_starter(
 
 
 @pytest.mark.asyncio
+async def test_a_detached_starters_task_and_messages_are_delegated_requests(
+    tmp_path: Path, respx_mock: respx.MockRouter
+) -> None:
+    """*Prepare*: A session another one started detached.
+    *Do*: Its first turn runs the task; then its starter sends it a message.
+    *Assert*: Smart approve takes each as the request, delegated by the
+        starter, as it does for a session started attached.
+    """
+    # Prepare
+    _answers(respx_mock, "Done.")
+    host = _host(tmp_path, _Peers())
+    parent = (await host.start(SessionStartParams())).backend
+    started = await host.start(
+        SessionStartParams(
+            spawned_by_session_id=parent.session_id,
+            first_turn=SessionStartTurn(message=[TextContentBlock(text="Tidy up")]),
+            hops=1,
+        )
+    )
+    child = started.backend
+
+    # Do
+    await _send_user_turn(child, "Tidy up")
+    task = host._host.request_in_force(child.session_id)
+    await _send(
+        child, _message("Now the docs", sender=_from(parent.session_id), hops=1)
+    )
+    message = host._host.request_in_force(child.session_id)
+
+    # Assert
+    assert task is not None
+    assert (task.text, task.delegated) == ("Tidy up", True)
+    assert message is not None
+    assert message.text.endswith("Now the docs")
+    assert message.delegated
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_handed_task_from_a_starter_named_only_as_started_by_is_delegated(
+    tmp_path: Path, respx_mock: respx.MockRouter
+) -> None:
+    """*Prepare*: A session another one started, whose starter it knows only
+        as `started_by`, with no spawn recorded.
+    *Do*: Its first turn runs the handed task.
+    *Assert*: Smart approve takes the task as the starter's delegated request,
+        not as another session's message.
+    """
+    # Prepare
+    _answers(respx_mock, "Done.")
+    host = _host(tmp_path, _Peers())
+    started = await host.start(
+        SessionStartParams(
+            started_by_session_id=_PARENT,
+            first_turn=SessionStartTurn(message=[TextContentBlock(text="Tidy up")]),
+            hops=2,
+        )
+    )
+    child = started.backend
+    child._spawned_by = None
+    assert child.spawned_by_session_id is None
+    assert child.started_by_session_id == _PARENT
+
+    # Do
+    await _send_user_turn(child, "Tidy up")
+
+    # Assert
+    request = host._host.request_in_force(child.session_id)
+    assert request is not None
+    assert request.text.startswith("Tidy up")
+    assert request.delegated
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_handed_task_with_an_attachment_is_a_delegated_request(
+    tmp_path: Path, respx_mock: respx.MockRouter
+) -> None:
+    """*Prepare*: A session another one started.
+    *Do*: Its task arrives with display content of its own, an attachment.
+    *Assert*: Smart approve takes the task as the starter's delegated request.
+    """
+    # Prepare
+    _answers(respx_mock, "Read it.")
+    host = _host(tmp_path, _Peers())
+    display = UserDisplayContent(
+        version="1",
+        host="vibe",
+        content=[
+            {"type": "text", "text": "Read the log"},
+            {
+                "type": "attachment",
+                "fileId": "0b5c9ad0-6a3e-4b0f-9a59-3f0f5d1f2c11",
+                "name": "ci.log",
+                "mimeType": "text/plain",
+                "size": 12,
+            },
+        ],
+    )
+    started = await host.start(
+        SessionStartParams(
+            started_by_session_id=_PARENT,
+            first_turn=SessionStartTurn(message=[TextContentBlock(text="Read")]),
+            hops=2,
+        )
+    )
+    child = started.backend
+
+    # Do
+    turn = await child.start_turn(
+        TurnStartParams(
+            session_id=child.session_id,
+            message=[TextContentBlock(text="Read the log")],
+            user_display_content=display,
+        )
+    )
+    if turn.after_response is not None:
+        turn.after_response()
+    await _settled(child)
+
+    # Assert
+    request = host._host.request_in_force(child.session_id)
+    assert request is not None
+    assert request.text.startswith("Read the log")
+    assert request.delegated
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_message_from_a_starter_that_was_cleared_is_a_delegated_request(
+    tmp_path: Path, respx_mock: respx.MockRouter
+) -> None:
+    """*Prepare*: A session another one started, whose starter then cleared its
+        history and so runs under a new id.
+    *Do*: The starter sends it a message.
+    *Assert*: Smart approve still takes the message as the starter's delegated
+        request.
+    """
+    # Prepare
+    _answers(respx_mock, "Done.")
+    host = _host(tmp_path, _Peers())
+    parent = (await host.start(SessionStartParams())).backend
+    await _send_user_turn(parent, "Start a helper")
+    started = await host.start(
+        SessionStartParams(
+            started_by_session_id=parent.session_id,
+            first_turn=SessionStartTurn(message=[TextContentBlock(text="Tidy up")]),
+            hops=1,
+        )
+    )
+    child = started.backend
+    await _send_user_turn(child, "Tidy up")
+    cleared = (
+        await host.clear_history(
+            parent, SessionHistoryClearParams(session_id=parent.session_id)
+        )
+    ).backend
+    await _send_user_turn(cleared, "Carry on")
+    assert cleared.session_id != parent.session_id
+
+    # Do
+    await _send(
+        child, _message("Now the docs", sender=_from(cleared.session_id), hops=1)
+    )
+
+    # Assert
+    request = host._host.request_in_force(child.session_id)
+    assert request is not None
+    assert request.text.endswith("Now the docs")
+    assert request.delegated
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_a_handed_task_with_its_own_display_content_keeps_it(
     tmp_path: Path, respx_mock: respx.MockRouter
 ) -> None:
@@ -3521,8 +3695,8 @@ async def test_a_turn_already_running_keeps_its_reply_when_the_response_is_dropp
     await _settled(child)
     start = child._commands.start_turn
 
-    async def runs_before_answering(params: Any) -> Any:
-        result = await start(params)
+    async def runs_before_answering(params: Any, **kwargs: Any) -> Any:
+        result = await start(params, **kwargs)
         if result.after_response is not None:
             result.after_response()
         return replace(result, after_response=None, on_response_abandoned=None)

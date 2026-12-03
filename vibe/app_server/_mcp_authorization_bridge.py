@@ -27,13 +27,18 @@ if TYPE_CHECKING:
 
 
 class RegistryAuthorizationProvider(RegistryAuthorizationPort):
-    def __init__(self, provider: MCPAuthorizationProvider) -> None:
+    def __init__(
+        self, provider: MCPAuthorizationProvider, *, principal_scope: str = ""
+    ) -> None:
         self._provider = provider
+        self._principal_scope = principal_scope
 
     async def resolve(
         self, reference: RegistryAuthorizationRef
     ) -> RegistryAuthorizationSnapshot | RegistryAuthorizationRequired:
-        result = await self._provider.resolve(app_authorization_ref(reference))
+        result = await self._provider.resolve(
+            app_authorization_ref(reference, principal_scope=self._principal_scope)
+        )
         return registry_authorization_result(result)
 
     async def reject(
@@ -46,20 +51,23 @@ class RegistryAuthorizationProvider(RegistryAuthorizationPort):
         if reason not in {"http_unauthorized", "mcp_unauthorized"}:
             raise ValueError("Unsupported MCP authorization rejection reason")
         result = await self._provider.reject(
-            app_authorization_ref(reference),
+            app_authorization_ref(reference, principal_scope=self._principal_scope),
             observed_connection_revision=observed_connection_revision,
             reason=cast(Any, reason),
         )
         return registry_authorization_result(result)
 
 
-def app_authorization_ref(reference: RegistryAuthorizationRef) -> MCPAuthorizationRef:
+def app_authorization_ref(
+    reference: RegistryAuthorizationRef, *, principal_scope: str = ""
+) -> MCPAuthorizationRef:
     return MCPAuthorizationRef(
         server_name=reference.server_name,
         server_fingerprint=reference.server_fingerprint,
         kind=reference.kind,
         descriptor_revision=reference.descriptor_revision,
         owner=reference.owner,
+        principal_scope=principal_scope,
     )
 
 

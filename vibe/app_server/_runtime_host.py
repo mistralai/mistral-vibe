@@ -7,7 +7,7 @@ from ``meta.json`` for a stored one. Listing and Host configuration stay local.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -151,7 +151,10 @@ class LocalRuntimeHost:
     async def write_title(self, session_id: str, title: str) -> None:
         await harness_call(self.host.rename(session_id, title, source="auto"))
 
-    async def delete(self, session_id: str) -> list[str]:
+    async def delete(
+        self, session_id: str, *, owner: object | None = None
+    ) -> list[str]:
+        del owner
         # Lazy: the direct path never loads the Session API.
         from mistralai_vibe_local_harness.vibe._session_api_transport import (
             LocalSessionApiHost,
@@ -164,12 +167,27 @@ class LocalRuntimeHost:
         return deleted.tree_session_ids
 
     async def read_closed(
-        self, params: HarnessSessionReadParams
+        self,
+        params: HarnessSessionReadParams,
+        *,
+        resuming_owner: JsonValue = None,
+        resuming_session_ids: Collection[str] | None = None,
     ) -> HarnessSessionReadResult:
-        return await harness_call(self.host.read(params))
+        if resuming_owner is None and not resuming_session_ids:
+            return await harness_call(self.host.read(params))
+        return await harness_call(
+            self.host.read(
+                params,
+                resuming_owner=resuming_owner,
+                resuming_session_ids=resuming_session_ids,
+            )
+        )
 
     async def session_cwd(self, session_id: str) -> str | None:
         return await harness_call(self.host.session_cwd(session_id))
+
+    async def reopen_cwd(self, session_id: str) -> str | None:
+        return await self.session_cwd(session_id)
 
     async def session_pins(self, session_id: str) -> dict[SessionPin, str | None]:
         return await harness_call(self.host.session_pins(session_id))

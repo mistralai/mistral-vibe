@@ -237,7 +237,6 @@ fn rows_without_the_new_fields_and_malformed_rows_still_list() {
     let page = json!({"items": [
         {"id": "old-server", "title": null, "preview": "hello", "updatedAt": 5},
         {"preview": "no id"},
-        {"id": "subagent", "parentSessionId": "old-server"},
         {"id": "full", "status": {"type": "failed"}, "repositoryRoot": "/w/r", "isUnseen": true},
     ]});
     let sessions = row::sessions(&page);
@@ -247,6 +246,16 @@ fn rows_without_the_new_fields_and_malformed_rows_still_list() {
     assert_eq!(sessions[0].activity(), 5);
     assert_eq!(sessions[1].status, "failed");
     assert_eq!(sessions[1].repository_root.as_deref(), Some("/w/r"));
+}
+
+#[test]
+fn a_branched_session_with_a_parent_is_listed() {
+    let sessions = row::sessions(&json!({"items": [
+        {"id": "source"},
+        {"id": "branched", "parentSessionId": "source"},
+    ]}));
+    let ids: Vec<_> = sessions.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, ["source", "branched"]);
 }
 
 #[test]

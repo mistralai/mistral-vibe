@@ -62,8 +62,9 @@ async def _left_with_loop(
     *,
     archived: bool = False,
     with_loop: bool = True,
+    interval: str = "1h",
 ) -> str:
-    """An idle session ``owner`` ran a turn in, with an hourly loop overdue by
+    """An idle session ``owner`` ran a turn in, with a loop overdue by
     the time the next app server reads its store.
     """
     _persist_sessions(config_dir, tmp_path)
@@ -76,7 +77,7 @@ async def _left_with_loop(
         await first.rpc(
             "1",
             "loops/create",
-            {"sessionId": session_id, "interval": "1h", "prompt": _LOOP_PROMPT},
+            {"sessionId": session_id, "interval": interval, "prompt": _LOOP_PROMPT},
         )
     if archived:
         await first.rpc(
@@ -209,22 +210,24 @@ async def test_an_overdue_loop_fires_once_after_a_restart_then_goes_on(
     # Do: her Desktop connects again and opts in; it opens nothing itself.
     second = _Resuming(process_services)
     await _open_resuming(second, "1", DESKTOP)
-    await _until_parked(process_services, session_id)
     await _until_fired(second, prompts)
-    await asyncio.sleep(0.5)
+    for _ in range(100):
+        if process_services.open_sessions.parked(session_id) is None:
+            break
+        await asyncio.sleep(0.05)
     left = await second.rpc("1", "session/leftTurns/read", {})
     stored = json.loads(_loops_file(tmp_path, session_id).read_text())
     parked = process_services.open_sessions.parked(session_id)
     reported = await _reopen_reported(telemetry_events)
     await second.close()
 
-    # Assert: it fired once, is due again in an hour, and the session stays
-    # open with no client; it is no left turn.
+    # Assert: it fired once, is due again in an hour, unloaded back to the
+    # lightweight registry, and is no left turn.
     assert len(prompts) == 1
     assert _LOOP_PROMPT in prompts[0]
     (loop,) = stored["loops"]
     assert loop["next_fire_at"] > time.time() + 3000
-    assert parked is not None
+    assert parked is None
     assert left["turns"] == []
     # One report for the restart: the session reopened and its overdue loop
     # fired. Counts only, no session id; the outcomes in one object.
@@ -324,9 +327,11 @@ async def test_a_client_opening_a_reopened_loop_session_attaches_to_it(
     monkeypatch: pytest.MonkeyPatch,
     process_services: ProcessServices,
 ) -> None:
-    # Prepare: the server reopened alice's loop session after the restart.
+    # Prepare: the server reopened alice's fast loop session (<= 120s keep-warm).
     prompts = _prompts(monkeypatch)
-    session_id = await _left_with_loop(DESKTOP, config_dir, tmp_path, process_services)
+    session_id = await _left_with_loop(
+        DESKTOP, config_dir, tmp_path, process_services, interval="60s"
+    )
     prompts.clear()
     second = _Resuming(process_services)
     await _open_resuming(second, "1", DESKTOP)
@@ -353,10 +358,12 @@ async def test_a_client_declaring_other_client_tools_opens_a_reopened_loop_sessi
     monkeypatch: pytest.MonkeyPatch,
     process_services: ProcessServices,
 ) -> None:
-    # Prepare: the server reopened alice's loop session after the restart, with
-    # the client tools her Desktop declared then.
+    # Prepare: the server reopened alice's fast loop session (<= 120s keep-warm),
+    # with the client tools her Desktop declared then.
     prompts = _prompts(monkeypatch)
-    session_id = await _left_with_loop(DESKTOP, config_dir, tmp_path, process_services)
+    session_id = await _left_with_loop(
+        DESKTOP, config_dir, tmp_path, process_services, interval="60s"
+    )
     prompts.clear()
     second = _Resuming(process_services)
     await _open_resuming(second, "1", DESKTOP)
@@ -441,9 +448,11 @@ async def test_a_reopened_loop_session_can_still_be_deleted(
     monkeypatch: pytest.MonkeyPatch,
     process_services: ProcessServices,
 ) -> None:
-    # Prepare: the server keeps alice's loop session open with no client.
+    # Prepare: the server keeps alice's fast loop session warm with no client.
     prompts = _prompts(monkeypatch)
-    session_id = await _left_with_loop(DESKTOP, config_dir, tmp_path, process_services)
+    session_id = await _left_with_loop(
+        DESKTOP, config_dir, tmp_path, process_services, interval="60s"
+    )
     prompts.clear()
     second = _Resuming(process_services)
     await _open_resuming(second, "1", DESKTOP)
@@ -468,9 +477,11 @@ async def test_a_delete_is_refused_when_closing_the_reopened_session_fails(
     monkeypatch: pytest.MonkeyPatch,
     process_services: ProcessServices,
 ) -> None:
-    # Prepare: the server keeps alice's loop session open; closing it fails.
+    # Prepare: the server keeps alice's fast loop session warm; closing it fails.
     prompts = _prompts(monkeypatch)
-    session_id = await _left_with_loop(DESKTOP, config_dir, tmp_path, process_services)
+    session_id = await _left_with_loop(
+        DESKTOP, config_dir, tmp_path, process_services, interval="60s"
+    )
     prompts.clear()
     second = _Resuming(process_services)
     await _open_resuming(second, "1", DESKTOP)
@@ -564,15 +575,22 @@ async def test_a_delete_during_the_server_s_reopen_waits_for_it(
     monkeypatch: pytest.MonkeyPatch,
     process_services: ProcessServices,
 ) -> None:
-    # Prepare: the server is reopening alice's loop session after the restart.
-    _prompts(monkeypatch)
+    # Prepare: the server is reopening alice's overdue loop session after the restart.
+    hold = asyncio.Event()
+
+    async def answer(action: Any, *args: Any, **kwargs: Any) -> Any:
+        if _LOOP_PROMPT in json.dumps(action.model_dump(mode="json")):
+            await hold.wait()
+        return await _answer_at_once(action, *args, **kwargs)
+
+    monkeypatch.setattr(_local_actions, "execute_completion", answer)
     session_id = await _left_with_loop(DESKTOP, config_dir, tmp_path, process_services)
     gate = asyncio.Event()
     second = _Resuming(process_services, gate)
     await _open_resuming(second, "1", DESKTOP)
     await asyncio.wait_for(second.resuming.wait(), timeout=10)
 
-    # Do: she deletes it meanwhile.
+    # Do: she deletes it while the overdue loop wake is in flight.
     deleting = asyncio.ensure_future(
         second.request("1", "session/delete", {"sessionId": session_id})
     )
@@ -581,13 +599,16 @@ async def test_a_delete_during_the_server_s_reopen_waits_for_it(
     gate.set()
     deleted = await asyncio.wait_for(deleting, timeout=10)
 
-    # Assert: the delete waited for the reopen, then went through.
+    # Assert: the delete waited for the wake, then conflicted because the
+    # overdue loop's turn started running.
     parked = process_services.open_sessions.parked(session_id)
+    hold.set()
     await second.close()
     assert waited
-    assert "error" not in deleted, deleted
-    assert parked is None
-    assert not (tmp_path / "dead" / "unified" / session_id).exists()
+    assert deleted["error"]["code"] == "conflict", deleted
+    assert deleted["error"]["data"]["harnessCode"] == "session_busy"
+    assert parked is not None
+    assert (tmp_path / "dead" / "unified" / session_id).exists()
 
 
 @pytest.mark.asyncio
@@ -597,7 +618,7 @@ async def test_a_left_turn_kept_open_for_its_loops_is_no_left_turn_once_it_ends(
     monkeypatch: pytest.MonkeyPatch,
     process_services: ProcessServices,
 ) -> None:
-    # Prepare: a turn alice left in a session that also has an hourly loop.
+    # Prepare: a turn alice left in a session that also has a fast (<= 120s) loop.
     _calls, session_id = await _left_mid_turn_by(
         DESKTOP, config_dir, tmp_path, monkeypatch, process_services
     )
@@ -607,9 +628,9 @@ async def test_a_left_turn_kept_open_for_its_loops_is_no_left_turn_once_it_ends(
             "loops": [
                 {
                     "id": "loop0001",
-                    "interval_seconds": 3600,
+                    "interval_seconds": 60,
                     "prompt": _LOOP_PROMPT,
-                    "next_fire_at": time.time() + 3600,
+                    "next_fire_at": time.time() + 60,
                     "created_at": time.time(),
                 }
             ],
@@ -742,7 +763,6 @@ async def test_a_loop_reopen_ends_a_stopped_turn_past_its_recovery_cap(
     # Do: her Desktop connects again and opts in.
     second = _Resuming(process_services)
     await _open_resuming(second, "1", DESKTOP)
-    await _until_parked(process_services, session_id)
     await _until_fired(second, prompts)
     reported = await _reopen_reported(telemetry_events)
     await second.close()
@@ -812,8 +832,10 @@ async def test_a_loop_turn_starting_after_a_carried_on_turn_is_no_left_turn(
     hold = asyncio.Event()
     start_scheduled_turn = Session.start_scheduled_turn
 
-    async def held(self: Session, params: object, loop_id: str) -> object:
-        result = await start_scheduled_turn(self, params, loop_id)
+    async def held(
+        self: Session, params: object, loop_id: str, **kwargs: Any
+    ) -> object:
+        result = await start_scheduled_turn(self, params, loop_id, **kwargs)
         started.set()
         await hold.wait()
         return result
@@ -874,7 +896,10 @@ async def test_a_turn_running_as_a_loop_turn_opens_is_not_the_loops(
     monkeypatch.setattr(Adapter, "_start_scheduled_loop", after_her_turn)
     opening = asyncio.Event()
 
-    async def opened(self: Session, params: object, loop_id: str) -> object:
+    # Takes the loop's content meta too, though it never starts the turn.
+    async def opened(
+        self: Session, params: object, loop_id: str, **_kwargs: Any
+    ) -> object:
         opening.set()
         await asyncio.Event().wait()
 
@@ -994,7 +1019,6 @@ async def test_a_delete_during_the_loop_listing_leaves_nothing_to_reopen(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     from tests.app_server import test_server_resumes_left_turns as resuming
-    from vibe.app_server import _left_turns
 
     # Prepare: the server lists alice's loop sessions after the restart; the
     # listing has found hers and has not answered yet.
@@ -1013,34 +1037,29 @@ async def test_a_delete_during_the_loop_listing_leaves_nothing_to_reopen(
         return sessions
 
     monkeypatch.setattr(resuming, "list_on_own_channel", list_on_own_channel)
-    outcomes: list[str] = []
-    reopened = asyncio.Event()
-    resume = _left_turns.LeftTurns._resume
-
-    async def recorded(self: Any, *args: Any, **kwargs: Any) -> Any:
-        outcome = await resume(self, *args, **kwargs)
-        outcomes.append(outcome)
-        reopened.set()
-        return outcome
-
-    monkeypatch.setattr(_left_turns.LeftTurns, "_resume", recorded)
     second = _Resuming(process_services)
     await _open_resuming(second, "1", DESKTOP)
     await asyncio.wait_for(found.wait(), timeout=10)
 
-    # Do: she deletes it, then the listing answers and its reopen runs.
+    # Do: she deletes it, then the listing answers.
     with caplog.at_level("WARNING"):
         deleted = await second.request("1", "session/delete", {"sessionId": session_id})
         answer.set()
-        await asyncio.wait_for(reopened.wait(), timeout=10)
+        await asyncio.sleep(0.2)
         left = await second.rpc("1", "session/leftTurns/read", {})
     parked = process_services.open_sessions.parked(session_id)
+    tracked = process_services.scheduled_loops.tracked_sessions((
+        "desktop",
+        "org-1",
+        "ws-1",
+        "u-1",
+    ))
     await second.close()
 
-    # Assert: the delete went through, and the reopen found nothing to open
-    # and ended quietly: no loop fired, nothing was logged as failing.
+    # Assert: the delete went through, and the registry dropped it quietly:
+    # no loop fired, nothing was logged as failing.
     assert "error" not in deleted, deleted
-    assert outcomes == ["ended"]
+    assert tracked == set()
     assert parked is None
     assert prompts == []
     assert left["turns"] == []

@@ -62,7 +62,9 @@ experiments and the model catalog) follows one path:
    before a reserved turn is promoted. A failure there leaves them due.
 
 A running turn keeps the config it started with. `/reload` reloads the local
-files, refreshes the remote values, then converges at once.
+files, refreshes the remote values, then converges at once. An org config the
+session refuses is reported as a notice, as at a session start, and the other
+values still load.
 
 A session's mode is chosen when it is built. A `default_agent` that arrives
 later (an eval that lands after the session opened, an org config refreshed
@@ -150,18 +152,32 @@ installing it only once Core runs it leaves nothing to roll back.
   (`_remote_value_service.py`, which holds the `RemoteCache` and the copy on
   disk, and drops a value fetched across a sign-in to another account; the
   connector catalog, whose key may name no account yet, keeps its own), a
-  `RemoteFollower` on the session, and three pieces modelled on the org
-  config's: a `_due_x` that answers the follower when a value is due, a
-  `_commit_x` that builds the value into a copy of the session's config and
-  commits it through `_commit_value` (which calls
-  `DeferredConfiguration.commit`), and a loader called from
-  `_load_remote_values` that passes `_due_x` and a commit step (the value's
-  rule for skipping a value it need not run, then `_commit_x`) to
-  `_load_due_value`. Never write the shared config before the push lands,
-  and keep nothing to restore. Record decided and refused
-  values on the context, not on the session, so `/clear` and rewind share
-  them. Do not reconfigure MCP or connectors from the loader:
-  `_converge_integrations` does.
+  `RemoteFollower` on the session, and these pieces, modelled on the org
+  config's:
+  - one method that answers the follower the session follows now, the only
+    place it is read (`_org_config_follower`; the catalog's,
+    `_model_catalog_following`, answers its key too);
+  - a `_due_x` that answers the follower when a value is due;
+  - a `_commit_x` that builds the value into a copy of the session's config,
+    on that value's layer alone (`_candidate_on_layer`), and commits it
+    through `_commit_value` (which calls `DeferredConfiguration.commit`);
+  - a loader called from `_load_remote_values` that passes `_due_x` and a
+    commit step (`_runs_already`, then `_commit_x`) to `_load_due_value`.
+
+  Then follow these rules:
+  - Never write the shared config before the push lands, and keep nothing to
+    restore.
+  - A session records the remote values it runs only from the derivation it
+    handed to Core (`RemoteValuesRun`), never from the shared config, which
+    other sessions change meanwhile. While an install rebuilds the shared
+    config, `_installing_remote_value` (which `_install_layer_value` wraps)
+    holds the values the shared config was built from.
+  - Record a value the config cannot be built from on the context
+    (`RefusedValueSlot`), so `/clear` and rewind skip it. It stays due until
+    a session runs it and clears it. A refusal Core makes for one session's
+    own state stays on that session.
+  - Do not reconfigure MCP or connectors from the loader:
+    `_converge_integrations` does.
 - Background work that runs Python for long (a walk over every worktree or
   session on disk, PR discovery) is a job of the `background` worker process
   (`_background_worker.py`), not a thread: a thread holds the GIL every

@@ -17,8 +17,9 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
+import inspect
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx2
 
@@ -27,6 +28,7 @@ from mistralai_vibe_local_harness.vibe import (
     adapter_capabilities,
 )
 from mistralai_vibe_local_harness.vibe.completion_profile import (
+    CATALOGUE_TIMEOUT_SECONDS,
     PROCESS_CATALOGUE_CACHE,
     AnthropicCatalogueFetcher,
     CatalogueEntry,
@@ -59,22 +61,315 @@ from vibe.core.llm.reasoning import (
     profile_thinking,
     written_reasoning_levels,
 )
+from vibe.core.platform_auth import (
+    ApiKeyPlatformCredentialProvider,
+    CachedPrincipal,
+    PlatformCredentialFactory,
+    PlatformCredentialIdentity,
+    PlatformCredentialProvider,
+    PlatformCredentialRequired,
+    PlatformCredentialResult,
+    PlatformCredentialSnapshot,
+    PlatformCredentialTarget,
+)
+from vibe.core.platform_auth._mistral import (
+    credential_request,
+    default_platform_credentials,
+    platform_target,
+    resolve_snapshot,
+)
 from vibe.core.types import Backend
 from vibe.observability.logging import logger
 from vibe.utils.api_keys import resolve_api_key
 from vibe.utils.http import VibeAsyncHTTPClient, build_ssl_context, with_user_agent
 
-type CatalogueFetcherFactory = Callable[
-    [ProviderConfig, httpx2.AsyncClient], CatalogueFetcher
-]
+if TYPE_CHECKING:
+    from vibe.core.config import VibeConfigSchema
+
+type CatalogueFetcherFactory = Callable[..., CatalogueFetcher]
+
+
+def _mistral_platform_credentials(
+    provider: ProviderConfig, credentials: PlatformCredentialFactory | None
+) -> PlatformCredentialProvider | None:
+    if provider.backend != Backend.MISTRAL:
+        return None
+    return (credentials or default_platform_credentials)(provider.api_key_env_var)
+
+
+def _api_key_for(
+    provider: ProviderConfig, selected: PlatformCredentialProvider | None
+) -> str | None:
+    if isinstance(selected, ApiKeyPlatformCredentialProvider):
+        return selected.current_api_key()
+    if selected is not None:
+        return None
+    return resolve_api_key(provider.api_key_env_var)
+
+
+def _is_loop_bound_provider(provider: PlatformCredentialProvider) -> bool:
+    """Whether ``provider`` is bound to the app-server event loop and cannot
+    safely resolve from a worker thread's fresh ``asyncio.run`` loop.
+    """
+    from vibe.app_server._platform_credential_lenders import (
+        AccountPlatformCredentialProvider,
+    )
+    from vibe.app_server._platform_credentials import (
+        ConnectionPlatformCredentialProvider,
+    )
+
+    return isinstance(
+        provider,
+        (ConnectionPlatformCredentialProvider, AccountPlatformCredentialProvider),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _PreResolvedCatalogueCredential:
+    """Loop-agnostic wrapper around a snapshot resolved on the server loop."""
+
+    target: PlatformCredentialTarget
+    snapshot: PlatformCredentialSnapshot
+    source: PlatformCredentialProvider
+    loop: asyncio.AbstractEventLoop | None = None
+
+    def has_credential(self) -> bool:
+        return True
+
+    def cached_principal(self) -> str | None:
+        return self.snapshot.principal
+
+    async def resolve(
+        self, target: PlatformCredentialTarget
+    ) -> PlatformCredentialResult:
+        if target.audience != self.target.audience or not target.base_url.startswith(
+            self.target.base_url
+        ):
+            return PlatformCredentialRequired(reason="invalid")
+        return self.snapshot
+
+    async def reject(
+        self,
+        target: PlatformCredentialTarget,
+        *,
+        observed: PlatformCredentialIdentity,
+        reason: Literal["http_unauthorized"],
+    ) -> PlatformCredentialResult:
+        del target
+        if self.loop is not None:
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is not self.loop:
+                if not self.loop.is_running():
+                    return PlatformCredentialRequired(
+                        reason="rejected", observed_revision=observed.revision
+                    )
+                future = asyncio.run_coroutine_threadsafe(
+                    self.source.reject(self.target, observed=observed, reason=reason),
+                    self.loop,
+                )
+                try:
+                    return await asyncio.wait_for(
+                        asyncio.wrap_future(future), timeout=CATALOGUE_TIMEOUT_SECONDS
+                    )
+                except Exception:
+                    return PlatformCredentialRequired(
+                        reason="rejected", observed_revision=observed.revision
+                    )
+        return await self.source.reject(self.target, observed=observed, reason=reason)
+
+
+@dataclass(frozen=True, slots=True)
+class _SkipFetchCatalogueCredential:
+    """Marker for a provider whose main-loop pre-resolve timed out or failed."""
+
+    source: PlatformCredentialProvider
+
+    def has_credential(self) -> bool:
+        return (
+            self.source.has_credential()
+            if isinstance(self.source, CachedPrincipal)
+            else False
+        )
+
+    def cached_principal(self) -> str | None:
+        return (
+            self.source.cached_principal()
+            if isinstance(self.source, CachedPrincipal)
+            else None
+        )
+
+    async def resolve(
+        self, target: PlatformCredentialTarget
+    ) -> PlatformCredentialResult:
+        del target
+        return PlatformCredentialRequired(reason="transient")
+
+    async def reject(
+        self,
+        target: PlatformCredentialTarget,
+        *,
+        observed: PlatformCredentialIdentity,
+        reason: Literal["http_unauthorized"],
+    ) -> PlatformCredentialResult:
+        del target, reason
+        return PlatformCredentialRequired(
+            reason="rejected", observed_revision=observed.revision
+        )
+
+
+async def resolve_catalogue_credentials(
+    config: VibeConfigSchema, credentials: PlatformCredentialFactory
+) -> PlatformCredentialFactory:
+    """Pre-resolve non-API-key Mistral credentials on the server event loop.
+
+    ``derive_config`` runs inside ``asyncio.to_thread``, where ``_fetch`` runs
+    on a fresh worker-thread event loop. Resolving Desktop and CLI OIDC
+    credentials here avoids cross-loop deadlocks on ``AppServer`` futures and
+    bounds credential resolution to ``CATALOGUE_TIMEOUT_SECONDS``.
+    """
+    if catalogue_fetcher_factory is None:
+        return credentials
+    active_models: set[tuple[str, str]] = set()
+    for getter in (config.get_active_model, config.get_compaction_model):
+        try:
+            model = getter()
+            active_models.add((model.provider, model.name))
+        except ValueError:
+            pass
+    loop = asyncio.get_running_loop()
+    resolved_by_env: dict[str, PlatformCredentialProvider] = {}
+    seen_env_vars: set[str] = set()
+    for provider in config.providers:
+        if provider.backend != Backend.MISTRAL:
+            continue
+        env_var = provider.api_key_env_var
+        if env_var in seen_env_vars:
+            continue
+        seen_env_vars.add(env_var)
+        selected = credentials(env_var)
+        if isinstance(
+            selected,
+            (
+                ApiKeyPlatformCredentialProvider,
+                _PreResolvedCatalogueCredential,
+                _SkipFetchCatalogueCredential,
+            ),
+        ):
+            continue
+        if isinstance(selected, CachedPrincipal) and not selected.has_credential():
+            continue
+        principal = (
+            selected.cached_principal()
+            if isinstance(selected, CachedPrincipal)
+            else None
+        )
+        if principal is not None:
+            endpoint = catalogue_endpoint(provider.api_base)
+            cred_key = credential_fingerprint(principal, provider.extra_headers)
+            needed = [name for prov, name in active_models if prov == provider.name]
+            if needed and all(
+                PROCESS_CATALOGUE_CACHE.peek(endpoint, name, cred_key) is not None
+                for name in needed
+            ):
+                continue
+        target = platform_target(provider.api_base)
+        if target is None:
+            resolved_by_env[env_var] = _SkipFetchCatalogueCredential(selected)
+            continue
+        try:
+            async with asyncio.timeout(CATALOGUE_TIMEOUT_SECONDS):
+                resolved = await resolve_snapshot(selected, provider.api_base)
+        except (TimeoutError, Exception):
+            resolved_by_env[env_var] = _SkipFetchCatalogueCredential(selected)
+            continue
+        if isinstance(resolved, PlatformCredentialRequired):
+            resolved_by_env[env_var] = _SkipFetchCatalogueCredential(selected)
+            continue
+        resolved_by_env[env_var] = _PreResolvedCatalogueCredential(
+            target=target, snapshot=resolved, source=selected, loop=loop
+        )
+    if not resolved_by_env:
+        return credentials
+
+    def _for_env(env_var: str) -> PlatformCredentialProvider:
+        if env_var in resolved_by_env:
+            return resolved_by_env[env_var]
+        return credentials(env_var)
+
+    return _for_env
+
+
+class _CredentialHttpClient:
+    """``HttpClient`` adapter sending catalogue GETs through ``credential_request``."""
+
+    def __init__(
+        self, client: httpx2.AsyncClient, credentials: PlatformCredentialProvider
+    ) -> None:
+        self._client = client
+        self._credentials = credentials
+
+    async def get(self, url: str, *, headers: dict[str, str]) -> httpx2.Response:
+        return await credential_request(
+            self._credentials, "GET", url, headers=headers, client=self._client
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _CredentialCatalogueFetcher:
+    """Mistral catalogue fetcher authenticated through ``credential_request``."""
+
+    _fetcher: MistralCatalogueFetcher
+    _credential: str
+
+    @property
+    def endpoint(self) -> str:
+        return self._fetcher.endpoint
+
+    @property
+    def credential(self) -> str:
+        return self._credential
+
+    async def fetch(self, model: str) -> CatalogueEntry | None:
+        return await self._fetcher.fetch(model)
 
 
 def provider_catalogue_fetcher(
-    provider: ProviderConfig, client: httpx2.AsyncClient
+    provider: ProviderConfig,
+    client: httpx2.AsyncClient,
+    *,
+    credentials: PlatformCredentialFactory | None = None,
 ) -> CatalogueFetcher:
-    """The catalogue fetcher for ``provider``, with the key its completions use."""
-    key = resolve_api_key(provider.api_key_env_var)
+    """The catalogue fetcher for ``provider``, with the credential its completions use."""
+    selected = _mistral_platform_credentials(provider, credentials)
     headers = with_user_agent(provider.extra_headers, provider.backend)
+    if selected is not None and not isinstance(
+        selected, ApiKeyPlatformCredentialProvider
+    ):
+        identity = (
+            selected.cached_principal()
+            if isinstance(selected, CachedPrincipal)
+            else None
+        )
+        if identity is None and isinstance(selected, _PreResolvedCatalogueCredential):
+            identity = selected.snapshot.revision
+        credential_key = (
+            credential_fingerprint(identity, provider.extra_headers)
+            if identity is not None
+            else ""
+        )
+        return _CredentialCatalogueFetcher(
+            _fetcher=MistralCatalogueFetcher(
+                _CredentialHttpClient(client, selected),
+                provider.api_base,
+                api_key=None,
+                headers=headers,
+            ),
+            _credential=credential_key,
+        )
+    key = _api_key_for(provider, selected)
     if provider.backend == Backend.MISTRAL:
         return MistralCatalogueFetcher(
             client, provider.api_base, api_key=key, headers=headers
@@ -84,6 +379,18 @@ def provider_catalogue_fetcher(
             client, provider.api_base, api_key=key, headers=headers
         )
     return NoCatalogueFetcher()
+
+
+def _build_fetcher(
+    factory: CatalogueFetcherFactory,
+    provider: ProviderConfig,
+    client: httpx2.AsyncClient,
+    credentials: PlatformCredentialFactory | None,
+) -> CatalogueFetcher:
+    params = inspect.signature(factory).parameters
+    if "credentials" in params:
+        return factory(provider, client, credentials=credentials)
+    return factory(provider, client)
 
 
 # ``None`` asks no catalogue; tests set it so no session reaches the network.
@@ -227,7 +534,8 @@ class SessionModelFacts:
     # Each route's reasoning levels; None when nobody knows them.
     agent_reasoning: ReasoningSupport | None = None
     compaction_reasoning: ReasoningSupport | None = None
-    # Each route's thinking level: the config's, else the model's lowest.
+    # Each route's thinking level: the config's, else the narrowed set's
+    # default, else the model's lowest.
     agent_thinking: ThinkingLevel = "off"
     compaction_thinking: ThinkingLevel = "off"
     # The agent model's catalogue answer for the session to save; None when the
@@ -242,6 +550,7 @@ def compile_session_model_facts(
     *,
     saved: CatalogueSnapshot | None = None,
     agent_max_tokens: int | None = None,
+    credentials: PlatformCredentialFactory | None = None,
 ) -> SessionModelFacts:
     """Compile both routes on ``provider``, which serves them both.
 
@@ -250,14 +559,16 @@ def compile_session_model_facts(
     reopen neither asks again nor warns. Raises ``ModelFactsError`` for settings
     no profile can hold, such as a context window too small to compact in.
     """
-    reused = _saved_lookup(provider, agent, saved)
+    reused = _saved_lookup(provider, agent, saved, credentials=credentials)
     # Each route's model once, less the agent's when its saved answer stands in.
     models = tuple(
         model
         for model in dict.fromkeys((agent.name, compaction.name))
         if reused is None or model != agent.name
     )
-    catalogue = _catalogue_lookups(provider, models, fetch=True)
+    catalogue = _catalogue_lookups(
+        provider, models, fetch=True, credentials=credentials
+    )
     if reused is not None:
         catalogue = {**catalogue, agent.name: reused}
     agent_catalogue = catalogue.get(agent.name)
@@ -293,14 +604,18 @@ def compile_session_model_facts(
 
 
 def _saved_lookup(
-    provider: ProviderConfig, agent: ModelConfig, saved: CatalogueSnapshot | None
+    provider: ProviderConfig,
+    agent: ModelConfig,
+    saved: CatalogueSnapshot | None,
+    *,
+    credentials: PlatformCredentialFactory | None = None,
 ) -> CatalogueLookup | None:
     """``saved`` as a lookup, when it is for ``agent`` at this provider."""
     if saved is None or saved.model != agent.name:
         return None
     if catalogue_fetcher_factory is None:
         return None
-    if saved.endpoint != _catalogue_endpoint(provider):
+    if saved.endpoint != _catalogue_endpoint(provider, credentials=credentials):
         return None
     return CatalogueLookup(saved.endpoint, saved.model, saved.entry)
 
@@ -319,13 +634,18 @@ class AgentRouteFacts:
 
 
 def compile_agent_route_facts(
-    provider: ProviderConfig, agent: ModelConfig
+    provider: ProviderConfig,
+    agent: ModelConfig,
+    *,
+    credentials: PlatformCredentialFactory | None = None,
 ) -> AgentRouteFacts:
     """The agent route's facts, as far as the catalogue already answered.
 
     Reads only what the catalogue already answered: this never waits on it.
     """
-    catalogue = _catalogue_lookups(provider, (agent.name,), fetch=False)
+    catalogue = _catalogue_lookups(
+        provider, (agent.name,), fetch=False, credentials=credentials
+    )
     compiled, threshold_warning = _compile(
         provider,
         agent,
@@ -341,10 +661,15 @@ def compile_agent_route_facts(
 
 
 def compile_agent_compaction_threshold(
-    provider: ProviderConfig, agent: ModelConfig
+    provider: ProviderConfig,
+    agent: ModelConfig,
+    *,
+    credentials: PlatformCredentialFactory | None = None,
 ) -> int:
     """The token count at which the agent route compacts."""
-    return compile_agent_route_facts(provider, agent).compaction_threshold
+    return compile_agent_route_facts(
+        provider, agent, credentials=credentials
+    ).compaction_threshold
 
 
 def offered_thinking_levels(
@@ -396,7 +721,11 @@ def _lists_thinking_levels(model: ModelConfig) -> bool:
 
 
 def _catalogue_lookups(
-    provider: ProviderConfig, models: tuple[str, ...], *, fetch: bool
+    provider: ProviderConfig,
+    models: tuple[str, ...],
+    *,
+    fetch: bool,
+    credentials: PlatformCredentialFactory | None = None,
 ) -> dict[str, CatalogueLookup]:
     """The catalogue's answer for each model, fetching what is missing if allowed.
 
@@ -404,25 +733,71 @@ def _catalogue_lookups(
     a derivation on the loop reads the cache and never blocks it.
     """
     factory = catalogue_fetcher_factory
-    endpoint = _catalogue_endpoint(provider)
+    endpoint = _catalogue_endpoint(provider, credentials=credentials)
     if factory is None or endpoint is None:
         return {}
-    credential = _catalogue_credential(provider)
-    found = {
-        model: cached
-        for model in models
-        if (cached := PROCESS_CATALOGUE_CACHE.peek(endpoint, model, credential))
-        is not None
-    }
+    credential = _catalogue_credential(provider, credentials=credentials)
+    found = (
+        {
+            model: cached
+            for model in models
+            if (cached := PROCESS_CATALOGUE_CACHE.peek(endpoint, model, credential))
+            is not None
+        }
+        if credential is not None
+        else {}
+    )
     missing = tuple(dict.fromkeys(model for model in models if model not in found))
     if not missing or not fetch or _on_event_loop():
         return found
-    return found | asyncio.run(_fetch(provider, factory, missing))
+    return found | asyncio.run(
+        _fetch(provider, factory, missing, credentials=credentials)
+    )
+
+
+async def _resolve_fetch_credentials(
+    provider: ProviderConfig, credentials: PlatformCredentialFactory | None
+) -> tuple[bool, PlatformCredentialFactory | None]:
+    """Prepare ``credentials`` for an off-loop catalogue fetch.
+
+    Returns ``(False, None)`` when fetching must be skipped (missing/timed-out
+    credential or a loop-bound Desktop provider that was not pre-resolved).
+    """
+    selected = _mistral_platform_credentials(provider, credentials)
+    if selected is None or isinstance(
+        selected, (ApiKeyPlatformCredentialProvider, _PreResolvedCatalogueCredential)
+    ):
+        return True, credentials
+    if isinstance(selected, _SkipFetchCatalogueCredential) or _is_loop_bound_provider(
+        selected
+    ):
+        return False, None
+    target = platform_target(provider.api_base)
+    if target is None:
+        return False, None
+    try:
+        async with asyncio.timeout(CATALOGUE_TIMEOUT_SECONDS):
+            resolved = await resolve_snapshot(selected, provider.api_base)
+    except TimeoutError:
+        return False, None
+    if isinstance(resolved, PlatformCredentialRequired):
+        return False, None
+    pinned = _PreResolvedCatalogueCredential(
+        target=target, snapshot=resolved, source=selected
+    )
+    return True, lambda _env_var, _pinned=pinned: _pinned
 
 
 async def _fetch(
-    provider: ProviderConfig, factory: CatalogueFetcherFactory, models: tuple[str, ...]
+    provider: ProviderConfig,
+    factory: CatalogueFetcherFactory,
+    models: tuple[str, ...],
+    *,
+    credentials: PlatformCredentialFactory | None = None,
 ) -> dict[str, CatalogueLookup]:
+    ok, fetch_credentials = await _resolve_fetch_credentials(provider, credentials)
+    if not ok:
+        return {}
     try:
         client = VibeAsyncHTTPClient(verify=build_ssl_context())
     except Exception as error:
@@ -433,7 +808,7 @@ async def _fetch(
         logger.warning("Model catalogue client could not be built: %s", error)
         return {}
     async with client:
-        fetcher = factory(provider, client)
+        fetcher = _build_fetcher(factory, provider, client, fetch_credentials)
         # One bounded lookup per model, all at once: a slow catalogue costs the
         # session one timeout, not one per model.
         lookups = await asyncio.gather(
@@ -442,20 +817,43 @@ async def _fetch(
         return dict(zip(models, lookups, strict=True))
 
 
-def _catalogue_endpoint(provider: ProviderConfig) -> str | None:
-    """The provider's catalogue URL, or ``None`` when it has none or no key."""
+def _catalogue_endpoint(
+    provider: ProviderConfig, *, credentials: PlatformCredentialFactory | None = None
+) -> str | None:
+    """The provider's catalogue URL, or ``None`` when it has none or no credential."""
     has_catalogue = (
         provider.backend == Backend.MISTRAL or provider.api_style == "anthropic"
     )
-    if not has_catalogue or not resolve_api_key(provider.api_key_env_var):
+    if not has_catalogue:
+        return None
+    selected = _mistral_platform_credentials(provider, credentials)
+    if selected is not None:
+        if isinstance(selected, CachedPrincipal) and not selected.has_credential():
+            return None
+        return catalogue_endpoint(provider.api_base)
+    if not resolve_api_key(provider.api_key_env_var):
         return None
     return catalogue_endpoint(provider.api_base)
 
 
-def _catalogue_credential(provider: ProviderConfig) -> str:
+def _catalogue_credential(
+    provider: ProviderConfig, *, credentials: PlatformCredentialFactory | None = None
+) -> str | None:
     """The fingerprint of what ``provider_catalogue_fetcher`` sends: its cache key."""
+    selected = _mistral_platform_credentials(provider, credentials)
+    if selected is not None and not isinstance(
+        selected, ApiKeyPlatformCredentialProvider
+    ):
+        principal = (
+            selected.cached_principal()
+            if isinstance(selected, CachedPrincipal)
+            else None
+        )
+        if principal is None:
+            return None
+        return credential_fingerprint(principal, provider.extra_headers)
     return credential_fingerprint(
-        resolve_api_key(provider.api_key_env_var), provider.extra_headers
+        _api_key_for(provider, selected), provider.extra_headers
     )
 
 
@@ -540,8 +938,7 @@ def _compile_profile(
             # the describer) to a model whose config says so.
             input_modalities=_supports_images_modalities(model.supports_images),
             compaction_threshold=threshold,
-            # Unset fits nothing: the route then takes the model's lowest.
-            reasoning=model.thinking if model.thinking_is_set else None,
+            reasoning=model.route_thinking,
             reasoning_levels=written_reasoning_levels(model),
             # Read only to warn when the cap leaves no room for reasoning;
             # the Runtime sets each request's max_tokens itself.

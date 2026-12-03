@@ -4,8 +4,7 @@ model selection, worktree naming.
 Without one, these calls read the provider's API key, as they always have.
 With one, a Mistral provider's calls send what the session's turns send: the
 connection's sign-in (Desktop's ID token, the CLI OIDC provider) or its API
-key, through the app server's provider credential service. The CLI's OIDC
-marker still resolves as an API key, as it does everywhere else.
+key, through the app server's provider credential service.
 
 The request itself only needs ``for_provider``, as narration and image
 description do. Selection and the probe cache also need two answers before
@@ -153,7 +152,7 @@ def _user_token(
         return None
     selected = credentials.platform(env_var)
     # An API key provider has the same shape as a sign-in: it is a key, and
-    # keeps the key's own rules (and the CLI OIDC marker's).
+    # keeps the key's own rules.
     if isinstance(selected, ApiKeyPlatformCredentialProvider) or not isinstance(
         selected, _UserToken
     ):

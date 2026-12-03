@@ -5,6 +5,7 @@ use crate::core::features::compaction::{
     CompactionBudget, CompactionPhase, CompactionProjection, CompactionProjectionFit,
     CompactionTrigger, PartialSummary, PendingCompaction, Prompts as CompactionPrompts,
 };
+use crate::core::features::repeated_tool_failure::ProgramCalls;
 use crate::core::hooks::{HookContextMessage, HookPoint, hook_action_id};
 use crate::core::model_context::{ModelContext, normalize_images};
 use crate::core::state::{ActivePhase, ActiveTurn, TurnState};
@@ -16,7 +17,9 @@ use crate::core::wire::message::StoredMessage;
 use crate::core::wire::user_message::{OutputType, TurnInputKind};
 
 use super::context::CheckpointStoredMessage;
-use super::schema::{CheckpointCompletionCandidate, CheckpointProtocolError, CheckpointTokenUsage};
+use super::schema::{
+    CheckpointCompletionCandidate, CheckpointContent, CheckpointProtocolError, CheckpointTokenUsage,
+};
 use super::tool::CheckpointToolBatch;
 use super::validate_derived_hook_action_id;
 
@@ -68,6 +71,8 @@ enum CheckpointTurnStateRepr {
         delivered_steering: u32,
         #[serde(default, skip_serializing_if = "is_false")]
         input_reduced: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        program_calls: Vec<ProgramCalls>,
     },
     Terminal {
         turn_id: String,
@@ -108,6 +113,7 @@ impl CheckpointTurnState {
                     output_type: active.output_type.clone(),
                     delivered_steering: active.delivered_steering,
                     input_reduced: active.input_reduced,
+                    program_calls: active.program_calls.clone(),
                 }))
             }
             TurnState::Terminal { turn_id, outcome } => {
@@ -162,6 +168,7 @@ impl CheckpointTurnState {
                 output_type,
                 delivered_steering,
                 input_reduced,
+                program_calls,
             } => {
                 if !matches!(queued, CheckpointQueuedTurn::Empty) {
                     return Err("checkpoint contains pending queued requests; resume with the previous build before upgrading".to_string());
@@ -181,13 +188,14 @@ impl CheckpointTurnState {
                     output_type,
                     delivered_steering,
                     input_reduced,
+                    program_calls,
                 }))
             }
             CheckpointTurnStateRepr::Terminal { turn_id, outcome } => {
                 validate_identity(&turn_id, "terminal checkpoint turn ID")?;
                 Ok(TurnState::Terminal {
                     turn_id,
-                    outcome: outcome.restore(),
+                    outcome: outcome.restore()?,
                 })
             }
         }
@@ -493,7 +501,7 @@ enum CheckpointQueuedTurn {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum CheckpointTurnOutcome {
-    Completed { output: Vec<ContentBlock> },
+    Completed { output: CheckpointContent },
     Rejected { reason: String },
     Failed { error: CheckpointProtocolError },
     Interrupted { reason: Option<String> },
@@ -503,7 +511,7 @@ impl CheckpointTurnOutcome {
     fn capture(outcome: &TurnOutcome) -> Self {
         match outcome {
             TurnOutcome::Completed { output } => Self::Completed {
-                output: output.clone(),
+                output: CheckpointContent::capture(output),
             },
             TurnOutcome::Rejected { reason } => Self::Rejected {
                 reason: reason.clone(),
@@ -517,15 +525,17 @@ impl CheckpointTurnOutcome {
         }
     }
 
-    fn restore(self) -> TurnOutcome {
-        match self {
-            Self::Completed { output } => TurnOutcome::Completed { output },
+    fn restore(self) -> Result<TurnOutcome, String> {
+        Ok(match self {
+            Self::Completed { output } => TurnOutcome::Completed {
+                output: output.restore_assistant("completed turn output")?,
+            },
             Self::Rejected { reason } => TurnOutcome::Rejected { reason },
             Self::Failed { error } => TurnOutcome::Failed {
                 error: error.restore(),
             },
             Self::Interrupted { reason } => TurnOutcome::Interrupted { reason },
-        }
+        })
     }
 }
 
@@ -535,18 +545,18 @@ impl CheckpointTurnOutcome {
 enum CheckpointPendingLifecycleHook {
     PreAgentTurn {
         hook_binding_ids: Vec<String>,
-        user_content: Vec<ContentBlock>,
+        user_content: CheckpointContent,
         /// Absent for a user's message, and in checkpoints captured before context could
         /// start a Turn.
         #[serde(default, skip_serializing_if = "TurnInputKind::is_user")]
         input_kind: TurnInputKind,
         /// A context Turn's own context; absent when empty.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        context_input: Vec<ContentBlock>,
+        #[serde(default, skip_serializing_if = "CheckpointContent::is_empty")]
+        context_input: CheckpointContent,
         /// The context waiting for the Turn when it started, which the hook reads; absent
         /// when empty, and in checkpoints captured before the hook read it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        context_messages: Vec<HookContextMessage>,
+        context_messages: Vec<CheckpointHookContextMessage>,
         /// Deprecated: still written by `mistralai-vibe-harness` 0.1.9. Accepted
         /// so those checkpoints restore; the value is ignored and never written.
         #[serde(default, skip_serializing)]
@@ -593,10 +603,13 @@ impl CheckpointPendingLifecycleHook {
                 )?;
                 Ok(Self::PreAgentTurn {
                     hook_binding_ids: hook_binding_ids.clone(),
-                    user_content: user_content.clone(),
+                    user_content: CheckpointContent::capture(user_content),
                     input_kind: *input_kind,
-                    context_input: context_input.clone(),
-                    context_messages: context_messages.clone(),
+                    context_input: CheckpointContent::capture(context_input),
+                    context_messages: context_messages
+                        .iter()
+                        .map(CheckpointHookContextMessage::capture)
+                        .collect(),
                     previous_turn: IgnoredAny,
                 })
             }
@@ -662,6 +675,12 @@ impl CheckpointPendingLifecycleHook {
                 context_messages,
                 previous_turn: _,
             } => {
+                let user_content = user_content.restore("pre-agent hook user content")?;
+                let context_input = context_input.restore("pre-agent hook context input")?;
+                let context_messages = context_messages
+                    .into_iter()
+                    .map(CheckpointHookContextMessage::restore)
+                    .collect::<Result<_, _>>()?;
                 validate_pre_agent_content(&user_content, input_kind, &context_input)?;
                 Ok(PendingLifecycleHook::PreAgentTurn {
                     action_id: hook_action_id(active_turn_id, HookPoint::PreAgentTurn),
@@ -702,6 +721,29 @@ impl CheckpointPendingLifecycleHook {
                 candidate: candidate.restore()?,
             }),
         }
+    }
+}
+
+/// One context message a pending `pre_agent_turn` hook reads.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct CheckpointHookContextMessage {
+    content: CheckpointContent,
+}
+
+impl CheckpointHookContextMessage {
+    fn capture(message: &HookContextMessage) -> Self {
+        Self {
+            content: CheckpointContent::capture(&message.content),
+        }
+    }
+
+    fn restore(self) -> Result<HookContextMessage, String> {
+        Ok(HookContextMessage {
+            content: self
+                .content
+                .restore("pre-agent hook context message content")?,
+        })
     }
 }
 

@@ -14,10 +14,8 @@ from vibe.core.identity import (
     IdentityResult,
 )
 from vibe.core.identity_cache import IdentityCache
-from vibe.core.platform_auth import (
-    ApiKeyPlatformCredentialProvider,
-    PlatformCredentialProvider,
-)
+from vibe.core.platform_auth import PlatformCredentialProvider
+from vibe.core.platform_auth._mistral import default_platform_credentials
 
 __all__ = [
     "HttpIdentityGateway",
@@ -71,7 +69,7 @@ class IdentityController:
         if self._credentials is not None:
             credentials = self._credentials(provider.api_key_env_var)
         else:
-            credentials = ApiKeyPlatformCredentialProvider(provider.api_key_env_var)
+            credentials = default_platform_credentials(provider.api_key_env_var)
 
         result = await self._agent_loop.identity_cache.resolve(
             base_url=provider.api_base, credentials=credentials, gateway=self._gateway

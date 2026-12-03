@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Callable
 import contextlib
+from dataclasses import replace
 import logging
 from pathlib import Path
 from types import SimpleNamespace
@@ -104,19 +105,25 @@ class _RecordingPermissions:
     """Stands in for the resolver so the assertion is about what the adapter records."""
 
     def __init__(self) -> None:
+        from vibe.app_server._unified_permissions import PermissionStore
+
         self.grants: list[tuple[str, tuple[str, ...], bool]] = []
+        self.store = PermissionStore()
 
     def follow_widened_roots(self, roots: Any) -> None:
         return None
 
     async def grant(
         self, builtin: str, required_permissions: Any, *, permanent: bool
-    ) -> None:
+    ) -> Any:
+        from vibe.app_server._unified_permissions import GrantRecord
+
         self.grants.append((
             builtin,
             tuple(rp.session_pattern for rp in required_permissions),
             permanent,
         ))
+        return GrantRecord()
 
 
 class _RecordingTelemetry:
@@ -379,10 +386,205 @@ async def test_unified_adapter_records_only_an_approval_that_outlives_the_call(
 
 
 @pytest.mark.asyncio
-async def test_unified_adapter_forwards_an_unoffered_path_scope_without_granting_it(
+async def test_unified_adapter_records_nothing_for_a_guarded_allowed_file_write(
     tmp_path: Path,
 ) -> None:
-    """An invalid sticky scope must not leave the Harness callback open."""
+    """*Prepare*: A smart prompt on a skill file write the Host allowed and the
+    Runtime's guard held, so it carries no permissions.
+    *Do*: Answer it for the session.
+    *Assert*: Nothing is recorded: the Runtime remembers that exact call itself,
+    and an empty grant on a file tool would allow every later write.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from mistralai_vibe_local_harness.protocol import (
+        RustRuntimeBuiltinToolCall,
+        RustRuntimeBuiltinToolCallAction,
+    )
+    from mistralai_vibe_local_harness.vibe._session import _approval_callback
+    from vibe.app_server.protocol import CallbackResult, CallbackResultParams
+
+    class FakeSession:
+        session_id = "session-1"
+
+        def configure_turn_settlement(self, settle: object) -> None:
+            """Unused: no queued turn is promoted here."""
+
+        def configure_waiting_turn_steer(self, steered: object) -> None:
+            """Unused: no queued input joins a waiting turn here."""
+
+        async def respond_to_callback(self, _params: object) -> object:
+            return SimpleNamespace(
+                response={"accepted": True, "last_event_id": 1},
+                after_response=None,
+                on_response_abandoned=None,
+            )
+
+    permissions = _RecordingPermissions()
+    adapter = _inert_adapter(
+        FakeSession(), None, str(tmp_path), permissions=permissions
+    )
+    adapter._callback_events({
+        "type": "callback_requested",
+        "callback": _approval_callback(
+            session_id="session-1",
+            callback_id="approval-call-1",
+            action=RustRuntimeBuiltinToolCallAction(
+                action_id="action-1",
+                turn_id="turn-1",
+                call_id="call-1",
+                call=RustRuntimeBuiltinToolCall(
+                    name="file_system.write_file",
+                    arguments={"path": ".vibe/skills/x/SKILL.md", "content": "x"},
+                ),
+            ),
+            related_entry_id="effect-action-1",
+            created_at=1,
+            input_entry_id="user-entry-1",
+            reason="This writes .vibe/skills/x/SKILL.md, which decides what runs later.",
+            gate="guard",
+        ),
+    })
+
+    await adapter.respond_to_callback(
+        CallbackResultParams(
+            session_id="session-1",
+            result=CallbackResult(
+                callback_id="approval-call-1",
+                output={
+                    "type": "approval",
+                    "decision": {"type": "approve_for_session"},
+                },
+            ),
+        )
+    )
+
+    assert permissions.grants == []
+
+
+async def _answer_smart_read(
+    tmp_path: Path, path: str, permissions: Any, decision: str
+) -> Any:
+    from mistralai_vibe_local_harness.protocol import (
+        RustRuntimeBuiltinToolCall,
+        RustRuntimeBuiltinToolCallAction,
+    )
+    from mistralai_vibe_local_harness.vibe._session import _approval_callback
+    from vibe.app_server.protocol import CallbackResult, CallbackResultParams
+    from vibe.permissions import PathGrantScope, path_grant_pattern
+
+    class FakeSession:
+        session_id = "session-1"
+
+        def configure_turn_settlement(self, settle: object) -> None:
+            """Unused: no queued turn is promoted here."""
+
+        def configure_waiting_turn_steer(self, steered: object) -> None:
+            """Unused: no queued input joins a waiting turn here."""
+
+        async def respond_to_callback(self, _params: object) -> object:
+            return SimpleNamespace(
+                response={"accepted": True, "last_event_id": 1},
+                after_response=None,
+                on_response_abandoned=None,
+            )
+
+    adapter = _inert_adapter(
+        FakeSession(), None, str(tmp_path), permissions=permissions
+    )
+    adapter._callback_events({
+        "type": "callback_requested",
+        "callback": _approval_callback(
+            session_id="session-1",
+            callback_id="approval-call-1",
+            action=RustRuntimeBuiltinToolCallAction(
+                action_id="action-1",
+                turn_id="turn-1",
+                call_id="call-1",
+                call=RustRuntimeBuiltinToolCall(
+                    name="file_system.read_file", arguments={"path": path}
+                ),
+            ),
+            related_entry_id="effect-action-1",
+            created_at=1,
+            input_entry_id="user-entry-1",
+            reason="Smart approve could not confirm this call is safe.",
+            required_permissions=(
+                cast(
+                    Any,
+                    {
+                        "scope": "outside_directory",
+                        "invocationPattern": path,
+                        "sessionPattern": path_grant_pattern(
+                            path, PathGrantScope.EXACT
+                        ),
+                        "label": f"outside workdir ({path})",
+                        "pathScopeRoot": str(Path(path).parent),
+                        "readsOnly": True,
+                    },
+                ),
+            ),
+            gate="classify",
+        ),
+    })
+    return await adapter.respond_to_callback(
+        CallbackResultParams(
+            session_id="session-1",
+            result=CallbackResult(
+                callback_id="approval-call-1",
+                output={"type": "approval", "decision": {"type": decision}},
+            ),
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_unified_adapter_records_the_grant_the_prompt_showed(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A smart read of a file directly under /etc, which never widens.
+    *Do*: Answer it for the session.
+    *Assert*: The recorded grant is the exact file the prompt named, not every
+    read under /etc.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    permissions = _RecordingPermissions()
+
+    await _answer_smart_read(tmp_path, "/etc/hosts", permissions, "approve_for_session")
+
+    [(_, patterns, _)] = permissions.grants
+    assert all("directory_recursive" not in pattern for pattern in patterns)
+
+
+@pytest.mark.asyncio
+async def test_unified_adapter_refuses_an_answer_the_prompt_did_not_offer(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A smart read of a credential store, whose prompt offers no
+    remembering.
+    *Do*: Answer it for the session anyway.
+    *Assert*: The answer is refused and nothing is recorded.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    permissions = _RecordingPermissions()
+
+    with pytest.raises(SessionBackendError):
+        await _answer_smart_read(
+            tmp_path,
+            str(Path.home() / ".config" / "gh" / "hosts.yml"),
+            permissions,
+            "approve_for_session",
+        )
+
+    assert permissions.grants == []
+
+
+@pytest.mark.asyncio
+async def test_unified_adapter_refuses_an_unoffered_path_scope_without_granting_it(
+    tmp_path: Path,
+) -> None:
+    """An answer with a path scope the prompt did not offer is refused before it
+    reaches the Runtime, so the callback stays open for a valid answer.
+    """
     pytest.importorskip("mistralai_vibe_local_harness.vibe")
     from mistralai_vibe_local_harness.vibe._session import _approval_callback
     from vibe.app_server.protocol import CallbackResult, CallbackResultParams
@@ -444,10 +646,11 @@ async def test_unified_adapter_forwards_an_unoffered_path_scope_without_granting
         ),
     )
 
-    response = await adapter.respond_to_callback(params)
+    with pytest.raises(SessionBackendError) as refused:
+        await adapter.respond_to_callback(params)
 
-    assert response.response.accepted
-    assert session.received == params
+    assert refused.value.code is ProtocolErrorCode.INVALID_PARAMS
+    assert session.received is None
     assert permissions.grants == []
 
 
@@ -2428,6 +2631,29 @@ async def test_unified_root_subscription_translates_child_session_events(
     await cast(Any, resumed.events).aclose()
 
 
+async def _list_by_reading(host: Any, **kwargs: Any) -> Any:
+    """A fake Host listing: each asked child as its read gives it, an
+    unreadable one left out, as the catalogue leaves out an unloadable store.
+    """
+    from mistralai_vibe_local_harness.vibe._host import (
+        HarnessSessionListItem,
+        HarnessSessionListResult,
+    )
+
+    items = []
+    for session_id in kwargs["session_ids"]:
+        try:
+            read = await host.read(
+                SimpleNamespace(session_id=session_id, history_limit=1)
+            )
+        except Exception:
+            continue
+        items.append(
+            HarnessSessionListItem(session=read.snapshot.state.session, cwd=read.cwd)
+        )
+    return HarnessSessionListResult(items=tuple(items), continue_session_id=None)
+
+
 def _persisted_child_record(
     agent_name: str,
     child_session_id: str,
@@ -2508,6 +2734,8 @@ async def test_unified_adapter_seeds_persisted_children_into_the_resume_state(
     child.sent.append(SimpleNamespace(message=[TextContentBlock(text="child")]))
 
     class FakeHost:
+        list = _list_by_reading
+
         def child_session_records(self, root_session_id: str) -> tuple[Any, ...]:
             assert root_session_id == "session-1"
             return (
@@ -2546,6 +2774,274 @@ async def test_unified_adapter_seeds_persisted_children_into_the_resume_state(
 
 
 @pytest.mark.asyncio
+async def test_seeding_persisted_children_reads_no_child_store(tmp_path: Path) -> None:
+    """*Prepare*: A root adapter whose Host records three subagents, idle,
+    running and failed, and lists them.
+    *Do*: Seed the persisted child states, then read the root.
+    *Assert*: No child is read; each is listed with its record's identity and
+    the status, times and usage its listing gives.
+    """
+    # Prepare
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from mistralai_vibe_local_harness.vibe._host import (
+        HarnessSessionListItem,
+        HarnessSessionListResult,
+    )
+
+    states = _persisted_child_states()
+    kinds = {"child-a": "idle", "child-b": "running", "child-c": "turn_failed"}
+    listed = {}
+    for index, child_id in enumerate(kinds):
+        child = _RecordingSession()
+        child.session_id = child_id
+        child.sent.append(SimpleNamespace(message=[TextContentBlock(text="child")]))
+        snapshot = (await child.read(SimpleNamespace(session_id=child_id))).snapshot
+        listed[child_id] = snapshot.state.session.model_copy(
+            update={"created_at": 1_000 + index, "updated_at": 2_000 + index}
+        )
+    reads: list[str] = []
+    listings: list[dict[str, Any]] = []
+
+    class FakeHost:
+        def child_session_records(self, root_session_id: str) -> tuple[Any, ...]:
+            return tuple(
+                _persisted_child_record(f"agent-{child_id}", child_id, states[kind])
+                for child_id, kind in kinds.items()
+            )
+
+        def references_child(self, root_session_id: str, child_session_id: str) -> bool:
+            return child_session_id in kinds
+
+        async def read(self, params: Any) -> object:
+            reads.append(params.session_id)
+            raise AssertionError("a seed reads no child store")
+
+        async def list(self, **kwargs: Any) -> HarnessSessionListResult:
+            listings.append(kwargs)
+            return HarnessSessionListResult(
+                items=tuple(
+                    HarnessSessionListItem(session=listed[child_id], cwd=str(tmp_path))
+                    for child_id in kwargs["session_ids"]
+                ),
+                continue_session_id=None,
+            )
+
+    adapter = _inert_adapter(
+        _RecordingSession(), str(tmp_path), str(tmp_path), host=FakeHost()
+    )
+
+    # Do
+    await adapter.seed_persisted_child_states()
+    read = await adapter.read(
+        SessionReadParams(session_id="session-1", history=PageRequest(limit=20))
+    )
+
+    # Assert
+    assert reads == []
+    assert [sorted(call["session_ids"]) for call in listings] == [sorted(kinds)]
+    assert [
+        (
+            child.id,
+            child.name,
+            child.agent_type,
+            child.agent_path,
+            child.created_at,
+            child.updated_at,
+        )
+        for child in read.state.child_sessions
+    ] == [
+        (
+            child_id,
+            f"agent-{child_id}",
+            "explore",
+            f"/root/agent-{child_id}",
+            listed[child_id].created_at,
+            listed[child_id].updated_at,
+        )
+        for child_id in kinds
+    ]
+    assert {child.id: child.status.type for child in read.state.child_sessions} == {
+        child_id: listed[child_id].status.type for child_id in kinds
+    }
+    assert adapter.references_child("child-b")
+
+
+def _two_listed_children_host(
+    tmp_path: Path, listed_ids: tuple[str, ...], reads: list[str]
+) -> Any:
+    """A Host recording two idle children, listing only ``listed_ids``, whose
+    reads take a moment and are recorded in ``reads``.
+    """
+    sessions = {}
+    for child_id in ("child-a", "child-b"):
+        child = _RecordingSession()
+        child.session_id = child_id
+        child.sent.append(SimpleNamespace(message=[TextContentBlock(text="child")]))
+        sessions[child_id] = child
+    idle = _persisted_child_states()["idle"]
+
+    class FakeHost:
+        def child_session_records(self, root_session_id: str) -> tuple[Any, ...]:
+            return tuple(
+                _persisted_child_record(f"agent-{child_id}", child_id, idle)
+                for child_id in sessions
+            )
+
+        def references_child(self, root_session_id: str, child_session_id: str) -> bool:
+            return child_session_id in sessions
+
+        async def read(self, params: Any) -> object:
+            reads.append(params.session_id)
+            await asyncio.sleep(0.01)
+            result = await sessions[params.session_id].read(params)
+            return SimpleNamespace(snapshot=result.snapshot, cwd=str(tmp_path))
+
+        async def list(self, **kwargs: Any) -> Any:
+            listed = await _list_by_reading(self, **kwargs)
+            reads.clear()
+            return replace(
+                listed,
+                items=tuple(
+                    item for item in listed.items if item.session.id in listed_ids
+                ),
+            )
+
+    return FakeHost()
+
+
+@pytest.mark.asyncio
+async def test_a_persisted_child_the_listing_leaves_out_is_read_instead(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A Host recording two children whose listing gives only one,
+    as for a child store whose metadata names no parent.
+    *Do*: Seed the persisted child states, then read the root.
+    *Assert*: The left-out child is read, and both are listed.
+    """
+    # Prepare
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    reads: list[str] = []
+    adapter = _inert_adapter(
+        _RecordingSession(),
+        str(tmp_path),
+        str(tmp_path),
+        host=_two_listed_children_host(tmp_path, ("child-a",), reads),
+    )
+
+    # Do
+    await adapter.seed_persisted_child_states()
+    read = await adapter.read(
+        SessionReadParams(session_id="session-1", history=PageRequest(limit=20))
+    )
+
+    # Assert
+    assert reads == ["child-b"]
+    assert sorted((c.id, c.name) for c in read.state.child_sessions) == [
+        ("child-a", "agent-child-a"),
+        ("child-b", "agent-child-b"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_child_listing_reads_the_children_instead(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A Host recording two children whose listing fails.
+    *Do*: Seed the persisted child states, then read the root.
+    *Assert*: Both children are read, and both are listed.
+    """
+    # Prepare
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    reads: list[str] = []
+    host = _two_listed_children_host(tmp_path, ("child-a", "child-b"), reads)
+
+    async def failing_list(**_kwargs: Any) -> Any:
+        raise RuntimeError("catalogue unavailable")
+
+    host.list = failing_list
+    adapter = _inert_adapter(
+        _RecordingSession(), str(tmp_path), str(tmp_path), host=host
+    )
+
+    # Do
+    await adapter.seed_persisted_child_states()
+    read = await adapter.read(
+        SessionReadParams(session_id="session-1", history=PageRequest(limit=20))
+    )
+
+    # Assert
+    assert sorted(reads) == ["child-a", "child-b"]
+    assert sorted(c.id for c in read.state.child_sessions) == ["child-a", "child-b"]
+
+
+@pytest.mark.asyncio
+async def test_reads_of_a_listed_child_at_once_read_its_store_once(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A root that listed its persisted child without reading it.
+    *Do*: Read the child twice at once, as two clients opening it do.
+    *Assert*: The child's store is read once, and both reads answer.
+    """
+    # Prepare
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    reads: list[str] = []
+    adapter = _inert_adapter(
+        _RecordingSession(),
+        str(tmp_path),
+        str(tmp_path),
+        host=_two_listed_children_host(tmp_path, ("child-a", "child-b"), reads),
+    )
+    await adapter.seed_persisted_child_states()
+    assert reads == []
+
+    # Do
+    first, second = await asyncio.gather(
+        adapter.read(SessionReadParams(session_id="child-a")),
+        adapter.read(SessionReadParams(session_id="child-a")),
+    )
+
+    # Assert
+    assert reads == ["child-a"]
+    assert first.state.session.id == second.state.session.id == "child-a"
+
+
+@pytest.mark.asyncio
+async def test_a_listed_child_read_whose_reader_left_is_kept(tmp_path: Path) -> None:
+    """*Prepare*: A root that listed its persisted child without reading it.
+    *Do*: Start reading the child, cancel that read, let the store read
+    finish, then read the child again.
+    *Assert*: The child's store is read once; the second read answers from it.
+    """
+    # Prepare
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    reads: list[str] = []
+    adapter = _inert_adapter(
+        _RecordingSession(),
+        str(tmp_path),
+        str(tmp_path),
+        host=_two_listed_children_host(tmp_path, ("child-a", "child-b"), reads),
+    )
+    await adapter.seed_persisted_child_states()
+    left = asyncio.ensure_future(adapter.read(SessionReadParams(session_id="child-a")))
+    while not reads:
+        await asyncio.sleep(0)
+    assert reads == ["child-a"]
+
+    # Do
+    left.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await left
+    while "child-a" in adapter._listed_child_reads:
+        await asyncio.sleep(0.005)
+    assert "child-a" in adapter._child_states
+    read = await adapter.read(SessionReadParams(session_id="child-a"))
+
+    # Assert
+    assert reads == ["child-a"]
+    assert read.state.session.id == "child-a"
+
+
+@pytest.mark.asyncio
 async def test_unified_adapter_names_the_model_a_child_s_agent_type_selects(
     tmp_path: Path,
 ) -> None:
@@ -2557,6 +3053,8 @@ async def test_unified_adapter_names_the_model_a_child_s_agent_type_selects(
     model = PublicChildModel(display_name="DeepSeek V4", thinking="high")
 
     class FakeHost:
+        list = _list_by_reading
+
         def child_session_records(self, root_session_id: str) -> tuple[Any, ...]:
             return (
                 _persisted_child_record(
@@ -2644,6 +3142,8 @@ async def test_unified_adapter_stops_listing_a_live_child_the_harness_deleted(
     states = _persisted_child_states()
 
     class FakeHost:
+        list = _list_by_reading
+
         state = states["idle"]
 
         def child_session_records(self, root_session_id: str) -> tuple[Any, ...]:
@@ -2697,6 +3197,8 @@ async def test_unified_adapter_stops_listing_a_live_child_no_record_names(
     idle = _persisted_child_states()["idle"]
 
     class FakeHost:
+        list = _list_by_reading
+
         child_ids: tuple[str, ...] = ("session-kept", "session-dropped")
 
         def child_session_records(self, root_session_id: str) -> tuple[Any, ...]:
@@ -2743,6 +3245,8 @@ async def test_unified_adapter_resume_survives_an_unreadable_child_store(
     pytest.importorskip("mistralai_vibe_local_harness.vibe")
 
     class FakeHost:
+        list = _list_by_reading
+
         def child_session_records(self, root_session_id: str) -> tuple[Any, ...]:
             assert root_session_id == "session-1"
             return (
@@ -2803,13 +3307,16 @@ async def test_unified_adapter_resume_survives_a_host_error_enumerating_children
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("opened", [True, False])
 async def test_unified_adapter_live_registration_overwrites_a_seeded_child(
-    tmp_path: Path,
+    tmp_path: Path, opened: bool
 ) -> None:
-    """*Prepare*: A root adapter seeded with a persisted idle child.
+    """*Prepare*: A root adapter that listed a persisted idle child, which a
+    client opened, or not.
     *Do*: Subscribe, then let the Host register the live child again.
-    *Assert*: The registration overwrites the seeded row with the live state,
-    and replaces a client's replica of the child with a snapshot.
+    *Assert*: The registration overwrites the listed row with the live state,
+    and replaces a replica of the child with a snapshot only where a client
+    read one.
     """
     # Prepare
     pytest.importorskip("mistralai_vibe_local_harness.vibe")
@@ -2887,6 +3394,8 @@ async def test_unified_adapter_live_registration_overwrites_a_seeded_child(
             )
 
     class FakeHost:
+        list = _list_by_reading
+
         def child_session_records(self, root_session_id: str) -> tuple[Any, ...]:
             assert root_session_id == root_id
             return (
@@ -2905,20 +3414,25 @@ async def test_unified_adapter_live_registration_overwrites_a_seeded_child(
         FakeHarnessSession(), str(tmp_path), str(tmp_path), host=FakeHost()
     )
     await adapter.seed_persisted_child_states()
-    assert adapter._child_states[child_id].session.updated_at == 1
+    assert adapter._child_listings[child_id].updated_at == 1
+    if opened:
+        await adapter.read(SessionReadParams(session_id=child_id))
+        assert adapter._child_states[child_id].session.updated_at == 1
 
     # Do
     subscription = await adapter.subscribe(
         SessionReadParams(session_id=root_id, history=PageRequest(limit=20))
     )
-    snapshot = await anext(subscription.events)
+    if opened:
+        snapshot = await anext(subscription.events)
+        assert snapshot.method == "session/snapshot"
+        assert snapshot.session_id == child_id
+        assert snapshot.event_id == 1
+        assert snapshot.child_session
     registration = await anext(subscription.events)
 
     # Assert
-    assert snapshot.method == "session/snapshot"
-    assert snapshot.session_id == child_id
-    assert snapshot.event_id == 1
-    assert snapshot.child_session
+    assert child_id not in adapter._child_listings
     assert isinstance(registration.event, ChildSessionUpdated)
     assert registration.event.child_session.id == child_id
     assert adapter._child_states[child_id].session.updated_at == 2
@@ -3475,6 +3989,14 @@ async def test_unified_resume_seeds_persisted_children_into_the_read_state(
         )
 
     monkeypatch.setattr(harness_host, "read", read_with_child)
+    original_list = harness_host.list
+
+    async def list_with_child(**kwargs: Any) -> Any:
+        if kwargs.get("session_ids") != (child_id,):
+            return await original_list(**kwargs)
+        return await _list_by_reading(harness_host, **kwargs)
+
+    monkeypatch.setattr(harness_host, "list", list_with_child)
     monkeypatch.setattr(
         harness_host,
         "references_child",
@@ -3486,6 +4008,7 @@ async def test_unified_resume_seeds_persisted_children_into_the_read_state(
     # Do
     resumed = await second_host.resume(SessionResumeParams(session_id=session_id))
     read = await resumed.backend.read(SessionReadParams(session_id=session_id))
+    listed_only = set(cast(Any, resumed.backend)._child_listings)
     child_read = await second_host.read(SessionReadParams(session_id=child_id))
 
     # Assert
@@ -3499,6 +4022,7 @@ async def test_unified_resume_seeds_persisted_children_into_the_read_state(
     assert seeded.name == "scout"
     assert seeded.agent_type == "explore"
     assert seeded.status.type == "idle"
+    assert listed_only == {child_id}
     assert cast(Any, resumed.backend)._child_states.keys() == {child_id}
     await second_host.shutdown()
 
@@ -3574,6 +4098,8 @@ async def test_a_seeded_child_announces_only_what_its_first_event_adds(
         )
 
     class FakeHost:
+        list = _list_by_reading
+
         def child_session_records(self, root_session_id: str) -> tuple[Any, ...]:
             return (
                 _persisted_child_record(
@@ -3602,6 +4128,8 @@ async def test_a_seeded_child_announces_only_what_its_first_event_adds(
         host=FakeHost(),
     )
     await adapter.seed_persisted_child_states()
+    # A client opens the child, which keeps its read state.
+    await adapter.read(SessionReadParams(session_id=child_id))
     assert child_id in adapter._child_states
     root_state = PublicSessionState(
         event_id=0,
@@ -3810,3 +4338,73 @@ async def test_unified_stats_seed_from_a_resumed_sessions_usage(
     stats = adapter.runtime_updated_params().runtime.stats
     assert {key: getattr(stats, key) for key in expected} == expected
     assert stats.input_price_per_million > 0
+
+
+def test_open_callbacks_tolerates_unknown_question_fields(tmp_path: Path) -> None:
+    from vibe.app_server.models import UserInputCallbackDetail
+
+    session = _RecordingSession()
+    raw_callback = {
+        "type": "callback",
+        "id": "user-input-1",
+        "sessionId": session.session_id,
+        "turnId": "turn-1",
+        "createdAt": 1,
+        "updatedAt": 1,
+        "generationStatus": "in_progress",
+        "callbackId": "user-input-1",
+        "title": "User input required",
+        "detail": {
+            "kind": "user_input",
+            "request": {
+                "questions": [
+                    {
+                        "question": "Enqueue the PR?",
+                        "context": "CI is green.",
+                        "options": [
+                            {"label": "Yes", "recommended": True},
+                            {"label": "No"},
+                        ],
+                    }
+                ],
+                "futureRequestField": True,
+            },
+        },
+        "state": {"status": "open"},
+    }
+    adapter = _inert_adapter(session, str(tmp_path), str(tmp_path))
+    adapter._host = SimpleNamespace(open_callbacks=lambda _session_id: (raw_callback,))
+
+    [listed] = adapter.open_callbacks()
+
+    assert listed.callback_id == "user-input-1"
+    assert isinstance(listed.detail, UserInputCallbackDetail)
+    assert listed.detail.request.questions[0].question == "Enqueue the PR?"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"answers": [], "canceled": True},
+        {
+            "answers": [{"question": "Ship?", "answer": "Yes", "isOtherr": True}],
+            "cancelled": False,
+        },
+    ],
+    ids=["misspelled-cancelled", "misspelled-answer-field"],
+)
+def test_user_input_answer_rejects_unknown_fields(answer: dict[str, Any]) -> None:
+    from vibe.app_server._unified_harness_backend_adapter import _user_input_answer
+    from vibe.app_server.protocol import CallbackResult, CallbackResultParams
+
+    params = CallbackResultParams(
+        session_id="session-1",
+        result=CallbackResult(
+            callback_id="user-input-1", output={"type": "user_input", "result": answer}
+        ),
+    )
+
+    with pytest.raises(SessionBackendError) as error:
+        _user_input_answer(params)
+
+    assert error.value.code is ProtocolErrorCode.INVALID_PARAMS

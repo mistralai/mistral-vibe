@@ -53,8 +53,8 @@ fn a_pre_agent_hook_keeps_the_first_catalogs_ahead_of_the_history() {
         "replace",
         &[
             model_system(),
-            connectors_message(true),
             skills_message(&["review"]),
+            connectors_message(true),
             model_user_text("hello"),
             model_assistant_text("hi"),
             model_user_text("now"),

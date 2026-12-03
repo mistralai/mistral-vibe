@@ -11,10 +11,25 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import stat
 import sys
 from typing import NamedTuple
 
 import anyio
+
+from vibe.utils.platform import PRIVATE_DIRECTORY_MODE, is_windows
+
+_GROUP_OTHER = 0o077
+
+
+def ensure_private_dir(directory: Path) -> None:
+    """Create ``directory`` owner-only and strip group/other permission bits on POSIX."""
+    directory.mkdir(mode=PRIVATE_DIRECTORY_MODE, parents=True, exist_ok=True)
+    if is_windows():
+        return
+    mode = stat.S_IMODE(os.lstat(directory).st_mode)
+    if mode & _GROUP_OTHER:
+        os.chmod(directory, mode & ~_GROUP_OTHER)
 
 
 class ReadSafeResult(NamedTuple):
@@ -336,10 +351,13 @@ def _discard(tmp: Path) -> None:
         tmp.unlink()
 
 
-def _write_temp(tmp: Path, data: bytes) -> None:
+def _write_temp(tmp: Path, data: bytes, *, mode: int | None = None) -> None:
+    opener = None if mode is None else (lambda path, flags: os.open(path, flags, mode))
     try:
-        # Not mkstemp: its 0o600 would hide a new file from other users.
-        with open(tmp, "xb") as handle:
+        # Not mkstemp: when mode is None, 0o600 would hide a new file from other users.
+        with open(tmp, "xb", opener=opener) as handle:
+            if mode is not None and hasattr(os, "fchmod"):
+                os.fchmod(handle.fileno(), mode)
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
@@ -348,20 +366,21 @@ def _write_temp(tmp: Path, data: bytes) -> None:
         raise
 
 
-def _commit_temp(tmp: Path, path: Path) -> None:
+def _commit_temp(tmp: Path, path: Path, *, mode: int | None = None) -> None:
     try:
-        with contextlib.suppress(FileNotFoundError):
-            shutil.copymode(path, tmp)
+        if mode is None:
+            with contextlib.suppress(FileNotFoundError):
+                shutil.copymode(path, tmp)
         os.replace(tmp, path)
     except BaseException:
         _discard(tmp)
         raise
 
 
-def atomic_write_bytes(path: Path, data: bytes) -> None:
+def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> None:
     tmp = _temp_path(path)
-    _write_temp(tmp, data)
-    _commit_temp(tmp, path)
+    _write_temp(tmp, data, mode=mode)
+    _commit_temp(tmp, path, mode=mode)
 
 
 async def atomic_replace(

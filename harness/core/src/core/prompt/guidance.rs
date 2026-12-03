@@ -27,20 +27,20 @@ pub(crate) enum GuidanceSettings {
 impl GuidanceSettings {
     /// The paragraphs this guidance adds before the feature sections. The sentence that says
     /// how to reach skills and searchable tools is feature wiring, so every choice keeps it.
-    pub(crate) fn sections(&self, skills: bool, programmatic: bool) -> Vec<String> {
-        let pointers = capability_pointers(skills, programmatic);
+    pub(crate) fn sections(&self, skills: bool, discovery: bool) -> Vec<String> {
+        let pointers = capability_pointers(skills, discovery);
         let sections = match self {
             Self::None => vec![pointers.unwrap_or_default()],
             Self::Stock => vec![
-                stock_intro(skills, programmatic),
-                stock_autonomy(skills, programmatic),
+                stock_intro(skills, discovery),
+                stock_autonomy(skills, discovery),
             ],
             Self::Custom { intro, autonomy } => {
                 // Text saved before the closed choice may carry the stock intro, which already
                 // names some pointers; add only the ones it lacks.
                 let pointers = capability_pointers(
                     skills && !names(intro, SKILLS_POINTER),
-                    programmatic && !names(intro, PROGRAMMATIC_POINTER),
+                    discovery && !names(intro, PROGRAMMATIC_POINTER),
                 );
                 vec![
                     intro.clone(),
@@ -56,8 +56,8 @@ impl GuidanceSettings {
     }
 }
 
-fn capability_pointers(skills: bool, programmatic: bool) -> Option<String> {
-    match (skills, programmatic) {
+fn capability_pointers(skills: bool, discovery: bool) -> Option<String> {
+    match (skills, discovery) {
         (true, true) => Some(format!("{SKILLS_POINTER}, {PROGRAMMATIC_POINTER}.")),
         (true, false) => Some(format!("{SKILLS_POINTER}.")),
         (false, true) => Some(format!("{}.", capitalize(PROGRAMMATIC_POINTER))),
@@ -69,17 +69,17 @@ fn names(intro: &str, pointer: &str) -> bool {
     intro.to_lowercase().contains(&pointer.to_lowercase())
 }
 
-fn stock_intro(skills: bool, programmatic: bool) -> String {
-    match capability_pointers(skills, programmatic) {
+fn stock_intro(skills: bool, discovery: bool) -> String {
+    match capability_pointers(skills, discovery) {
         Some(pointers) => format!("{STOCK_INTRO} {pointers}"),
         None => STOCK_INTRO.to_string(),
     }
 }
 
-fn stock_autonomy(skills: bool, programmatic: bool) -> String {
+fn stock_autonomy(skills: bool, discovery: bool) -> String {
     let activities = [
         skills.then_some(SKILLS_AUTONOMY_ACTIVITY),
-        programmatic.then_some(PROGRAMMATIC_AUTONOMY_ACTIVITY),
+        discovery.then_some(PROGRAMMATIC_AUTONOMY_ACTIVITY),
     ]
     .into_iter()
     .flatten()

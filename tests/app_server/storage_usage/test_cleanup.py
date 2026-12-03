@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
+import json
 import os
 from pathlib import Path
 import time
@@ -762,3 +763,1158 @@ def test_a_session_closing_during_the_cleanup_keeps_its_folder(
     # Assert
     assert _reasons(response) == {f"{_BUCKET}/scratch": "in_use"}
     assert folder.is_dir()
+
+
+def _trust_store(*trusted: Path) -> object:
+    from vibe.core.trusted_folders import TrustedFoldersManager
+
+    return TrustedFoldersManager.from_decisions({
+        "trusted": [str(folder.resolve()) for folder in trusted],
+        "untrusted": [],
+    })
+
+
+def _git_worktree_add(
+    repo: Repo,
+    bucket: Path,
+    name: str,
+    *,
+    branch: str | None = None,
+    detach: bool = False,
+) -> Path:
+    bucket.mkdir(parents=True, exist_ok=True)
+    target = bucket / name
+    if detach:
+        repo.git.worktree("add", "--detach", str(target), "HEAD")
+    else:
+        repo.git.worktree("add", "-b", branch or f"manual/{name}", str(target), "HEAD")
+    return target
+
+
+def test_an_unclaimed_git_worktree_in_a_trusted_repo_is_snapshotted_and_removed_without_deleting_branch(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A real git worktree created via ``git worktree add`` directly
+    inside a Vibe bucket (no claim), with a branch, a commit, an uncommitted
+    edit, and an untracked file; its main repo is trusted.
+    *Do*: Clean it as a worktree with the real grace period after aging it.
+    *Assert*: Snapshotted to ``refs/vibe/reaped/<name>-<sha>``, removed from
+    disk and ``git worktree list``, trash emptied outside the prune lock, and
+    the branch is NOT deleted.
+    """
+    # Prepare
+    monkeypatch.setattr(cleanup, "RESERVATION_GRACE_S", 600)
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    repo = _init_repo(repo_root)
+    bucket = WORKTREES_DIR.path / _BUCKET
+    wt = _git_worktree_add(repo, bucket, "manual-wt", branch="user/feature")
+    (wt / "committed.txt").write_text("committed work\n")
+    wt_repo = Repo(wt)
+    wt_repo.index.add(["committed.txt"])
+    wt_repo.index.commit("manual commit")
+    (wt / "file.txt").write_text("edited\n")
+    (wt / "untracked.txt").write_text("untracked\n")
+    admin = Path((wt / ".git").read_text().removeprefix("gitdir:").strip())
+    age(wt, 3600)
+    age(admin, 3600)
+    trust = _trust_store(repo_root)
+    item = f"{_BUCKET}/manual-wt"
+
+    # Do
+    response = clean(
+        CleanRequest(
+            worktrees_root=WORKTREES_DIR.path,
+            session_roots=(tmp_path / "sessions",),
+            worktree_ids=(item,),
+            folder_ids=(),
+            trust_store=trust,  # type: ignore[arg-type]
+        )
+    )
+
+    # Assert
+    assert response.removed == [item]
+    assert response.kept == []
+    assert not wt.exists()
+    assert not admin.exists()
+    assert "user/feature" in [head.name for head in repo.heads]
+    ref = snapshot_ref(repo, "manual-wt")
+    stat_out = repo.git.show("--stat", ref)
+    assert "file.txt" in stat_out
+    assert "untracked.txt" in stat_out
+    assert repo.git.show(f"{ref}:committed.txt") == "committed work"
+    assert repo.git.show(f"{ref}:file.txt") == "edited"
+    assert repo.git.show(f"{ref}:untracked.txt") == "untracked"
+
+
+def test_an_unclaimed_detached_head_worktree_is_snapshotted_and_removed(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """*Prepare*: An unclaimed detached-HEAD worktree with a local commit.
+    *Do*: Clean it with its main repo trusted.
+    *Assert*: Removed, and the detached commit stays reachable via the reaped ref.
+    """
+    # Prepare
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    repo = _init_repo(repo_root)
+    wt = _git_worktree_add(repo, WORKTREES_DIR.path / _BUCKET, "detached", detach=True)
+    (wt / "detached.txt").write_text("only on detached head\n")
+    wt_repo = Repo(wt)
+    wt_repo.index.add(["detached.txt"])
+    wt_repo.index.commit("detached commit")
+    trust = _trust_store(repo_root)
+    item = f"{_BUCKET}/detached"
+
+    # Do
+    response = clean(
+        CleanRequest(
+            worktrees_root=WORKTREES_DIR.path,
+            session_roots=(tmp_path / "sessions",),
+            worktree_ids=(item,),
+            folder_ids=(),
+            trust_store=trust,  # type: ignore[arg-type]
+        )
+    )
+
+    # Assert
+    assert response.removed == [item]
+    assert not wt.exists()
+    ref = snapshot_ref(repo, "detached")
+    assert repo.git.show(f"{ref}:detached.txt") == "only on detached head"
+
+
+def test_an_unclaimed_worktree_of_an_untrusted_repo_is_kept_without_running_git(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """*Prepare*: An unclaimed worktree whose main repo is NOT trusted, with
+    a marker-writing ``core.fsmonitor`` configured in that repo.
+    *Do*: Clean it.
+    *Assert*: Kept as ``kept_dirty``, worktree stays, and the untrusted
+    repository's git config/fsmonitor was never executed.
+    """
+    # Prepare
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    repo = _init_repo(repo_root)
+    wt = _git_worktree_add(repo, WORKTREES_DIR.path / _BUCKET, "untrusted-wt")
+    marker = tmp_path / "git-ran-marker"
+    repo.config_writer().set_value("core", "fsmonitor", f"touch {marker}").release()
+    trust = _trust_store()
+    item = f"{_BUCKET}/untrusted-wt"
+
+    # Do
+    response = clean(
+        CleanRequest(
+            worktrees_root=WORKTREES_DIR.path,
+            session_roots=(tmp_path / "sessions",),
+            worktree_ids=(item,),
+            folder_ids=(),
+            trust_store=trust,  # type: ignore[arg-type]
+        )
+    )
+
+    # Assert
+    assert _reasons(response) == {item: "kept_dirty"}
+    assert wt.is_dir()
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("how", ["cwd", "worktree"])
+def test_an_unclaimed_worktree_a_saved_session_points_to_is_kept(
+    tree: Tree, tmp_path: Path, how: str
+) -> None:
+    """*Prepare*: An unclaimed worktree in a trusted repo with a closed saved
+    session pointing into it via cwd or meta.json worktrees[].
+    *Do*: Clean it.
+    *Assert*: Kept as ``claimed``; the worktree stays.
+    """
+    # Prepare
+    wt = tree.worktree("used-wt", claim=False)
+    inside = wt / "src"
+    if how == "cwd":
+        tree.session("closed", cwd=inside)
+    else:
+        tree.session("closed", worktrees=[inside])
+    trust = _trust_store(tree.home / "repo")
+
+    # Do
+    response = clean(
+        CleanRequest(
+            worktrees_root=tree.worktrees_root,
+            session_roots=(tree.sessions_root,),
+            worktree_ids=(f"{_BUCKET}/used-wt",),
+            folder_ids=(),
+            trust_store=trust,  # type: ignore[arg-type]
+        )
+    )
+
+    # Assert
+    assert _reasons(response) == {f"{_BUCKET}/used-wt": "claimed"}
+    assert wt.is_dir()
+
+
+def test_an_unclaimed_worktree_an_open_session_points_to_is_kept_in_use(
+    tree: Tree, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: An unclaimed worktree an open session points into.
+    *Do*: Clean it.
+    *Assert*: Kept as ``in_use``.
+    """
+    # Prepare
+    wt = tree.worktree("open-wt", claim=False)
+    tree.session("open", cwd=wt / "src")
+    monkeypatch.setattr(cleanup.live, "open_sessions", lambda roots: {"open"})
+    trust = _trust_store(tree.home / "repo")
+
+    # Do
+    response = clean(
+        CleanRequest(
+            worktrees_root=tree.worktrees_root,
+            session_roots=(tree.sessions_root,),
+            worktree_ids=(f"{_BUCKET}/open-wt",),
+            folder_ids=(),
+            trust_store=trust,  # type: ignore[arg-type]
+        )
+    )
+
+    # Assert
+    assert _reasons(response) == {f"{_BUCKET}/open-wt": "in_use"}
+    assert wt.is_dir()
+
+
+def test_an_unclaimed_worktree_recently_modified_or_locked_is_kept_in_use(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: Three unclaimed worktrees of a trusted repo: one with a deep
+    file modified recently, one with its git index touched recently, and one
+    locked with ``git worktree lock``.
+    *Do*: Clean all three with the real grace period.
+    *Assert*: All three kept as ``in_use``.
+    """
+    # Prepare
+    monkeypatch.setattr(cleanup, "RESERVATION_GRACE_S", 600)
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    repo = _init_repo(repo_root)
+    bucket = WORKTREES_DIR.path / _BUCKET
+    deep = _git_worktree_add(repo, bucket, "deep-wt")
+    indexed = _git_worktree_add(repo, bucket, "idx-wt")
+    locked = _git_worktree_add(repo, bucket, "lock-wt")
+    repo.git.worktree("lock", str(locked))
+    for wt in (deep, indexed, locked):
+        admin = Path((wt / ".git").read_text().removeprefix("gitdir:").strip())
+        age(wt, 3600)
+        age(admin, 3600)
+    (deep / "sub").mkdir()
+    (deep / "sub" / "fresh.txt").write_text("active\n")
+    idx_admin = Path((indexed / ".git").read_text().removeprefix("gitdir:").strip())
+    now = time.time()
+    os.utime(idx_admin / "index", (now, now))
+    trust = _trust_store(repo_root)
+    ids = (f"{_BUCKET}/deep-wt", f"{_BUCKET}/idx-wt", f"{_BUCKET}/lock-wt")
+
+    # Do
+    response = clean(
+        CleanRequest(
+            worktrees_root=WORKTREES_DIR.path,
+            session_roots=(),
+            worktree_ids=ids,
+            folder_ids=(),
+            trust_store=trust,  # type: ignore[arg-type]
+        )
+    )
+
+    # Assert
+    assert _reasons(response) == {item: "in_use" for item in ids}
+    assert deep.is_dir() and indexed.is_dir() and locked.is_dir()
+
+
+def test_an_unclaimed_worktree_too_large_to_check_is_kept_unverified(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: An old unclaimed worktree of a trusted repo with more entries
+    than ``FRESH_CHECK_MAX_ENTRIES``.
+    *Do*: Clean it with the real grace period.
+    *Assert*: Kept as ``too_large_to_check`` with its top folder mtime in
+    ``progress.unverified``.
+    """
+    # Prepare
+    monkeypatch.setattr(cleanup, "RESERVATION_GRACE_S", 600)
+    monkeypatch.setattr(cleanup, "FRESH_CHECK_MAX_ENTRIES", 10)
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    repo = _init_repo(repo_root)
+    wt = _git_worktree_add(repo, WORKTREES_DIR.path / _BUCKET, "huge-wt")
+    _cargo_like(wt / "target", 10)
+    admin = Path((wt / ".git").read_text().removeprefix("gitdir:").strip())
+    age(wt, 3600)
+    age(admin, 3600)
+    trust = _trust_store(repo_root)
+    progress = cleanup.CleanProgress()
+    item = f"{_BUCKET}/huge-wt"
+
+    # Do
+    response = clean(
+        CleanRequest(
+            worktrees_root=WORKTREES_DIR.path,
+            session_roots=(),
+            worktree_ids=(item,),
+            folder_ids=(),
+            trust_store=trust,  # type: ignore[arg-type]
+        ),
+        progress,
+    )
+
+    # Assert
+    assert _reasons(response) == {item: "too_large_to_check"}
+    assert progress.unverified == {item: wt.stat().st_mtime_ns}
+    assert wt.is_dir()
+
+
+def test_a_spoofed_gitdir_or_standalone_git_dir_is_kept_unsafe(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """*Prepare*: A trusted repo with a real worktree ``real-wt``, plus in the
+    same bucket: ``spoofed`` whose ``.git`` file points to ``real-wt``'s admin
+    dir, and ``standalone`` which has a ``.git/`` directory.
+    *Do*: Clean ``spoofed`` and ``standalone``.
+    *Assert*: Both kept as ``unsafe``; ``real-wt`` and its admin dir are
+    untouched.
+    """
+    # Prepare
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    repo = _init_repo(repo_root)
+    bucket = WORKTREES_DIR.path / _BUCKET
+    real_wt = _git_worktree_add(repo, bucket, "real-wt")
+    real_admin = Path((real_wt / ".git").read_text().removeprefix("gitdir:").strip())
+
+    spoofed = bucket / "spoofed"
+    spoofed.mkdir(parents=True)
+    (spoofed / ".git").write_text(f"gitdir: {real_admin}\n")
+
+    standalone = bucket / "standalone"
+    standalone.mkdir(parents=True)
+    _init_repo(standalone)
+
+    trust = _trust_store(repo_root, standalone)
+    ids = (f"{_BUCKET}/spoofed", f"{_BUCKET}/standalone")
+
+    # Do
+    response = clean(
+        CleanRequest(
+            worktrees_root=WORKTREES_DIR.path,
+            session_roots=(),
+            worktree_ids=ids,
+            folder_ids=(),
+            trust_store=trust,  # type: ignore[arg-type]
+        )
+    )
+
+    # Assert
+    assert _reasons(response) == {
+        f"{_BUCKET}/spoofed": "unsafe",
+        f"{_BUCKET}/standalone": "unsafe",
+    }
+    assert real_wt.is_dir()
+    assert real_admin.is_dir()
+    assert spoofed.is_dir()
+    assert standalone.is_dir()
+
+
+def test_an_unclaimed_worktree_with_a_non_ref_safe_folder_name_is_snapshotted_and_removed(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """*Prepare*: An unclaimed linked worktree whose folder name starts with a
+    dot and contains a space (invalid in a git ref name verbatim).
+    *Do*: Clean it with its main repo trusted.
+    *Assert*: Snapshotted under a sanitized ref name and removed cleanly.
+    """
+    # Prepare
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    repo = _init_repo(repo_root)
+    wt = _git_worktree_add(
+        repo, WORKTREES_DIR.path / _BUCKET, ".my feature", branch="manual/my-feature"
+    )
+    (wt / "note.txt").write_text("kept\n")
+    trust = _trust_store(repo_root)
+    item = f"{_BUCKET}/.my feature"
+
+    # Do
+    response = clean(
+        CleanRequest(
+            worktrees_root=WORKTREES_DIR.path,
+            session_roots=(),
+            worktree_ids=(item,),
+            folder_ids=(),
+            trust_store=trust,  # type: ignore[arg-type]
+        )
+    )
+
+    # Assert
+    assert response.removed == [item]
+    assert not wt.exists()
+    ref = snapshot_ref(repo, "my-feature")
+    assert repo.git.show(f"{ref}:note.txt") == "kept"
+
+
+def test_a_session_created_during_worktree_cleanup_keeps_a_queued_folder(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: An unmanaged worktree and an unknown folder; while the
+    unmanaged worktree is snapshotted, a new closed session pointing into the
+    unknown folder is written to disk.
+    *Do*: Clean both in one request.
+    *Assert*: The worktree is removed and the folder is kept as ``claimed``.
+    """
+    # Prepare
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    repo = _init_repo(repo_root)
+    bucket = WORKTREES_DIR.path / _BUCKET
+    wt = _git_worktree_add(repo, bucket, "wt-first")
+    folder = bucket / "later-folder"
+    write(folder / "f", 10)
+    sessions_root = tmp_path / "sessions"
+    real_snapshot = cleanup.PreparedWorktree.snapshot
+
+    def snapshot_and_spawn_session(
+        self: cleanup.PreparedWorktree, *, admin_dir: Path | None = None
+    ) -> str:
+        ref = real_snapshot(self, admin_dir=admin_dir)
+        session_dir = sessions_root / "unified" / "late-session"
+        session_dir.mkdir(parents=True)
+        (session_dir / "meta.json").write_text(
+            json.dumps({"environment": {"working_directory": str(folder)}})
+        )
+        return ref
+
+    monkeypatch.setattr(
+        cleanup.PreparedWorktree, "snapshot", snapshot_and_spawn_session
+    )
+    trust = _trust_store(repo_root)
+
+    # Do
+    response = clean(
+        CleanRequest(
+            worktrees_root=WORKTREES_DIR.path,
+            session_roots=(sessions_root,),
+            worktree_ids=(f"{_BUCKET}/wt-first",),
+            folder_ids=(f"{_BUCKET}/later-folder",),
+            trust_store=trust,  # type: ignore[arg-type]
+        )
+    )
+
+    # Assert
+    assert response.removed == [f"{_BUCKET}/wt-first"]
+    assert _reasons(response) == {f"{_BUCKET}/later-folder": "claimed"}
+    assert not wt.exists()
+    assert folder.is_dir()
+
+
+def test_a_claim_read_error_for_one_worktree_keeps_it_as_error_and_cleans_the_rest(
+    tree: Tree, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: Two worktree ids and an unknown folder; ``WorktreeClaim.read``
+    raises unexpectedly on the first worktree id.
+    *Do*: Clean them in one request.
+    *Assert*: The failing worktree is kept as ``error``; the unknown folder is
+    still removed.
+    """
+    # Prepare
+    tree.worktree("boom", claim=False)
+    write(tree.worktrees_root / _BUCKET / ".cache" / "lib", 10)
+    real_read = cleanup.WorktreeClaim.read
+
+    def flaky_read(self: cleanup.WorktreeClaim) -> object:
+        if self.name == "boom":
+            raise RuntimeError("disk hiccup")
+        return real_read(self)
+
+    monkeypatch.setattr(cleanup.WorktreeClaim, "read", flaky_read)
+
+    # Do
+    response = clean(
+        _request(tree, worktrees=(f"{_BUCKET}/boom",), folders=(f"{_BUCKET}/.cache",))
+    )
+
+    # Assert
+    assert _reasons(response) == {f"{_BUCKET}/boom": "error"}
+    assert response.removed == [f"{_BUCKET}/.cache"]
+
+
+def test_a_worktree_with_spoofed_commondir_is_kept_unsafe(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """*Prepare*: A linked worktree of a trusted repo whose admin ``commondir``
+    was rewritten to point to a different, untrusted repository.
+    *Do*: Clean it.
+    *Assert*: Kept as ``unsafe``; the other repository is untouched and its git
+    config never runs.
+    """
+    # Prepare
+    repo_a_root = tmp_path / "repo-a"
+    repo_b_root = tmp_path / "repo-b"
+    repo_a_root.mkdir()
+    repo_b_root.mkdir()
+    repo_a = _init_repo(repo_a_root)
+    repo_b = _init_repo(repo_b_root)
+    marker = tmp_path / "repo-b-ran"
+    repo_b.config_writer().set_value("core", "fsmonitor", f"touch {marker}").release()
+    wt = _git_worktree_add(repo_a, WORKTREES_DIR.path / _BUCKET, "spoofed-common")
+    admin = Path((wt / ".git").read_text().removeprefix("gitdir:").strip())
+    (admin / "commondir").write_text(f"{repo_b_root / '.git'}\n")
+    trust = _trust_store(repo_a_root)
+    item = f"{_BUCKET}/spoofed-common"
+
+    # Do
+    response = clean(
+        CleanRequest(
+            worktrees_root=WORKTREES_DIR.path,
+            session_roots=(),
+            worktree_ids=(item,),
+            folder_ids=(),
+            trust_store=trust,  # type: ignore[arg-type]
+        )
+    )
+
+    # Assert
+    assert _reasons(response) == {item: "unsafe"}
+    assert wt.is_dir()
+    assert not marker.exists()
+    assert not [ref for ref in repo_b.refs if ref.path.startswith("refs/vibe/reaped/")]
+
+
+def test_a_git_file_rewritten_during_freshness_walk_does_not_snapshot_another_repo(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A linked worktree of a trusted repo; while the freshness walk
+    runs, its ``.git`` file is rewritten to point at an untrusted repository.
+    *Do*: Clean it.
+    *Assert*: Kept as ``unsafe``; no git command runs in the untrusted
+    repository and no snapshot ref is written there.
+    """
+    # Prepare
+    repo_a_root = tmp_path / "repo-a"
+    repo_b_root = tmp_path / "repo-b"
+    repo_a_root.mkdir()
+    repo_b_root.mkdir()
+    repo_a = _init_repo(repo_a_root)
+    repo_b = _init_repo(repo_b_root)
+    marker = tmp_path / "repo-b-ran"
+    repo_b.config_writer().set_value("core", "fsmonitor", f"touch {marker}").release()
+    wt = _git_worktree_add(repo_a, WORKTREES_DIR.path / _BUCKET, "racing-wt")
+    real_freshness = cleanup.freshness
+
+    def rewrite_during_walk(
+        path: Path, now_s: float, **kwargs: object
+    ) -> cleanup.Freshness:
+        result = real_freshness(path, now_s, **kwargs)  # type: ignore[arg-type]
+        (path / ".git").write_text(f"gitdir: {repo_b_root / '.git'}\n")
+        return result
+
+    monkeypatch.setattr(cleanup, "freshness", rewrite_during_walk)
+    trust = _trust_store(repo_a_root)
+    item = f"{_BUCKET}/racing-wt"
+
+    # Do
+    response = clean(
+        CleanRequest(
+            worktrees_root=WORKTREES_DIR.path,
+            session_roots=(),
+            worktree_ids=(item,),
+            folder_ids=(),
+            trust_store=trust,  # type: ignore[arg-type]
+        )
+    )
+
+    # Assert
+    assert _reasons(response) == {item: "unsafe"}
+    assert wt.is_dir()
+    assert not marker.exists()
+    assert not [ref for ref in repo_b.refs if ref.path.startswith("refs/vibe/reaped/")]
+
+
+def test_a_git_pointer_with_nul_bytes_is_rejected_without_crashing(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    from vibe.app_server._storage_usage.rules import (
+        inspect_linked_worktree,
+        parse_gitdir_target,
+    )
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    repo = _init_repo(repo_root)
+    bad_git = WORKTREES_DIR.path / _BUCKET / "nul-git"
+    bad_git.mkdir(parents=True)
+    (bad_git / ".git").write_bytes(b"gitdir: /tmp/bad\x00path\n")
+
+    bad_admin = _git_worktree_add(repo, WORKTREES_DIR.path / _BUCKET, "nul-admin")
+    admin_dir = repo_root / ".git" / "worktrees" / "nul-admin"
+    (admin_dir / "gitdir").write_bytes(b"/tmp/bad\x00backlink\n")
+    (admin_dir / "commondir").write_bytes(b"..\x00/..\n")
+
+    assert parse_gitdir_target(bad_git / ".git") is None
+    assert inspect_linked_worktree(bad_git) is None
+    assert inspect_linked_worktree(bad_admin) is None
+
+    response = clean(
+        CleanRequest(
+            worktrees_root=WORKTREES_DIR.path,
+            session_roots=(),
+            worktree_ids=(f"{_BUCKET}/nul-git", f"{_BUCKET}/nul-admin"),
+            folder_ids=(),
+            trust_store=_trust_store(repo_root),  # type: ignore[arg-type]
+        )
+    )
+    assert _reasons(response) == {
+        f"{_BUCKET}/nul-git": "unsafe",
+        f"{_BUCKET}/nul-admin": "unsafe",
+    }
+
+
+def test_a_failed_admin_dir_removal_logs_a_warning(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    import shutil
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    repo = _init_repo(repo_root)
+    wt = _git_worktree_add(repo, WORKTREES_DIR.path / _BUCKET, "locked-admin")
+    admin_dir = (repo_root / ".git" / "worktrees" / "locked-admin").resolve()
+    real_rmtree = shutil.rmtree
+
+    def fail_on_admin(path: Path, *args: object, **kwargs: object) -> None:
+        if Path(path).resolve() == admin_dir:
+            raise PermissionError("busy admin dir")
+        real_rmtree(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cleanup.shutil, "rmtree", fail_on_admin)
+    item = f"{_BUCKET}/locked-admin"
+
+    with caplog.at_level(logging.WARNING, logger=cleanup.__name__):
+        response = clean(
+            CleanRequest(
+                worktrees_root=WORKTREES_DIR.path,
+                session_roots=(),
+                worktree_ids=(item,),
+                folder_ids=(),
+                trust_store=_trust_store(repo_root),  # type: ignore[arg-type]
+            )
+        )
+
+    assert response.removed == [item]
+    assert not wt.exists()
+    assert any("admin" in rec.getMessage().lower() for rec in caplog.records)
+
+
+def test_broken_managed_worktrees_are_removed_by_leftover_cleanup(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """*Prepare*: Three non-empty broken managed worktrees matching real
+    dogfooding failures: reap_requested with empty session_dirs and missing
+    .git; deleted session with dangling gitdir and unremovable mark; archived
+    session with corrupt .git file and unremovable mark.
+    *Do*: Clean all three via ``storage/leftovers/clean``.
+    *Assert*: All three are removed, their claims and unremovable marks are
+    gone, and trash is emptied.
+    """
+    import json
+    import shutil
+
+    from vibe.core.git.worktree import BrokenCheckoutError
+    from vibe.core.trusted_folders import TrustedFoldersManager
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    _init_repo(repo_root)
+    sessions_root = config_dir / "logs" / "session"
+    archived_dir = sessions_root / "unified" / "archived-sess"
+    archived_dir.mkdir(parents=True)
+    now_iso = datetime.now(UTC).isoformat()
+    (archived_dir / "meta.json").write_text(
+        json.dumps({
+            "session_id": "archived-sess",
+            "start_time": now_iso,
+            "end_time": now_iso,
+            "bumped_at": now_iso,
+            "git_commit": None,
+            "git_branch": None,
+            "username": "tester",
+            "archived_at": now_iso,
+            "environment": {"working_directory": None},
+        })
+    )
+
+    with WorktreeRepository.open(repo_root) as repository:
+        wt_reap = repository.prepare_auto(suggested_name="reap-req")
+        wt_deleted = repository.prepare_auto(suggested_name="deleted-sess")
+        wt_archived = repository.prepare_auto(suggested_name="archived-sess-wt")
+
+    m_reap = ManagedWorktree.at(wt_reap.root)
+    m_deleted = ManagedWorktree.at(wt_deleted.root)
+    m_archived = ManagedWorktree.at(wt_archived.root)
+    assert m_reap is not None and m_deleted is not None and m_archived is not None
+
+    rec_reap = m_reap.claim.read()
+    assert rec_reap is not None
+    m_reap.claim.finish_starting()
+    m_reap.claim.write(rec_reap.model_copy(update={"reap_requested": True}))
+    (wt_reap.root / ".git").unlink()
+
+    m_deleted.hold("gone", session_dir=sessions_root / "unified" / "gone")
+    m_deleted.release_holder("gone")
+    admin_deleted = Path(
+        (wt_deleted.root / ".git").read_text().strip().removeprefix("gitdir:").strip()
+    )
+    shutil.rmtree(admin_deleted)
+    m_deleted.mark_broken(BrokenCheckoutError("dangling"))
+
+    m_archived.hold("archived-sess", session_dir=archived_dir)
+    m_archived.release_holder("archived-sess")
+    (wt_archived.root / ".git").write_text("corrupt\n")
+    m_archived.mark_broken(BrokenCheckoutError("corrupt"))
+
+    items = tuple(
+        f"{m.claim.bucket}/{m.claim.name}" for m in (m_reap, m_deleted, m_archived)
+    )
+    trust_store = TrustedFoldersManager.from_decisions({
+        "trusted": [str(repo_root)],
+        "untrusted": [],
+    })
+
+    response = clean(
+        CleanRequest(
+            worktrees_root=WORKTREES_DIR.path,
+            session_roots=(sessions_root,),
+            worktree_ids=(),
+            broken_worktree_ids=items,
+            folder_ids=(),
+            trust_store=trust_store,
+        )
+    )
+
+    assert response.removed == list(items)
+    assert response.kept == []
+    for m in (m_reap, m_deleted, m_archived):
+        assert not m.root.exists()
+        assert m.claim.read() is None
+        assert m.claim.read_unremovable() is None
+    trash = WORKTREES_DIR.path / ".trash"
+    assert not trash.exists() or not any(trash.iterdir())
+
+
+def test_broken_worktree_sent_in_worktree_ids_is_not_deleted_without_snapshot(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """*Prepare*: A managed worktree whose checkout broke after scan time.
+    *Do*: Request cleanup via ``worktree_ids`` (the snapshotted path), not
+    ``broken_worktree_ids``.
+    *Assert*: Kept as ``error``; checkout and user files stay untouched.
+    """
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    _init_repo(repo_root)
+    with WorktreeRepository.open(repo_root) as repository:
+        worktree = repository.prepare_auto(suggested_name="broke-after-scan")
+    managed = ManagedWorktree.at(worktree.root)
+    assert managed is not None
+    managed.hold("gone", session_dir=tmp_path / "sessions" / "gone")
+    managed.release_holder("gone")
+    (worktree.root / "notes.txt").write_text("unsaved work\n")
+    (worktree.root / ".git").unlink()
+    item = f"{managed.claim.bucket}/{managed.claim.name}"
+
+    response = clean(
+        CleanRequest(
+            worktrees_root=WORKTREES_DIR.path,
+            session_roots=(),
+            worktree_ids=(item,),
+            folder_ids=(),
+        )
+    )
+
+    assert _reasons(response) == {item: "error"}
+    assert (worktree.root / "notes.txt").read_text() == "unsaved work\n"
+
+
+def test_a_healthy_archived_sessions_worktree_is_still_kept_claimed(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """*Prepare*: A healthy managed worktree whose claiming session is archived.
+    *Do*: Clean it via ``storage/leftovers/clean``.
+    *Assert*: Kept as claimed so background reap can snapshot and keep recovery.
+    """
+    import json
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    _init_repo(repo_root)
+    sessions_root = config_dir / "logs" / "session"
+    archived_dir = sessions_root / "unified" / "archived-healthy"
+    archived_dir.mkdir(parents=True)
+    now_iso = datetime.now(UTC).isoformat()
+    (archived_dir / "meta.json").write_text(
+        json.dumps({
+            "session_id": "archived-healthy",
+            "start_time": now_iso,
+            "end_time": now_iso,
+            "bumped_at": now_iso,
+            "git_commit": None,
+            "git_branch": None,
+            "username": "tester",
+            "archived_at": now_iso,
+            "environment": {"working_directory": None},
+        })
+    )
+    with WorktreeRepository.open(repo_root) as repository:
+        worktree = repository.prepare_auto(suggested_name="healthy-archived")
+    managed = ManagedWorktree.at(worktree.root)
+    assert managed is not None
+    managed.hold("archived-healthy", session_dir=archived_dir)
+    managed.release_holder("archived-healthy")
+    item = f"{managed.claim.bucket}/{managed.claim.name}"
+
+    response = clean(
+        CleanRequest(
+            worktrees_root=WORKTREES_DIR.path,
+            session_roots=(sessions_root,),
+            worktree_ids=(),
+            broken_worktree_ids=(item,),
+            folder_ids=(),
+        )
+    )
+
+    assert _reasons(response) == {item: "claimed"}
+    assert worktree.root.is_dir()
+
+
+def test_a_broken_worktree_of_an_active_session_is_kept_claimed(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """*Prepare*: A broken managed worktree whose claiming session is still active.
+    *Do*: Clean it via ``storage/leftovers/clean``.
+    *Assert*: Kept as claimed; untouched.
+    """
+    import json
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    _init_repo(repo_root)
+    sessions_root = config_dir / "logs" / "session"
+    active_dir = sessions_root / "unified" / "active-sess"
+    active_dir.mkdir(parents=True)
+    now_iso = datetime.now(UTC).isoformat()
+    (active_dir / "meta.json").write_text(
+        json.dumps({
+            "session_id": "active-sess",
+            "start_time": now_iso,
+            "end_time": now_iso,
+            "bumped_at": now_iso,
+            "git_commit": None,
+            "git_branch": None,
+            "username": "tester",
+            "archived_at": None,
+            "environment": {"working_directory": None},
+        })
+    )
+    with WorktreeRepository.open(repo_root) as repository:
+        worktree = repository.prepare_auto(suggested_name="active-broken")
+    managed = ManagedWorktree.at(worktree.root)
+    assert managed is not None
+    managed.hold("active-sess", session_dir=active_dir)
+    managed.release_holder("active-sess")
+    (worktree.root / ".git").unlink()
+    item = f"{managed.claim.bucket}/{managed.claim.name}"
+
+    response = clean(
+        CleanRequest(
+            worktrees_root=WORKTREES_DIR.path,
+            session_roots=(sessions_root,),
+            worktree_ids=(),
+            broken_worktree_ids=(item,),
+            folder_ids=(),
+        )
+    )
+
+    assert _reasons(response) == {item: "claimed"}
+    assert worktree.root.is_dir()
+
+
+def test_a_broken_held_worktree_is_kept_in_use(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """*Prepare*: A broken managed worktree with a live holder.
+    *Do*: Clean it via ``storage/leftovers/clean``.
+    *Assert*: Kept as in_use; untouched.
+    """
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    _init_repo(repo_root)
+    with WorktreeRepository.open(repo_root) as repository:
+        worktree = repository.prepare_auto(suggested_name="held-broken")
+    managed = ManagedWorktree.at(worktree.root)
+    assert managed is not None
+    managed.hold("live", session_dir=tmp_path / "sessions" / "gone")
+    (worktree.root / ".git").unlink()
+    item = f"{managed.claim.bucket}/{managed.claim.name}"
+
+    try:
+        response = clean(
+            CleanRequest(
+                worktrees_root=WORKTREES_DIR.path,
+                session_roots=(),
+                worktree_ids=(),
+                broken_worktree_ids=(item,),
+                folder_ids=(),
+            )
+        )
+    finally:
+        managed.release_holder("live")
+
+    assert _reasons(response) == {item: "in_use"}
+    assert worktree.root.is_dir()
+
+
+def test_a_broken_worktree_is_deleted_only_once_the_prune_lock_is_released(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A non-empty broken managed worktree; watch the prune lock and
+    trash deletion.
+    *Do*: Clean it via ``storage/leftovers/clean``.
+    *Assert*: Moving to trash happens under the prune lock; deleting from trash
+    runs only after the lock is released.
+    """
+    from vibe.core.git.worktree import repository as wt_repo
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    _init_repo(repo_root)
+    with WorktreeRepository.open(repo_root) as repository:
+        worktree = repository.prepare_auto(suggested_name="lock-order")
+    managed = ManagedWorktree.at(worktree.root)
+    assert managed is not None
+    managed.hold("gone", session_dir=tmp_path / "sessions" / "gone")
+    managed.release_holder("gone")
+    (worktree.root / ".git").unlink()
+    item = f"{managed.claim.bucket}/{managed.claim.name}"
+
+    held = False
+    real_lock = wt_repo.worktree_prune_lock
+
+    @contextmanager
+    def watched_lock() -> Iterator[None]:
+        nonlocal held
+        with real_lock():
+            held = True
+            try:
+                yield
+            finally:
+                held = False
+
+    deletes: list[bool] = []
+    real_empty = cleanup.ManagedWorktree.empty_trash
+
+    def watched_empty() -> None:
+        deletes.append(held)
+        real_empty()
+
+    monkeypatch.setattr(wt_repo, "worktree_prune_lock", watched_lock)
+    monkeypatch.setattr(cleanup.ManagedWorktree, "empty_trash", watched_empty)
+
+    response = clean(
+        CleanRequest(
+            worktrees_root=WORKTREES_DIR.path,
+            session_roots=(),
+            worktree_ids=(),
+            broken_worktree_ids=(item,),
+            folder_ids=(),
+        )
+    )
+
+    assert response.removed == [item]
+    assert deletes == [False]
+    trash = WORKTREES_DIR.path / ".trash"
+    assert not trash.exists() or not any(trash.iterdir())
+
+
+def test_an_active_session_joining_before_broken_removal_reports_claimed(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A broken managed worktree with no existing sessions when
+    ``remove_broken_worktree`` starts; an active session joins the claim
+    before ``remove_broken`` runs.
+    *Do*: Clean it via ``storage/leftovers/clean``.
+    *Assert*: Kept as ``claimed`` (not ``error``); directory untouched.
+    """
+    import json
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    _init_repo(repo_root)
+    sessions_root = config_dir / "logs" / "session"
+    active_dir = sessions_root / "unified" / "late-joiner"
+    active_dir.mkdir(parents=True)
+    now_iso = datetime.now(UTC).isoformat()
+    (active_dir / "meta.json").write_text(
+        json.dumps({
+            "session_id": "late-joiner",
+            "start_time": now_iso,
+            "end_time": now_iso,
+            "bumped_at": now_iso,
+            "git_commit": None,
+            "git_branch": None,
+            "username": "tester",
+            "archived_at": None,
+            "environment": {"working_directory": None},
+        })
+    )
+    with WorktreeRepository.open(repo_root) as repository:
+        worktree = repository.prepare_auto(suggested_name="late-join")
+    managed = ManagedWorktree.at(worktree.root)
+    assert managed is not None
+    managed.hold("gone", session_dir=sessions_root / "unified" / "gone")
+    managed.release_holder("gone")
+    (worktree.root / ".git").unlink()
+    item = f"{managed.claim.bucket}/{managed.claim.name}"
+
+    real_remove_broken = ManagedWorktree.remove_broken
+
+    def join_then_remove_broken(
+        self: ManagedWorktree, **kwargs: object
+    ) -> WorktreeRelease:
+        self.hold("late-joiner", session_dir=active_dir)
+        self.release_holder("late-joiner")
+        return real_remove_broken(self, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ManagedWorktree, "remove_broken", join_then_remove_broken)
+
+    response = clean(
+        CleanRequest(
+            worktrees_root=WORKTREES_DIR.path,
+            session_roots=(sessions_root,),
+            worktree_ids=(),
+            broken_worktree_ids=(item,),
+            folder_ids=(),
+        )
+    )
+
+    assert _reasons(response) == {item: "claimed"}
+    assert worktree.root.is_dir()
+
+
+def test_stale_broken_mark_on_recovered_worktree_falls_back_to_snapshotted_release(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """*Prepare*: A managed worktree with deleted session and a stale
+    ``unremovable.json`` mark whose checkout is now healthy again (e.g. after a
+    transient error).
+    *Do*: Clean it via ``broken_worktree_ids``.
+    *Assert*: Snapshots dirty work and removes it cleanly instead of stranding
+    it with ``error``.
+    """
+    from vibe.core.git.worktree import BrokenCheckoutError
+    from vibe.core.trusted_folders import TrustedFoldersManager
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    repo = _init_repo(repo_root)
+    with WorktreeRepository.open(repo_root) as repository:
+        worktree = repository.prepare_auto(suggested_name="recovered-stale-mark")
+    managed = ManagedWorktree.at(worktree.root)
+    assert managed is not None
+    managed.hold("gone", session_dir=tmp_path / "sessions" / "gone")
+    managed.release_holder("gone")
+    (worktree.root / "saved.txt").write_text("must be snapshotted\n")
+    managed.mark_broken(BrokenCheckoutError("transient"))
+    assert managed.marked_broken() is True
+    item = f"{managed.claim.bucket}/{managed.claim.name}"
+    trust_store = TrustedFoldersManager.from_decisions({
+        "trusted": [str(repo_root)],
+        "untrusted": [],
+    })
+
+    response = clean(
+        CleanRequest(
+            worktrees_root=WORKTREES_DIR.path,
+            session_roots=(),
+            worktree_ids=(),
+            broken_worktree_ids=(item,),
+            folder_ids=(),
+            trust_store=trust_store,
+        )
+    )
+
+    assert response.removed == [item]
+    assert response.kept == []
+    assert not worktree.root.exists()
+    refs = [ref.path for ref in repo.refs if "reaped/recovered-stale-mark" in ref.path]
+    assert refs
+    saved = repo.commit(refs[0])
+    assert saved.tree["saved.txt"].data_stream.read() == b"must be snapshotted\n"
+
+
+def test_stale_broken_mark_on_recovered_archived_worktree_clears_mark_and_keeps_claimed(
+    tmp_path: Path, config_dir: Path
+) -> None:
+    """*Prepare*: A healthy archived-session worktree with a stale
+    ``unremovable.json`` mark.
+    *Do*: Clean it via ``broken_worktree_ids``.
+    *Assert*: Kept as ``claimed`` (for background reap to snapshot) and the
+    stale ``unremovable.json`` mark is cleared.
+    """
+    import json
+
+    from vibe.core.git.worktree import BrokenCheckoutError
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    _init_repo(repo_root)
+    sessions_root = config_dir / "logs" / "session"
+    archived_dir = sessions_root / "unified" / "archived-recovered"
+    archived_dir.mkdir(parents=True)
+    now_iso = datetime.now(UTC).isoformat()
+    (archived_dir / "meta.json").write_text(
+        json.dumps({
+            "session_id": "archived-recovered",
+            "start_time": now_iso,
+            "end_time": now_iso,
+            "bumped_at": now_iso,
+            "git_commit": None,
+            "git_branch": None,
+            "username": "tester",
+            "archived_at": now_iso,
+            "environment": {"working_directory": None},
+        })
+    )
+    with WorktreeRepository.open(repo_root) as repository:
+        worktree = repository.prepare_auto(suggested_name="archived-recovered-wt")
+    managed = ManagedWorktree.at(worktree.root)
+    assert managed is not None
+    managed.hold("archived-recovered", session_dir=archived_dir)
+    managed.release_holder("archived-recovered")
+    managed.mark_broken(BrokenCheckoutError("transient"))
+    assert managed.marked_broken() is True
+    item = f"{managed.claim.bucket}/{managed.claim.name}"
+
+    response = clean(
+        CleanRequest(
+            worktrees_root=WORKTREES_DIR.path,
+            session_roots=(sessions_root,),
+            worktree_ids=(),
+            broken_worktree_ids=(item,),
+            folder_ids=(),
+        )
+    )
+
+    assert _reasons(response) == {item: "claimed"}
+    assert worktree.root.is_dir()
+    assert managed.claim.read_unremovable() is None

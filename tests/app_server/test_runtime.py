@@ -201,7 +201,6 @@ class TestRequireActiveProviderCredential:
         )
         from vibe.setup.auth._auth_mechanism import write_persisted_auth_mechanism
         from vibe.setup.auth._oidc_tenant import OidcTenantResolver
-        from vibe.utils.oidc_marker import OIDC_API_KEY
 
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
@@ -215,7 +214,7 @@ class TestRequireActiveProviderCredential:
         write_persisted_auth_mechanism(AuthMechanism.OIDC)
         monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
         monkeypatch.setattr(
-            "vibe.setup.auth._oidc_runtime.stored_oidc_credential", lambda: OIDC_API_KEY
+            "vibe.setup.auth._oidc_runtime.read_stored_oidc_tokens", lambda: object()
         )
 
         with pytest.raises(MissingAPIKeyError) as raised:
@@ -225,26 +224,50 @@ class TestRequireActiveProviderCredential:
 
         assert raised.value.env_key == "MISTRAL_API_KEY"
 
-    def test_explicit_shell_mistral_key_is_rejected_on_cli_oidc_connection(
+    @pytest.mark.parametrize("entrypoint", ["cli", "programmatic", "acp"])
+    def test_explicit_shell_mistral_key_overrides_persisted_oidc_at_session_start(
+        self, monkeypatch: pytest.MonkeyPatch, entrypoint: str
+    ) -> None:
+        from vibe.app_server._connection_protocol import ClientInfo
+        from vibe.app_server._credential_selection import ConnectionCredentialSelection
+        from vibe.setup.auth._auth_mechanism import (
+            AuthMechanism,
+            read_persisted_auth_mechanism,
+            write_persisted_auth_mechanism,
+        )
+        from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+
+        write_persisted_auth_mechanism(AuthMechanism.OIDC)
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+        monkeypatch.setenv("MISTRAL_API_KEY", "editor-secret-key")
+        selection = ConnectionCredentialSelection(
+            client=ClientInfo(name="editor", version="1", entrypoint=entrypoint),  # type: ignore[arg-type]
+            connection=None,
+            tenants=OidcTenantResolver(),
+        )
+
+        _require_active_provider_credential(build_test_vibe_config(), selection, None)
+
+        assert selection.cli_mechanism is AuthMechanism.API_KEY
+        assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
+
+    def test_explicit_shell_mistral_key_is_ignored_on_bound_cli_oidc_connection(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from vibe.core.platform_auth import ConflictingAuthMechanismError
         from vibe.setup.auth._cli_oidc_platform_credentials import (
             CliOidcPlatformCredentialProvider,
         )
         from vibe.setup.auth._oidc_tenant import OidcTenantResolver
 
         monkeypatch.setenv("MISTRAL_API_KEY", "shell-secret-key")
-        provider = CliOidcPlatformCredentialProvider(OidcTenantResolver())
+        provider = CliOidcPlatformCredentialProvider(
+            OidcTenantResolver(),
+            stored_tokens=lambda: object(),  # type: ignore[arg-type, return-value]
+        )
 
-        with pytest.raises(
-            ConflictingAuthMechanismError, match="MISTRAL_API_KEY"
-        ) as raised:
-            _require_active_provider_credential(
-                build_test_vibe_config(), lambda _env: provider, None
-            )
-
-        assert "shell-secret-key" not in str(raised.value)
+        _require_active_provider_credential(
+            build_test_vibe_config(), lambda _env: provider, None
+        )
 
     def test_dotenv_mistral_key_does_not_conflict_on_cli_oidc_connection(
         self, monkeypatch: pytest.MonkeyPatch

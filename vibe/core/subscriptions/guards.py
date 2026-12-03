@@ -17,13 +17,16 @@ __all__ = [
     "author_trust",
     "evaluate_guards",
     "is_trusted_author",
-    "wake_budget",
 ]
 
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
-# Bots have no association with the repository: only these review bots may
-# wake a session.
-TRUSTED_BOT_LOGINS = frozenset({"copilot-pull-request-reviewer"})
+# Bots have no association with the repository: only these review bots
+# (GitHub Copilot, Cursor Bugbot, Mistral's Felix) may wake a session.
+TRUSTED_BOT_LOGINS = frozenset({
+    "copilot-pull-request-reviewer",
+    "cursor",
+    "mistralai-felix",
+})
 # Wake-ups a subscription may cause before the user takes a turn again.
 MAX_CONSECUTIVE_WAKEUPS = 3
 
@@ -38,12 +41,6 @@ def author_trust(_subscription: Subscription, event: SubscriptionEvent) -> Guard
     if event.author is None or is_trusted_author(event.author):
         return "deliver"
     return "skip_untrusted"
-
-
-def wake_budget(subscription: Subscription, _event: SubscriptionEvent) -> GuardVerdict:
-    if subscription.budget_used >= MAX_CONSECUTIVE_WAKEUPS:
-        return "pause"
-    return "deliver"
 
 
 def evaluate_guards(

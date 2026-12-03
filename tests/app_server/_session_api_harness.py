@@ -237,7 +237,7 @@ class StubStreams:
     def is_observed(self, session_id: str, event_id: str) -> bool:
         return event_id in self.observed_ids.get(session_id, [])
 
-    async def add_child(self, session_id: str) -> None:
+    async def add_child(self, session_id: str, adopt: object = None) -> None:
         self.added_children.append(session_id)
 
 

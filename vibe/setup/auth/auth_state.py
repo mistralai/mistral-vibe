@@ -9,7 +9,13 @@ from pathlib import Path
 from dotenv import dotenv_values
 
 from vibe.core.config import DEFAULT_MISTRAL_API_ENV_KEY, ProviderConfig
+from vibe.core.config._defaults import (
+    DEFAULT_MISTRAL_BROWSER_AUTH_API_BASE_URL,
+    DEFAULT_MISTRAL_BROWSER_AUTH_BASE_URL,
+)
 from vibe.core.paths import GLOBAL_ENV_FILE
+from vibe.core.types import Backend
+from vibe.setup.auth.onboarding_context import resolve_browser_auth_urls
 from vibe.utils.keyring import get_api_key_from_keyring
 
 
@@ -92,17 +98,56 @@ def _capture_auth_env_snapshot(
     )
 
 
+def supports_cli_oidc_provider(provider: ProviderConfig) -> bool:
+    """Whether ``provider`` targets a first-party Mistral platform host that
+    CLI OIDC can authenticate against (never a generic backend, custom env
+    var, custom/on-prem console, or non-Mistral API base).
+    """
+    if (
+        provider.backend != Backend.MISTRAL
+        or provider.api_key_env_var != DEFAULT_MISTRAL_API_ENV_KEY
+        or provider.browser_auth_allow_origin_rewrite
+    ):
+        return False
+    if provider.browser_auth_base_url and resolve_browser_auth_urls(
+        provider.browser_auth_base_url, provider.browser_auth_api_base_url
+    ) != (
+        DEFAULT_MISTRAL_BROWSER_AUTH_BASE_URL,
+        DEFAULT_MISTRAL_BROWSER_AUTH_API_BASE_URL,
+    ):
+        return False
+    import httpx2
+
+    from vibe.core.platform_auth import is_mistral_platform_host
+
+    try:
+        return is_mistral_platform_host(provider.api_base)
+    except (ValueError, httpx2.InvalidURL):
+        return False
+
+
 def assess_auth_state(
     provider: ProviderConfig,
     *,
     env_path: Path | None = None,
     environ: Mapping[str, str] | None = None,
     process_env_had_value_before_dotenv_load: bool = False,
+    oidc_session: bool | None = None,
 ) -> AuthState:
     env_key = provider.api_key_env_var
     if not env_key:
         return _auth_state(
             AuthStateKind.AUTH_NOT_REQUIRED, can_use_active_provider=True
+        )
+
+    if oidc_session is not None:
+        # OIDC sessions live in the OS keyring and report as ``os_keyring`` so
+        # existing ACP client schemas accept the status without a protocol bump.
+        return _auth_state(
+            AuthStateKind.OS_KEYRING if oidc_session else AuthStateKind.SIGNED_OUT,
+            can_use_active_provider=oidc_session,
+            sign_out_available=oidc_session,
+            env_key=env_key,
         )
 
     auth_snapshot = _capture_auth_env_snapshot(
@@ -154,4 +199,9 @@ def assess_auth_state(
     )
 
 
-__all__ = ["AuthState", "AuthStateKind", "assess_auth_state"]
+__all__ = [
+    "AuthState",
+    "AuthStateKind",
+    "assess_auth_state",
+    "supports_cli_oidc_provider",
+]

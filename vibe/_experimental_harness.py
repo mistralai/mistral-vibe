@@ -61,10 +61,12 @@ def require_experimental_harness() -> None:
         )
 
 
-def create_experimental_harness_host() -> object:
+def create_experimental_harness_host(
+    *, http_transport_pool: object | None = None
+) -> object:
     try:
         module = import_module(_VIBE_HARNESS_MODULE)
-        factory = cast(Callable[[], object], module.create_harness_host)
+        factory = cast(Callable[..., object], module.create_harness_host)
     except (AttributeError, ImportError, ModuleNotFoundError) as exc:
         raise runtime_startup_error(f"{type(exc).__name__}: {exc}") from exc
     # Smart approve needs no Host-global registration: the Runtime tool gate
@@ -72,6 +74,8 @@ def create_experimental_harness_host() -> object:
     # session's adapter config carries (and can flip live when the mode
     # changes).
     try:
+        if http_transport_pool is not None:
+            return factory(http_transport_pool=http_transport_pool)
         return factory()
     except ExperimentalHarnessUnavailableError:
         raise

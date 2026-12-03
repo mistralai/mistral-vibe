@@ -54,6 +54,8 @@ datas += [("vibe/core/tools/builtins/*.py", "vibe/core/tools/builtins")]
 # Built-in plugins are discovered on disk next to vibe.plugins.builtins.
 datas += collect_data_files("vibe.plugins.builtins")
 datas += collect_data_files("vibe.plugins.cli")
+# Plugin hooks run these scripts from disk; collect_data_files skips .py files.
+datas += [("vibe/plugins/cli/herdr/scripts/*.py", "vibe/plugins/cli/herdr/scripts")]
 datas += _harness_datas
 
 a = Analysis(

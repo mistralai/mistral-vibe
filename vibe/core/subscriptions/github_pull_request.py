@@ -4,7 +4,7 @@ from collections.abc import Sequence
 
 from vibe.core.git.forge_sync import PullRequestSnapshot
 from vibe.core.subscriptions._playbook import ALWAYS, PLAYBOOKS, fence_untrusted
-from vibe.core.subscriptions.guards import author_trust, wake_budget
+from vibe.core.subscriptions.guards import author_trust
 from vibe.core.subscriptions.models import (
     EventAuthor,
     Guard,
@@ -32,12 +32,6 @@ EVENT_KINDS = frozenset({CHECK_FAILED, CONFLICTING, REVIEW_COMMENT})
 # review made only of thread comments has an empty body.
 _ACTIONABLE_REVIEW_STATES = frozenset({"CHANGES_REQUESTED", "COMMENTED"})
 
-_TITLES = {
-    CHECK_FAILED: "A required check failed",
-    CONFLICTING: "The pull request conflicts with its base branch",
-    REVIEW_COMMENT: "A reviewer commented",
-}
-
 
 def derive_events(current: PullRequestSnapshot) -> list[SubscriptionEvent]:
     """The problems of ``current`` that a session could fix.
@@ -58,7 +52,9 @@ def derive_events(current: PullRequestSnapshot) -> list[SubscriptionEvent]:
             SubscriptionEvent(
                 kind=CHECK_FAILED,
                 dedupe_key=f"check_failed:{head_sha}:{check.name}",
-                facts={"check": check.name, "url": check.url, "head_sha": head_sha},
+                facts={"url": check.url, "head_sha": head_sha},
+                # The workflow's author names the check: quoted as data.
+                untrusted=(check.name,),
             )
             for check in current.checks.checks
             if check.status == "fail"
@@ -142,12 +138,33 @@ def is_live(dedupe_key: str, current: PullRequestSnapshot) -> bool:
             return True
 
 
+# Facts are the provider's fields; a longer one is not a URL, login or branch.
+_MAX_FACT_CHARS = 200
+
+
 def _fact(value: str) -> str:
-    return " ".join(value.replace("`", "'").split())
+    fact = " ".join(value.replace("`", "'").split())
+    if len(fact) > _MAX_FACT_CHARS:
+        return fact[:_MAX_FACT_CHARS] + " [truncated]"
+    return fact
+
+
+def _summary(event: SubscriptionEvent) -> str:
+    facts = {key: _fact(value) for key, value in event.facts.items()}
+    match event.kind:
+        case "pull_request.check_failed":
+            return "A CI check failed"
+        case "pull_request.conflicting":
+            return f"Merge conflict with {facts.get('base_branch', 'the base branch')}"
+        case "pull_request.review_comment":
+            return f"Review comment from {facts.get('author', 'a reviewer')}"
+        case _:
+            return event.kind
 
 
 def render_notification(event: SubscriptionEvent) -> str:
-    lines = [_TITLES.get(event.kind, event.kind) + "."]
+    # Clients show the first line as the event: keep it short and specific.
+    lines = [_summary(event)]
     lines.extend(f"- {key}: {_fact(value)}" for key, value in event.facts.items())
     for text in event.untrusted:
         lines.extend([
@@ -181,5 +198,5 @@ class GitHubPullRequestSource:
 
     def guards(self, kind: str) -> Sequence[Guard]:
         if kind == REVIEW_COMMENT:
-            return (author_trust, wake_budget)
-        return (wake_budget,)
+            return (author_trust,)
+        return ()

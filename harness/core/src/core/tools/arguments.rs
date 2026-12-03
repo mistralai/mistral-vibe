@@ -42,7 +42,8 @@ impl ArgumentsRejection<'_> {
 
     /// The rejection as one line of text that quotes none of the rejected
     /// values, for arguments that a hook rather than the model wrote. A tool's
-    /// own sentence for a schema error can quote them, so it is not used.
+    /// own sentence for a schema error can quote them, so it is not used; a
+    /// rule the schema cannot state names the value it refuses.
     pub(crate) fn detail_without_values(&self, schema: &Value) -> String {
         match self {
             Self::Schema { error, .. } => schema_error_detail_without_value(schema, error),
@@ -63,6 +64,7 @@ pub(crate) fn validate_arguments<'a>(
     tool: Option<RuntimeBuiltinToolName>,
     schema: &Value,
     arguments: &'a Value,
+    agent_types: &[String],
 ) -> Result<(), ArgumentsRejection<'a>> {
     if !arguments.is_object() {
         // Only a value that is not an object builds this validator, so its error is
@@ -78,7 +80,7 @@ pub(crate) fn validate_arguments<'a>(
     })?;
     match tool {
         Some(tool) => tool
-            .check_domain(arguments)
+            .check_domain(arguments, agent_types)
             .map_err(ArgumentsRejection::Domain),
         None => Ok(()),
     }

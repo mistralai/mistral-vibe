@@ -1,6 +1,7 @@
 use serde_json::Value;
 
 use crate::core::error::CoreError;
+use crate::core::features::repeated_tool_failure::{ProgramCalls, ProgramLimit};
 use crate::core::tools::execution::external_call::Admission;
 use crate::core::tools::external::{ExternalTool, ExternalToolCall};
 use crate::core::tools::resolved::EffectiveCall;
@@ -35,6 +36,7 @@ impl ResolvedProgramOperation {
 #[derive(Clone, Copy)]
 pub(crate) struct ProgramContext<'a> {
     descriptors: &'a [TypeScriptTool],
+    agent_types: &'a [String],
     settings: &'a Settings,
     turn_id: &'a str,
     message_count: usize,
@@ -42,12 +44,15 @@ pub(crate) struct ProgramContext<'a> {
     post_hook_binding_ids: &'a dyn Fn(&ExternalToolCall) -> Vec<String>,
     effective_call: &'a dyn Fn(&ExternalToolCall, Value) -> Result<EffectiveCall, CoreError>,
     admit: &'a dyn Fn(&ExternalToolCall) -> Admission,
+    program_limit: Option<ProgramLimit<'a>>,
+    earlier_siblings: &'a [Option<ProgramCalls>],
 }
 
 impl<'a> ProgramContext<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         descriptors: &'a [TypeScriptTool],
+        agent_types: &'a [String],
         settings: &'a Settings,
         turn_id: &'a str,
         message_count: usize,
@@ -55,9 +60,12 @@ impl<'a> ProgramContext<'a> {
         post_hook_binding_ids: &'a dyn Fn(&ExternalToolCall) -> Vec<String>,
         effective_call: &'a dyn Fn(&ExternalToolCall, Value) -> Result<EffectiveCall, CoreError>,
         admit: &'a dyn Fn(&ExternalToolCall) -> Admission,
+        program_limit: Option<ProgramLimit<'a>>,
+        earlier_siblings: &'a [Option<ProgramCalls>],
     ) -> Self {
         Self {
             descriptors,
+            agent_types,
             settings,
             turn_id,
             message_count,
@@ -65,11 +73,26 @@ impl<'a> ProgramContext<'a> {
             post_hook_binding_ids,
             effective_call,
             admit,
+            program_limit,
+            earlier_siblings,
         }
+    }
+
+    pub(crate) fn counts_repeated_failures(self) -> bool {
+        self.program_limit.is_some()
+    }
+
+    pub(crate) fn repeated_failure_limit_reached(self, calls: Option<&ProgramCalls>) -> bool {
+        self.program_limit
+            .is_some_and(|limit| limit.reached(calls, self.earlier_siblings))
     }
 
     pub(crate) fn descriptors(self) -> &'a [TypeScriptTool] {
         self.descriptors
+    }
+
+    pub(crate) fn agent_types(self) -> &'a [String] {
+        self.agent_types
     }
 
     pub(crate) fn settings(self) -> &'a Settings {

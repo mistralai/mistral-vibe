@@ -40,9 +40,12 @@ def mistral_sse_payload(
     tool_calls: list[dict[str, Any]] | None,
     *,
     finish_reason: str | None = None,
+    completion_tokens: int = 50,
 ) -> bytes:
     """One streamed chat completion, the way the Mistral API sends it."""
-    response = mistral_completion(content, tool_calls=tool_calls)
+    response = mistral_completion(
+        content, tool_calls=tool_calls, completion_tokens=completion_tokens
+    )
     response["model"] = "mistral-vibe-cli-latest"
     response["object"] = "chat.completion.chunk"
     choice = response["choices"][0]

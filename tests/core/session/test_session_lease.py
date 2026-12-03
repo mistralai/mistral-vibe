@@ -27,10 +27,39 @@ sys.stdin.read()
 """
 
 
+# Locks byte 0 of each empty file without writing it, until stdin closes.
+_EMPTY_HOLDER = """
+import os
+import sys
+files = [open(path, "r+b") for path in sys.argv[1:]]
+for file in files:
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+print("held", flush=True)
+sys.stdin.read()
+"""
+
+
 @contextmanager
 def _held_elsewhere(root: Path, *session_ids: str) -> Iterator[None]:
+    with _holding(_HOLDER, str(root), *session_ids):
+        yield
+
+
+@contextmanager
+def _empty_held_elsewhere(*paths: Path) -> Iterator[None]:
+    with _holding(_EMPTY_HOLDER, *map(str, paths)):
+        yield
+
+
+@contextmanager
+def _holding(script: str, *arguments: str) -> Iterator[None]:
     process = subprocess.Popen(
-        [sys.executable, "-c", _HOLDER, str(root), *session_ids],
+        [sys.executable, "-c", script, *arguments],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
@@ -45,8 +74,38 @@ def _held_elsewhere(root: Path, *session_ids: str) -> Iterator[None]:
         process.wait(timeout=30)
 
 
-def _snapshot(directory: Path) -> dict[str, int]:
-    return {entry.name: entry.stat().st_mtime_ns for entry in os.scandir(directory)}
+_PINNED_NS = 1_000_000 * 1_000_000_000
+
+
+def _pin_and_snapshot(directory: Path) -> dict[str, tuple[int, int]]:
+    """Set every file's mtime, then the folder's, to one fixed past time, then
+    read them back.
+
+    Pinned, a later write moves the mtime even when it falls in the clock tick
+    the file was made in (15.6 ms on Windows).
+    """
+    for name in os.listdir(directory):
+        os.utime(directory / name, ns=(_PINNED_NS, _PINNED_NS))
+    os.utime(directory, ns=(_PINNED_NS, _PINNED_NS))
+    return _snapshot(directory)
+
+
+def _snapshot(directory: Path) -> dict[str, tuple[int, int]]:
+    """Each file's mtime and size, read with ``os.stat``, never from the
+    listing, and the folder's own under ``"."``.
+
+    On Windows ``DirEntry.stat()`` returns the folder's copy of the times,
+    which lags while another process keeps a file it wrote open (the held
+    lease) and catches up when anything opens the file, as the probe does:
+    read from the listing, a mtime can move with no write. The folder's mtime
+    moves when a file is made or removed in it, so it shows one made and
+    removed again during the read, which the names alone cannot.
+    """
+    snapshot: dict[str, tuple[int, int]] = {}
+    for name in [*os.listdir(directory), "."]:
+        status = os.stat(directory / name)
+        snapshot[name] = (status.st_mtime_ns, status.st_size)
+    return snapshot
 
 
 def test_a_lease_held_by_the_runtime_in_another_process_is_seen(tmp_path: Path) -> None:
@@ -78,7 +137,7 @@ def test_only_held_leases_count_and_nothing_on_disk_changes(tmp_path: Path) -> N
         (active / "leftover.lock").write_bytes(b"\0")
         (active / "orphan.lock.json").write_text("{}")
         (active / "..bad name.lock").write_bytes(b"\0")
-        before = _snapshot(active)
+        before = _pin_and_snapshot(active)
 
         # Do
         held = held_session_ids(tmp_path)
@@ -87,6 +146,115 @@ def test_only_held_leases_count_and_nothing_on_disk_changes(tmp_path: Path) -> N
     # Assert
     assert held == frozenset({HELD})
     assert after == before
+
+
+def test_sessions_read_by_name_leave_every_file_and_the_folder_alone(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A held lease, an unheld leftover, a lease file whose name is
+    no session id, and the registry.
+    *Do*: Read the held session ids by name: those three, one with no lease
+    file, and a name that is no session id.
+    *Assert*: Only the held one; no file is created, removed or touched, and
+    neither is the folder.
+    """
+    # Prepare
+    active = tmp_path / "active"
+    with _held_elsewhere(tmp_path, HELD):
+        (active / "leftover.lock").write_bytes(b"\0")
+        (active / "..bad name.lock").write_bytes(b"\0")
+        before = _pin_and_snapshot(active)
+
+        # Do
+        held = held_session_ids(
+            tmp_path, only=[HELD, "leftover", "..bad name", "missing", "../escape"]
+        )
+        after = _snapshot(active)
+
+    # Assert
+    assert after == before
+    assert held == frozenset({HELD})
+
+
+def test_an_empty_lease_and_an_empty_registry_are_read_without_writing(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: An empty unheld lease and an empty registry, as a lease
+    owner that stopped between making the file and locking it leaves them.
+    *Do*: Read every held session id, then that one by name.
+    *Assert*: Not held, and both files stay empty and untouched: on Windows
+    the lock is taken without writing the byte it covers.
+    """
+    # Prepare
+    active = tmp_path / "active"
+    active.mkdir()
+    (active / ".registry").write_bytes(b"")
+    (active / "empty.lock").write_bytes(b"")
+    before = _pin_and_snapshot(active)
+
+    # Do
+    every = held_session_ids(tmp_path)
+    only = held_session_ids(tmp_path, only={"empty"})
+    after = _snapshot(active)
+
+    # Assert
+    assert after == before
+    assert after[".registry"][1] == after["empty.lock"][1] == 0
+    assert every == frozenset()
+    assert only == frozenset()
+
+
+def test_an_empty_lease_locked_elsewhere_is_held(tmp_path: Path) -> None:
+    """*Prepare*: An empty lease whose first byte another process locks
+    without writing it, and the registry.
+    *Do*: Read every held session id, then that one by name.
+    *Assert*: Held both times, and nothing on disk changes: a lock past the
+    end of an empty file still keeps the reader out.
+    """
+    # Prepare
+    active = tmp_path / "active"
+    active.mkdir()
+    (active / ".registry").write_bytes(b"\0")
+    lease = active / "empty.lock"
+    lease.write_bytes(b"")
+    with _empty_held_elsewhere(lease):
+        before = _pin_and_snapshot(active)
+
+        # Do
+        every = held_session_ids(tmp_path)
+        only = held_session_ids(tmp_path, only={"empty"})
+        after = _snapshot(active)
+
+    # Assert
+    assert after == before
+    assert every == frozenset({"empty"})
+    assert only == frozenset({"empty"})
+
+
+def test_a_lease_folder_without_a_registry_is_read_without_making_one(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A lease folder with an unheld lease and no registry.
+    *Do*: Read every held session id, then that one and a missing one by name.
+    *Assert*: The lease counts as held, as without its lock no read can tell a
+    lease being taken from a free one; no registry is made and nothing on
+    disk changes.
+    """
+    # Prepare
+    active = tmp_path / "active"
+    active.mkdir()
+    (active / "leftover.lock").write_bytes(b"\0")
+    before = _pin_and_snapshot(active)
+
+    # Do
+    every = held_session_ids(tmp_path)
+    only = held_session_ids(tmp_path, only={"leftover", "missing"})
+    after = _snapshot(active)
+
+    # Assert
+    assert after == before
+    assert every == frozenset({"leftover"})
+    assert only == frozenset({"leftover"})
 
 
 def test_a_lease_path_that_cannot_be_opened_counts_as_held(tmp_path: Path) -> None:
@@ -127,25 +295,19 @@ def test_without_a_lease_folder_nothing_is_held_and_nothing_is_made(
 
 
 def test_a_registry_that_cannot_be_opened_counts_every_lease_held(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     """*Prepare*: Two unheld leases and a bad name, and a registry that
-    cannot be opened.
+    cannot be opened (a folder in its place).
     *Do*: Read the held session ids.
     *Assert*: Every lease with a session id name, as held.
     """
     # Prepare
     active = tmp_path / "active"
     active.mkdir()
+    (active / ".registry").mkdir()
     for name in ("a.lock", "b.lock", "..bad.lock"):
         (active / name).write_bytes(b"\0")
-
-    @contextmanager
-    def broken(_directory: Path) -> Iterator[None]:
-        raise PermissionError("registry")
-        yield
-
-    monkeypatch.setattr(session_lease, "lease_directory_lock", broken)
 
     # Do
     held = held_session_ids(tmp_path)
@@ -166,6 +328,7 @@ def test_one_listing_and_one_probe_per_lease_or_per_named_session(
     # Prepare
     active = tmp_path / "active"
     active.mkdir()
+    (active / ".registry").write_bytes(b"\0")
     for index in range(10):
         (active / f"s{index}.lock").write_bytes(b"\0")
     listings: list[str] = []

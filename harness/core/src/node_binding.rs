@@ -115,6 +115,17 @@ impl NodeHarnessSession {
         }))
     }
 
+    /// Returns active-turn user and context messages in commit order as JSON
+    /// (excludes notifications; returns `[]` when idle).
+    #[napi_derive::napi]
+    pub fn pending_model_input(&self) -> napi::Result<AsyncTask<SessionOperationTask>> {
+        Ok(AsyncTask::new(SessionOperationTask {
+            engine: Arc::clone(&self.engine),
+            handle: self.required_handle()?,
+            operation: SessionOperation::PendingModelInput,
+        }))
+    }
+
     #[napi_derive::napi]
     pub fn export_conversation(
         &self,
@@ -230,6 +241,7 @@ enum SessionOperation {
     Apply(String),
     Inspect,
     Checkpoint,
+    PendingModelInput,
     ExportConversation(String),
 }
 
@@ -258,6 +270,13 @@ impl Task for SessionOperationTask {
             SessionOperation::Checkpoint => {
                 let checkpoint = self.engine.checkpoint(self.handle).map_err(node_error)?;
                 serde_json::to_string(&checkpoint).map_err(|error| node_error(error.to_string()))
+            }
+            SessionOperation::PendingModelInput => {
+                let messages = self
+                    .engine
+                    .pending_model_input(self.handle)
+                    .map_err(node_error)?;
+                serde_json::to_string(&messages).map_err(|error| node_error(error.to_string()))
             }
             SessionOperation::ExportConversation(context) => {
                 let conversation = self

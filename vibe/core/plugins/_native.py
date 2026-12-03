@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 import hashlib
 import json
@@ -10,7 +10,7 @@ from pathlib import Path, PurePosixPath
 import re
 import tomllib
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Literal, Protocol, cast
 
 from pydantic import (
     BaseModel,
@@ -748,6 +748,43 @@ class InstalledPlugin:
     status: InstalledPluginStatus = "loaded"
 
 
+class PluginAssetCache(Protocol):
+    def digest_tree(
+        self, root: Path, *, ignored_names: frozenset[str] = frozenset()
+    ) -> str: ...
+
+    def intern_prompt(self, text: str) -> str: ...
+
+    def get_native_plugin_base[T](
+        self,
+        root: Path,
+        scope: SkillScope,
+        ignored_names: frozenset[str],
+        loader: Callable[[], T],
+        *,
+        should_cache: Callable[[T], bool] | None = None,
+    ) -> T: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _NativePluginBase:
+    manifest: _PluginManifest | None
+    extension: _VibePluginExtension | None
+    manifest_path: Path
+    manifest_digest: str
+    content_digest: str
+    namespace: str
+    skills: Mapping[str, SkillInfo]
+    issues: tuple[PluginConfigIssue, ...]
+    had_io_error: bool = False
+
+
+def _component_prefix(name: str, namespace: str) -> str:
+    if _SKILL_QUALIFIER_PATTERN.fullmatch(name):
+        return name
+    return namespace
+
+
 class PluginResolver:
     def __init__(  # noqa: PLR0913 - keyword-only, one per root or switch
         self,
@@ -765,6 +802,7 @@ class PluginResolver:
         install_keys: Mapping[Path, str] | None = None,
         config_orchestrator: ConfigOrchestrator[VibeConfigSchema] | None = None,
         apply_switches: bool = True,
+        asset_cache: PluginAssetCache | None = None,
     ) -> None:
         """``apply_switches=False`` keeps every plugin on: a pinned set was already
         filtered when it was pinned, and the lock is what the session runs.
@@ -807,8 +845,10 @@ class PluginResolver:
         }
         self._config_orchestrator = config_orchestrator
         self._apply_switches = apply_switches
+        self._asset_cache = asset_cache
         self._issues: list[PluginConfigIssue] = []
         self._unsupported_components: list[PluginUnsupportedComponent] = []
+        self._had_io_error = False
 
     @property
     def _builtin_plugin_dirs(self) -> list[Path]:
@@ -845,22 +885,29 @@ class PluginResolver:
         install_keys: Mapping[Path, str] | None = None,
         config_orchestrator: ConfigOrchestrator[VibeConfigSchema] | None = None,
         credentials: PlatformCredentialFactory | None = None,
+        asset_cache: PluginAssetCache | None = None,
     ) -> PluginResolver:
         """``credentials`` is the connection's: library plugins load only for
         the account they were synced for (``vibe.core.plugins.remote``).
         """
         config = config_orchestrator.config if config_orchestrator is not None else None
+        digest_fn = (
+            (lambda path, ignored: asset_cache.digest_tree(path, ignored_names=ignored))
+            if asset_cache is not None
+            else None
+        )
         return cls(
             project_roots=harness_files.project_plugins_dirs,
             user_roots=harness_files.user_plugins_dirs,
             builtin_roots=builtin_roots,
-            remote_dirs=remote_plugin_dirs(config, credentials),
+            remote_dirs=remote_plugin_dirs(config, credentials, digest_tree=digest_fn),
             remote_names=remote_plugin_names(config, credentials),
             data_root_base=data_root_base,
             staging_root_base=staging_root_base,
             remote_data_root=remote_data_root,
             install_keys=install_keys,
             config_orchestrator=config_orchestrator,
+            asset_cache=asset_cache,
         )
 
     def resolve(self) -> ResolvedPluginSet:
@@ -1119,9 +1166,20 @@ class PluginResolver:
         )
         return None
 
-    def _load_native_plugin(
+    def _digest_tree(self, root: Path, *, ignored_names: frozenset[str]) -> str:
+        if self._asset_cache is not None:
+            return self._asset_cache.digest_tree(root, ignored_names=ignored_names)
+        return digest_plugin_tree(root, ignored_names=ignored_names)
+
+    def _intern_prompt(self, text: str) -> str:
+        if self._asset_cache is not None:
+            return self._asset_cache.intern_prompt(text)
+        return text
+
+    def _compute_native_plugin_base(
         self, root: Path, scope: SkillScope
-    ) -> InstalledPlugin | None:
+    ) -> _NativePluginBase:
+        issues: list[PluginConfigIssue] = []
         manifest_path = root / "plugin.json"
         try:
             resolved_manifest = manifest_path.resolve(strict=True)
@@ -1134,14 +1192,23 @@ class PluginResolver:
                 )
             manifest, unknown_fields = self._parse_manifest(resolved_manifest)
         except (OSError, ValueError, ValidationError, json.JSONDecodeError) as error:
-            self._issues.append(
+            issues.append(
                 PluginConfigIssue(
                     file=manifest_path, message=f"Failed to load: {error}"
                 )
             )
-            return None
+            return _NativePluginBase(
+                manifest=None,
+                extension=None,
+                manifest_path=manifest_path,
+                manifest_digest="",
+                content_digest="",
+                namespace="",
+                skills=MappingProxyType({}),
+                issues=tuple(issues),
+            )
 
-        self._issues.extend(
+        issues.extend(
             _unknown_field_issue(
                 resolved_manifest,
                 PluginDiagnosticCode.MANIFEST_UNKNOWN_FIELD,
@@ -1150,35 +1217,109 @@ class PluginResolver:
             )
             for field in unknown_fields
         )
-        extension = self._parse_vibe_extension(manifest, resolved_manifest)
+        saved_issues = self._issues
+        saved_io_error = self._had_io_error
+        self._issues = issues
+        self._had_io_error = False
         try:
-            manifest_digest = canonical_json_digest(manifest)
-            content_digest = digest_plugin_tree(
+            extension = self._parse_vibe_extension(manifest, resolved_manifest)
+            try:
+                manifest_digest = canonical_json_digest(manifest)
+                content_digest = self._digest_tree(
+                    root,
+                    ignored_names=plugin_runtime_state_names(
+                        DetectedPluginFormat.AGENT_PLUGINS_1_0
+                    ),
+                )
+            except OSError as error:
+                issues.append(
+                    PluginConfigIssue(
+                        file=root, message=f"Failed to digest plugin contents: {error}"
+                    )
+                )
+                return _NativePluginBase(
+                    manifest=None,
+                    extension=None,
+                    manifest_path=resolved_manifest,
+                    manifest_digest="",
+                    content_digest="",
+                    namespace="",
+                    skills=MappingProxyType({}),
+                    issues=tuple(issues),
+                    had_io_error=True,
+                )
+            namespace = (
+                extension.tool_namespace
+                if extension is not None and extension.tool_namespace is not None
+                else _typescript_identifier(manifest.name)
+            )
+            if namespace in _reserved_namespaces(scope):
+                issues.append(
+                    PluginConfigIssue(
+                        file=manifest_path,
+                        message=f"Plugin namespace {namespace!r} is reserved",
+                    )
+                )
+                return _NativePluginBase(
+                    manifest=None,
+                    extension=None,
+                    manifest_path=resolved_manifest,
+                    manifest_digest="",
+                    content_digest="",
+                    namespace="",
+                    skills=MappingProxyType({}),
+                    issues=tuple(issues),
+                )
+            skills = self._load_skills_from_roots_for(
+                root=root,
+                scope=scope,
+                source_format=DetectedPluginFormat.AGENT_PLUGINS_1_0,
+                component_prefix=_component_prefix(manifest.name, namespace),
+                skill_roots=(root / "skills",),
+            )
+            had_io_error = self._had_io_error
+        finally:
+            self._issues = saved_issues
+            self._had_io_error = saved_io_error
+        return _NativePluginBase(
+            manifest=manifest,
+            extension=extension,
+            manifest_path=resolved_manifest,
+            manifest_digest=manifest_digest,
+            content_digest=content_digest,
+            namespace=namespace,
+            skills=MappingProxyType(skills),
+            issues=tuple(issues),
+            had_io_error=had_io_error,
+        )
+
+    def _load_native_plugin(
+        self, root: Path, scope: SkillScope
+    ) -> InstalledPlugin | None:
+        if self._asset_cache is not None:
+            ignored = plugin_runtime_state_names(DetectedPluginFormat.AGENT_PLUGINS_1_0)
+            base = self._asset_cache.get_native_plugin_base(
                 root,
-                ignored_names=plugin_runtime_state_names(
-                    DetectedPluginFormat.AGENT_PLUGINS_1_0
+                scope,
+                ignored,
+                lambda: self._compute_native_plugin_base(root, scope),
+                should_cache=lambda loaded: (
+                    loaded.manifest is not None and not loaded.had_io_error
                 ),
             )
-        except OSError as error:
-            self._issues.append(
-                PluginConfigIssue(
-                    file=root, message=f"Failed to digest plugin contents: {error}"
-                )
-            )
+        else:
+            base = self._compute_native_plugin_base(root, scope)
+
+        self._issues.extend(base.issues)
+        if base.manifest is None:
             return None
-        namespace = (
-            extension.tool_namespace
-            if extension is not None and extension.tool_namespace is not None
-            else _typescript_identifier(manifest.name)
-        )
-        if namespace in _reserved_namespaces(scope):
-            self._issues.append(
-                PluginConfigIssue(
-                    file=manifest_path,
-                    message=f"Plugin namespace {namespace!r} is reserved",
-                )
-            )
-            return None
+        manifest = base.manifest
+        extension = base.extension
+        resolved_manifest = base.manifest_path
+        manifest_digest = base.manifest_digest
+        content_digest = base.content_digest
+        namespace = base.namespace
+
         descriptor = PluginDescriptor(
             name=manifest.name,
             version=manifest.version,
@@ -1214,14 +1355,13 @@ class PluginResolver:
             starter_prompt=_starter_prompt(extension),
             has_volumes=extension is not None and bool(extension.volumes),
         )
-        skills = self._load_skills(descriptor)
         mcp_servers = self._load_mcp_servers(descriptor)
         runtime_hooks = self._load_runtime_hooks(descriptor, extension)
         knowledge = self._load_knowledge(descriptor, extension)
         agents = self._load_agents(descriptor, extension)
         return InstalledPlugin(
             descriptor=descriptor,
-            skills=MappingProxyType(skills),
+            skills=base.skills,
             mcp_servers=mcp_servers,
             runtime_hooks=runtime_hooks,
             knowledge=knowledge,
@@ -1251,7 +1391,7 @@ class PluginResolver:
             return None
         try:
             manifest_text = read_safe(package.manifest_path, raise_on_error=True).text
-            content_digest = digest_plugin_tree(
+            content_digest = self._digest_tree(
                 root, ignored_names=plugin_runtime_state_names(package.source_format)
             )
         except OSError as error:
@@ -2206,25 +2346,44 @@ class PluginResolver:
     def _load_skills_from_roots(
         self, plugin: PluginDescriptor, skill_roots: Sequence[Path]
     ) -> dict[str, SkillInfo]:
+        return self._load_skills_from_roots_for(
+            root=plugin.root,
+            scope=plugin.scope,
+            source_format=plugin.source_format,
+            component_prefix=plugin.component_prefix,
+            skill_roots=skill_roots,
+        )
+
+    def _load_skills_from_roots_for(
+        self,
+        *,
+        root: Path,
+        scope: SkillScope,
+        source_format: DetectedPluginFormat,
+        component_prefix: str,
+        skill_roots: Sequence[Path],
+    ) -> dict[str, SkillInfo]:
         skills: dict[str, SkillInfo] = {}
         for skills_dir in skill_roots:
             if not skills_dir.exists() and not skills_dir.is_symlink():
                 continue
             try:
                 resolved_skills = skills_dir.resolve(strict=True)
-                if not resolved_skills.is_relative_to(plugin.root):
+                if not resolved_skills.is_relative_to(root):
                     raise ValueError("skills must resolve inside the plugin root")
                 if not resolved_skills.is_dir():
                     raise ValueError("skills must resolve to a directory")
                 children = sorted(resolved_skills.iterdir(), key=lambda path: path.name)
             except (OSError, ValueError) as error:
+                if isinstance(error, OSError):
+                    self._had_io_error = True
                 self._issues.append(
                     PluginConfigIssue(
                         file=skills_dir,
                         message=f"Failed to load skills: {error}",
                         code="plugin.path.outside_root",
                         fatal=False,
-                        source_format=plugin.source_format,
+                        source_format=source_format,
                         component="skill",
                     )
                 )
@@ -2236,11 +2395,16 @@ class PluginResolver:
                 skill_path = skill_dir / "SKILL.md"
                 try:
                     resolved_skill = skill_path.resolve(strict=True)
-                    if not resolved_skill.is_relative_to(plugin.root):
+                    if not resolved_skill.is_relative_to(root):
                         raise ValueError("SKILL.md must resolve inside the plugin root")
                     if not resolved_skill.is_file():
                         continue
-                    skill = self._parse_skill(resolved_skill, plugin)
+                    skill = self._parse_skill_for(
+                        resolved_skill,
+                        root=root,
+                        scope=scope,
+                        source_format=source_format,
+                    )
                     expected_name = skill_dir.name
                     source_name = skill.name
                     if source_name != expected_name:
@@ -2249,6 +2413,16 @@ class PluginResolver:
                             f"{expected_name!r}"
                         )
                 except (OSError, ValueError, ValidationError, SkillParseError) as error:
+                    is_missing_skill_file = (
+                        isinstance(error, FileNotFoundError)
+                        and not skill_path.exists()
+                        and not skill_path.is_symlink()
+                    )
+                    if not is_missing_skill_file and (
+                        isinstance(error, OSError)
+                        or isinstance(error.__cause__, OSError)
+                    ):
+                        self._had_io_error = True
                     if skill_path.exists() or skill_path.is_symlink():
                         self._issues.append(
                             PluginConfigIssue(
@@ -2256,12 +2430,12 @@ class PluginResolver:
                                 message=f"Failed to load: {error}",
                                 code="plugin.skill.invalid",
                                 fatal=False,
-                                source_format=plugin.source_format,
+                                source_format=source_format,
                                 component="skill",
                             )
                         )
                     continue
-                alias = f"{plugin.component_prefix}:{source_name}"
+                alias = f"{component_prefix}:{source_name}"
                 if alias in skills:
                     self._issues.append(
                         PluginConfigIssue(
@@ -2269,7 +2443,7 @@ class PluginResolver:
                             message=f"Duplicate plugin skill alias {alias!r}",
                             code="plugin.skill.collision",
                             fatal=False,
-                            source_format=plugin.source_format,
+                            source_format=source_format,
                             component="skill",
                         )
                     )
@@ -2280,6 +2454,21 @@ class PluginResolver:
         return skills
 
     def _parse_skill(self, path: Path, plugin: PluginDescriptor) -> SkillInfo:
+        return self._parse_skill_for(
+            path,
+            root=plugin.root,
+            scope=plugin.scope,
+            source_format=plugin.source_format,
+        )
+
+    def _parse_skill_for(
+        self,
+        path: Path,
+        *,
+        root: Path,
+        scope: SkillScope,
+        source_format: DetectedPluginFormat,
+    ) -> SkillInfo:
         try:
             content = read_safe(path, raise_on_error=True).text
         except OSError as error:
@@ -2287,8 +2476,10 @@ class PluginResolver:
         frontmatter, body = parse_skill_markdown(content)
         metadata = SkillMetadata.model_validate(frontmatter)
         try:
-            openai_metadata = load_openai_skill_metadata(path, root=plugin.root)
+            openai_metadata = load_openai_skill_metadata(path, root=root)
         except SkillParseError as error:
+            if isinstance(error.__cause__, OSError):
+                self._had_io_error = True
             self._issues.append(
                 PluginConfigIssue(
                     file=openai_skill_metadata_path(path),
@@ -2298,7 +2489,7 @@ class PluginResolver:
                     ),
                     code="plugin.skill.openai_metadata_invalid",
                     fatal=False,
-                    source_format=plugin.source_format,
+                    source_format=source_format,
                     component="skill",
                 )
             )
@@ -2310,8 +2501,8 @@ class PluginResolver:
         return SkillInfo.from_metadata(
             metadata,
             path,
-            body.strip(),
-            scope=plugin.scope,
+            self._intern_prompt(body.strip()),
+            scope=scope,
             model_invocable=model_invocable,
         )
 

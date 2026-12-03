@@ -19,6 +19,7 @@ pub enum Kind {
     Voice,
     Branch,
     ProxySetup,
+    ProviderKey,
     Theme,
     Model,
     LogLevel,
@@ -70,7 +71,7 @@ pub(crate) fn draw(
         crate::selection::clear_region(app, RegionId::BottomApp);
     }
     selection::draw_transcript(app, f, transcript);
-    super::draw_loading_area(app, f, loading);
+    super::draw_loading_area(app, f, loading, area.height);
     selection::loading_region(app, f, loading);
     mouse::register_region(app, box_area, kind.target());
     let content = content(box_area);
@@ -101,7 +102,7 @@ pub(crate) fn content(area: Rect) -> Rect {
 
 /// Rows a box can take on `area`: all but the loading row, the goal row, the footer and a few transcript rows.
 pub(crate) fn room(app: &App, area: Rect) -> u16 {
-    let used = super::loading_height(app, area.width)
+    let used = super::loading_height(app, area.width, area.height)
         + goal_row::height(app)
         + super::reverse_search::height(app, area.width);
     area.height
@@ -112,7 +113,7 @@ pub(crate) fn room(app: &App, area: Rect) -> u16 {
 fn chunks(app: &App, area: Rect, box_height: u16) -> [Rect; 5] {
     Layout::vertical([
         Constraint::Min(1),
-        Constraint::Length(super::loading_height(app, area.width)),
+        Constraint::Length(super::loading_height(app, area.width, area.height)),
         Constraint::Length(goal_row::height(app)),
         Constraint::Length(box_height),
         Constraint::Length(super::reverse_search::height(app, area.width)),

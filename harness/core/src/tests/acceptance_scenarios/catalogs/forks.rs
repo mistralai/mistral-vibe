@@ -28,8 +28,8 @@ fn a_seeded_child_sends_its_notes_before_the_parent_conversation() {
         "replace",
         &[
             model_system(),
-            connectors_message(true),
             skills_message(&["review"]),
+            connectors_message(true),
             note("product.user", "lang: fr"),
             model_user_text("hello"),
             model_assistant_text("hi"),
@@ -103,8 +103,8 @@ fn a_fork_of_fewer_turns_leaves_out_instructions_placed_before_the_history() {
         "replace",
         &[
             model_system(),
-            connectors_message(true),
             skills_message(&["deploy"]),
+            connectors_message(true),
             model_user_text("again"),
             model_assistant_text("ok"),
             model_user_text("report"),
@@ -138,8 +138,8 @@ fn a_forked_child_receives_only_its_own_catalogs() {
         "replace",
         &[
             model_system(),
-            connectors_message(true),
             skills_message(&["review"]),
+            connectors_message(true),
             note("product.user", "lang: fr"),
             model_user_text("hello"),
             model_assistant_text("hi"),

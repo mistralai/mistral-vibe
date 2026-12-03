@@ -497,7 +497,10 @@ fn run_typescript_with_permits(
         if memory_limit_reached {
             return Ok(memory_limit_result(evaluation.tool_state));
         }
-        let result = result?;
+        // The process safety deadline is the only error `execute` returns.
+        let Ok(result) = result else {
+            return Ok(deadline_result(evaluation.tool_state, timeout));
+        };
         let TypeScriptRunResult::PartialEvaluation {
             mut partial_evaluation,
             logs,
@@ -505,8 +508,11 @@ fn run_typescript_with_permits(
         else {
             return Ok(result);
         };
-        let validation =
-            reject_invalid_pending_tools(&mut partial_evaluation.tool_state, request.tools);
+        let validation = reject_invalid_pending_tools(
+            &mut partial_evaluation.tool_state,
+            request.tools,
+            request.agent_types,
+        );
         if !validation.rejected_any || validation.has_valid_pending {
             return Ok(TypeScriptRunResult::PartialEvaluation {
                 partial_evaluation,
@@ -530,6 +536,7 @@ struct PendingValidation {
 fn reject_invalid_pending_tools(
     tool_state: &mut [ToolState],
     tools: &[TypeScriptTool],
+    agent_types: &[String],
 ) -> PendingValidation {
     let mut result = PendingValidation::default();
     for state in tool_state {
@@ -540,7 +547,7 @@ fn reject_invalid_pending_tools(
             result.has_valid_pending = true;
             continue;
         };
-        let Some(error) = validate_tool_arguments(tool, &function.arguments) else {
+        let Some(error) = validate_tool_arguments(tool, &function.arguments, agent_types) else {
             result.has_valid_pending = true;
             continue;
         };
@@ -559,7 +566,11 @@ fn reject_invalid_pending_tools(
 /// A program's tool call goes through the same argument check as a direct call
 /// (`validate_arguments`), worded for the program. A schema that does not
 /// compile leaves the call to the tool, as before.
-fn validate_tool_arguments(tool: &TypeScriptTool, arguments: &Value) -> Option<Value> {
+fn validate_tool_arguments(
+    tool: &TypeScriptTool,
+    arguments: &Value,
+    agent_types: &[String],
+) -> Option<Value> {
     let invalid = |summary: String| {
         // Recorded like any other tool failure: `name` holds the error code.
         json!({
@@ -570,8 +581,13 @@ fn validate_tool_arguments(tool: &TypeScriptTool, arguments: &Value) -> Option<V
             ),
         })
     };
-    let rejection =
-        validate_arguments(tool.runtime_builtin, &tool.input_schema, arguments).err()?;
+    let rejection = validate_arguments(
+        tool.runtime_builtin,
+        &tool.input_schema,
+        arguments,
+        agent_types,
+    )
+    .err()?;
     let summary = rejection.detail(&tool.input_schema);
     match rejection {
         ArgumentsRejection::InvalidSchema(_) => None,
@@ -1096,6 +1112,27 @@ fn memory_limit_result(tool_state: Vec<ToolState>) -> TypeScriptRunResult {
                     "memoryLimitMiB": memory_limit_mib,
                     "operationCount": operation_count,
                 },
+            }),
+        },
+    }
+}
+
+/// The program ran past its execution limit. Like the memory limit, it
+/// ends with a result that keeps the tool calls that ran, so the model does
+/// not repeat them.
+fn deadline_result(tool_state: Vec<ToolState>, timeout: Duration) -> TypeScriptRunResult {
+    let timeout_s = timeout.as_secs_f64();
+    TypeScriptRunResult::CodeResult {
+        stdout: None,
+        stderr: None,
+        tool_state,
+        log_positions: Vec::new(),
+        result: CodeResult::Error {
+            error: json!({
+                "name": "ExecutionTimeoutError",
+                "message": format!(
+                    "run_typescript exceeded its {timeout_s} s execution limit. Each time tool results arrive, the program runs again from the start and replays the earlier calls, so the limit covers all the work before the next new tool call. Do less computation in one run_typescript call, or split the work across multiple run_typescript calls."
+                ),
             }),
         },
     }
@@ -1884,6 +1921,7 @@ mod tests {
         EvaluationRequest {
             partial_evaluation,
             tools,
+            agent_types: &[],
             execution_id,
             round: 0,
             determinism: determinism(),
@@ -4766,10 +4804,21 @@ async function main() {
                 "run",
             ),
             Duration::from_millis(25),
-        );
-        assert_eq!(
-            timeout.unwrap_err(),
-            "TypeScript execution exceeded the process safety deadline"
+        )
+        .unwrap();
+        let TypeScriptRunResult::CodeResult {
+            result: CodeResult::Error { error },
+            ..
+        } = timeout
+        else {
+            panic!("expected a code error, got {timeout:?}");
+        };
+        assert_eq!(error["name"], "ExecutionTimeoutError");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("execution limit")
         );
     }
 

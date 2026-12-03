@@ -1,22 +1,30 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
-from datetime import UTC
+from datetime import UTC, datetime, timedelta
 import os
 from typing import Any, Protocol
+import webbrowser
 
 from acp.schema import AuthenticateResponse, AuthMethodAgent
+import httpx2
 from keyring.errors import KeyringError
 
 from vibe.acp.exceptions import ConfigurationError, InternalError, InvalidRequestError
+from vibe.acp.oidc_setup import OidcPoll, OidcSetupError, OidcSetupPort
 from vibe.core.config import ProviderConfig, load_dotenv_values
 from vibe.core.config._defaults import (
     DEFAULT_CONSOLE_BASE_URL,
-    DEFAULT_MISTRAL_BROWSER_AUTH_API_BASE_URL,
+    DEFAULT_MISTRAL_API_BASE,
+    DEFAULT_MISTRAL_API_ENV_KEY,
     DEFAULT_MISTRAL_BROWSER_AUTH_BASE_URL,
+    DEFAULT_VIBE_BASE_URL,
 )
 from vibe.core.paths import GLOBAL_ENV_FILE
+from vibe.core.platform_auth import is_mistral_platform_host
 from vibe.setup.auth import (
     AuthState,
     BrowserSignInAttempt,
@@ -26,6 +34,8 @@ from vibe.setup.auth import (
     HttpBrowserSignInGateway,
     assess_auth_state,
 )
+from vibe.setup.auth._auth_mechanism import AuthMechanism, effective_cli_auth_mechanism
+from vibe.setup.auth._oidc_config import oidc_enabled
 from vibe.setup.auth.api_key_persistence import (
     ProviderCredentialsPersistRequest,
     ProviderCredentialsPersistResult,
@@ -34,18 +44,26 @@ from vibe.setup.auth.api_key_persistence import (
     remove_api_key,
     resolve_api_key_provider,
 )
+from vibe.setup.auth.auth_state import supports_cli_oidc_provider
+from vibe.setup.auth.browser_sign_in import BrowserOpener
 from vibe.setup.auth.onboarding_context import (
+    MISTRAL_SIGN_IN_URLS,
     OnboardingContext,
     browser_auth_account_base,
-    browser_auth_requires_origin_rewrite,
     is_valid_custom_domain,
     pinned_console_api_base,
+    provider_on_console,
     resolve_browser_auth_urls,
+    with_sign_in_urls,
 )
 from vibe.setup.auth.whoami import resolve_tenant_domains
+from vibe.utils.api_keys import uses_cli_oidc_credential
 
 SIGN_IN_TARGET_MISTRAL = "mistral"
 SIGN_IN_TARGET_CUSTOM = "custom"
+OIDC_POLL_SECONDS = 0.5
+# The app server's OIDC service fails an attempt five minutes after it starts.
+_OIDC_ATTEMPT_LIFETIME = timedelta(minutes=5)
 
 
 class BrowserSignInServicePort(Protocol):
@@ -67,12 +85,14 @@ class ApiKeyPersister(Protocol):
 type OnboardingContextLoader = Callable[[], Awaitable[OnboardingContext]]
 type BrowserSignInServiceFactory = Callable[[ProviderConfig], BrowserSignInServicePort]
 type ApiKeyRemover = Callable[[ProviderConfig], None]
+type AuthMechanismLoader = Callable[[], AuthMechanism]
 type CredentialsPersister = Callable[
     [ProviderCredentialsPersistRequest], Awaitable[ProviderCredentialsPersistResult]
 ]
 type TenantDomainResolver = Callable[
     [ProviderConfig, str, str, str], Awaitable[tuple[ProviderConfig, str]]
 ]
+type CredentialsChangedHook = Callable[[], Awaitable[None]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +118,14 @@ def _custom_domain_of(provider: ProviderConfig) -> str | None:
     if not base_url or base_url == DEFAULT_MISTRAL_BROWSER_AUTH_BASE_URL:
         return None
     return base_url
+
+
+def _is_default_mistral_console(provider: ProviderConfig) -> bool:
+    return supports_cli_oidc_provider(provider) and bool(provider.browser_auth_base_url)
+
+
+def _utc_timestamp(value: datetime) -> str:
+    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _is_same_tenant(requested: ProviderConfig, current: ProviderConfig) -> bool:
@@ -140,30 +168,68 @@ async def _default_credentials_persister(
     return await persist_provider_credentials(request)
 
 
+def _is_mistral_platform_url(url: str) -> bool:
+    # A malformed port in hand-edited config must not crash ACP initialize/auth.
+    try:
+        return is_mistral_platform_host(url)
+    except (ValueError, httpx2.InvalidURL):
+        return False
+
+
+def _uses_mistral_platform_oidc(provider: ProviderConfig) -> bool:
+    if not provider.uses_mistral_connection:
+        return False
+    if not _is_mistral_platform_url(provider.api_base):
+        return False
+    if provider.browser_auth_base_url is not None and not _is_mistral_platform_url(
+        provider.browser_auth_base_url
+    ):
+        return False
+    return (
+        provider.api_key_env_var or DEFAULT_MISTRAL_API_ENV_KEY
+    ) == DEFAULT_MISTRAL_API_ENV_KEY
+
+
 class AcpAuthController:
-    def __init__(
+    def __init__(  # noqa: PLR0913 - one collaborator per concern, all keyword-only
         self,
         *,
         context_loader: OnboardingContextLoader,
+        oidc_setup: OidcSetupPort,
         service_factory: BrowserSignInServiceFactory | None = None,
         api_key_persister: ApiKeyPersister = persist_api_key,
         api_key_remover: ApiKeyRemover = remove_api_key,
         credentials_persister: CredentialsPersister = _default_credentials_persister,
         tenant_domain_resolver: TenantDomainResolver = resolve_tenant_domains,
+        auth_mechanism_loader: AuthMechanismLoader = effective_cli_auth_mechanism,
         environ_before_dotenv_load: Mapping[str, str] | None = None,
+        browser_opener: BrowserOpener = webbrowser.open,
+        on_credentials_changed: CredentialsChangedHook | None = None,
+        oidc_poll_interval: float = OIDC_POLL_SECONDS,
     ) -> None:
         self._load_context = context_loader
+        self._oidc = oidc_setup
         self._service_factory = service_factory or self._build_service
         self._persist_api_key = api_key_persister
         self._remove_api_key = api_key_remover
         self._persist_credentials_impl = credentials_persister
         self._resolve_tenant_domains = tenant_domain_resolver
+        self._auth_mechanism = auth_mechanism_loader
         self._initial_environment = dict(
             environ_before_dotenv_load
             if environ_before_dotenv_load is not None
             else os.environ
         )
         self._pending: dict[str, PendingBrowserSignIn] = {}
+        self._open_browser = browser_opener
+        self._on_credentials_changed = on_credentials_changed
+        self._oidc_poll_interval = oidc_poll_interval
+        # The app server runs one OIDC attempt at a time.
+        self._pending_oidc: dict[str, ProviderConfig] = {}
+
+    async def aclose(self) -> None:
+        await self._cancel_pending_oidc()
+        await self._oidc.close()
 
     async def browser_methods(self, *, delegated: bool) -> list[AuthMethodAgent]:
         context = await self._load_context()
@@ -183,25 +249,62 @@ class AcpAuthController:
             return await self._authenticate_delegated(arguments)
         raise InvalidRequestError(f"Unsupported auth method: {method_id}")
 
-    async def status(self) -> AuthState:
-        return self._assess_state(await self._load_context())
+    async def signs_in_with_oidc(self, provider_name: str | None = None) -> bool:
+        """Whether the provider (default: the active one) signs in via OIDC."""
+        if provider_name is None:
+            context = await self._load_context()
+            if (
+                context.pinned_console_url is not None
+                or not _uses_mistral_platform_oidc(context.provider)
+            ):
+                return False
+            mechanism = await asyncio.to_thread(self._auth_mechanism)
+            return mechanism is AuthMechanism.OIDC
+        mechanism = await asyncio.to_thread(self._auth_mechanism)
+        if mechanism is not AuthMechanism.OIDC:
+            return False
+        context = await self._load_context()
+        return (
+            context.provider.name == provider_name
+            and context.pinned_console_url is None
+            and _uses_mistral_platform_oidc(context.provider)
+        )
 
-    def _assess_state(self, context: OnboardingContext) -> AuthState:
+    async def status(self) -> AuthState:
+        return await self._assess_state(await self._load_context())
+
+    def _had_initial_env_value(self, env_key: str) -> bool:
+        return bool(env_key and (self._initial_environment.get(env_key) or "").strip())
+
+    def _uses_oidc(self, context: OnboardingContext) -> bool:
+        provider = context.provider
+        if context.pinned_console_url is not None or not supports_cli_oidc_provider(
+            provider
+        ):
+            return False
+        env_key = provider.api_key_env_var
+        if self._had_initial_env_value(env_key):
+            return False
+        return uses_cli_oidc_credential(env_key)
+
+    async def _assess_state(self, context: OnboardingContext) -> AuthState:
         load_dotenv_values(env_path=GLOBAL_ENV_FILE.path)
         provider = context.provider
+        process_env_had_value = self._had_initial_env_value(provider.api_key_env_var)
+        oidc_session = (
+            await self._oidc.has_session() if self._uses_oidc(context) else None
+        )
         return assess_auth_state(
             provider,
-            process_env_had_value_before_dotenv_load=bool(
-                provider.api_key_env_var
-                and self._initial_environment.get(provider.api_key_env_var)
-            ),
+            process_env_had_value_before_dotenv_load=process_env_had_value,
+            oidc_session=oidc_session,
         )
 
     async def status_report(self) -> AuthStatusReport:
         context = await self._load_context()
         pinned = context.pinned_console_url
         return AuthStatusReport(
-            state=self._assess_state(context),
+            state=await self._assess_state(context),
             custom_domain=(
                 pinned if pinned is not None else _custom_domain_of(context.provider)
             ),
@@ -211,15 +314,36 @@ class AcpAuthController:
 
     async def sign_out(self) -> None:
         context = await self._load_context()
-        state = self._assess_state(context)
+        state = await self._assess_state(context)
         if not state.sign_out_available:
             raise InvalidRequestError(
                 f"Sign out is not available for auth state: {state.kind.value}"
             )
+        await self._cancel_pending_oidc()
+        self._pending.clear()
+        # Clear any active CLI OIDC session even when the active provider is
+        # non-default or pinned (for example after a failed provider save or an
+        # admin console pin), because the runtime selects OIDC from the
+        # persisted mechanism whenever no process-env API key overrides it.
+        env_key = context.provider.api_key_env_var
+        clear_oidc = not self._had_initial_env_value(
+            env_key
+        ) and uses_cli_oidc_credential(env_key)
         try:
-            self._remove_api_key(context.provider)
-        except (OSError, ValueError, KeyringError) as exc:
-            raise InternalError(f"Failed to sign out: {exc}") from exc
+            if clear_oidc:
+                try:
+                    await self._oidc.clear()
+                except OidcSetupError as exc:
+                    raise InternalError(f"Failed to sign out: {exc}") from exc
+            # Drop any leftover Vibe API key so clearing OIDC and
+            # auth_mechanism.json cannot revive a stale key on rebind and
+            # lock the user back into api_key mode.
+            try:
+                self._remove_api_key(context.provider)
+            except (OSError, ValueError, KeyringError) as exc:
+                raise InternalError(f"Failed to sign out: {exc}") from exc
+        finally:
+            await self._credentials_changed()
 
     async def _authenticate_browser(
         self, arguments: dict[str, Any]
@@ -229,16 +353,19 @@ class AcpAuthController:
             raise InvalidRequestError(f"Unsupported browser auth action: {action}")
         context = await self._enabled_context()
         provider = self._resolve_sign_in_provider(arguments, context)
-        # Some ACP clients call authenticate on every connection. The stored key
-        # belongs to the tenant configured on the active provider, so a request
-        # for that same tenant has nothing to sign in to. One context load backs
-        # the tenant check and the state assessment, so both describe the same
-        # config even if the files change mid-request.
+        # Some ACP clients call authenticate on every connection. The stored
+        # credential belongs to the tenant configured on the active provider, so
+        # a request for that same tenant has nothing to sign in to. One context
+        # load backs the tenant check and the state assessment, so both describe
+        # the same config even if the files change mid-request.
         if (
             _is_same_tenant(provider, context.provider)
-            and self._assess_state(context).can_use_active_provider
+            and (await self._assess_state(context)).can_use_active_provider
         ):
             return AuthenticateResponse()
+        if self._signs_in_with_oidc(provider, context):
+            return await self._authenticate_browser_oidc(provider)
+        await self._cancel_pending_oidc()
         service = self._service_factory(provider)
         try:
             api_key = await service.authenticate()
@@ -266,6 +393,9 @@ class AcpAuthController:
     async def _start_delegated(self, arguments: dict[str, Any]) -> AuthenticateResponse:
         context = await self._enabled_context()
         provider = self._resolve_sign_in_provider(arguments, context)
+        if self._signs_in_with_oidc(provider, context):
+            return await self._start_delegated_oidc(provider)
+        await self._cancel_pending_oidc()
         service = self._service_factory(provider)
         try:
             attempt = await service.start_attempt()
@@ -274,12 +404,11 @@ class AcpAuthController:
         finally:
             await service.aclose()
         self._pending[attempt.process_id] = PendingBrowserSignIn(attempt, provider)
-        expires_at = attempt.expires_at.astimezone(UTC)
         return AuthenticateResponse(
             field_meta={
                 "browser-auth-delegated": {
                     "attemptId": attempt.process_id,
-                    "expiresAt": expires_at.isoformat().replace("+00:00", "Z"),
+                    "expiresAt": _utc_timestamp(attempt.expires_at),
                     "signInUrl": attempt.sign_in_url,
                 }
             }
@@ -291,6 +420,9 @@ class AcpAuthController:
         attempt_id = arguments.get("attemptId") or arguments.get("attempt_id")
         if not isinstance(attempt_id, str) or not attempt_id:
             raise InvalidRequestError("Missing browser sign-in attempt ID.")
+        oidc_provider = self._pending_oidc.get(attempt_id)
+        if oidc_provider is not None:
+            return await self._complete_delegated_oidc(attempt_id, oidc_provider)
         pending = self._pending.get(attempt_id)
         if pending is None:
             raise InvalidRequestError(f"Unknown browser sign-in attempt: {attempt_id}")
@@ -318,17 +450,174 @@ class AcpAuthController:
             }
         )
 
+    def _signs_in_with_oidc(
+        self, provider: ProviderConfig, context: OnboardingContext
+    ) -> bool:
+        """Follow the same rule as ``vibe --setup``: when OIDC is enabled and
+        no console URL is pinned, browser sign-in to the default Mistral
+        console always uses OIDC rather than minting a Vibe API key.
+        """
+        return (
+            oidc_enabled()
+            and context.pinned_console_url is None
+            and _is_default_mistral_console(provider)
+        )
+
+    async def _authenticate_browser_oidc(
+        self, provider: ProviderConfig
+    ) -> AuthenticateResponse:
+        self._pending.clear()
+        attempt_id = await self._start_oidc()
+        self._pending_oidc = {attempt_id: provider}
+        try:
+            url = await self._oidc_authorization_url(attempt_id)
+            self._open_browser_or_raise(url)
+            await self._poll_oidc(attempt_id, until_completed=True)
+        except OidcSetupError as exc:
+            self._pending_oidc.pop(attempt_id, None)
+            await self._cancel_oidc(attempt_id)
+            raise InternalError(str(exc)) from exc
+        except BaseException:
+            self._pending_oidc.pop(attempt_id, None)
+            await self._cancel_oidc(attempt_id)
+            raise
+        if self._pending_oidc.pop(attempt_id, None) is None:
+            raise InternalError("OIDC sign-in was cancelled.")
+        meta = await self._finish_oidc_sign_in(provider)
+        return AuthenticateResponse(
+            field_meta={"browser-auth": {**meta, "status": "completed"}}
+        )
+
+    async def _start_delegated_oidc(
+        self, provider: ProviderConfig
+    ) -> AuthenticateResponse:
+        self._pending.clear()
+        expires_at = datetime.now(UTC) + _OIDC_ATTEMPT_LIFETIME
+        attempt_id = await self._start_oidc()
+        self._pending_oidc = {attempt_id: provider}
+        try:
+            url = await self._oidc_authorization_url(attempt_id)
+        except OidcSetupError as exc:
+            self._pending_oidc.pop(attempt_id, None)
+            await self._cancel_oidc(attempt_id)
+            raise InternalError(str(exc)) from exc
+        except BaseException:
+            self._pending_oidc.pop(attempt_id, None)
+            await self._cancel_oidc(attempt_id)
+            raise
+        if attempt_id not in self._pending_oidc:
+            raise InternalError("OIDC sign-in was cancelled.")
+        return AuthenticateResponse(
+            field_meta={
+                "browser-auth-delegated": {
+                    "attemptId": attempt_id,
+                    "expiresAt": _utc_timestamp(expires_at),
+                    "signInUrl": url,
+                }
+            }
+        )
+
+    async def _complete_delegated_oidc(
+        self, attempt_id: str, provider: ProviderConfig
+    ) -> AuthenticateResponse:
+        try:
+            await self._poll_oidc(attempt_id, until_completed=True)
+        except OidcSetupError as exc:
+            self._pending_oidc.pop(attempt_id, None)
+            await self._cancel_oidc(attempt_id)
+            raise InvalidRequestError(str(exc)) from exc
+        except BaseException:
+            self._pending_oidc.pop(attempt_id, None)
+            await self._cancel_oidc(attempt_id)
+            raise
+        if self._pending_oidc.pop(attempt_id, None) is None:
+            raise InvalidRequestError("OIDC sign-in was cancelled.")
+        meta = await self._finish_oidc_sign_in(provider)
+        return AuthenticateResponse(
+            field_meta={
+                "browser-auth-delegated": {
+                    "attemptId": attempt_id,
+                    **meta,
+                    "status": "completed",
+                }
+            }
+        )
+
+    async def _start_oidc(self) -> str:
+        try:
+            return await self._oidc.start()
+        except OidcSetupError as exc:
+            raise InternalError(str(exc)) from exc
+
+    async def _cancel_oidc(self, attempt_id: str) -> None:
+        with suppress(OidcSetupError):
+            await self._oidc.cancel(attempt_id)
+
+    async def _cancel_pending_oidc(self) -> None:
+        pending_ids = list(self._pending_oidc)
+        self._pending_oidc.clear()
+        for attempt_id in pending_ids:
+            await self._cancel_oidc(attempt_id)
+
+    async def _oidc_authorization_url(self, attempt_id: str) -> str:
+        poll = await self._poll_oidc(attempt_id, until_completed=False)
+        if poll.authorization_url is None:
+            raise OidcSetupError("OIDC sign-in did not return an authorization URL.")
+        return poll.authorization_url
+
+    async def _poll_oidc(self, attempt_id: str, *, until_completed: bool) -> OidcPoll:
+        while True:
+            poll = await self._oidc.poll(attempt_id)
+            if poll.status == "failed":
+                raise OidcSetupError(poll.detail or "OIDC sign-in failed.")
+            if poll.status == "completed" or (
+                not until_completed and poll.authorization_url is not None
+            ):
+                return poll
+            await asyncio.sleep(self._oidc_poll_interval)
+
+    def _open_browser_or_raise(self, url: str) -> None:
+        try:
+            opened = self._open_browser(url)
+        except Exception as exc:
+            raise InternalError("Failed to open browser for sign-in.") from exc
+        if not opened:
+            raise InternalError("Failed to open browser for sign-in.")
+
+    async def _finish_oidc_sign_in(self, provider: ProviderConfig) -> dict[str, str]:
+        # Tokens and auth_mechanism.json are already stored once polling
+        # completes; rebind live connections even if persisting provider
+        # settings raises.
+        try:
+            return await self._persist_provider_settings(provider, api_key=None)
+        finally:
+            await self._credentials_changed()
+
+    async def _credentials_changed(self) -> None:
+        if self._on_credentials_changed is not None:
+            await self._on_credentials_changed()
+
     async def _persist_credentials(
         self, provider: ProviderConfig, api_key: str
     ) -> dict[str, str]:
         custom_domain = _custom_domain_of(provider)
-        meta: dict[str, str] = {
-            "persistResult": self._persist_api_key(
-                resolve_api_key_provider(provider),
-                api_key,
-                custom_domain=custom_domain is not None,
-            )
-        }
+        persist_result = self._persist_api_key(
+            resolve_api_key_provider(provider),
+            api_key,
+            custom_domain=custom_domain is not None,
+        )
+        # Rebind live connections even if persisting provider settings raises
+        # after the API key and auth_mechanism.json were written.
+        try:
+            settings_meta = await self._persist_provider_settings(provider, api_key)
+        finally:
+            await self._credentials_changed()
+        return {"persistResult": persist_result, **settings_meta}
+
+    async def _persist_provider_settings(
+        self, provider: ProviderConfig, api_key: str | None
+    ) -> dict[str, str]:
+        meta: dict[str, str] = {}
         context = await self._load_context()
         # Use the CLI-reachable connector origin (not the browser-only console)
         # for /whoami and the persisted console URL, so split-horizon tenant
@@ -341,14 +630,22 @@ class AcpAuthController:
         # config.toml without a signInTarget override still needs the console
         # URL aligned to the connector origin — checking provider equality
         # alone would skip that and leave /whoami pointing at a stale host.
-        if provider == context.provider and desired_console == context.console_base_url:
+        # Sign-in URLs derived from console_base_url are not in the config, so
+        # they never count as unchanged.
+        if (
+            provider == context.provider
+            and not context.sign_in_urls_derived
+            and desired_console == context.console_base_url
+        ):
             return meta
         # Only fetch tenant domains for on-prem consoles — the public Mistral
         # console has no per-tenant redirection to discover.
-        if account_base is not None:
+        if account_base is not None and api_key is not None:
             provider, desired_vibe_base_url = await self._resolve_tenant_domains(
                 provider, desired_console, api_key, context.vibe_base_url
             )
+        elif account_base is None and not _is_same_tenant(provider, context.provider):
+            desired_vibe_base_url = DEFAULT_VIBE_BASE_URL
 
         request = ProviderCredentialsPersistRequest(
             provider=provider,
@@ -382,22 +679,23 @@ class AcpAuthController:
             # An administrator-pinned console URL wins over any requested target
             # so users cannot point Vibe at a different deployment. A split-
             # horizon API base configured for the pinned console is preserved.
-            return self._provider_for_console_url(
+            return provider_on_console(
                 provider, pinned, pinned_console_api_base(provider, pinned)
             )
         target = arguments.get("signInTarget")
         if target is None:
             return provider
         if target == SIGN_IN_TARGET_MISTRAL:
-            return provider.model_copy(
-                update={
-                    "browser_auth_base_url": DEFAULT_MISTRAL_BROWSER_AUTH_BASE_URL,
-                    "browser_auth_api_base_url": (
-                        DEFAULT_MISTRAL_BROWSER_AUTH_API_BASE_URL
-                    ),
-                    "browser_auth_allow_origin_rewrite": False,
-                }
-            )
+            resolved = with_sign_in_urls(provider, MISTRAL_SIGN_IN_URLS)
+            if (
+                not _is_same_tenant(resolved, provider)
+                and not resolved.preserve_api_base
+                and not _is_mistral_platform_url(resolved.api_base)
+            ):
+                resolved = resolved.model_copy(
+                    update={"api_base": DEFAULT_MISTRAL_API_BASE}
+                )
+            return resolved
         if target != SIGN_IN_TARGET_CUSTOM:
             raise InvalidRequestError(f"Unsupported sign-in target: {target}")
         domain = arguments.get("domain")
@@ -417,22 +715,7 @@ class AcpAuthController:
             raise InvalidRequestError(
                 f"Invalid custom sign-in API base URL: {api_base_arg!r}"
             )
-        return self._provider_for_console_url(provider, domain, api_base_arg or None)
-
-    @staticmethod
-    def _provider_for_console_url(
-        provider: ProviderConfig, domain: str, api_base_url: str | None = None
-    ) -> ProviderConfig:
-        base_url, api_base = resolve_browser_auth_urls(domain, api_base_url)
-        return provider.model_copy(
-            update={
-                "browser_auth_base_url": base_url,
-                "browser_auth_api_base_url": api_base,
-                "browser_auth_allow_origin_rewrite": browser_auth_requires_origin_rewrite(
-                    base_url, api_base
-                ),
-            }
-        )
+        return provider_on_console(provider, domain, api_base_arg or None)
 
     async def _enabled_context(self) -> OnboardingContext:
         context = await self._load_context()

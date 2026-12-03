@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 
 from tests.conftest import ConfigBuilder, OrchestratorLoader
-from vibe.core.agents.manager import AgentManager, AgentSelectionError
+from vibe.core.agents.manager import AgentManager, AgentSelectionError, SelectionRefusal
 from vibe.core.agents.models import (
     BUILTIN_AGENTS,
     BUILTIN_APPROVAL_POLICIES,
@@ -575,6 +575,57 @@ class TestAgentManager:
         assert manager.active_agent.name == "plan"
         assert manager.active_agent.display_name == "My Plan"
 
+    def test_retired_lean_default_agent_starts_on_default(
+        self,
+        caplog: pytest.LogCaptureFixture,
+        build_config: ConfigBuilder,
+        load_orchestrator: OrchestratorLoader[VibeConfigSchema],
+    ) -> None:
+        config = build_config(default_agent="lean", default_approval_policy="ask")
+        with caplog.at_level("WARNING"):
+            manager = AgentManager(load_orchestrator(config), initial_agent=None)
+
+        assert manager.active_agent.name == BuiltinAgentName.DEFAULT
+        assert manager.active_policy.name == ApprovalPolicyName.ASK
+        assert "lean" not in manager.available_agents
+        assert "default_agent 'lean' is no longer a builtin agent" in caplog.text
+
+    def test_explicit_lean_agent_is_refused_as_no_longer_built_in(
+        self,
+        build_config: ConfigBuilder,
+        load_orchestrator: OrchestratorLoader[VibeConfigSchema],
+    ) -> None:
+        manager = AgentManager(load_orchestrator(build_config()))
+
+        with pytest.raises(
+            AgentSelectionError, match="Agent 'lean' is no longer built in"
+        ) as start:
+            AgentManager(load_orchestrator(build_config()), initial_agent="lean")
+        with pytest.raises(AgentSelectionError) as switch:
+            manager.switch_agent("lean")
+
+        assert start.value.reason is SelectionRefusal.NOT_FOUND
+        assert switch.value.reason is SelectionRefusal.NOT_FOUND
+        assert manager.active_agent.name == "default"
+
+    def test_custom_lean_agent_keeps_serving_as_default_agent(
+        self,
+        tmp_path: Path,
+        build_config: ConfigBuilder,
+        load_orchestrator: OrchestratorLoader[VibeConfigSchema],
+    ) -> None:
+        agents_dir = tmp_path / "agents"
+        agents_dir.mkdir()
+        (agents_dir / "lean.toml").write_text(
+            'display_name = "My Lean"\n', encoding="utf-8"
+        )
+        config = build_config(default_agent="lean", agent_paths=[agents_dir])
+
+        manager = AgentManager(load_orchestrator(config), initial_agent=None)
+
+        assert manager.active_agent.name == "lean"
+        assert manager.active_agent.display_name == "My Lean"
+
     def test_an_agent_file_named_main_is_skipped(
         self,
         tmp_path: Path,
@@ -614,18 +665,6 @@ class TestAgentManager:
         manager = AgentManager(load_orchestrator(config), initial_agent="legacy")
 
         assert manager.active_agent.name == "legacy"
-
-    def test_install_required_agent_reports_install_not_disabled_agents(
-        self,
-        build_config: ConfigBuilder,
-        load_orchestrator: OrchestratorLoader[VibeConfigSchema],
-    ) -> None:
-        # 'lean' is install_required and enabled but not installed: the message
-        # must point to installation, not blame disabled_agents.
-        config = build_config(enabled_agents=["lean"])
-        with pytest.raises(ValueError, match="requires installation") as exc_info:
-            AgentManager(load_orchestrator(config), initial_agent="lean")
-        assert "disabled_agents" not in str(exc_info.value)
 
 
 async def _org_orchestrator(

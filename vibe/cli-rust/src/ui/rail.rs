@@ -60,6 +60,12 @@ pub fn width_beside(app: &App, row: u16, others: u16) -> u16 {
     self::width(app, needed.min(free.saturating_sub(floor)))
 }
 
+/// The `e ` that leads a title or footer target in navigation mode; the text after it shifts.
+pub fn chrome_letter(app: &App, chrome: rail::nav::Chrome) -> Option<Span<'static>> {
+    let letter = format!("{} ", chrome.letter());
+    rail::nav::letters(app).then(|| Span::styled(letter, hint_line::key_style()))
+}
+
 /// Subagents and PRs stay on the rail: the other chips drop before them.
 fn pinned(item: Item) -> bool {
     matches!(item, Item::Agents | Item::Prs)
@@ -90,7 +96,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     if area.is_empty() {
         return;
     }
-    let (hint, groups, _) = layout(app, area.width, focused && app.rail.letters);
+    let (hint, groups, _) = layout(app, area.width, focused);
     app.rail.hint_painted = hint && !groups.is_empty();
     app.rail
         .hidden

@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use crate::chat_input::{self, Action};
 use crate::proxy_setup::{Field, MAX_INPUT_BYTES};
-use crate::server::{method, ScheduledLoop};
+use crate::server::{method, RequestFailure, ScheduledLoop};
 use crate::ui::composer_layout::ComposerLayout;
 
 /// Instructions rows shown before the field scrolls.
@@ -60,6 +60,9 @@ pub struct Editing {
     pub id: String,
     /// It had no instructions (the agent scheduled it on one line), so it may keep none.
     pub one_line: bool,
+    /// The prompt and schedule as the form opened them; the server refuses the edit if they changed since.
+    pub expected_prompt: String,
+    pub expected_schedule: Value,
 }
 
 /// Where a field was drawn: its whole row, label included, and its input.
@@ -90,6 +93,10 @@ impl Form {
             editing: Some(Editing {
                 id: scheduled.id.clone(),
                 one_line: instructions.is_empty(),
+                expected_prompt: scheduled.prompt.clone(),
+                expected_schedule: json!({
+                    "intervalSeconds": scheduled.interval_seconds, "cron": scheduled.cron,
+                }),
             }),
             ..Self::default()
         }
@@ -144,7 +151,7 @@ impl Form {
         self.focused = (self.focused + if down { 1 } else { len - 1 }) % len;
     }
 
-    /// The instructions wrapped to `width`, the last cell kept for the caret.
+    /// The instructions wrapped to `width`, the last cell kept free.
     pub fn instructions_layout(&self, width: u16) -> ComposerLayout<'_> {
         let field = &self.instructions;
         ComposerLayout::new(&field.text, "", field.cursor, width)
@@ -203,12 +210,55 @@ impl Form {
             _ => format!("{title}\n{instructions}"),
         };
         let (key, value) = schedule(&self.schedule.text)?;
-        let mut params = json!({"sessionId": session_id, key: value, "prompt": prompt});
         let Some(editing) = &self.editing else {
+            let params = json!({"sessionId": session_id, key: value, "prompt": prompt});
             return Ok((method::LOOPS_CREATE, params));
         };
-        params["loopId"] = json!(editing.id);
+        let schedule = match key {
+            "interval" => json!({"intervalSeconds": interval_seconds(&value)?, "cron": null}),
+            _ => json!({"intervalSeconds": null, "cron": value}),
+        };
+        let params = json!({
+            "sessionId": session_id, "loopId": editing.id, "prompt": prompt, "schedule": schedule,
+            "expectedPrompt": editing.expected_prompt,
+            "expectedSchedule": editing.expected_schedule,
+        });
         Ok((method::LOOPS_UPDATE, params))
+    }
+}
+
+/// What a failed `loops/*` request shows; a loop changed since the form opened asks for a reopen, as on Vibe Desktop.
+pub fn request_error(error: &anyhow::Error) -> String {
+    match error.downcast_ref::<RequestFailure>() {
+        Some(RequestFailure::Rpc(rpc)) if rpc.code() == "conflict" => STALE_EDIT.into(),
+        _ => crate::server::request_error::describe(error),
+    }
+}
+
+pub const STALE_EDIT: &str = "This loop changed elsewhere. Copy your draft, then close and reopen the editor to load the latest version before trying again.";
+
+/// `10m` in seconds, as the app server reads `<number><s|m|h|d>`.
+fn interval_seconds(text: &str) -> Result<u64, String> {
+    let invalid =
+        || format!("Invalid interval `{text}`. Use a number and s, m, h or d, such as 10m.");
+    let Some((last, _)) = text.char_indices().last() else {
+        return Err(invalid());
+    };
+    let (digits, unit) = text.split_at(last);
+    let unit = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        _ => return Err(invalid()),
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let seconds = digits.parse::<u64>().ok().and_then(|n| n.checked_mul(unit));
+    match seconds.ok_or_else(invalid)? {
+        seconds if seconds < 30 => Err("Interval must be at least 30s.".into()),
+        seconds => Ok(seconds),
     }
 }
 

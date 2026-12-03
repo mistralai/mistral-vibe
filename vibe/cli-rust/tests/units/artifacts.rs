@@ -229,32 +229,38 @@ fn the_short_label_is_the_bare_number_and_falls_back_to_the_label() {
 }
 
 #[test]
-fn the_standing_reads_the_wire_state_and_status() {
-    use artifacts::Standing::*;
+fn only_an_open_pr_flagged_action_needed_needs_action() {
     for (details, expected) in [
         (
-            json!({ "state": "merged", "prStatus": "action_needed" }),
-            Merged,
-        ),
-        (
-            json!({ "state": "closed", "prStatus": "mergeable" }),
-            Blocked,
-        ),
-        (
             json!({ "state": "open", "prStatus": "action_needed" }),
-            Blocked,
+            true,
         ),
-        (json!({ "prStatus": "action_needed" }), Blocked),
-        (json!({ "state": "open", "prStatus": "mergeable" }), Ready),
         (
-            json!({ "state": "draft", "prStatus": "mergeable" }),
-            Pending,
+            json!({ "state": "reopened", "prStatus": "action_needed" }),
+            true,
         ),
-        (json!({ "state": "open", "prStatus": "waiting" }), Pending),
-        (json!({ "state": "open" }), Pending),
+        (json!({ "prStatus": "action_needed" }), true),
+        (
+            json!({ "state": "merged", "prStatus": "action_needed" }),
+            false,
+        ),
+        (
+            json!({ "state": "closed", "prStatus": "action_needed" }),
+            false,
+        ),
+        (
+            json!({ "state": "draft", "prStatus": "action_needed" }),
+            false,
+        ),
+        (
+            json!({ "state": "open", "isInMergeQueue": true, "prStatus": "action_needed" }),
+            false,
+        ),
+        (json!({ "state": "open", "prStatus": "waiting" }), false),
+        (json!({ "state": "open" }), false),
     ] {
         let artifact = artifact("a1", "github", details_with(details.clone()), T1);
-        assert_eq!(artifacts::standing(&artifact), expected, "{details}");
+        assert_eq!(artifacts::needs_action(&artifact), expected, "{details}");
     }
 }
 

@@ -63,10 +63,16 @@ impl CopyLight {
 
     /// Animate the selection rows `spans` just painted with the frame `step` prepared.
     pub fn paint(&self, buf: &mut Buffer, spans: &[RowSpan]) {
-        let (Some(running), Some(gradient)) = (self.0, gradient::gradient()) else {
+        let Some(running) = self.0 else {
             return;
         };
-        wave::paint(buf, spans, running.shown_ms, running.blur_ms, gradient);
+        wave::paint(
+            buf,
+            spans,
+            running.shown_ms,
+            running.blur_ms,
+            gradient::gradient(),
+        );
     }
 }
 

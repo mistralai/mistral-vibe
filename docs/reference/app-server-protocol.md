@@ -47,8 +47,14 @@ Each connection follows this order:
 Ordinary requests require initialization, which occurs once per connection.
 Server construction does not eagerly open a session. `AppServerHost` provides
 passive catalogue, history, config-schema and workspace-trust operations.
-`setup/status`, `setup/store-credential` and `setup/submit-choices` operate
-without an attached session; the server owns credential persistence.
+`setup/status`, `setup/store-credential`, `setup/load-credential` and
+`setup/submit-choices` operate without an attached session; the server owns
+credential persistence. `setup/store-credential` stores a provider's key in the
+system keyring, else `~/.vibe/.env`; its optional `cwd` names the directory whose
+config (organization config included) defines the provider. `setup/load-credential`
+stores nothing: it makes a key another process already stored usable in this one.
+Each model in a config view carries `missingApiKey` (`provider`, `envVar`) when its
+provider's key cannot be found.
 Opening a session transfers the connection to `AppServerSession`.
 
 One `AppServer` instance currently owns one attached root and its child-session
@@ -92,7 +98,11 @@ A session has at most one active turn:
 
 - `turn/start` requires idle state and starts work immediately.
 - `turn/steer` adds input to the expected active turn, without queueing a future turn.
-- `turn/interrupt` targets the expected active turn.
+- `turn/interrupt` targets the expected active turn of the attached root
+  session or of one of its subagents (by that subagent's `sessionId`). If the
+  targeted session is running a different turn, it answers `stale_turn` (with
+  `activeTurnId`); if it has no active turn, it answers `conflict` (`No active
+  turn`); an unknown session id answers `not_found`.
 - `turn/retry` re-runs the expected turn when it is still the latest one and it
   failed with a retryable error or was interrupted, by starting an injected turn
   that asks the model to finish the pending request; `instructions` adds user
@@ -150,11 +160,24 @@ no credit left (HTTP 402); retrying does not help until credit is added.
 
 ## Accepted turn queue
 
-Queue state belongs to the live session Runtime. It is currently process-local,
-including queued items, pause state, edit holds, idempotency and completion
-receipts: reconnecting to the same live session recovers public queue state,
-but stop or process restart discards it. Durable execution recovery does not
-imply persisted future prompts.
+The app server owns queue state for Sessions on the Session API path; on the
+direct path the local runtime still does. Either way the queue is kept while
+the session is open: queued items, pause state, edit holds, idempotency and
+completion receipts. Reconnecting to the same live session recovers public
+queue state; closing the session or stopping the process discards it. Durable
+execution recovery does not imply persisted future prompts.
+
+On the Session API path, the app server starts the next queued prompt itself
+when the Session follower reports a completed turn, through the same path as a
+client `turn/start`, with the queue item's user entry ID as its message entry
+ID. While the queue holds items, paused or not, every other turn start is
+refused with `turn_queue_pending`: a client `turn/start`, a scheduled loop, a
+goal continuation, and a message from another session that would start a
+turn. A session whose channel closes while its queue holds a prompt that can
+run stays open with no channel and runs it; it stops once the queue is empty
+or paused. A queued prompt whose start is refused, because a compaction or a
+move holds the session, is tried again with backoff; the queue pauses after
+repeated refusals.
 
 The `session/turn/queue/*` family provides read, remove, replace, edit/start,
 edit/save, edit/cancel, edit/abandon, steer and resume. Queue rules are:
@@ -185,8 +208,8 @@ preserves the original item and pauses the queue. An accepted Save or Cancel
 survives a lost response and takes precedence over later abandonment.
 
 Queued steering takes session ID, queue item ID and expected active turn ID,
-without resending content. Under the session lifecycle lock, Runtime submits
-the prepared content and retires that exact queue item atomically. A successful
+without resending content. The queue's owner submits the prepared content and
+retires that exact queue item once the Runtime accepted it. A successful
 retry for the same expected turn returns its receipt without steering twice;
 reuse with another turn conflicts. Stale turns, missing items and unsupported
 queued context fail without queue mutation. The current implementation accepts
@@ -303,19 +326,55 @@ none that answered holds it and one did not answer, the request fails with
 `internal_error`, its `data` the processes that did not answer.
 
 A client that declares `capabilities.sessionStates: true` is sent
-`session/states/changed`, with no payload, whenever the status or the set of
+`session/states/changed` `{sessionId}`, whenever the status or the set of
 open callbacks of one of its owner's root sessions changes: a turn starts or
-ends, an approval or a question opens or closes. Messages a turn streams
-change neither and send nothing. Each process compares a session's state
-with the last one it saw, and tells its own listening connections; a
-multiplexed process also tells the other multiplexed processes of its Vibe
-home, so a client connected to one of them hears the changes of all. The
-client reads again what it shows, such as `session/pendingCallbacks/read`.
+ends (including when a left turn resumes on restart), an approval or a
+question opens or closes. Messages a turn streams change neither and send
+nothing. Each process compares a session's state with the last one it saw, and
+tells its own listening connections; a multiplexed process also tells the
+other multiplexed processes of its Vibe home, so a client connected to one of
+them hears the changes of all. The client reads again what it shows for that
+session (such as `session/list` with `sessionIds` or
+`session/pendingCallbacks/read`).
 
 The list, the answer and this notice cover the other processes only through
 the multiplexed processes' loopback link (`--multiplex`, as Desktop starts
 them by default). A process that serves one channel has no such link: it
 lists, answers and tells only what it runs itself.
+
+An `approval` callback's `detail` names what the client may answer and what a
+remembered answer would cover:
+
+- `choices`: the answers offered (`approve`, `approve_for_session`,
+  `approve_permanently`, `deny`, `cancel_turn`). Offer only these.
+- `gate`: what asked: `classify` (smart approve's classifier), `guard` (smart
+  approve's guard, for a call no rule or classifier may clear: a protected write,
+  a risky push, a whole secret file; an answer to it is remembered as that exact
+  call, for the session only), `ask` (the permission gate) or `hook`; `null`
+  from a Runtime that predates it, and `unknown` for a gate this server does
+  not know, whose prompt offers no remembering answer.
+- `reason`: why it asks (smart approve's risk reason), or `null`.
+- `grantScopes`: for each remembering answer offered, the list of
+  `{kind, subject}` it would cover. The client words them, joined with `, `:
+
+  | `kind` | `subject` | Wording |
+  | --- | --- | --- |
+  | `reads_under` | folder, e.g. `~/notes` | reading files under ~/notes |
+  | `paths_under` | folder, e.g. `~/notes` | files under ~/notes |
+  | `path` | file, e.g. `~/notes/todo.md` | ~/notes/todo.md |
+  | `command_prefix` | e.g. `grep` | commands starting with "grep" |
+  | `exact_command` | the command, or `null` | this exact command |
+  | `exact_call` | file the call changes, e.g. `~/proj/.vibe/skills/x/SKILL.md` | this exact change to ~/proj/.vibe/skills/x/SKILL.md |
+  | `workspace_edits` | none | edits inside this workspace |
+  | `tool` | display name, e.g. `Create issue` | every Create issue call |
+  | `permission` | a label | the label |
+
+  An unknown `kind` shows its `subject`, or nothing without one. The server
+  escapes control and bidi characters in subjects; render them as plain text.
+  A remembering answer missing from `grantScopes`, or with an empty list, gets
+  its plain label. Session and permanent answers can cover different things,
+  e.g. reading files under `~/notes` for the session but only `~/notes/a.md`
+  permanently.
 
 Client-hosted filesystem/terminal operations require advertised capability.
 The server routes them through its tool-I/O contract, validates responses and
@@ -719,15 +778,27 @@ run in a folder, `unseen: true` the sessions the user has not seen, and
 `excludeSessionIds` leaves out sessions the client lists from its own live
 copies. `startedBy: [ids]` keeps the sessions one of those sessions started,
 and `usingFolders: [paths]` the sessions whose folder is one of those or inside
-one, with links resolved on both sides. Filters combine with AND. An app server
+one, with links resolved on both sides. `includeStartedSessions: true` paginates
+by top-level root session (`limit` roots per page, ranked by each group's most
+recent member under `order`) and returns each root together with all of its
+non-archived started descendants (`startedBySessionId`) on the same page.
+Archived sessions stay standalone roots (neither attached as children nor
+carrying descendants). `unseen` and `startedBy` filter roots while keeping each
+matched root's non-archived descendants intact. With `pinned: true`, each
+non-archived pinned root carries its unpinned non-archived descendants
+(stopping at pinned descendants); `pinned: false` keeps unpinned descendants
+(grouped under their unpinned ancestor or as top-level roots when their starter
+is pinned) so clients that do not nest pinned trees still list them.
+Filters combine with AND. An app server
 that does not know a filter refuses the request with `invalid_params` rather
 than ignore it, so a client never takes a wider listing for an answer. `order`
 sorts newest first by `updated` (the default), `bumped` (the last user turn,
-then creation) or `pinned` (the pin). A cursor holds its order and the previous
-page's last sort key, which places the next page in any selection, so a
-selection that changed between pages goes on where it was. A cursor reused with
-another order gets `invalid_params` with `data.reason: "cursor_mismatch"`; one
-the server cannot read gets `"cursor_invalid"`. `include: ["total"]` adds
+then creation) or `pinned` (the pin). A cursor holds its order (and grouping)
+and the previous page's last sort key, which places the next page in any
+selection, so a selection that changed between pages goes on where it was. A
+cursor reused with another order or grouping gets `invalid_params` with
+`data.reason: "cursor_mismatch"`; one the server cannot read gets
+`"cursor_invalid"`. `include: ["total"]` adds
 `total`, how many sessions match over every page. With `excludeSessionIds`,
 `excludedSessionProjects` gives the listed project of each of those sessions
 the listing holds, so the client places its copies as the listing would. It is
@@ -753,6 +824,15 @@ Beside it, `checkoutRoot` names the checkout holding `cwd`: `repositoryRoot`
 itself, or the linked worktree; it is recorded and kept the same way. A row
 whose `cwd` is gone from disk, such as a removed worktree, carries
 `cwdMissing: true`; the field is left out otherwise.
+
+A session a newer Vibe keeps as an append-only log carries
+`readOnlyReason: "store_requires_newer_writer"` on `session/list` and
+`session/read`: this app server lists, reads and forks it, but
+`session/resume`, a rename, a delete and every request that would run a turn
+fail with a `CONFLICT` whose `data.harnessCode` is
+`store_requires_newer_writer`. A client shows it read-only from
+`session/read`, without resuming it, and can continue it in a fork. The
+field is left out otherwise.
 
 Every `PublicSession` carries its `project` stamp (`{kind, id}`), null while
 unstamped. A listing gives an
@@ -1015,7 +1095,7 @@ the user changed and `objective_chars` gives the new objective's length.
 ### Agent and approval policy
 
 Every session runs one agent and one approval policy, chosen independently.
-The agent (`default`, `lean`, a custom or plugin agent) sets instructions,
+The agent (`default`, a custom or plugin agent) sets instructions,
 model and tools; the policy (`ask`, `accept-edits`, `smart-approve`,
 `auto-approve`, or a file overriding one) sets which tool calls run without
 asking. The server decides which of each a session may run and lists them; a
@@ -1036,7 +1116,13 @@ client renders those lists and never filters them by its own rules.
   `session/list` and `session/read` carries `agent` and `approvalPolicy`.
 - A refused switch or start is `INVALID_PARAMS` with `data.reason`:
   `not_found`, `disabled_by_organization`, `auto_approve_disabled`,
-  `install_required`, `subagent` or `unavailable`.
+  `subagent` or `unavailable`.
+- On a Session of the experimental target runtime, switching the agent and
+  choosing `smart-approve` are refused with `NOT_IMPLEMENTED` and `data.reason` `target_runtime_unsupported`,
+  and a model of another provider, one the conversation does not fit, or, on a
+  Session saved without its provider record, a model setting for a model other
+  than the one it runs, with `INVALID_PARAMS`; see section 5.3 of
+  `agents/harness/harness/docs/vibe-cli-app-server-migration.md`.
 - Compatibility with clients from before the split: a policy name sent as
   `agentConfig.agent` or `agentName` selects that policy, and
   `agentConfig.autoApprove` starts the session in `auto-approve`. Without a
@@ -1063,6 +1149,87 @@ machine-readable `code` (left out for issues without one):
  "message": "Agent 'loose' sets 'tools.bash.allowlist', which an agent may not set; it is ignored. ..."}
 {"file": "/repo/.vibe/agents/ask.toml", "code": "approval_policy.project_override_ignored",
  "message": "A project cannot redefine the approval policy 'ask'; this file is ignored. ..."}
+```
+
+### Remembered approvals
+
+An approval answered `approve_for_session` or `approve_permanently` is
+remembered: the calls it covers run without asking. These two methods list
+what a session remembers and take it back. Clients render the list and send
+revokes; the server owns what each entry covers.
+
+- **`session/rememberedApprovals/list`** `{sessionId}` returns
+  `{approvals: RememberedApproval[]}`, newest first, with entries of unknown
+  age last.
+- **`session/rememberedApprovals/revoke`** `{sessionId, ids?, lifetime?}`
+  revokes the entries named in `ids`, or, with `lifetime: "session"`, every
+  `session` entry. It returns `{revoked: string[], failed: [{id, reason}],
+  approvals}`, where `approvals` is the list after the revoke. An ID already
+  gone counts as revoked; the only `reason` is `config_write_failed` (the entry
+  stays listed). Sending both `ids` and `lifetime`, neither, or an empty `ids`
+  is `invalid_params`.
+- The `callback/result` response to an approval answered
+  `approve_for_session` or `approve_permanently` carries `remembered`: the
+  entry the answer added, as the list shows it, or `null` when it remembered
+  nothing. An "always" answer carries its first rule's entry with the scopes
+  of the whole answer and an `id` of its own, not in the list: passed to
+  `revoke`, it revokes every rule the answer saved and what it keeps in the
+  session. Clients word their note from it, never from the answer they sent:
+  an "always" answer whose rule was already saved adds nothing to the config,
+  so it carries a `session` entry when the Runtime remembered the exact call,
+  or `null`.
+
+| `RememberedApproval` field | Type | Meaning |
+| --- | --- | --- |
+| `id` | string | Opaque; pass it to `revoke`. |
+| `lifetime` | `session` or `permanent` | `session`: until the session closes. `permanent`: saved in the user's config. |
+| `scopes` | `GrantScope[]` | What it covers, as the prompt's `grantScopes` showed it; word them the same way. A `permanent` rule this session did not answer has one scope: `permission` with the saved pattern, or `tool` with the tool's config name, escaped like every other subject. |
+| `toolName` | string | The tool the prompt was about, or the tool's config name for a rule this session did not answer. |
+| `configFile` | string or `null` | For `permanent`: the config file it is saved in, `null` when the user config is not a file. |
+| `grantedAt` | int or `null` | Milliseconds since the epoch; `null` when unknown. |
+
+A revoked entry stops matching at once: the next call it covered goes back
+through the approval policy. A `session` entry lives in the session's
+memory. A `permanent` entry is a rule in the config layer "always" answers
+are saved to, usually the user config, and lives there alone: every session
+decides calls from what that config holds now, so a rule removed by hand,
+through Settings or by another session stops allowing calls at once, in
+every open session. `permanent` entries are one per pattern in the tool's
+`allowlist_extra`, where "always" answers add theirs, or in its `allowlist`,
+beyond the tool's default allowlist, and one per tool whose `permission` is
+`always` where that is not already its default or this session's answer
+replaced another value. Rules written by hand or saved by earlier sessions
+are listed too, with `grantedAt` `null`. An "always" answer that saved
+several rules lists one entry per rule, each scoped to its own rule. Under
+smart approve, the Runtime also remembers the exact call an "always" answer
+approved; that memory goes with the answer's rules. Any part of the answer
+the tool's allowlist cannot hold, such as a sensitive file the command reads,
+stays in the session and is listed as its own `session` entry, scoped to
+what it holds; revoking that entry lets go of it and of the Runtime's memory
+of the call, and keeps the rules saved.
+Revoking a `permanent` entry removes its pattern from whichever of those
+lists holds it, and never writes a list that did not hold it. When one
+of an answer's rules leaves the config, by a revoke in any session or an
+edit outside them, the answer lets go of what it keeps in the session, in
+every open session, and the rule is no longer the answer's: written back by
+hand, it is listed with `grantedAt` `null`. A tool `permission` this
+session's answer changed to `always` goes back to the value it replaced; one
+it does not know the earlier value of is removed. Subagent prompts remember
+into their root session's list, and revoking one also forgets it in that
+subagent. A session that moves to another folder starts with no session
+answers: those it held are no longer listed, and an ID that was listed
+revokes as already gone. When the config "always" answers are saved to
+cannot be read, the rules this session saved stay listed as `permanent`, as
+the config it last read still decides its calls, and revoking any
+`permanent` entry fails with `config_write_failed` until it can be read.
+
+```json
+{"method": "session/rememberedApprovals/list", "params": {"sessionId": "s1"}}
+{"approvals": [{"id": "ra-1", "lifetime": "session", "toolName": "file_system.read_file",
+  "scopes": [{"kind": "reads_under", "subject": "~/notes"}], "configFile": null,
+  "grantedAt": 1795522398962}]}
+{"method": "session/rememberedApprovals/revoke", "params": {"sessionId": "s1", "ids": ["ra-1"]}}
+{"revoked": ["ra-1"], "failed": [], "approvals": []}
 ```
 
 ## Product resources and child sessions
@@ -1237,10 +1404,15 @@ connection) can call them. A client finds support by calling
   `worktreeIds` lists every worktree the session claims, `worktreeId` (the
   one its folder is in) first; it is empty from a server before it.
   `leftoverCleanup` lists what `storage/leftovers/clean` would remove:
-  `worktreeIds` (managed worktrees no session claims any more) and
-  `unknownFolders` (`id`, `path`, `bytes`, `unverified`: folders of a
-  worktree bucket with no claim and no `.git`), with `reclaimableBytes` their
-  total. A folder a saved session, active or archived, works in (its cwd or
+  `worktreeIds` (healthy managed worktrees no session claims any more),
+  `brokenWorktreeIds` (managed worktrees whose Git checkout is broken and
+  whose sessions are all deleted or archived — empty from a server before it),
+  and `unknownFolders` (`id`, `path`, `bytes`, `unverified`: folders of a
+  worktree bucket with no claim and no `.git`), with `reclaimableBytes` the
+  total of `worktreeIds` and verified `unknownFolders` (`brokenWorktreeIds`
+  are excluded from `reclaimableBytes` and left unselected by default in
+  clients, because they are deleted as they are without saving to a git ref).
+  A folder a saved session, active or archived, works in (its cwd or
   a worktree its metadata lists) is not listed. A folder a cleanup answered
   `too_large_to_check` for stays listed with `unverified: true` and is left
   out of `reclaimableBytes`, until its own modification time changes or the
@@ -1283,25 +1455,37 @@ connection) can call them. A client finds support by calling
   `session/delete` this is best effort: the answer stays `{}` whether or not
   the worktree went, and a failure is only logged. Clients need not remove a
   deleted session's worktree themselves.
-- `storage/leftovers/clean` takes `worktreeIds` and `folderIds` and answers
-  `removed` (ids) and `kept` (`id`, `reason`: `claimed`, `in_use`,
-  `kept_dirty`, `not_found`, `unsafe`, `error` or `too_large_to_check`); one
-  item failing is kept with `error` and never stops the others, and an id no
-  path can hold (a NUL byte, say) is kept as `unsafe`. When the call fails
-  as a whole, what it removed before is still answered in `removed`. Every check runs again at
-  removal time. A worktree is kept while a session folder its claim names
-  is on disk, or while its claim names no session and is younger than 10
-  minutes; then it goes through the plain worktree removal: kept while a
-  live process holds it or it is being created. When it has uncommitted
-  changes, untracked files or commits since it was created, they are saved
-  before its folder goes as one commit, on top of its HEAD, at
-  `refs/vibe/reaped/<name>-<sha>` (`<sha>` the first 12 hex digits of that
-  commit), so committed but unpushed work stays reachable from that ref even
-  though the branch Vibe created is deleted; ignored files, and commits no
-  longer reachable from HEAD, are not saved. A later removal of a worktree
-  with the same name gets a ref of its own; a snapshot an older Vibe saved
-  keeps its plain `refs/vibe/reaped/<name>`. Nothing else records the
-  removal. A folder must be a real folder directly in a bucket,
+- `storage/leftovers/clean` takes `worktreeIds`, `brokenWorktreeIds`
+  (optional, defaults to `[]`), and `folderIds` and answers `removed` (ids)
+  and `kept` (`id`, `reason`: `claimed`, `in_use`, `kept_dirty`, `not_found`,
+  `unsafe`, `error` or `too_large_to_check`); one item failing is kept with
+  `error` and never stops the others, and an id no path can hold (a NUL byte,
+  say) is kept as `unsafe`. When the call fails as a whole, what it removed
+  before is still answered in `removed`. Every check runs again at removal
+  time. A worktree sent in `worktreeIds` is kept while a session folder its
+  claim names is on disk, or while its claim names no session and is younger
+  than 10 minutes; then it goes through the plain snapshotted worktree
+  removal: kept while a live process holds it or it is being created, and
+  kept as `error` if its checkout is broken so `worktreeIds` never deletes
+  without a git snapshot. When it has uncommitted changes, untracked files or
+  commits since it was created, they are saved before its folder goes as one
+  commit, on top of its HEAD, at `refs/vibe/reaped/<name>-<sha>` (`<sha>`
+  the first 12 hex digits of that commit), so committed but unpushed work
+  stays reachable from that ref even though the branch Vibe created is
+  deleted; ignored files, and commits no longer reachable from HEAD, are not
+  saved. A later removal of a worktree with the same name gets a ref of its
+  own; a snapshot an older Vibe saved keeps its plain
+  `refs/vibe/reaped/<name>`. A broken managed worktree sent explicitly in
+  `brokenWorktreeIds` (missing `.git`, corrupt/dangling `gitdir`, or broken
+  admin dir) whose sessions are all deleted or archived and that has no live
+  holders is moved to `.trash` and deleted as-is without a git snapshot
+  (keeping its branch and removing only its own admin entry under
+  `<common_dir>/worktrees/` when its source repo is trusted); a broken
+  worktree of an active session is kept `claimed`, and a healthy worktree
+  sent in `brokenWorktreeIds` clears any stale broken mark and falls back to
+  snapshotted removal when no session folder remains on disk (or is kept
+  `claimed` when an archived session folder still exists). Nothing else
+  records the removal. A folder must be a real folder directly in a bucket,
   strictly inside the worktrees root (no symlink), with no claim, no
   `.git`, no saved session working in it (kept `claimed`; an open one is
   `in_use`), and nothing in it, folder or file, at any depth, changed in the
@@ -1499,31 +1683,26 @@ listed after it, even after `listing_timed_out` or a failed listing, end as
 interrupted without running, and the next `session/leftTurns/interrupt` reports
 them.
 
-The same opt-in also reopens the owner's idle sessions with scheduled loops, so
-their loops go on after a restart: the server lists them as `session/list
-{scheduledLoops: true}` would (root sessions stamped with the owner, not
-archived, with at least one loop, that no process holds open) and opens each the
-same way, sharing the claim, the lender wait and the few at a time. A session
-has one such resume, whichever listing found it, sent with
-`interruptUnrecoverableLeftTurn: true`: the server decides as it opens the
-session, so a turn left there by then is carried on as a left turn, and one
-whose recovery kept failing ends as interrupted instead of running again. One
-still waiting for a lender does not hold the claim; if another process opens the
-session meanwhile, this one finds it busy and leaves it. A loop that came due
-meanwhile fires once, then keeps its schedule. These sessions are no left turns:
-`session/leftTurns/read` and `session/leftTurns/interrupt` leave them out,
-unless their resume carried a left turn on (from when that resume returns: while
-it opens the session, a read does not list it yet, and a stop waits for it), and
-a stop leaves the ones not reopened yet closed. A later opt-in lists them again:
-a resume of them that had not started gives way to it. A session the server
-reopened this way stays running with no client, like one with a turn in flight,
-while it has loops of its own (a subagent's loops do not count), until a channel
-attaches to it, its loops are all deleted, or it is archived; `session/delete`
-and `storage/sessions/delete` in that process close it first, unless a turn runs
-in it; they hold the session as the server's own resume of it does, so a resume
-under way is waited for, and one asked meanwhile finds the session gone and
-ends. A client that closes its own channel to such a session still closes it
-once no turn runs.
+The same opt-in also indexes the owner's idle sessions with scheduled loops in
+a lightweight process-level timer registry (`ScheduledLoopRegistry`), owned by
+one process per owner under a persistent OS file lock in `active/loop-scheduler/`:
+idle loop sessions are not eagerly reopened after a restart. When a loop comes
+due (including one already overdue at restart), the registry waits for a durable
+lender and opens the session on a channel of its own (reusing saved
+`open_options.json`, with `interruptUnrecoverableLeftTurn: true`), fires the due
+loop once, and parks the session while its turn runs. Once idle again (and with
+no active turn, callback, goal, live background process, owed reply, or subagent
+loop), a session whose next loop is due within 120 seconds stays warm in memory,
+while one due later unloads and returns to the timer registry; idle-evicted
+attached sessions with loops due after 120 seconds hand off to the registry the
+same way. In-process loop changes update the registry immediately, and
+cross-process changes are picked up by periodic disk reconciliation every 60
+seconds (strictly shorter than the 120-second keep-warm threshold, so any
+unloaded session's changes are seen before its next loop comes due).
+`session/delete` and `storage/sessions/delete` close a warm parked loop session
+first unless a turn runs in it, and hold the session's resume claim while
+deleting so a wake under way finishes first. A client that closes its own
+channel to a loop session still closes it once no turn runs.
 
 Any app-server process sharing the session store may be asked to opt in, and
 the server makes sure only one of them resumes an owner's left turns at a time:

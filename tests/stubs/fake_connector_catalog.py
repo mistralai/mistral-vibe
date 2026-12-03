@@ -18,6 +18,7 @@ from vibe.app_server.protocol import ConnectorAuthReadParams, ConnectorAuthReadR
 from vibe.core.config import VibeConfigSchema
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.identity_cache import IdentityCache
+from vibe.setup.auth.whoami import HttpAccountGateway, SharedAccountGateway
 
 
 class FakeConnectorCatalogService(ConnectorCatalogService):
@@ -25,7 +26,10 @@ class FakeConnectorCatalogService(ConnectorCatalogService):
 
     def __init__(self, registry: FakeConnectorRegistry) -> None:
         super().__init__(
-            SharedConnectorCatalog(identity=IdentityCache()),
+            SharedConnectorCatalog(
+                identity=IdentityCache(),
+                account_reads=SharedAccountGateway(HttpAccountGateway()),
+            ),
             implicit_source_enabled=False,
         )
         self._registry = registry

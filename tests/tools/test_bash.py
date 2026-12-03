@@ -268,6 +268,40 @@ def test_legacy_bash_guardrail_sees_the_tokens_git_bash_runs(
     assert permission.permission is ToolPermission.ASK
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    ("command", "named"),
+    [
+        ("cd {outside} && cat ../secret.txt", "secret.txt"),
+        ("cd {outside} && cd gh && cat hosts.yml", "projects/gh/hosts.yml"),
+        ("cd {outside} && cd gh && ls", "projects/gh"),
+        ("cd {outside} && ls gh", "projects/gh"),
+    ],
+)
+def test_a_relative_operand_after_a_cd_is_placed_from_the_cd_target(
+    shell_kind, command, named, tmp_path, monkeypatch
+):
+    """An operand after a ``cd`` is read next to the cd target, not next to
+    the workdir, bare names and the ``cd`` operand included: the outside paths
+    the prompt names are those files.
+    """
+    workdir = tmp_path / "projects" / "mine"
+    workdir.mkdir(parents=True)
+    (tmp_path / "projects" / "gh").mkdir()
+    monkeypatch.chdir(workdir)
+    outside = tmp_path / "projects"
+
+    permission = _resolve_default_shell_permission(
+        shell_kind, command.format(outside=outside)
+    )
+
+    assert isinstance(permission, PermissionContext)
+    assert str(tmp_path.resolve() / named) in {
+        required.invocation_pattern for required in permission.required_permissions
+    }
+
+
 @pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
 @pytest.mark.parametrize(
     "command",
@@ -3173,6 +3207,7 @@ def test_sed_that_only_prints_needs_no_approval(tokens: list[str]):
         "jq . data.json",
         "jq -r '.items[] | .name' data.json",
         "jq --arg v /etc/x . a.json",
+        "jq --slurpfile c cfg.json .x d.json",
     ],
 )
 def test_jq_reads_inside_the_workspace_by_default(shell_kind, command):

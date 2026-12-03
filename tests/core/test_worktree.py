@@ -29,7 +29,9 @@ from vibe.core.git.worktree import (
 )
 from vibe.core.git.worktree.record import (
     HOLDERS_DIR_NAME,
+    RECORD_FILENAME,
     REMOVING_HOLDER,
+    RESERVATION_GRACE_S,
     WorktreeClaim,
     WorktreeRecord,
     WorktreeRecordError,
@@ -1715,6 +1717,134 @@ def test_restore_recreates_a_pruned_worktree_from_its_snapshot(tmp_path: Path) -
     assert restored_record.branch == worktree.branch
 
 
+def test_prune_forgets_a_checkout_whose_fsmonitor_socket_vanishes_mid_removal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    worktree = _prepare_auto(Path(repo.working_dir), suggested_name="restore-me")
+    _finish_starts(worktree)
+    nested = worktree.root / "src"
+    nested.mkdir()
+    admin = worktree_module._checkout_admin_dir(worktree.root)
+    # Listed before HEAD and gitdir, like the socket in the report, so an
+    # aborted walk would leave the registration behind.
+    socket = admin / "a-fsmonitor--daemon.ipc"
+    socket.write_text("")
+    unlink = os.unlink
+    raced = False
+
+    def racing_unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+        nonlocal raced
+        if not raced and Path(os.fspath(path)).name == socket.name:
+            # The daemon exits once its checkout moves and removes its socket
+            # first.
+            raced = True
+            unlink(socket)
+        unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "unlink", racing_unlink)
+        assert ManagedWorktree.prune(limit=0) == 1
+
+    assert raced
+    assert not admin.exists()
+    assert not git_repo_module.GitRepo(repo).branch_exists(worktree.branch)
+    managed = ManagedWorktree.at(nested)
+    assert managed is not None
+    assert managed.restore(nested) is True
+    restored_record = _claim(repo, worktree.name).read()
+    assert restored_record is not None
+    assert restored_record.branch == worktree.branch
+
+
+def test_forget_checkout_propagates_non_vanished_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    worktree = _prepare_auto(Path(repo.working_dir), suggested_name="perm-error")
+    _finish_starts(worktree)
+    admin = worktree_module._checkout_admin_dir(worktree.root)
+    locked = admin / "HEAD"
+    unlink = os.unlink
+
+    def deny_head(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(os.fspath(path)).name == locked.name:
+            raise PermissionError("access denied")
+        unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "unlink", deny_head)
+        with pytest.raises(PermissionError):
+            worktree_module._forget_checkout(
+                admin, Path(repo.working_dir), worktree.branch
+            )
+
+
+def test_restore_finishes_forgetting_an_interrupted_reap_on_original_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    worktree = _prepare_auto(Path(repo.working_dir), suggested_name="restore-me")
+    _finish_starts(worktree)
+    nested = worktree.root / "src"
+    nested.mkdir()
+    (nested / "saved.txt").write_text("keep me\n")
+    admin = worktree_module._checkout_admin_dir(worktree.root)
+
+    def fail_forget(*args: Any, **kwargs: Any) -> None:
+        raise WorktreeError("interrupted forget")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(worktree_module, "_forget_checkout", fail_forget)
+        assert ManagedWorktree.prune(limit=0) == 0
+
+    stale = _claim(repo, worktree.name).read()
+    assert stale is not None
+    assert stale.moved_checkout_admin == admin
+    assert admin.exists()
+    assert git_repo_module.GitRepo(repo).branch_exists(worktree.branch)
+
+    managed = ManagedWorktree.at(nested)
+    assert managed is not None
+    assert managed.restore(nested) is True
+
+    assert (nested / "saved.txt").read_text() == "keep me\n"
+    assert _claim(repo, worktree.name).read_recovery() is None
+    restored_record = _claim(repo, worktree.name).read()
+    assert restored_record is not None
+    assert restored_record.branch == worktree.branch
+    assert restored_record.moved_checkout_admin is None
+    assert not git_repo_module.GitRepo(repo).branch_exists(
+        f"{worktree.branch}-restored"
+    )
+
+
+def test_restore_overrides_a_stale_registration_of_a_reaped_worktree(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    worktree = _prepare_auto(Path(repo.working_dir), suggested_name="restore-me")
+    _finish_starts(worktree)
+    nested = worktree.root / "src"
+    nested.mkdir()
+    admin = worktree_module._checkout_admin_dir(worktree.root)
+    saved = tmp_path / "admin"
+    shutil.copytree(admin, saved)
+
+    assert ManagedWorktree.prune(limit=0) == 1
+    # What an interrupted removal left behind: git still lists the checkout
+    # though its directory is gone.
+    shutil.copytree(saved, admin)
+    assert str(worktree.root) in repo.git.worktree("list", "--porcelain")
+
+    managed = ManagedWorktree.at(nested)
+    assert managed is not None
+    assert managed.restore(nested) is True
+
+    assert (worktree.root / ".git").is_file()
+    assert _claim(repo, worktree.name).read_recovery() is None
+
+
 def test_restore_recreates_a_missing_empty_nested_cwd(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path / "repo")
     worktree = _prepare_auto(Path(repo.working_dir), suggested_name="restore-me")
@@ -2151,6 +2281,22 @@ def test_a_worktree_is_reaped_once_every_session_that_worked_in_it_is_finished(
     assert managed.claim.read() is None
 
 
+def _drop_starting(worktree: PreparedWorktree) -> ManagedWorktree:
+    managed = ManagedWorktree.at(worktree.root)
+    assert managed is not None
+    managed.claim.finish_starting()
+    return managed
+
+
+def _age_claim_and_mtime(managed: ManagedWorktree, age_s: float) -> None:
+    record = managed.claim.read()
+    assert record is not None
+    aged_at = record.claimed_at - timedelta(seconds=age_s)
+    managed.claim.write(record.model_copy(update={"claimed_at": aged_at}))
+    ts = aged_at.timestamp()
+    os.utime(managed.claim.directory / RECORD_FILENAME, (ts, ts))
+
+
 def test_a_worktree_no_session_worked_in_is_not_reaped(tmp_path: Path) -> None:
     _init_repo(tmp_path)
     worktree = _prepare_auto(tmp_path, suggested_name="never-joined")
@@ -2160,6 +2306,315 @@ def test_a_worktree_no_session_worked_in_is_not_reaped(tmp_path: Path) -> None:
 
     assert managed.reap_if_finished(lambda _dir: True) is None
     assert worktree.root.is_dir()
+
+
+def test_stale_unattached_worktree_is_reaped_and_snapshotted(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    worktree = _prepare_auto(tmp_path, suggested_name="stale-unattached")
+    managed = _drop_starting(worktree)
+    (worktree.root / "dirty.txt").write_text("unsaved work\n")
+    _age_claim_and_mtime(managed, RESERVATION_GRACE_S + 60)
+
+    assert managed in ManagedWorktree.reap_candidates()
+    release = managed.reap_if_finished(
+        lambda _dir: False, unattached_finished=lambda _root: True
+    )
+
+    assert release is not None
+    assert release.outcome is WorktreeReleaseOutcome.REMOVED
+    assert release.snapshot_ref == snapshot_ref(repo, worktree.name)
+    saved = repo.commit(release.snapshot_ref)
+    assert saved.tree["dirty.txt"].data_stream.read() == b"unsaved work\n"
+    assert not worktree.root.exists()
+    assert worktree.branch not in (head.name for head in repo.heads)
+    assert managed.claim.read() is None
+    assert managed.claim.read_recovery() is None
+    assert not managed.claim.directory.exists()
+
+
+def test_stale_unattached_failed_move_preserves_mtime_so_retry_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _init_repo(tmp_path)
+    worktree = _prepare_auto(tmp_path, suggested_name="retry-move")
+    managed = _drop_starting(worktree)
+    _age_claim_and_mtime(managed, RESERVATION_GRACE_S + 60)
+    real_rename = Path.rename
+
+    def fail_once(self: Path, target: Path) -> Path:
+        monkeypatch.setattr(Path, "rename", real_rename)
+        raise PermissionError("file open")
+
+    monkeypatch.setattr(Path, "rename", fail_once)
+    with pytest.raises(PermissionError):
+        managed.reap_if_finished(
+            lambda _dir: False, unattached_finished=lambda _root: True
+        )
+
+    assert managed in ManagedWorktree.reap_candidates()
+    release = managed.reap_if_finished(
+        lambda _dir: False, unattached_finished=lambda _root: True
+    )
+
+    assert release is not None
+    assert release.outcome is WorktreeReleaseOutcome.REMOVED
+    assert not worktree.root.exists()
+    assert managed.claim.read_recovery() is None
+    assert not managed.claim.directory.exists()
+
+
+def test_stale_unattached_interrupted_post_move_retry_completes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path)
+    worktree = _prepare_auto(tmp_path, suggested_name="retry-forget")
+    managed = _drop_starting(worktree)
+    _age_claim_and_mtime(managed, RESERVATION_GRACE_S + 60)
+    forget = worktree_module._forget_checkout
+
+    def fail_once(*args: Any, **kwargs: Any) -> None:
+        monkeypatch.setattr(worktree_module, "_forget_checkout", forget)
+        raise RuntimeError("process killed")
+
+    monkeypatch.setattr(worktree_module, "_forget_checkout", fail_once)
+    with pytest.raises(RuntimeError):
+        managed.reap_if_finished(
+            lambda _dir: False, unattached_finished=lambda _root: True
+        )
+
+    assert not worktree.root.exists()
+    assert managed in ManagedWorktree.reap_candidates()
+    release = managed.reap_if_finished(
+        lambda _dir: False, unattached_finished=lambda _root: True
+    )
+
+    assert release is not None
+    assert release.outcome is WorktreeReleaseOutcome.NOT_FOUND
+    assert worktree.branch not in (head.name for head in repo.heads)
+    assert managed.claim.read() is None
+    assert not managed.claim.directory.exists()
+
+
+def test_young_unattached_worktree_is_protected_during_grace_period(
+    tmp_path: Path,
+) -> None:
+    _init_repo(tmp_path)
+    worktree = _prepare_auto(tmp_path, suggested_name="young-unattached")
+    managed = _drop_starting(worktree)
+
+    assert managed not in ManagedWorktree.reap_candidates()
+    assert (
+        managed.reap_if_finished(
+            lambda _dir: True, unattached_finished=lambda _root: True
+        )
+        is None
+    )
+    assert worktree.root.is_dir()
+
+
+def test_stale_unattached_worktree_with_recent_record_mtime_is_protected(
+    tmp_path: Path,
+) -> None:
+    _init_repo(tmp_path)
+    worktree = _prepare_auto(tmp_path, suggested_name="slow-checkout")
+    managed = _drop_starting(worktree)
+    record = managed.claim.read()
+    assert record is not None
+    managed.claim.write(
+        record.model_copy(
+            update={
+                "claimed_at": record.claimed_at
+                - timedelta(seconds=RESERVATION_GRACE_S + 60)
+            }
+        )
+    )
+
+    assert managed not in ManagedWorktree.reap_candidates()
+    assert (
+        managed.reap_if_finished(
+            lambda _dir: True, unattached_finished=lambda _root: True
+        )
+        is None
+    )
+    assert worktree.root.is_dir()
+
+
+def test_stale_unattached_worktree_is_kept_when_held_or_starting(
+    tmp_path: Path,
+) -> None:
+    _init_repo(tmp_path)
+    starting_wt = _prepare_auto(tmp_path, suggested_name="still-starting")
+    starting_managed = ManagedWorktree.at(starting_wt.root)
+    assert starting_managed is not None
+    _age_claim_and_mtime(starting_managed, RESERVATION_GRACE_S + 60)
+
+    held_wt = _prepare_auto(tmp_path, suggested_name="still-held")
+    held_managed = _drop_starting(held_wt)
+    held_managed.claim.add_holder("live-session")
+    _age_claim_and_mtime(held_managed, RESERVATION_GRACE_S + 60)
+
+    try:
+        starting_release = starting_managed.reap_if_finished(
+            lambda _dir: True, unattached_finished=lambda _root: True
+        )
+        held_release = held_managed.reap_if_finished(
+            lambda _dir: True, unattached_finished=lambda _root: True
+        )
+
+        assert starting_release is not None
+        assert starting_release.outcome is WorktreeReleaseOutcome.KEPT_IN_USE
+        assert starting_wt.root.is_dir()
+        assert held_release is not None
+        assert held_release.outcome is WorktreeReleaseOutcome.KEPT_IN_USE
+        assert held_wt.root.is_dir()
+    finally:
+        starting_managed.claim.finish_starting()
+        held_managed.claim.remove_holder("live-session")
+
+
+def test_unattached_worktree_held_without_session_dir_is_kept_after_release(
+    tmp_path: Path,
+) -> None:
+    _init_repo(tmp_path)
+    worktree = _prepare_auto(tmp_path, suggested_name="no-logging")
+    managed = ManagedWorktree.at(worktree.root)
+    assert managed is not None
+    managed.hold("no-log-session")
+    managed.release_holder("no-log-session")
+    _age_claim_and_mtime(managed, RESERVATION_GRACE_S + 60)
+
+    record = managed.claim.read()
+    assert record is not None
+    assert record.ever_held is True
+    assert managed not in ManagedWorktree.reap_candidates()
+    assert (
+        managed.reap_if_finished(
+            lambda _dir: True, unattached_finished=lambda _root: True
+        )
+        is None
+    )
+    assert worktree.root.is_dir()
+    assert (
+        ManagedWorktree.prune(
+            limit=0,
+            session_finished=lambda _dir: False,
+            unattached_finished=lambda _root: True,
+        )
+        == 1
+    )
+    assert not worktree.root.exists()
+
+
+def test_no_logging_session_holding_worktree_withdraws_reap_requested(
+    tmp_path: Path,
+) -> None:
+    _init_repo(tmp_path)
+    worktree = _prepare_auto(tmp_path, suggested_name="no-log-reap-req")
+    managed = _drop_starting(worktree)
+    _request_removal_like_an_older_version(managed)
+
+    managed.hold("no-log-session")
+    managed.release_holder("no-log-session")
+    _age_claim_and_mtime(managed, RESERVATION_GRACE_S + 60)
+
+    record = managed.claim.read()
+    assert record is not None
+    assert record.ever_held is True
+    assert record.reap_requested is False
+    assert (
+        managed.reap_if_finished(
+            lambda _dir: True, unattached_finished=lambda _root: True
+        )
+        is None
+    )
+    assert worktree.root.is_dir()
+
+
+def test_stale_unattached_worktree_is_kept_when_referenced_by_active_session(
+    tmp_path: Path,
+) -> None:
+    _init_repo(tmp_path)
+    worktree = _prepare_auto(tmp_path, suggested_name="referenced")
+    managed = _drop_starting(worktree)
+    _age_claim_and_mtime(managed, RESERVATION_GRACE_S + 60)
+
+    assert (
+        managed.reap_if_finished(
+            lambda _dir: True, unattached_finished=lambda _root: False
+        )
+        is None
+    )
+    assert worktree.root.is_dir()
+
+
+def test_stale_unattached_worktree_cancelled_if_referenced_during_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _init_repo(tmp_path)
+    worktree = _prepare_auto(tmp_path, suggested_name="unarchived-mid-snapshot")
+    managed = _drop_starting(worktree)
+    _age_claim_and_mtime(managed, RESERVATION_GRACE_S + 60)
+    unreferenced = True
+    snapshot = PreparedWorktree.snapshot
+
+    def reference_during_snapshot(prepared: PreparedWorktree) -> str:
+        nonlocal unreferenced
+        unreferenced = False
+        return snapshot(prepared)
+
+    monkeypatch.setattr(PreparedWorktree, "snapshot", reference_during_snapshot)
+
+    release = managed.reap_if_finished(
+        lambda _dir: True, unattached_finished=lambda _root: unreferenced
+    )
+
+    assert release is not None
+    assert release.outcome is WorktreeReleaseOutcome.KEPT_CANCELLED
+    assert worktree.root.is_dir()
+    assert managed.claim.read() is not None
+    assert managed.claim.read_recovery() is None
+
+
+def test_incomplete_reservation_without_base_commit_is_not_reaped(
+    tmp_path: Path,
+) -> None:
+    _init_repo(tmp_path)
+    worktree = _prepare_auto(tmp_path, suggested_name="no-base-commit")
+    managed = _drop_starting(worktree)
+    record = managed.claim.read()
+    assert record is not None
+    managed.claim.write(record.model_copy(update={"base_commit": None}))
+    _age_claim_and_mtime(managed, RESERVATION_GRACE_S + 60)
+
+    assert managed not in ManagedWorktree.reap_candidates()
+    assert (
+        managed.reap_if_finished(
+            lambda _dir: True, unattached_finished=lambda _root: True
+        )
+        is None
+    )
+    assert worktree.root.is_dir()
+
+
+def test_prune_skips_stale_unattached_worktree_left_to_cleanup_worker(
+    tmp_path: Path,
+) -> None:
+    _init_repo(tmp_path)
+    stale = _prepare_auto(tmp_path, suggested_name="stale")
+    stale_managed = _drop_starting(stale)
+    _age_claim_and_mtime(stale_managed, RESERVATION_GRACE_S + 60)
+    active = _prepare_auto(tmp_path, suggested_name="active")
+    _join(active.root, tmp_path / "session-a")
+
+    removed = ManagedWorktree.prune(
+        limit=1,
+        session_finished=lambda _dir: False,
+        unattached_finished=lambda _root: True,
+    )
+
+    assert removed == 0
+    assert active.root.is_dir()
+    assert stale.root.is_dir()
 
 
 def _request_removal_like_an_older_version(managed: ManagedWorktree) -> None:
@@ -2185,7 +2640,7 @@ def test_a_removal_an_older_version_requested_is_honoured(tmp_path: Path) -> Non
 
     assert release is not None
     assert release.outcome is WorktreeReleaseOutcome.REMOVED
-    assert ManagedWorktree.joined() == ()
+    assert ManagedWorktree.reap_candidates() == ()
 
 
 def test_a_session_resuming_withdraws_an_older_versions_request(tmp_path: Path) -> None:
@@ -2215,7 +2670,7 @@ def test_a_session_joins_a_worktree_once(tmp_path: Path) -> None:
     record = managed.claim.read()
     assert record is not None
     assert record.session_dirs == {session_dir}
-    assert ManagedWorktree.joined() == (managed,)
+    assert ManagedWorktree.reap_candidates() == (managed,)
 
 
 def test_a_failed_join_leaves_the_worktree_free(

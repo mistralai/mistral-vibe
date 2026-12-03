@@ -97,9 +97,12 @@ pub async fn handle_onboarding_action(
                     )
                 },
             );
+            let preserve_device_flow =
+                matches!(action, Action::RetrySignIn) && wizard.browser_sign_in.device_flow;
             wizard.browser_sign_in = BrowserSignInState {
                 running: true,
                 variant: SignInVariant::Pending,
+                device_flow: preserve_device_flow,
                 ..Default::default()
             };
             tracing::info!("browser sign-in started from onboarding");
@@ -162,6 +165,7 @@ async fn submit_api_key(
         &wizard.context.provider.name,
         api_key,
         custom_domain,
+        None,
     )
     .await
     {

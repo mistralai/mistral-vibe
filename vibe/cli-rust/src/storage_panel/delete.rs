@@ -226,6 +226,25 @@ fn drop_deleted(app: &mut App, answer: &StorageSessionsDeleteResponse, measured_
         snapshot
             .sessions
             .retain(|s| !removed.contains(&s.session_id));
+        let cleanup = &mut snapshot.leftover_cleanup;
+        let removed_wt_bytes: u64 = snapshot
+            .worktrees
+            .iter()
+            .filter(|w| {
+                worktrees.contains(&w.id)
+                    && cleanup.worktree_ids.contains(&w.id)
+                    && !cleanup.unverified_worktree_ids.contains(&w.id)
+            })
+            .filter_map(|w| w.bytes)
+            .sum();
+        cleanup.reclaimable_bytes = cleanup.reclaimable_bytes.saturating_sub(removed_wt_bytes);
+        cleanup.worktree_ids.retain(|id| !worktrees.contains(id));
+        cleanup
+            .unverified_worktree_ids
+            .retain(|id| !worktrees.contains(id));
+        cleanup
+            .broken_worktree_ids
+            .retain(|id| !worktrees.contains(id));
         snapshot.worktrees.retain(|w| !worktrees.contains(&w.id));
         for worktree in &mut snapshot.worktrees {
             worktree.session_ids.retain(|id| !removed.contains(id));

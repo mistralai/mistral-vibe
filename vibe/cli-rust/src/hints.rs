@@ -85,7 +85,6 @@ pub mod action {
     pub const SAVE_EXIT: &str = "save & exit";
     pub const CHANGE_LAYER: &str = "change layer";
     pub const LAYER: &str = "layer";
-    pub const QUESTIONS: &str = "questions";
     pub const NEWLINE: &str = "newline";
     pub const REJECT: &str = "reject";
     pub const PICK_OPTION: &str = "pick option";

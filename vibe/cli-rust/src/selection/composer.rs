@@ -29,19 +29,20 @@ pub fn offset_at(app: &App, at: (u16, u16)) -> Option<usize> {
 fn clamped_offset(app: &App, at: (u16, u16)) -> usize {
     let area = app.view.input_area;
     let top = area.y.saturating_add(1);
-    let text = &app.chat_input.input;
-    let marker = app.chat_input.mode.marker();
     let viewport = area.height.saturating_sub(2) as usize;
     let scroll = crate::ui::chat_input::scroll(app, area.width, viewport) as usize;
     let row = at.1.saturating_sub(top) as usize + scroll;
     let column = at.0.saturating_sub(area.x.saturating_add(2)) as usize;
-    let layout = crate::ui::composer_layout::ComposerLayout::new(text, marker, 0, area.width);
-    layout.offset_at(row, column).min(text.len())
+    let layout = crate::ui::chat_input::composer_layout(app, area.width);
+    layout
+        .offset_at(row, column)
+        .min(app.chat_input.input.len())
 }
 
 /// Press at `offset`: park the caret there, then widen to the click granularity.
 pub(super) fn press(app: &mut App, offset: usize) {
     app.chat_input.scroll = None;
+    app.chat_input.vertical_column = None;
     app.chat_input.sync_mentions();
     // A click inside a mention parks the caret after it: mentions are atomic.
     let offset = app
@@ -63,6 +64,7 @@ pub(super) fn press(app: &mut App, offset: usize) {
 
 /// Extend to `at`, snapping both ends outwards for a word or paragraph drag.
 pub(super) fn drag(app: &mut App, at: (u16, u16)) {
+    app.chat_input.vertical_column = None;
     let head = clamped_offset(app, at);
     let Some(anchor) = app.selection.composer_anchor else {
         app.chat_input.cursor = head;

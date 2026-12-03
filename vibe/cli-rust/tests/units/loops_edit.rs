@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use vibe_rs::app::{App, Status};
 use vibe_rs::loops::{self, Event, FormField};
-use vibe_rs::server::{notification, Client, ScheduledLoop};
+use vibe_rs::server::{notification, Client, RequestFailure, RpcError, ScheduledLoop};
 use vibe_rs::ui;
 
 use crate::support::{self, ctrl, key, notify, render, rows};
@@ -103,8 +103,10 @@ async fn saving_sends_loops_update_with_the_loop_id() {
     assert_eq!(frame["method"], "loops/update");
     assert_eq!(
         frame["params"],
-        json!({"sessionId": "session", "loopId": "a", "interval": "1h",
-               "prompt": "Build watch\nCheck it"})
+        json!({"sessionId": "session", "loopId": "a", "prompt": "Build watch\nCheck it",
+               "schedule": {"intervalSeconds": 3600, "cron": null},
+               "expectedPrompt": "Build watch\nCheck it",
+               "expectedSchedule": {"intervalSeconds": 600, "cron": null}})
     );
 }
 
@@ -117,8 +119,10 @@ fn only_a_loop_without_instructions_may_save_without_them() {
         form.request("session").unwrap(),
         (
             "loops/update",
-            json!({"sessionId": "session", "loopId": "a", "interval": "10m",
-                   "prompt": "Check the build"})
+            json!({"sessionId": "session", "loopId": "a", "prompt": "Check the build",
+                   "schedule": {"intervalSeconds": 600, "cron": null},
+                   "expectedPrompt": "Check the build",
+                   "expectedSchedule": {"intervalSeconds": 600, "cron": null}})
         )
     );
     let mut app = with_loops(json!([every("a", "Build watch\nCheck it", 600)]));
@@ -130,6 +134,35 @@ fn only_a_loop_without_instructions_may_save_without_them() {
         form.request("session").unwrap_err(),
         "Write the instructions the loop sends."
     );
+}
+
+#[test]
+fn an_edit_sends_its_schedule_typed() {
+    let mut app = with_loops(json!([every("a", "Build watch\nCheck it", 600)]));
+    loops::edit(&mut app);
+    let form = app.loops.form.as_mut().unwrap();
+    let mut sent = |every: &str| {
+        form.schedule.text = every.into();
+        form.request("session")
+            .map(|(_, params)| params["schedule"].clone())
+    };
+    assert_eq!(
+        sent("every 2H"),
+        Ok(json!({"intervalSeconds": 7200, "cron": null}))
+    );
+    assert_eq!(
+        sent("30s"),
+        Ok(json!({"intervalSeconds": 30, "cron": null}))
+    );
+    assert_eq!(
+        sent(" 0  9 * * 1-5 "),
+        Ok(json!({"intervalSeconds": null, "cron": "0 9 * * 1-5"}))
+    );
+    assert_eq!(sent("29s"), Err("Interval must be at least 30s.".into()));
+    for invalid in ["10", "m", "+5m", "10w", "10é"] {
+        let error = sent(invalid).unwrap_err();
+        assert!(error.starts_with("Invalid interval"), "{invalid}: {error}");
+    }
 }
 
 #[test]
@@ -207,5 +240,36 @@ fn a_click_on_a_field_focuses_it_and_puts_the_caret_there() {
         fields(&app)[1],
         "10m",
         "a click on the label keeps the text"
+    );
+}
+
+#[test]
+fn an_edit_carries_the_loop_as_it_opened_and_a_stale_one_asks_to_reopen() {
+    let cron = json!({"id": "c", "prompt": "Standup\nSummarize", "cron": "0 9 * * 1-5", "nextFireAt": 4e9});
+    let mut app = with_loops(json!([cron]));
+    loops::edit(&mut app);
+    let form = app.loops.form.as_mut().unwrap();
+    form.schedule.text = "1h".into();
+    let (_, params) = form.request("session").unwrap();
+    assert_eq!(params["expectedPrompt"], "Standup\nSummarize");
+    assert_eq!(
+        params["expectedSchedule"],
+        json!({"intervalSeconds": null, "cron": "0 9 * * 1-5"})
+    );
+    let stale = RpcError::synthetic(
+        "conflict",
+        "Scheduled loop `c` has changed. Reload before editing.",
+    );
+    assert_eq!(
+        loops::request_error(&anyhow::Error::new(RequestFailure::Rpc(stale))),
+        loops::STALE_EDIT
+    );
+    let other = RpcError::synthetic(
+        "invalid_params",
+        "Cron must be a standard 5-field expression.",
+    );
+    assert_eq!(
+        loops::request_error(&anyhow::Error::new(RequestFailure::Rpc(other))),
+        "Cron must be a standard 5-field expression."
     );
 }

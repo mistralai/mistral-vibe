@@ -190,12 +190,28 @@ def _derive_runtime_responses(
         },
     }
     for method, response in derived.items():
-        _deep_merge(response, overrides.get(method, {}))
-        responses[method] = response
+        override = overrides.get(method, {})
+        if isinstance(override, list):
+            # Listed answers come in order; each merges over the derived one, an error stays an error.
+            responses[method] = [
+                answer if "error" in answer else _merged(response, answer)
+                for answer in override
+            ]
+        else:
+            _deep_merge(response, override)
+            responses[method] = response
         # The engine renamed the MCP surface; answer both names so scenario
         # handshakes stay keyed on the short one.
         if method.startswith("mcp/"):
-            responses[method.replace("mcp/", "mcp_catalog/", 1)] = deepcopy(response)
+            responses[method.replace("mcp/", "mcp_catalog/", 1)] = deepcopy(
+                responses[method]
+            )
+
+
+def _merged(base: dict[str, Any], overrides: Mapping[str, Any]) -> dict[str, Any]:
+    merged = deepcopy(base)
+    _deep_merge(merged, overrides)
+    return merged
 
 
 def _deep_merge(base: dict[str, Any], overrides: Mapping[str, Any]) -> None:

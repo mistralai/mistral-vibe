@@ -97,13 +97,14 @@ def _service(
     tree: Tree, gate: _Gate, clock: _Clock, **overrides: Any
 ) -> StorageUsageService:
     worker = FakeBackgroundWorker(**{_JOBS: {SCAN_JOB: Job(gate.job)}})
+    kwargs: dict[str, Any] = {"lock_wait_s": 30.0, "removal_wait_s": 30.0, **overrides}
     return StorageUsageService(
         worker,
         home=lambda: tree.home,
         worktrees_root=lambda: tree.worktrees_root,
         default_session_root=lambda: tree.sessions_root,
         clock_ms=clock,
-        **({"lock_wait_s": 30.0, "removal_wait_s": 30.0} | overrides),
+        **kwargs,
     )
 
 
@@ -1551,3 +1552,102 @@ async def test_an_unchanged_cache_seen_well_after_it_was_written_is_not_read_aga
     # Assert
     assert after.snapshot is not None
     assert len(opened) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_unmanaged_worktree_too_large_to_check_stays_unverified_until_it_changes(
+    tree: Tree,
+    services: Callable[..., StorageUsageService],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: An old unclaimed linked worktree of a trusted repo, and a
+    freshness check allowed fewer entries than it holds.
+    *Do*: Clean it; read; scan again; then change its top folder's time and
+    read.
+    *Assert*: Kept as ``too_large_to_check``; the read and next scan keep it
+    in ``worktree_ids`` and list it in ``unverified_worktree_ids`` out of
+    ``reclaimable_bytes``; once its top folder's time changes it is verified
+    again.
+    """
+    # Prepare
+    from vibe.core.trusted_folders import TrustedFoldersManager
+
+    monkeypatch.setattr(cleanup, "FRESH_CHECK_MAX_ENTRIES", 10)
+    wt = tree.worktree("big-stray", claim=False, size=10_000)
+    for index in range(20):
+        write(wt / f"d{index}" / "lib", 10)
+    _age_tree(wt, 3600)
+    _age_tree(tree.index_of("big-stray").parent, 3600)
+    item = "repo-0123456789ab/big-stray"
+    trust = TrustedFoldersManager.from_decisions({
+        "trusted": [str((tree.home / "repo").resolve())],
+        "untrusted": [],
+    })
+    service = services(trust_store=lambda: trust)
+    updates = _Updates()
+    service.listen(updates)
+    first = await _refreshed(service, updates)
+    assert first.snapshot is not None
+    assert first.snapshot.leftover_cleanup.worktree_ids == [item]
+    assert first.snapshot.leftover_cleanup.unverified_worktree_ids == []
+    reclaimable = first.snapshot.leftover_cleanup.reclaimable_bytes
+    assert reclaimable > 0
+
+    # Do
+    response = await service.clean_leftovers(
+        StorageLeftoversCleanParams(worktree_ids=[item]), trust_store=trust
+    )
+    after_clean = await service.read()
+    rescanned = await _refreshed(service, updates, full=True)
+    when = time.time() - 1800
+    os.utime(wt, (when, when))
+    after_change = await service.read()
+
+    # Assert
+    assert [(kept.id, kept.reason) for kept in response.kept] == [
+        (item, "too_large_to_check")
+    ]
+    assert after_clean.snapshot is not None and rescanned.snapshot is not None
+    assert after_clean.snapshot.leftover_cleanup.unverified_worktree_ids == [item]
+    assert after_clean.snapshot.leftover_cleanup.reclaimable_bytes == 0
+    assert rescanned.snapshot.leftover_cleanup.unverified_worktree_ids == [item]
+    assert rescanned.snapshot.leftover_cleanup.reclaimable_bytes == 0
+    assert after_change.snapshot is not None
+    assert after_change.snapshot.leftover_cleanup.unverified_worktree_ids == []
+    assert after_change.snapshot.leftover_cleanup.reclaimable_bytes == reclaimable
+
+
+@pytest.mark.asyncio
+async def test_trust_file_updates_take_effect_on_next_refresh_without_restart(
+    tree: Tree,
+    services: Callable[..., StorageUsageService],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: An old unclaimed linked worktree whose repo is not yet trusted,
+    and a running ``StorageUsageService`` using the default persisted trust file.
+    *Do*: Refresh, write the repo into ``trusted_folders.toml`` on disk, and
+    refresh again.
+    *Assert*: The first refresh does not offer the worktree; the second does,
+    without restarting the service.
+    """
+    # Prepare
+    from vibe.core.trusted_folders import TrustedFoldersManager
+
+    wt = tree.worktree("newly-trusted", claim=False, size=10_000)
+    _age_tree(wt, 3600)
+    _age_tree(tree.index_of("newly-trusted").parent, 3600)
+    item = "repo-0123456789ab/newly-trusted"
+    service = services()
+    updates = _Updates()
+    service.listen(updates)
+
+    # Do
+    before = await _refreshed(service, updates)
+    store = TrustedFoldersManager.read_file()
+    store.add_trusted(tree.home / "repo")
+    after = await _refreshed(service, updates, full=True)
+
+    # Assert
+    assert before.snapshot is not None and after.snapshot is not None
+    assert before.snapshot.leftover_cleanup.worktree_ids == []
+    assert after.snapshot.leftover_cleanup.worktree_ids == [item]

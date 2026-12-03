@@ -47,8 +47,8 @@ handshake = {
     },
 }
 request_methods = {"session/read"}
-screen_contains = ("Added a vibe --resume example", "/projects/website")
-screen_excludes = ("Refresh the docs for the new flag",)
+screen_contains = ("Added a vibe --resume example", "/projects/website", _DOCS[-8:])
+screen_excludes = ("Refresh the docs for the new flag", _DOCS)
 
 # Down highlights the docs session; once the highlight rests its conversation is read.
 timeline: Timeline = [

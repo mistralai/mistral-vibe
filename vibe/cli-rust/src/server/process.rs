@@ -56,7 +56,11 @@ impl RequestFailure {
     /// The callback is settled or unknown, so no answer can reach it.
     pub fn is_callback_gone(&self) -> bool {
         self.is_not_found()
-            || matches!(self, Self::Rpc(error) if error.code.as_str() == Some("callback_closed"))
+            || matches!(
+                self,
+                Self::Rpc(error)
+                    if matches!(error.code.as_str(), Some("callback_closed" | "conflict"))
+            )
     }
 }
 

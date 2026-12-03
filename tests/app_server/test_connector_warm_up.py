@@ -11,6 +11,7 @@ import pytest
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._runtime import HarnessProcess
 from vibe.core.identity_cache import IdentityCache
+from vibe.setup.auth.whoami import HttpAccountGateway, SharedAccountGateway
 
 _start_connector_warm_up = HarnessProcess.start_connector_warm_up
 
@@ -136,14 +137,20 @@ async def test_a_process_fetches_once_however_old_its_disk_copy_is(
         build_test_vibe_config(enable_connectors=True)
     )
     earlier = SharedConnectorCatalog(
-        identity=IdentityCache(), cache_path=cache_path, fetch_bootstrap=fetch
+        identity=IdentityCache(),
+        account_reads=SharedAccountGateway(HttpAccountGateway()),
+        cache_path=cache_path,
+        fetch_bootstrap=fetch,
     )
     await ConnectorCatalogService(
         earlier, implicit_source_enabled=False
     ).resolve_catalog(orchestrator)
     fetches = 0
     shared = SharedConnectorCatalog(
-        identity=IdentityCache(), cache_path=cache_path, fetch_bootstrap=fetch
+        identity=IdentityCache(),
+        account_reads=SharedAccountGateway(HttpAccountGateway()),
+        cache_path=cache_path,
+        fetch_bootstrap=fetch,
     )
 
     # Do
@@ -191,6 +198,7 @@ async def test_a_failed_warm_up_does_not_hold_back_the_first_session(
     service = ConnectorCatalogService(
         SharedConnectorCatalog(
             identity=IdentityCache(),
+            account_reads=SharedAccountGateway(HttpAccountGateway()),
             cache_path=tmp_path / "connectors.json",
             fetch_bootstrap=fetch,
         ),
@@ -242,13 +250,19 @@ async def _stale_copy_service(
 
     await ConnectorCatalogService(
         SharedConnectorCatalog(
-            identity=IdentityCache(), cache_path=cache_path, fetch_bootstrap=before
+            identity=IdentityCache(),
+            account_reads=SharedAccountGateway(HttpAccountGateway()),
+            cache_path=cache_path,
+            fetch_bootstrap=before,
         ),
         implicit_source_enabled=False,
     ).resolve_catalog(orchestrator)
     service = ConnectorCatalogService(
         SharedConnectorCatalog(
-            identity=IdentityCache(), cache_path=cache_path, fetch_bootstrap=fetch
+            identity=IdentityCache(),
+            account_reads=SharedAccountGateway(HttpAccountGateway()),
+            cache_path=cache_path,
+            fetch_bootstrap=fetch,
         ),
         implicit_source_enabled=False,
     )

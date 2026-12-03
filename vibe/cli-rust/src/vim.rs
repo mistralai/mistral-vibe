@@ -11,7 +11,7 @@ use serde_json::Value;
 use crate::app::{App, ChatInput};
 use crate::chat_input::Action;
 use crate::utils::input_edit::line_bounds;
-pub use edit::caret;
+pub use edit::{caret, normal_caret};
 use edit::{delete, move_caret, past_mention, settle};
 use motion::{first_non_blank, last_char, left, next_word_start, prev_word_start, right, word_end};
 use operator::operator;
@@ -123,6 +123,13 @@ pub fn handle(
     }
     let mode = app.vim.mode;
     let plan = plan(&mut app.vim, &app.chat_input, key);
+    let keeps_column = plan.keys.iter().any(|&k| {
+        let k = crate::keymap::line_alias(k);
+        matches!(k.code, KeyCode::Up | KeyCode::Down) && k.modifiers.is_empty()
+    });
+    if !keeps_column {
+        app.chat_input.vertical_column = None;
+    }
     // The change that opens an Insert session and its typing undo as one step.
     if app.vim.mode == Mode::Insert {
         app.chat_input.edit_history.begin_group();

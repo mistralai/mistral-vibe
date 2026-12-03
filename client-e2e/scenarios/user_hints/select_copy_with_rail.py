@@ -1,0 +1,25 @@
+"""Copying a tip beside a rail chip yields cleanly to a wide copy notice instead of clipping mid-word."""
+
+from __future__ import annotations
+
+from e2e.app_server.events import todo, todo_item, turn_started, user_msg
+from e2e.app_server.scenario import Timeline, advance
+
+_TIP = "Run `/branch` to fork this conversation into a new session without changing this one."
+_DRAG_BRANCH = "\x1b[<0;10;33M\x1b[<32;16;33M\x1b[<0;16;33m"
+
+env = {"VIBE_REPLAY_USER_HINT": _TIP, "SSH_TTY": "/dev/pts/0"}
+
+expected_clipboard = "/branch"
+screen_contains = ("Copied", "≡ 0/1")
+screen_excludes = ("Tip:",)
+
+timeline: Timeline = [
+    "hi\r",
+    turn_started(),
+    user_msg("hi"),
+    todo([todo_item("t1", "Ship hints", "in_progress")]),
+    {"release": 4},
+    advance(30000),
+    _DRAG_BRANCH,
+]

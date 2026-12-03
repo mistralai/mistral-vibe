@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import os
 from pathlib import Path
 
@@ -59,16 +60,10 @@ def sample_skill_files(skill_dir: Path | None) -> list[str]:
     return sorted(files)[:SAMPLED_SKILL_FILES]
 
 
-def render_skill_result(
-    skill_info: SkillInfo, files: list[str], *, base_dir: str | None = None
-) -> SkillResult:
-    """Render a skill's content block.
-
-    ``base_dir`` overrides the skill's own directory, for a skill whose files
-    the model reads somewhere else, such as a copy in a sandbox.
-    """
-    skill_dir = base_dir or skill_info.skill_dir
-
+@functools.lru_cache(maxsize=512)
+def _render_skill_content(
+    name: str, prompt: str, skill_dir: str | None, files: tuple[str, ...]
+) -> str:
     file_lines = "\n".join(f"<file>{f}</file>" for f in files)
     base_dir_lines: list[str] = []
     if skill_dir is not None:
@@ -77,11 +72,11 @@ def render_skill_result(
             "Relative paths in this skill are relative to this base directory.",
         ]
 
-    output = "\n".join([
-        skill_content_marker(skill_info.name),
-        f"# Skill: {skill_info.name}",
+    return "\n".join([
+        skill_content_marker(name),
+        f"# Skill: {name}",
         "",
-        skill_info.prompt.strip(),
+        prompt,
         "",
         *base_dir_lines,
         "Note: file list is sampled.",
@@ -92,7 +87,20 @@ def render_skill_result(
         "</skill_content>",
     ])
 
+
+def render_skill_result(
+    skill_info: SkillInfo, files: list[str], *, base_dir: str | None = None
+) -> SkillResult:
+    """Render a skill's content block.
+
+    ``base_dir`` overrides the skill's own directory, for a skill whose files
+    the model reads somewhere else, such as a copy in a sandbox.
+    """
+    skill_dir = base_dir or skill_info.skill_dir
     resolved_skill_dir = None if skill_dir is None else str(skill_dir)
+    output = _render_skill_content(
+        skill_info.name, skill_info.prompt.strip(), resolved_skill_dir, tuple(files)
+    )
     return SkillResult(
         name=skill_info.name, content=output, skill_dir=resolved_skill_dir
     )

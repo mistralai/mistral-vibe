@@ -51,12 +51,14 @@ pub mod notice;
 pub mod plugins;
 mod popup_box;
 pub mod pr_row;
+pub mod provider_key;
 pub mod proxy_setup;
 pub mod pulse;
 pub mod question_app;
 mod question_layout;
 pub(crate) mod question_other;
 mod question_rows;
+mod question_tabs;
 pub mod rail;
 pub mod rail_window;
 pub mod recording_indicator;
@@ -90,6 +92,7 @@ pub(crate) mod trust_folders_selection;
 mod trust_folders_text;
 pub mod trusted_folders;
 pub mod trusted_folders_add;
+pub mod user_hint;
 pub mod visual_lines;
 pub mod voice_app;
 
@@ -158,6 +161,7 @@ fn draw_session_screen(app: &mut App, f: &mut Frame, area: ratatui::layout::Rect
         Focus::McpOAuth => mcp_oauth::draw(app, f, area),
         Focus::ConnectorAuth => connector_auth::draw(app, f, area),
         Focus::Rewind => rewind::draw(app, f, area),
+        Focus::ProviderKey => provider_key::draw(app, f, area),
         Focus::ThemePicker => theme_picker::draw(app, f, area),
         Focus::ModelPicker => model_picker::draw(app, f, area),
         Focus::LogLevelPicker => log_level_picker::draw(app, f, area),
@@ -201,7 +205,7 @@ fn draw_base(app: &mut App, f: &mut Frame, area: ratatui::layout::Rect) {
     f.buffer_mut().set_style(area, theme::screen_style());
 
     // `#loading-area`: 3 rows on a fresh session (narrator/hint), else 2.
-    let loading_height = loading_height(app, area.width);
+    let loading_height = loading_height(app, area.width, area.height);
     // The shared slash-command/file popup sits above the input box.
     completion_popup::reconcile_scroll(app, area.width);
     let popup_height = completion_popup::popup_height(app, area.width);
@@ -277,6 +281,6 @@ fn draw_base(app: &mut App, f: &mut Frame, area: ratatui::layout::Rect) {
     bottom_bar::draw(app, f, chunks[6]);
     selection::overlay(app, f);
     code_preview::draw(app, f, chunks[0]);
-    draw_loading_area(app, f, chunks[1]);
+    draw_loading_area(app, f, chunks[1], area.height);
     selection::loading_region(app, f, chunks[1]);
 }

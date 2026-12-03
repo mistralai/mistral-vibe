@@ -29,10 +29,13 @@ from vibe.core.platform_auth import (
     PlatformCredentialTarget,
     TelemetryAuthMechanismSource,
 )
+from vibe.observability.logging import logger
 from vibe.setup.auth._auth_mechanism import (
     AuthMechanism,
     AuthMechanismSource,
+    ResolvedAuthMechanism,
     effective_cli_auth_mechanism,
+    read_persisted_auth_mechanism,
     resolve_cli_auth_mechanism,
 )
 from vibe.setup.auth._oidc_tenant import OidcTenantResolver
@@ -88,10 +91,9 @@ def select_platform_credentials(
     # For a CLI connection bound to API-key mode, read API-key sources directly
     # (``bypass_oidc=True``) so a rollout flag flip or another CLI's OIDC setup
     # cannot hijack this connection. For a non-CLI connection, keep
-    # ``cli_oidc=False, bypass_oidc=False`` so it never borrows the CLI session.
+    # ``bypass_oidc=False`` so it never borrows the CLI session.
     return ApiKeyPlatformCredentialProvider(
         api_key_env_var,
-        cli_oidc=False,
         bypass_oidc=_is_cli(client) and cli_mechanism is AuthMechanism.API_KEY,
         mechanism_source=mechanism_source,
     )
@@ -167,6 +169,15 @@ class ConnectionCredentialSelection:
                 self._cli_mechanism_source = cli_mechanism_source
             else:
                 resolved = resolve_cli_auth_mechanism()
+                if (
+                    resolved.mechanism is AuthMechanism.API_KEY
+                    and read_persisted_auth_mechanism() is AuthMechanism.OIDC
+                ):
+                    logger.info(
+                        "Using explicit %s environment variable instead of persisted "
+                        "OIDC for this connection",
+                        MISTRAL_API_KEY_ENV,
+                    )
                 self._cli_mechanism = resolved.mechanism
                 self._cli_mechanism_source = resolved.source
         self._cli_oidc: PlatformCredentialProvider | None = None
@@ -208,12 +219,48 @@ class ConnectionCredentialSelection:
             self._cli_oidc = None
         return self._cli_mechanism
 
+    def rebind_cli_mechanism(
+        self, resolved: ResolvedAuthMechanism | None = None
+    ) -> AuthMechanism | None:
+        """Apply a re-resolved CLI auth mechanism to this connection and drop
+        any cached CLI OIDC provider. Callers sharing an ``OidcTenantResolver``
+        invalidate it once at the host level.
+
+        Desktop and connection-credentialed clients are unaffected. Returns the
+        new bound CLI mechanism, or ``None`` when this connection is not
+        CLI-bound.
+        """
+        if self._connection is not None or not _is_cli(self._client):
+            return None
+        binding = resolved if resolved is not None else resolve_cli_auth_mechanism()
+        self._cli_mechanism = binding.mechanism
+        self._cli_mechanism_source = binding.source
+        self._cli_oidc = None
+        return self._cli_mechanism
+
     def __call__(self, api_key_env_var: str) -> PlatformCredentialProvider:
         if self.uses_cli_oidc(api_key_env_var):
             if self._cli_oidc is None:
                 self._cli_oidc = self._select(api_key_env_var)
             return self._cli_oidc
         return self._select(api_key_env_var)
+
+    def known_cli_oidc_principals(self, *, include_unbound: bool = False) -> set[str]:
+        from vibe.core.platform_auth import CachedPrincipal
+        from vibe.setup.auth._cli_oidc_platform_credentials import (
+            CliOidcPlatformCredentialProvider,
+        )
+
+        if isinstance(self._cli_oidc, CliOidcPlatformCredentialProvider):
+            return self._cli_oidc.known_principals()
+        if isinstance(self._cli_oidc, CachedPrincipal):
+            principal = self._cli_oidc.cached_principal()
+            return {principal} if principal is not None else set()
+        if self.uses_cli_oidc() or (
+            include_unbound and self._connection is None and _is_cli(self._client)
+        ):
+            return CliOidcPlatformCredentialProvider(self._tenants).known_principals()
+        return set()
 
     def invalidate_cli_oidc(self) -> None:
         if self._cli_oidc is None:
@@ -241,18 +288,11 @@ class ConnectionCredentialSelection:
 
 def cli_process_credentials(api_key_env_var: str) -> PlatformCredentialProvider:
     """The selection for a CLI process's own clients (``vibe-acp`` audio),
-    which run outside any app-server connection. Each client discovers its
-    tenant once, with its own resolver.
+    which run outside any app-server connection.
     """
-    resolved = resolve_cli_auth_mechanism()
-    return select_platform_credentials(
-        client=ClientInfo(name="vibe_cli_process", version="", entrypoint="cli"),
-        connection=None,
-        tenants=OidcTenantResolver(),
-        api_key_env_var=api_key_env_var,
-        cli_mechanism=resolved.mechanism,
-        cli_mechanism_source=resolved.source,
-    )
+    from vibe.core.platform_auth._mistral import default_platform_credentials
+
+    return default_platform_credentials(api_key_env_var)
 
 
 __all__ = [
@@ -261,6 +301,7 @@ __all__ = [
     "AuthMechanismSource",
     "ConnectionCredentialSelection",
     "DesktopCredentialUnavailable",
+    "ResolvedAuthMechanism",
     "cli_process_credentials",
     "select_platform_credentials",
     "uses_cli_oidc",

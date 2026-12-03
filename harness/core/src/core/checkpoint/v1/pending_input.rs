@@ -124,7 +124,7 @@ impl CheckpointPendingInput {
                         PendingEntry::Steering(message.restore_steering(STEERING_LABEL)?)
                     }
                     CheckpointPendingEntry::Notification { notification } => {
-                        PendingEntry::Notification(notification.restore())
+                        PendingEntry::Notification(notification.restore()?)
                     }
                 })
             })

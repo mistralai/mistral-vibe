@@ -115,13 +115,13 @@ fn agent_config_includes_budget_fields_when_set() {
 #[test]
 fn agent_config_includes_agent_policy_and_auto_approve() {
     let config = AgentConfig {
-        agent: Some("lean".into()),
+        agent: Some("reviewer".into()),
         approval_policy: Some("ask".into()),
         auto_approve: true,
         ..Default::default()
     };
     let json = serde_json::to_value(&config).unwrap();
-    assert_eq!(json.get("agent").and_then(Value::as_str), Some("lean"));
+    assert_eq!(json.get("agent").and_then(Value::as_str), Some("reviewer"));
     assert_eq!(
         json.get("approvalPolicy").and_then(Value::as_str),
         Some("ask")

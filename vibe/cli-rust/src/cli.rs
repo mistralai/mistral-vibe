@@ -124,7 +124,7 @@ pub struct Cli {
     #[arg(long = "output-dir", value_name = "DIR", overrides_with = "output_dir")]
     pub output_dir: Option<PathBuf>,
 
-    /// Agent to use (e.g. lean, or custom from ~/.vibe/agents/NAME.toml).
+    /// Agent to use (default, or custom from ~/.vibe/agents/NAME.toml).
     /// Defaults to the 'default_agent' config setting. Approval policy names
     /// are still accepted for compatibility.
     #[arg(long = "agent", value_name = "NAME", overrides_with = "agent")]

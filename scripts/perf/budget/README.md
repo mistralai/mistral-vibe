@@ -8,13 +8,37 @@ It counts deterministic things, not wall time, so it gates PRs on shared CI agen
 cd vibe
 uv run python -m scripts.perf.budget run            # ~20 s; exit 1 on a violation
 uv run python -m scripts.perf.budget run --runtime local --runtime target   # side by side
-uv run python -m scripts.perf.budget run --runs 5 --update   # recalibrate from 5 runs
+uv run python -m scripts.perf.budget run --runs 5 --update   # experiments only: do not commit
 uv run python -m scripts.perf.budget check report.json...    # re-check saved reports
 ```
+
+The committed limits come from CI reports (see [Budgets](#budgets) for how to
+recalibrate). A local `--update` is for experiments, not for committing: macOS counts
+differ, and `--update` refuses to drop an `outside:bytes_written` limit that a run
+without `/proc` could not measure.
 
 `--runtime` picks what sessions run on: `local` (the local runtime through the Session
 API, the default), `local-direct` (`experimental_local_runtime_session_api = false`) or
 `target` (`experimental_target_runtime = true`).
+
+In CI (Buildkite `dashboard-prs`, `tools/buildkite-pipeline/steps/units/vibe_ci.py`), these
+steps run in parallel on every PR that touches `vibe/**` or `agents/harness/harness/**`:
+
+| step | runs | on failure |
+|---|---|---|
+| `vibe-app-server-budgets` | `run --runtime local --out perf-budget/local.json --summary perf-budget/local.md` (workload ~30 s, lane ~1.5 min on 2 CPU / 8 GB) | retried once on exit 1 (a budget violation or a run that stopped early; a malformed `budgets.toml` or report, exit 2, is not retried), then blocks the PR; the summary becomes an error annotation, which a passing retry removes |
+| `vibe-perf-bench-smoke` | `VIBE_PERF_SMOKE=1 uv run pytest tests/scripts/perf/test_perf_smoke.py -n 0 --timeout 900` | blocks the PR |
+
+CI does not run the target runtime: no session uses it yet, and its counts move whenever
+it gains I/O. Its limits stay in `budgets.toml` as last calibrated, and `run --runtime
+target` still measures it by hand, but nothing exercises that path any more, so expect to
+fix the workload or its `[runtimes.target]` entries before trusting it again. To gate it,
+add its lane back to `vibe_ci.py` and recalibrate its limits from that lane's CI runs (see
+[Budgets](#budgets)); keep it soft-fail while `session/resume` after a restart fails there
+(`invalid_params` on `notice.detail`,
+[HAR-1586](https://linear.app/mistral-ai/issue/HAR-1586)).
+
+The report is a build artifact, and the lane's log says how long the workload took.
 
 `--python` and `--pythonpath` run the app server from another interpreter or tree
 (e.g. a harness copy with a native build).
@@ -58,15 +82,16 @@ Python's audit events and `os.fsync`, not runtime code. Paths are relative to
 | `bytes_opened_read:<path>` | size of files opened to read |
 | `fsync:` / `remove:` / `listdir:` `<path>` | `os.fsync`, `os.remove`, `os.listdir`/`os.scandir` |
 | `spawn:<program>` / `fork` | `subprocess.Popen`, `os.posix_spawn`, `os.system`, `os.fork` (git by subcommand) |
-| `probe:<name>` | `sys.audit("vibe.perf.count", name, amount)`: the one hook a runtime calls to report work only it can see (a no-op without a listener) |
+| `probe:<name>` | `sys.audit("vibe.perf.count", name, amount)` plus `probe:http_client_created` (`httpx`/`httpx2` `AsyncClient` and `Client` instantiations) |
 | `local:store_read:<kind>:<request>` / `local:store_read_bytes:<kind>` | local runtime only: its store's `Session store read … kind= bytes= caller=` DEBUG line |
 | `loop:<counter>` | the same event, when it ran on an event-loop thread |
 | `memory:gc_objects_per_session` / `memory:traced_kib_per_session` | gc objects and tracemalloc growth across `resume`, per held session |
 | `unsupported:<method>` / `error:<method>:<code>` | requests a runtime refused (`target_runtime_unsupported`) or failed; the run goes on, and the check fails unless the refusal is a known gap |
 | `client:notifications:<method>` / `client:notification_bytes` | what the server sent the client during the phase, counted by the driver |
-| `outside:bytes_written`, `outside:rchar`, `outside:syscr`, `outside:syscw`, `outside:rss_kib` | measured from outside the process: `/proc/<pid>/io` (Linux only) and `ps` RSS |
+| `outside:bytes_written`, `outside:rchar`, `outside:syscr`, `outside:syscw`, `outside:rss_kib`, `outside:open_fds`, `outside:live_children`, `outside:cpu_ms` | measured from outside/OS: `/proc/<pid>/io` (Linux only), `/proc/<pid>/fd` or `/dev/fd` (open FDs), `ps` RSS and live descendant children, and bracketed `RUSAGE_SELF` CPU ms |
 
-`outside:bytes_written` is gated once a limit exists for it; the others are reported as the OS counts them (`rchar` and the syscall counts include pipes and sockets, and how many syscalls a message takes depends on scheduling). If the subtraction ever goes below zero (a child process wrote to the driver or the model), the difference shows as `outside:unaccounted_bytes`. `outside:bytes_written` is the process's `wchar` minus what the workload knows it sent elsewhere: its stdout to the driver (RPC answers and notifications), the counters snapshots, and the requests the fake model received. What is left is mostly file writes (journals, store files, logs). It is counted for the whole process, not per file: which file grew shows in the per-path opens, replaces and their callers, so a change that makes each journal append bigger without adding appends shows only in this total. macOS has no such count, so runs there gate written bytes only through `bytes_replaced:`.
+`outside:bytes_written` is gated on its run total once a limit exists for it (`--update` gives
+it at least 16 KiB); the others are reported as the OS counts them (`rchar` and the syscall counts include pipes and sockets, and how many syscalls a message takes depends on scheduling). If the subtraction ever goes below zero (a child process wrote to the driver or the model), the difference shows as `outside:unaccounted_bytes`. `outside:bytes_written` is the process's `wchar` minus what the workload knows it sent elsewhere: its stdout to the driver (RPC answers and notifications), the counters snapshots, and the requests the fake model received. What is left is mostly file writes (journals, store files, logs). It is counted for the whole process, not per file: which file grew shows in the per-path opens, replaces and their callers, so a change that makes each journal append bigger without adding appends shows only in this total. macOS has no such count, so runs there gate written bytes only through `bytes_replaced:`.
 Desktop's own request pattern (how many `session/read` per view) is client behaviour,
 budgeted by agent-local-runner's tests; here the requests per action are fixed and the
 server's answers (notifications) are counted.
@@ -81,41 +106,80 @@ when and how long, not what blocked; the `loop:` counters say what ran on the lo
 
 ## Budgets
 
-- `[runtimes.<runtime>.phases.<phase>.limits]`: one number per counter, written by
-  `--update` from at least 3 runs per phase that settled with no failed request
-  (calibrate on the machine type that checks). A count that was the same in every run
-  keeps that number (+10 % from 10 up, for scheduling under load); one that varied
-  gets its worst + 25 %; bytes and memory get + 50 %. Phases with fewer comparable
-  runs keep their limits, and `--update` says so. A counter with no limit and no rule
-  fails as *unbudgeted*, so new work always shows up as a diff of this file.
+Counters are budgeted at two levels. Work a request does is budgeted per phase, so a
+regression shows in the phase that does it. Work on timers or in the background (the
+session index rewrite, left-turn lock refreshes, store and journal compaction, the
+worktree sweep 45 s after a server starts, the bytes the process writes) lands in whichever phase is running, and moves between phases from
+one run to the next: it is budgeted on its total over the whole run. Which counters are
+run-level is a hand-written list of globs; everything else is per phase.
+
+- `[[run.counters]]`: hand-written groups of globs, each with the `reason` its counters
+  run on timers or in the background. A counter they match is checked on its run total
+  (the sum of its per-phase counts), never per phase. Failed and refused requests and
+  memory stay per phase.
+- `[runtimes.<runtime>.run.limits]`, `[runtimes.<runtime>.phases.<phase>.limits]`: one
+  number per counter (the run total, or the phase's count), written by `--update` from
+  at least 3 comparable runs (calibrate on the machine type that checks). A phase is
+  comparable when it settled, had no failed request and saw what its runtime expects
+  (`[runtimes.<runtime>.expects]`); a run, when every budgeted phase is there and every
+  phase is comparable. A count that was the same in every run keeps that
+  number (+10 % from 10 up, for scheduling under load; a run total gets at most + 4, one
+  more timer batch, since requests do most of these counts too); one that varied gets
+  its worst + 25 %; bytes and memory get + 50 %, and `outside:bytes_written` at least
+  16 KiB. A run total of bytes gets + 10 %: those totals agree within 0.4 % between
+  runs, and + 50 % of the ~2 MB a run writes would let every journal append grow by half
+  unnoticed. Only `outside:bytes_written`, the whole process's writes, gets at least
+  + 64 KiB (a few timer batches' writes); on one file's few KB that much would let each
+  rewrite grow several times over. Limits with
+  fewer comparable runs stay as they are, and `--update` says so (the target runtime's
+  run limits, while its `relaunch` and `resume` fail). A counter with no limit and no
+  rule at its level fails as *unbudgeted*, so new work always shows up as a diff of this
+  file.
 - `[runtimes.<runtime>.gaps]`: requests a runtime is known to refuse, with why. Any
   other refusal, any failed request, a phase that never settled and a budgeted phase
   missing from the report always fail.
 - `[runtimes.<runtime>.expects]`: work a phase waits for before it ends (e.g.
   `left-turns-claim` in `start` and `relaunch`), with why. A phase that gave up
   waiting fails as `expected:<name>` on the runtimes that list it, and calibrates
-  nothing.
-- `[rules]`, `[runtimes.<runtime>.phases.<phase>.rules]`: hand-written globs that bound the sum of
-  counters without a limit of their own, for work that follows a timer and lands in
-  whichever phase is running.
+  nothing. A name `check.py` does not know (`EXPECTED_NAMES`, which the workload's
+  `Expected` must use too) is a budgets.toml of the wrong shape.
+- `[run.rules]`: hand-written globs that bound the run total of the counters they match
+  that have no run limit of their own (timer work whose count follows the clock). Their
+  keys are run-level too, without a `[[run.counters]]` glob. `[rules]` and `[runtimes.<runtime>.phases.<phase>.rules]` do the same per
+  phase.
 - `[why]`: what a counter costs, printed with each violation.
 
 The summary puts the runtimes side by side per phase, in runtime-agnostic families
 (file opens, replaces, bytes written, fsyncs, spawns, work on the loop, syscalls, RSS,
-memory per session, refusals), and marks 🔺 where a runtime does over 10 % more than the
-first one.
+memory per session, refusals), then in a `run` row the run totals of the run-level
+counters, and marks 🔺 where a runtime does over 10 % more than the first one.
 
-A violation names the runtime and phase, the counter, its budget, the actual value and the top
-callers (innermost three `vibe`/harness frames):
+A violation names the runtime and phase (or `run`), the counter, its budget, the actual
+value and the top callers (innermost three `vibe`/harness frames). For `run`, it also
+says which phases the count came from, and the callers are summed over them:
 
 ```text
 [local/views] local:store_read:full:session/read: 4, no budget (unbudgeted counter)
     why: A full store load reads and parses a session's whole history (…)
          4  vibe/app_server/_unified_harness_backend_adapter.py:9120 _read_session < …
+[local/run] open_read:home:config.toml: 104, budget 96
+    by phase: start 2, turns 20, listings 4, views 16, relaunch 12, cold-views 16, resume 34
 ```
 
-When the extra work is intended, raise the number in the same PR (or run `--update`
-on the PR head) so reviewers see the cost. When a PR removes work, lower it.
+When the extra work is intended, raise the number in the same PR (or recalibrate from
+the PR head's CI reports, below) so reviewers see the cost. When a PR removes work, lower it.
+
+The limits are calibrated on the Linux CI image, which gates. macOS counts differ in a
+few places (for example how often a chunk file is rewritten after a restart, and no
+`outside:` counts at all), so a local macOS run can report a counter over its Linux
+limit. To recalibrate, download `perf-budget/local.json` from at least 3 CI runs of the
+budget lane, across at least 2 builds (retry the failed jobs; a passed job can only be
+rerun with the whole build), then run
+`check <reports> --update` from `vibe/`. Some counts (notifications after a restart, the
+number of history entries a turn adds) vary between runs; runs from one build can agree by
+chance and leave such a counter with no slack. Older runs of the same app-server code
+still count: drop the counters a change made non-comparable (for example their
+`outside` section) before adding them.
 
 ## Related unit-level budgets
 

@@ -536,3 +536,91 @@ fn a_zero_limit_is_rejected() {
         "unexpected error: {error}"
     );
 }
+
+const RETRY_LOOP: &str = "async function main() { for (let i = 0; i < 6; i++) { try { await tools.file_system.read_file({ path: 'notes.txt' }); } catch (error) {} } return 'gave up'; }";
+
+///
+/// *Prepare*: A program retries a `read_file` call that keeps failing the same way.
+/// *Do*: Fail its first three reads.
+/// *Assert*: The program stops before its fourth read: Core commits that read as never started
+/// with `RepeatedToolFailure`, finishes `run_typescript` with a failure that lists the calls, and
+/// completes the turn with `repeated_tool_failure` without asking the model again.
+///
+#[test]
+fn a_program_retrying_a_failing_call_stops_before_the_call_past_the_limit() {
+    // Prepare
+    let turn_id = "turn-program-repeated-failure";
+    let call_id = "program";
+    let arguments = json!({"path": "notes.txt"});
+    let mut runtime = SynchronousRuntime::new(limited_config());
+    let completion = runtime.start_turn(turn_id, "read the notes");
+    let mut read = runtime
+        .complete_with_typescript_program(
+            turn_id,
+            &completion,
+            call_id,
+            RETRY_LOOP,
+            [runtime_tool("file_system.read_file", arguments.clone())],
+        )
+        .only_action();
+
+    // Do
+    for _ in 1..LIMIT {
+        let failure = file_read_failure(&read, READ_ERROR);
+        read = runtime
+            .apply(
+                failure.clone(),
+                running(turn_id)
+                    .dispatch(runtime_tool("file_system.read_file", arguments.clone()))
+                    .observe_tool_result(&read, &failure),
+            )
+            .only_action();
+    }
+    let failure = file_read_failure(&read, READ_ERROR);
+
+    // Assert
+    let error = json!({
+        "code": "RepeatedToolFailure",
+        "message": "run_typescript stopped before its next tool call because the same tool call failed repeatedly.",
+        "retryable": false,
+        "details": null,
+    });
+    let program_error = json!({
+        "name": "RepeatedToolFailure",
+        "message": error["message"],
+    });
+    let stopped = json!({
+        "type": "failure",
+        "content": [
+            {"type": "text", "text": format!("run_typescript failed: {program_error}")},
+            {"type": "text", "text": program_call_summary(&[
+                "tools.file_system.read_file 1-3: failed, check effects",
+                "tools.file_system.read_file 4: never started",
+            ])},
+        ],
+        "error": error,
+    });
+    runtime.apply(
+        failure.clone(),
+        completed(turn_id, vec![json!({"type": "text", "text": STOP_MESSAGE})])
+            .observe_tool_result(&read, &failure)
+            .observe(json!({
+                "type": "tool_result_committed",
+                "turn_id": turn_id,
+                "action_id": crate::core::testing::tool_action_id("programmatic", "typescript:3:program:3:tool:3"),
+                "call_id": "typescript:3:program:3:tool:3",
+                "call": {
+                    "type": "runtime_builtin",
+                    "name": "file_system.read_file",
+                    "arguments": arguments,
+                },
+                "result": {
+                    "type": "failure",
+                    "content": [{"type": "text", "text": error["message"]}],
+                    "error": error,
+                },
+            }))
+            .observe_tool_execution_finished(call_id, stopped)
+            .observe(turn_completed_at_repeated_failure(turn_id)),
+    );
+}

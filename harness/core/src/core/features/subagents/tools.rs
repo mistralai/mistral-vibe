@@ -417,14 +417,38 @@ fn is_missing_instructions(error: &jsonschema::ValidationError<'_>) -> bool {
 }
 
 /// What the spawn schema cannot state: `context` must read as a
-/// [`SpawnContext`] (Draft 7 counts `3.0` as an integer; serde does not).
-pub(crate) fn check_spawn_domain(arguments: &Value) -> Result<(), String> {
-    match arguments.get("context") {
-        Some(context) if SpawnContext::deserialize(context).is_err() => {
-            Err(invalid_context(context))
-        }
-        _ => Ok(()),
+/// [`SpawnContext`] (Draft 7 counts `3.0` as an integer; serde does not), and
+/// a generic child cannot take the name of one of `agent_types`: the model most
+/// likely meant that configuration, which a name alone would silently drop.
+/// The schema cannot list the names without changing the tool definition each
+/// time the catalog changes.
+pub(crate) fn check_spawn_domain(arguments: &Value, agent_types: &[String]) -> Result<(), String> {
+    if let Some(context) = arguments.get("context")
+        && SpawnContext::deserialize(context).is_err()
+    {
+        return Err(invalid_context(context));
     }
+    if arguments.get("config_name").is_none()
+        && let Some(name) = arguments.get("name").and_then(Value::as_str)
+        && agent_types.iter().any(|agent_type| agent_type == name)
+    {
+        return Err(format!(
+            "at /name: {}",
+            generic_child_named_after_config(name)
+        ));
+    }
+    Ok(())
+}
+
+/// The name is quoted once, first: a hook's rejected arguments are reported in
+/// at most 300 characters, and the advice must survive a long name.
+fn generic_child_named_after_config(name: &str) -> String {
+    let name = Value::from(name);
+    format!(
+        "{name} names an agent configuration, but without `config_name` the child is generic, \
+         with none of its instructions or tools. Pass that name as `config_name` and omit \
+         `instructions`, or choose another name for a generic child"
+    )
 }
 
 fn missing_instructions(forking: bool) -> String {
@@ -573,6 +597,7 @@ mod tests {
             Some(crate::core::tools::external::RuntimeBuiltinToolName::SubagentSpawn),
             schema,
             arguments,
+            &[],
         )
         .map_err(|rejection| rejection.detail(schema))
     }

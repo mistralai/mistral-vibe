@@ -355,9 +355,12 @@ Two settings apply to a whole app-server process, so to each of its runs. It
 takes them from the server's own `config.toml` when its first run starts. A run
 whose `config` sets `enable_system_trust_store` otherwise ends as a
 `config_error`. A run whose `config` sets another `log_level` goes on at the
-app-server's level, with a warning in its `warnings` and in the log. The
-app-server sets up no process-wide tracer, so no run's API key serves another
-run's traces.
+app-server's level, with a warning in its `warnings` and in the log. A run on
+the target runtime that exports OpenTelemetry spans (`enable_telemetry` and
+`enable_otel`) sends them to the destination of the first such run of the
+app-server: a run whose `otel_endpoint` or `otel_redaction` differs, or, without
+`otel_endpoint`, whose Mistral server or API key differs, exports nothing, so no
+run's API key serves another run's traces.
 
 Each app-server starts with `MALLOC_ARENA_MAX=2` unless the server's
 environment sets it. Its runs use many threads, and on Linux with glibc's

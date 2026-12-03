@@ -106,6 +106,7 @@ class _Client:
         self._next_id = 0
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._notifications: list[dict[str, Any]] = []
+        self._callbacks: list[dict[str, Any]] = []
         self._notified = asyncio.Condition()
         self._reader = asyncio.create_task(self._read())
 
@@ -118,6 +119,10 @@ class _Client:
             elif "id" not in message:
                 async with self._notified:
                     self._notifications.append(message)
+                    self._notified.notify_all()
+            elif message["method"] == "callback/call":
+                async with self._notified:
+                    self._callbacks.append(message["params"])
                     self._notified.notify_all()
 
     async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -583,6 +588,193 @@ async def test_a_failed_interrupt_is_reported_for_its_subagent_only(
     assert reader["name"] == "reader"
     assert reader["outcome"] == "interrupted"
     assert reader["error"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runtime_path", ["session_api", "direct"], indirect=True)
+async def test_turn_interrupt_on_subagent_session_id_stops_only_that_subagent(
+    client: _Client,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runtime_path: Literal["session_api", "direct"],
+) -> None:
+    """*Prepare*: A parent that spawns two subagents and answers without
+    waiting; neither answers.
+    *Do*: Read the first subagent's active turn ID, send ``turn/interrupt``
+    with a wrong ``expectedTurnId``, then with the real turn ID, then again
+    once stopped, and finally for an unknown session ID.
+    *Assert*: A wrong ``expectedTurnId`` fails with ``stale_turn`` naming the
+    child's active turn ID; the real ``turn/interrupt`` stops only the first
+    subagent while leaving the second running; interrupting once stopped
+    answers ``conflict``; an unknown ID answers ``not_found``.
+    """
+    del runtime_path
+    # Prepare
+    model = _held(spawn_two("analyst", "reader", _CHILD_TASK))
+    monkeypatch.setattr(EXECUTE_COMPLETION, model)
+    session = await _start(client, project)
+
+    # Do
+    try:
+        await session.run_turn(_SPAWNING_TASK)
+        await asyncio.wait_for(model.child_started.wait(), timeout=10)
+        listed = await session.call("session/subagents/read")
+        analyst_id = next(
+            s["sessionId"] for s in listed["subagents"] if s["name"] == "analyst"
+        )
+        analyst_state = await client.request("session/read", {"sessionId": analyst_id})
+        analyst_turn_id = analyst_state["state"]["session"]["status"]["activeTurnId"]
+
+        with pytest.raises(_RpcError) as stale_while_running:
+            await client.request(
+                "turn/interrupt",
+                {"sessionId": analyst_id, "expectedTurnId": "wrong-turn-id"},
+            )
+
+        interrupted = await client.request(
+            "turn/interrupt",
+            {"sessionId": analyst_id, "expectedTurnId": analyst_turn_id},
+        )
+        statuses: dict[str, str] = {}
+        for _ in range(100):
+            after_one = await session.call("session/subagents/read")
+            statuses = {s["name"]: s["status"] for s in after_one["subagents"]}
+            if statuses["analyst"] == "interrupted":
+                break
+            await asyncio.sleep(0.05)
+
+        analyst_history: list[dict[str, Any]] = []
+        for _ in range(100):
+            root_state = await client.request("session/read", {"sessionId": session.id})
+            analyst_history = [
+                entry
+                for entry in root_state["state"]["history"]
+                if entry.get("type") == "agent_result"
+                and entry.get("agentPath", "").endswith("/analyst")
+            ]
+            if analyst_history:
+                break
+            await asyncio.sleep(0.05)
+
+        with pytest.raises(_RpcError) as stale_after_stop:
+            await client.request(
+                "turn/interrupt",
+                {"sessionId": analyst_id, "expectedTurnId": analyst_turn_id},
+            )
+        with pytest.raises(_RpcError) as unknown_error:
+            await client.request(
+                "turn/interrupt",
+                {"sessionId": "unknown-subagent-id", "expectedTurnId": analyst_turn_id},
+            )
+        statuses_after_errors = {
+            s["name"]: s["status"]
+            for s in (await session.call("session/subagents/read"))["subagents"]
+        }
+    finally:
+        model.release.set()
+
+    # Assert
+    assert stale_while_running.value.error["code"] == "stale_turn"
+    assert stale_while_running.value.error["data"]["activeTurnId"] == analyst_turn_id
+    assert interrupted["accepted"] is True
+    assert statuses["analyst"] == "interrupted"
+    assert statuses["reader"] == "running"
+    assert any(
+        entry.get("message") == "Stopped by user" for entry in analyst_history
+    ), analyst_history
+    assert stale_after_stop.value.error["code"] == "conflict"
+    assert unknown_error.value.error["code"] == "not_found"
+    assert statuses_after_errors["reader"] == "running"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runtime_path", ["session_api", "direct"], indirect=True)
+async def test_turn_interrupt_on_subagent_session_id_stops_a_callback_waiting_subagent(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runtime_path: Literal["session_api", "direct"],
+) -> None:
+    """*Prepare*: A session with interactive approval callbacks whose parent
+    spawns a subagent that blocks waiting for approval on ``bash``.
+    *Do*: Wait for the subagent's approval callback, then send
+    ``turn/interrupt`` on that subagent's own ``sessionId`` and wait for
+    subagents to settle.
+    *Assert*: The interrupt is accepted, the wait settles, and the subagent's
+    status becomes interrupted.
+    """
+    del runtime_path
+    # Prepare
+    peer, transport = memory_transport_pair()
+    monkeypatch.setattr(
+        StdioJsonRpcTransport, "from_standard_streams", lambda: transport
+    )
+    monkeypatch.setattr(
+        EXECUTE_COMPLETION,
+        ScriptedModel({
+            _SPAWNING_TASK: [
+                ("run_typescript", {"code": spawn_only("writer", _CHILD_TASK)})
+            ],
+            _CHILD_TASK: [("bash", {"command": "touch blocked.txt"})],
+        }),
+    )
+    serving = asyncio.create_task(serve_stdio())
+    rpc = _Client(peer)
+    try:
+        await rpc.request(
+            "initialize",
+            {
+                "clientInfo": {"name": "subagents-test", "version": "1"},
+                "capabilities": {"callbackKinds": ["approval"]},
+            },
+        )
+        await rpc.notify("initialized", {})
+        started = await rpc.request(
+            "session/start",
+            {
+                "agentConfig": {
+                    "cwd": str(project),
+                    "approvalPolicy": ApprovalPolicyName.ASK.value,
+                    "trustWorkspace": True,
+                    "headless": False,
+                }
+            },
+        )
+        session = _Session(rpc, started["state"]["session"]["id"])
+
+        # Do
+        await session.run_turn(_SPAWNING_TASK)
+        async with rpc._notified:
+            await asyncio.wait_for(
+                rpc._notified.wait_for(
+                    lambda: any(
+                        cb.get("callback", {}).get("sessionId") != session.id
+                        for cb in rpc._callbacks
+                    )
+                ),
+                timeout=10,
+            )
+        [writer_cb] = [
+            cb
+            for cb in rpc._callbacks
+            if cb.get("callback", {}).get("sessionId") != session.id
+        ]
+        writer_id = writer_cb["callback"]["sessionId"]
+        writer_turn_id = writer_cb["callback"]["turnId"]
+
+        interrupted = await rpc.request(
+            "turn/interrupt", {"sessionId": writer_id, "expectedTurnId": writer_turn_id}
+        )
+        settled = await session.call("session/subagents/wait", timeoutMs=10_000)
+        read = await session.call("session/subagents/read")
+    finally:
+        await rpc.close()
+        await serving
+
+    # Assert
+    [writer] = read["subagents"]
+    assert interrupted["accepted"] is True
+    assert settled["settled"] is True
+    assert writer["status"] == "interrupted"
 
 
 def _fail_the_analysts_host_interrupt(monkeypatch: pytest.MonkeyPatch) -> None:

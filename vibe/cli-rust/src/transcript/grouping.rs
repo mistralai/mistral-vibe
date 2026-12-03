@@ -17,9 +17,9 @@ pub struct Group<'a> {
     pub first: bool,
     pub last: bool,
     pub finalized: bool,
-    /// Calls whose verb has a settled call, running ones included; empty except on the group's first entry.
+    /// Settled calls, and every call of a finalized group; empty except on the group's first entry.
     pub kinds: KindCounts<'a>,
-    /// Calls of a live group whose verb has no settled call yet; empty except on the group's first entry.
+    /// Calls of a live group still running; empty except on the group's first entry.
     pub running: KindCounts<'a>,
     pub reasoning: bool,
     /// A reasoning row of the live group is still streaming.
@@ -208,36 +208,20 @@ pub fn label_kind(kind: Option<&str>) -> &str {
     }
 }
 
-/// Kinds in first-seen order, as `(running, settled)`: a live group's call runs until it or a call sharing its verb settles.
+/// Kinds in first-seen order, as `(running, settled)`: a live group's call runs until it settles.
 pub(super) fn count_kinds<'a>(
     effects: impl Iterator<Item = &'a EffectEntry>,
     live: bool,
 ) -> (KindCounts<'a>, KindCounts<'a>) {
-    let kind_of = |effect: &'a EffectEntry| match effect.is_model_wait() {
-        true => "wait",
-        false => label_kind(effect.kind()),
-    };
-    // Waits have no count to tick; long-running subagents fold only into settled subagents.
-    let verb = |kind: &str| match kind {
-        "wait" => None,
-        "subagent" => Some("subagent"),
-        _ => Some(category(kind).map_or("called", |terms| terms.0)),
-    };
-    let effects: Vec<&EffectEntry> = effects.collect();
-    let settled_verbs: HashSet<&str> = effects
-        .iter()
-        .filter(|effect| effect.is_terminal())
-        .filter_map(|effect| verb(kind_of(effect)))
-        .collect();
     let mut running = KindCounts::new();
     let mut settled = KindCounts::new();
     let mut paths = HashSet::new();
     for effect in effects {
-        let kind = kind_of(effect);
-        let is_running = live
-            && !effect.is_terminal()
-            && !verb(kind).is_some_and(|verb| settled_verbs.contains(verb));
-        let kinds = match is_running {
+        let kind = match effect.is_model_wait() {
+            true => "wait",
+            false => label_kind(effect.kind()),
+        };
+        let kinds = match live && !effect.is_terminal() {
             true => &mut running,
             false => &mut settled,
         };

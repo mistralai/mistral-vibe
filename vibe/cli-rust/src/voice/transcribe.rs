@@ -17,7 +17,7 @@ const EMPTY_RECORDING_MARKER: &str = "before sending any audio bytes";
 pub async fn transcribe(
     cfg: &TranscriptionConfig,
     credential_client: Option<&crate::server::Client>,
-    api_key: &str,
+    credential: &crate::credentials::RequestCredential,
     sample_rate: u32,
     chunks: UnboundedReceiver<Vec<u8>>,
     events: &Sender<VoiceEvent>,
@@ -27,7 +27,7 @@ pub async fn transcribe(
         .as_str()
         .into_client_request()
         .map_err(|e| format!("Bad transcription URL: {e}"))?;
-    let headers = crate::credentials::oidc::headers(credential_client, &url, api_key).await?;
+    let headers = crate::credentials::oidc::headers(credential_client, &url, credential).await?;
     for (name, value) in headers {
         let name = name
             .parse::<tokio_tungstenite::tungstenite::http::HeaderName>()

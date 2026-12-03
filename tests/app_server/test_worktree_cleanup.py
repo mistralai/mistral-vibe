@@ -2,8 +2,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import timedelta
+import json
+import os
 from pathlib import Path
 from threading import Event
+from typing import Any
 
 from git import Repo
 import pytest
@@ -13,7 +17,12 @@ from tests.stubs.worktree_snapshots import snapshot_ref
 from vibe.app_server._worktree_cleanup import WorktreeCleanup
 from vibe.app_server._worktree_session import SessionWorktrees
 from vibe.core.git.worktree import ManagedWorktree, PreparedWorktree, WorktreeRepository
-from vibe.core.git.worktree.record import WorktreeClaim
+from vibe.core.git.worktree.record import (
+    RECORD_FILENAME,
+    RESERVATION_GRACE_S,
+    WorktreeClaim,
+)
+from vibe.core.paths import SESSION_LOG_DIR, VIBE_HOME
 from vibe.core.trusted_folders import TrustedFoldersManager
 
 
@@ -201,10 +210,11 @@ def test_a_failed_reap_does_not_stop_later_cleanup(
         finished: SessionFinished,
         *,
         trust_store: TrustedFoldersManager | None = None,
+        **kwargs: Any,
     ) -> object:
         if managed.claim == failing_managed.claim:
             raise OSError("disk unavailable")
-        return reap_if_finished(managed, finished, trust_store=trust_store)
+        return reap_if_finished(managed, finished, trust_store=trust_store, **kwargs)
 
     monkeypatch.setattr(ManagedWorktree, "reap_if_finished", fail_first)
 
@@ -232,7 +242,7 @@ def test_a_failed_sweep_does_not_stop_later_cleanup(
     def unreadable() -> tuple[ManagedWorktree, ...]:
         raise OSError("claims unreadable")
 
-    monkeypatch.setattr(ManagedWorktree, "joined", unreadable)
+    monkeypatch.setattr(ManagedWorktree, "reap_candidates", unreadable)
 
     # Do
     cleanup.sweep()
@@ -289,11 +299,12 @@ def test_a_reap_that_fails_once_is_retried(
         finished: SessionFinished,
         *,
         trust_store: TrustedFoldersManager | None = None,
+        **kwargs: Any,
     ) -> object:
         attempts.append(1)
         if len(attempts) == 1:
             raise OSError("index.lock exists")
-        return reap_if_finished(target, finished, trust_store=trust_store)
+        return reap_if_finished(target, finished, trust_store=trust_store, **kwargs)
 
     monkeypatch.setattr(ManagedWorktree, "reap_if_finished", fail_once)
 
@@ -319,6 +330,7 @@ def test_retries_stop_after_the_last_delay(
         _finished: SessionFinished,
         *,
         trust_store: TrustedFoldersManager | None = None,
+        **_kwargs: Any,
     ) -> object:
         attempts.append(1)
         raise OSError("disk unavailable")
@@ -683,3 +695,302 @@ def test_a_mark_written_after_its_claim_is_deleted_leaves_nothing(
 
     # Assert
     assert not managed.claim.directory.exists()
+
+
+def _age_claim(managed: ManagedWorktree, age_s: float) -> None:
+    record = managed.claim.read()
+    assert record is not None
+    aged_at = record.claimed_at - timedelta(seconds=age_s)
+    managed.claim.write(record.model_copy(update={"claimed_at": aged_at}))
+    ts = aged_at.timestamp()
+    os.utime(managed.claim.directory / RECORD_FILENAME, (ts, ts))
+
+
+def _unattached_worktree(
+    root: Path, name: str, *, age_s: float = 0.0
+) -> tuple[PreparedWorktree, ManagedWorktree]:
+    with WorktreeRepository.open(root) as repository:
+        worktree = repository.prepare_auto(suggested_name=name)
+    managed = ManagedWorktree.at(worktree.root)
+    assert managed is not None
+    managed.claim.finish_starting()
+    if age_s > 0:
+        _age_claim(managed, age_s)
+    return worktree, managed
+
+
+def _write_saved_session(
+    root: Path,
+    session_id: str,
+    *,
+    archived_at: str | None = None,
+    working_directory: Path | None = None,
+    worktrees: tuple[Path, ...] = (),
+) -> Path:
+    session_dir = root / "unified" / session_id
+    session_dir.mkdir(parents=True, exist_ok=True)
+    (session_dir / "meta.json").write_text(
+        json.dumps({
+            "session_id": session_id,
+            "start_time": "2026-10-12T09:00:00+00:00",
+            "end_time": None,
+            "git_commit": None,
+            "git_branch": None,
+            "environment": (
+                {}
+                if working_directory is None
+                else {"working_directory": str(working_directory)}
+            ),
+            "worktrees": [{"path": str(path)} for path in worktrees],
+            "username": "tester",
+            "archived_at": archived_at,
+        })
+    )
+    return session_dir
+
+
+def test_startup_sweep_reaps_stale_unattached_claim_and_snapshots_dirty_work(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path)
+    worktree, managed = _unattached_worktree(
+        tmp_path, "stale-orphan", age_s=RESERVATION_GRACE_S + 60
+    )
+    (worktree.root / "dirty.txt").write_text("from crashed startup\n")
+    service = WorktreeCleanup(session_finished=lambda _dir: False, retry_delays=())
+
+    service.sweep()
+
+    assert service.wait_idle(timeout=30)
+    assert not worktree.root.exists()
+    assert managed.claim.read_recovery() is None
+    assert not managed.claim.directory.exists()
+    saved = repo.commit(snapshot_ref(repo, worktree.name))
+    assert saved.tree["dirty.txt"].data_stream.read() == b"from crashed startup\n"
+
+
+def test_startup_sweep_keeps_young_unattached_claim(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    worktree, _ = _unattached_worktree(tmp_path, "fresh-reservation")
+    service = WorktreeCleanup(retry_delays=())
+
+    service.sweep()
+
+    assert service.wait_idle(timeout=30)
+    assert worktree.root.is_dir()
+
+
+def test_startup_sweep_keeps_stale_unattached_claim_referenced_by_active_session_until_archived(
+    tmp_path: Path,
+) -> None:
+    _init_repo(tmp_path)
+    worktree, _ = _unattached_worktree(
+        tmp_path, "legacy-session-wt", age_s=RESERVATION_GRACE_S + 60
+    )
+    _write_saved_session(
+        SESSION_LOG_DIR.path, "legacy-session", working_directory=worktree.root
+    )
+    service = WorktreeCleanup(retry_delays=())
+
+    service.sweep()
+    assert service.wait_idle(timeout=30)
+    assert worktree.root.is_dir()
+
+    _write_saved_session(
+        SESSION_LOG_DIR.path,
+        "legacy-session",
+        archived_at="2026-10-12T10:00:00+00:00",
+        working_directory=worktree.root,
+    )
+    service.schedule(worktree.root)
+    assert service.wait_idle(timeout=30)
+    assert not worktree.root.exists()
+
+
+def test_startup_sweep_keeps_stale_unattached_claim_while_held(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    worktree, managed = _unattached_worktree(
+        tmp_path, "held-unattached", age_s=RESERVATION_GRACE_S + 60
+    )
+    managed.claim.add_holder("session-a")
+    _age_claim(managed, RESERVATION_GRACE_S + 60)
+    service = WorktreeCleanup(retry_delays=())
+
+    service.sweep()
+    assert service.wait_idle(timeout=30)
+    assert worktree.root.is_dir()
+
+    managed.claim.remove_holder("session-a")
+    service.schedule(worktree.root)
+    assert service.wait_idle(timeout=30)
+    assert not worktree.root.exists()
+
+
+def test_unattached_claim_held_without_session_dir_is_kept_on_close_and_sweep(
+    tmp_path: Path,
+) -> None:
+    _init_repo(tmp_path)
+    with WorktreeRepository.open(tmp_path) as repository:
+        worktree = repository.prepare_auto(suggested_name="no-log-session")
+    managed = ManagedWorktree.at(worktree.root)
+    assert managed is not None
+    managed.hold("no-log-session")
+    _age_claim(managed, RESERVATION_GRACE_S + 60)
+    managed.release_holder("no-log-session")
+    service = WorktreeCleanup(retry_delays=())
+
+    service.schedule(worktree.root)
+    service.sweep()
+
+    assert service.wait_idle(timeout=30)
+    assert worktree.root.is_dir()
+
+
+def test_startup_sweep_respects_extra_session_root_from_housekeeping(
+    tmp_path: Path,
+) -> None:
+    _init_repo(tmp_path)
+    worktree, _ = _unattached_worktree(
+        tmp_path, "custom-store-wt", age_s=RESERVATION_GRACE_S + 60
+    )
+    custom_root = tmp_path / "custom-sessions"
+    _write_saved_session(custom_root, "custom-session", worktrees=(worktree.root,))
+    service = WorktreeCleanup(retry_delays=())
+    housekeeping = in_process_worktree_housekeeping(service)
+    housekeeping.add_session_root(custom_root)
+
+    housekeeping.sweep()
+    assert service.wait_idle(timeout=30)
+    assert worktree.root.is_dir()
+
+
+def test_startup_sweep_respects_configured_save_dir_before_any_session_opens(
+    tmp_path: Path,
+) -> None:
+    _init_repo(tmp_path)
+    worktree, _ = _unattached_worktree(
+        tmp_path, "configured-store-wt", age_s=RESERVATION_GRACE_S + 60
+    )
+    custom_root = tmp_path / "configured-sessions"
+    _write_saved_session(
+        custom_root, "configured-session", working_directory=worktree.root
+    )
+    VIBE_HOME.path.mkdir(parents=True, exist_ok=True)
+    (VIBE_HOME.path / "config.toml").write_text(
+        f'[session_logging]\nsave_dir = "{custom_root.as_posix()}"\n'
+    )
+    service = WorktreeCleanup(retry_delays=())
+    housekeeping = in_process_worktree_housekeeping(service)
+
+    housekeeping.sweep()
+    assert service.wait_idle(timeout=30)
+    assert worktree.root.is_dir()
+
+
+def test_prune_scans_saved_sessions_once_outside_prune_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import vibe.app_server._worktree_cleanup as cleanup_module
+
+    _init_repo(tmp_path)
+    _unattached_worktree(tmp_path, "stale-a", age_s=RESERVATION_GRACE_S + 60)
+    _unattached_worktree(tmp_path, "stale-b", age_s=RESERVATION_GRACE_S + 60)
+    active_a, _ = _managed_worktree(tmp_path, "active-a")
+    active_b, _ = _managed_worktree(tmp_path, "active-b")
+    scans = 0
+    real_scan = cleanup_module.active_session_places
+
+    def counted_scan(
+        session_roots: tuple[Path, ...] | None = None,
+    ) -> tuple[Path, ...] | None:
+        nonlocal scans
+        scans += 1
+        return real_scan(session_roots)
+
+    monkeypatch.setattr(cleanup_module, "active_session_places", counted_scan)
+    service = WorktreeCleanup(session_finished=lambda _dir: False, retry_delays=())
+
+    removed = service.prune(1)
+
+    assert scans == 1
+    assert removed == 1
+    assert not active_a.root.exists() or not active_b.root.exists()
+
+
+@pytest.mark.parametrize("mode", ["empty", "dangling_git_file"])
+def test_an_empty_or_dangling_git_only_broken_checkout_is_reaped_automatically(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, mode: str
+) -> None:
+    """*Prepare*: A finished worktree whose checkout is empty or holds only a
+    dangling `.git` pointer file.
+    *Do*: Reap it in the background.
+    *Assert*: Removed automatically without writing an unremovable mark or warning.
+    """
+    import shutil
+
+    _init_repo(tmp_path)
+    worktree, managed = _managed_worktree(tmp_path, f"auto-{mode}")
+    for entry in worktree.root.iterdir():
+        if mode == "dangling_git_file" and entry.name == ".git":
+            continue
+        if entry.is_dir():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+    if mode == "dangling_git_file":
+        git_file = worktree.root / ".git"
+        admin = Path(
+            git_file.read_text(encoding="utf-8").strip().removeprefix("gitdir:").strip()
+        )
+        shutil.rmtree(admin)
+
+    cleanup = WorktreeCleanup(session_finished=_archived, retry_delays=())
+    with caplog.at_level("WARNING", logger="vibe"):
+        cleanup.schedule(worktree.root)
+        assert cleanup.wait_idle(timeout=30)
+
+    assert not worktree.root.exists()
+    assert managed.claim.read() is None
+    assert managed.claim.read_unremovable() is None
+    assert _warnings(caplog) == []
+
+
+@pytest.mark.parametrize("mode", ["empty", "dangling_git_file"])
+def test_startup_sweep_auto_reaps_previously_marked_empty_broken_checkout(
+    tmp_path: Path, mode: str
+) -> None:
+    """*Prepare*: An empty or dangling-git-only broken checkout that an earlier
+    build already marked in ``unremovable.json``.
+    *Do*: Run a startup sweep.
+    *Assert*: The pre-existing mark does not block auto-reap; the checkout and
+    its claim (including ``unremovable.json``) are removed.
+    """
+    import shutil
+
+    from vibe.core.git.worktree import BrokenCheckoutError
+
+    _init_repo(tmp_path)
+    worktree, managed = _managed_worktree(tmp_path, f"premarked-{mode}")
+    for entry in worktree.root.iterdir():
+        if mode == "dangling_git_file" and entry.name == ".git":
+            continue
+        if entry.is_dir():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+    if mode == "dangling_git_file":
+        git_file = worktree.root / ".git"
+        admin = Path(
+            git_file.read_text(encoding="utf-8").strip().removeprefix("gitdir:").strip()
+        )
+        shutil.rmtree(admin)
+    managed.mark_broken(BrokenCheckoutError("marked by older version"))
+    assert managed.claim.read_unremovable() is not None
+
+    cleanup = WorktreeCleanup(session_finished=_archived, retry_delays=())
+    cleanup.sweep()
+    assert cleanup.wait_idle(timeout=30)
+
+    assert not worktree.root.exists()
+    assert managed.claim.read() is None
+    assert managed.claim.read_unremovable() is None

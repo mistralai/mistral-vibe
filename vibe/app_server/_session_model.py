@@ -50,7 +50,7 @@ def override_active_model(
     if data is None:
         return None
     active_model = getattr(data, "active_model", None)
-    return active_model if isinstance(active_model, str) and active_model else None
+    return active_model if isinstance(active_model, str) else None
 
 
 def active_model_is_pinned(orchestrator: ConfigOrchestrator[VibeConfigSchema]) -> bool:
@@ -129,10 +129,12 @@ async def model_default_thinking(
     orchestrator: ConfigOrchestrator[VibeConfigSchema], alias: str
 ) -> str | None:
     """The level this model runs on when no one chose one: the catalog
-    filter's when it sets one, else the catalog's or the built-in one.
+    filter's when it sets one, else the catalog's or the built-in one, else
+    the default of the levels the model lists.
 
-    None when none of those layers sets a level for it, as for a model only the
-    user's own config defines, or when they cannot be read on their own.
+    None when none of those gives a level, as for a model with the default
+    five levels that only the user's own config defines, or when the layers
+    cannot be read on their own.
     """
     without = [
         layer.name
@@ -144,9 +146,12 @@ async def model_default_thinking(
     except (ConfigLayerError, ConfigPatchValidationError, ValueError):
         return None
     model = config.models.get(alias)
-    if model is None or not model.thinking_is_set:
-        return None
-    return model.thinking
+    if model is not None and model.thinking_is_set:
+        return model.thinking
+    # Read from the merged config: the levels may come from any layer, the
+    # admin config's included, and the route starts on their default.
+    merged = orchestrator.config.models.get(alias)
+    return merged.levels_default if merged is not None else None
 
 
 def model_thinking_is_session_writable(

@@ -205,6 +205,8 @@ fn apply_ready(
     app.subagents.status_list_enabled = startup::read_show_subagent_status_list(&runtime);
     app.artifacts_modal.enabled = startup::read_pr_monitoring(&runtime);
     app.view.sticky_prompt_enabled = startup::read_enable_sticky_prompt(&runtime);
+    app.user_hints
+        .set_enabled(startup::read_enable_user_hints(&runtime));
     app.view.collapse_turn_details = startup::read_collapse_turn_details(&runtime);
     app.quit.ask_confirmation_on_exit = startup::read_ask_confirmation_on_exit(&runtime);
     // Later picker resumes resend this config, so it must keep naming the
@@ -373,6 +375,8 @@ pub fn apply_runtime_value(app: &mut App, runtime: &Value) {
     app.subagents.status_list_enabled = startup::read_show_subagent_status_list(runtime);
     app.artifacts_modal.enabled = startup::read_pr_monitoring(runtime);
     app.view.sticky_prompt_enabled = startup::read_enable_sticky_prompt(runtime);
+    app.user_hints
+        .set_enabled(startup::read_enable_user_hints(runtime));
     let collapse = startup::read_collapse_turn_details(runtime);
     // Turned on under a bulk-unfolded Ctrl+O state, the new groups open unfolded too.
     if collapse && !app.view.collapse_turn_details && !app.view.tools_collapsed {
@@ -482,7 +486,7 @@ fn expand_live_foldable(app: &mut App, entry: &EntryHead) {
     };
     if let Some(unfolded) = unfolded {
         app.view.expanded.insert(unfolded);
-        app.view.transcript_cache.invalidate_layouts();
+        app.view.transcript_cache.invalidate_layout();
     }
 }
 
@@ -527,41 +531,35 @@ fn sync_loading_label(app: &mut App, params: &EntryParams) {
             }
             _ => {}
         },
-        // A starting call shows its `statusText`; the status resets to the
-        // default once a settled result lands, but only when no other call is
-        // live.
+        // A starting call shows its `statusText`; a settled one hands the label
+        // to a call still running, else the default.
         Some("effect") => {
-            let id = entry.id.as_deref().unwrap_or("");
             if entry.generation_status.as_deref() == Some("in_progress") {
                 let status = entry.detail.display.status_text.as_deref();
                 app.view.loading.set_label(status.unwrap_or_default());
-            } else if !app.view.transcript.has_live_tool_calls(id) {
-                app.view
-                    .loading
-                    .set_label(ui::loading::DEFAULT_LOADING_STATUS);
+            } else {
+                restore_loading_label(app);
             }
         }
         _ => {
             // An `entryUpdated` patch carries no entry; the merged effect still
-            // re-states its label, and a settling one resets it unless another
-            // call is still live.
+            // re-states its label while it runs.
             let id = params.entry_id.as_deref().unwrap_or("");
             match app.view.transcript.effect_loading_status(id) {
                 Some((status, false)) => app.view.loading.set_label(&status),
-                Some((_, true)) => {
-                    if !app.view.transcript.has_live_tool_calls(id) {
-                        app.view
-                            .loading
-                            .set_label(ui::loading::DEFAULT_LOADING_STATUS);
-                    }
-                }
-                None => app
-                    .view
-                    .loading
-                    .set_label(ui::loading::DEFAULT_LOADING_STATUS),
+                _ => restore_loading_label(app),
             }
         }
     }
+}
+
+/// Any other row (a settled call, a steer, a reply) shows a running call's `statusText`, else the default.
+fn restore_loading_label(app: &mut App) {
+    let label = (app.session.active_turn_id.as_deref())
+        .and_then(|turn| app.view.transcript.live_status_text(turn))
+        .unwrap_or(ui::loading::DEFAULT_LOADING_STATUS)
+        .to_owned();
+    app.view.loading.set_label(&label);
 }
 
 /// Pick up the turn a session state reports as still running, so the loader
@@ -572,8 +570,9 @@ pub fn adopt_active_turn(app: &mut App, state: &crate::server::PublicSessionStat
         .status
         .as_ref()
         .and_then(|status| status.active_turn_id.clone());
-    app.session.active_turn_id.clone_from(&active_turn_id);
+    app.set_active_turn(active_turn_id.clone());
     if active_turn_id.is_none() {
+        crate::thinking_picker::turn_ended(app);
         return app.set_status(Status::Ready);
     }
     // `set_status` keeps a running loader, but the resumed turn is not the one
@@ -582,6 +581,8 @@ pub fn adopt_active_turn(app: &mut App, state: &crate::server::PublicSessionStat
     app.set_status(Status::Generating { since });
     app.restart_loading();
     app.session.status = Status::Generating { since };
+    app.user_hints
+        .on_turn_started(active_turn_id.as_deref(), since);
     let label = active_turn_id
         .as_deref()
         .and_then(|turn| app.view.transcript.live_status_text(turn))
@@ -612,7 +613,33 @@ fn sync_retrying_label(app: &mut App, state: &crate::server::PublicSessionState)
     }
 }
 
+fn is_foreign_session_id(app: &App, params: &Value) -> bool {
+    let Some(session_id) = params["sessionId"].as_str() else {
+        return false;
+    };
+    app.session
+        .session_id
+        .as_deref()
+        .is_some_and(|current| current != session_id)
+}
+
+fn is_foreign_handoff(app: &App, params: &Value) -> bool {
+    let Some(old_session_id) = params["oldSessionId"].as_str() else {
+        return false;
+    };
+    app.session
+        .session_id
+        .as_deref()
+        .is_some_and(|current| current != old_session_id)
+}
+
 fn is_foreign_session_notification(app: &App, event: &Notification) -> bool {
+    if matches!(
+        event.method.as_str(),
+        notification::SESSION_COMPACTED | notification::SESSION_CONTEXT_CLEARED
+    ) {
+        return is_foreign_handoff(app, &event.params);
+    }
     if !matches!(
         event.method.as_str(),
         notification::HISTORY_ENTRY_ADDED
@@ -628,13 +655,7 @@ fn is_foreign_session_notification(app: &App, event: &Notification) -> bool {
     ) {
         return false;
     }
-    let Some(session_id) = event.params["sessionId"].as_str() else {
-        return false;
-    };
-    app.session
-        .session_id
-        .as_deref()
-        .is_some_and(|current| current != session_id)
+    is_foreign_session_id(app, &event.params)
 }
 
 /// Apply one notification, or return `false` when the event loop must retain it.
@@ -669,6 +690,9 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
         return approval::on_callback_call(app, &event.params);
     }
     if event.method == notification::SESSION_UPDATED {
+        if is_foreign_session_id(app, &event.params) {
+            return true;
+        }
         // Applied before the Starting gate: the worktree move can land between
         // session/start and the handshake's last read, and the state-only
         // updates are safe pre-ready.
@@ -695,6 +719,11 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
         return true;
     }
     if is_foreign_session_notification(app, event) {
+        if event.method == notification::HISTORY_ENTRY_UPDATED {
+            approval::on_history_entry_updated(app, None, &event.params);
+        } else if event.method == notification::HISTORY_ENTRY_ADDED {
+            approval::on_history_entry_updated(app, event.params.get("entry"), &event.params);
+        }
         return true;
     }
     match event.method.as_str() {
@@ -722,6 +751,7 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             sync_loading_label(app, &params);
             turn_summary::track_narrator_added(app, &event.params, entry);
             if let Some(entry) = event.params.get("entry") {
+                approval::on_history_entry_updated(app, Some(entry), &event.params);
                 subagents::remember_parent_instruction_from_entry(app, entry);
             }
         }
@@ -732,10 +762,11 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             crate::worktree::track_entry(app, &event.params);
             // The wire patch carries no entry; the stored one is post-patch.
             let entry = updated_entry_raw(app, &params);
+            approval::on_history_entry_updated(app, entry.as_ref(), &event.params);
             record_todos(app, entry.as_ref());
             sync_loading_label(app, &params);
             turn_summary::track_narrator_updated(app, &event.params);
-            if let Some(entry) = updated_entry_raw(app, &params) {
+            if let Some(entry) = entry {
                 subagents::remember_parent_instruction_from_entry(app, &entry);
             }
         }
@@ -762,6 +793,9 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
                     crate::goal::sync_running_turn(app, &state.session.id, turns);
                     crate::background_work::adopt_state(app, &state);
                     crate::loops::adopt_state(app, &state);
+                    if let Some(active) = state.active_callbacks.as_deref() {
+                        approval::reconcile_snapshot(app, &state.session.id, active);
+                    }
                     sync_retrying_label(app, &state);
                     app.expand_rebuilt_tools();
                     app.subagents.seed_snapshot(state.child_sessions.clone());
@@ -779,7 +813,7 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             }
             let turn = PublicTurn::read(&event.params);
             crate::goal::turn_started(app, turn.id.clone(), turn.queue_item_id.is_some());
-            app.session.active_turn_id = turn.id;
+            app.set_active_turn(turn.id);
             let interrupt = message_queue::take_interrupt_on_start(app);
             // A take-back belongs to the turn it interrupts, never to a later one:
             // any other start gives it up and mounts the marker it skipped.
@@ -791,9 +825,8 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
                     feedback::maybe_show(app, client, app.session.session_id.clone());
                 }
             }
-            app.set_status(Status::Generating {
-                since: crate::clock::now(),
-            });
+            let since = crate::clock::now();
+            app.set_status(Status::Generating { since });
             // An unsolicited turn ends the previous turn's open data, drops
             // whatever summary it still had in flight, and opens a fresh one.
             turn_summary::on_turn_end(app, client);
@@ -803,6 +836,9 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             if interrupt {
                 app.set_status(Status::Ready);
                 submission::send_interrupt(app, client);
+            } else {
+                app.user_hints
+                    .on_turn_started(app.session.active_turn_id.as_deref(), since);
             }
         }
         // The server promotes the next queued prompt itself; the loading area goes
@@ -823,9 +859,15 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             }
             app.view.transcript.settle_reasoning();
             app.view.transcript.settle_compactions(None);
-            app.session.active_turn_id = None;
+            app.set_active_turn(None);
+            // The server applies held picks at every turn boundary, an auto-continued one included.
+            crate::thinking_picker::turn_ended(app);
+            let taking_back = app.session.taking_back;
             crate::rewind::turn_settled(app, client, turn.id.as_deref(), status);
             if retry::auto_continue_incomplete_stream(app, client, &turn) {
+                let ctx = crate::user_hints::context(app);
+                app.user_hints
+                    .on_turn_completed(turn.id.as_deref(), false, ctx, false);
                 return true;
             }
             let retryable = turn
@@ -841,6 +883,9 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
                 );
                 id
             });
+            if turn.error_code() == Some("invalid_api_key") {
+                crate::provider_key::ask_for_active_model(app);
+            }
             // An interrupted turn can be retried too, as the marker Esc left says;
             // one whose prompt is taken back is rewound instead.
             if app.session.taking_back {
@@ -851,6 +896,24 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
                 retry::cancel(app);
             }
             app.set_status(Status::Ready);
+            let has_answer = turn
+                .final_answer
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+                || turn
+                    .id
+                    .as_deref()
+                    .is_some_and(|id| app.view.transcript.turn_has_answer(id));
+            let eligible = status == Some("completed")
+                && turn.hook_answer().is_none()
+                && !taking_back
+                && !crate::goal::quiet_turn_end(app)
+                && app.queue.is_empty()
+                && has_answer;
+            let ctx = crate::user_hints::context(app);
+            let calm = crate::ui::user_hint::can_show_initial(app);
+            app.user_hints
+                .on_turn_completed(turn.id.as_deref(), eligible, ctx, calm);
             // A failure feeds the summary its error, unless it auto-retries
             // (`incomplete_stream` with no queued work); an interrupt drops the
             // data entirely; then the summary is requested.

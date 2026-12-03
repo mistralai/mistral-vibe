@@ -9,7 +9,7 @@ plugin declared the same one.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 import logging
 from pathlib import Path
@@ -90,13 +90,22 @@ class PluginMCPCatalog:
         authentication: MCPAuthenticationService,
         *,
         descriptor_cache_root: Path | None = None,
+        principal_scope: Callable[[], str] | str = "",
     ) -> None:
         self._registry = registry
         self._authentication = authentication
         self._descriptor_cache_root = descriptor_cache_root
+        self._principal_scope = principal_scope
         self._entries: dict[str, PluginMCPServerEntry] = {}
         self._names: dict[tuple[str, str], str] = {}
         self._sources: dict[str, PluginMCPSource] = {}
+
+    def _resolve_principal_scope(self) -> str:
+        return (
+            self._principal_scope()
+            if callable(self._principal_scope)
+            else self._principal_scope
+        )
 
     @property
     def registry(self) -> MCPRegistry:
@@ -141,20 +150,23 @@ class PluginMCPCatalog:
         self._sources = {
             name: source for name, source in self._sources.items() if name in entries
         }
-        # Bound in this catalog's name: the service is one per process and every
-        # session resolves its own plugins through it, so an anonymous bind
-        # would take the other sessions' servers down with the ones it replaces.
+        scope = self._resolve_principal_scope()
         await self._authentication.bind_plugin_catalog(
-            [entry.server for entry in entries.values()], owner=self
+            [entry.server for entry in entries.values()],
+            owner=self,
+            principal_scope=scope,
         )
         self.configure()
 
     def configure(self) -> None:
+        scope = self._resolve_principal_scope()
         self._registry.configure_authorization(
-            RegistryAuthorizationProvider(self._authentication),
+            RegistryAuthorizationProvider(self._authentication, principal_scope=scope),
             {
                 entry.private_alias: registry_authorization_ref(
-                    self._authentication.reference_for(entry.server, owner="plugin")
+                    self._authentication.reference_for(
+                        entry.server, owner="plugin", principal_scope=scope
+                    )
                 )
                 for entry in self._entries.values()
             },

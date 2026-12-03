@@ -17,10 +17,9 @@ starts, whether the session now has a turn to carry on.
 from __future__ import annotations
 
 import asyncio
-from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 import heapq
 import itertools
 import logging
@@ -275,14 +274,6 @@ class LoopReopenReporting:
     is_takeover: bool = False
 
 
-@dataclass
-class _LoopReopens:
-    started_at: float = field(default_factory=time.monotonic)
-    outcomes: dict[str, LoopReopenOutcome] = field(default_factory=dict)
-    # By session: its loops due as its reopen started, and when that was.
-    overdue: dict[str, tuple[frozenset[str], float]] = field(default_factory=dict)
-
-
 class ProcessSessions(Protocol):
     def parked(self, session_id: str) -> Parked | None: ...
 
@@ -369,8 +360,6 @@ def owner_key(client: ClientInfo, account: ClientAccount) -> Owner:
 
 @dataclass
 class _Entry:
-    # ``loop``: reopened for its scheduled loops, no left turn of the owner's.
-    kind: Literal["turn", "loop"] = "turn"
     order: int = 0
     state: Literal[
         "waiting_for_lender",
@@ -388,6 +377,7 @@ class _Entry:
 
 @dataclass
 class _OwnerTurns:
+    owner: Owner
     resume: ResumeOne
     sessions: ProcessSessions
     lender: LenderOf
@@ -402,9 +392,7 @@ class _OwnerTurns:
     retry: asyncio.Task[None] | None = None
     refresh: asyncio.Task[None] | None = None
     publishing: asyncio.Lock = field(default_factory=asyncio.Lock)
-    # By session: its left turn, or its reopen for its scheduled loops.
     entries: dict[str, _Entry] = field(default_factory=dict)
-    loop_reopens: LoopReopenReporting | None = None
     is_takeover: bool = False
     stop: asyncio.Event = field(default_factory=asyncio.Event)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -540,11 +528,11 @@ def _noop() -> None:
     pass
 
 
-class _ResumeSlots:
+class ResumeSlots:
     """Bounded, priority-ordered launch gate for background resumes.
 
-    Waiters wake in ``(priority, order)`` order — cut turns before idle loop
-    reopens, each newest first — spaced by ``stagger_s`` unless bypassed.
+    Waiters wake in ``(priority, order)`` order — cut turns before scheduled
+    loop wakes, each newest first — spaced by ``stagger_s`` unless bypassed.
     """
 
     def __init__(self, limit: int, stagger_s: Callable[[], float]) -> None:
@@ -702,13 +690,50 @@ class LeftTurns:
         concurrency: int | None = None,
         startup_grace_s: float | None = None,
         launch_stagger_s: float | None = None,
+        slots: ResumeSlots | None = None,
     ) -> None:
         self._owners: dict[Owner, _OwnerTurns] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._startup_grace_s = startup_grace_s
         self._launch_stagger_s = launch_stagger_s
+        self._on_settled: Callable[[Owner, str | None], None] | None = None
         limit = _CONCURRENCY if concurrency is None else concurrency
-        self._slots = _ResumeSlots(limit, self._stagger_s)
+        self._owns_slots = slots is None
+        self._slots = ResumeSlots(limit, self._stagger_s) if slots is None else slots
+
+    def on_settled(self, callback: Callable[[Owner, str | None], None]) -> None:
+        self._on_settled = callback
+
+    def pending_for_owner(
+        self, owner: Owner
+    ) -> Literal["listing"] | frozenset[str] | None:
+        """Left turns this process is carrying on for ``owner`` that are not live yet.
+
+        Scoped to this process only (returns None when another process holds the
+        owner's claim): ``"listing"`` while the initial listing here has not
+        finished yet, a set of session IDs once listed, or None when this
+        process is not resuming left turns for ``owner``.
+        """
+        turns = self._owners.get(owner)
+        if (
+            turns is None
+            or turns.listing_failed
+            or turns.elsewhere
+            or turns.stop.is_set()
+        ):
+            return None
+        if not turns.listed.is_set():
+            return "listing"
+        return frozenset(
+            session_id
+            for session_id, entry in _left_turns_of(turns)
+            if entry.state
+            in {"waiting_for_lender", "queued", "resuming", "running_elsewhere"}
+        )
+
+    def _notify_settled(self, owner: Owner, session_id: str | None = None) -> None:
+        if self._on_settled is not None:
+            self._on_settled(owner, session_id)
 
     def _grace_s(self) -> float:
         return (
@@ -722,6 +747,40 @@ class LeftTurns:
             else self._launch_stagger_s
         )
 
+    def adopt_carried_on(self, owner: Owner, session_id: str) -> bool:
+        turns = self._owners.get(owner)
+        if turns is None or turns.elsewhere:
+            return True
+        if turns.stop.is_set():
+            return False
+        if session_id not in turns.entries:
+            turns.entries[session_id] = _Entry(state="resumed")
+        return True
+
+    def is_stopped(self, owner: Owner) -> bool:
+        turns = self._owners.get(owner)
+        return turns is not None and turns.stop.is_set()
+
+    def has_entry(self, owner: Owner, session_id: str) -> bool:
+        turns = self._owners.get(owner)
+        return turns is not None and session_id in turns.entries
+
+    def has_pending_entry(self, owner: Owner, session_id: str) -> bool:
+        turns = self._owners.get(owner)
+        if turns is None:
+            return False
+        entry = turns.entries.get(session_id)
+        return entry is not None and entry.state in {
+            "waiting_for_lender",
+            "queued",
+            "resuming",
+            "running_elsewhere",
+        }
+
+    def listed_event(self, owner: Owner) -> asyncio.Event | None:
+        turns = self._owners.get(owner)
+        return None if turns is None else turns.listed
+
     def resume_once(
         self,
         owner: Owner,
@@ -731,16 +790,10 @@ class LeftTurns:
         lender: LenderOf,
         claim: OwnerClaim | None = None,
         ready: asyncio.Event | None = None,
-        list_loops: ListLeft | None = None,
-        loop_reopens: LoopReopenReporting | None = None,
     ) -> None:
-        """Resume ``owner``'s left turns, and reopen its sessions with loops
-        ``list_loops`` lists, unless this process already does or another
-        process holds the owner's ``claim``. The listing first waits, at most
-        ``LISTING_GRACE_S``, for ``ready``: the opting-in client's first
-        listing of its sessions, which the listing's store loads would
-        otherwise slow. Once a listing's loop reopens have settled, and their
-        overdue loops fired, it reports them as ``loop_reopens`` says.
+        """Resume ``owner``'s left turns unless this process already does or
+        another process holds the owner's ``claim``. The listing first waits,
+        at most ``LISTING_GRACE_S``, for ``ready``.
         """
         self._resume_once(
             owner,
@@ -750,8 +803,6 @@ class LeftTurns:
             lender,
             claim=claim,
             ready=ready,
-            list_loops=list_loops,
-            loop_reopens=loop_reopens,
             is_takeover=False,
         )
 
@@ -765,8 +816,6 @@ class LeftTurns:
         *,
         claim: OwnerClaim | None,
         ready: asyncio.Event | None,
-        list_loops: ListLeft | None,
-        loop_reopens: LoopReopenReporting | None,
         is_takeover: bool,
     ) -> None:
         current = self._owners.get(owner)
@@ -775,39 +824,26 @@ class LeftTurns:
         if current is not None and current.retry is not None:
             current.retry.cancel()
         turns = _OwnerTurns(
+            owner=owner,
             resume=resume,
             sessions=sessions,
             lender=lender,
             claim=AloneInTheStore() if claim is None else claim,
-            loop_reopens=loop_reopens,
             is_takeover=is_takeover,
         )
         if current is not None and current.listing_failed:
             # A stop asked of the failed listing holds for this one too.
             turns.stop = current.stop
         if current is not None and not current.elsewhere:
-            # Sessions this process still carries on stay its own to read and
-            # stop; a loop reopen not started yet gives way to this listing.
-            given_way = {
-                session_id: entry.task
-                for session_id, entry in current.entries.items()
-                if entry.kind == "loop"
-                and entry.state in {"waiting_for_lender", "queued"}
-                and entry.task is not None
-            }
-            for task in given_way.values():
-                task.cancel()
+            # Sessions this process still carries on stay its own to read and stop.
             turns.entries = {
                 session_id: entry
                 for session_id, entry in current.entries.items()
-                if session_id not in given_way
-                and (
-                    sessions.parked(session_id) is not None
-                    or sessions.held_open(session_id)
-                )
+                if sessions.parked(session_id) is not None
+                or sessions.held_open(session_id)
             }
         self._owners[owner] = turns
-        self._spawn(self._list(owner, turns, list_left, ready, list_loops))
+        self._spawn(self._list(owner, turns, list_left, ready))
 
     async def read(self, owner: Owner) -> LeftTurnsRead:
         turns = self._owners.get(owner)
@@ -877,6 +913,7 @@ class LeftTurns:
             try:
                 await asyncio.wait_for(turns.listed.wait(), RESUME_TIMEOUT_S)
             except TimeoutError:
+                self._notify_settled(owner, None)
                 return LeftTurnsStopped(status="listing_timed_out", turns=[])
             if turns.elsewhere:
                 return LeftTurnsStopped(
@@ -898,6 +935,7 @@ class LeftTurns:
                     del turns.entries[session_id]
                     if entry.watch is not None:
                         entry.watch.cancel()
+                    self._notify_settled(owner, session_id)
             await self._settled(turns)
             return LeftTurnsStopped(status=_status(turns), turns=stopped)
 
@@ -965,36 +1003,27 @@ class LeftTurns:
         turns: _OwnerTurns,
         list_left: ListLeft,
         ready: asyncio.Event | None,
-        list_loops: ListLeft | None = None,
     ) -> None:
-        looping: list[str] = []
         await self._wait_startup_grace(turns, ready)
         try:
             claimed = await turns.claim.acquire()
-            if claimed:
-                # Both before any resume starts: the claim is let go once
-                # nothing waits, and loop sessions not queued yet would not
-                # count.
-                session_ids, looping = await asyncio.gather(
-                    asyncio.wait_for(list_left(), RESUME_TIMEOUT_S),
-                    _listed_loops(list_loops),
-                )
-            else:
-                session_ids = []
+            session_ids = (
+                await asyncio.wait_for(list_left(), RESUME_TIMEOUT_S) if claimed else []
+            )
         except Exception:
             logger.warning("Could not list the turns left mid-flight", exc_info=True)
             # The next channel of the owner lists again, here or elsewhere.
             await self._release(turns)
             turns.listing_failed = True
             turns.listed.set()
+            self._notify_settled(owner, None)
             return
         if not claimed:
             logger.info("Another process resumes the turns this owner left")
             turns.elsewhere = True
             turns.listed.set()
-            turns.retry = self._spawn(
-                self._take_over(owner, turns, list_left, list_loops)
-            )
+            self._notify_settled(owner, None)
+            turns.retry = self._spawn(self._take_over(owner, turns, list_left))
             return
         turns.claimed = True
         session_ids = [
@@ -1006,22 +1035,8 @@ class LeftTurns:
             entry = _Entry(order=order)
             turns.entries[session_id] = entry
             entry.task = self._spawn(self._resume_entry(turns, session_id, entry))
-        reopens = _LoopReopens()
-        reopening: list[asyncio.Task[None]] = []
-        for order, session_id in enumerate(looping):
-            if session_id in turns.entries:
-                continue
-            entry = _Entry(kind="loop", order=order)
-            turns.entries[session_id] = entry
-            entry.task = self._spawn(
-                self._reopen_entry(turns, session_id, entry, reopens)
-            )
-            reopening.append(entry.task)
-        if reopening and turns.loop_reopens is not None:
-            self._spawn(
-                self._report_loop_reopens(turns.loop_reopens, reopens, reopening)
-            )
         turns.listed.set()
+        self._notify_settled(owner, None)
         await self._settled(turns)
         if turns.claimed:
             turns.refresh = self._spawn(self._refresh(turns))
@@ -1033,11 +1048,7 @@ class LeftTurns:
             await self._settled(turns)
 
     async def _take_over(
-        self,
-        owner: Owner,
-        turns: _OwnerTurns,
-        list_left: ListLeft,
-        list_loops: ListLeft | None,
+        self, owner: Owner, turns: _OwnerTurns, list_left: ListLeft
     ) -> None:
         """Once the holder lets the owner's claim go, list and resume here."""
         try:
@@ -1064,12 +1075,6 @@ class LeftTurns:
             turns.lender,
             claim=turns.claim,
             ready=None,
-            list_loops=list_loops,
-            loop_reopens=(
-                None
-                if turns.loop_reopens is None
-                else replace(turns.loop_reopens, is_takeover=True)
-            ),
             is_takeover=True,
         )
 
@@ -1097,11 +1102,6 @@ class LeftTurns:
             entry.state in {"waiting_for_lender", "queued", "resuming"}
             or (entry.state == "running_elsewhere" and entry.watch is not None)
             for _session_id, entry in _left_turns_of(turns)
-        ) or any(
-            # A loop reopen waiting for a lender leaves the claim to others: a
-            # second process reopening the same session finds it busy.
-            entry.kind == "loop" and entry.state in {"queued", "resuming"}
-            for entry in turns.entries.values()
         )
         published = () if not unsettled else running
         if published != turns.published:
@@ -1180,121 +1180,6 @@ class LeftTurns:
                 await self._settled(turns)
                 return
 
-    async def _reopen_entry(
-        self, turns: _OwnerTurns, session_id: str, entry: _Entry, reopens: _LoopReopens
-    ) -> None:
-        """Reopen an idle session for its scheduled loops, unless a stop was
-        asked meanwhile. Busy, another process opened it and fires them.
-        """
-        while True:
-            # Waiting, it no longer counts towards the owner's claim: settle,
-            # so the claim goes once nothing else holds it.
-            await self._wait_for_lender(
-                turns, entry, on_wait=lambda: self._settled(turns)
-            )
-            entry.state = "queued"
-            async with self._acquire_slot(
-                turns, priority=_LOOP_PRIORITY, order=entry.order
-            ) as skip_stagger:
-                if turns.stop.is_set():
-                    entry.state = "ended"
-                    reopens.outcomes[session_id] = "stopped"
-                elif turns.lender.availability() != "durable":
-                    skip_stagger()
-                    continue
-                else:
-                    entry.state = "resuming"
-                    await self._settled(turns)
-                    await self._reopen(turns, session_id, entry, reopens, skip_stagger)
-                await self._settled(turns)
-                return
-
-    async def _reopen(
-        self,
-        turns: _OwnerTurns,
-        session_id: str,
-        entry: _Entry,
-        reopens: _LoopReopens,
-        on_skipped: Callable[[], None] | None = None,
-    ) -> None:
-        """The server decides as it opens the session: a turn left in it under
-        its recovery cap is carried on, and reads and stops as a left turn;
-        any other ends.
-        """
-        await self._note_overdue(turns, session_id, reopens)
-        resumed = await self._resume(
-            turns,
-            session_id,
-            left_turn="interrupt_unrecoverable",
-            adopt=True,
-            on_skipped=on_skipped,
-        )
-        reopens.outcomes[session_id] = _reopen_outcome(
-            turns.sessions, session_id, resumed
-        )
-        match resumed:
-            case "failed":
-                entry.state = "failed"
-            case "busy" | "ended":
-                entry.state = "ended"
-            case _:
-                entry.state = "resumed"
-
-    async def _note_overdue(
-        self, turns: _OwnerTurns, session_id: str, reopens: _LoopReopens
-    ) -> None:
-        if turns.loop_reopens is None or turns.loop_reopens.loops_of is None:
-            return
-        now = time.time()
-        try:
-            loops = await turns.loop_reopens.loops_of(session_id)
-        except Exception:
-            logger.warning("Could not read a loop session's loops", exc_info=True)
-            return
-        due = frozenset(loop for loop, next_at in loops.items() if next_at <= now)
-        if due:
-            reopens.overdue[session_id] = (due, now)
-
-    async def _report_loop_reopens(
-        self,
-        reporting: LoopReopenReporting,
-        reopens: _LoopReopens,
-        reopening: list[asyncio.Task[None]],
-    ) -> None:
-        await asyncio.wait(reopening)
-        duration_ms = int((time.monotonic() - reopens.started_at) * 1000)
-        # Only sessions this reopen left idle: a turn, carried on or already
-        # running where the process held it open, holds its loops back however
-        # long it runs.
-        overdue = {
-            session_id: due
-            for session_id, due in reopens.overdue.items()
-            if reopens.outcomes.get(session_id) in {"reopened", "ended_turn"}
-        }
-        fired, gone, timed_out = await _overdue_fired(reporting.loops_of, overdue)
-        counts = Counter(reopens.outcomes.values())
-        done = LoopReopenReport(
-            is_takeover=reporting.is_takeover,
-            session_count=len(reopening),
-            reopened_count=counts["reopened"],
-            carried_on_turn_count=counts["carried_on_turn"],
-            ended_turn_count=counts["ended_turn"],
-            already_open_count=counts["already_open"],
-            deleted_count=counts["deleted"],
-            running_elsewhere_count=counts["running_elsewhere"],
-            stopped_count=counts["stopped"],
-            failed_count=counts["failed"],
-            unsettled_count=len(reopening) - len(reopens.outcomes),
-            overdue_count=len(overdue) - gone,
-            overdue_fired_count=fired,
-            is_timed_out=timed_out,
-            duration_ms=duration_ms,
-        )
-        try:
-            await reporting.report(done)
-        except Exception:
-            logger.warning("Could not report the loop sessions reopened", exc_info=True)
-
     async def _resume_held(
         self,
         turns: _OwnerTurns,
@@ -1309,11 +1194,13 @@ class LeftTurns:
             turns, session_id, left_turn=left_turn, adopt=True, on_skipped=on_skipped
         ):
             case "resumed":
-                # An interrupted turn can run on, parked as its channel closed.
-                ended = left_turn == "interrupt" and not _runs_parked(
-                    turns.sessions, session_id
-                )
+                # An interrupted turn can run on, parked as its channel closed;
+                # a carry-on reopen can also settle directly to idle.
+                running = _runs_parked(turns.sessions, session_id)
+                ended = left_turn == "interrupt" and not running
                 entry.state = "ended" if ended else "resumed"
+                if not running and not turns.sessions.held_open(session_id):
+                    self._notify_settled(turns.owner, session_id)
             case "adopted" | "taken":
                 # Read and stop go by who holds it when they are asked.
                 entry.state = "resumed"
@@ -1325,12 +1212,15 @@ class LeftTurns:
                     session_id
                 )
                 entry.state = "resumed" if held else "failed"
+                if not held:
+                    self._notify_settled(turns.owner, session_id)
             case "busy":
                 self._run_elsewhere(turns, session_id, entry)
             case "ended":
                 # A delete took it first: no left turn any longer.
                 if turns.entries.get(session_id) is entry:
                     del turns.entries[session_id]
+                self._notify_settled(turns.owner, session_id)
 
     async def _resume(
         self,
@@ -1453,7 +1343,8 @@ class LeftTurns:
         return task
 
     async def stop_resuming(self) -> None:
-        self._slots.close()
+        if self._owns_slots:
+            self._slots.close()
         for task in tuple(self._tasks):
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
@@ -1508,30 +1399,6 @@ async def _overdue_fired(
         await asyncio.sleep(_OVERDUE_POLL_S)
 
 
-# A reopen adopts a session it finds open, so ``_resume`` answers ``ended``
-# only for a session deleted first.
-_REOPEN_ENDED_BY: dict[_Resumed, LoopReopenOutcome] = {
-    "failed": "failed",
-    "busy": "running_elsewhere",
-    "ended": "deleted",
-    "adopted": "already_open",
-    "taken": "already_open",
-}
-
-
-def _reopen_outcome(
-    sessions: ProcessSessions, session_id: str, resumed: _Resumed
-) -> LoopReopenOutcome:
-    if resumed != "resumed":
-        return _REOPEN_ENDED_BY[resumed]
-    if _runs_parked(sessions, session_id):
-        return "carried_on_turn"
-    parked = sessions.parked(session_id)
-    if isinstance(parked, EndsLeftTurns) and parked.ended_left_turn():
-        return "ended_turn"
-    return "reopened"
-
-
 _STOPPED_BY: dict[_Resumed, LeftTurnOutcome] = {
     "failed": "failed",
     "busy": "running_elsewhere",
@@ -1566,49 +1433,21 @@ def _is_busy(exc: AppServerResponseError) -> bool:
     )
 
 
-async def _listed_loops(list_loops: ListLeft | None) -> list[str]:
-    """Best effort: a failed listing leaves the loops to the next restart and
-    the left turns unaffected.
-    """
-    if list_loops is None:
-        return []
-    try:
-        return await asyncio.wait_for(list_loops(), RESUME_TIMEOUT_S)
-    except Exception:
-        logger.warning(
-            "Could not list the sessions with scheduled loops", exc_info=True
-        )
-        return []
-
-
 def _runs_parked(sessions: ProcessSessions, session_id: str) -> bool:
     parked = sessions.parked(session_id)
     return parked is not None and parked.runs_turn()
 
 
 def _resuming(turns: _OwnerTurns) -> list[asyncio.Task[None]]:
-    """The tasks a stop waits for: left turns, and loop reopens deciding
-    whether they carry one on.
-    """
     return [
         entry.task
         for entry in turns.entries.values()
-        if entry.task is not None
-        and not entry.task.done()
-        and (entry.kind == "turn" or entry.state == "resuming")
+        if entry.task is not None and not entry.task.done()
     ]
 
 
 def _left_turns_of(turns: _OwnerTurns) -> list[tuple[str, _Entry]]:
-    """The left turns, and the loop reopens whose session still runs the turn
-    its resume carried on.
-    """
-    return [
-        (session_id, entry)
-        for session_id, entry in turns.entries.items()
-        if entry.kind == "turn"
-        or (entry.state == "resumed" and _runs_parked(turns.sessions, session_id))
-    ]
+    return list(turns.entries.items())
 
 
 def _status(turns: _OwnerTurns) -> LeftTurnsStatus:
@@ -1663,6 +1502,7 @@ __all__ = [
     "RequestOnOwnChannel",
     "ResumeClaim",
     "ResumeOne",
+    "ResumeSlots",
     "SignsInItself",
     "StoppedLeftTurn",
     "close_left_turns_first",

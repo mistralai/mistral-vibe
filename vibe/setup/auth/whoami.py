@@ -32,6 +32,7 @@ from vibe.core.platform_auth import (
     PlatformCredentialProvider,
     PlatformCredentialRequired,
     PlatformCredentialUnavailable,
+    PrincipalInvalidationTracker,
     ScopeKey,
     credential_scope,
 )
@@ -164,6 +165,14 @@ class HttpAccountGateway:
 _SHARED_READ_REUSE_SECONDS = 10.0
 
 
+class _WhoAmINotFoundError(Exception):
+    pass
+
+
+class _WhoAmIPrincipalChangedError(Exception):
+    pass
+
+
 class SharedAccountGateway:
     """``AccountGateway`` sharing reads per origin and principal for a few seconds; failures are not reused."""
 
@@ -173,11 +182,74 @@ class SharedAccountGateway:
         *,
         reuse_seconds: float = _SHARED_READ_REUSE_SECONDS,
         clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
     ) -> None:
         self._gateway = gateway
+        self._clock = clock
+        self._wall_clock = wall_clock
         self._reads: KeyedCache[ScopeKey, WhoAmIResult] = KeyedCache(
             reuse_seconds, clock=clock
         )
+        self._whoami_reads: KeyedCache[tuple[str, str], WhoAmIResult] = KeyedCache(
+            _WHOAMI_CACHE_TTL_SECONDS, clock=clock
+        )
+        self._whoami_failed_at: dict[tuple[str, str], float] = {}
+        self._whoami_evicted_at: dict[str, float] = {}
+        self._whoami_evicted_all_at: float | None = None
+        self._whoami_refreshed_since_all: set[str] = set()
+        self._invalidations = PrincipalInvalidationTracker()
+
+    def invalidate_principal(self, principal: str | None) -> None:
+        self._invalidations.record(principal)
+        now = self._wall_clock()
+        if principal is None:
+            self._whoami_evicted_all_at = now
+            self._whoami_refreshed_since_all.clear()
+            self._reads.invalidate(lambda _key: True)
+            self._whoami_reads.invalidate(lambda _key: True)
+            self._whoami_failed_at.clear()
+            return
+        self._whoami_evicted_at[principal] = now
+        self._whoami_refreshed_since_all.discard(principal)
+        self._reads.invalidate(lambda key: key.matches_principal(principal))
+        self._whoami_reads.invalidate(lambda key: key[1] == principal)
+        for key in [k for k in self._whoami_failed_at if k[1] == principal]:
+            del self._whoami_failed_at[key]
+
+    def _clear_whoami_eviction(self, principal: str) -> None:
+        self._whoami_evicted_at.pop(principal, None)
+        if self._whoami_evicted_all_at is not None:
+            self._whoami_refreshed_since_all.add(principal)
+
+    def _load_fresh_disk_whoami(
+        self, principal: str
+    ) -> tuple[WhoAmIResult, float] | None:
+        now = self._wall_clock()
+        record = load_cached_whoami_record(principal, now=now)
+        if record is None:
+            return None
+        result, stored_at = record
+        evicted_all = (
+            None
+            if principal in self._whoami_refreshed_since_all
+            else self._whoami_evicted_all_at
+        )
+        evicted_principal = self._whoami_evicted_at.get(principal)
+        cutoff = (
+            evicted_principal
+            if evicted_all is None
+            else (
+                evicted_all
+                if evicted_principal is None
+                else max(evicted_all, evicted_principal)
+            )
+        )
+        if cutoff is not None and stored_at <= int(cutoff):
+            return None
+        remaining_ttl = (stored_at + _WHOAMI_CACHE_TTL_SECONDS) - now
+        if remaining_ttl <= 0:
+            return None
+        return result, remaining_ttl
 
     async def read(
         self,
@@ -186,10 +258,15 @@ class SharedAccountGateway:
         credentials: PlatformCredentialProvider,
         timeout: float | None = None,
     ) -> WhoAmIResult:
+        started_seq = self._invalidations.seq
         scope = await credential_scope(credentials, base_url)
         if scope is None:
             return await self._gateway.read(
                 base_url=base_url, credentials=credentials, timeout=timeout
+            )
+        if self._invalidations.scope_was_invalidated(scope.key, started_seq):
+            return await self._gateway.read(
+                base_url=base_url, credentials=scope.credentials, timeout=timeout
             )
         return await self._reads.get(
             scope.key,
@@ -197,6 +274,98 @@ class SharedAccountGateway:
                 base_url=base_url, credentials=scope.credentials, timeout=timeout
             ),
         )
+
+    async def _read_uncached_whoami(
+        self,
+        *,
+        base_url: str,
+        credentials: PlatformCredentialProvider,
+        timeout: float | None,
+        started_seq: int,
+    ) -> WhoAmIResult | None:
+        try:
+            result = await self.read(
+                base_url=base_url, credentials=credentials, timeout=timeout
+            )
+        except (AccountGatewayUnauthorized, AccountGatewayUnavailable):
+            return None
+        resolved_principal = await credential_principal(credentials, base_url)
+        if self._invalidations.was_invalidated(resolved_principal, started_seq):
+            return None
+        return result
+
+    async def resolve_cached(
+        self,
+        *,
+        base_url: str,
+        credentials: PlatformCredentialProvider,
+        timeout: float | None = None,
+        retry_after_s: float = 0.0,
+    ) -> WhoAmIResult | None:
+        started_seq = self._invalidations.seq
+        principal = await credential_principal(credentials, base_url)
+        if self._invalidations.was_invalidated(principal, started_seq):
+            return None
+        if principal is None:
+            return await self._read_uncached_whoami(
+                base_url=base_url,
+                credentials=credentials,
+                timeout=timeout,
+                started_seq=started_seq,
+            )
+        key = (base_url, principal)
+        failed_at = self._whoami_failed_at.get(key)
+        if (
+            retry_after_s > 0
+            and failed_at is not None
+            and self._clock() - failed_at < retry_after_s
+        ):
+            disk_entry = self._load_fresh_disk_whoami(principal)
+            if disk_entry is not None:
+                self._whoami_failed_at.pop(key, None)
+            return disk_entry[0] if disk_entry is not None else None
+
+        async def fetch() -> tuple[WhoAmIResult, float]:
+            if (disk_entry := self._load_fresh_disk_whoami(principal)) is not None:
+                return disk_entry
+            try:
+                result = await self.read(
+                    base_url=base_url, credentials=credentials, timeout=timeout
+                )
+            except (AccountGatewayUnauthorized, AccountGatewayUnavailable) as exc:
+                logger.info(
+                    "Failed to fetch /whoami for cache (%s), skipping",
+                    type(exc).__name__,
+                )
+                raise _WhoAmINotFoundError from exc
+            resolved_after = await credential_principal(credentials, base_url)
+            if self._invalidations.was_invalidated(principal, started_seq):
+                raise _WhoAmINotFoundError
+            if principal != resolved_after:
+                raise _WhoAmIPrincipalChangedError
+            store_cached_whoami(principal, result, stored_at=int(self._wall_clock()))
+            self._clear_whoami_eviction(principal)
+            return result, _WHOAMI_CACHE_TTL_SECONDS
+
+        try:
+            whoami: WhoAmIResult | None = await self._whoami_reads.get_with_ttl(
+                key, fetch
+            )
+        except _WhoAmIPrincipalChangedError:
+            whoami = None
+        except _WhoAmINotFoundError:
+            if (
+                not self._invalidations.was_invalidated(principal, started_seq)
+                and retry_after_s > 0
+            ):
+                self._whoami_failed_at[key] = self._clock()
+            whoami = None
+        if whoami is None or self._invalidations.was_invalidated(
+            principal, started_seq
+        ):
+            return None
+        self._whoami_failed_at.pop(key, None)
+        return whoami
 
 
 async def fetch_whoami(
@@ -224,6 +393,25 @@ _WHOAMI_CACHE_TTL_SECONDS: Final = 6 * 60 * 60
 _WHOAMI_CACHE_FORMAT: Final = 3
 
 
+def load_cached_whoami_record(
+    principal: str, *, now: float | None = None
+) -> tuple[WhoAmIResult, int] | None:
+    entry = _read_whoami_entries().get(principal)
+    if not isinstance(entry, dict) or entry.get("format") != _WHOAMI_CACHE_FORMAT:
+        return None
+    stored_at = entry.get("stored_at_timestamp")
+    payload = entry.get("payload")
+    if not isinstance(stored_at, int) or not isinstance(payload, dict):
+        return None
+    current_time = time.time() if now is None else now
+    if stored_at <= int(current_time) - _WHOAMI_CACHE_TTL_SECONDS:
+        return None
+    try:
+        return WhoAmIResult.model_validate(payload), stored_at
+    except (ValueError, ValidationError):
+        return None
+
+
 def load_cached_whoami(principal: str) -> WhoAmIResult | None:
     """Return the cached /whoami result for ``principal`` if still fresh, else None.
 
@@ -234,27 +422,18 @@ def load_cached_whoami(principal: str) -> WhoAmIResult | None:
     read/parse error, missing entry, or stale entry yields None so the caller
     refetches.
     """
-    entry = _read_whoami_entries().get(principal)
-    if not isinstance(entry, dict) or entry.get("format") != _WHOAMI_CACHE_FORMAT:
-        return None
-    stored_at = entry.get("stored_at_timestamp")
-    payload = entry.get("payload")
-    if not isinstance(stored_at, int) or not isinstance(payload, dict):
-        return None
-    if stored_at <= int(time.time()) - _WHOAMI_CACHE_TTL_SECONDS:
-        return None
-    try:
-        return WhoAmIResult.model_validate(payload)
-    except (ValueError, ValidationError):
-        return None
+    record = load_cached_whoami_record(principal)
+    return record[0] if record is not None else None
 
 
-def store_cached_whoami(principal: str, result: WhoAmIResult) -> None:
+def store_cached_whoami(
+    principal: str, result: WhoAmIResult, *, stored_at: int | None = None
+) -> None:
     """Persist a /whoami result under ``principal``. Best-effort."""
     entries = _read_whoami_entries()
     entries[principal] = {
         "format": _WHOAMI_CACHE_FORMAT,
-        "stored_at_timestamp": int(time.time()),
+        "stored_at_timestamp": int(time.time()) if stored_at is None else stored_at,
         "payload": result.model_dump(mode="json"),
     }
     _write_whoami_entries(entries)
@@ -329,6 +508,9 @@ class WhoAmICache:
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
         self._cache: dict[tuple[str, str], WhoAmIResult] = {}
+        self._invalidation_seq = 0
+        self._invalidated_all_seq = 0
+        self._principal_invalidated_seq: dict[str, int] = {}
 
     def peek(self, *, base_url: str, principal: str) -> WhoAmIResult | None:
         """Return an already-fetched result for reuse, without fetching."""
@@ -338,14 +520,23 @@ class WhoAmICache:
         """Store a known result without fetching, for callers that already have one."""
         self._cache[(base_url, principal)] = result
 
+    def evict(self, principal: str | None) -> None:
+        self._invalidation_seq += 1
+        if principal is None:
+            self._invalidated_all_seq = self._invalidation_seq
+            self._cache.clear()
+            return
+        self._principal_invalidated_seq[principal] = self._invalidation_seq
+        for key in [k for k in self._cache if k[1] == principal]:
+            del self._cache[key]
+
     def invalidate(self, principal: str) -> None:
         """Evict every in-memory entry for ``principal`` and drop its disk entry.
 
         Called after a rejected credential (401/403) so neither this process nor
         a later session serves a stale plan for it.
         """
-        for key in [k for k in self._cache if k[1] == principal]:
-            del self._cache[key]
+        self.evict(principal)
         clear_cached_whoami(principal)
 
     async def resolve(
@@ -365,6 +556,7 @@ class WhoAmICache:
         a later caller can retry.
         """
         async with self._lock:
+            started_seq = self._invalidation_seq
             principal = await credential_principal(credentials, base_url)
             key = (base_url, principal) if principal is not None else None
             if key is not None and (cached := self._cache.get(key)) is not None:
@@ -382,6 +574,12 @@ class WhoAmICache:
                     "Failed to fetch /whoami for cache (%s), skipping",
                     type(exc).__name__,
                 )
+                return None
+            evicted = self._invalidated_all_seq > started_seq or (
+                principal is not None
+                and self._principal_invalidated_seq.get(principal, 0) > started_seq
+            )
+            if evicted:
                 return None
             # Re-read: a sign-in during the fetch makes it another account's.
             if principal is not None and principal == await credential_principal(

@@ -24,10 +24,15 @@ from acp.schema import (
     AgentThoughtChunk,
     AvailableCommandsUpdate,
     ConfigOptionUpdate,
+    ConnectMcpResponse,
     CurrentModeUpdate,
+    DisconnectMcpResponse,
     EnvVariable,
     PermissionOption,
     SessionInfoUpdate,
+    SessionUpdateCompactionSummaryChunk,
+    SessionUpdateCompactionUpdate,
+    SessionUpdateNotice,
     ToolCallProgress,
     ToolCallStart,
     ToolCallUpdate,
@@ -58,12 +63,41 @@ class FakeClient(Client):
         | CurrentModeUpdate
         | SessionInfoUpdate
         | ConfigOptionUpdate
-        | UsageUpdate,
+        | UsageUpdate
+        | SessionUpdateNotice
+        | SessionUpdateCompactionUpdate
+        | SessionUpdateCompactionSummaryChunk,
         **kwargs: Any,
     ) -> None:
         self._session_updates.append(
             SessionNotification(session_id=session_id, update=update)
         )
+
+    async def connect_mcp(self, server_id: str, **kwargs: Any) -> ConnectMcpResponse:
+        raise NotImplementedError()
+
+    async def disconnect_mcp(
+        self, connection_id: str, **kwargs: Any
+    ) -> DisconnectMcpResponse:
+        raise NotImplementedError()
+
+    async def mcp_message(
+        self,
+        connection_id: str,
+        method: str,
+        params: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        raise NotImplementedError()
+
+    async def notify_mcp(
+        self,
+        connection_id: str,
+        method: str,
+        params: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        raise NotImplementedError()
 
     async def request_permission(
         self,

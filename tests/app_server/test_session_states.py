@@ -34,10 +34,13 @@ def _watched(
     follower = SessionFollower("s-1")
     heard: list[str] = []
     relayed: list[str] = []
-    watch.listen(_ALICE, lambda: heard.append("alice"))
-    watch.listen(_BOB, lambda: heard.append("bob"))
-    watch.relay_to(lambda owner: relayed.append(owner[3]))
+    watch.listen(_ALICE, lambda _session_id: heard.append("alice"))
+    watch.listen(_BOB, lambda _session_id: heard.append("bob"))
+    watch.relay_to(lambda owner, _session_id: relayed.append(owner[3]))
     watch.follow(follower, at_follow, _ALICE)
+    # Clear any initial live-session announcement so tests assert the subsequent action.
+    heard.clear()
+    relayed.clear()
     return watch, follower, heard, relayed
 
 
@@ -98,7 +101,7 @@ def test_a_change_told_by_a_peer_is_not_relayed_again() -> None:
     watch, _, heard, relayed = _watched(_state("idle"))
 
     # Do
-    watch.tell_here(_ALICE)
+    watch.tell_here(_ALICE, "s-1")
 
     # Assert
     assert heard == ["alice"]
@@ -114,7 +117,7 @@ def test_a_listener_that_stopped_hears_nothing() -> None:
     watch = SessionStatesWatch()
     follower = SessionFollower("s-1")
     heard: list[None] = []
-    stop = watch.listen(_ALICE, lambda: heard.append(None))
+    stop = watch.listen(_ALICE, lambda _session_id: heard.append(None))
     watch.follow(follower, _state("idle"), _ALICE)
     stop()
 
@@ -340,12 +343,58 @@ def test_on_listening_changed_fires_on_empty_transitions() -> None:
     transitions: list[bool] = []
     watch.on_listening_changed(transitions.append)
 
-    stop_first = watch.listen(_ALICE, lambda: None)
-    stop_second = watch.listen(_BOB, lambda: None)
+    stop_first = watch.listen(_ALICE, lambda _session_id: None)
+    stop_second = watch.listen(_BOB, lambda _session_id: None)
     stop_first()
     stop_second()
 
     assert transitions == [True, False]
+
+
+def test_a_change_carries_its_session_id_locally_and_across_peers() -> None:
+    """*Prepare*: A followed session ``s-1`` of alice's, idle.
+    *Do*: It starts running, then a peer reports ``s-2`` changed and an older
+    peer reports a change without a session id.
+    *Assert*: Alice's listener receives ``s-1``, ``s-2``, and ``None``; only
+    ``s-1`` is relayed to peers with its session id.
+    """
+    watch = SessionStatesWatch()
+    follower = SessionFollower("s-1")
+    heard: list[str | None] = []
+    relayed: list[tuple[str, str]] = []
+    watch.listen(_ALICE, heard.append)
+    watch.relay_to(lambda owner, session_id: relayed.append((owner[3], session_id)))
+    watch.follow(follower, _state("idle"), _ALICE)
+
+    follower.report_state(_state("running"))
+    follower.report_state(_state("running"))
+    watch.tell_here(_ALICE, "s-2")
+    watch.tell_here(_ALICE, None)
+
+    assert heard == ["s-1", "s-2", None]
+    assert relayed == [("u-1", "s-1")]
+
+
+def test_follow_announces_a_live_resumed_session_once_and_ignores_idle() -> None:
+    """*Prepare*: Alice's listener watching ``SessionStatesWatch``.
+    *Do*: Follow a newly-opened idle session, a newly-opened running session
+    (as a left turn resumed before activation), and re-follow that running
+    session (as a client attaching a parked session).
+    *Assert*: Only the first follow of the running session notifies, once, with
+    its session id.
+    """
+    watch = SessionStatesWatch()
+    heard: list[str | None] = []
+    watch.listen(_ALICE, heard.append)
+
+    idle_follower = SessionFollower("s-idle")
+    running_follower = SessionFollower("s-running")
+
+    watch.follow(idle_follower, _state("idle"), _ALICE)
+    watch.follow(running_follower, _state("running"), _ALICE)
+    watch.follow(running_follower, _state("running"), _ALICE)
+
+    assert heard == ["s-running"]
 
 
 def test_viewed_release_treats_pending_callbacks_read_as_background_view_traffic() -> (

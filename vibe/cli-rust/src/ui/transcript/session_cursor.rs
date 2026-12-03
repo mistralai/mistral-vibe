@@ -82,10 +82,8 @@ impl Cursor {
         f: &mut Frame,
         (area, first_entry): (Rect, i32),
     ) {
-        let layout = (self.0.as_ref()).and_then(|_| {
-            view.transcript_cache
-                .layout(view.transcript.revision(), area.width)
-        });
+        let layout = (self.0.as_ref())
+            .and_then(|_| view.transcript_cache.layout(view.transcript.revision()));
         let items = layout.map_or_else(Vec::new, |layout| {
             items::list(&view.transcript, layout, &view.expanded)
         });

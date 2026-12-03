@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from functools import lru_cache
+import hashlib
 import logging
 import os
 import ssl
@@ -44,7 +45,44 @@ def build_ssl_context(
     cached per version of its files.
     """
     return _cached_ssl_context(
-        use_system_trust_store, client_certificate, _file_versions(client_certificate)
+        use_system_trust_store,
+        client_certificate,
+        _file_versions(client_certificate),
+        _ssl_env_vars(),
+    )
+
+
+type SSLCacheKey = tuple[
+    bool,
+    tuple[str, str | None, str | None] | None,
+    tuple[_FileVersion, ...],
+    tuple[str | None, str | None],
+]
+
+
+def ssl_cache_key(
+    *,
+    use_system_trust_store: bool = False,
+    client_certificate: ClientCertificate | None = None,
+) -> SSLCacheKey:
+    """Stable, secret-free cache key for a TLS context and its backing files."""
+    cert_id: tuple[str, str | None, str | None] | None = None
+    if client_certificate is not None:
+        password_digest = (
+            hashlib.sha256(client_certificate.key_password.encode("utf-8")).hexdigest()
+            if client_certificate.key_password is not None
+            else None
+        )
+        cert_id = (
+            client_certificate.cert_file,
+            client_certificate.key_file,
+            password_digest,
+        )
+    return (
+        use_system_trust_store,
+        cert_id,
+        _file_versions(client_certificate),
+        _ssl_env_vars(),
     )
 
 
@@ -59,12 +97,17 @@ def _cached_ssl_context(
     use_system_trust_store: bool,
     client_certificate: ClientCertificate | None,
     file_versions: tuple[_FileVersion, ...],
+    ssl_env_vars: tuple[str | None, str | None],
 ) -> ssl.SSLContext:
-    del file_versions  # Only part of the cache key.
+    del file_versions, ssl_env_vars  # Only part of the cache key.
     context = _trusting_context(use_system_trust_store=use_system_trust_store)
     if client_certificate is not None:
         _load_client_certificate(context, client_certificate)
     return context
+
+
+def _ssl_env_vars() -> tuple[str | None, str | None]:
+    return (os.getenv("SSL_CERT_FILE"), os.getenv("SSL_CERT_DIR"))
 
 
 # A file's identity: an atomic rename changes the inode, a rewrite usually the

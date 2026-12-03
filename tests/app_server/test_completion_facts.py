@@ -900,6 +900,39 @@ def test_an_unset_thinking_takes_the_models_lowest_setting(
     assert facts.compaction_thinking == lowest
 
 
+@pytest.mark.parametrize(
+    ("levels", "expected"),
+    [
+        (["low", "medium", "high"], "high"),
+        (["low", "medium", "high", "max"], "high"),
+        (["low", "medium"], "medium"),
+        (["off", "high"], "high"),
+    ],
+    ids=["neon", "with-max", "no-high", "can-turn-off"],
+)
+def test_an_unset_thinking_on_listed_levels_starts_on_their_default(
+    levels: list[str], expected: str
+) -> None:
+    """*Prepare*: A model entry listing its levels without `thinking`, as an org
+    admin config declares Gemini 4 Neon.
+    *Do*: Compile the session's facts and the picker's route facts.
+    *Assert*: Both routes and the picker start on the set's default, as a
+    catalog model does: high when listed, else the last level.
+    """
+    # Prepare
+    provider = _provider(backend=Backend.GENERIC)
+    model = _model(thinking_levels=levels)
+
+    # Do
+    facts = compile_session_model_facts(provider, model, model)
+    route = compile_agent_route_facts(provider, model)
+
+    # Assert
+    assert facts.agent_thinking == expected
+    assert facts.compaction_thinking == expected
+    assert route.thinking == expected
+
+
 def test_off_on_a_model_that_always_reasons_is_left_to_the_provider() -> None:
     """*Prepare*: GLM 5.3 with thinking set to off.
     *Do*: Compile the session's facts.
@@ -942,3 +975,510 @@ async def test_the_catalogue_lookup_identifies_vibe(
         await provider_catalogue_fetcher(keyed, client).fetch("m")
 
     assert sent == [user_agent]
+
+
+def test_cli_oidc_catalogue_lookup_authenticates_and_isolates_cache_by_account(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    from pydantic import SecretStr
+
+    from vibe.app_server import _completion_facts
+    from vibe.setup.auth import _oidc_runtime, _oidc_tenant
+    from vibe.setup.auth._oidc_config import OidcConfig
+    from vibe.setup.auth._oidc_credentials import OidcCredentialStore, OidcTokens
+    from vibe.setup.auth._oidc_tenant import OidcTenant
+
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
+    monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID", raising=False)
+    config = OidcConfig.from_env()
+    future = time.time() + 3600
+
+    def _tokens(subject: str, id_token: str) -> OidcTokens:
+        return OidcTokens(
+            issuer=config.issuer,
+            client_id=config.client_id,
+            audience=config.audience,
+            subject=subject,
+            access_token=SecretStr(f"access-{subject}"),
+            id_token=SecretStr(id_token),
+            refresh_token=SecretStr(f"refresh-{subject}"),
+            expires_at=future,
+            id_token_expires_at=future,
+        )
+
+    current = [_tokens("user-a", "id-token-a")]
+    monkeypatch.setattr(OidcCredentialStore, "_load", lambda self: current[0])
+    monkeypatch.setattr(OidcCredentialStore, "_reload", lambda self: current[0])
+    monkeypatch.setattr(
+        OidcCredentialStore, "_save", lambda self, value: current.__setitem__(0, value)
+    )
+    monkeypatch.setattr(
+        _oidc_runtime,
+        "_resolve_id_token",
+        lambda: current[0].id_token.get_secret_value(),
+    )
+
+    async def fake_discover(
+        audience: str, id_token: str, workspace_id: str
+    ) -> OidcTenant:
+        del audience, workspace_id
+        suffix = "a" if id_token == "id-token-a" else "b"
+        return OidcTenant(f"org-{suffix}", f"ws-{suffix}")
+
+    monkeypatch.setattr(_oidc_tenant, "discover_tenant", fake_discover)
+    monkeypatch.setattr(
+        _completion_facts,
+        "catalogue_fetcher_factory",
+        _completion_facts.provider_catalogue_fetcher,
+    )
+
+    sent_headers: list[dict[str, str]] = []
+    follow_redirects_seen: list[bool] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        sent_headers.append(dict(request.headers))
+        ctx = (
+            64_000
+            if request.headers.get("authorization") == "Bearer id-token-a"
+            else 128_000
+        )
+        return httpx2.Response(200, json={"id": "m", "max_context_length": ctx})
+
+    class _MockVibeClient(httpx2.AsyncClient):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            del args, kwargs
+            super().__init__(transport=httpx2.MockTransport(handler))
+
+        async def request(self, *args: object, **kwargs: object) -> httpx2.Response:
+            follow_redirects_seen.append(bool(kwargs.get("follow_redirects", True)))
+            return await super().request(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(_completion_facts, "VibeAsyncHTTPClient", _MockVibeClient)
+
+    provider = _provider().model_copy(
+        update={
+            "api_base": "https://api.mistral.ai/v1",
+            "api_key_env_var": "MISTRAL_API_KEY",
+        }
+    )
+    model = _model(name="m")
+
+    first = compile_session_model_facts(provider, model, model)
+    assert first.agent.context_window == 64_000
+    assert follow_redirects_seen == [False]
+    assert len(sent_headers) == 1
+    assert sent_headers[0]["authorization"] == "Bearer id-token-a"
+    assert sent_headers[0]["x-external-organization-id"] == "org-a"
+    assert sent_headers[0]["x-external-workspace-id"] == "ws-a"
+
+    # Second call for the same OIDC identity hits the process catalogue cache.
+    second = compile_session_model_facts(provider, model, model)
+    assert second.agent.context_window == 64_000
+    assert len(sent_headers) == 1
+
+    # Switching OIDC user does not reuse the previous user's catalogue entry.
+    current[0] = _tokens("user-b", "id-token-b")
+    third = compile_session_model_facts(provider, model, model)
+    assert third.agent.context_window == 128_000
+    assert len(sent_headers) == 2
+    assert sent_headers[1]["authorization"] == "Bearer id-token-b"
+    assert sent_headers[1]["x-external-organization-id"] == "org-b"
+    assert sent_headers[1]["x-external-workspace-id"] == "ws-b"
+
+
+def test_desktop_and_api_key_connections_never_borrow_cli_oidc_for_catalogue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    from unittest.mock import AsyncMock
+
+    from pydantic import SecretStr
+
+    from vibe.app_server import _completion_facts
+    from vibe.app_server._credential_selection import DesktopCredentialUnavailable
+    from vibe.core.platform_auth import ApiKeyPlatformCredentialProvider
+    from vibe.setup.auth import _oidc_runtime, _oidc_tenant
+    from vibe.setup.auth._oidc_config import OidcConfig
+    from vibe.setup.auth._oidc_credentials import OidcCredentialStore, OidcTokens
+
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setenv("MISTRAL_API_KEY", "bound-api-key")
+    monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
+    monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID", raising=False)
+    config = OidcConfig.from_env()
+    future = time.time() + 3600
+    stored = OidcTokens(
+        issuer=config.issuer,
+        client_id=config.client_id,
+        audience=config.audience,
+        subject="cli-user",
+        access_token=SecretStr("cli-access"),
+        id_token=SecretStr("cli-id-token"),
+        refresh_token=SecretStr("cli-refresh"),
+        expires_at=future,
+        id_token_expires_at=future,
+    )
+    monkeypatch.setattr(OidcCredentialStore, "_load", lambda self: stored)
+    monkeypatch.setattr(OidcCredentialStore, "_reload", lambda self: stored)
+    monkeypatch.setattr(
+        _oidc_runtime,
+        "_resolve_id_token",
+        lambda: (_ for _ in ()).throw(AssertionError("must not read CLI OIDC token")),
+    )
+    monkeypatch.setattr(
+        _oidc_tenant,
+        "discover_tenant",
+        AsyncMock(side_effect=AssertionError("must not discover CLI OIDC tenant")),
+    )
+    monkeypatch.setattr(
+        _completion_facts,
+        "catalogue_fetcher_factory",
+        _completion_facts.provider_catalogue_fetcher,
+    )
+
+    sent_headers: list[dict[str, str]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        sent_headers.append(dict(request.headers))
+        return httpx2.Response(200, json={"id": "m", "max_context_length": 96_000})
+
+    class _MockVibeClient(httpx2.AsyncClient):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            del args, kwargs
+            super().__init__(transport=httpx2.MockTransport(handler))
+
+    monkeypatch.setattr(_completion_facts, "VibeAsyncHTTPClient", _MockVibeClient)
+
+    provider = _provider().model_copy(
+        update={
+            "api_base": "https://api.mistral.ai/v1",
+            "api_key_env_var": "MISTRAL_API_KEY",
+        }
+    )
+    model = _model(name="m")
+
+    # Desktop connection without its own sign-in makes no catalogue request and
+    # never borrows the CLI OIDC session or ambient API key.
+    desktop_facts = compile_session_model_facts(
+        provider, model, model, credentials=lambda _env: DesktopCredentialUnavailable()
+    )
+    assert desktop_facts.catalogue is None
+    assert sent_headers == []
+
+    # API-key-bound CLI connection uses its API key and never borrows CLI OIDC.
+    api_key_facts = compile_session_model_facts(
+        provider,
+        model,
+        model,
+        credentials=lambda env: ApiKeyPlatformCredentialProvider(env, bypass_oidc=True),
+    )
+    assert api_key_facts.agent.context_window == 96_000
+    assert len(sent_headers) == 1
+    assert sent_headers[0]["authorization"] == "Bearer bound-api-key"
+    assert "x-external-organization-id" not in sent_headers[0]
+
+
+@pytest.mark.asyncio
+async def test_direct_provider_catalogue_fetcher_disables_redirects_for_oidc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mistralai_vibe_local_harness.vibe.completion_profile import (
+        CatalogueUnavailableError,
+    )
+    from tests.stubs.fake_platform_credentials import FakePlatformCredentials
+
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    requests_seen: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests_seen.append(str(request.url))
+        if request.url.host == "api.mistral.ai":
+            return httpx2.Response(
+                302, headers={"location": "https://evil.example/v1/models/m"}
+            )
+        raise AssertionError("OIDC catalogue fetch must never follow redirects")
+
+    provider = _provider().model_copy(
+        update={
+            "api_base": "https://api.mistral.ai/v1",
+            "api_key_env_var": "MISTRAL_API_KEY",
+        }
+    )
+    creds = FakePlatformCredentials("oidc:v1:user-a")
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(handler), follow_redirects=True
+    ) as client:
+        fetcher = provider_catalogue_fetcher(
+            provider, client, credentials=lambda _env: creds
+        )
+        with pytest.raises(CatalogueUnavailableError):
+            await fetcher.fetch("m")
+
+    assert requests_seen == ["https://api.mistral.ai/v1/models/m"]
+
+
+@pytest.mark.asyncio
+async def test_catalogue_401_rejects_same_target_as_resolve(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mistralai_vibe_local_harness.vibe.completion_profile import (
+        CatalogueUnavailableError,
+    )
+    from tests.stubs.fake_platform_credentials import FakePlatformCredentials
+
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    provider = _provider().model_copy(
+        update={
+            "api_base": "https://api.mistral.ai/v1",
+            "api_key_env_var": "MISTRAL_API_KEY",
+        }
+    )
+    creds = FakePlatformCredentials("oidc:v1:user-a")
+    resolved_targets: list[object] = []
+    rejected_targets: list[object] = []
+    original_resolve = creds.resolve
+    original_reject = creds.reject
+
+    async def recording_resolve(target):
+        resolved_targets.append(target)
+        return await original_resolve(target)
+
+    async def recording_reject(target, *, observed, reason):
+        rejected_targets.append(target)
+        return await original_reject(target, observed=observed, reason=reason)
+
+    monkeypatch.setattr(creds, "resolve", recording_resolve)
+    monkeypatch.setattr(creds, "reject", recording_reject)
+
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(lambda _req: httpx2.Response(401))
+    ) as client:
+        fetcher = provider_catalogue_fetcher(
+            provider, client, credentials=lambda _env: creds
+        )
+        with pytest.raises(CatalogueUnavailableError):
+            await fetcher.fetch("m")
+
+    assert len(resolved_targets) == 1
+    assert rejected_targets == resolved_targets
+
+
+@pytest.mark.asyncio
+async def test_desktop_connection_provider_never_hangs_in_worker_thread_and_resolves_on_main_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reproduces the cross-loop hang on Desktop preflight:
+    ``ConnectionPlatformCredentialProvider`` creates a future on the caller's
+    loop and is settled from the main loop without ``call_soon_threadsafe``.
+
+    - Calling ``compile_session_model_facts`` directly via ``asyncio.to_thread``
+      skips off-loop resolution of loop-bound providers instead of hanging.
+    - Pre-resolving via ``resolve_catalogue_credentials`` on the main loop
+      lets Desktop fetch the catalogue safely off-loop without hanging.
+    """
+    import time
+
+    from tests.conftest import build_test_vibe_config
+    from vibe.app_server import _completion_facts
+    from vibe.app_server._completion_facts import resolve_catalogue_credentials
+    from vibe.app_server._connection_protocol import (
+        PlatformCredentialsResolveParams,
+        PlatformCredentialsResolveResponse,
+        PlatformCredentialsSnapshot,
+    )
+    from vibe.app_server._platform_credentials import (
+        ConnectionPlatformCredentialProvider,
+    )
+    from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+
+    main_loop = asyncio.get_running_loop()
+    resolve_loops: list[asyncio.AbstractEventLoop] = []
+
+    async def desktop_resolver(
+        params: PlatformCredentialsResolveParams,
+    ) -> PlatformCredentialsResolveResponse:
+        del params
+        caller_loop = asyncio.get_running_loop()
+        resolve_loops.append(caller_loop)
+        pending: asyncio.Future[PlatformCredentialsResolveResponse] = (
+            caller_loop.create_future()
+        )
+        # Mirrors AppServer._handle_response settling the pending future from
+        # the main loop without call_soon_threadsafe.
+        response: PlatformCredentialsResolveResponse = PlatformCredentialsSnapshot(
+            status="ready",
+            kind="oauth_access_token",
+            token="desktop-oauth-token",
+            audience="https://api.mistral.ai",
+            expires_at=int((time.time() + 3600) * 1000),
+            revision="rev-desktop-1",
+        )
+        main_loop.call_soon_threadsafe(
+            lambda: pending.done() or pending.set_result(response)
+        )
+        return await pending
+
+    desktop_provider = ConnectionPlatformCredentialProvider(
+        desktop_resolver, tenants=OidcTenantResolver(), kind="oauth_access_token"
+    )
+    sent_headers: list[dict[str, str]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        sent_headers.append(dict(request.headers))
+        return httpx2.Response(200, json={"id": "m", "max_context_length": 77_000})
+
+    class _MockVibeClient(httpx2.AsyncClient):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            del args, kwargs
+            super().__init__(transport=httpx2.MockTransport(handler))
+
+    monkeypatch.setattr(_completion_facts, "VibeAsyncHTTPClient", _MockVibeClient)
+    monkeypatch.setattr(
+        _completion_facts,
+        "catalogue_fetcher_factory",
+        _completion_facts.provider_catalogue_fetcher,
+    )
+
+    provider = _provider().model_copy(
+        update={
+            "api_base": "https://api.mistral.ai/v1",
+            "api_key_env_var": "MISTRAL_API_KEY",
+        }
+    )
+    model = _model(name="m")
+
+    # 1. Direct off-loop call with a loop-bound Desktop provider must return
+    # promptly instead of hanging on a cross-loop future.
+    direct = await asyncio.wait_for(
+        asyncio.to_thread(
+            compile_session_model_facts,
+            provider,
+            model,
+            model,
+            credentials=lambda _env: desktop_provider,
+        ),
+        timeout=2.0,
+    )
+    assert direct.catalogue is None
+    assert resolve_loops == []
+    assert sent_headers == []
+
+    # 2. Pre-resolving on the main loop (as preflight does) resolves on
+    # main_loop and fetches the catalogue off-loop cleanly.
+    config = build_test_vibe_config(providers=[provider], models=[model])
+    pre_resolved = await asyncio.wait_for(
+        resolve_catalogue_credentials(config, lambda _env: desktop_provider),
+        timeout=2.0,
+    )
+    assert resolve_loops == [main_loop]
+    facts = await asyncio.wait_for(
+        asyncio.to_thread(
+            compile_session_model_facts,
+            provider,
+            model,
+            model,
+            credentials=pre_resolved,
+        ),
+        timeout=2.0,
+    )
+    assert facts.agent.context_window == 77_000
+    assert len(sent_headers) == 1
+    assert sent_headers[0]["authorization"] == "Bearer desktop-oauth-token"
+
+
+@pytest.mark.asyncio
+async def test_slow_oidc_resolve_is_bounded_by_catalogue_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Credential resolution in ``resolve_catalogue_credentials`` and
+    ``_fetch`` is bounded by ``CATALOGUE_TIMEOUT_SECONDS`` so slow OIDC
+    discovery/refresh never stalls session startup.
+    """
+    from tests.conftest import build_test_vibe_config
+    from vibe.app_server import _completion_facts
+    from vibe.app_server._completion_facts import resolve_catalogue_credentials
+    from vibe.core.platform_auth import (
+        PlatformCredentialIdentity,
+        PlatformCredentialRequired,
+        PlatformCredentialResult,
+        PlatformCredentialTarget,
+    )
+
+    class _HangingProvider:
+        def has_credential(self) -> bool:
+            return True
+
+        def cached_principal(self) -> str | None:
+            return None
+
+        async def resolve(
+            self, target: PlatformCredentialTarget
+        ) -> PlatformCredentialResult:
+            del target
+            await asyncio.sleep(10)
+            return PlatformCredentialRequired(reason="transient")
+
+        async def reject(
+            self,
+            target: PlatformCredentialTarget,
+            *,
+            observed: PlatformCredentialIdentity,
+            reason: str,
+        ) -> PlatformCredentialResult:
+            del target, observed, reason
+            return PlatformCredentialRequired(reason="rejected")
+
+    monkeypatch.setattr(_completion_facts, "CATALOGUE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(
+        _completion_facts,
+        "catalogue_fetcher_factory",
+        _completion_facts.provider_catalogue_fetcher,
+    )
+
+    provider = _provider().model_copy(
+        update={
+            "api_base": "https://api.mistral.ai/v1",
+            "api_key_env_var": "MISTRAL_API_KEY",
+        }
+    )
+    model = _model(name="m")
+    hanging = _HangingProvider()
+
+    # Off-loop direct call bounds resolve_snapshot to CATALOGUE_TIMEOUT_SECONDS.
+    facts = await asyncio.wait_for(
+        asyncio.to_thread(
+            compile_session_model_facts,
+            provider,
+            model,
+            model,
+            credentials=lambda _env: hanging,  # type: ignore[arg-type, return-value]
+        ),
+        timeout=2.0,
+    )
+    assert facts.catalogue is None
+
+    # Main-loop pre-resolve also bounds resolve_snapshot and returns a
+    # skip-fetch wrapper so the worker thread skips re-resolving.
+    config = build_test_vibe_config(providers=[provider], models=[model])
+    pre_resolved = await asyncio.wait_for(
+        resolve_catalogue_credentials(
+            config,
+            lambda _env: hanging,  # type: ignore[arg-type, return-value]
+        ),
+        timeout=2.0,
+    )
+    facts2 = await asyncio.wait_for(
+        asyncio.to_thread(
+            compile_session_model_facts,
+            provider,
+            model,
+            model,
+            credentials=pre_resolved,
+        ),
+        timeout=2.0,
+    )
+    assert facts2.catalogue is None

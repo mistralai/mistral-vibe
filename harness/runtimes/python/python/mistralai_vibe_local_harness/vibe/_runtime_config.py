@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from mistralai_vibe_local_harness.session_api.app_server.session.models.configuration import (
         ExperimentalIdleStarts,
     )
+    from mistralai_vibe_local_harness.vibe._http_pool import HttpTransportPool
 
 # Off, a standard level, or a level of the model's own: sent as written.
 type ThinkingLevel = ReasoningSetting
@@ -365,6 +366,9 @@ class LocalRuntimeAdapterPorts:
     helper_crashes: HelperCrashCount = field(
         default_factory=HelperCrashCount, compare=False
     )
+    http_transport_pool: HttpTransportPool | None = field(
+        default=None, compare=False, repr=False
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -433,8 +437,8 @@ class LocalRuntimeAdapterConfig:
     # Extra static headers merged into every provider request.
     extra_headers: dict[str, str] = field(default_factory=dict)
     affinity_id: AffinityIdSource | None = None
-    # Host attribution attached only to Mistral completion requests because it
-    # is a Mistral-specific request field.
+    # Host attribution: full metadata goes in Mistral request bodies; generic
+    # providers receive only session lineage headers.
     completion_metadata: CompletionMetadataSource | None = None
     # Vertex AI routing.
     project_id: str = ""
@@ -503,6 +507,7 @@ class LocalRuntimeAdapterConfig:
     # Whether the Session API serves this session. Only then does the Runtime
     # record the Session API facts and save them in the Session file.
     session_api: bool = False
+    execution_metadata_limit: int = 1_000
     # Host-bound per-call permission resolver: refines an ``ask`` call into allow/ask/deny
     # (main's Vibe rules — .env prompt, denylists, allowlist grants), named by a builtin's
     # name or a provided tool's full route. Under smart approve it runs first, and only
@@ -527,8 +532,13 @@ class LocalRuntimeAdapterConfig:
     helper_crashes: HelperCrashCount = field(
         default_factory=HelperCrashCount, compare=False
     )
+    http_transport_pool: HttpTransportPool | None = field(
+        default=None, compare=False, repr=False
+    )
 
     def __post_init__(self) -> None:
+        if self.execution_metadata_limit < 1:
+            raise ValueError("execution_metadata_limit must be positive")
         for name in ("agent_max_tokens", "compaction_max_tokens"):
             cap = getattr(self, name)
             if cap is not None and cap < 1:
@@ -665,6 +675,7 @@ class LocalRuntimeAdapterConfig:
             model_request_sink=self.model_request_sink,
             sandbox=self.sandbox,
             helper_crashes=self.helper_crashes,
+            http_transport_pool=self.http_transport_pool,
         )
 
     def forked_with(
@@ -687,6 +698,7 @@ class LocalRuntimeAdapterConfig:
             model_request_sink=ports.model_request_sink,
             sandbox=ports.sandbox,
             helper_crashes=ports.helper_crashes,
+            http_transport_pool=ports.http_transport_pool,
         )
 
 
@@ -734,6 +746,7 @@ _LOCAL_RUNTIME_ADAPTER_BEHAVIOR_FIELDS = frozenset({
     "idle_starts",
     "wake_idle_on_commands",
     "session_api",
+    "execution_metadata_limit",
     "skills",
 })
 

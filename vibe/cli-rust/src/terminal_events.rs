@@ -1,6 +1,8 @@
 //! Filtered Crossterm events with bounded backpressure.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::Event;
@@ -24,6 +26,8 @@ pub struct Reader {
     pub program_status: Detection,
     /// A pause kept for the rest of the run; the reader cannot answer another one.
     kept: std::sync::Mutex<Option<Paused>>,
+    /// Set while paused, so the tmux focus poller sends nothing meanwhile.
+    paused: Arc<AtomicBool>,
 }
 
 struct Pause {
@@ -34,6 +38,13 @@ struct Pause {
 /// Keeps the reader paused; dropping it resumes reading.
 pub struct Paused {
     _resume: std_mpsc::Sender<()>,
+    paused: Arc<AtomicBool>,
+}
+
+impl Drop for Paused {
+    fn drop(&mut self) {
+        self.paused.store(false, Ordering::Relaxed);
+    }
 }
 
 impl Reader {
@@ -43,12 +54,16 @@ impl Reader {
         if let Some(paused) = kept {
             return paused;
         }
+        self.paused.store(true, Ordering::Relaxed);
         let (stopped, stopped_rx) = oneshot::channel();
         let (resume_tx, resume) = std_mpsc::channel();
         if self.pauses.send(Pause { stopped, resume }).is_ok() {
             let _ = stopped_rx.await;
         }
-        Paused { _resume: resume_tx }
+        Paused {
+            _resume: resume_tx,
+            paused: self.paused.clone(),
+        }
     }
 
     /// Keep the reader paused until the run ends.
@@ -63,6 +78,8 @@ pub fn spawn(startup: StartupInput) -> (mpsc::Receiver<Event>, Reader) {
     let program_status = Detection::default();
     let deadline = program_status.query();
     let detection = program_status.clone();
+    let paused = Arc::new(AtomicBool::new(false));
+    crate::tmux::focus::spawn(tx.downgrade(), paused.clone());
     std::thread::spawn(move || read_terminal(&tx, &pauses, detection, deadline, startup));
     (
         rx,
@@ -70,6 +87,7 @@ pub fn spawn(startup: StartupInput) -> (mpsc::Receiver<Event>, Reader) {
             pauses: pauses_tx,
             program_status,
             kept: std::sync::Mutex::default(),
+            paused,
         },
     )
 }

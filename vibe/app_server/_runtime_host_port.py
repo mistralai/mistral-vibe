@@ -6,6 +6,7 @@ what its runtime does not support with ``target_unsupported``.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Never, Protocol
@@ -37,7 +38,6 @@ TARGET_RUNTIME_UNSUPPORTED = "target_runtime_unsupported"
 
 TARGET_JOURNAL = Path("target") / "session.json"
 """Where the target runtime saves a Session, inside its folder."""
-
 type RuntimeType = Literal["local", "target"]
 
 type LocalOnlyOperation = Literal[
@@ -46,9 +46,44 @@ type LocalOnlyOperation = Literal[
     "Moving a Session to another folder",
     "Rewinding a Session",
     "Starting a Session in a worktree",
+    "Switching agents",
     "Changing an open Session's turn limit (max_turns)",
+    "Smart Approve",
 ]
 """Operations that do Vibe work before the runtime call; refuse them first."""
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeContextCapabilities:
+    plugins: bool = True
+    skills: bool = True
+    mcp: bool = True
+    connectors: bool = True
+    foreign_hooks: bool = True
+    subagents: bool = True
+    declared_tool_groups: bool = True
+    core_preflight: bool = True
+
+
+LOCAL_CONTEXT_CAPABILITIES = RuntimeContextCapabilities()
+TARGET_CONTEXT_CAPABILITIES = RuntimeContextCapabilities(
+    plugins=False,
+    skills=False,
+    mcp=False,
+    connectors=False,
+    foreign_hooks=False,
+    subagents=False,
+    declared_tool_groups=False,
+    core_preflight=False,
+)
+
+
+def context_capabilities(runtime_type: RuntimeType) -> RuntimeContextCapabilities:
+    return (
+        TARGET_CONTEXT_CAPABILITIES
+        if runtime_type == "target"
+        else LOCAL_CONTEXT_CAPABILITIES
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +99,7 @@ class OpenRequest:
     interrupt_left_turn: bool = False
     interrupt_unrecoverable_left_turn: bool = False
     plugin_lock: PluginLockV1 | None = None
+    owner: object | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,17 +144,30 @@ class RuntimeHost(Protocol):
         ...
 
     async def read_closed(
-        self, params: HarnessSessionReadParams
+        self,
+        params: HarnessSessionReadParams,
+        *,
+        resuming_owner: JsonValue = None,
+        resuming_session_ids: Collection[str] | None = None,
     ) -> HarnessSessionReadResult:
         """Read a Session through its runtime, for one no adapter here holds open."""
         ...
 
-    async def delete(self, session_id: str) -> list[str]:
+    async def delete(
+        self, session_id: str, *, owner: object | None = None
+    ) -> list[str]:
         """Delete a root Session and its subagents; return their IDs, root last."""
         ...
 
     async def session_cwd(self, session_id: str) -> str | None:
         """The folder of a stored Session, or None when it has none."""
+        ...
+
+    async def reopen_cwd(self, session_id: str) -> str | None:
+        """The folder a reopen runs the Session's tools in: ``session_cwd``'s,
+        unless the runtime saved a later one. Reads more than ``session_cwd``,
+        so only a reopen asks for it.
+        """
         ...
 
     async def session_pins(self, session_id: str) -> dict[SessionPin, str | None]:
@@ -146,13 +195,17 @@ def target_unsupported(
 
 
 __all__ = [
+    "LOCAL_CONTEXT_CAPABILITIES",
+    "TARGET_CONTEXT_CAPABILITIES",
     "TARGET_JOURNAL",
     "TARGET_RUNTIME_UNSUPPORTED",
     "LocalOnlyOperation",
     "OpenRequest",
     "OpenedSession",
+    "RuntimeContextCapabilities",
     "RuntimeHost",
     "RuntimeType",
+    "context_capabilities",
     "sessions_dir",
     "target_unsupported",
 ]

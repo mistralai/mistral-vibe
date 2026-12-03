@@ -988,6 +988,7 @@ class WindowsShellPermissionMixin[ConfigT: BashToolConfig](
                     session_pattern=command,
                     label=label,
                     literal=True,
+                    secret=True,
                 )
             )
         required.extend(context_required)

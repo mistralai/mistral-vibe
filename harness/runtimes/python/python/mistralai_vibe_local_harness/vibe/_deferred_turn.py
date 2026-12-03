@@ -50,6 +50,9 @@ class TurnStartRequest(DeferredTurnModel):
     auto_title: str | None = None
     user_display_content: UserDisplayContentAnnotation | None = None
     mention_stats: TurnMentionStats | None = None
+    # Lands on the first content block Core takes. Left out of the dump, so
+    # the turn start's journaled params stay those an older build reads.
+    content_meta: dict[str, JsonValue] | None = Field(default=None, exclude=True)
 
 
 class WorktreeEffectCallDisplay(DeferredTurnModel):

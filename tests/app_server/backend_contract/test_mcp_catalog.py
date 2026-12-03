@@ -240,14 +240,19 @@ async def test_mcp_catalog_add_login_logout_aliases_and_notification_order(
         *,
         on_url,
         owner: object | None = None,
+        principal_scope: str | None = None,
     ) -> str:
         await on_url("https://auth.example.test/authorize")
-        return service.descriptor_revision(name)
+        return service.descriptor_revision(name, principal_scope=principal_scope)
 
     async def logout(
-        service: MCPAuthenticationService, name: str, *, owner: object | None = None
+        service: MCPAuthenticationService,
+        name: str,
+        *,
+        owner: object | None = None,
+        principal_scope: str | None = None,
     ) -> str:
-        return service.descriptor_revision(name)
+        return service.descriptor_revision(name, principal_scope=principal_scope)
 
     monkeypatch.setattr(backend_type, "reconfigure_mcp", keep_current_state)
     monkeypatch.setattr(backend_type, "authorization_changed", keep_current_state)
@@ -407,7 +412,9 @@ async def test_mcp_login_for_disabled_source_performs_no_runtime_authorization(
         *,
         on_url,
         owner: object | None = None,
+        principal_scope: str | None = None,
     ) -> str:
+        del principal_scope
         await on_url("https://auth.example.test/disabled")
         return "descriptor-after-login"
 
@@ -450,14 +457,19 @@ async def test_sessionless_mcp_mutations_do_not_build_a_session_runtime_and_boot
         *,
         on_url,
         owner: object | None = None,
+        principal_scope: str | None = None,
     ) -> str:
         await on_url("https://auth.example.test/sessionless")
-        return service.descriptor_revision(name)
+        return service.descriptor_revision(name, principal_scope=principal_scope)
 
     async def logout(
-        service: MCPAuthenticationService, name: str, *, owner: object | None = None
+        service: MCPAuthenticationService,
+        name: str,
+        *,
+        owner: object | None = None,
+        principal_scope: str | None = None,
     ) -> str:
-        return service.descriptor_revision(name)
+        return service.descriptor_revision(name, principal_scope=principal_scope)
 
     monkeypatch.setattr(process, build_name, tracked_build)
     monkeypatch.setattr(MCPAuthenticationService, "login", login)

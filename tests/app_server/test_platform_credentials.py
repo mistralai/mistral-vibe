@@ -1277,7 +1277,12 @@ async def test_a_desktop_connection_runs_utility_calls_without_an_api_key(
             request.metadata.get("call_type") if request.metadata else None: request
             for request in completion.requests
         }
-        assert set(calls) == {"secondary_call", "worktree_title"}
+        assert set(calls) == {"model_probe", "worktree_title"}
+        probe_metadata = calls["model_probe"].metadata
+        assert probe_metadata is not None
+        assert probe_metadata["agent_entrypoint"] == "desktop"
+        assert probe_metadata["client_name"] == "desktop-test"
+        assert probe_metadata["client_version"] == "1"
         for request in calls.values():
             assert request.credential.headers["Authorization"] == f"Bearer {token}"
             assert request.credential.headers["x-external-organization-id"] == "org-1"

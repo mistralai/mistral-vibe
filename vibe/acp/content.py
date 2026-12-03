@@ -4,7 +4,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import assert_never
 
-from acp.helpers import ContentBlock as AcpContentBlock
 from acp.schema import (
     BlobResourceContents,
     EmbeddedResourceContentBlock,
@@ -14,6 +13,7 @@ from acp.schema import (
     TextResourceContents,
 )
 
+from vibe.acp._schema import ContentBlock as AcpContentBlock
 from vibe.acp.exceptions import InvalidRequestError
 from vibe.acp.image_blocks import extract_image_attachments
 from vibe.app_server.models import (

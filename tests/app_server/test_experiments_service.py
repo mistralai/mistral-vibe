@@ -17,9 +17,10 @@ from vibe.core.experiments.cache import load_cached_eval_response
 from vibe.core.experiments.client import RemoteEvalClient
 from vibe.core.experiments.models import EvalResponse, ExperimentAttributes
 from vibe.core.identity import IdentityResult
+from vibe.core.identity_cache import IdentityCache
 from vibe.core.telemetry.types import LaunchContext
 from vibe.core.utils.remote_cache import RefreshPolicy
-from vibe.setup.auth.whoami import WhoAmICache
+from vibe.setup.auth.whoami import HttpAccountGateway, SharedAccountGateway
 
 _RESPONSE = EvalResponse.model_validate({
     "features": {"vibe_cli_smart_approve": {"defaultValue": True}}
@@ -70,12 +71,19 @@ def _identity_and_whoami(
         return answers[0]
 
     monkeypatch.setattr("vibe.core.identity_cache.fetch_identity", identity)
-    monkeypatch.setattr(WhoAmICache, "resolve", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        SharedAccountGateway, "resolve_cached", AsyncMock(return_value=None)
+    )
     return answers
 
 
-def _service(client: _Client) -> ExperimentsService:
-    return ExperimentsService(client_factory=lambda _url: client)
+def _service(client: _Client, **kwargs: object) -> ExperimentsService:
+    return ExperimentsService(
+        identity=IdentityCache(),
+        account_reads=SharedAccountGateway(HttpAccountGateway()),
+        client_factory=lambda _url: client,
+        **kwargs,  # type: ignore[arg-type]
+    )
 
 
 @pytest.mark.asyncio
@@ -156,9 +164,7 @@ async def test_an_eval_without_a_user_is_not_held_for_later_sessions(
     _identity_and_whoami[0] = None
     client = _Client([_RESPONSE])
     clock = [1_000_000.0]
-    service = ExperimentsService(
-        client_factory=lambda _url: client, policy=_POLICY, clock=lambda: clock[0]
-    )
+    service = _service(client, policy=_POLICY, clock=lambda: clock[0])
 
     with pytest.raises(ExperimentsEvalFailedError):
         await service.evaluate(await _key())
@@ -248,8 +254,8 @@ async def test_a_fetch_that_lands_within_its_own_timeout_is_not_given_up_on(
         return _RESPONSE
 
     client.evaluate = answer_late  # type: ignore[method-assign]
-    service = ExperimentsService(
-        client_factory=lambda _url: client,
+    service = _service(
+        client,
         policy=RefreshPolicy(
             refresh_after_s=600,
             max_age_s=3600,
@@ -293,11 +299,7 @@ async def test_an_old_eval_on_disk_is_served_and_refreshed_in_the_background(
 ) -> None:
     # The copy on disk ages by the wall clock, as across real processes.
     clock = [time.time()]
-    earlier = ExperimentsService(
-        client_factory=lambda _url: _Client([_RESPONSE]),
-        policy=_POLICY,
-        clock=lambda: clock[0],
-    )
+    earlier = _service(_Client([_RESPONSE]), policy=_POLICY, clock=lambda: clock[0])
     await earlier.evaluate(await _key())
     await earlier.close()
     clock[0] += _POLICY.refresh_after_s + 1
@@ -306,9 +308,7 @@ async def test_an_old_eval_on_disk_is_served_and_refreshed_in_the_background(
     })
     client = _Client([refreshed])
     client.release = asyncio.Event()
-    fresh = ExperimentsService(
-        client_factory=lambda _url: client, policy=_POLICY, clock=lambda: clock[0]
-    )
+    fresh = _service(client, policy=_POLICY, clock=lambda: clock[0])
 
     served = await asyncio.wait_for(fresh.evaluate(await _key()), timeout=1)
 
@@ -330,9 +330,7 @@ async def test_a_failed_refresh_behind_a_held_eval_keeps_later_sessions_waiting(
     # for an unpinned session to skip waiting for its own.
     clock = [time.time()]
     client = _Client([_RESPONSE, None])
-    service = ExperimentsService(
-        client_factory=lambda _url: client, policy=_POLICY, clock=lambda: clock[0]
-    )
+    service = _service(client, policy=_POLICY, clock=lambda: clock[0])
     await service.evaluate(await _key())
     clock[0] += _POLICY.refresh_after_s + 1
 

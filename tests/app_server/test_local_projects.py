@@ -68,6 +68,7 @@ def _handler() -> HostRequestHandler:
         worktrees=fake_process_services().worktrees,
         experiments=fake_process_services().experiments,
         model_catalog=fake_process_services().model_catalog,
+        session_configs=fake_process_services().session_configs,
     )
 
 

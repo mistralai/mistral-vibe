@@ -43,10 +43,7 @@ def _controller_and_session(
 ) -> tuple[AcpCommandController, AcpSession, FakeClient]:
     client = FakeClient()
 
-    async def send_config_options(_session: AcpSession) -> None:
-        return None
-
-    controller = AcpCommandController(lambda: client, send_config_options)
+    controller = AcpCommandController(lambda: client)
     app_server = MagicMock(spec=AppServerSession)
     app_server.resources = MagicMock()
     app_server.state.latest_turn = latest_turn

@@ -8,7 +8,8 @@ when there is no value.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Hashable, Mapping
+from dataclasses import dataclass
 import time
 from typing import Protocol
 
@@ -23,6 +24,9 @@ from vibe.core.utils.remote_cache import (
 
 class AccountKey(Hashable, Protocol):
     """One account's value, on the endpoint it is fetched from."""
+
+    @property
+    def principal(self) -> str: ...
 
     @property
     def disk_key(self) -> str: ...
@@ -69,6 +73,17 @@ class KeyedDiskStore[K: AccountKey, V]:
         self._write(key.disk_key, entry.value, stored_at=int(entry.stored_at))
 
 
+@dataclass(frozen=True, slots=True)
+class PrincipalVersionSnapshot:
+    global_version: int
+    principal_versions: Mapping[str, int]
+
+    def version_for(self, principal: str | None) -> int:
+        if principal is None:
+            return self.global_version
+        return max(self.global_version, self.principal_versions.get(principal, 0))
+
+
 class RemoteValueService[K: AccountKey, R, V](ABC):
     """A value the process holds per account, fetched as ``R`` and held as
     ``V``. The account is checked before ``_parse``: an answer fetched for
@@ -83,11 +98,42 @@ class RemoteValueService[K: AccountKey, R, V](ABC):
         store: CacheStore[K, V],
         first_wait_s: float,
         clock: Callable[[], float] = time.time,
+        notify_on_cold_load: bool = False,
+        accept_stored: Callable[[K, Cached[V]], bool] | None = None,
     ) -> None:
         self._first_wait_s = first_wait_s
+        self._version_seq = 0
+        self._global_version = 0
+        self._principal_versions: dict[str, int] = {}
         self._cache: RemoteCache[K, V] = RemoteCache(
-            name, policy, self._fetch, store=store, clock=clock
+            name,
+            policy,
+            self._fetch,
+            store=store,
+            clock=clock,
+            notify_on_cold_load=notify_on_cold_load,
+            accept_stored=accept_stored,
         )
+        self._cache.on_adopted(lambda key: self._bump_principal_version(key.principal))
+
+    def version_snapshot(self) -> PrincipalVersionSnapshot:
+        return PrincipalVersionSnapshot(
+            global_version=self._global_version,
+            principal_versions=dict(self._principal_versions),
+        )
+
+    def version_for(self, principal: str | None) -> int:
+        if principal is None:
+            return self._global_version
+        return max(self._global_version, self._principal_versions.get(principal, 0))
+
+    def _bump_principal_version(self, principal: str | None) -> None:
+        self._version_seq += 1
+        if principal is None:
+            self._global_version = self._version_seq
+            self._principal_versions.clear()
+            return
+        self._principal_versions[principal] = self._version_seq
 
     def on_changed(self, callback: Callable[[K], None]) -> Callable[[], None]:
         """Be told when the value held for a key changes, before any session
@@ -105,6 +151,13 @@ class RemoteValueService[K: AccountKey, R, V](ABC):
     def followed(self, key: K) -> Followed[K, V]:
         """The value a session follows, for a ``RemoteFollower``."""
         return self._cache.followed(key)
+
+    def invalidate_principal(self, principal: str | None) -> None:
+        self._bump_principal_version(principal)
+        if principal is None:
+            self._cache.invalidate(lambda _key: True)
+            return
+        self._cache.invalidate(lambda key: key.principal == principal)
 
     async def close(self) -> None:
         await self._cache.close()
@@ -133,6 +186,7 @@ __all__ = [
     "AccountKey",
     "DiskWrite",
     "KeyedDiskStore",
+    "PrincipalVersionSnapshot",
     "RemoteValueService",
     "SignedInToAnotherAccountError",
 ]

@@ -17,6 +17,7 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     EmbeddedResourceContentBlock,
     HistoryEntry,
     ImageContentBlock,
+    InputContextMessageHistoryEntry,
     MessageHistoryEntry,
     MessageRole,
     NoticeHistoryEntry,
@@ -123,6 +124,10 @@ def _message_entry(raw: JsonObject, base: dict[str, Any]) -> HistoryEntry:
     for key in ("source", "userDisplayContent", "outcome"):
         if raw.get(key) is not None:
             annotations[VIBE_ANNOTATION_PREFIX + key] = cast(JsonValue, raw[key])
+    if role == "context" and raw.get("kind") == "input":
+        return InputContextMessageHistoryEntry(
+            **base, annotations=annotations, content=_content_blocks(raw.get("content"))
+        )
     return MessageHistoryEntry(
         **base,
         annotations=annotations,

@@ -1971,6 +1971,55 @@ def test_projects_unified_ask_user_question_multi_question() -> None:
     assert projected.state.display.message == '"Q1" → A · "Q2" → D'
 
 
+def test_projects_unified_ask_user_question_tolerates_unknown_fields() -> None:
+    questions_input = {
+        "questions": [
+            {
+                "question": "Enqueue the PR?",
+                "header": "Merge",
+                "context": "CI is green and Bugbot is clean.",
+                "options": [
+                    {
+                        "label": "Enqueue now",
+                        "description": "Add to merge queue",
+                        "recommended": True,
+                    },
+                    {"label": "Wait", "description": "Hold off"},
+                ],
+            }
+        ],
+        "futureRequestField": True,
+    }
+    result = {
+        "structured_content": {
+            "answers": [
+                {
+                    "question": "Enqueue the PR?",
+                    "answer": "Enqueue now",
+                    "isOther": False,
+                    "futureAnswerField": "extra",
+                }
+            ],
+            "cancelled": False,
+            "futureResultField": 1,
+        }
+    }
+    entry = _effect("ui.ask_user_question", questions_input, result=result)
+
+    projected = project_unified_history_entry(entry)
+
+    assert isinstance(projected, PublicEffectEntry)
+    assert isinstance(projected.detail, UserQuestionEffectDetail)
+    assert projected.detail.input is not None
+    assert projected.detail.input.questions[0].question == "Enqueue the PR?"
+    assert isinstance(projected.state, CompletedEffectState)
+    assert projected.state.display.verb == "Answered"
+    assert projected.state.display.message == '"Enqueue the PR?" → Enqueue now'
+    parsed = UserQuestionResult.model_validate(projected.state.output)
+    assert parsed.answers[0].answer == "Enqueue now"
+    assert parsed.cancelled is False
+
+
 def test_projects_approval_callback_with_the_same_semantic_call_detail() -> None:
     raw = {
         "type": "callback",

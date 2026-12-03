@@ -64,6 +64,9 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     f.buffer_mut().set_style(area, theme::screen_style());
     register_region(app, area, MouseTarget::SessionsPage);
     app.view.selection_region = crate::selection::Region::default();
+    // A frame too small to paint them leaves no title or header to select.
+    app.sessions_page.title_selection = crate::selection::Region::default();
+    app.sessions_page.header_selection = crate::selection::Region::default();
     if area.height < 6 || area.width < 20 {
         return;
     }
@@ -102,6 +105,9 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let footer_height = rows.clamp(1, room);
     // The filters row sits under the search, one blank row above the columns.
     title::draw_filters(app, f, Rect::new(inner.x, inner.y + 2, inner.width, 1));
+    let title_rows = Rect::new(inner.x, inner.y, inner.width, 3);
+    app.sessions_page.title_selection = super::selection::frame_region(title_rows);
+    app.sessions_page.title_chrome = vec![(inner.y + 1, inner.x, title_rows.right() - 1)];
     let body = Rect::new(
         inner.x,
         inner.y + 4,
@@ -133,6 +139,8 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     }
     super::selection::overlay_region(app, f, RegionId::BottomApp);
     super::selection::overlay_region(app, f, RegionId::Preview);
+    super::selection::overlay_region(app, f, RegionId::SessionsTitle);
+    super::selection::overlay_region(app, f, RegionId::PreviewHeader);
     let footer_area = Rect::new(
         inner.x,
         inner.bottom() - footer_height,

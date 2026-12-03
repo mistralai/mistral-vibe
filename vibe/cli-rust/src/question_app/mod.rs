@@ -107,6 +107,7 @@ pub fn show_pending(app: &mut App) {
     state.other_scroll = 0;
     state.other_unlocked = false;
     state.other_field = None;
+    state.tab_areas.clear();
     state.mount_time = Some(crate::clock::now());
     crate::terminal_notifier::action_required(app);
 }
@@ -149,6 +150,11 @@ pub fn on_callback_call(app: &mut App, params: &Value) -> bool {
 
 pub fn current_question(app: &App) -> &UserQuestion {
     &app.question_app.questions[app.question_app.current_question_idx]
+}
+
+/// Whether the open questions show tabs, which Tab, Shift+Tab, ←→ and clicks switch.
+pub fn has_tabs(app: &App) -> bool {
+    app.question_app.questions.len() > 1
 }
 
 pub fn has_other(app: &App) -> bool {
@@ -233,13 +239,6 @@ fn step(app: &mut App, down: bool) {
 }
 
 pub fn next_question(app: &mut App) {
-    if is_other_selected(app)
-        && other_text(app, app.question_app.current_question_idx)
-            .trim()
-            .is_empty()
-    {
-        return;
-    }
     let new_idx = (app.question_app.current_question_idx + 1) % app.question_app.questions.len();
     switch_question(app, new_idx);
 }
@@ -250,7 +249,7 @@ pub fn prev_question(app: &mut App) {
     switch_question(app, new_idx);
 }
 
-pub(super) fn switch_question(app: &mut App, new_idx: usize) {
+pub fn switch_question(app: &mut App, new_idx: usize) {
     app.question_app.current_question_idx = new_idx;
     app.question_app.other_scroll = 0;
     navigate_to_option(app, restore_cursor(app, new_idx));

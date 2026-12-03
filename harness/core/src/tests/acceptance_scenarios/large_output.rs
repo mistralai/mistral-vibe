@@ -1369,3 +1369,176 @@ fn vision_model_gets_a_large_screenshot_itself() {
     assert_eq!(content[1]["type"], "image");
     assert_eq!(content[1]["data"].as_str().unwrap().len(), 400_000);
 }
+
+///
+/// *Prepare*: A tool returns text above the Core limit and a source image.
+/// *Do*: Deliver the result, then complete the private write.
+/// *Assert*: The written file holds the image's source as text, never the image;
+/// the committed result is the receipt, a notice, then the source image, which
+/// reaches the model.
+///
+#[test]
+fn a_source_image_follows_the_notice_of_a_saved_large_output() {
+    let turn_id = "turn-large-output-source-image";
+    let call_id = "large-source";
+    let source_image = json!({
+        "type": "image",
+        "data": "",
+        "mimeType": "image/png",
+        "_meta": {"ai.mistral.agents/source": {"version": 1, "type": "uri", "uri": "upload://agents/chart"}},
+    });
+    let relative_path = "tool-results/large_lookup-large-source.json";
+    let resolved_path = "/home/user/tool-results/large_lookup-large-source.json";
+    let serialized = serde_json::to_string_pretty(&json!({"content": [
+        {"type": "text", "text": "x".repeat(200)},
+        {"type": "text", "text": "[Image] [resource: upload://agents/chart]"},
+    ]}))
+    .unwrap();
+    let mut runtime = SynchronousRuntime::new(large_output_config(ProvidedToolExposure::Direct));
+    let first_completion = runtime.start_turn(turn_id, "chart the data");
+    let calls = vec![tool_call(call_id, "large_lookup", json!({}))];
+    let direct_action = runtime
+        .complete_with_tool_calls(
+            turn_id,
+            &first_completion,
+            &calls,
+            [provided_action(json!({}))],
+        )
+        .only_action();
+    let direct_result = json!({
+        "type": "tool_succeeded",
+        "action_id": direct_action["action_id"],
+        "call_id": direct_action["call_id"],
+        "result": {
+            "type": "success",
+            "content": [{"type": "text", "text": "x".repeat(200)}, source_image],
+        },
+    });
+    let write_action = runtime
+        .apply(
+            direct_result,
+            running(turn_id)
+                .dispatch(filesystem_write(relative_path))
+                .observe(serialized_observation(
+                    turn_id,
+                    call_id,
+                    "large_lookup",
+                    serialized.encode_utf16().count(),
+                )),
+        )
+        .only_action();
+    assert_eq!(write_action["operation"]["content"], serialized);
+    let write_result = filesystem_succeeded(&write_action, resolved_path);
+    let effective_result = runtime.preview_observations(write_result.clone())[0]["result"].clone();
+
+    let next_completion = runtime
+        .apply(
+            write_result,
+            running(turn_id)
+                .dispatch(llm_call(1))
+                .observe(tool_result_committed(
+                    turn_id,
+                    &direct_action,
+                    effective_result.clone(),
+                ))
+                .observe(tool_execution_finished(
+                    turn_id,
+                    call_id,
+                    effective_result.clone(),
+                )),
+        )
+        .only_action();
+
+    let content = effective_result["content"].as_array().unwrap();
+    let receipt = content[0]["text"].as_str().unwrap();
+    assert!(receipt.starts_with("<system>The tool output is large."));
+    assert!(receipt.ends_with(
+        "<system>The images of the tool output follow this notice. The text above shows [Image] in their place.</system>"
+    ));
+    assert_eq!(content[1..], *std::slice::from_ref(&source_image));
+    runtime.assert_last_model_message_update(
+        &next_completion,
+        "append",
+        &[
+            model_assistant_tool_calls(&calls),
+            json!({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "name": "large_lookup",
+                "outcome": "success",
+                "content": [{"type": "text", "text": receipt}, source_image],
+            }),
+        ],
+    );
+}
+
+///
+/// *Prepare*: A tool returns text above the Core limit and a source image, and
+/// the checkpoint taken while its large output is written has that source made
+/// malformed.
+/// *Do*: Restore the checkpoint.
+/// *Assert*: Core refuses it, naming the pending write's result.
+///
+#[test]
+fn a_restored_large_output_write_cannot_hold_a_malformed_source_image() {
+    // Prepare
+    let turn_id = "turn-large-output-malformed-source";
+    let call_id = "large-malformed-source";
+    let relative_path = "tool-results/large_lookup-large-malformed-source.json";
+    let serialized = serde_json::to_string_pretty(&json!({"content": [
+        {"type": "text", "text": "x".repeat(200)},
+        {"type": "text", "text": "[Image] [resource: upload://agents/chart]"},
+    ]}))
+    .unwrap();
+    let config = large_output_config(ProvidedToolExposure::Direct);
+    let mut runtime = SynchronousRuntime::new(config.clone());
+    let first_completion = runtime.start_turn(turn_id, "chart the data");
+    let calls = vec![tool_call(call_id, "large_lookup", json!({}))];
+    let direct_action = runtime
+        .complete_with_tool_calls(
+            turn_id,
+            &first_completion,
+            &calls,
+            [provided_action(json!({}))],
+        )
+        .only_action();
+    runtime.apply(
+        json!({
+            "type": "tool_succeeded",
+            "action_id": direct_action["action_id"],
+            "call_id": direct_action["call_id"],
+            "result": {"type": "success", "content": [
+                {"type": "text", "text": "x".repeat(200)},
+                {"type": "image", "data": "", "mimeType": "image/png", "_meta": {
+                    "ai.mistral.agents/source": {"version": 1, "type": "uri", "uri": "upload://agents/chart"},
+                }},
+            ]},
+        }),
+        running(turn_id)
+            .dispatch(filesystem_write(relative_path))
+            .observe(serialized_observation(
+                turn_id,
+                call_id,
+                "large_lookup",
+                serialized.encode_utf16().count(),
+            )),
+    );
+    let mut checkpoint = runtime.checkpoint_value();
+    let source = "/turn/phase/batch/executions/0/pending/original_result/content/1/_meta/ai.mistral.agents~1source/version";
+    *checkpoint
+        .pointer_mut(source)
+        .expect("the pending write holds the source image") = json!(2);
+
+    // Do
+    let checkpoint =
+        crate::core::decode_checkpoint(&checkpoint.to_string()).expect("the checkpoint decodes");
+    let error = HarnessSession::restore(config, checkpoint, 0).err();
+
+    // Assert
+    assert_eq!(
+        error.as_deref(),
+        Some(
+            "pending large-output write result content: ai.mistral.agents/source must have the integer version 1"
+        )
+    );
+}

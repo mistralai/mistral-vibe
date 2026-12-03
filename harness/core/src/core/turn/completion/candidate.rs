@@ -16,7 +16,7 @@ use crate::core::wire::content::content_blocks_to_text;
 use crate::core::wire::content::validate_non_empty_content;
 use crate::core::wire::message::{
     AssistantPart, AssistantRole, AssistantSemanticPart, CandidateMessage, Message, StoredMessage,
-    ToolArguments,
+    ToolArguments, validate_assistant_parts,
 };
 use crate::core::wire::tool::ProtocolError;
 
@@ -431,6 +431,9 @@ fn apply_acceptance(
     if let AgentCompletionAcceptance::ReplaceAssistantContent { content } = acceptance {
         validate_non_empty_content(&content, "replacement assistant content")?;
         candidate.message.replace_content(content);
+        // The next Hook or the commit receives the replaced candidate, so it
+        // must already be a valid assistant message.
+        validate_assistant_parts(&candidate.message.content)?;
     }
     Ok(())
 }
@@ -509,7 +512,7 @@ pub(in crate::core::turn) fn parse_completion_result(
         role: AssistantRole::Assistant,
         content: parts,
     };
-    Message::assistant(message.content.clone()).validate()?;
+    validate_assistant_parts(&message.content)?;
     let has_tool_call = !message.tool_calls().is_empty();
     match result.finish_reason {
         CompletionFinishReason::ToolCall if !has_tool_call => {

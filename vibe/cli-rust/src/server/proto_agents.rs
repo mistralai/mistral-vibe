@@ -89,22 +89,3 @@ pub struct ApprovalPolicySwitchParams {
     pub session_id: String,
     pub approval_policy: String,
 }
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentInstallParams {
-    pub session_id: String,
-    pub agent_name: String,
-}
-
-/// The agents after an install or uninstall, which may switch the active one.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentsListResponse {
-    pub active: AgentSummary,
-    pub agents: Vec<AgentSummary>,
-    #[serde(default)]
-    pub active_approval_policy: Option<ApprovalPolicySummary>,
-    #[serde(default)]
-    pub approval_policies: Option<Vec<ApprovalPolicySummary>>,
-}

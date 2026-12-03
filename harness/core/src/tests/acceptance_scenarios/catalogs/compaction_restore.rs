@@ -65,8 +65,8 @@ fn a_restore_appends_only_changed_catalogs() {
         "replace",
         &[
             model_system(),
-            connectors_message(true),
             skills_message(&["review"]),
+            connectors_message(true),
             model_user_text("hello"),
             model_assistant_text("hi"),
             model_user_text("again"),
@@ -87,8 +87,8 @@ fn a_restore_appends_only_changed_catalogs() {
         "replace",
         &[
             model_system(),
-            connectors_message(true),
             skills_message(&["review"]),
+            connectors_message(true),
             model_user_text("hello"),
             model_assistant_text("hi"),
             model_user_text("again"),
@@ -126,8 +126,8 @@ fn a_session_restored_before_its_first_turn_keeps_its_notes_before_the_history()
         "replace",
         &[
             model_system(),
-            connectors_message(true),
             skills_message(&["review"]),
+            connectors_message(true),
             note("product.user", "lang: fr"),
             note("product.project", "Atlas"),
             model_user_text("hello"),
@@ -232,5 +232,7 @@ fn an_idle_compaction_after_switching_to_the_system_prompt_carries_no_catalog_no
             model_user_text("what next?"),
         ],
     );
-    assert!(system_text(runtime.last_model_request().0).ends_with(&skills_catalog(&["review"])));
+    assert!(
+        system_text(runtime.last_model_request().0).ends_with(&system_prompt_tail(&["review"]))
+    );
 }

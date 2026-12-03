@@ -84,6 +84,18 @@ class _SmokeClient(Client):
     async def kill_terminal(self, *args: Any, **kwargs: Any) -> Any:
         raise RequestError.method_not_found("terminal/kill")
 
+    async def connect_mcp(self, *args: Any, **kwargs: Any) -> Any:
+        raise RequestError.method_not_found("mcp/connect")
+
+    async def disconnect_mcp(self, *args: Any, **kwargs: Any) -> Any:
+        raise RequestError.method_not_found("mcp/disconnect")
+
+    async def mcp_message(self, *args: Any, **kwargs: Any) -> Any:
+        raise RequestError.method_not_found("mcp/message")
+
+    async def notify_mcp(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
     async def ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         raise RequestError.method_not_found(method)
 

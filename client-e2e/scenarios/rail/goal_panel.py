@@ -1,4 +1,4 @@
-"""Ctrl+X then `g` opens the goal window and hides the letters; Esc comes back to the rail on the goal."""
+"""Ctrl+X then `g` opens the goal window; Esc comes back to the rail on the goal, its letters shown."""
 
 from __future__ import annotations
 
@@ -9,6 +9,6 @@ __all__ = ["handshake"]
 
 timeline: Timeline = [*SETUP, CTRL_X, "g", ESCAPE]
 
-screen_contains = ("▪ 2 tasks · ▶ goal",)
+screen_contains = ("b 2 tasks · g goal",)
 # On the rail the interrupt hint drops Esc, which the rail takes.
 screen_excludes = ("Goal active", "Esc/Ctrl+C")

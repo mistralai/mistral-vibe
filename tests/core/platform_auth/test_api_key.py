@@ -163,59 +163,39 @@ def test_snapshot_repr_and_mutability_do_not_expose_the_key() -> None:
 
 
 @pytest.mark.asyncio
-async def test_legacy_oidc_marker_rejection_never_falls_back_to_api_key_or_loops(
+async def test_api_key_provider_never_borrows_cli_oidc_or_falls_back_in_oidc_mode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When ``ApiKeyPlatformCredentialProvider`` resolves the CLI OIDC marker,
-    a 401 rejection withholds that OIDC revision cleanly and never falls back
-    to an API key or enters a refresh loop.
+    """In CLI OIDC mode, ``ApiKeyPlatformCredentialProvider`` returns missing
+    rather than borrowing OIDC or falling back to an ambient ``MISTRAL_API_KEY``.
     """
-    from unittest.mock import AsyncMock
-
+    from vibe.core.config import (
+        EnvValueOrigin,
+        forget_env_value_origin,
+        record_env_value_origin,
+    )
     from vibe.setup.auth._auth_mechanism import (
         AuthMechanism,
         write_persisted_auth_mechanism,
     )
-    from vibe.setup.auth._oidc_config import OidcError
-    from vibe.utils.oidc_marker import OIDC_API_KEY
 
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
     monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("MISTRAL_API_KEY", "ambient-api-key-must-not-be-used")
-    monkeypatch.setattr(
-        "vibe.setup.auth._oidc_runtime.stored_oidc_credential", lambda: OIDC_API_KEY
+    record_env_value_origin(
+        "MISTRAL_API_KEY",
+        "ambient-api-key-must-not-be-used",
+        EnvValueOrigin.VIBE_HOME_ENV_FILE,
     )
-    monkeypatch.setattr(
-        "vibe.setup.auth._oidc_runtime.stored_oidc_cache_key", lambda: None
-    )
-    headers_mock = AsyncMock(
-        return_value={
-            "Authorization": "Bearer oidc-id-token",
-            "x-external-organization-id": "org-1",
-        }
-    )
-    monkeypatch.setattr("vibe.setup.auth._oidc_runtime.oidc_headers", headers_mock)
-
-    provider = ApiKeyPlatformCredentialProvider("MISTRAL_API_KEY")
-    initial = await provider.resolve(_target())
-    assert isinstance(initial, PlatformCredentialSnapshot)
-    assert initial.kind == "oidc_id_token"
-
-    rejected = await provider.reject(
-        _target(), observed=initial.identity, reason="http_unauthorized"
-    )
-    assert rejected == PlatformCredentialRequired(
-        reason="rejected", observed_revision=initial.revision
-    )
-    # Resolving again while the same OIDC token is active stays withheld.
-    assert await provider.resolve(_target()) == rejected
-
-    # If OIDC resolution now fails with OidcError, it asks to reauthenticate
-    # rather than falling back to an API key.
-    headers_mock.side_effect = OidcError("session expired")
-    assert await provider.resolve(_target()) == PlatformCredentialRequired(
-        reason="reauthentication_required"
-    )
+    try:
+        provider = ApiKeyPlatformCredentialProvider("MISTRAL_API_KEY")
+        assert provider.has_credential() is False
+        assert provider.cached_principal() is None
+        assert await provider.resolve(_target()) == PlatformCredentialRequired(
+            reason="missing"
+        )
+    finally:
+        forget_env_value_origin("MISTRAL_API_KEY")
 
 
 @pytest.mark.asyncio

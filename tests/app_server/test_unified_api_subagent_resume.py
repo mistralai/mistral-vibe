@@ -447,3 +447,55 @@ async def test_a_resumed_root_numbers_its_events_from_the_recorded_ceiling(
     # Assert
     assert read.last_event_id >= 5000
     assert subscription.snapshot.last_event_id >= 5000
+
+
+class _IdleChildModel(_Model):
+    """The subagent answers at once, so the root leaves it idle."""
+
+    async def child_call(self, action: Any) -> RustCompletionSucceededEvent | None:
+        self.child_blocked.set()
+        return model_answer(action, [RustTextContentBlock(text="child done")])
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_root_lists_its_idle_subagents_without_reading_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """*Prepare*: A stored root whose subagent "researcher" finished its Turn.
+    *Do*: Resume the root on a new Host and read it, then read the subagent.
+    *Assert*: Until the subagent is read, no store of it is loaded, and the root
+        lists it with its name, type and idle status; reading it loads it.
+    """
+    # Prepare
+    from mistralai_vibe_local_harness.vibe._storage import UnifiedSessionStore
+
+    stored = await _store_root_with_subagent(
+        tmp_path, monkeypatch, process_services, _IdleChildModel()
+    )
+    assert stored.child_state == "idle"
+    loaded: list[str] = []
+    for name in ("_load_current", "read_projection_tail"):
+        original = getattr(UnifiedSessionStore, name)
+
+        def counting(self: Any, *args: Any, _original: Any = original) -> Any:
+            loaded.append(self.session_id)
+            return _original(self, *args)
+
+        monkeypatch.setattr(UnifiedSessionStore, name, counting)
+
+    async with _resumed(tmp_path, stored.root_id, process_services) as adapter:
+        # Do
+        read = await adapter.read(_root_read(adapter))
+        loaded_before_child_read = list(loaded)
+        child = await adapter.read(
+            SessionReadParams(session_id=stored.child_id, history=PageRequest(limit=20))
+        )
+
+    # Assert
+    assert stored.child_id not in loaded_before_child_read
+    assert [
+        (child.id, child.name, child.agent_type, child.status.type)
+        for child in read.state.child_sessions
+    ] == [(stored.child_id, SUBAGENT, AGENT_TYPE, "idle")]
+    assert stored.child_id in loaded
+    assert child.state.session.id == stored.child_id

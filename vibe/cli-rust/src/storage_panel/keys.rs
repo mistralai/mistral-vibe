@@ -138,7 +138,7 @@ fn open_review(app: &mut App, kind: ReviewKind) {
     app.storage.view = View::Review;
 }
 
-/// `a`: check every offered item but the folders too large to check, or clear once they all are.
+/// `a`: check every offered item except broken worktrees and folders too large to check, or clear once they all are.
 fn select_all(app: &mut App) {
     let Some(snapshot) = app.storage.usage.snapshot.as_ref() else {
         return;

@@ -10,7 +10,7 @@ equality, never parsed or ordered.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import aclosing, suppress
 from dataclasses import dataclass
 import logging
@@ -119,12 +119,29 @@ class SessionApiStreams:
                     "Could not open subagent Session %s", child_id, exc_info=True
                 )
 
+    async def unfollowed_children(self) -> list[str]:
+        """The root's subagents (``app_server/subagents/list``) not followed yet."""
+        return [
+            child_id
+            for child_id in await self._list_subagents()
+            if child_id not in self._opened_children
+        ]
+
     def child_reads(self) -> dict[str, SessionRead]:
         """The read of each subagent opened so far, taken just before its stream opened."""
         return dict(self._child_reads)
 
-    async def add_child(self, session_id: str) -> SessionRead | None:
-        """Read and open one subagent's stream, once; None when it was already open."""
+    async def add_child(
+        self,
+        session_id: str,
+        adopt: Callable[[SessionRead], Awaitable[None]] | None = None,
+    ) -> SessionRead | None:
+        """Read and open one subagent's stream, once; None when it was already open.
+
+        ``adopt`` takes the read before the stream opens. When the read or
+        ``adopt`` raises, the subagent is neither followed nor open, so a later
+        call reads it again.
+        """
         if session_id in self._opened_children:
             return None
         self._opened_children.add(session_id)
@@ -134,6 +151,8 @@ class SessionApiStreams:
                     session_id=session_id, history=_ALL, turns=_LATEST_TURN
                 )
             )
+            if adopt is not None:
+                await adopt(read)
         except BaseException:
             self._opened_children.discard(session_id)
             raise
