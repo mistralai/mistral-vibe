@@ -1,4 +1,4 @@
-"""A non-side-channel slash command submitted during a turn is refused, not run."""
+"""A non-side-channel slash command submitted during a turn waits under the queue header, not run."""
 
 from __future__ import annotations
 

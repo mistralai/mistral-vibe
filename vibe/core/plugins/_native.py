@@ -76,6 +76,7 @@ from vibe.core.skills.parser import (
     openai_skill_metadata_path,
     parse_skill_markdown,
 )
+from vibe.core.utils.matching import non_blank_patterns
 from vibe.utils.io import read_safe
 from vibe.utils.platform import is_windows
 
@@ -388,8 +389,8 @@ class _PluginAgentDocument(BaseModel):
     def reject_duplicate_tool_names(cls, value: list[str]) -> list[str]:
         if len(value) != len(set(value)):
             raise ValueError("tool lists cannot contain duplicate names")
-        if any(not name for name in value):
-            raise ValueError("tool names cannot be empty")
+        if non_blank_patterns(value) != value:
+            raise ValueError("tool names cannot be blank")
         return value
 
 

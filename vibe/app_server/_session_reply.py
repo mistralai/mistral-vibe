@@ -221,8 +221,8 @@ def _cut_reply(text: str, limit: int) -> str:
 async def send_reply(route: ReplyRoute, owed: OwedReply, text: str) -> ReplySent:
     """``delivered`` once the client took it, ``ReplyDropped`` when it can
     never land. Retried for as long as the session stays open and the client
-    can carry replies; ``kept`` when it no longer can, so it stays owed for
-    the next open.
+    can carry replies; ``kept`` when it no longer can, or the host holds it
+    until a later open, so it stays owed for the next open.
     """
     host = route.hosts.of(owed.to_session_id)
     if host is not None:
@@ -256,6 +256,12 @@ async def send_reply(route: ReplyRoute, owed: OwedReply, text: str) -> ReplySent
                 )
             await route.peers.send_to_peer_session(send)
         except Exception as exc:
+            if isinstance(exc, SessionPeerError) and exc.hold:
+                logger.info(
+                    "Keeping a reply the client cannot take now",
+                    extra={"session_id": route.session_id, "error": str(exc)},
+                )
+                return "kept"
             if isinstance(exc, SessionPeerError) and (
                 dropped := await _drop_reason(route.peers, owed.to_session_id, exc)
             ):

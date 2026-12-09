@@ -4,18 +4,15 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum, auto
 import os
-from pathlib import Path
-
-from dotenv import dotenv_values
 
 from vibe.core.config import DEFAULT_MISTRAL_API_ENV_KEY, ProviderConfig
 from vibe.core.config._defaults import (
     DEFAULT_MISTRAL_BROWSER_AUTH_API_BASE_URL,
     DEFAULT_MISTRAL_BROWSER_AUTH_BASE_URL,
 )
-from vibe.core.paths import GLOBAL_ENV_FILE
 from vibe.core.types import Backend
 from vibe.setup.auth.onboarding_context import resolve_browser_auth_urls
+from vibe.utils.api_keys import ApiKeySource, api_key_sources, env_file_value
 from vibe.utils.keyring import get_api_key_from_keyring
 
 
@@ -29,15 +26,6 @@ class AuthStateKind(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
-class _AuthEnvSnapshot:
-    env_key: str
-    current_process_has_value: bool
-    keyring_has_value: bool
-    dotenv_has_value: bool
-    process_env_had_value_before_dotenv_load: bool
-
-
-@dataclass(frozen=True, slots=True)
 class AuthState:
     kind: AuthStateKind
     can_use_active_provider: bool
@@ -45,18 +33,15 @@ class AuthState:
     env_key: str | None
 
 
-def _has_value(value: str | None) -> bool:
-    return bool(value)
-
-
-def _dotenv_has_value(env_path: Path, env_key: str) -> bool:
-    if not env_path.is_file() and not env_path.is_fifo():
-        return False
-
-    value = dotenv_values(env_path).get(env_key)
-    if not isinstance(value, str):
-        return False
-    return _has_value(value)
+# The state each first source reports, and whether sign-out can clear it: a
+# key the parent shell exports is the user's, a key setup holds in this
+# process is forgotten by sign-out. The wire has no kind for a held key.
+_STATE_OF_SOURCE: dict[ApiKeySource, tuple[AuthStateKind, bool]] = {
+    ApiKeySource.ENVIRONMENT: (AuthStateKind.PROCESS_ENV, False),
+    ApiKeySource.HELD: (AuthStateKind.PROCESS_ENV, True),
+    ApiKeySource.ENV_FILE: (AuthStateKind.VIBE_HOME_ENV_FILE, True),
+    ApiKeySource.KEYRING: (AuthStateKind.OS_KEYRING, True),
+}
 
 
 def _supports_vibe_owned_sign_out(provider: ProviderConfig) -> bool:
@@ -78,30 +63,11 @@ def _auth_state(
     )
 
 
-def _capture_auth_env_snapshot(
-    env_key: str,
-    *,
-    env_path: Path | None = None,
-    environ: Mapping[str, str] | None = None,
-    process_env_had_value_before_dotenv_load: bool = False,
-) -> _AuthEnvSnapshot:
-    resolved_env_path = env_path if env_path is not None else GLOBAL_ENV_FILE.path
-    resolved_environ = environ if environ is not None else os.environ
-    keyring_has_value = _has_value(get_api_key_from_keyring(env_key))
-
-    return _AuthEnvSnapshot(
-        env_key=env_key,
-        current_process_has_value=_has_value(resolved_environ.get(env_key)),
-        keyring_has_value=keyring_has_value,
-        dotenv_has_value=_dotenv_has_value(resolved_env_path, env_key),
-        process_env_had_value_before_dotenv_load=process_env_had_value_before_dotenv_load,
-    )
-
-
 def supports_cli_oidc_provider(provider: ProviderConfig) -> bool:
     """Whether ``provider`` targets a first-party Mistral platform host that
     CLI OIDC can authenticate against (never a generic backend, custom env
-    var, custom/on-prem console, or non-Mistral API base).
+    var, custom/on-prem console, or non-audience Mistral host such as regional
+    or tenant endpoints).
     """
     if (
         provider.backend != Backend.MISTRAL
@@ -118,18 +84,20 @@ def supports_cli_oidc_provider(provider: ProviderConfig) -> bool:
         return False
     import httpx2
 
-    from vibe.core.platform_auth import is_mistral_platform_host
+    from vibe.setup.auth._cli_oidc_platform_credentials import destination_allowed
+    from vibe.setup.auth._oidc_config import OidcConfig, OidcError
 
     try:
-        return is_mistral_platform_host(provider.api_base)
-    except (ValueError, httpx2.InvalidURL):
+        return destination_allowed(
+            OidcConfig.from_env(require_flag=False), provider.api_base
+        )
+    except (OidcError, ValueError, httpx2.InvalidURL):
         return False
 
 
 def assess_auth_state(
     provider: ProviderConfig,
     *,
-    env_path: Path | None = None,
     environ: Mapping[str, str] | None = None,
     process_env_had_value_before_dotenv_load: bool = False,
     oidc_session: bool | None = None,
@@ -150,17 +118,18 @@ def assess_auth_state(
             env_key=env_key,
         )
 
-    auth_snapshot = _capture_auth_env_snapshot(
-        env_key,
-        env_path=env_path,
-        environ=environ,
-        process_env_had_value_before_dotenv_load=process_env_had_value_before_dotenv_load,
+    resolved_environ = environ if environ is not None else os.environ
+    # The source resolution sends: the state names it.
+    active = next(
+        api_key_sources(
+            env_key,
+            environ=resolved_environ,
+            env_file=lambda: env_file_value(env_key, resolved_environ),
+            keyring=lambda: get_api_key_from_keyring(env_key),
+        ),
+        None,
     )
-    if (
-        not auth_snapshot.current_process_has_value
-        and not auth_snapshot.keyring_has_value
-        and not auth_snapshot.dotenv_has_value
-    ):
+    if active is None:
         return _auth_state(
             AuthStateKind.SIGNED_OUT, can_use_active_provider=False, env_key=env_key
         )
@@ -172,25 +141,10 @@ def assess_auth_state(
             env_key=env_key,
         )
 
-    if auth_snapshot.process_env_had_value_before_dotenv_load:
-        kind = AuthStateKind.PROCESS_ENV
-        sign_out_available = False
-    elif auth_snapshot.dotenv_has_value:
-        # load_dotenv_values injects the .env value into os.environ, and
-        # resolve_api_key reads os.environ before the keyring. So a .env entry is
-        # the active credential even when the keyring also holds one, and the
-        # reported state must reflect the .env file rather than the keyring.
-        kind = AuthStateKind.VIBE_HOME_ENV_FILE
-        sign_out_available = True
-    elif auth_snapshot.keyring_has_value:
-        kind = AuthStateKind.OS_KEYRING
-        sign_out_available = True
-    elif auth_snapshot.current_process_has_value:
-        kind = AuthStateKind.PROCESS_ENV
-        sign_out_available = False
+    if process_env_had_value_before_dotenv_load:
+        kind, sign_out_available = AuthStateKind.PROCESS_ENV, False
     else:
-        raise AssertionError("assess_auth_state reached unreachable state")
-
+        kind, sign_out_available = _STATE_OF_SOURCE[active[0]]
     return _auth_state(
         kind,
         can_use_active_provider=True,

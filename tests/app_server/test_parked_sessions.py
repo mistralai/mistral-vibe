@@ -1,5 +1,5 @@
-"""A session whose channel closes mid-turn keeps running, and a later resume
-on any channel of the process attaches to it.
+"""A session whose channel closes during a turn or manual compaction keeps
+running, and a later resume on any channel of the process attaches to it.
 """
 
 from __future__ import annotations
@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 import fcntl
 import json
 from pathlib import Path
@@ -15,6 +15,7 @@ import time
 import tomllib
 from types import SimpleNamespace
 from typing import Any, cast
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -28,10 +29,14 @@ from tests.constants import (
     MISTRAL_BASE_URL,
 )
 from tests.stubs.mistral_responses import mistral_sse_payload
+from vibe.app_server._channel_host import ChannelHost
+from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._unified_harness_backend_adapter import (
     UnifiedHarnessBackendAdapter,
 )
+from vibe.app_server.client import AppServerClient
 from vibe.app_server.models import RunningSessionStatus
+from vibe.app_server.protocol import ServerRequest
 from vibe.app_server.stdio import serve_stdio
 from vibe.app_server.transport import (
     JsonRpcTransport,
@@ -388,6 +393,253 @@ async def test_a_turn_keeps_running_after_its_channel_closes(
     await multiplex.wait_for_method("2", "turn/completed")
 
 
+@asynccontextmanager
+async def _park_while_compacting(
+    multiplex: _Multiplex, model: respx.Route, session: dict[str, str]
+) -> AsyncIterator[tuple[dict[str, Any], asyncio.Event]]:
+    """Close channel 1 with the summary blocked until the test releases it."""
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def summary(_request: httpx.Request) -> httpx.Response:
+        started.set()
+        await release.wait()
+        return _sse("<summary>Saved context</summary>")
+
+    calls_before_compact = model.call_count
+    model.mock(side_effect=summary)
+    request = asyncio.create_task(multiplex.call("1", "session/compact", session))
+    try:
+        added = await multiplex.wait_for(
+            "1",
+            "compaction start",
+            lambda frame: (
+                frame is not None
+                and frame.get("method") == "history/entryAdded"
+                and frame["params"]["entry"].get("kind") == "compaction"
+            ),
+        )
+        assert added is not None
+        running = added["params"]["entry"]
+        assert running["generationStatus"] == "in_progress"
+        await asyncio.wait_for(started.wait(), timeout=_WAIT_S)
+        await _close(multiplex, "1")
+        yield running, release
+        assert model.call_count == calls_before_compact + 1  # No second summarizer.
+    finally:
+        release.set()
+        request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
+
+
+@asynccontextmanager
+async def _resume_while_compacting(
+    multiplex: _Multiplex, model: respx.Route, session: dict[str, str]
+) -> AsyncIterator[dict[str, Any]]:
+    async with _park_while_compacting(multiplex, model, session) as (running, release):
+        checkpoint = running["id"]
+        await multiplex.initialize("2")
+        resumed = await multiplex.request("2", "session/resume", session)
+        assert [
+            entry
+            for entry in resumed["state"]["history"]
+            if entry.get("kind") == "compaction"
+        ] == [running]
+        yield resumed["state"]
+        release.set()
+        await multiplex.wait_for(
+            "2",
+            "compaction outcome",
+            lambda frame: (
+                frame is not None
+                and frame.get("method") == "history/entryUpdated"
+                and frame["params"]["entryId"] == checkpoint
+            ),
+        )
+        read = await multiplex.request(
+            "2", "session/read", session | {"history": {"limit": 5}}
+        )
+        assert [
+            (entry["generationStatus"], entry["message"])
+            for entry in read["state"]["history"]
+            if entry["id"] == checkpoint
+        ] == [("completed", "Context compacted")]
+
+
+async def _completed_turn(multiplex: _Multiplex, model: respx.Route) -> dict[str, str]:
+    await multiplex.initialize("1")
+    opened = await multiplex.request("1", "session/start", {})
+    session = {"sessionId": opened["state"]["session"]["id"]}
+    model.mock(return_value=_sse("Hello"))
+    await multiplex.request(
+        "1", "turn/start", session | {"message": [{"type": "text", "text": "hi"}]}
+    )
+    await multiplex.wait_for_method("1", "turn/completed")
+    return session
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_api", [True, False], ids=["session_api", "direct"])
+async def test_manual_compaction_survives_its_desktop_channel(
+    multiplex: _Multiplex,
+    model: respx.Route,
+    monkeypatch: pytest.MonkeyPatch,
+    session_api: bool,
+) -> None:
+    monkeypatch.setenv(
+        "VIBE_EXPERIMENTAL_LOCAL_RUNTIME_SESSION_API", str(session_api).lower()
+    )
+    session = await _completed_turn(multiplex, model)
+    async with _resume_while_compacting(multiplex, model, session) as resumed:
+        assert resumed["session"]["id"] == session["sessionId"]
+
+
+@pytest.mark.asyncio
+async def test_attaching_with_an_attachments_folder_does_not_wait_for_compaction(
+    multiplex: _Multiplex,
+    model: respx.Route,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        VibeConfigSchema, "get_vision_fallback_model", lambda _self: None
+    )
+    session = await _completed_turn(multiplex, model)
+    attachments = tmp_path_factory.mktemp("attachments")
+    image = attachments / "pasted.png"
+    image.write_bytes(_PNG)
+    async with _park_while_compacting(multiplex, model, session) as (running, release):
+        await multiplex.initialize("2")
+        resumed = await multiplex.request(
+            "2",
+            "session/resume",
+            session | {"agentConfig": {"workspaceRoots": [str(attachments)]}},
+        )
+        assert running in resumed["state"]["history"]
+        release.set()
+        await multiplex.wait_for(
+            "2",
+            "completed compaction checkpoint",
+            lambda frame: (
+                frame is not None
+                and frame.get("method") == "history/entryUpdated"
+                and frame["params"]["entryId"] == running["id"]
+                and any(
+                    patch["path"] == "/generationStatus"
+                    and patch.get("value") == "completed"
+                    for patch in frame["params"]["patch"]
+                )
+            ),
+        )
+
+    content = {"type": "image", "uri": image.as_uri(), "mediaType": "image/png"}
+    params = session | {"entries": [{"role": "user", "content": [content]}]}
+    model.mock(return_value=_sse("Received"))
+    # The checkpoint update can arrive before the detached summary releases
+    # the queue. Retry only an explicit busy refusal, never an accepted image.
+    async with asyncio.timeout(_WAIT_S):
+        while True:
+            queued = await multiplex.call("2", "session/turn/enqueue", params)
+            if "error" not in queued:
+                break
+            assert queued["error"]["code"] == "conflict", queued
+            await asyncio.sleep(0.01)
+    assert queued["result"]["queueItemId"]
+
+
+@pytest.mark.asyncio
+async def test_parked_compaction_refuses_delete_then_releases_its_lease(
+    multiplex: _Multiplex, model: respx.Route, tmp_path: Path
+) -> None:
+    session = await _completed_turn(multiplex, model)
+    lease = _lease(tmp_path, session["sessionId"])
+    async with _park_while_compacting(multiplex, model, session) as (running, release):
+        await multiplex.initialize("2")
+        refused = await multiplex.call("2", "session/delete", session)
+        assert refused["error"]["code"] == "conflict", refused
+        assert _held(lease)
+
+        # No channel reattaches until the parked job has finished and closed.
+        release.set()
+        await _released(lease)
+        resumed = await multiplex.request("2", "session/resume", session)
+        assert [
+            (entry["id"], entry["generationStatus"], entry["message"])
+            for entry in resumed["state"]["history"]
+            if entry.get("kind") == "compaction"
+        ] == [(running["id"], "completed", "Context compacted")]
+
+
+@pytest.mark.asyncio
+async def test_parking_a_compacting_session_abandons_its_channels_queue_edit(
+    multiplex: _Multiplex, model: respx.Route
+) -> None:
+    session = {"sessionId": await _start_waiting_on_a_question(multiplex, "1")}
+    turn = await multiplex.wait_for_method("1", "turn/started")
+    queued = await multiplex.request(
+        "1",
+        "session/turn/enqueue",
+        session
+        | {
+            "entries": [
+                {"role": "user", "content": [{"type": "text", "text": "keep me"}]}
+            ]
+        },
+    )
+    await multiplex.request(
+        "1",
+        "turn/interrupt",
+        session | {"expectedTurnId": turn["params"]["turn"]["id"]},
+    )
+    await multiplex.wait_for_method("1", "turn/completed")
+    edit = session | {"queueItemId": queued["queueItemId"]}
+    await multiplex.request(
+        "1", "session/turn/queue/edit/start", edit | {"editId": str(uuid4())}
+    )
+
+    original = (await multiplex.request("1", "session/turn/queue/read", session))[
+        "queue"
+    ]
+    assert original["editing"] == {"queueItemId": queued["queueItemId"]}
+    assert [item["id"] for item in original["items"]] == [queued["queueItemId"]]
+
+    async with _resume_while_compacting(multiplex, model, session) as resumed:
+        queue = resumed["turnQueue"]
+        assert queue.get("editing") is None
+        assert queue["paused"] is True
+        assert queue["items"] == original["items"]
+
+    settled = await multiplex.request("2", "session/turn/queue/read", session)
+    assert settled["queue"] == queue
+    await multiplex.request(
+        "2", "session/turn/queue/edit/start", edit | {"editId": str(uuid4())}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model")
+async def test_a_parked_session_waiting_on_a_question_is_listed_as_blocked_on_it(
+    multiplex: _Multiplex,
+) -> None:
+    # Prepare: channel 1's turn waits on the user, and is parked as the
+    # channel closes (as a turn an earlier launch left is resumed).
+    session_id = await _start_waiting_on_a_question(multiplex, "1")
+    await _close(multiplex, "1")
+
+    # Do: channel 2 lists the sessions, then opens this one.
+    await multiplex.initialize("2")
+    listed = await multiplex.request("2", "session/list", {})
+    resumed = await multiplex.request("2", "session/resume", {"sessionId": session_id})
+
+    # Assert: the listing shows the wait on the question, as the open does.
+    [row] = [session for session in listed["items"] if session["id"] == session_id]
+    assert row["status"]["type"] == "blocked"
+    assert row["status"]["reason"] == "user_input"
+    assert row["status"] == resumed["state"]["session"]["status"]
+    call = await multiplex.wait_for_method("2", "callback/call")
+    await _answer_yes(multiplex, "2", session_id, call)
+    await multiplex.wait_for_method("2", "turn/completed")
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("model")
 async def test_an_idle_session_still_stops_when_its_channel_closes(
@@ -403,6 +655,70 @@ async def test_an_idle_session_still_stops_when_its_channel_closes(
 
     # Assert: its lease is released, as before.
     assert not _held(_lease(tmp_path, session_id))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model", "persistent_sessions")
+async def test_a_shared_server_stops_the_turn_of_a_client_that_disconnects(
+    tmp_path: Path,
+) -> None:
+    """ADR 0023: until background sessions exist, a client gone mid-turn has
+    its session stopped as ``session/stop`` would, never parked.
+    """
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    services = ProcessServices.create()
+    try:
+        async with ChannelHost(
+            services,
+            additional_builtin_plugin_roots=(),
+            transport_kind="local_socket",
+            park_on_client_loss=False,
+        ) as host:
+            client_side, server_side = memory_transport_pair()
+
+            async def serve() -> None:
+                await host.serve(server_side, channel_id="1")
+
+            client = AppServerClient(client_side, run_peer=serve)
+            # Prepare: the client's turn waits on the user.
+            await client.request(
+                "initialize",
+                {
+                    "clientInfo": {"name": "shared-test", "version": "1"},
+                    "capabilities": {"callbackKinds": ["user_input"]},
+                },
+            )
+            await client.notify("initialized", {})
+            started = await client.request(
+                "session/start",
+                {"agentConfig": {"enabledTools": ["ask_user_question"]}},
+            )
+            session_id = started["state"]["session"]["id"]
+            await client.request(
+                "turn/start",
+                {
+                    "sessionId": session_id,
+                    "message": [{"type": "text", "text": "ask me"}],
+                },
+            )
+            async with asyncio.timeout(_WAIT_S):
+                async for message in client.incoming():
+                    if isinstance(message, ServerRequest):
+                        assert message.method == "callback/call"
+                        params = cast(dict[str, Any], message.params)
+                        callback = params["callback"]["callbackId"]
+                        await client.respond(message.id, {"callbackId": callback})
+                        break
+
+            # Do: the client goes without session/stop.
+            await client_side.close()
+
+            # Assert: the session stopped; nothing keeps it running.
+            await _released(_lease(tmp_path, session_id))
+            assert services.open_sessions.parked_sessions() == {}
+            await client.close()
+    finally:
+        await services.close()
 
 
 @pytest.mark.asyncio

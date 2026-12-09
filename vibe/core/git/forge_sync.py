@@ -26,11 +26,9 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 import json
-import os
 import subprocess
 from typing import Literal, NamedTuple, NoReturn
 
-from vibe.core.git.forge import ForgeError
 from vibe.core.session.artifact_detector import find_cli_binary
 from vibe.core.session.artifacts import (
     ChecksSummary,
@@ -41,6 +39,7 @@ from vibe.core.session.artifacts import (
     PullRequestLifecycleState,
 )
 from vibe.observability.logging import logger
+from vibe.utils.session_environment import session_environ
 
 __all__ = [
     "GITHUB_CHECK_BATCH",
@@ -49,6 +48,7 @@ __all__ = [
     "ForgeSyncError",
     "GitHubPullRequestRef",
     "GitHubQuota",
+    "GitHubRefusedError",
     "PullRequestActivity",
     "PullRequestFingerprint",
     "PullRequestSnapshot",
@@ -63,7 +63,10 @@ __all__ = [
     "parse_glab_pipeline",
     "parse_glab_pipeline_jobs",
     "read_github_checks",
+    "read_github_pull_request_author",
     "read_github_pull_requests",
+    "resolve_github_pull_request_number",
+    "set_github_auto_merge",
 ]
 
 # Generous enough that a slow forge answer is not mistaken for a hang; the
@@ -83,8 +86,9 @@ def _gh_pull_request_fields(number: str, *, cursor: str | None, required: bool) 
     after = f", after: {cursor}" if cursor is not None else ""
     # Only the first page supplies lifecycle fields to the parser.
     merge_queue = _GH_MERGE_QUEUE_FIELD if cursor is None else ""
+    auto_merge = _GH_AUTO_MERGE_FIELDS if cursor is None else ""
     return f"""
-      title state isDraft{merge_queue} headRefName baseRefName author {{ login }}
+      title state isDraft{merge_queue}{auto_merge} headRefName baseRefName author {{ login }}
       headRepository {{ nameWithOwner }}
       createdAt closedAt mergedAt mergeCommit {{ oid }}
       mergeStateStatus reviewDecision
@@ -124,10 +128,24 @@ query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {{
 # first, so it would change the fingerprint without a change of status.
 # Cheap: GitHub reads 50 of them in one query in about 3 s, for 1 point.
 _GH_MERGE_QUEUE_FIELD = " isInMergeQueue"
+_GH_AUTO_MERGE_REQUEST_FIELD = " autoMergeRequest { enabledAt }"
+_GH_AUTO_MERGE_ALLOWED_FIELD = " baseRepository { autoMergeAllowed }"
+_GH_AUTO_MERGE_FIELDS = _GH_AUTO_MERGE_REQUEST_FIELD + _GH_AUTO_MERGE_ALLOWED_FIELD
+_GH_VIEWER_DEFAULT_MERGE_METHOD_FIELD = " viewerDefaultMergeMethod"
+# Fields a GitHub Enterprise Server version may not know, by GraphQL name: an
+# unknown field fails the whole query, so a host that rejects one reads
+# without it from then on (``_HOSTS_WITHOUT_FIELDS``).
+_GH_OPTIONAL_FIELDS = {
+    "isInMergeQueue": _GH_MERGE_QUEUE_FIELD,
+    "autoMergeRequest": _GH_AUTO_MERGE_REQUEST_FIELD,
+    "autoMergeAllowed": _GH_AUTO_MERGE_ALLOWED_FIELD,
+    "viewerDefaultMergeMethod": _GH_VIEWER_DEFAULT_MERGE_METHOD_FIELD,
+}
 _GH_CHECK_FIELDS = (
     """
   state isDraft"""
     + _GH_MERGE_QUEUE_FIELD
+    + _GH_AUTO_MERGE_REQUEST_FIELD
     + """ reviewDecision headRefOid
   commits(last: 1) { nodes { commit { statusCheckRollup {
     state
@@ -164,11 +182,15 @@ GITHUB_SUBSCRIBED_FULL_READ_BATCH = 3
 # GitHub Enterprise Server hosts that do not know ``isRequired``: an unknown
 # field fails the whole query, so their reads leave it out.
 _HOSTS_WITHOUT_IS_REQUIRED: set[str] = set()
-_HOSTS_WITHOUT_MERGE_QUEUE: set[str] = set()
+_HOSTS_WITHOUT_FIELDS: dict[str, set[str]] = {}
 
 
-class ForgeSyncError(ForgeError):
+class ForgeSyncError(Exception):
     """A provider sync fetch failed (no CLI, no auth, command error, bad JSON)."""
+
+
+class GitHubRefusedError(ForgeSyncError):
+    """GitHub refused a mutation; the message is GitHub's."""
 
 
 class RateLimitedSyncError(ForgeSyncError):
@@ -269,6 +291,10 @@ class PullRequestSnapshot:
     # The GitHub ``owner/repo`` the PR's branch lives in, which a fork's PR
     # does not share with its base; ``None`` when the provider does not say.
     source_repository: str | None = None
+    # ``None`` where auto-merge cannot apply: a PR that is not open (a draft
+    # included), a repository that does not allow it, or a host that did not
+    # say.
+    is_auto_merge_enabled: bool | None = None
     created_at: str | None = None
     closed_at: str | None = None
     merged_at: str | None = None
@@ -342,6 +368,18 @@ _GH_FAILING_CONCLUSIONS = frozenset({
     "ACTION_REQUIRED",
     "STARTUP_FAILURE",
 })
+
+
+def _is_auto_merge_enabled(pull_request: dict[str, object], state: str) -> bool | None:
+    base_repository = pull_request.get("baseRepository")
+    if (
+        state != "open"
+        or "autoMergeRequest" not in pull_request
+        or not isinstance(base_repository, dict)
+        or base_repository.get("autoMergeAllowed") is not True
+    ):
+        return None
+    return pull_request["autoMergeRequest"] is not None
 
 
 def _gh_state(
@@ -712,6 +750,7 @@ def parse_github_pull_request(payload: object, checked_at: str) -> PullRequestSn
         title=title,
         is_in_merge_queue=state == "open"
         and pull_request.get("isInMergeQueue") is True,
+        is_auto_merge_enabled=_is_auto_merge_enabled(pull_request, state),
         source_branch=_opt_str("headRefName") or "",
         target_branch=_opt_str("baseRefName") or "",
         author=author if isinstance(author, str) else "",
@@ -945,7 +984,7 @@ def parse_glab_mr_view(
 
 
 def _run_process(
-    cmd: list[str], env_name: str, host: str, label: str
+    cmd: list[str], env_name: str, host: str, label: str, cwd: str | None = None
 ) -> subprocess.CompletedProcess[str]:
     """Run a forge CLI command with the host pinned; raise when it cannot run.
 
@@ -953,7 +992,7 @@ def _run_process(
     host, the output is decoded as UTF-8 regardless of the locale codepage,
     and a timeout raises.
     """
-    env = dict(os.environ)
+    env = dict(session_environ())
     env[env_name] = host
     try:
         return subprocess.run(
@@ -965,6 +1004,7 @@ def _run_process(
             timeout=_FETCH_TIMEOUT_SECONDS,
             check=False,
             env=env,
+            cwd=cwd,
             # Never inherit stdin: on the stdio transport it is the RPC pipe.
             stdin=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -1052,16 +1092,17 @@ def _github_reset(gh_path: str, host: str, error: RateLimitedSyncError) -> NoRet
 
 
 def _github_graphql(
-    gh_path: str, host: str, query: str, label: str
+    gh_path: str, host: str, query: str, label: str, *, mutation: bool = False
 ) -> dict[str, object]:
     """Run one GraphQL query and return its ``data``.
 
     An alias that fails alone (a PR that does not exist) is ``null`` in the
-    data: the rest of the answer stands, although gh exits with an error.
+    data: the rest of the answer stands, although gh exits with an error. A
+    mutation has no aliases: any error is GitHub refusing it.
     """
     host_key = host.lower()
-    if host_key in _HOSTS_WITHOUT_MERGE_QUEUE:
-        query = query.replace(_GH_MERGE_QUEUE_FIELD, "")
+    for field in tuple(_HOSTS_WITHOUT_FIELDS.get(host_key, ())):
+        query = query.replace(_GH_OPTIONAL_FIELDS[field], "")
     result = _run_process(
         [gh_path, "api", "graphql", "-f", f"query={query}"], "GH_HOST", host, label
     )
@@ -1074,19 +1115,27 @@ def _github_graphql(
     error_text = json.dumps(errors) if errors else ""
     if "RATE_LIMITED" in error_text:
         _github_reset(gh_path, host, RateLimitedSyncError(f"{label} rate limited"))
-    if (
-        data is None
-        and _GH_MERGE_QUEUE_FIELD in query
-        and isinstance(errors, list)
-        and any(
-            isinstance(error, dict)
-            and isinstance(extensions := error.get("extensions"), dict)
-            and extensions.get("code") == "undefinedField"
-            and extensions.get("fieldName") == "isInMergeQueue"
-            for error in errors
+    if mutation and isinstance(errors, list) and errors:
+        raise GitHubRefusedError(
+            "; ".join(
+                str(error.get("message"))
+                for error in errors
+                if isinstance(error, dict) and error.get("message")
+            )
+            or f"{label} refused"
         )
-    ):
-        _HOSTS_WITHOUT_MERGE_QUEUE.add(host_key)
+    unknown = {
+        field
+        for error in (errors if isinstance(errors, list) else [])
+        if isinstance(error, dict)
+        and isinstance(extensions := error.get("extensions"), dict)
+        and extensions.get("code") == "undefinedField"
+        and isinstance(field := extensions.get("fieldName"), str)
+        and field in _GH_OPTIONAL_FIELDS
+        and _GH_OPTIONAL_FIELDS[field] in query
+    }
+    if data is None and unknown:
+        _HOSTS_WITHOUT_FIELDS.setdefault(host_key, set()).update(unknown)
         return _github_graphql(gh_path, host, query, label)
     if "isRequired" in error_text and data is None:
         raise _IsRequiredUnknownError(label)
@@ -1146,6 +1195,87 @@ def _github_alias(data: dict[str, object], index: int) -> dict[str, object] | No
 
 def _fingerprint(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+_GH_AUTHOR_QUERY = """
+query($owner: String!, $repo: String!, $number: Int!) {
+  viewer { login }
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) { author { login } }
+  }
+}
+"""
+
+
+def read_github_pull_request_author(
+    gh_path: str, host: str, ref: GitHubPullRequestRef
+) -> tuple[str, str | None]:
+    """The login gh is signed in with, and the PR's author: ``None`` for a
+    deleted account.
+    """
+    label = f"gh api graphql author of {ref.owner}/{ref.repo}#{ref.number}"
+    # `-f` sends owner and repo as raw strings: `-F` would read `@name` as a file.
+    result = _run_process(
+        [
+            gh_path,
+            "api",
+            "graphql",
+            "-f",
+            f"query={_GH_AUTHOR_QUERY}",
+            "-f",
+            f"owner={ref.owner}",
+            "-f",
+            f"repo={ref.repo}",
+            "-F",
+            f"number={ref.number}",
+        ],
+        "GH_HOST",
+        host,
+        label,
+    )
+    try:
+        payload = json.loads(result.stdout) if result.stdout.strip() else None
+    except json.JSONDecodeError:
+        payload = None
+    data = payload.get("data") if isinstance(payload, dict) else None
+    viewer = data.get("viewer") if isinstance(data, dict) else None
+    repository = data.get("repository") if isinstance(data, dict) else None
+    pull_request = (
+        repository.get("pullRequest") if isinstance(repository, dict) else None
+    )
+    login = viewer.get("login") if isinstance(viewer, dict) else None
+    if not isinstance(login, str) or not isinstance(pull_request, dict):
+        if result.returncode != 0:
+            raise _failure(label, result)
+        raise ForgeSyncError(f"{label} returned no pull request")
+    author = pull_request.get("author")
+    author_login = author.get("login") if isinstance(author, dict) else None
+    return login, author_login if isinstance(author_login, str) else None
+
+
+def resolve_github_pull_request_number(
+    gh_path: str, cwd: str, number: int | None
+) -> str:
+    """The URL of pull request *number* of the repository `gh` resolves in *cwd*:
+    the `gh repo set-default` choice, else `upstream`, `github`, `origin`.
+    Without a number, the pull request of the branch checked out in *cwd*.
+    """
+    selector = [] if number is None else [str(number)]
+    label = " ".join(["gh pr view", *selector])
+    result = _run_process(
+        [gh_path, "pr", "view", *selector, "--json", "url"],
+        "GH_HOST",
+        "github.com",
+        label,
+        cwd=cwd,
+    )
+    if result.returncode != 0:
+        raise _failure(label, result)
+    payload = _parse_json_output(result.stdout, label)
+    url = payload.get("url") if isinstance(payload, dict) else None
+    if not isinstance(url, str):
+        raise ForgeSyncError(f"{label} returned no URL")
+    return url
 
 
 def read_github_checks(
@@ -1245,6 +1375,78 @@ def read_github_pull_requests(
         except ForgeSyncError as exc:
             results[ref] = exc
     return results, _github_quota(data)
+
+
+_GH_MERGE_METHODS = (
+    ("squashMergeAllowed", "SQUASH"),
+    ("mergeCommitAllowed", "MERGE"),
+    ("rebaseMergeAllowed", "REBASE"),
+)
+
+
+def set_github_auto_merge(
+    gh_path: str, host: str, ref: GitHubPullRequestRef, *, enabled: bool
+) -> None:
+    """Turn the PR's auto-merge on, with the viewer's default merge method
+    when the repository allows it (as github.com and ``gh`` do), else the
+    first it allows (squash, merge, rebase), or off. A no-op when GitHub
+    already matches.
+
+    Raises :class:`GitHubRefusedError` with GitHub's words when it refuses.
+    Synchronous: callers run this in a thread.
+    """
+    label = f"gh api graphql auto-merge of pull request {ref.number}"
+    data = _github_graphql(
+        gh_path,
+        host,
+        f"query {{ repository(owner: {json.dumps(ref.owner)},"
+        f" name: {json.dumps(ref.repo)}) {{"
+        " squashMergeAllowed mergeCommitAllowed rebaseMergeAllowed"
+        f"{_GH_VIEWER_DEFAULT_MERGE_METHOD_FIELD}"
+        f" pullRequest(number: {ref.number}) {{ id{_GH_AUTO_MERGE_REQUEST_FIELD} }}"
+        " } }",
+        label,
+    )
+    repository = data.get("repository")
+    pull_request = (
+        repository.get("pullRequest") if isinstance(repository, dict) else None
+    )
+    node_id = pull_request.get("id") if isinstance(pull_request, dict) else None
+    if (
+        not isinstance(repository, dict)
+        or not isinstance(pull_request, dict)
+        or not isinstance(node_id, str)
+    ):
+        raise ForgeSyncError(f"{label}: no pull request {ref.number}")
+    if (pull_request.get("autoMergeRequest") is not None) == enabled:
+        return
+    pull_request_id = json.dumps(node_id)
+    if not enabled:
+        _github_graphql(
+            gh_path,
+            host,
+            "mutation { disablePullRequestAutoMerge(input:"
+            f" {{pullRequestId: {pull_request_id}}}) {{ clientMutationId }} }}",
+            label,
+            mutation=True,
+        )
+        return
+    allowed = [
+        method for field, method in _GH_MERGE_METHODS if repository.get(field) is True
+    ]
+    default = repository.get("viewerDefaultMergeMethod")
+    method = default if default in allowed else next(iter(allowed), None)
+    if method is None:
+        raise GitHubRefusedError("The repository allows no merge method")
+    _github_graphql(
+        gh_path,
+        host,
+        "mutation { enablePullRequestAutoMerge(input:"
+        f" {{pullRequestId: {pull_request_id}, mergeMethod: {method}}})"
+        " { clientMutationId } }",
+        label,
+        mutation=True,
+    )
 
 
 def _github_next_cursor(pull_request: dict[str, object]) -> str | None:

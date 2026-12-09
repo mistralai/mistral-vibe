@@ -36,6 +36,10 @@ class ChildCommandAdmission:
     turn_id: str
 
 
+class ChildHostClosedError(RuntimeError):
+    """Raised when child admission is refused because the session Host closed."""
+
+
 class ChildSessionHost(Protocol):
     async def create_or_restore_child(
         self,
@@ -47,7 +51,10 @@ class ChildSessionHost(Protocol):
         require_existing: bool,
         instructions: str | None = None,
     ) -> ChildSessionHandle:
-        """Open the child under ``binding``; ``instructions`` replace the binding's."""
+        """Open the child under ``binding``; ``instructions`` replace the binding's.
+
+        Raise ``ChildHostClosedError`` if host shutdown refuses the open.
+        """
         ...
 
     async def start_child_turn(
@@ -107,6 +114,7 @@ class ChildSessionHost(Protocol):
 
 __all__ = [
     "ChildCommandAdmission",
+    "ChildHostClosedError",
     "ChildSessionHandle",
     "ChildSessionHost",
     "ResolvedChildSessionBinding",

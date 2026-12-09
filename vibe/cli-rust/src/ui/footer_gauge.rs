@@ -70,10 +70,20 @@ fn spent_label(percent: f64) -> String {
     format!("{}%", percent.max(0.0).floor() as u64)
 }
 
-/// `ctx ▍      23k/600k`, `ctx ▁ 4%`, then `ctx ▁`; absent while `max == 0`.
-pub fn context_forms((current, max): (u64, u64)) -> Vec<Form> {
+/// `ctx ▍      23k/600k`, `ctx ▁ 4%`, then `ctx ▁`; `ctx –/600k` then `ctx –`
+/// twice while `unmeasured`, one form per narrowing step; absent while `max == 0`.
+pub fn context_forms((current, max): (u64, u64), unmeasured: bool) -> Vec<Form> {
     if max == 0 {
         return vec![];
+    }
+    if unmeasured {
+        let label = || ("ctx ".to_owned(), Tone::Muted);
+        let max = format_compact_count(max);
+        return vec![
+            vec![label(), (format!("–/{max}"), Tone::Muted)],
+            vec![label(), ("–".to_owned(), Tone::Muted)],
+            vec![label(), ("–".to_owned(), Tone::Muted)],
+        ];
     }
     let percent = (current as f64 / max as f64 * 100.0).min(100.0);
     let counts = format!(

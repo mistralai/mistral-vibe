@@ -5,9 +5,10 @@ check wakes the session once, with a model faked at the completion boundary.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -33,7 +34,12 @@ from vibe.app_server._subscription_index import subscription_index
 from vibe.app_server.events import HistoryEntryAdded, TurnCompleted, TurnStarted
 from vibe.app_server.models import PublicMessageEntry, TextContentBlock
 from vibe.app_server.protocol import (
+    PeerSessionArchived,
     SessionOptions,
+    SessionPeerArchiveParams,
+    SessionPeerArchiveResponse,
+    SessionPeerListParams,
+    SessionPeerListResponse,
     SubscriptionsSetParams,
     SubscriptionsUpdatedParams,
     TurnStartParams,
@@ -174,6 +180,7 @@ async def test_a_failed_check_wakes_the_session_once(
     monkeypatch: pytest.MonkeyPatch,
     model: _Model,
     process_services: ProcessServices,
+    telemetry_events: list[dict[str, Any]],
 ) -> None:
     """*Prepare*: PR monitoring and auto-fix on, a real adapter on the Session
         API path whose first turn created a PR, and auto-fix turned on for it.
@@ -181,7 +188,8 @@ async def test_a_failed_check_wakes_the_session_once(
         read again, as the next refresh does.
     *Assert*: The session wakes once on its own: the model gets the event,
         the history shows it as a subscription event entry, the client hears
-        auto-fix is on, and the second read starts nothing.
+        auto-fix is on, the second read starts nothing, and analytics count
+        one detected event and one triggered turn.
     """
     # Prepare
     monkeypatch.setenv("VIBE_ENABLE_PR_MONITORING", "true")
@@ -255,6 +263,15 @@ async def test_a_failed_check_wakes_the_session_once(
     assert updates
     assert isinstance(updates[-1], SubscriptionsUpdatedParams)
     assert updates[-1].subscriptions[0].enabled is True
+    auto_fix = [
+        (event["event_name"], event["properties"]["session_id"])
+        for event in telemetry_events
+        if event["event_name"].startswith("vibe.auto_fix.")
+    ]
+    assert auto_fix == [
+        ("vibe.auto_fix.detected", adapter.session_id),
+        ("vibe.auto_fix.triggered", adapter.session_id),
+    ]
 
 
 @pytest.mark.asyncio
@@ -323,3 +340,80 @@ async def test_auto_fix_turned_on_before_the_first_turn_is_saved_and_claimed(
     [stored] = read_stored_subscriptions(session_dir / SUBSCRIPTIONS_FILE)
     assert (stored.external_key, stored.enabled) == (EXTERNAL_KEY, True)
     assert await subscription_index().owners() == {EXTERNAL_KEY: adapter.session_id}
+
+
+class _Peers:
+    def __init__(self) -> None:
+        self.archives: list[SessionPeerArchiveParams] = []
+
+    async def list_peer_sessions(
+        self, params: SessionPeerListParams
+    ) -> SessionPeerListResponse:
+        return SessionPeerListResponse(sessions=[])
+
+    async def archive_peer_sessions(
+        self, params: SessionPeerArchiveParams
+    ) -> SessionPeerArchiveResponse:
+        self.archives.append(params)
+        return SessionPeerArchiveResponse(
+            archived=[
+                PeerSessionArchived(session_id=session_id)
+                for session_id in params.session_ids
+            ]
+        )
+
+
+def _merged(read_at: str) -> CachedPullRequest:
+    read = _read(read_at)
+    return read.model_copy(update={"snapshot": replace(read.snapshot, state="merged")})
+
+
+@pytest.mark.asyncio
+async def test_a_checked_pr_that_merges_archives_its_idle_session_through_the_runner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model: _Model,
+    process_services: ProcessServices,
+) -> None:
+    monkeypatch.setenv("VIBE_ENABLE_PR_MONITORING", "true")
+    peers = _Peers()
+    options = SessionOptions(cwd=str(tmp_path), auto_approve=True)
+    async with api_adapter(
+        tmp_path, options=options, process_services=process_services
+    ) as harness:
+        adapter = harness.adapter
+        adapter._services = FakeSessionBackendServices()
+        adapter._context = replace(adapter._context, session_peers=cast(Any, peers))
+        adapter._launch_context = LaunchContext(
+            agent_entrypoint="desktop",
+            agent_version="0",
+            client_name="vibe_desktop",
+            client_version="0",
+        )
+        await adapter.start_turn(
+            TurnStartParams(
+                session_id=adapter.session_id,
+                message=[TextContentBlock(text="Open the PR")],
+            )
+        )
+        await _next_turn_end(harness.events)
+        await adapter.set_subscription(
+            SubscriptionsSetParams(
+                session_id=adapter.session_id,
+                external_key=EXTERNAL_KEY,
+                archive_on_merge=True,
+            )
+        )
+        session_dir = adapter._session_dir()
+
+        pull_request_cache()._store(_merged("2026-11-03T10:00:00+00:00"), local=True)
+        # The decision may land in a task the read starts while another runs.
+        while adapter._subscription_tasks:
+            await asyncio.gather(*adapter._subscription_tasks)
+    assert [
+        (archive.session_ids, archive.include_started_sessions)
+        for archive in peers.archives
+    ] == [([adapter.session_id], True)]
+    [stored] = read_stored_subscriptions(session_dir / SUBSCRIPTIONS_FILE)
+    assert stored.archive_on_merge is not None
+    assert stored.archive_on_merge.pull_request_state == "merged"

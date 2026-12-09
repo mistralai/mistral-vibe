@@ -45,6 +45,8 @@ def _controller_and_session(
 
     controller = AcpCommandController(lambda: client)
     app_server = MagicMock(spec=AppServerSession)
+    app_server.turn_active = False
+    app_server.unsolicited_events_pending = False
     app_server.resources = MagicMock()
     app_server.state.latest_turn = latest_turn
     session = AcpSession(

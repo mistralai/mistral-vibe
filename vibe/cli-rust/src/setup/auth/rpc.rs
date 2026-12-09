@@ -10,7 +10,8 @@ use serde_json::json;
 use crate::server::{method, Client, RpcError};
 
 /// The onboarding surface of a resolved provider (`SetupProviderView`): the
-/// six fields the wizard reads and mutates, sent back on completion. The
+/// six editable fields the wizard reads and mutates, sent back on completion,
+/// plus the read-only server-computed `allow_mistral_api_key_setup` flag. The
 /// wire is camelCase (`serialize_by_alias`, `to_camel`) — the Rust names
 /// stay snake.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -26,6 +27,10 @@ pub struct ProviderView {
     pub browser_auth_api_base_url: Option<String>,
     #[serde(default)]
     pub browser_auth_allow_origin_rewrite: bool,
+    /// Server-computed per-provider flag from `setup/status`: omitted on
+    /// `setup/submit-choices` so older servers never reject an unknown field.
+    #[serde(default, skip_serializing)]
+    pub allow_mistral_api_key_setup: Option<bool>,
 }
 
 /// `setup/status`'s params: the wizard names the provider the failed
@@ -104,7 +109,7 @@ pub enum StoreOutcome {
         detail: String,
     },
     /// Neither the keyring nor the `.env` fallback could store it, so the
-    /// key lives only in the server process env for this run
+    /// key lives only in the server process's memory for this run
     /// (`save_error` — warning, then continue). `detail` carries the error.
     SaveError {
         #[serde(default)]

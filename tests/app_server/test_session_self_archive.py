@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import asyncio
+from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx
@@ -24,11 +27,16 @@ from tests.app_server.test_session_reply import (
 from tests.constants import CHAT_COMPLETIONS_PATH, MISTRAL_BASE_URL
 from vibe.app_server._session_projection import metadata_archived_at_ms
 from vibe.app_server._unified_scheduled_loops import ScheduledPrompt
+from vibe.app_server.models import GoalStatus
 from vibe.app_server.protocol import (
     PeerSessionArchived,
+    PeerSessionSummary,
     SessionArchiveParams,
     SessionPeerArchiveParams,
     SessionPeerArchiveResponse,
+    SessionPeerListParams,
+    SessionPeerListResponse,
+    SessionStartParams,
 )
 
 
@@ -222,4 +230,80 @@ async def test_a_subagent_cannot_archive_itself(
     assert isinstance(refused, RustToolSucceededEvent)
     assert "A subagent cannot archive itself" in str(refused)
     assert child._archive_when_turn_ends is False
+    await host.shutdown()
+
+
+class _StartedWorkingPeers(_Peers):
+    def __init__(self) -> None:
+        super().__init__()
+        self.starter: str | None = None
+
+    async def list_peer_sessions(
+        self, params: SessionPeerListParams
+    ) -> SessionPeerListResponse:
+        return SessionPeerListResponse(
+            sessions=[
+                PeerSessionSummary(
+                    session_id="started-1",
+                    status="working",
+                    started_by_session_id=self.starter,
+                )
+            ]
+        )
+
+
+@pytest.mark.parametrize(
+    ("keeps", "stays"),
+    [
+        ("nothing", False),
+        ("pinned", False),
+        ("scheduled_loop", False),
+        ("active_goal", True),
+        ("started_session", False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_what_keeps_a_merged_session_from_archiving_yet(
+    tmp_path: Path, keeps: str, stays: bool
+) -> None:
+    peers = _StartedWorkingPeers()
+    host = _host(tmp_path, peers)
+    session = (await host.start(SessionStartParams())).backend
+    if keeps == "pinned":
+        session._metadata = await session._persist_session_metadata(
+            pinned_at=datetime.now(UTC)
+        )
+    elif keeps == "scheduled_loop":
+        await session._scheduled_loops.create("1h", "Check the PR")
+    elif keeps == "started_session":
+        peers.starter = session.session_id
+
+    goal = session._goal
+    if keeps == "active_goal":
+        session._goal = SimpleNamespace(goal=SimpleNamespace(status=GoalStatus.ACTIVE))
+
+    stayed = await session._stays_after_merge()
+
+    session._goal = goal
+    assert stayed is stays
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_merged_session_waits_for_its_project_move_before_deciding(
+    tmp_path: Path,
+) -> None:
+    host = _host(tmp_path, _StartedWorkingPeers())
+    session = (await host.start(SessionStartParams())).backend
+    moved = asyncio.Event()
+
+    async def move() -> None:
+        await asyncio.sleep(0.05)
+        moved.set()
+
+    session._project_move_task = asyncio.create_task(move())
+
+    await session._stays_after_merge()
+
+    assert moved.is_set()
     await host.shutdown()

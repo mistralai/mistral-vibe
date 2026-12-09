@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from vibe.app_server._session_message import strip_session_context_blocks
 from vibe.app_server._turn_input import image_attachment_from_session_block
 from vibe.app_server._workspace import PromptPreparationError
 from vibe.app_server.models import (
@@ -93,7 +94,7 @@ class SessionImageDescriber:
                 model=model,
                 instruction=" ".join(
                     block.text
-                    for block in blocks
+                    for block in strip_session_context_blocks(blocks)
                     if isinstance(block, TextContentBlock)
                 ),
             ),
@@ -127,7 +128,7 @@ class SessionImageDescriber:
                 model=model,
                 instruction=" ".join(
                     block.text
-                    for block in blocks
+                    for block in strip_session_context_blocks(blocks)
                     if isinstance(block, SessionTextContentBlock)
                 ),
             ),

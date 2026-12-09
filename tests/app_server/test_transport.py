@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sys
 from threading import Event
+import tracemalloc
 from typing import Any, cast
 from unittest.mock import AsyncMock
 
@@ -75,6 +76,7 @@ def _stub_stdio_main(monkeypatch: pytest.MonkeyPatch) -> list[object]:
             additional_builtin_plugin_roots=[],
             cli_plugins=False,
             agent_socket=None,
+            shared=False,
         ),
     )
     monkeypatch.setattr(
@@ -234,6 +236,7 @@ def test_stdio_main_neutralizes_stdout_after_serving(
             additional_builtin_plugin_roots=[],
             cli_plugins=False,
             agent_socket=None,
+            shared=False,
         ),
     )
     monkeypatch.setattr(
@@ -606,6 +609,90 @@ async def test_stdio_transport_batches_messages_queued_behind_a_write() -> None:
     assert [len(data.splitlines()) for data in writes] == [1, 4]
     messages = [json.loads(line) for line in writer.output.getvalue().splitlines()]
     assert messages == [{"id": index} for index in range(1, 6)]
+
+
+class SizeOnlyWriter:
+    """A stdout that keeps only how many bytes it got, so it holds no message itself."""
+
+    def __init__(self) -> None:
+        self.size = 0
+        self.started = Event()
+        self.release = Event()
+
+    def write(self, data: bytes) -> int:
+        self.started.set()
+        if not self.release.wait(timeout=2):
+            raise TimeoutError("test writer was not released")
+        self.size += len(data)
+        return len(data)
+
+    def flush(self) -> None:
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("count", "size"), [(1, 8 * 1024 * 1024), (4, 2 * 1024 * 1024)]
+)
+async def test_stdio_transport_keeps_no_written_burst_while_idle(
+    count: int, size: int
+) -> None:
+    writer = SizeOnlyWriter()
+    transport = StdioJsonRpcTransport(BytesIO(), writer, outbox_size=8)
+    await transport.send({"id": 0})
+    assert await asyncio.to_thread(writer.started.wait, 1)
+    text = "x" * size
+
+    tracemalloc.start()
+    try:
+        for index in range(count):
+            await transport.send({"id": index + 1, "result": text})
+        writer.release.set()
+        async with asyncio.timeout(5):
+            while writer.size < count * size:
+                await asyncio.sleep(0.01)
+        # The writer lets go once its thread hop returns; a writer that keeps the burst
+        # holds it until the next message, so the memory never drops before the deadline.
+        deadline = asyncio.get_running_loop().time() + 2
+        held, _ = tracemalloc.get_traced_memory()
+        while held >= 1024 * 1024 and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.01)
+            held, _ = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+        await transport.close()
+
+    assert held < 1024 * 1024
+
+
+@pytest.mark.asyncio
+async def test_stdio_transport_writes_every_byte_of_a_mixed_burst_in_order() -> None:
+    writer = BlockingWriter()
+    transport = StdioJsonRpcTransport(BytesIO(), writer, outbox_size=8)
+    writes: list[bytes] = []
+    write = writer.write
+
+    def record(data: bytes) -> int:
+        writes.append(data)
+        return write(data)
+
+    writer.write = record  # type: ignore[method-assign]
+    sizes = [1, 3 * 1024 * 1024, 2, 2, 512 * 1024, 7, 1024 * 1024, 5]
+    messages = [{"id": i, "result": "y" * n} for i, n in enumerate(sizes)]
+
+    await transport.send(messages[0])
+    assert await asyncio.to_thread(writer.started.wait, 1)
+    for message in messages[1:]:
+        await transport.send(message)
+    writer.release.set()
+    await asyncio.wait_for(transport.close(), timeout=5)
+
+    expected = b"".join(
+        json.dumps(message, separators=(",", ":")).encode() + b"\n"
+        for message in messages
+    )
+    assert [len(data.splitlines()) for data in writes] == [1, len(messages) - 1]
+    assert writer.output.getvalue() == expected
 
 
 def test_stdio_transport_rejects_unbounded_outbox() -> None:

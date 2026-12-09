@@ -99,7 +99,17 @@ def _get_default_denylist_standalone() -> list[str]:
     return common + ["bash", "sh", "nohup", "vi", "vim", "emacs", "nano", "su"]
 
 
-_MUTATING_PATH_COMMANDS = {"cd", "chmod", "chown", "cp", "mkdir", "mv", "rm", "touch"}
+_MUTATING_PATH_COMMANDS = {
+    "cd",
+    "chmod",
+    "chown",
+    "cp",
+    "mkdir",
+    "mv",
+    "rm",
+    "tee",
+    "touch",
+}
 
 # Every command whose path arguments must be checked against the workdir
 # boundary. This must stay a superset of the read-only allowlist: any command

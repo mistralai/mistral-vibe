@@ -9,6 +9,7 @@ from vibe.core.config.layers._base import BaseTomlConfigLayer
 from vibe.core.config.models import normalize_mcp_server_name
 from vibe.core.paths._vibe_home import VIBE_HOME
 from vibe.core.trusted_folders import TrustedFoldersManager, trusted_folders_manager
+from vibe.utils.session_environment import fallback_cwd
 
 
 class ProjectConfigLayer(BaseTomlConfigLayer):
@@ -27,7 +28,7 @@ class ProjectConfigLayer(BaseTomlConfigLayer):
         trust_store: TrustedFoldersManager | None = None,
     ) -> None:
         super().__init__(name=name)
-        self._root = path or Path.cwd()
+        self._root = path or fallback_cwd()
         self._trust_store = trust_store or trusted_folders_manager
         self._config_file_path: Path | None = None
         self._is_set = False

@@ -7,7 +7,7 @@ use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::{buffer::Buffer, Frame};
 
-use super::{entry, paint, table_cells};
+use super::{entry, paint, search_highlight, table_cells, Outline};
 
 mod hits;
 
@@ -33,6 +33,8 @@ pub(super) struct Hitmaps<'a> {
     pub links: &'a mut Vec<markdown::Link>,
     /// Border and edit-diff gutter columns of each painted entry's rows.
     pub chrome: &'a mut Vec<RowChrome>,
+    /// Outline glyph cells of open groups, in screen rows and columns: a click there folds the group.
+    pub outlines: &'a mut Vec<Outline>,
     /// `[top, bottom)` screen rows of `/raw` agent messages.
     pub raws: &'a mut Vec<(u16, u16)>,
     pub tables: &'a mut Vec<TableCellHit>,
@@ -56,10 +58,13 @@ pub(super) struct Viewport<'a> {
     pub selected: Option<&'a str>,
     pub selected_table: Option<&'a (TableCellKey, usize)>,
     pub paused: bool,
-    pub queue_hints: &'static [crate::hints::Hint],
+    pub queue_hints: &'a [crate::hints::Hint],
+    /// The queue header's note on the slash command deferred while starting.
+    pub queue_note: Option<&'a str>,
     /// `/raw`: agent messages show their Markdown source.
     pub raw: bool,
     pub rewind: Option<&'a str>,
+    pub highlight: Option<&'a search_highlight::SearchHighlight>,
 }
 
 pub(super) fn render(
@@ -75,6 +80,7 @@ pub(super) fn render(
         entries: hitmap,
         links,
         chrome,
+        outlines,
         raws,
         tables,
         rows,
@@ -93,8 +99,10 @@ pub(super) fn render(
         selected_table,
         paused,
         queue_hints,
+        queue_note,
         raw,
         rewind,
+        highlight,
     } = viewport;
     let viewport_bottom = area.y as i32 + area.height as i32;
     let document_top = top;
@@ -111,7 +119,7 @@ pub(super) fn render(
         |buffer, rect, offset| {
             *cat = crate::ui::banner::cat_click_area(rect, offset);
             let promo = markdown::screen_links(banner, false, rect, offset);
-            hover(buffer, &promo, mouse_position);
+            hits::hover(buffer, &promo, mouse_position);
             links.extend(promo);
         },
     );
@@ -141,8 +149,7 @@ pub(super) fn render(
         };
         let details = layout.details_of(positioned.index);
         let expansion = entry::ExpansionView::of(expanded, &value, details, raw);
-        let (entry_expanded, content_visible) =
-            (expansion.entry, expansion.content_visible(&value));
+        let content_visible = expansion.content_visible(&value);
         let rendered = entry::render(
             &value,
             width,
@@ -152,6 +159,7 @@ pub(super) fn render(
                 selected: selected == Some(value.id),
                 paused,
                 hints: queue_hints,
+                note: queue_note,
             },
             rewind == Some(value.id),
             Some(markdown_cache),
@@ -187,9 +195,7 @@ pub(super) fn render(
             let content_top =
                 hits::push_header(hitmap, entry_y, &bounds, group_header.map(|g| &g.key));
             let header = content_top + i32::from(rendered.header_offset(value.group.is_some()));
-            let header = (viewport_top..viewport_bottom)
-                .contains(&header)
-                .then_some(header as u16);
+            let header = bounds.contains(&header).then_some(header as u16);
             let content_top = content_top.max(viewport_top);
             if content_visible && visible_bottom > content_top {
                 hitmap.push((
@@ -202,10 +208,8 @@ pub(super) fn render(
                     raws.push((content_top as u16, visible_bottom as u16));
                 }
             }
-            let railed = expansion.details.is_some_and(|step| step.expanded);
-            let own = content_visible.then(|| entry::chrome(&value, entry_expanded));
             let rows = (rail_top, content_top, visible_bottom);
-            hits::push_chrome(chrome, rows, railed, own.unwrap_or_default());
+            hits::push_edges((chrome, outlines), rows, area.x, &expansion, &value);
         }
         paint::entry(
             frame,
@@ -214,24 +218,25 @@ pub(super) fn render(
             positioned.height,
             rendered,
             positioned.prewrapped,
-            |buffer, entry_links| {
+            |buffer, rect, offset, lines, folds, entry_links| {
                 if !content_visible {
                     return;
                 }
-                hover(buffer, &entry_links, mouse_position);
+                if let Some(highlight) = highlight {
+                    let skip = search_highlight::header_rows(&value, details, expansion.details);
+                    search_highlight::paint_entry(
+                        buffer,
+                        rect,
+                        (offset, skip, positioned.prewrapped),
+                        (lines, folds),
+                        value.id,
+                        highlight,
+                    );
+                }
+                hits::hover(buffer, &entry_links, mouse_position);
                 links.extend(entry_links);
             },
         );
-    }
-}
-
-/// Paint the hover style on the links under the pointer.
-fn hover(buffer: &mut Buffer, links: &[markdown::Link], mouse_position: Option<(u16, u16)>) {
-    let Some(position) = mouse_position else {
-        return;
-    };
-    for link in links.iter().filter(|link| link.contains(position)) {
-        link.paint_hover(buffer);
     }
 }
 
@@ -250,15 +255,9 @@ fn place(
     if bottom > viewport_top && y < viewport_bottom && height > 0 {
         let offset = (viewport_top - y).max(0) as u16;
         let screen_y = y.max(viewport_top);
-        let available = (viewport_bottom - screen_y) as u16;
-        let height = (height - offset).min(available);
+        let height = (height - offset).min((viewport_bottom - screen_y) as u16);
         if height > 0 {
-            let rect = Rect {
-                x: area.x,
-                y: screen_y as u16,
-                width: area.width,
-                height,
-            };
+            let rect = Rect::new(area.x, screen_y as u16, area.width, height);
             paint::report_overflow(lines, area.width);
             if prewrapped {
                 let buffer = frame.buffer_mut();

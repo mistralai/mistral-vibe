@@ -8,6 +8,7 @@ use super::list::{highlighted, highlighted_pin, switch, Row};
 use super::model::{Choice, LATEST};
 use super::pins::{importable, page_pin, start_scope};
 use super::request;
+use super::tracking::{self, Tracked};
 use super::{changes, close, Event, State};
 use crate::app::{App, Severity};
 use crate::commands::spawn_session;
@@ -70,7 +71,8 @@ pub(super) fn add(app: &mut App, client: &Arc<Client>) {
         &Choice::Alias(LATEST.to_owned()),
     );
     let label = labels::importing(&entry.name);
-    changes::change(app, client, &label, vec![change]);
+    let tracked = Tracked::imported(&skill_id, tracking::sharing_scope(state, &skill_id));
+    changes::change(app, client, &label, tracked, vec![change]);
 }
 
 /// `r`: unpin the shown shared skill from every scope at once; adding it back from Shared restores it.
@@ -115,15 +117,19 @@ pub(super) fn confirm(app: &mut App, client: &Arc<Client>) {
         path: confirm.path.clone(),
     };
     let label = labels::deleting(&confirm.name);
-    if !changes::change(app, client, &label, vec![change]) {
+    let tracked = Tracked::deleted(confirm.linked);
+    if !changes::change(app, client, &label, tracked, vec![change]) {
         app.skills_browser.confirm = Some(confirm);
     }
 }
 
 /// `e`: open the shown local skill's `SKILL.md` in the external editor; the folder watch picks up what is saved.
 pub(super) fn edit(app: &mut App) {
-    let path = shown_pin(&app.skills_browser).and_then(InstalledSkill::local_file);
-    app.external_editor_file = path.map(PathBuf::from);
+    let Some(path) = shown_pin(&app.skills_browser).and_then(InstalledSkill::local_file) else {
+        return;
+    };
+    app.external_editor_file = Some(PathBuf::from(path));
+    tracking::editor_opened(app);
 }
 
 /// A skill's file came back from the editor: read the installed pins again so the list and the open page show what was saved.
@@ -144,6 +150,7 @@ pub(super) fn create(app: &mut App) {
     close(app);
     crate::long_paste::load_collapsed(app, NEW_SKILL.to_owned());
     crate::completion_manager::input_changed(app);
+    tracking::creation_started(app);
 }
 
 /// The keys the shown skill takes, in the order the footer lists them: switch, add, edit, remove, delete.

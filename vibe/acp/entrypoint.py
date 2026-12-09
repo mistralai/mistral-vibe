@@ -4,6 +4,8 @@ import argparse
 import asyncio
 from dataclasses import dataclass
 import os
+import selectors
+import stat
 import sys
 from typing import TYPE_CHECKING
 
@@ -23,6 +25,7 @@ from vibe.core.paths import LOG_FILE, bootstrap_vibe_home
 from vibe.core.telemetry.build_metadata import build_launch_context
 from vibe.core.utils.windows_asyncio import silence_proactor_transport_teardown_warnings
 from vibe.observability.logging import init_file_logging
+from vibe.utils.platform import is_windows
 
 if TYPE_CHECKING:
     from vibe.core.config import VibeConfigSchema
@@ -84,6 +87,32 @@ def _start_crash_reporting(config: VibeConfigSchema) -> None:
         pass  # error reporting disabled
 
 
+def _selector_accepts(fd: int) -> bool:
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_READ)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _unusable_stdio() -> str | None:
+    # Windows serves ACP stdio from threads, which accept any handle.
+    if is_windows():
+        return None
+    for name, stream in (("stdin", sys.stdin), ("stdout", sys.stdout)):
+        try:
+            mode = os.fstat(stream.fileno()).st_mode
+        except (AttributeError, OSError, ValueError):
+            return f"{name} is closed"
+        if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode) or stat.S_ISCHR(mode)):
+            return f"{name} is a file"
+    # Devices such as /dev/null pass the mode check but cannot be polled.
+    if not _selector_accepts(sys.stdin.fileno()):
+        return "stdin cannot be polled"
+    return None
+
+
 def main() -> None:
     from vibe.app_server._background_worker_process import (
         FLAG as BACKGROUND_WORKER_FLAG,
@@ -114,6 +143,13 @@ def main() -> None:
         # Before the dotenv load: vibe-rs must tell ~/.vibe/.env keys from real env.
         _run_setup()
         return
+    if (problem := _unusable_stdio()) is not None:
+        print(
+            "Error: vibe-acp must be launched by an ACP client, such as an editor, "
+            f"over stdio pipes ({problem}).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     # Configure line buffering for subprocess communication
     sys.stdout.reconfigure(line_buffering=True)  # pyright: ignore[reportAttributeAccessIssue]

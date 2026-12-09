@@ -40,7 +40,6 @@ from mistralai_vibe_local_harness.session_protocol import (
 )
 
 TURN_QUEUE_UPDATED = "vibe.turn_queue_updated"
-BACKGROUND_PROCESSES_UPDATED = "vibe.background_processes_updated"
 TURN_DETAILS = "vibe.turn_details"
 """Turn fields the API's ``TurnState`` lacks: input entry, queue item, ``length`` stop."""
 CALLBACK_DETAILS = "vibe.callback_details"
@@ -253,12 +252,7 @@ class VibeExtensionProducer:
 
 def _state_values(state: PublicSessionState) -> dict[str, dict[str, JsonValue]]:
     """Every state-carrying item's ``data``, in the order items are produced."""
-    return {
-        TURN_QUEUE_UPDATED: {"queue": _json(state.turn_queue)},
-        BACKGROUND_PROCESSES_UPDATED: {
-            "processes": [_json(process) for process in state.background_processes]
-        },
-    }
+    return {TURN_QUEUE_UPDATED: {"queue": _json(state.turn_queue)}}
 
 
 def _turn_details(state: PublicSessionState) -> dict[str, JsonValue] | None:
@@ -330,7 +324,6 @@ def _without(raw: JsonObject, *keys: str) -> dict[str, JsonValue]:
 
 __all__ = [
     "AUTHORIZATION_REQUIRED",
-    "BACKGROUND_PROCESSES_UPDATED",
     "CALLBACK_DETAILS",
     "NOTICE",
     "SUBAGENT_REGISTERED",

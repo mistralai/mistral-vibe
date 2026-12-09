@@ -40,7 +40,7 @@ from vibe.app_server._session_backend_port import (
     SessionBackendTurnWork,
     TurnFacts,
     own_turn_status,
-    status_runs,
+    strongest_turn_status,
 )
 from vibe.app_server._turns_in_flight_peers import SessionStatesChangeHeard
 from vibe.app_server.protocol import (
@@ -61,12 +61,15 @@ if TYPE_CHECKING:
     from vibe.app_server._open_sessions import OpenSessions, OwnedChannel, ParkedSession
     from vibe.app_server._session_hosts import SessionHosts
     from vibe.app_server._turns_in_flight_peers import AnswerHere, Method
+    from vibe.app_server.models import PublicSessionState
 
 logger = logging.getLogger(__name__)
 
 _STOP_REASON = "Stopped before Vibe quit"
 
 type _Holder = Literal["client", "server"]
+# What a held root session's own turn and its subagents' do now.
+type HeldTurnState = Literal["running", "waiting_for_user", "subagent_running"]
 type _Outcome = Literal["interrupted", "already_ended", "still_running", "failed"]
 
 
@@ -78,8 +81,19 @@ class _Held:
 
 @dataclass(frozen=True, slots=True)
 class _InFlight:
-    state: TurnInFlightState
+    state: HeldTurnState
     title: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class OpenRoot:
+    """A root session the process holds open."""
+
+    session_id: str
+    root: SessionBackend
+    holder: _Holder
+    # None when no client holds it, or its client has no account.
+    owner: Owner | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,20 +110,27 @@ class ProcessView:
     stored_titles: Callable[[list[str]], Awaitable[dict[str, str | None]]]
 
 
-def _holders(view: ProcessView) -> Iterator[tuple[str, Owner, _Held]]:
-    """Each session the process holds, with an owner that holds it: through
-    a client's channel first, then as a closed chat left it parked.
+def open_roots(
+    channels: Iterable[OwnedChannel], parked: Mapping[str, ParkedSession]
+) -> Iterator[OpenRoot]:
+    """Each root session the process holds: through a client's channel first,
+    then as a closed chat left it parked. A session may come more than once.
     """
-    for channel in view.channels:
+    for channel in channels:
         root = channel.held_root()
-        owner = channel.holding_owner()
-        if root is not None and owner is not None:
-            yield root.session_id, owner, _Held(root, "client")
-    for session_id, parked in view.parked.items():
-        root = parked.root()
-        owner = parked.owner()
-        if root is not None and owner is not None:
-            yield session_id, owner, _Held(root, "server")
+        if root is not None:
+            yield OpenRoot(root.session_id, root, "client", channel.holding_owner())
+    for session_id, parked_session in parked.items():
+        root = parked_session.root()
+        if root is not None:
+            yield OpenRoot(session_id, root, "server", parked_session.owner())
+
+
+def _holders(view: ProcessView) -> Iterator[tuple[str, Owner, _Held]]:
+    """Each session the process holds, with an owner that holds it."""
+    for found in open_roots(view.channels, view.parked):
+        if found.owner is not None:
+            yield found.session_id, found.owner, _Held(found.root, found.holder)
 
 
 def _held_by(owner: Owner, view: ProcessView) -> dict[str, _Held]:
@@ -150,14 +171,25 @@ async def _in_flight(root: SessionBackend) -> _InFlight | None:
 
 
 def _in_flight_of(facts: TurnFacts) -> _InFlight | None:
+    state = held_turn_state(facts)
+    return None if state is None else _InFlight(state, facts.title)
+
+
+def held_turn_state(facts: TurnFacts) -> HeldTurnState | None:
+    """What the root session's turn does now; None when nothing of it runs.
+    Waiting for the user while it or a subagent waits for an answer, even
+    while the session itself runs (as it does while it calls the subagent),
+    else running while it runs or has a turn queued, else
+    ``subagent_running`` while a subagent runs.
+    """
     if not facts.is_root:
         return None
-    if facts.status == "waiting_for_user":
-        return _InFlight("waiting_for_user", facts.title)
+    if "waiting_for_user" in {facts.status, facts.subagent_status}:
+        return "waiting_for_user"
     if facts.status == "running" or facts.has_turn_work:
-        return _InFlight("running", facts.title)
-    if facts.subagent_runs:
-        return _InFlight("subagent_running", facts.title)
+        return "running"
+    if facts.subagent_status == "running":
+        return "subagent_running"
     return None
 
 
@@ -167,13 +199,20 @@ async def _read_facts(root: SessionBackend) -> TurnFacts:
             SessionReadParams(session_id=root.session_id, history=None, turns=None)
         )
     ).state
+    return facts_of_read(root, state)
+
+
+def facts_of_read(root: SessionBackend, state: PublicSessionState) -> TurnFacts:
+    """The facts of ``root``'s turn, from a read of it without its history."""
     session = state.session
     return TurnFacts(
         is_root=session.parent_session_id is None,
         title=session.title or session.preview or None,
         status=own_turn_status(session.status),
         has_turn_work=isinstance(root, SessionBackendTurnWork) and root.has_turn_work,
-        subagent_runs=any(status_runs(child.status) for child in state.child_sessions),
+        subagent_status=strongest_turn_status(
+            own_turn_status(child.status) for child in state.child_sessions
+        ),
     )
 
 
@@ -397,6 +436,8 @@ def answer_for_process(
 ) -> AnswerHere:
     """How a multiplexed process answers its peers for one owner. The
     process asked names what no channel here holds, from the same store.
+    Under ``OpenSessions.enforce_ownership``, another process writes to no
+    session here, nor reads its open callbacks: it holds none of them.
     """
 
     async def answer(
@@ -414,20 +455,24 @@ def answer_for_process(
     ):
         view = process_view(sessions, _untitled)
         left = left_turns if account else None
+        # What a write from another process may reach.
+        writable = _unheld_view(sessions) if sessions.enforces_ownership else view
         match method:
             case "read":
                 return await read_process(owner, view, left)
             case "interrupt":
-                return await interrupt_process(owner, view, left)
+                return await interrupt_process(
+                    owner, writable, None if sessions.enforces_ownership else left
+                )
             case "pending_callbacks":
-                return await read_pending_callbacks(held_roots(owner, view), hosts)
+                return await read_pending_callbacks(held_roots(owner, writable), hosts)
             case "pending_callback_answer":
                 if callback_answer is None:
                     return PendingCallbackAnswerResponse(
                         answered=False, reason="session_not_here"
                     )
                 return await answer_pending_callback(
-                    held_roots(owner, view), hosts, callback_answer
+                    held_roots(owner, writable), hosts, callback_answer
                 )
             case "states_changed":
                 states_changed(owner, session_id)
@@ -436,6 +481,15 @@ def answer_for_process(
                 assert_never(method)
 
     return answer
+
+
+def _unheld_view(sessions: OpenSessions) -> ProcessView:
+    """None of the process's sessions: what another process may write to on
+    the shared server.
+    """
+    return ProcessView(
+        channels=(), parked={}, sessions=sessions, stored_titles=_untitled
+    )
 
 
 # The statuses of the process that holds the owner's left-turns claim.
@@ -506,14 +560,19 @@ def _once[T: TurnInFlightEntry | StoppedTurnInFlightEntry](
 
 
 __all__ = [
+    "HeldTurnState",
+    "OpenRoot",
     "ProcessView",
     "answer_for_process",
+    "facts_of_read",
     "held_roots",
+    "held_turn_state",
     "holding_owners",
     "interrupt_process",
     "interrupt_turns_in_flight",
     "merged_read",
     "merged_stop",
+    "open_roots",
     "process_view",
     "read_process",
     "read_turns_in_flight",

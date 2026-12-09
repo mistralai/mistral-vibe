@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import contextlib
 from dataclasses import dataclass, field
 import gc
+import os
 import weakref
 
 import pytest
@@ -13,6 +15,7 @@ from vibe.core.utils.remote_cache import (
     RefreshPolicy,
     RemoteCache,
     RemoteFetchFailedError,
+    copy_error,
 )
 
 _POLICY = RefreshPolicy(
@@ -394,11 +397,14 @@ async def test_a_failure_holds_no_frame_of_the_reader_it_failed() -> None:
 
     reader = _Reader()
     alive = weakref.ref(reader)
-    await reader.read()
-    del reader
     gc.collect()
-
-    assert alive() is None
+    gc.disable()
+    try:
+        await reader.read()
+        del reader
+        assert alive() is None
+    finally:
+        gc.enable()
     stored = cache.failure("k")
     assert stored is not None and stored.__traceback__ is None
 
@@ -418,6 +424,36 @@ async def test_an_error_built_from_more_than_its_args_still_backs_off() -> None:
 
     assert "bad" in str(raised.value)
     assert cache.failure("k") is not None
+
+
+def _raised(action: Callable[[], object]) -> Exception:
+    try:
+        action()
+    except Exception as exc:
+        return exc
+    raise AssertionError("nothing raised")
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        lambda: "clé".encode("ascii"),
+        lambda: b"\xe9".decode("ascii"),
+        lambda: open("/nonexistent/vibe-copy-error"),
+        lambda: os.rename("/nonexistent/vibe-a", "/nonexistent/vibe-b"),
+        lambda: {}["missing"],
+    ],
+)
+def test_a_copied_error_keeps_its_type_and_message(
+    action: Callable[[], object],
+) -> None:
+    exc = _raised(action)
+
+    copy = copy_error(exc)
+
+    assert copy is not exc
+    assert type(copy) is type(exc)
+    assert str(copy) == str(exc)
 
 
 @pytest.mark.asyncio
@@ -590,6 +626,57 @@ async def test_the_first_value_held_tells_nothing() -> None:
     await _settle()
 
     assert changed == []
+
+
+@pytest.mark.asyncio
+async def test_a_first_value_landing_after_its_reader_gave_up_tells_the_listener() -> (
+    None
+):
+    # The session opened without it, so it is a change to that session.
+    clock, fetch = _Clock(), _Fetch()
+    fetch.release = asyncio.Event()
+    cache = _cache(fetch, clock)
+    changed: list[str] = []
+    cache.on_changed(changed.append)
+    assert await cache.first("k", timeout_s=0.01) is None
+
+    fetch.release.set()
+    await _settle()
+    clock.now += _POLICY.refresh_after_s + 1
+    await cache.refresh("k")
+
+    assert changed == ["k"]
+
+
+@pytest.mark.asyncio
+async def test_a_first_value_after_a_failed_first_read_tells_the_listener() -> None:
+    clock, fetch = _Clock(), _Fetch([RuntimeError("offline"), "v1"])
+    cache = _cache(fetch, clock)
+    changed: list[str] = []
+    cache.on_changed(changed.append)
+    with pytest.raises(RemoteFetchFailedError):
+        await _first(cache, "k")
+
+    await cache.refresh("k")
+
+    assert changed == ["k"]
+
+
+@pytest.mark.asyncio
+async def test_an_expired_copy_fetched_again_unchanged_tells_the_listener() -> None:
+    # The reader went on without the expired copy: the same value is new to it.
+    clock, fetch = _Clock(), _Fetch(["ancient"])
+    fetch.release = asyncio.Event()
+    store = _Store({"k": Cached("ancient", stored_at=clock.now - 8 * 24 * 3600)})
+    cache = _cache(fetch, clock, store)
+    changed: list[str] = []
+    cache.on_changed(changed.append)
+    assert await cache.first("k", timeout_s=0.01) is None
+
+    fetch.release.set()
+    await _settle()
+
+    assert changed == ["k"]
 
 
 @pytest.mark.asyncio

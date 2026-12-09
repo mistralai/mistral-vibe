@@ -13,9 +13,9 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from hashlib import sha256
-import os
 from typing import TYPE_CHECKING
 
 from mistralai_vibe_local_harness.vibe import (
@@ -47,8 +47,17 @@ from vibe.core.platform_auth import (
 from vibe.core.platform_auth._mistral import platform_target, resolve_snapshot
 from vibe.core.types import Backend
 from vibe.observability.logging import logger
-from vibe.utils.api_keys import resolve_api_key_with_origin, session_credentials
+from vibe.utils.api_keys import (
+    credential_set,
+    resolve_api_key_with_origin,
+    session_credentials,
+)
 from vibe.utils.keyring import keyring_read_failure
+from vibe.utils.session_environment import (
+    SessionEnvironment,
+    current_session_environment,
+    using_session_environment,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -107,6 +116,7 @@ class ProviderCredentialService:
         select_provider: ProviderSelector | None = None,
         credentials: Mapping[str, str] | None = None,
         platform_credentials: PlatformCredentialFactory | None = None,
+        environment: SessionEnvironment | None = None,
     ) -> None:
         self._orchestrator = orchestrator
         # The connection's first-party credential, for a Mistral provider only:
@@ -116,6 +126,10 @@ class ProviderCredentialService:
         # The session's own keys, by environment variable name, ahead of the
         # process's: one process may serve runs that each bring a key.
         self._credentials = credentials
+        # The environment of the client that opened the session, where its
+        # keys are read: model calls run outside that client's requests.
+        # Defaults to the one in effect where the service is made.
+        self._environment = environment or current_session_environment()
         # Which provider a resolution targets. Defaults to the session's active
         # provider; a caller can bind a second service to a different provider
         # (e.g. the Mistral utility provider for background title generation).
@@ -138,9 +152,18 @@ class ProviderCredentialService:
         self._refused_after_refresh: set[str] = set()
         self._lock = asyncio.Lock()
 
+    def _in_environment(self) -> AbstractContextManager[None]:
+        """Run inside the environment of the client that opened the session:
+        model calls, and the 401s they get back, arrive outside its requests.
+        """
+        if self._environment is None:
+            return nullcontext()
+        return using_session_environment(self._environment)
+
     async def resolve(self) -> ProviderCredentialResult:
         try:
-            return await self._resolve()
+            with self._in_environment():
+                return await self._resolve()
         except CredentialCommandUnavailable as exc:
             # The helper failed or timed out, which may pass on its own. The
             # Harness waits for it, then fails the turn as one worth retrying.
@@ -216,6 +239,11 @@ class ProviderCredentialService:
                 f"{_AWS_SESSION_TOKEN} for temporary credentials), and retry."
             )
         if self._is_user_token(provider.name, revision):
+            if self._is_cli_oidc_token(provider.name, revision):
+                return (
+                    f"The {provider.name} credential was rejected. "
+                    "Run `vibe --setup` to sign in again, then retry."
+                )
             return (
                 f"The {provider.name} credential was rejected. Sign in again and retry."
             )
@@ -249,6 +277,14 @@ class ProviderCredentialService:
             and source.identity.kind != "api_key"
         )
 
+    def _is_cli_oidc_token(self, provider_name: str, revision: str) -> bool:
+        source = self._platform_sources.get(revision)
+        return (
+            source is not None
+            and source.provider_name == provider_name
+            and _is_cli_oidc_provider(source.owner)
+        )
+
     async def reject(
         self, *, observed_revision: str, reason: ProviderRejectionReason
     ) -> None:
@@ -258,7 +294,13 @@ class ProviderCredentialService:
             # scope): another model or request may pass with the same
             # credential, and withholding it would fail every later call.
             return
+        # The credential it names was resolved in the client's environment:
+        # read the current one there too, or another terminal's key would look
+        # like a replacement and the refused one would be sent again.
+        with self._in_environment():
+            await self._reject(observed_revision)
 
+    async def _reject(self, observed_revision: str) -> None:
         async with self._lock:
             issued_source = self._platform_sources.get(observed_revision)
 
@@ -402,7 +444,9 @@ class ProviderCredentialService:
             return await self._platform_snapshot(
                 provider, credentials=self._cli_oidc_fallback
             )
-        return await asyncio.to_thread(_resolve_snapshot, provider, self._credentials)
+        return await asyncio.to_thread(
+            _resolve_snapshot, provider, self._credentials, allow_oidc=False
+        )
 
     async def _mistral_connection_snapshot(
         self, provider: ProviderConfig, *, env_var: str, run_key: bool
@@ -445,6 +489,7 @@ class ProviderCredentialService:
                 provider,
                 resolved,
                 user_token=not isinstance(selected, ApiKeyPlatformCredentialProvider),
+                cli_oidc=_is_cli_oidc_provider(selected),
             )
         bearer = resolved.headers.get("Authorization", "").removeprefix("Bearer ")
         revision = f"{provider.name}:{resolved.revision[:16]}"
@@ -476,8 +521,22 @@ class ProviderCredentialService:
             return ""
 
 
+def _is_cli_oidc_provider(provider: PlatformCredentialProvider) -> bool:
+    if isinstance(provider, ApiKeyPlatformCredentialProvider):
+        return False
+    from vibe.setup.auth._cli_oidc_platform_credentials import (
+        CliOidcPlatformCredentialProvider,
+    )
+
+    return isinstance(provider, CliOidcPlatformCredentialProvider)
+
+
 def _credential_required(
-    provider: ProviderConfig, required: PlatformCredentialRequired, *, user_token: bool
+    provider: ProviderConfig,
+    required: PlatformCredentialRequired,
+    *,
+    user_token: bool,
+    cli_oidc: bool = False,
 ) -> ProviderAuthRequired | None:
     """Why no platform credential can be sent, in the user's terms.
 
@@ -505,16 +564,24 @@ def _credential_required(
     auth_reason: ProviderAuthReason = "missing"
     match reason:
         case "rejected":
+            message = (
+                "Your Mistral sign-in was rejected. "
+                "Run `vibe --setup` to sign in again, then retry."
+                if cli_oidc
+                else "Your Mistral sign-in was rejected. Sign in again and retry."
+            )
             return ProviderAuthRequired(
-                reason="rejected",
-                provider=provider.name,
-                message="Your Mistral sign-in was rejected. Sign in again and retry.",
+                reason="rejected", provider=provider.name, message=message
             )
         case "expired" | "reauthentication_required":
+            message = (
+                "Your Mistral sign-in has expired. "
+                "Run `vibe --setup` to sign in again, then retry."
+                if cli_oidc
+                else "Your Mistral sign-in has expired. Sign in again and retry."
+            )
             return ProviderAuthRequired(
-                reason="expired",
-                provider=provider.name,
-                message="Your Mistral sign-in has expired. Sign in again and retry.",
+                reason="expired", provider=provider.name, message=message
             )
         case "transient":
             # Nothing says the sign-in is bad: the credential's owner could
@@ -528,7 +595,12 @@ def _credential_required(
                 "Sign in again and retry."
             )
         case "missing":
-            message = "You are not signed in to Mistral. Sign in and retry."
+            message = (
+                "You are not signed in to Mistral. "
+                "Run `vibe --setup` to sign in, then retry."
+                if cli_oidc
+                else "You are not signed in to Mistral. Sign in and retry."
+            )
         case "credential_unavailable":
             message = (
                 "Vibe Desktop has no Mistral sign-in for this session. "
@@ -737,14 +809,15 @@ def _aws_environment() -> AwsCredentials | None:
     Read on every resolution, so credentials a wrapper re-exports are picked up
     at the next model call.
     """
-    access_key_id = os.environ.get(_AWS_ACCESS_KEY_ID)
-    secret_access_key = os.environ.get(_AWS_SECRET_ACCESS_KEY)
-    if not access_key_id or not secret_access_key:
+    values = credential_set(
+        (_AWS_ACCESS_KEY_ID, _AWS_SECRET_ACCESS_KEY), (_AWS_SESSION_TOKEN,)
+    )
+    if values is None:
         return None
     return AwsCredentials(
-        access_key_id=access_key_id,
-        secret_access_key=secret_access_key,
-        session_token=os.environ.get(_AWS_SESSION_TOKEN) or None,
+        access_key_id=values[_AWS_ACCESS_KEY_ID],
+        secret_access_key=values[_AWS_SECRET_ACCESS_KEY],
+        session_token=values.get(_AWS_SESSION_TOKEN),
     )
 
 

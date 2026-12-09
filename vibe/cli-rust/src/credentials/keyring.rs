@@ -3,6 +3,8 @@
 //! crates. Writes stay server-side through setup/store-credential.
 
 const KEYRING_SERVICE: &str = "ai.mistral.vibe";
+const OIDC_KEYRING_SERVICE: &str = "ai.mistral.vibe.oidc";
+const OIDC_KEYRING_ENTRY: &str = "cli-oidc:v1:tokens";
 const DISABLE_KEYRING_ENV_VAR: &str = "VIBE_TEST_DISABLE_KEYRING";
 
 /// Read `env_key`'s API key from the keyring, or `None` when absent/disabled.
@@ -14,8 +16,28 @@ pub fn get_api_key_from_keyring(env_key: &str) -> Option<String> {
     find_generic_password(KEYRING_SERVICE, env_key)
 }
 
+/// Whether the OS keyring holds a CLI OIDC token bundle (false when disabled).
+/// On macOS, probes item metadata without `-w` so an existence check never
+/// decrypts the secret or triggers a Keychain ACL prompt.
+pub fn has_oidc_tokens_in_keyring() -> bool {
+    !keyring_disabled() && has_generic_password(OIDC_KEYRING_SERVICE, OIDC_KEYRING_ENTRY)
+}
+
 pub fn keyring_disabled() -> bool {
     std::env::var(DISABLE_KEYRING_ENV_VAR).ok().as_deref() == Some("1")
+}
+
+#[cfg(target_os = "macos")]
+fn has_generic_password(service: &str, account: &str) -> bool {
+    let mut cmd = std::process::Command::new("/usr/bin/security");
+    cmd.args(["find-generic-password", "-s", service, "-a", account]);
+    crate::child_env::strip_std_command(&mut cmd);
+    cmd.output().is_ok_and(|output| output.status.success())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn has_generic_password(service: &str, account: &str) -> bool {
+    find_generic_password(service, account).is_some()
 }
 
 #[cfg(target_os = "macos")]

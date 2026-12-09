@@ -213,7 +213,7 @@ fn a_steered_image_over_the_threshold_comes_back_as_a_reduced_view() {
             tool_result.clone(),
             running(turn_id)
                 .dispatch(compaction_call("automatic", 1, 1))
-                .observe_completed_tool_result(&tool_action, &tool_result)
+                .observe_completed_tool_result(&tool_action, &tool_result, 2)
                 .observe(json!({
                     "type": "turn_steered",
                     "turn_id": turn_id,
@@ -333,7 +333,7 @@ fn pending_compaction_with_image_in_scope(
     let tool_result = file_read_success(&tool_action, &tool_output);
     let expected = running(turn_id)
         .dispatch(compaction_call("automatic", 1, 1))
-        .observe_completed_tool_result(&tool_action, &tool_result);
+        .observe_completed_tool_result(&tool_action, &tool_result, 1);
     let compaction = runtime.apply(tool_result, expected).only_action();
     assert!(compaction.get("request").is_none(), "{compaction}");
     (runtime, compaction)

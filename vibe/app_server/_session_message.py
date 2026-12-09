@@ -26,7 +26,11 @@ from vibe.app_server.models import (
     SessionTextContentBlock,
     TextContentBlock,
 )
-from vibe.app_server.protocol import SessionMessageSender, SessionWaitingForUser
+from vibe.app_server.protocol import (
+    ContextInjectParams,
+    SessionMessageSender,
+    SessionWaitingForUser,
+)
 from vibe.user_content import UserDisplayContent
 
 SESSION_MESSAGE_DISPLAY_BLOCK: Final = "vibe.session_message"
@@ -41,7 +45,15 @@ _SESSION_MESSAGE_HEADER = re.compile(
 _HANDED_TASK = re.compile(
     r'<started_by_session session_id="[^"]*">\n.*\n</started_by_session>', re.DOTALL
 )
-_HANDED_TASK_PREVIEW_START: Final = " <started_by_session "
+_SESSION_TITLE = re.compile(
+    r'<session_title title="[^"]*">\n.*\n</session_title>', re.DOTALL
+)
+_HANDED_TASK_PREVIEW_PREFIX: Final = "<started_by_session "
+_SESSION_TITLE_PREVIEW_PREFIX: Final = "<session_title "
+_HIDDEN_PREVIEW_PREFIXES: Final = (
+    _HANDED_TASK_PREVIEW_PREFIX,
+    _SESSION_TITLE_PREVIEW_PREFIX,
+)
 _SESSION_MESSAGE_HEADER_START: Final = "<session_message from_session_id="
 # Leaves the message itself in a session preview the Harness cuts short.
 _MAX_HEADER_TITLE_CHARS: Final = 80
@@ -139,6 +151,15 @@ def handed_task_text(
     )
 
 
+def session_title_text(title: str) -> str:
+    return (
+        f'<session_title title="{escape(title)}">\n'
+        "This session was started with this title on purpose. Keep it "
+        "unless the user, a skill, or the task asks to change it."
+        "\n</session_title>"
+    )
+
+
 def project_session_message(entry: PublicHistoryEntry) -> PublicHistoryEntry:
     if not isinstance(entry, PublicMessageEntry) or entry.role != "user":
         return entry
@@ -156,12 +177,26 @@ def is_session_message(display: UserDisplayContent | None) -> bool:
     )
 
 
+def strip_session_context_blocks[BlockT: ContentBlock | SessionContentBlock](
+    content: list[BlockT],
+) -> list[BlockT]:
+    if len(content) <= 1:
+        return content
+    kept = [
+        block
+        for block in content
+        if not (_is_text(block, _HANDED_TASK) or _is_text(block, _SESSION_TITLE))
+    ]
+    return content if not kept or len(kept) == len(content) else kept
+
+
 def public_session_message_content[BlockT: ContentBlock | SessionContentBlock](
     content: list[BlockT], from_session: bool
 ) -> list[BlockT]:
     """A message another session sent shows as it was sent: without the block
     naming its sender, nor the file and skill blocks prompt preparation
-    appends. A handed task drops the report-back block the adapter adds.
+    appends. A handed task or titled start drops the context blocks the
+    adapter adds.
     """
     if (
         from_session
@@ -169,10 +204,7 @@ def public_session_message_content[BlockT: ContentBlock | SessionContentBlock](
         and _is_text(content[0], _SESSION_MESSAGE_HEADER)
     ):
         return content[1:2]
-    if len(content) <= 1:
-        return content
-    kept = [block for block in content if not _is_text(block, _HANDED_TASK)]
-    return content if len(kept) == len(content) else kept
+    return strip_session_context_blocks(content)
 
 
 def _is_text(
@@ -193,8 +225,21 @@ def project_session_message_preview(preview: str) -> str:
         preview = preview[header.end() :].lstrip()
     elif preview.startswith(_SESSION_MESSAGE_HEADER_START):
         return ""
-    start = preview.find(_HANDED_TASK_PREVIEW_START)
-    return preview if start == -1 else preview[:start].rstrip()
+    for prefix in _HIDDEN_PREVIEW_PREFIXES:
+        if preview.startswith(prefix):
+            return ""
+        start = preview.find(f" {prefix}")
+        if start != -1:
+            preview = preview[:start].rstrip()
+    if preview.endswith("…"):
+        tail_start = preview.rfind(" <")
+        if tail_start != -1:
+            tail = preview[tail_start + 1 : -1]
+            if len(tail) > 1 and any(
+                prefix.startswith(tail) for prefix in _HIDDEN_PREVIEW_PREFIXES
+            ):
+                preview = preview[:tail_start].rstrip()
+    return preview
 
 
 def waiting_text(waiting: SessionWaitingForUser) -> str:
@@ -205,3 +250,9 @@ def waiting_text(waiting: SessionWaitingForUser) -> str:
         f"{waiting.summary}\n\nOnly the user can answer it, in this session. Its "
         "reply comes once its turn ends; this message needs no answer."
     )
+
+
+class SessionMessageInjectParams(ContextInjectParams):
+    """Not a client's: only the app server's own messages carry a marker."""
+
+    user_display_content: UserDisplayContent | None = None

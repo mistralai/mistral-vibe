@@ -1,9 +1,10 @@
-//! Rewind mode: pick an earlier user message, then rewind the session to it.
+//! Rewind mode: pick an earlier user message or goal start, then rewind the session to it.
 
 mod done;
 mod older;
 mod request;
 mod stop;
+pub mod summary;
 mod unanswered;
 
 use std::sync::Arc;
@@ -20,7 +21,7 @@ use crate::server::{Client, PublicSessionState};
 use crate::transcript::local;
 use done::apply_done;
 pub use older::page_landed;
-use request::{confirm, select};
+use request::{confirm, select, summarize};
 pub use unanswered::{give_up_take_back, take_back_on_interrupt, turn_settled};
 
 /// Window in which a second Escape clears the input or enters rewind mode.
@@ -49,6 +50,7 @@ pub enum Event {
         entry_id: String,
         preview: Collapsed,
         has_file_changes: bool,
+        has_earlier: bool,
     },
     /// `session/rewind` answered: the session now starts before the message.
     Done {
@@ -70,11 +72,18 @@ pub enum Event {
     Failed(String),
     /// `session/rewind/read` failed: the highlight stays where it was.
     ReadFailed(String),
+    /// `session/rewind/summarize` answered: the state after the summary, or why it failed.
+    Summarized {
+        status_id: String,
+        old_session_id: String,
+        scope: summary::Scope,
+        state: Result<Box<PublicSessionState>, String>,
+    },
 }
 
 /// `/rewind`: like [`start`], but says so when there is no message to rewind to.
 pub fn command(app: &mut App, client: &Arc<Client>) {
-    if app.view.transcript.user_messages().is_empty() {
+    if app.view.transcript.rewind_targets().is_empty() {
         let text = "No message to rewind to.";
         return local::add_command_warning(&mut app.view.transcript, &new_message_id(), text);
     }
@@ -96,7 +105,7 @@ pub fn prev(app: &mut App, client: &Arc<Client>) {
     if app.rewind.sending {
         return wait_for_the_rewind(app);
     }
-    let messages = app.view.transcript.user_messages();
+    let messages = app.view.transcript.rewind_targets();
     // No message loaded yet, or the first one loaded: page older history in and move on once it lands.
     let index = match current_index(app, &messages) {
         None if messages.is_empty() => return older::page(app, false),
@@ -116,7 +125,7 @@ pub fn select_entry(app: &mut App, client: &Arc<Client>, entry_id: &str) {
     if app.rewind.sending {
         return wait_for_the_rewind(app);
     }
-    let messages = app.view.transcript.user_messages();
+    let messages = app.view.transcript.rewind_targets();
     if let Some(index) = messages.iter().position(|(_, id, _)| id == entry_id) {
         select(app, client, &messages, index);
     }
@@ -133,7 +142,7 @@ pub fn next(app: &mut App, client: &Arc<Client>) {
     if !app.rewind.open {
         return;
     }
-    let messages = app.view.transcript.user_messages();
+    let messages = app.view.transcript.rewind_targets();
     let Some(index) = current_index(app, &messages) else {
         return;
     };
@@ -153,12 +162,16 @@ pub fn quit(app: &mut App) {
     app.rewind.restore_files = false;
     app.rewind.processes.clear();
     app.rewind.list.highlight(0);
+    app.rewind.instructions.clear();
 }
 
 /// The panel owns keys while open.
 pub fn handle_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
     // While a rewind is on its way, only `q` leaves: anything else could send another rewind.
     if app.rewind.sending && key.code != KeyCode::Char('q') {
+        return;
+    }
+    if summary::edit_instructions(app, &key) {
         return;
     }
     match key.code {
@@ -184,11 +197,16 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
 /// Labels of the current step, in order.
 pub fn options(app: &App) -> Vec<&'static str> {
     match app.rewind.step {
-        Step::Action if app.rewind.has_file_changes => vec![
+        Step::Action if app.rewind.has_file_changes => [
             "Edit & restore files to this point",
             "Edit without restoring files",
-        ],
-        Step::Action => vec!["Edit message from here"],
+        ]
+        .into_iter()
+        .chain(summary::labels(app))
+        .collect(),
+        Step::Action => std::iter::once("Edit message from here")
+            .chain(summary::labels(app))
+            .collect(),
         Step::Persistence => vec!["Keep in current session", "Fork to a new session"],
         Step::StopProcesses => vec!["Stop them and rewind"],
     }
@@ -207,6 +225,9 @@ fn choose(app: &mut App, client: &Arc<Client>, option: usize) {
         return;
     }
     app.rewind.list.highlight(option);
+    if let Some(scope) = summary::scope_of(app, options(app)[option]) {
+        return summarize(app, client, scope);
+    }
     match app.rewind.step {
         Step::Action => {
             app.rewind.restore_files = app.rewind.has_file_changes && option == 0;
@@ -240,12 +261,15 @@ pub fn apply_event(app: &mut App, event: Event) {
             entry_id,
             preview,
             has_file_changes,
+            has_earlier,
         } => {
             // A new message resets the flow, like a freshly opened panel.
             app.rewind.open = true;
             app.rewind.entry_id = Some(entry_id);
             app.rewind.preview = preview;
             app.rewind.has_file_changes = has_file_changes;
+            app.rewind.has_earlier = has_earlier;
+            app.rewind.instructions.clear();
             reset_to_action(app);
             app.view.scroll_to_entry = Some(entry_index);
         }
@@ -271,6 +295,32 @@ pub fn apply_event(app: &mut App, event: Event) {
                 inplace,
                 *state,
             );
+        }
+        Event::Summarized {
+            status_id,
+            old_session_id,
+            scope,
+            state,
+        } => {
+            app.rewind.sending = false;
+            app.compacting = false;
+            match state {
+                // The user left the session meanwhile: its summary must not pull it back.
+                Ok(_) if !app.is_session(&old_session_id) => {}
+                Ok(state) => {
+                    // Up to here keeps the later turns, and the host their todo list.
+                    let keeps_todos = scope == summary::Scope::UpToHere;
+                    done::rebuild(app, old_session_id, true, keeps_todos, *state);
+                }
+                Err(message) => {
+                    let message = crate::utils::text::bounded_message(&message);
+                    local::settle_status(
+                        &mut app.view.transcript,
+                        &status_id,
+                        &format!("Error: {message}"),
+                    );
+                }
+            }
         }
         Event::ProcessesRunning {
             entry_id,

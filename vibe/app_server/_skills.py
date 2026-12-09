@@ -21,9 +21,14 @@ from typing import TYPE_CHECKING
 
 from pydantic import ValidationError
 
-from vibe.app_server.models import ConfigIssue
+from vibe.app_server.models import ConfigIssue, SkillSummary
 from vibe.core.skills.manager import ShadowedSkill, SkillManager
-from vibe.core.skills.models import InstalledSkill, ManifestEntry, SkillInfo
+from vibe.core.skills.models import (
+    InstalledSkill,
+    ManifestEntry,
+    SkillInfo,
+    SkillSource,
+)
 from vibe.core.skills.registry import mark_versions_used
 from vibe.core.tools.builtins.skill import render_skill_result, sample_skill_files
 
@@ -392,6 +397,18 @@ def _accept_skill(
         return None
 
 
+def skill_identity(
+    skills: Sequence[SkillSummary], name: str | None
+) -> tuple[SkillSource | None, str | None]:
+    skill = next((s for s in skills if s.name == name), None) if name else None
+    if skill is None:
+        return None, None
+    source = SkillSource(skill.source)
+    if source is not SkillSource.REGISTRY or skill.registry is None:
+        return source, None
+    return source, skill.registry.skill_id
+
+
 def _resolved(path: Path) -> Path:
     try:
         return path.resolve()
@@ -410,4 +427,5 @@ __all__ = [
     "registry_versions_of",
     "resolve_session_skills",
     "resolved_registry_versions",
+    "skill_identity",
 ]

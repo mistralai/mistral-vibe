@@ -2,12 +2,25 @@
 
 from __future__ import annotations
 
-from e2e.pty.capture import _ClipboardCapture
+from tempfile import TemporaryFile
+
+from e2e.pty.capture import _answer_terminal_queries, _ClipboardCapture
 from e2e.pty.screen import Attr, Terminal
 import pyte
 import pytest
 
 ROWS, COLUMNS = 40, 120
+
+
+def test_terminal_replies_follow_query_order_before_da1() -> None:
+    da1 = (b"\x1b[c", b"\x1b[?62;22c")
+    palette = (b"\x1b]4;6;?\x1b\\", b"\x1b]4;6;rgb:38/a8/94\x1b\\")
+    output = bytearray(b"before" + palette[0] + da1[0] + b"after")
+    with TemporaryFile() as replies:
+        _answer_terminal_queries(replies.fileno(), output, (da1, palette))
+        replies.seek(0)
+        assert replies.read() == palette[1] + da1[1]
+    assert output == b"beforeafter"
 
 
 @pytest.mark.parametrize("code", ("0", "2"))
@@ -83,6 +96,17 @@ def test_osc8_bell_terminator_is_retained() -> None:
     terminal.feed(b"\x1b]8;;https://docs.example\x07docs\x1b]8;;\x07")
 
     assert terminal.snapshot("linked").cells[0][0].hyperlink == "https://docs.example"
+
+
+def test_tmux_passthrough_is_never_drawn_at_any_stream_boundary() -> None:
+    data = b"a\x1bPtmux;\x1b\x1b]7;file://h/tmp\x1b\x1b\\\x1b\\b"
+    for split in range(len(data) + 1):
+        terminal = Terminal(ROWS, COLUMNS)
+        terminal.feed(data[:split])
+        terminal.feed(data[split:])
+        cells = terminal.snapshot("passthrough").cells[0]
+
+        assert "".join(cell.character for cell in cells[:3]) == "ab "
 
 
 def test_osc52_clipboard_is_retained_across_feed_boundaries() -> None:

@@ -15,7 +15,7 @@ from keyring.errors import KeyringError
 
 from vibe.acp.exceptions import ConfigurationError, InternalError, InvalidRequestError
 from vibe.acp.oidc_setup import OidcPoll, OidcSetupError, OidcSetupPort
-from vibe.core.config import ProviderConfig, load_dotenv_values
+from vibe.core.config import ProviderConfig
 from vibe.core.config._defaults import (
     DEFAULT_CONSOLE_BASE_URL,
     DEFAULT_MISTRAL_API_BASE,
@@ -23,7 +23,7 @@ from vibe.core.config._defaults import (
     DEFAULT_MISTRAL_BROWSER_AUTH_BASE_URL,
     DEFAULT_VIBE_BASE_URL,
 )
-from vibe.core.paths import GLOBAL_ENV_FILE
+from vibe.core.config._self_hosted import is_valid_custom_domain
 from vibe.core.platform_auth import is_mistral_platform_host
 from vibe.setup.auth import (
     AuthState,
@@ -35,7 +35,7 @@ from vibe.setup.auth import (
     assess_auth_state,
 )
 from vibe.setup.auth._auth_mechanism import AuthMechanism, effective_cli_auth_mechanism
-from vibe.setup.auth._oidc_config import oidc_enabled
+from vibe.setup.auth._oidc_config import OidcFlowPreference, oidc_enabled
 from vibe.setup.auth.api_key_persistence import (
     ProviderCredentialsPersistRequest,
     ProviderCredentialsPersistResult,
@@ -50,7 +50,6 @@ from vibe.setup.auth.onboarding_context import (
     MISTRAL_SIGN_IN_URLS,
     OnboardingContext,
     browser_auth_account_base,
-    is_valid_custom_domain,
     pinned_console_api_base,
     provider_on_console,
     resolve_browser_auth_urls,
@@ -62,7 +61,8 @@ from vibe.utils.api_keys import uses_cli_oidc_credential
 SIGN_IN_TARGET_MISTRAL = "mistral"
 SIGN_IN_TARGET_CUSTOM = "custom"
 OIDC_POLL_SECONDS = 0.5
-# The app server's OIDC service fails an attempt five minutes after it starts.
+# Fallback expiry when the app server does not report expires_in (the loopback
+# browser flow fails an attempt five minutes after it starts).
 _OIDC_ATTEMPT_LIFETIME = timedelta(minutes=5)
 
 
@@ -176,10 +176,20 @@ def _is_mistral_platform_url(url: str) -> bool:
         return False
 
 
+def _is_oidc_allowed_api_base(url: str) -> bool:
+    from vibe.setup.auth._cli_oidc_platform_credentials import destination_allowed
+    from vibe.setup.auth._oidc_config import OidcConfig, OidcError
+
+    try:
+        return destination_allowed(OidcConfig.from_env(require_flag=False), url)
+    except (OidcError, ValueError, httpx2.InvalidURL):
+        return False
+
+
 def _uses_mistral_platform_oidc(provider: ProviderConfig) -> bool:
     if not provider.uses_mistral_connection:
         return False
-    if not _is_mistral_platform_url(provider.api_base):
+    if not _is_oidc_allowed_api_base(provider.api_base):
         return False
     if provider.browser_auth_base_url is not None and not _is_mistral_platform_url(
         provider.browser_auth_base_url
@@ -288,7 +298,6 @@ class AcpAuthController:
         return uses_cli_oidc_credential(env_key)
 
     async def _assess_state(self, context: OnboardingContext) -> AuthState:
-        load_dotenv_values(env_path=GLOBAL_ENV_FILE.path)
         provider = context.provider
         process_env_had_value = self._had_initial_env_value(provider.api_key_env_var)
         oidc_session = (
@@ -467,10 +476,12 @@ class AcpAuthController:
         self, provider: ProviderConfig
     ) -> AuthenticateResponse:
         self._pending.clear()
-        attempt_id = await self._start_oidc()
+        # Non-delegated browser-auth opens the browser on this host directly,
+        # with no client surface to display a device user code.
+        attempt_id = await self._start_oidc(flow="browser")
         self._pending_oidc = {attempt_id: provider}
         try:
-            url = await self._oidc_authorization_url(attempt_id)
+            _poll, url = await self._oidc_sign_in_poll(attempt_id)
             self._open_browser_or_raise(url)
             await self._poll_oidc(attempt_id, until_completed=True)
         except OidcSetupError as exc:
@@ -492,11 +503,11 @@ class AcpAuthController:
         self, provider: ProviderConfig
     ) -> AuthenticateResponse:
         self._pending.clear()
-        expires_at = datetime.now(UTC) + _OIDC_ATTEMPT_LIFETIME
-        attempt_id = await self._start_oidc()
+        started_at = datetime.now(UTC)
+        attempt_id = await self._start_oidc(flow="auto", delegated=True)
         self._pending_oidc = {attempt_id: provider}
         try:
-            url = await self._oidc_authorization_url(attempt_id)
+            poll, url = await self._oidc_sign_in_poll(attempt_id)
         except OidcSetupError as exc:
             self._pending_oidc.pop(attempt_id, None)
             await self._cancel_oidc(attempt_id)
@@ -507,15 +518,26 @@ class AcpAuthController:
             raise
         if attempt_id not in self._pending_oidc:
             raise InternalError("OIDC sign-in was cancelled.")
-        return AuthenticateResponse(
-            field_meta={
-                "browser-auth-delegated": {
-                    "attemptId": attempt_id,
-                    "expiresAt": _utc_timestamp(expires_at),
-                    "signInUrl": url,
-                }
-            }
+        expires_at = (
+            datetime.now(UTC) + timedelta(seconds=poll.expires_in)
+            if poll.expires_in is not None and poll.expires_in > 0
+            else started_at + _OIDC_ATTEMPT_LIFETIME
         )
+        meta: dict[str, Any] = {
+            "attemptId": attempt_id,
+            "expiresAt": _utc_timestamp(expires_at),
+            "signInUrl": url,
+        }
+        if poll.flow is not None:
+            meta["flow"] = poll.flow
+        if poll.flow == "device":
+            if poll.user_code:
+                meta["userCode"] = poll.user_code
+            if poll.verification_uri:
+                meta["verificationUri"] = poll.verification_uri
+            if poll.verification_uri_complete:
+                meta["verificationUriComplete"] = poll.verification_uri_complete
+        return AuthenticateResponse(field_meta={"browser-auth-delegated": meta})
 
     async def _complete_delegated_oidc(
         self, attempt_id: str, provider: ProviderConfig
@@ -543,9 +565,11 @@ class AcpAuthController:
             }
         )
 
-    async def _start_oidc(self) -> str:
+    async def _start_oidc(
+        self, *, flow: OidcFlowPreference | None = None, delegated: bool = False
+    ) -> str:
         try:
-            return await self._oidc.start()
+            return await self._oidc.start(flow=flow, delegated=delegated)
         except OidcSetupError as exc:
             raise InternalError(str(exc)) from exc
 
@@ -559,11 +583,12 @@ class AcpAuthController:
         for attempt_id in pending_ids:
             await self._cancel_oidc(attempt_id)
 
-    async def _oidc_authorization_url(self, attempt_id: str) -> str:
+    async def _oidc_sign_in_poll(self, attempt_id: str) -> tuple[OidcPoll, str]:
         poll = await self._poll_oidc(attempt_id, until_completed=False)
-        if poll.authorization_url is None:
-            raise OidcSetupError("OIDC sign-in did not return an authorization URL.")
-        return poll.authorization_url
+        url = poll.sign_in_url
+        if url is None:
+            raise OidcSetupError("OIDC sign-in did not return a sign-in URL.")
+        return poll, url
 
     async def _poll_oidc(self, attempt_id: str, *, until_completed: bool) -> OidcPoll:
         while True:
@@ -571,7 +596,7 @@ class AcpAuthController:
             if poll.status == "failed":
                 raise OidcSetupError(poll.detail or "OIDC sign-in failed.")
             if poll.status == "completed" or (
-                not until_completed and poll.authorization_url is not None
+                not until_completed and poll.sign_in_url is not None
             ):
                 return poll
             await asyncio.sleep(self._oidc_poll_interval)

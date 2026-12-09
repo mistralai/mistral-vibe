@@ -214,10 +214,9 @@ fn all_hook_points_execute_in_one_tool_using_turn() {
             ),
             running(turn_id)
                 .dispatch(hook_call("pre_llm_call", &["all-pre-llm"], Value::Null))
-                .observe(tool_result_committed(
-                    turn_id,
-                    &tool_action,
-                    hooked_result.clone(),
+                .observe(with_duration(
+                    tool_result_committed(turn_id, &tool_action, hooked_result.clone()),
+                    1,
                 ))
                 .observe(tool_execution_finished(
                     turn_id,
@@ -481,7 +480,7 @@ fn multiple_matching_hooks_observe_the_same_tool_in_binding_order() {
             tool_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_completed_tool_result(&tool_action, &tool_result),
+                .observe_completed_tool_result(&tool_action, &tool_result, 1),
         )
         .only_action();
     runtime.assert_last_model_message_update(
@@ -739,7 +738,7 @@ fn pre_llm_skip_after_a_tool_call_completes_the_turn_with_the_reason() {
             tool_result.clone(),
             running(turn_id)
                 .dispatch(hook_call("pre_llm_call", &["skip-pre-llm"], Value::Null))
-                .observe_completed_tool_result(&tool_action, &tool_result),
+                .observe_completed_tool_result(&tool_action, &tool_result, 1),
         )
         .only_action();
     let reason = vec![json!({"type": "text", "text": "model budget spent"})];

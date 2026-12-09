@@ -128,12 +128,15 @@ impl ReducedView {
     /// The view's level as the `compaction_inputs_reduced` warning names it.
     pub(crate) fn level(&self) -> &'static str {
         match self {
-            Self::Clipped { .. } => "clipped",
+            Self::Clipped { .. } => CLIPPED_LEVEL,
             Self::Shape { .. } => "shape",
             Self::Omitted { .. } => OMITTED_LEVEL,
         }
     }
 }
+
+/// The clipped level in the `compaction_inputs_reduced` warning.
+pub(crate) const CLIPPED_LEVEL: &str = "clipped";
 
 /// The level the omitted line stands for in the `compaction_inputs_reduced`
 /// warning.

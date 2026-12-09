@@ -9,6 +9,7 @@ use super::theme::{self, on_bg};
 use super::{list_cursor, popup_box};
 use crate::app::App;
 use crate::hints::{self, action, key, Hint};
+use crate::rewind::summary;
 use crate::rewind::{options, Step};
 
 /// Preview characters kept in the title.
@@ -66,21 +67,29 @@ fn rows(app: &App, width: u16) -> Vec<Row> {
         .preview
         .truncated(TITLE_PREFIX, PREVIEW_LIMIT)
         .lines()
-        .map(|segments| {
-            segments
-                .into_iter()
-                .map(|(text, is_placeholder)| {
-                    let style = if is_placeholder { placeholder } else { title };
-                    (text.to_owned(), style)
+        .map(|runs| {
+            runs.into_iter()
+                .map(|run| {
+                    let style = if run.marked { placeholder } else { title };
+                    (run.text.to_owned(), style)
                 })
                 .collect()
         })
         .collect();
+    let scope = summary::highlighted(app);
+    if let Some(scope) = scope {
+        rows.push(Vec::new());
+        rows.push(vec![(scope.description().to_owned(), theme::muted_style())]);
+    }
     rows.push(Vec::new());
     if app.rewind.step == Step::StopProcesses {
         rows.extend(processes(&app.rewind.processes, width));
     }
     for (index, label) in options(app).iter().enumerate() {
+        if index == app.rewind.list.selected() && scope.is_some() {
+            rows.push(instructions_row(index, label, &app.rewind.instructions));
+            continue;
+        }
         let style = if index == app.rewind.list.selected() {
             list_cursor::style()
         } else {
@@ -91,6 +100,24 @@ fn rows(app: &App, width: u16) -> Vec<Row> {
     rows.push(Vec::new());
     rows.extend(super::hint_line::styled_rows(help(app), width));
     rows
+}
+
+/// The highlighted summarize option: the bar on its label only, its instructions field on the panel background.
+fn instructions_row(index: usize, label: &str, instructions: &str) -> Row {
+    let field = Style::default().fg(theme::foreground());
+    let caret = field.add_modifier(Modifier::REVERSED);
+    let mut row = vec![
+        (format!("  {}. {label}", index + 1), list_cursor::style()),
+        ("  ".to_owned(), field),
+    ];
+    if instructions.is_empty() {
+        row.push((" ".to_owned(), caret));
+        row.push(("add context (optional)".to_owned(), theme::muted_style()));
+    } else {
+        row.push((instructions.to_owned(), field));
+        row.push((" ".to_owned(), caret));
+    }
+    row
 }
 
 /// The stop step's explanation: the running commands, one per row, then a gap.
@@ -119,6 +146,15 @@ fn help(app: &App) -> &'static [Hint] {
     const PICK: Hint = (key::NAV, action::PICK_OPTION);
     const CONFIRM: Hint = (key::ENTER, action::CONFIRM);
     const QUIT: Hint = ("q", action::QUIT);
+    if summary::highlighted(app).is_some() {
+        return &[
+            (key::LEFT_ESC, action::PREVIOUS),
+            (key::RIGHT, action::NEXT),
+            (key::ARROWS, action::PICK_OPTION),
+            (key::TYPE, action::ADD_CONTEXT),
+            CONFIRM,
+        ];
+    }
     match app.rewind.step {
         Step::Persistence => &[PICK, CONFIRM, hints::BACK, QUIT],
         Step::StopProcesses => &[CONFIRM, hints::BACK, QUIT],

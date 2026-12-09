@@ -504,7 +504,7 @@ fn rejects_approval_result_targeting_direct_tool_action() {
             tool_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_completed_tool_result(&tool_action, &tool_result),
+                .observe_completed_tool_result(&tool_action, &tool_result, 1),
         )
         .only_action();
 }
@@ -1018,7 +1018,7 @@ fn resolves_allowed_and_denied_direct_tool_calls_independently() {
             allowed_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_completed_tool_result(&allowed_action, &allowed_result),
+                .observe_completed_tool_result(&allowed_action, &allowed_result, 1),
         )
         .only_action();
 

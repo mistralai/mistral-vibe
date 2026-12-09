@@ -144,6 +144,9 @@ class PreparedWorktree:
     # None when copy-on-write creation was not asked for, or nothing was created.
     copy_on_write: CopyOnWriteOutcome | None = None
     checkout_ms: int | None = None
+    # The named branch existed before, locally or on the remote, rather than
+    # starting fresh from the base.
+    continues_branch: bool = False
 
     def inspect_for_cleanup(self) -> WorktreeCleanupState:
         """Inspect worktree state relative to the session-start HEAD.
@@ -511,13 +514,16 @@ class WorktreeRepository:
             pending_hold = managed.hold_for_attachment()
             try:
                 _validate_existing_worktree(target, branch, paths.common_git_dir)
-                return self._build_prepared(
-                    name,
-                    branch,
-                    target,
-                    created=False,
-                    branch_created=False,
-                    pending_hold=pending_hold,
+                return replace(
+                    self._build_prepared(
+                        name,
+                        branch,
+                        target,
+                        created=False,
+                        branch_created=False,
+                        pending_hold=pending_hold,
+                    ),
+                    continues_branch=True,
                 )
             except BaseException:
                 if pending_hold is not None:
@@ -529,10 +535,12 @@ class WorktreeRepository:
             ) from e
 
         branch_created = not self._git.branch_exists(branch)
+        continues_branch = not branch_created
         # A branch only the remote has (a PR's) is continued, not restarted
         # from the default branch under the same name.
         if branch_created and start_point is None:
             start_point = self._git.remote_branch_ref(branch)
+            continues_branch = start_point is not None
         record = WorktreeRecord.new(
             name=name,
             branch=branch,
@@ -543,7 +551,7 @@ class WorktreeRepository:
         # would let a crash leave a worktree with no ownership record, which all
         # automatic cleanup must treat as unmanaged.
         self._record_starting_claim(claim, record, target)
-        return self._create(
+        prepared = self._create(
             claim,
             record,
             target,
@@ -552,6 +560,7 @@ class WorktreeRepository:
             on_progress=on_progress,
             base=base,
         )
+        return replace(prepared, continues_branch=continues_branch)
 
     def prepare_auto(
         self,

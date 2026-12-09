@@ -78,7 +78,9 @@ class DeferredConfiguration[DerivationT]:
         async with self._applying:
             yield
 
-    async def apply(self) -> bool:
+    async def apply(
+        self, *, after_apply: Callable[[], Awaitable[None]] | None = None
+    ) -> bool:
         """Derive and push now, parking again if a turn owns the settings.
 
         Serialised: deriving and pushing are two awaits, so concurrent callers
@@ -86,9 +88,16 @@ class DeferredConfiguration[DerivationT]:
         a configuration older than the one that is persisted. Waiting here means
         the second caller derives after the first has pushed, and so reads the
         configuration that won.
+
+        ``after_apply`` runs after the derivation is adopted while the apply
+        lock is still held (for example, reconfiguring Core's system
+        instructions after an idle model switch).
         """
         async with self._applying:
-            return await self._apply_locked()
+            applied = await self._apply_locked()
+            if applied and after_apply is not None:
+                await after_apply()
+            return applied
 
     async def _apply_locked(
         self,
@@ -162,15 +171,20 @@ class DeferredConfiguration[DerivationT]:
             self._adopt(derivation)
             return True
 
-    async def apply_when_idle(self) -> bool:
+    async def apply_when_idle(
+        self, *, after_apply: Callable[[], Awaitable[None]] | None = None
+    ) -> bool:
         """Push between turns; park during one."""
         if self._turn_running():
             self._parked = True
             return False
-        return await self.apply()
+        return await self.apply(after_apply=after_apply)
 
     async def apply_through(
-        self, push: Callable[[DerivationT], Awaitable[None]]
+        self,
+        push: Callable[[DerivationT], Awaitable[None]],
+        *,
+        after_apply: Callable[[], Awaitable[None]] | None = None,
     ) -> bool:
         """Derive and push through a push of the caller's own.
 
@@ -180,7 +194,10 @@ class DeferredConfiguration[DerivationT]:
         lock is what this shares with the ordinary apply.
         """
         async with self._applying:
-            return await self._apply_locked(push, check_turn=False)
+            applied = await self._apply_locked(push, check_turn=False)
+            if applied and after_apply is not None:
+                await after_apply()
+            return applied
 
     async def settle_through(
         self, push: Callable[[DerivationT], Awaitable[None]]

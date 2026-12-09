@@ -8,8 +8,9 @@ from datetime import UTC, datetime
 import json
 import logging
 from pathlib import Path
+import time
 from types import SimpleNamespace
-from typing import Any, Literal, cast
+from typing import Any, Literal, NoReturn, cast
 from unittest.mock import AsyncMock, MagicMock, Mock
 from uuid import UUID
 
@@ -27,6 +28,7 @@ from vibe.app_server._mcp_auth import MCPAuthenticationService
 from vibe.app_server._plugin_mcp import PluginMCPCatalog
 from vibe.app_server._session_artifacts import (
     ArtifactRequestHandler,
+    PullRequestAttachError,
     SessionArtifactService,
     to_public_artifact,
 )
@@ -49,35 +51,50 @@ from vibe.app_server.protocol import (
     ArtifactsListParams,
     ArtifactsListResponse,
     ArtifactsMarkViewedParams,
+    ArtifactsRunActionParams,
     ArtifactsSyncParams,
     ArtifactUpdatedParams,
+    DismissArtifactAction,
     EmptyResponse,
     Notification,
     ProtocolErrorCode,
     PublicGitHubPullRequestDetails,
     PublicGitLabMergeRequestDetails,
+    SetAutoMergeArtifactAction,
+    SubscriptionsSetParams,
+    SubscriptionsUpdatedParams,
 )
 from vibe.core.config.harness_files import HarnessFilesManager
 from vibe.core.experiments.active import ExperimentSurface
-from vibe.core.git.forge import DiscoveredPullRequest, ForgeError
+from vibe.core.git.forge_sync import GitHubPullRequestRef
+from vibe.core.session.artifact_detector import (
+    CheckedOutPullRequest,
+    DetectedPullRequest,
+)
 from vibe.core.session.artifacts import (
     ChecksSummary,
     GitHubPullRequestArtifact,
     GitHubPullRequestDetails,
     GitLabMergeRequestArtifact,
-    GitLabMergeRequestDetails,
     SessionArtifact,
 )
 from vibe.core.session.session_loader import SessionLoader
 from vibe.core.skills.registry import SharedSkillCatalog
 from vibe.core.telemetry.send import TelemetryClient
 from vibe.core.telemetry.session import SessionTelemetry
+from vibe.core.telemetry.types import LaunchContext
 from vibe.core.tools.mcp.registry import MCPRegistry
 from vibe.core.tools.permissions import PermissionStore
 from vibe.core.trusted_folders import TrustedFoldersManager
 from vibe.core.types import SessionMetadata
 
 SESSION_ID = "01929a3b-7c4d-7e5f-8a9b-0c1d2e3f4a5b"
+DESKTOP_LAUNCH = LaunchContext(
+    agent_entrypoint="desktop",
+    agent_version="0",
+    client_name="vibe_desktop",
+    client_version="0",
+)
 
 GH_COMMAND = "gh pr create --title 'Fix login' --body 'details'"
 GH_STDOUT = "https://github.com/mistralai/vibe/pull/123\n"
@@ -1002,6 +1019,27 @@ class TestArtifactEvents:
                 )
             )
 
+    @pytest.mark.asyncio
+    async def test_projection_surfaces_an_unnumbered_artifact(
+        self, service: SessionArtifactService
+    ):
+        """One sent off the session's stream carries ID 0: it is surfaced
+        without moving the sequence.
+        """
+        [artifact] = await service.on_shell_effect(
+            GH_COMMAND, GH_STDOUT, "", "completed"
+        )
+        projection = _projection()
+
+        event = projection.consume(
+            _artifact_notification(
+                "artifacts/created", to_public_artifact(artifact), sequence=0
+            )
+        )
+
+        assert isinstance(event, ArtifactCreated)
+        assert projection.last_event_id == 0
+
 
 # ---------------------------------------------------------------------------
 # Harness adapter integration: shell-effect interception, drain, notification.
@@ -1063,7 +1101,7 @@ def _pending_effect(
     )
 
 
-def _github_artifact(*, source_branch: str = "") -> GitHubPullRequestArtifact:
+def _github_artifact() -> GitHubPullRequestArtifact:
     return GitHubPullRequestArtifact(
         id="01929a3b-7c4d-7e5f-8a9b-0c1d2e3f4a5c",
         session_id=SESSION_ID,
@@ -1076,40 +1114,6 @@ def _github_artifact(*, source_branch: str = "") -> GitHubPullRequestArtifact:
             repo_owner="mistralai",
             repo_name="vibe",
             pull_request_number=123,
-            state="open",
-            source_branch=source_branch,
-            target_branch="",
-            author="",
-            provider_created_at=None,
-            provider_updated_at=None,
-            provider_closed_at=None,
-            provider_merged_at=None,
-            merge_commit_sha=None,
-            pr_status=None,
-            checks=None,
-        ),
-    )
-
-
-def _gitlab_artifact(*, repo_id: int | None = None) -> GitLabMergeRequestArtifact:
-    """A Phase 1-detected GitLab MR artifact (repo_id resolved or not)."""
-    external_key = (
-        f"gitlab.com/{repo_id}/merge_requests/7"
-        if repo_id is not None
-        else "gitlab.com/team/project/-/merge_requests/7"
-    )
-    return GitLabMergeRequestArtifact(
-        id="01929a3b-7c4d-7e5f-8a9b-0c1d2e3f4a5d",
-        session_id=SESSION_ID,
-        external_key=external_key,
-        external_url="https://gitlab.com/team/project/-/merge_requests/7",
-        display_title="Add feature",
-        discovered_at="2026-10-13T10:05:00+00:00",
-        details=GitLabMergeRequestDetails(
-            repo_host="gitlab.com",
-            repo_id=repo_id,
-            project_path="team/project",
-            merge_request_iid=7,
             state="open",
             source_branch="",
             target_branch="",
@@ -1134,9 +1138,16 @@ class _ArtifactSession:
         self.session_id = session_id
         self.cwd = cwd
         self.parent_session_id: str | None = None
+        self.started_by_session_id: str | None = None
         self.ephemeral = ephemeral
         self.active_turn_id: str | None = None
         self.settle_configuration: Any = None
+
+    @property
+    def workspace(self) -> Any:
+        from mistralai_vibe_local_harness.vibe import SessionWorkspace
+
+        return SessionWorkspace(cwd=Path(self.cwd)) if self.cwd else SessionWorkspace()
 
     def configure_turn_settlement(self, settle: Any) -> None:
         self.settle_configuration = settle
@@ -1180,6 +1191,7 @@ def _artifact_adapter(
     tmp_path: Path,
     *,
     pr_monitoring: bool = True,
+    auto_fix: bool = False,
     cwd: str | None = None,
     services: FakeSessionBackendServices | None = None,
     ephemeral: bool = True,
@@ -1187,9 +1199,8 @@ def _artifact_adapter(
     """A real UnifiedHarnessBackendAdapter over inert context doubles.
 
     Mirrors the inert adapter of test_unified_harness_backend_adapter with the
-    ``enable_pr_monitoring`` setting (gates both Phase 1 detection
-    and Phase 2 discovery) and the session cwd configurable; the artifact
-    service under test is real.
+    ``enable_pr_monitoring`` setting (gates detection and watching) and the
+    session cwd configurable; the artifact service under test is real.
     """
     pytest.importorskip("mistralai_vibe_local_harness.vibe")
     from mistralai_vibe_local_harness.vibe import LocalRuntimeAdapterConfig
@@ -1201,7 +1212,9 @@ def _artifact_adapter(
     )
 
     orchestrator = FakeConfigOrchestrator(
-        build_test_vibe_config(enable_pr_monitoring=pr_monitoring)
+        build_test_vibe_config(
+            enable_pr_monitoring=pr_monitoring, experimental_enable_pr_auto_fix=auto_fix
+        )
     )
     context = UnifiedSessionContext(
         storage_root=str(tmp_path),
@@ -1246,7 +1259,7 @@ def _artifact_adapter(
         registry_versions={},
         remote_values=RemoteValuesRun("", None, None),
     )
-    return UnifiedHarnessBackendAdapter(
+    adapter = UnifiedHarnessBackendAdapter(
         cast(Any, _ArtifactSession(SESSION_ID, cwd=cwd, ephemeral=ephemeral)),
         context,
         derivation,
@@ -1254,6 +1267,8 @@ def _artifact_adapter(
         runtime_host=LOCAL_RUNTIME,
         session_hosts=NO_SESSION_HOSTS,
     )
+    adapter._launch_context = DESKTOP_LAUNCH
+    return adapter
 
 
 class TestTerminalShellEffect:
@@ -1455,7 +1470,10 @@ class TestCollectPendingShellEffects:
         )
         adapter._collect_pending_shell_effects(state)
         assert [e.effect_id for e in adapter._pending_shell_effects] == ["e-1", "e-2"]
-        assert adapter._processed_effect_ids == {"e-1", "e-2"}
+        assert adapter._processed_effect_ids == {
+            (SESSION_ID, "e-1"),
+            (SESSION_ID, "e-2"),
+        }
 
     @pytest.mark.asyncio
     async def test_reconciling_the_same_snapshot_twice_dedups(
@@ -1482,7 +1500,7 @@ class TestCollectPendingShellEffects:
 
     @pytest.mark.asyncio
     async def test_sandboxed_session_collects_nothing(self, tmp_path: Path) -> None:
-        """Local only, like discovery: the provider reads would run on the host."""
+        """Local only, like watching: the provider reads would run on the host."""
         adapter = _artifact_adapter(tmp_path, pr_monitoring=True)
         adapter._adapter_config = cast(Any, SimpleNamespace(sandbox=object()))
         adapter._collect_pending_shell_effects(
@@ -1502,6 +1520,46 @@ class TestCollectPendingShellEffects:
         adapter._collect_pending_shell_effects(_state_with_entries(entry))
         assert len(adapter._pending_shell_effects) == 1
         assert adapter._pending_shell_effects[0].stdout == GH_STDOUT
+
+    @pytest.mark.asyncio
+    async def test_the_same_effect_id_in_root_and_child_is_collected_for_each(
+        self, tmp_path: Path
+    ) -> None:
+        adapter = _artifact_adapter(tmp_path)
+        entry = _shell_effect_entry("e-1", GH_COMMAND, stdout=GH_STDOUT)
+
+        adapter._collect_shell_effects("child-1", [entry])
+        adapter._collect_pending_shell_effects(_state_with_entries(entry))
+        adapter._collect_shell_effects("child-1", [entry])
+
+        assert [e.effect_id for e in adapter._pending_shell_effects] == ["e-1", "e-1"]
+        assert adapter._processed_effect_ids == {
+            ("child-1", "e-1"),
+            (SESSION_ID, "e-1"),
+        }
+
+    @pytest.mark.asyncio
+    async def test_flag_off_collects_nothing_from_children(
+        self, tmp_path: Path
+    ) -> None:
+        adapter = _artifact_adapter(tmp_path, pr_monitoring=False)
+        adapter._collect_shell_effects(
+            "child-1", [_shell_effect_entry("e-1", GH_COMMAND, stdout=GH_STDOUT)]
+        )
+        assert adapter._pending_shell_effects == []
+        assert adapter._processed_effect_ids == set()
+
+    @pytest.mark.asyncio
+    async def test_sandboxed_session_collects_nothing_from_children(
+        self, tmp_path: Path
+    ) -> None:
+        adapter = _artifact_adapter(tmp_path, pr_monitoring=True)
+        adapter._adapter_config = cast(Any, SimpleNamespace(sandbox=object()))
+        adapter._collect_shell_effects(
+            "child-1", [_shell_effect_entry("e-1", GH_COMMAND, stdout=GH_STDOUT)]
+        )
+        assert adapter._pending_shell_effects == []
+        assert adapter._processed_effect_ids == set()
 
 
 class TestDrainPendingShellEffects:
@@ -1691,6 +1749,145 @@ class TestDrainPendingShellEffects:
         ]
 
     @pytest.mark.asyncio
+    async def test_promotion_persist_carries_artifacts_detected_while_ephemeral(
+        self, tmp_path: Path
+    ) -> None:
+        from mistralai_vibe_local_harness.session_protocol import (
+            IdleSessionStatus as HarnessIdleSessionStatus,
+            PublicSession as HarnessPublicSession,
+        )
+        from vibe.app_server._unified_harness_backend_adapter import (
+            _build_unified_session_metadata,
+        )
+
+        adapter = _artifact_adapter(tmp_path, cwd="/repo")
+        session_dir = tmp_path / "unified" / SESSION_ID
+        adapter._pending_shell_effects.append(
+            _pending_effect("e-1", GH_COMMAND, stdout=GH_STDOUT)
+        )
+        await adapter._drain_pending_shell_effects()
+        assert not (session_dir / "meta.json").exists()
+
+        adapter._session.ephemeral = False
+        metadata = _build_unified_session_metadata(
+            HarnessPublicSession(
+                id=SESSION_ID,
+                status=HarnessIdleSessionStatus(),
+                created_at=1_760_000_000_000,
+                updated_at=1_760_000_100_000,
+                title="Session title",
+            ),
+            "/repo",
+            previous=adapter._metadata,
+        )
+        async with adapter._metadata_lock:
+            await adapter._store_metadata_locked(metadata)
+
+        on_disk = json.loads((session_dir / "meta.json").read_text(encoding="utf-8"))
+        assert [a["external_key"] for a in on_disk["artifacts"]] == [
+            "github.com/mistralai/vibe/pull/123"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_drain_that_records_watches_the_session_pull_requests(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        adapter = _artifact_adapter(tmp_path)
+        watches: list[None] = []
+        monkeypatch.setattr(
+            adapter, "watch_pull_requests", lambda: watches.append(None)
+        )
+        adapter._pending_shell_effects.append(_pending_effect("e-1", "ls -la"))
+        await adapter._drain_pending_shell_effects()
+        assert watches == []
+
+        adapter._pending_shell_effects.append(
+            _pending_effect("e-2", GH_COMMAND, stdout=GH_STDOUT)
+        )
+        await adapter._drain_pending_shell_effects()
+
+        assert watches == [None]
+
+    @pytest.mark.asyncio
+    async def test_an_announcement_failure_does_not_stop_the_next_one(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        adapter = _artifact_adapter(tmp_path)
+        announced: list[str] = []
+        watches: list[None] = []
+
+        async def flaky_announce(artifact: SessionArtifact) -> None:
+            announced.append(artifact.external_key)
+            if len(announced) == 1:
+                raise RuntimeError("client gone")
+
+        monkeypatch.setattr(adapter, "_emit_artifact_created", flaky_announce)
+        monkeypatch.setattr(
+            adapter, "watch_pull_requests", lambda: watches.append(None)
+        )
+        adapter._pending_shell_effects.append(
+            _pending_effect(
+                "e-1",
+                "for b in a b; do gh pr create --head $b; done",
+                stdout="https://github.com/mistralai/vibe/pull/1\n"
+                "https://github.com/mistralai/vibe/pull/2\n",
+            )
+        )
+
+        await adapter._drain_pending_shell_effects()
+
+        assert announced == [
+            "github.com/mistralai/vibe/pull/1",
+            "github.com/mistralai/vibe/pull/2",
+        ]
+        assert len(adapter._artifact_service.list_artifacts()) == 2
+        assert watches == [None]
+
+    @pytest.mark.asyncio
+    async def test_the_effect_exit_code_reaches_detection(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        adapter = _artifact_adapter(tmp_path, cwd="/repo")
+        inspected = AsyncMock(return_value=[])
+        monkeypatch.setattr(adapter._artifact_service, "on_shell_effect", inspected)
+        adapter._collect_pending_shell_effects(
+            _state_with_entries(
+                _shell_effect_entry(
+                    "e-1",
+                    "gh pr checkout 42",
+                    output={"structured_content": {"stdout": "", "returncode": 1}},
+                )
+            )
+        )
+
+        await adapter._drain_pending_shell_effects()
+
+        inspected.assert_awaited_once()
+        assert inspected.await_args is not None
+        assert inspected.await_args.kwargs["returncode"] == 1
+        assert inspected.await_args.kwargs["cwd"] == "/repo"
+
+    @pytest.mark.asyncio
+    async def test_a_child_effect_attaches_the_pr_to_the_root(
+        self, tmp_path: Path
+    ) -> None:
+        services = FakeSessionBackendServices()
+        adapter = _artifact_adapter(tmp_path, services=services)
+        adapter._collect_shell_effects(
+            "child-1", [_shell_effect_entry("e-1", GH_COMMAND, stdout=GH_STDOUT)]
+        )
+
+        await adapter._drain_pending_shell_effects()
+
+        assert [a.session_id for a in adapter._artifact_service.list_artifacts()] == [
+            SESSION_ID
+        ]
+        [(method, params)] = services.notifications
+        assert method == "artifacts/created"
+        assert isinstance(params, ArtifactCreatedParams)
+        assert params.session_id == SESSION_ID
+
+    @pytest.mark.asyncio
     async def test_flag_off_drops_the_queue(self, tmp_path: Path) -> None:
         services = FakeSessionBackendServices()
         adapter = _artifact_adapter(tmp_path, pr_monitoring=False, services=services)
@@ -1792,7 +1989,10 @@ class TestSeedArtifactEffects:
             {"type": "message", "id": "m-1"},
         )
         adapter._seed_artifact_effects(history)
-        assert adapter._processed_effect_ids == {"e-1", "e-2"}
+        assert adapter._processed_effect_ids == {
+            (SESSION_ID, "e-1"),
+            (SESSION_ID, "e-2"),
+        }
         adapter._collect_pending_shell_effects(history)
         assert adapter._pending_shell_effects == []
 
@@ -1813,6 +2013,249 @@ class TestSeedArtifactEffects:
             )
         )
         assert [e.effect_id for e in adapter._pending_shell_effects] == ["e-2"]
+
+    @pytest.mark.asyncio
+    async def test_a_seeded_child_history_is_not_recollected(
+        self, tmp_path: Path
+    ) -> None:
+        adapter = _artifact_adapter(tmp_path)
+        entry = _shell_effect_entry("e-1", GH_COMMAND, stdout=GH_STDOUT)
+
+        adapter._seed_shell_effects("child-1", [entry])
+        adapter._collect_shell_effects("child-1", [entry])
+        assert adapter._pending_shell_effects == []
+
+        adapter._collect_pending_shell_effects(_state_with_entries(entry))
+        assert [e.effect_id for e in adapter._pending_shell_effects] == ["e-1"]
+
+
+class TestSubagentShellEffects:
+    """Direct path: a subagent's shell effects are detected on the root session."""
+
+    CHILD_ID = "child-1"
+
+    @classmethod
+    def _projected_shell_effect(cls) -> dict[str, Any]:
+        """``_shell_effect_entry`` with the fields a projected window requires."""
+        entry = _shell_effect_entry("e-1", GH_COMMAND, stdout=GH_STDOUT)
+        display = {
+            "summary": "bash",
+            "message": "bash",
+            "statusText": "Running bash",
+            "verb": "Running",
+            "settledVerb": "Ran",
+            "settledMessage": "bash",
+        }
+        entry |= {
+            "sessionId": cls.CHILD_ID,
+            "turnId": "child-turn-1",
+            "title": "bash",
+            "createdAt": 1,
+            "updatedAt": 2,
+            "generationStatus": "completed",
+            "relatedEntryId": None,
+        }
+        entry["detail"]["display"] = display
+        entry["state"] |= {
+            "outputText": GH_STDOUT,
+            "display": {"success": True, "message": "done"},
+        }
+        return entry
+
+    @classmethod
+    def _child_state(cls, *entries: dict[str, Any]) -> dict[str, Any]:
+        from mistralai_vibe_local_harness.session_protocol import (
+            IdleSessionStatus as HarnessIdleSessionStatus,
+            PublicSession as HarnessPublicSession,
+            PublicSessionState as HarnessPublicSessionState,
+            TurnQueue as HarnessTurnQueue,
+        )
+
+        state = HarnessPublicSessionState(
+            session=HarnessPublicSession(
+                id=cls.CHILD_ID,
+                root_session_id=SESSION_ID,
+                parent_session_id=SESSION_ID,
+                status=HarnessIdleSessionStatus(),
+                created_at=1,
+                updated_at=1,
+            ),
+            turn_queue=HarnessTurnQueue(items=[], paused=False, max_items=32),
+        ).model_dump(mode="json", by_alias=True)
+        state["history"]["entries"] = list(entries)
+        return state
+
+    @classmethod
+    async def _register_then_update(
+        cls,
+        adapter: Any,
+        registered: list[dict[str, Any]],
+        updated: list[dict[str, Any]],
+    ) -> None:
+        root_state = PublicSessionState(
+            event_id=0,
+            session=PublicSession(
+                id=SESSION_ID, status=IdleSessionStatus(), created_at=1, updated_at=1
+            ),
+        )
+        _events, root_state, _watermark = adapter._register_child_event(
+            {
+                "type": "child_session_registered",
+                "sessionId": cls.CHILD_ID,
+                "eventId": 1,
+                "snapshot": {
+                    "state": cls._child_state(*registered),
+                    "historyLimit": 20,
+                    "watermark": 0,
+                },
+            },
+            root_state,
+        )
+        await adapter._translate_child_event(
+            {
+                "type": "child_session_event",
+                "sessionId": cls.CHILD_ID,
+                "eventId": 2,
+                "event": {
+                    "type": "session_state_updated",
+                    "sessionId": cls.CHILD_ID,
+                    "eventId": 1,
+                    "state": cls._child_state(*updated),
+                },
+            },
+            20,
+            root_state,
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_pr_a_subagent_creates_is_the_roots(self, tmp_path: Path) -> None:
+        """*Prepare*: A root adapter on the direct path, with a subagent
+            registered with an empty history.
+        *Do*: Apply a subagent update whose history holds a ``gh pr create``.
+        *Assert*: The root records the PR and announces it on its own session.
+        """
+        # Prepare
+        pytest.importorskip("mistralai_vibe_local_harness.vibe")
+        services = FakeSessionBackendServices()
+        adapter = _artifact_adapter(tmp_path, services=services)
+
+        # Do
+        await self._register_then_update(
+            adapter, registered=[], updated=[self._projected_shell_effect()]
+        )
+
+        # Assert
+        assert [a.external_url for a in adapter._artifact_service.list_artifacts()] == [
+            GH_STDOUT.strip()
+        ]
+        assert [method for method, _ in services.notifications] == ["artifacts/created"]
+        created = services.notifications[0][1]
+        assert isinstance(created, ArtifactCreatedParams)
+        assert created.session_id == SESSION_ID
+
+    @pytest.mark.asyncio
+    async def test_a_pr_a_subagent_creates_follows_the_roots_events_on_the_stream(
+        self, tmp_path: Path
+    ) -> None:
+        """*Prepare*: A root adapter on the direct path whose event stream
+            runs, with the server routing this session's announcements to it,
+            and a subagent registered with an empty history.
+        *Do*: Apply a subagent update whose history holds a ``gh pr create``.
+        *Assert*: The PR is numbered after the root events the update makes,
+            in the stream's send order: the update's events, then the Host's
+            queue.
+        """
+        # Prepare
+        pytest.importorskip("mistralai_vibe_local_harness.vibe")
+        services = FakeSessionBackendServices()
+        adapter = _artifact_adapter(tmp_path, services=services)
+        recorded = services.notify
+
+        async def notify(method: str, params: Any) -> None:
+            if not adapter.announce(method, params):
+                await recorded(method, params)
+
+        services.notify = notify  # type: ignore[method-assign]
+        root_state = PublicSessionState(
+            event_id=0,
+            session=PublicSession(
+                id=SESSION_ID, status=IdleSessionStatus(), created_at=1, updated_at=1
+            ),
+        )
+        _events, root_state, _watermark = adapter._register_child_event(
+            {
+                "type": "child_session_registered",
+                "sessionId": self.CHILD_ID,
+                "eventId": 1,
+                "snapshot": {
+                    "state": self._child_state(),
+                    "historyLimit": 20,
+                    "watermark": 0,
+                },
+            },
+            root_state,
+        )
+        adapter._events_subscribed = True
+        adapter._translated_state = root_state
+        adapter._event_id = root_state.event_id
+
+        updated = self._child_state(self._projected_shell_effect())
+        # A change the root's summary of the subagent shows: a root event.
+        updated["session"]["updatedAt"] = 2
+
+        # Do
+        translated, _root_state, _watermark = await adapter._translate_child_event(
+            {
+                "type": "child_session_event",
+                "sessionId": self.CHILD_ID,
+                "eventId": 2,
+                "event": {
+                    "type": "session_state_updated",
+                    "sessionId": self.CHILD_ID,
+                    "eventId": 1,
+                    "state": updated,
+                },
+            },
+            20,
+            root_state,
+        )
+
+        # Assert
+        queued = []
+        while not adapter._host_shell.queue.empty():
+            queued.append(adapter._host_shell.queue.get_nowait())
+        sent = [event for event in [*translated, *queued] if not event.child_session]
+        assert [event.method for event in sent] == [
+            "session/childSessionUpdated",
+            "artifacts/created",
+        ]
+        ids = [cast(Any, event.params).event_id for event in sent]
+        assert ids == sorted(ids)
+        assert len(set(ids)) == len(ids)
+        assert services.notifications == []
+
+    @pytest.mark.asyncio
+    async def test_a_reopened_subagents_history_is_not_rescanned(
+        self, tmp_path: Path
+    ) -> None:
+        """*Prepare*: A root adapter on the direct path, and a subagent
+            registered again (reopened) with a ``gh pr create`` already in its
+            history.
+        *Do*: Apply a subagent update that still holds that entry.
+        *Assert*: Nothing is detected: the entry was handled when it ran.
+        """
+        # Prepare
+        pytest.importorskip("mistralai_vibe_local_harness.vibe")
+        services = FakeSessionBackendServices()
+        adapter = _artifact_adapter(tmp_path, services=services)
+        entry = self._projected_shell_effect()
+
+        # Do
+        await self._register_then_update(adapter, registered=[entry], updated=[entry])
+
+        # Assert
+        assert adapter._artifact_service.list_artifacts() == []
+        assert services.notifications == []
 
 
 class TestBuildUnifiedSessionMetadata:
@@ -2129,7 +2572,10 @@ class TestAdapterDispatchArtifacts:
 
 
 def _artifact_host(
-    tmp_path: Path, *, pr_monitoring: bool | Callable[[], bool] = False
+    tmp_path: Path,
+    *,
+    pr_monitoring: bool | Callable[[], bool] = False,
+    auto_fix: bool = False,
 ) -> Any:
     """A real host adapter over an inert harness, rooted at ``tmp_path``.
 
@@ -2149,7 +2595,10 @@ def _artifact_host(
         return UnifiedReadContext(
             storage_root=str(tmp_path),
             config_orchestrator=FakeConfigOrchestrator(
-                build_test_vibe_config(enable_pr_monitoring=enabled)
+                build_test_vibe_config(
+                    enable_pr_monitoring=enabled,
+                    experimental_enable_pr_auto_fix=auto_fix,
+                )
             ),
             harness_files=HarnessFilesManager(
                 sources=(), trust_store=TrustedFoldersManager()
@@ -2159,14 +2608,23 @@ def _artifact_host(
             build_agents=cast(Any, None),
         )
 
-    return UnifiedHarnessBackendHostAdapter(
+    host = UnifiedHarnessBackendHostAdapter(
         cast(Any, Mock()),
         cast(Any, None),
         build_read_context=build_read_context,
         session_hosts=NO_SESSION_HOSTS,
         session_leases=SharedSessionLeases(),
         listed_rows=ListedRows(),
+        launch_context_getter=lambda: DESKTOP_LAUNCH,
     )
+
+    # The stored session's cwd comes from its runtime host, which the inert
+    # harness does not have: its context is the host's.
+    async def stored_session_context(session_id: str) -> UnifiedReadContext:
+        return await build_read_context(None)
+
+    host._stored_session_context = stored_session_context
+    return host
 
 
 class TestHostArtifactsColdPath:
@@ -2347,6 +2805,411 @@ class TestHostArtifactsColdPath:
         await _close_cache()
 
         assert github.reads == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("enabled", [True, False])
+    async def test_set_auto_merge_answers_with_githubs_state(
+        self,
+        tmp_path: Path,
+        github: _GitHub,
+        monkeypatch: pytest.MonkeyPatch,
+        enabled: bool,
+    ) -> None:
+        artifact = _stored_github_artifact(tmp_path)
+        calls: list[tuple[str, int, bool]] = []
+
+        def set_auto_merge(gh_path, host, ref, *, enabled):
+            calls.append((host, ref.number, enabled))
+            github.snapshot = _snapshot(is_auto_merge_enabled=enabled)
+
+        _patch_set_auto_merge(monkeypatch, set_auto_merge)
+        host = _artifact_host(tmp_path, pr_monitoring=True, auto_fix=True)
+
+        try:
+            response = await host.run_artifact_action(
+                ArtifactsRunActionParams(
+                    session_id=SESSION_ID,
+                    artifact_id=artifact.id,
+                    action=SetAutoMergeArtifactAction(enabled=enabled),
+                )
+            )
+        finally:
+            await _close_cache()
+
+        assert calls == [("github.com", 123, enabled)]
+        assert response.artifact.details is not None
+        assert response.artifact.details.is_auto_merge_enabled is enabled
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("is_auto_merge_enabled", [False, True, None])
+    async def test_the_listing_says_whether_auto_merge_is_on_where_it_applies(
+        self, tmp_path: Path, github: _GitHub, is_auto_merge_enabled: bool | None
+    ) -> None:
+        from vibe.app_server._pull_request_cache import pull_request_cache
+
+        artifact = _stored_github_artifact(tmp_path)
+        github.snapshot = _snapshot(is_auto_merge_enabled=is_auto_merge_enabled)
+        host = _artifact_host(tmp_path, pr_monitoring=True)
+        try:
+            assert artifact.details is not None
+            await pull_request_cache().read_now(artifact.external_key, artifact.details)
+            listed = await host.list_artifacts(
+                ArtifactsListParams(session_id=SESSION_ID)
+            )
+        finally:
+            await _close_cache()
+
+        wire = listed.model_dump(mode="json", by_alias=True, exclude_none=True)
+        assert "viewer" not in wire
+        assert wire["artifacts"][0]["details"].get("isAutoMergeEnabled") is (
+            is_auto_merge_enabled
+        )
+
+    @pytest.mark.asyncio
+    async def test_set_auto_merge_answers_with_the_read_back_not_the_request(
+        self, tmp_path: Path, github: _GitHub, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        artifact = _stored_github_artifact(tmp_path)
+        github.snapshot = _snapshot(is_auto_merge_enabled=False)
+        _patch_set_auto_merge(monkeypatch, lambda gh_path, host, ref, *, enabled: None)
+        host = _artifact_host(tmp_path, pr_monitoring=True, auto_fix=True)
+
+        try:
+            response = await host.run_artifact_action(
+                ArtifactsRunActionParams(
+                    session_id=SESSION_ID,
+                    artifact_id=artifact.id,
+                    action=SetAutoMergeArtifactAction(enabled=True),
+                )
+            )
+        finally:
+            await _close_cache()
+
+        assert response.artifact.details is not None
+        assert response.artifact.details.is_auto_merge_enabled is False
+
+    @pytest.mark.asyncio
+    async def test_set_auto_merge_answers_with_the_change_when_the_read_back_fails(
+        self, tmp_path: Path, github: _GitHub, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vibe.app_server._pull_request_cache import pull_request_cache
+
+        artifact = _stored_github_artifact(tmp_path)
+        github.snapshot = None
+        _patch_set_auto_merge(monkeypatch, lambda gh_path, host, ref, *, enabled: None)
+        host = _artifact_host(tmp_path, pr_monitoring=True, auto_fix=True)
+
+        try:
+            response = await host.run_artifact_action(
+                ArtifactsRunActionParams(
+                    session_id=SESSION_ID,
+                    artifact_id=artifact.id,
+                    action=SetAutoMergeArtifactAction(enabled=True),
+                )
+            )
+            due = pull_request_cache()._due.get(artifact.external_key)
+        finally:
+            await _close_cache()
+
+        assert github.reads == 1
+        assert response.artifact.details is not None
+        assert response.artifact.details.is_auto_merge_enabled is True
+        assert due == "full"
+
+    @pytest.mark.asyncio
+    async def test_set_auto_merge_waits_for_the_previous_change_of_the_same_pr(
+        self, tmp_path: Path, github: _GitHub, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import threading
+
+        artifact = _stored_github_artifact(tmp_path)
+        first_write_started = threading.Event()
+        release_first_write = threading.Event()
+        writes: list[bool] = []
+
+        def set_auto_merge(gh_path, host, ref, *, enabled):
+            writes.append(enabled)
+            if enabled:
+                first_write_started.set()
+                release_first_write.wait(timeout=5)
+            github.snapshot = _snapshot(is_auto_merge_enabled=enabled)
+
+        _patch_set_auto_merge(monkeypatch, set_auto_merge)
+        host = _artifact_host(tmp_path, pr_monitoring=True, auto_fix=True)
+
+        def change(enabled: bool) -> Any:
+            return host.run_artifact_action(
+                ArtifactsRunActionParams(
+                    session_id=SESSION_ID,
+                    artifact_id=artifact.id,
+                    action=SetAutoMergeArtifactAction(enabled=enabled),
+                )
+            )
+
+        try:
+            turn_on = asyncio.create_task(change(True))
+            await asyncio.to_thread(first_write_started.wait, 5)
+            turn_off = asyncio.create_task(change(False))
+            await asyncio.sleep(0.1)
+            assert writes == [True]
+            release_first_write.set()
+            on, off = await asyncio.gather(turn_on, turn_off)
+        finally:
+            release_first_write.set()
+            await _close_cache()
+
+        assert writes == [True, False]
+        assert on.artifact.details is not None
+        assert on.artifact.details.is_auto_merge_enabled is True
+        assert off.artifact.details is not None
+        assert off.artifact.details.is_auto_merge_enabled is False
+
+    @pytest.mark.asyncio
+    async def test_a_later_change_waits_for_the_earlier_read_back(
+        self, tmp_path: Path, github: _GitHub, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import threading
+
+        from vibe.app_server import _pull_request_cache as cache_module
+
+        artifact = _stored_github_artifact(tmp_path)
+        read_back_started = threading.Event()
+        release_read_back = threading.Event()
+        hold_next_read = threading.Event()
+        writes: list[bool] = []
+
+        def set_auto_merge(gh_path, host, ref, *, enabled):
+            writes.append(enabled)
+            github.snapshot = _snapshot(is_auto_merge_enabled=enabled)
+            if enabled:
+                hold_next_read.set()
+
+        def full(*args, **kwargs):
+            if hold_next_read.is_set():
+                hold_next_read.clear()
+                read_back_started.set()
+                release_read_back.wait(timeout=5)
+            return github.full(*args, **kwargs)
+
+        _patch_set_auto_merge(monkeypatch, set_auto_merge)
+        monkeypatch.setattr(cache_module, "read_github_pull_requests", full)
+        host = _artifact_host(tmp_path, pr_monitoring=True, auto_fix=True)
+
+        def change(enabled: bool) -> Any:
+            return host.run_artifact_action(
+                ArtifactsRunActionParams(
+                    session_id=SESSION_ID,
+                    artifact_id=artifact.id,
+                    action=SetAutoMergeArtifactAction(enabled=enabled),
+                )
+            )
+
+        try:
+            turn_on = asyncio.create_task(change(True))
+            await asyncio.to_thread(read_back_started.wait, 5)
+            turn_off = asyncio.create_task(change(False))
+            await asyncio.sleep(0.2)
+            assert writes == [True]
+            release_read_back.set()
+            on, off = await asyncio.gather(turn_on, turn_off)
+        finally:
+            release_read_back.set()
+            await _close_cache()
+
+        assert writes == [True, False]
+        assert on.artifact.details is not None
+        assert on.artifact.details.is_auto_merge_enabled is True
+        assert off.artifact.details is not None
+        assert off.artifact.details.is_auto_merge_enabled is False
+
+    @pytest.mark.asyncio
+    async def test_set_auto_merge_waits_out_a_rate_limit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vibe.core.git.forge_sync import RateLimitedSyncError
+
+        artifact = _stored_github_artifact(tmp_path)
+        writes: list[bool] = []
+
+        def rate_limited(gh_path, host, ref, *, enabled):
+            writes.append(enabled)
+            raise RateLimitedSyncError("rate limited", reset_at=time.time() + 600)
+
+        _patch_set_auto_merge(monkeypatch, rate_limited)
+        host = _artifact_host(tmp_path, pr_monitoring=True, auto_fix=True)
+        params = ArtifactsRunActionParams(
+            session_id=SESSION_ID,
+            artifact_id=artifact.id,
+            action=SetAutoMergeArtifactAction(enabled=True),
+        )
+
+        try:
+            for _ in range(2):
+                with pytest.raises(RequestFailure) as raised:
+                    await host.run_artifact_action(params)
+                assert raised.value.code == ProtocolErrorCode.INTERNAL_ERROR
+        finally:
+            await _close_cache()
+
+        assert writes == [True]
+
+    @pytest.mark.asyncio
+    async def test_a_click_queued_behind_a_rate_limited_write_does_not_write(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import threading
+
+        from vibe.core.git.forge_sync import RateLimitedSyncError
+
+        artifact = _stored_github_artifact(tmp_path)
+        first_write_started = threading.Event()
+        release_first_write = threading.Event()
+        writes: list[bool] = []
+
+        def rate_limited(gh_path, host, ref, *, enabled):
+            writes.append(enabled)
+            first_write_started.set()
+            release_first_write.wait(timeout=5)
+            raise RateLimitedSyncError("rate limited", reset_at=time.time() + 600)
+
+        _patch_set_auto_merge(monkeypatch, rate_limited)
+        host = _artifact_host(tmp_path, pr_monitoring=True, auto_fix=True)
+
+        def change(enabled: bool) -> Any:
+            return host.run_artifact_action(
+                ArtifactsRunActionParams(
+                    session_id=SESSION_ID,
+                    artifact_id=artifact.id,
+                    action=SetAutoMergeArtifactAction(enabled=enabled),
+                )
+            )
+
+        try:
+            turn_on = asyncio.create_task(change(True))
+            await asyncio.to_thread(first_write_started.wait, 5)
+            turn_off = asyncio.create_task(change(False))
+            await asyncio.sleep(0.1)
+            release_first_write.set()
+            results = await asyncio.gather(turn_on, turn_off, return_exceptions=True)
+        finally:
+            release_first_write.set()
+            await _close_cache()
+
+        assert writes == [True]
+        assert all(isinstance(result, RequestFailure) for result in results)
+
+    @pytest.mark.asyncio
+    async def test_set_auto_merge_passes_githubs_refusal_on(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vibe.core.git.forge_sync import GitHubRefusedError
+
+        artifact = _stored_github_artifact(tmp_path)
+
+        def refuse(gh_path, host, ref, *, enabled):
+            raise GitHubRefusedError("Pull request is in clean status")
+
+        _patch_set_auto_merge(monkeypatch, refuse)
+        host = _artifact_host(tmp_path, pr_monitoring=True, auto_fix=True)
+
+        try:
+            with pytest.raises(RequestFailure, match="clean status") as raised:
+                await host.run_artifact_action(
+                    ArtifactsRunActionParams(
+                        session_id=SESSION_ID,
+                        artifact_id=artifact.id,
+                        action=SetAutoMergeArtifactAction(enabled=True),
+                    )
+                )
+        finally:
+            await _close_cache()
+        assert raised.value.code == ProtocolErrorCode.INVALID_REQUEST
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("pr_monitoring", "auto_fix", "artifact_id", "code"),
+        [
+            (False, True, "01929a3b-7c4d-7e5f-8a9b-0c1d2e3f4a5c", "invalid_request"),
+            (True, False, "01929a3b-7c4d-7e5f-8a9b-0c1d2e3f4a5c", "invalid_request"),
+            (True, True, "no-such-artifact", "not_found"),
+        ],
+    )
+    async def test_set_auto_merge_refuses_without_a_github_read(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        pr_monitoring: bool,
+        auto_fix: bool,
+        artifact_id: str,
+        code: str,
+    ) -> None:
+        _stored_github_artifact(tmp_path)
+        _patch_set_auto_merge(
+            monkeypatch, Mock(side_effect=AssertionError("GitHub must not be called"))
+        )
+        host = _artifact_host(tmp_path, pr_monitoring=pr_monitoring, auto_fix=auto_fix)
+
+        with pytest.raises(SessionBackendError) as raised:
+            await host.run_artifact_action(
+                ArtifactsRunActionParams(
+                    session_id=SESSION_ID,
+                    artifact_id=artifact_id,
+                    action=SetAutoMergeArtifactAction(enabled=True),
+                )
+            )
+        assert raised.value.code == code
+
+    @pytest.mark.asyncio
+    async def test_set_auto_merge_follows_an_attached_sessions_own_config(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The host's config allows PR monitoring; the attached session's
+        # project config turns it off.
+        _patch_set_auto_merge(
+            monkeypatch, Mock(side_effect=AssertionError("GitHub must not be called"))
+        )
+        adapter = _artifact_adapter(tmp_path, pr_monitoring=False, auto_fix=True)
+        adapter._artifact_service._session_dir.mkdir(parents=True, exist_ok=True)
+        artifact = _seed_service_with_artifact(adapter._artifact_service)
+        host = _artifact_host(tmp_path, pr_monitoring=True, auto_fix=True)
+        host._adapters[SESSION_ID] = adapter
+
+        with pytest.raises(SessionBackendError) as raised:
+            await host.run_artifact_action(
+                ArtifactsRunActionParams(
+                    session_id=SESSION_ID,
+                    artifact_id=artifact.id,
+                    action=SetAutoMergeArtifactAction(enabled=False),
+                )
+            )
+        assert raised.value.code == "invalid_request"
+
+    @pytest.mark.asyncio
+    async def test_set_auto_merge_refuses_a_merged_pull_request(
+        self, tmp_path: Path, github: _GitHub, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vibe.app_server._pull_request_cache import pull_request_cache
+
+        artifact = _stored_github_artifact(tmp_path)
+        github.snapshot = _snapshot(state="merged")
+        _patch_set_auto_merge(
+            monkeypatch, Mock(side_effect=AssertionError("GitHub must not be called"))
+        )
+        host = _artifact_host(tmp_path, pr_monitoring=True, auto_fix=True)
+        try:
+            assert artifact.details is not None
+            await pull_request_cache().read_now(artifact.external_key, artifact.details)
+            with pytest.raises(RequestFailure) as raised:
+                await host.run_artifact_action(
+                    ArtifactsRunActionParams(
+                        session_id=SESSION_ID,
+                        artifact_id=artifact.id,
+                        action=SetAutoMergeArtifactAction(enabled=True),
+                    )
+                )
+        finally:
+            await _close_cache()
+        assert raised.value.code == ProtocolErrorCode.INVALID_REQUEST
 
     @pytest.mark.asyncio
     async def test_turning_monitoring_off_drops_every_listed_session_watch(
@@ -2764,1216 +3627,11 @@ class TestAdapterTelemetry:
         )
 
 
-# ---------------------------------------------------------------------------
-# Phase 2: discovery of pre-existing PRs/MRs at session load.
-# ---------------------------------------------------------------------------
-
-
-def _discovered_github(
-    number: int = 123, *, title: str = "Fix login", draft: bool = False
-) -> DiscoveredPullRequest:
-    return DiscoveredPullRequest(
-        provider="github",
-        number=number,
-        title=title,
-        url=f"https://github.com/mistralai/vibe/pull/{number}",
-        source_branch=f"branch-{number}",
-        target_branch="main",
-        state="draft" if draft else "open",
-        author="pierre",
-        repo_host="github.com",
-        repo_owner="mistralai",
-        repo_name="vibe",
-    )
-
-
-def _discovered_gitlab(
-    iid: int = 7, *, title: str = "Add feature"
-) -> DiscoveredPullRequest:
-    return DiscoveredPullRequest(
-        provider="gitlab",
-        number=iid,
-        title=title,
-        url=f"https://gitlab.com/team/project/-/merge_requests/{iid}",
-        source_branch=f"feature-{iid}",
-        target_branch="main",
-        state="open",
-        author="pierre",
-        repo_host="gitlab.com",
-        repo_owner="team/project",
-        repo_name="project",
-    )
-
-
-def _patch_repo_id(monkeypatch: pytest.MonkeyPatch, repo_id: int | None) -> None:
-    """Replace the glab api repo_id resolver inside the artifact service."""
-    monkeypatch.setattr(
-        "vibe.app_server._session_artifacts.resolve_gitlab_repo_id",
-        AsyncMock(return_value=repo_id),
-    )
-
-
-def _patch_discovery(monkeypatch: pytest.MonkeyPatch, result: object):
-    """Replace the forge discovery call inside the artifact service module.
-
-    The GitLab repo_id resolver is neutralized too (no glab api subprocess in
-    tests); tests that exercise repo_id resolution override it afterwards
-    with ``_patch_repo_id``.
-    """
-    _patch_repo_id(monkeypatch, None)
-    if isinstance(result, BaseException):
-        monkeypatch.setattr(
-            "vibe.app_server._session_artifacts.discover_pull_requests",
-            MagicMock(side_effect=result),
-        )
-    else:
-        monkeypatch.setattr(
-            "vibe.app_server._session_artifacts.discover_pull_requests",
-            MagicMock(return_value=result),
-        )
-
-
-class TestDiscoverAndCreate:
-    """``SessionArtifactService.discover_and_create`` (Phase 2)."""
-
-    @pytest.mark.asyncio
-    async def test_creates_artifacts_from_discovery(
-        self, service: SessionArtifactService, monkeypatch: pytest.MonkeyPatch
-    ):
-        _patch_discovery(
-            monkeypatch, [_discovered_github(123), _discovered_github(124, draft=True)]
-        )
-
-        created = await service.discover_and_create(Path("/repo"))
-
-        assert len(created) == 2
-        first, second = created
-        assert isinstance(first, GitHubPullRequestArtifact)
-        assert first.external_key == "github.com/mistralai/vibe/pull/123"
-        assert first.external_url == "https://github.com/mistralai/vibe/pull/123"
-        assert first.display_title == "Fix login"
-        assert first.details is not None
-        assert first.details.repo_host == "github.com"
-        assert first.details.repo_owner == "mistralai"
-        assert first.details.repo_name == "vibe"
-        assert first.details.pull_request_number == 123
-        assert first.details.state == "open"
-        assert first.details.source_branch == "branch-123"
-        assert first.details.target_branch == "main"
-        assert first.details.author == "pierre"
-        assert second.details is not None
-        assert second.details.state == "draft"
-        assert len(service.list_artifacts()) == 2
-
-    @pytest.mark.asyncio
-    async def test_gitlab_discovered_mr(
-        self, service: SessionArtifactService, monkeypatch: pytest.MonkeyPatch
-    ):
-        _patch_discovery(monkeypatch, [_discovered_gitlab(7)])
-
-        (created,) = await service.discover_and_create(Path("/repo"))
-
-        assert isinstance(created, GitLabMergeRequestArtifact)
-        assert created.provider == "gitlab"
-        # The repo_id resolver returned None — the external key falls back to
-        # the project path, exactly like Phase 1 without glab.
-        assert created.external_key == "gitlab.com/team/project/-/merge_requests/7"
-        assert created.details is not None
-        assert created.details.project_path == "team/project"
-        assert created.details.merge_request_iid == 7
-        assert created.details.repo_id is None
-
-    @pytest.mark.asyncio
-    async def test_gitlab_repo_id_resolved_for_key_parity(
-        self, service: SessionArtifactService, monkeypatch: pytest.MonkeyPatch
-    ):
-        """When glab api resolves the numeric repo_id, the discovered MR uses
-        the same external key as a Phase 1-detected one — the keys must match
-        for cross-phase dedup.
-        """
-        _patch_discovery(monkeypatch, [_discovered_gitlab(7)])
-        _patch_repo_id(monkeypatch, 42)
-
-        (created,) = await service.discover_and_create(Path("/repo"))
-
-        assert isinstance(created, GitLabMergeRequestArtifact)
-        assert created.external_key == "gitlab.com/42/merge_requests/7"
-        assert created.details is not None
-        assert created.details.repo_id == 42
-
-    @pytest.mark.asyncio
-    async def test_cross_phase_dedup_when_creation_races_discovery(
-        self, session_dir: Path, monkeypatch: pytest.MonkeyPatch
-    ):
-        """Phase 1 records the MR while discovery is in flight; discovery
-        resolves the same repo_id → same key → no duplicate artifact.
-        """
-        service = SessionArtifactService(session_id=SESSION_ID, session_dir=session_dir)
-        phase1 = _gitlab_artifact(repo_id=42)
-
-        def racing_discovery(
-            _path: Path, **_kwargs: Any
-        ) -> list[DiscoveredPullRequest]:
-            service._artifacts[phase1.external_key] = phase1
-            return [_discovered_gitlab(7)]
-
-        monkeypatch.setattr(
-            "vibe.app_server._session_artifacts.discover_pull_requests",
-            racing_discovery,
-        )
-        _patch_repo_id(monkeypatch, 42)
-
-        created = await service.discover_and_create(Path("/repo"))
-
-        assert created == []
-        assert [a.external_key for a in service.list_artifacts()] == [
-            "gitlab.com/42/merge_requests/7"
-        ]
-
-    @pytest.mark.asyncio
-    async def test_cross_phase_dedup_by_url_when_repo_id_differs(
-        self, session_dir: Path, monkeypatch: pytest.MonkeyPatch
-    ):
-        """Phase 1 could not resolve a repo_id (path-based key) while
-        discovery did (id-based key): the keys differ, so the secondary
-        external_url dedup catches the duplicate.
-        """
-        service = SessionArtifactService(session_id=SESSION_ID, session_dir=session_dir)
-        phase1 = _gitlab_artifact(repo_id=None)
-
-        def racing_discovery(
-            _path: Path, **_kwargs: Any
-        ) -> list[DiscoveredPullRequest]:
-            service._artifacts[phase1.external_key] = phase1
-            return [_discovered_gitlab(7)]
-
-        monkeypatch.setattr(
-            "vibe.app_server._session_artifacts.discover_pull_requests",
-            racing_discovery,
-        )
-        _patch_repo_id(monkeypatch, 42)
-
-        created = await service.discover_and_create(Path("/repo"))
-
-        assert created == []
-        assert [a.external_key for a in service.list_artifacts()] == [
-            "gitlab.com/team/project/-/merge_requests/7"
-        ]
-
-    @pytest.mark.asyncio
-    async def test_phase1_skips_mr_already_discovered(
-        self, service: SessionArtifactService, monkeypatch: pytest.MonkeyPatch
-    ):
-        """The other direction of the race: discovery recorded the MR first
-        (path-based key), Phase 1 later detects the same MR with a resolved
-        repo_id — the external_url dedup keeps it to one artifact.
-        """
-        _patch_discovery(monkeypatch, [_discovered_gitlab(7)])
-        await service.discover_and_create(Path("/repo"))
-        assert [a.external_key for a in service.list_artifacts()] == [
-            "gitlab.com/team/project/-/merge_requests/7"
-        ]
-
-        _patch_repo_id(monkeypatch, 42)
-        artifact = await service.on_shell_effect(
-            GLAB_COMMAND, GLAB_STDOUT, "", "completed"
-        )
-
-        assert artifact == []
-        assert [a.external_key for a in service.list_artifacts()] == [
-            "gitlab.com/team/project/-/merge_requests/7"
-        ]
-
-    @pytest.mark.asyncio
-    async def test_persists_to_meta_json(
-        self, service: SessionArtifactService, session_dir: Path, monkeypatch
-    ):
-        _patch_discovery(monkeypatch, [_discovered_github(123)])
-
-        await service.discover_and_create(Path("/repo"))
-
-        metadata = SessionLoader.load_metadata(session_dir)
-        assert len(metadata.artifacts) == 1
-        restored = metadata.artifacts[0]
-        assert isinstance(restored, GitHubPullRequestArtifact)
-        assert restored.external_key == "github.com/mistralai/vibe/pull/123"
-        assert restored.display_title == "Fix login"
-
-    @pytest.mark.asyncio
-    async def test_skips_branches_the_session_already_has_a_pr_for(
-        self, session_dir: Path, monkeypatch: pytest.MonkeyPatch
-    ):
-        _write_metadata(
-            session_dir, artifacts=[_github_artifact(source_branch="branch-123")]
-        )
-        service = SessionArtifactService(session_id=SESSION_ID, session_dir=session_dir)
-        service.load(SessionLoader.load_metadata(session_dir))
-        discover = MagicMock(return_value=[])
-        monkeypatch.setattr(
-            "vibe.app_server._session_artifacts.discover_pull_requests", discover
-        )
-
-        await service.discover_and_create(Path("/repo"))
-
-        discover.assert_called_once_with(
-            Path("/repo"), skip_heads={("github.com", "mistralai/vibe", "branch-123")}
-        )
-
-    @pytest.mark.parametrize("state", ["merged", "closed"])
-    @pytest.mark.asyncio
-    async def test_finds_a_new_pr_on_a_branch_whose_pr_is_finished(
-        self, session_dir: Path, monkeypatch: pytest.MonkeyPatch, state: str
-    ):
-        """A branch whose PR was merged or closed can get a new one, e.g. after
-        a squash-merge the agent keeps working on the branch.
-        """
-        finished = _github_artifact(source_branch="branch-123")
-        assert finished.details is not None
-        finished = finished.model_copy(
-            update={"details": finished.details.model_copy(update={"state": state})}
-        )
-        _write_metadata(session_dir, artifacts=[finished])
-        service = SessionArtifactService(session_id=SESSION_ID, session_dir=session_dir)
-        service.load(SessionLoader.load_metadata(session_dir))
-        discover = MagicMock(return_value=[_discovered_github(456)])
-        _patch_discovery(monkeypatch, [])
-        monkeypatch.setattr(
-            "vibe.app_server._session_artifacts.discover_pull_requests", discover
-        )
-
-        created = await service.discover_and_create(Path("/repo"))
-
-        discover.assert_called_once_with(Path("/repo"), skip_heads=set())
-        assert [a.external_key for a in created] == [
-            "github.com/mistralai/vibe/pull/456"
-        ]
-        assert [a.external_key for a in service.list_artifacts()] == [
-            "github.com/mistralai/vibe/pull/123",
-            "github.com/mistralai/vibe/pull/456",
-        ]
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("state", "is_in_merge_queue", "skip_heads"),
-        [
-            ("merged", False, set()),
-            ("open", True, {("github.com", "mistralai/vibe", "branch-123")}),
-        ],
-    )
-    async def test_discovery_uses_cached_state_to_skip_open_prs(
-        self,
-        session_dir: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        state: str,
-        is_in_merge_queue: bool,
-        skip_heads: set[tuple[str, str, str]],
-    ):
-        """A cached merge allows rediscovery, while a queued PR is still open."""
-        from vibe.app_server import _pull_request_cache as cache_module
-
-        stored = _github_artifact(source_branch="branch-123")
-        _write_metadata(session_dir, artifacts=[stored])
-        service = SessionArtifactService(session_id=SESSION_ID, session_dir=session_dir)
-        service.load(SessionLoader.load_metadata(session_dir))
-        now = cache_module._now_iso()
-        cache_module._write_entry(
-            cache_module.pull_request_cache()._directory,
-            cache_module.CachedPullRequest(
-                external_key=stored.external_key,
-                snapshot=_snapshot(state=state, is_in_merge_queue=is_in_merge_queue),
-                read_at=now,
-                full_read_at=now,
-            ),
-        )
-        _patch_discovery(monkeypatch, [])
-        discover = MagicMock(return_value=[])
-        monkeypatch.setattr(
-            "vibe.app_server._session_artifacts.discover_pull_requests", discover
-        )
-
-        await service.discover_and_create(Path("/repo"))
-
-        discover.assert_called_once_with(Path("/repo"), skip_heads=skip_heads)
-
-    @pytest.mark.asyncio
-    async def test_adds_the_new_branch_pr_and_keeps_the_old_one(
-        self, session_dir: Path, monkeypatch: pytest.MonkeyPatch
-    ):
-        """A session moved to another branch keeps the PRs it had and gains
-        the new branch's PR.
-        """
-        _write_metadata(
-            session_dir, artifacts=[_github_artifact(source_branch="release/x")]
-        )
-        service = SessionArtifactService(session_id=SESSION_ID, session_dir=session_dir)
-        service.load(SessionLoader.load_metadata(session_dir))
-        _patch_discovery(monkeypatch, [_discovered_github(456)])
-
-        created = await service.discover_and_create(Path("/worktree"))
-
-        assert [a.external_key for a in created] == [
-            "github.com/mistralai/vibe/pull/456"
-        ]
-        assert [a.external_key for a in service.list_artifacts()] == [
-            "github.com/mistralai/vibe/pull/123",
-            "github.com/mistralai/vibe/pull/456",
-        ]
-
-    @pytest.mark.asyncio
-    async def test_dedupes_within_discovery_result(
-        self, service: SessionArtifactService, monkeypatch: pytest.MonkeyPatch
-    ):
-        """The same PR listed twice (or created by Phase 1 while discovery
-        was in flight) yields one artifact — dedup is on external_key.
-        """
-        _patch_discovery(
-            monkeypatch,
-            [_discovered_github(123), _discovered_github(123), _discovered_github(124)],
-        )
-
-        created = await service.discover_and_create(Path("/repo"))
-
-        assert [a.external_key for a in created] == [
-            "github.com/mistralai/vibe/pull/123",
-            "github.com/mistralai/vibe/pull/124",
-        ]
-        assert len(service.list_artifacts()) == 2
-
-    @pytest.mark.asyncio
-    async def test_forge_error_returns_empty(
-        self, service: SessionArtifactService, monkeypatch: pytest.MonkeyPatch
-    ):
-        """No CLI / no auth / no remote: discovery is skipped, never raised."""
-        _patch_discovery(monkeypatch, ForgeError("gh CLI not found"))
-
-        assert await service.discover_and_create(Path("/repo")) == []
-        assert service.list_artifacts() == []
-
-    @pytest.mark.asyncio
-    async def test_unexpected_error_returns_empty(
-        self, service: SessionArtifactService, monkeypatch: pytest.MonkeyPatch
-    ):
-        _patch_discovery(monkeypatch, RuntimeError("boom"))
-
-        assert await service.discover_and_create(Path("/repo")) == []
-        assert service.list_artifacts() == []
-
-    @pytest.mark.asyncio
-    async def test_no_open_prs_returns_empty(
-        self, service: SessionArtifactService, monkeypatch: pytest.MonkeyPatch
-    ):
-        _patch_discovery(monkeypatch, [])
-
-        assert await service.discover_and_create(Path("/repo")) == []
-
-    @pytest.mark.asyncio
-    async def test_corrupted_meta_json_keeps_in_memory_artifacts(
-        self, session_dir: Path, monkeypatch: pytest.MonkeyPatch
-    ):
-        """B9 applies to discovery too: persist failure never loses artifacts."""
-        (session_dir / "meta.json").write_text("not json {{{", encoding="utf-8")
-        service = SessionArtifactService(session_id=SESSION_ID, session_dir=session_dir)
-        _patch_discovery(monkeypatch, [_discovered_github(123)])
-
-        created = await service.discover_and_create(Path("/repo"))
-
-        assert len(created) == 1
-        assert len(service.list_artifacts()) == 1
-
-    @pytest.mark.asyncio
-    async def test_telemetry_created_with_discovered_source_emitted(
-        self,
-        session_dir: Path,
-        telemetry_events: list[dict[str, Any]],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Discovery emits one ``vibe.artifact_created`` per artifact with
-        ``source=discovered`` (no separate ``vibe.artifact_discovered`` event).
-        """
-        _patch_discovery(monkeypatch, [_discovered_github(123), _discovered_gitlab(7)])
-        service = _telemetry_service(session_dir)
-
-        await service.discover_and_create(Path("/repo"))
-
-        created = _artifact_events(telemetry_events, "vibe.artifact_created")
-        assert len(created) == 2
-        by_provider = {e["properties"]["provider"]: e["properties"] for e in created}
-        assert by_provider["github"]["source"] == "discovered"
-        assert by_provider["github"]["host_type"] == "github_com"
-        assert by_provider["github"]["is_draft"] is False
-        assert by_provider["github"]["has_title"] is True
-        assert by_provider["github"]["message_id"] is None
-        assert by_provider["gitlab"]["source"] == "discovered"
-        assert by_provider["gitlab"]["host_type"] == "gitlab_com"
-        assert by_provider["gitlab"]["repo_id_resolved"] is False
-        assert _artifact_events(telemetry_events, "vibe.artifact_discovered") == []
-
-    @pytest.mark.asyncio
-    async def test_no_telemetry_when_nothing_discovered(
-        self,
-        session_dir: Path,
-        telemetry_events: list[dict[str, Any]],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _patch_discovery(monkeypatch, [])
-        service = _telemetry_service(session_dir)
-
-        await service.discover_and_create(Path("/repo"))
-
-        assert telemetry_events == []
-
-
-class TestSchedulePrDiscovery:
-    """The adapter gating: flag, sandbox, cwd — before any task is spawned."""
-
-    @pytest.mark.asyncio
-    async def test_flag_off_spawns_nothing(self, tmp_path: Path) -> None:
-        adapter = _artifact_adapter(tmp_path, pr_monitoring=False, cwd="/repo")
-        adapter.schedule_pr_discovery()
-        assert adapter._pr_discovery_task is None
-
-    @pytest.mark.asyncio
-    async def test_sandboxed_session_spawns_nothing(self, tmp_path: Path) -> None:
-        """Local only: a sandboxed session's checkout is not on this disk."""
-        adapter = _artifact_adapter(tmp_path, pr_monitoring=True, cwd="/repo")
-        # A real sandboxed derivation carries a sandbox-backed workspace; the
-        # gate only reads ``sandbox``, so a minimal double is enough here.
-        adapter._adapter_config = cast(Any, SimpleNamespace(sandbox=object()))
-        adapter.schedule_pr_discovery()
-        assert adapter._pr_discovery_task is None
-
-    @pytest.mark.asyncio
-    async def test_missing_cwd_spawns_nothing(self, tmp_path: Path) -> None:
-        adapter = _artifact_adapter(tmp_path, pr_monitoring=True, cwd=None)
-        adapter.schedule_pr_discovery()
-        assert adapter._pr_discovery_task is None
-
-    @pytest.mark.asyncio
-    async def test_enabled_spawns_background_task(self, tmp_path: Path) -> None:
-        adapter = _artifact_adapter(tmp_path, pr_monitoring=True, cwd="/repo")
-        adapter.schedule_pr_discovery()
-        assert adapter._pr_discovery_task is not None
-        await adapter._pr_discovery_task
-
-    @pytest.mark.asyncio
-    async def test_second_schedule_is_a_noop(self, tmp_path: Path) -> None:
-        adapter = _artifact_adapter(tmp_path, pr_monitoring=True, cwd="/repo")
-        adapter.schedule_pr_discovery()
-        first = adapter._pr_discovery_task
-        adapter.schedule_pr_discovery()
-        assert adapter._pr_discovery_task is first
-        await first
-
-    @pytest.mark.asyncio
-    async def test_closed_adapter_spawns_nothing(self, tmp_path: Path) -> None:
-        """An after_response racing shutdown must not spawn an orphan task."""
-        adapter = _artifact_adapter(tmp_path, pr_monitoring=True, cwd="/repo")
-        adapter._closed = True
-        adapter.schedule_pr_discovery()
-        assert adapter._pr_discovery_task is None
-
-
-class TestAdapterPrDiscovery:
-    """End to end: background discovery creates artifacts and notifies."""
-
-    @pytest.mark.asyncio
-    async def test_discovery_creates_and_notifies(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _patch_discovery(monkeypatch, [_discovered_github(123), _discovered_gitlab(7)])
-        services = FakeSessionBackendServices()
-        adapter = _artifact_adapter(
-            tmp_path, pr_monitoring=True, cwd="/repo", services=services
-        )
-
-        adapter.schedule_pr_discovery()
-        assert adapter._pr_discovery_task is not None
-        await adapter._pr_discovery_task
-
-        artifacts = adapter._artifact_service.list_artifacts()
-        assert [a.external_key for a in artifacts] == [
-            "github.com/mistralai/vibe/pull/123",
-            "gitlab.com/team/project/-/merge_requests/7",
-        ]
-        assert [method for method, _ in services.notifications] == [
-            "artifacts/created",
-            "artifacts/created",
-        ]
-        _, params = services.notifications[0]
-        assert isinstance(params, ArtifactCreatedParams)
-        assert params.artifact.external_key == "github.com/mistralai/vibe/pull/123"
-        assert params.artifact.display_title == "Fix login"
-
-    @pytest.mark.asyncio
-    async def test_discovery_covers_every_worktree_the_session_entered(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """*Prepare*: A session now in worktree ``current`` that entered ``first``
-        and ``broken`` before, and recorded a worktree since deleted.
-        *Do*: Run PR discovery.
-        *Assert*: The current worktree is queried first, then the earlier live
-        ones; the deleted one is not; a failing query does not stop the rest,
-        and a PR found on an earlier worktree becomes an artifact.
-        """
-        current, first, broken, gone = (
-            tmp_path / name for name in ("current", "first", "broken", "gone")
-        )
-        for path in (current, first, broken):
-            path.mkdir()
-        queried: list[Path] = []
-
-        def discover(path: Path, **_kwargs: Any) -> list[DiscoveredPullRequest]:
-            queried.append(path)
-            if path == broken:
-                raise RuntimeError("gh crashed")
-            return [_discovered_github(1)] if path == first else []
-
-        _patch_discovery(monkeypatch, [])
-        monkeypatch.setattr(
-            "vibe.app_server._session_artifacts.discover_pull_requests", discover
-        )
-        adapter = _artifact_adapter(tmp_path, pr_monitoring=True, cwd=str(current))
-        for path in (broken, first, current, gone):
-            await adapter._artifact_service.record_worktree(
-                path=path, branch=f"vibe/{path.name}", repo_root=tmp_path / "repo"
-            )
-
-        adapter.schedule_pr_discovery()
-        assert adapter._pr_discovery_task is not None
-        await adapter._pr_discovery_task
-
-        assert queried == [current, broken, first]
-        assert [a.external_key for a in adapter._artifact_service.list_artifacts()] == [
-            "github.com/mistralai/vibe/pull/1"
-        ]
-
-    @pytest.mark.asyncio
-    async def test_turn_end_discovery_queries_the_current_worktree_only(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """*Prepare*: A session in ``current`` that entered ``first`` before.
-        *Do*: Run the discovery a turn that ran commands schedules.
-        *Assert*: Only the current worktree, where the commands ran, is queried.
-        """
-        current, first = tmp_path / "current", tmp_path / "first"
-        current.mkdir()
-        first.mkdir()
-        queried: list[Path] = []
-
-        def discover(path: Path, **_kwargs: Any) -> list[DiscoveredPullRequest]:
-            queried.append(path)
-            return []
-
-        _patch_discovery(monkeypatch, [])
-        monkeypatch.setattr(
-            "vibe.app_server._session_artifacts.discover_pull_requests", discover
-        )
-        adapter = _artifact_adapter(tmp_path, pr_monitoring=True, cwd=str(current))
-        for path in (first, current):
-            await adapter._artifact_service.record_worktree(
-                path=path, branch=f"vibe/{path.name}", repo_root=tmp_path / "repo"
-            )
-
-        adapter._run_turn_end_pr_discovery()
-        assert adapter._pr_discovery_task is not None
-        await adapter._pr_discovery_task
-
-        assert queried == [current]
-
-    @pytest.mark.asyncio
-    async def test_a_full_pass_asked_during_a_turn_end_pass_covers_every_worktree(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """*Prepare*: A session in ``current`` that entered ``first`` before, and a
-        turn-end discovery pass held while it queries ``current``.
-        *Do*: Ask for a full pass (as a move does), then for another turn-end
-        pass, then release the held one.
-        *Assert*: The rerun covers both worktrees.
-        """
-        current, first = tmp_path / "current", tmp_path / "first"
-        current.mkdir()
-        first.mkdir()
-        release = __import__("threading").Event()
-        queried: list[Path] = []
-
-        def discover(path: Path, **_kwargs: Any) -> list[DiscoveredPullRequest]:
-            queried.append(path)
-            release.wait(timeout=10)
-            return []
-
-        _patch_discovery(monkeypatch, [])
-        monkeypatch.setattr(
-            "vibe.app_server._session_artifacts.discover_pull_requests", discover
-        )
-        adapter = _artifact_adapter(tmp_path, pr_monitoring=True, cwd=str(current))
-        for path in (first, current):
-            await adapter._artifact_service.record_worktree(
-                path=path, branch=f"vibe/{path.name}", repo_root=tmp_path / "repo"
-            )
-
-        adapter._run_turn_end_pr_discovery()
-        task = adapter._pr_discovery_task
-        assert task is not None
-
-        async def started() -> None:
-            while not queried:
-                await asyncio.sleep(0.01)
-
-        await asyncio.wait_for(started(), timeout=5)
-        adapter.schedule_pr_discovery()
-        adapter._run_turn_end_pr_discovery()
-        release.set()
-        await task
-
-        assert queried == [current, current, first]
-
-    @pytest.mark.asyncio
-    async def test_discovery_is_non_blocking(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The UI renders the conversation first: scheduling returns before
-        any artifact exists, and the artifacts arrive when the task settles.
-        """
-        release = __import__("threading").Event()
-
-        def slow_discovery(_path: Path, **_kwargs: Any) -> list[DiscoveredPullRequest]:
-            release.wait(timeout=10)
-            return [_discovered_github(123)]
-
-        monkeypatch.setattr(
-            "vibe.app_server._session_artifacts.discover_pull_requests", slow_discovery
-        )
-        services = FakeSessionBackendServices()
-        adapter = _artifact_adapter(
-            tmp_path, pr_monitoring=True, cwd="/repo", services=services
-        )
-
-        adapter.schedule_pr_discovery()
-        # The scheduling call returned synchronously; discovery is in flight.
-        assert adapter._artifact_service.list_artifacts() == []
-        assert services.notifications == []
-
-        release.set()
-        assert adapter._pr_discovery_task is not None
-        await adapter._pr_discovery_task
-        assert len(adapter._artifact_service.list_artifacts()) == 1
-        assert [method for method, _ in services.notifications] == ["artifacts/created"]
-
-    @pytest.mark.asyncio
-    async def test_discovery_syncs_adapter_metadata_and_meta_json(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        session_dir = tmp_path / "unified" / SESSION_ID
-        session_dir.mkdir(parents=True)
-        _write_metadata(session_dir)
-        _patch_discovery(monkeypatch, [_discovered_github(123)])
-        services = FakeSessionBackendServices()
-        adapter = _artifact_adapter(
-            tmp_path, pr_monitoring=True, cwd="/repo", services=services
-        )
-
-        await adapter._discover_pull_requests()
-
-        assert adapter._metadata is not None
-        assert [a.external_key for a in adapter._metadata.artifacts] == [
-            "github.com/mistralai/vibe/pull/123"
-        ]
-        on_disk = json.loads((session_dir / "meta.json").read_text(encoding="utf-8"))
-        assert [a["external_key"] for a in on_disk["artifacts"]] == [
-            "github.com/mistralai/vibe/pull/123"
-        ]
-
-    @pytest.mark.asyncio
-    async def test_discovery_waits_for_the_worktree_the_session_starts_in(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Regression: a session started with a worktree opens in the origin
-        checkout, whose branch is unrelated, and moves once the worktree is
-        ready. Discovering at open recorded the origin branch's PR.
-        """
-        discover = MagicMock(return_value=[_discovered_github(123)])
-        monkeypatch.setattr(
-            "vibe.app_server._session_artifacts.discover_pull_requests", discover
-        )
-        adapter = _artifact_adapter(tmp_path, pr_monitoring=True, cwd="/origin")
-        moved = asyncio.Event()
-
-        async def setup() -> None:
-            await moved.wait()
-            adapter._session.cwd = "/worktree"
-
-        adapter.defer_turns(setup())
-        adapter.schedule_pr_discovery()
-        discovery_during_setup = adapter._pr_discovery_task
-
-        moved.set()
-        await adapter._deferred_setup_task
-        task = adapter._pr_discovery_task
-        assert task is not None
-        await task
-
-        assert discovery_during_setup is None
-
-        discover.assert_called_once_with(Path("/worktree"), skip_heads=set())
-
-    @pytest.mark.asyncio
-    async def test_abandoned_worktree_setup_discovers_nothing(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        discover = MagicMock(return_value=[_discovered_github(123)])
-        monkeypatch.setattr(
-            "vibe.app_server._session_artifacts.discover_pull_requests", discover
-        )
-        adapter = _artifact_adapter(tmp_path, pr_monitoring=True, cwd="/origin")
-
-        async def setup() -> None:
-            raise RuntimeError("checkout failed")
-
-        adapter.defer_turns(setup())
-        adapter.schedule_pr_discovery()
-        await adapter._deferred_setup_task
-
-        assert adapter._pr_discovery_task is None
-        discover.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_setup_abandoned_before_open_discovers_nothing(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        discover = MagicMock(return_value=[_discovered_github(123)])
-        monkeypatch.setattr(
-            "vibe.app_server._session_artifacts.discover_pull_requests", discover
-        )
-        adapter = _artifact_adapter(tmp_path, pr_monitoring=True, cwd="/origin")
-
-        async def setup() -> None:
-            raise RuntimeError("checkout failed")
-
-        adapter.defer_turns(setup())
-        await adapter._deferred_setup_task
-        adapter.schedule_pr_discovery()
-
-        assert adapter._pr_discovery_task is None
-        discover.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_discovery_does_not_reannounce_persisted_artifacts(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        session_dir = tmp_path / "unified" / SESSION_ID
-        session_dir.mkdir(parents=True)
-        _write_metadata(session_dir, artifacts=[_github_artifact()])
-        _patch_discovery(monkeypatch, [_discovered_github(123)])
-        services = FakeSessionBackendServices()
-        adapter = _artifact_adapter(
-            tmp_path, pr_monitoring=True, cwd="/repo", services=services
-        )
-
-        await adapter._discover_pull_requests()
-
-        assert len(adapter._artifact_service.list_artifacts()) == 1
-        assert services.notifications == []
-
-    @pytest.mark.asyncio
-    async def test_every_discovery_pass_watches_the_session_pull_requests(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # A pass after a move may add the new checkout's PRs: the cache must
-        # watch them too, not only the ones of the load pass.
-        _patch_discovery(monkeypatch, [])
-        adapter = _artifact_adapter(tmp_path, pr_monitoring=True, cwd="/repo")
-        watches: list[None] = []
-        monkeypatch.setattr(
-            adapter, "_watch_pull_requests", lambda: watches.append(None)
-        )
-
-        await adapter._discover_pull_requests()
-        await adapter._discover_pull_requests()
-
-        assert len(watches) == 2
-
-    @pytest.mark.asyncio
-    async def test_a_move_during_discovery_discovers_the_new_checkout_too(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import threading
-
-        release = threading.Event()
-        seen: list[Path] = []
-
-        def discovery(path: Path, **_kwargs: Any) -> list[DiscoveredPullRequest]:
-            seen.append(path)
-            release.wait(timeout=10)
-            return []
-
-        monkeypatch.setattr(
-            "vibe.app_server._session_artifacts.discover_pull_requests", discovery
-        )
-        adapter = _artifact_adapter(tmp_path, pr_monitoring=True, cwd="/origin")
-        adapter.schedule_pr_discovery()
-        task = adapter._pr_discovery_task
-        assert task is not None
-        await asyncio.sleep(0.05)
-
-        adapter._session.cwd = "/worktree"
-        adapter.schedule_pr_discovery()
-        release.set()
-        await task
-
-        assert seen == [Path("/origin"), Path("/worktree")]
-
-    @pytest.mark.asyncio
-    async def test_service_failure_is_swallowed(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A discovery crash never propagates into the session load path."""
-        services = FakeSessionBackendServices()
-        adapter = _artifact_adapter(
-            tmp_path, pr_monitoring=True, cwd="/repo", services=services
-        )
-
-        async def boom(_path: Path) -> list:
-            raise RuntimeError("discovery exploded")
-
-        monkeypatch.setattr(adapter._artifact_service, "discover_and_create", boom)
-        await adapter._discover_pull_requests()
-
-        assert adapter._artifact_service.list_artifacts() == []
-        assert services.notifications == []
-
-    @pytest.mark.asyncio
-    async def test_closed_session_emits_nothing(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Discovery finishing after shutdown must not notify a dead session."""
-        _patch_discovery(monkeypatch, [_discovered_github(123)])
-        services = FakeSessionBackendServices()
-        adapter = _artifact_adapter(
-            tmp_path, pr_monitoring=True, cwd="/repo", services=services
-        )
-        adapter._closed = True
-
-        await adapter._discover_pull_requests()
-
-        assert services.notifications == []
-
-    @pytest.mark.asyncio
-    async def test_shutdown_cancels_in_flight_discovery(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import asyncio
-        import threading
-
-        release = threading.Event()
-
-        def blocking_discovery(
-            _path: Path, **_kwargs: Any
-        ) -> list[DiscoveredPullRequest]:
-            release.wait(timeout=10)
-            return [_discovered_github(123)]
-
-        monkeypatch.setattr(
-            "vibe.app_server._session_artifacts.discover_pull_requests",
-            blocking_discovery,
-        )
-        adapter = _artifact_adapter(tmp_path, pr_monitoring=True, cwd="/repo")
-        try:
-            adapter.schedule_pr_discovery()
-            task = adapter._pr_discovery_task
-            assert task is not None
-            # Give the background task a chance to reach the blocking call.
-            await asyncio.sleep(0.05)
-            cancelled = adapter._cancel_pr_discovery_task()
-            assert cancelled is task
-            # Let the event loop settle the cancellation.
-            await asyncio.gather(task, return_exceptions=True)
-            assert task.cancelled()
-        finally:
-            release.set()
-
-    @pytest.mark.asyncio
-    async def test_promotion_persist_carries_discovered_artifacts(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Regression (E2E scenario 1): a fresh session starts ephemeral, so
-        discovery runs before meta.json exists and the service's own persist
-        no-ops. The promotion-time metadata persist must still write the
-        discovered artifacts — the service is the source of truth for the
-        artifacts field on every full persist.
-        """
-        pytest.importorskip("mistralai_vibe_local_harness.vibe")
-        from mistralai_vibe_local_harness.session_protocol import (
-            IdleSessionStatus,
-            PublicSession as HarnessPublicSession,
-        )
-        from vibe.app_server._unified_harness_backend_adapter import (
-            _build_unified_session_metadata,
-        )
-
-        _patch_discovery(
-            monkeypatch, [_discovered_github(123), _discovered_github(124)]
-        )
-        adapter = _artifact_adapter(tmp_path, pr_monitoring=True, cwd="/repo")
-        session_dir = tmp_path / "unified" / SESSION_ID
-        metadata_before = adapter._metadata
-        assert metadata_before is None
-        assert not (session_dir / "meta.json").exists()
-
-        # Discovery runs while the session is still ephemeral: the service's
-        # own persist no-ops (no meta.json yet), artifacts live in memory.
-        await adapter._discover_pull_requests()
-        assert len(adapter._artifact_service.list_artifacts()) == 2
-        assert not (session_dir / "meta.json").exists()
-
-        # The session is promoted (first turn): the promotion persist must
-        # write meta.json WITH the discovered artifacts.
-        adapter._session.ephemeral = False
-        harness_session = HarnessPublicSession(
-            id=SESSION_ID,
-            status=IdleSessionStatus(),
-            created_at=1_760_000_000_000,
-            updated_at=1_760_000_100_000,
-            title="Session title",
-        )
-        metadata = _build_unified_session_metadata(
-            harness_session, "/repo", previous=adapter._metadata
-        )
-        async with adapter._metadata_lock:
-            await adapter._store_metadata_locked(metadata)
-
-        on_disk = json.loads((session_dir / "meta.json").read_text(encoding="utf-8"))
-        assert [a["external_key"] for a in on_disk["artifacts"]] == [
-            "github.com/mistralai/vibe/pull/123",
-            "github.com/mistralai/vibe/pull/124",
-        ]
-        assert adapter._metadata is not None
-        assert [a.external_key for a in adapter._metadata.artifacts] == [
-            "github.com/mistralai/vibe/pull/123",
-            "github.com/mistralai/vibe/pull/124",
-        ]
-
-    @pytest.mark.asyncio
-    async def test_notify_failure_does_not_stop_remaining_artifacts(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """One artifact's announcement failing (e.g. the client is gone) must
-        not drop the remaining artifacts or kill the discovery task.
-        """
-        _patch_discovery(
-            monkeypatch, [_discovered_github(123), _discovered_github(124)]
-        )
-        adapter = _artifact_adapter(tmp_path, pr_monitoring=True, cwd="/repo")
-        announced: list[str] = []
-
-        async def flaky_notify(artifact: SessionArtifact) -> None:
-            announced.append(artifact.external_key)
-            if len(announced) == 1:
-                raise RuntimeError("client gone")
-
-        monkeypatch.setattr(adapter, "_emit_artifact_created", flaky_notify)
-
-        await adapter._discover_pull_requests()
-
-        assert announced == [
-            "github.com/mistralai/vibe/pull/123",
-            "github.com/mistralai/vibe/pull/124",
-        ]
-        assert len(adapter._artifact_service.list_artifacts()) == 2
-
-
-def _complete_turn(adapter: Any) -> None:
-    from vibe.app_server.events import TurnCompleted
-    from vibe.app_server.models import PublicTurn, PublicTurnStatus
-
-    turn = PublicTurn(
-        id="turn-1",
-        session_id=SESSION_ID,
-        status=PublicTurnStatus.COMPLETED,
-        started_at=1,
-    )
-    adapter._interleave_stats(
-        [TurnCompleted(turn=turn)], _projection().state, cast(Any, None), updated=False
-    )
-
-
-class TestTurnEndPrDiscovery:
-    """A PR created while the session stays open is found when the turn ends,
-    however the command that created it was spelled.
-    """
-
-    @pytest.mark.asyncio
-    async def test_a_pr_created_by_a_script_is_found_when_the_turn_ends(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A command that does not spell out ``gh pr create`` (a script, a
-        Makefile target) is not recognised as a creation, and discovery only
-        ran at session load.
-        """
-        _patch_discovery(monkeypatch, [_discovered_github(123)])
-        services = FakeSessionBackendServices()
-        adapter = _artifact_adapter(
-            tmp_path, pr_monitoring=True, cwd="/repo", services=services
-        )
-        adapter._collect_pending_shell_effects(
-            _state_with_entries(
-                _shell_effect_entry(
-                    "e-1", "./scripts/open-pr.sh --draft", stdout=GH_STDOUT
-                )
-            )
-        )
-        await adapter._drain_pending_shell_effects()
-        assert adapter._artifact_service.list_artifacts() == []
-
-        _complete_turn(adapter)
-        assert adapter._pr_discovery_task is not None
-        await adapter._pr_discovery_task
-
-        assert [a.external_key for a in adapter._artifact_service.list_artifacts()] == [
-            "github.com/mistralai/vibe/pull/123"
-        ]
-        assert "artifacts/created" in [m for m, _ in services.notifications]
-
-    @pytest.mark.asyncio
-    async def test_a_read_finding_the_pr_merged_discovers_the_branch_again(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The turn-end read that finds a squash-merged PR lands after the
-        turn-end discovery, which still saw it open: the read itself reruns
-        discovery, so a new PR on the branch is found.
-        """
-        from vibe.app_server import _pull_request_cache as cache_module
-
-        adapter = _artifact_adapter(tmp_path, pr_monitoring=True, cwd="/repo")
-        service = adapter._artifact_service
-        stored = _github_artifact(source_branch="branch-123")
-        service._artifacts[stored.external_key] = stored
-        _patch_discovery(monkeypatch, [])
-        discover = MagicMock(return_value=[_discovered_github(456)])
-        monkeypatch.setattr(
-            "vibe.app_server._session_artifacts.discover_pull_requests", discover
-        )
-        now = cache_module._now_iso()
-        merged = cache_module.CachedPullRequest(
-            external_key=stored.external_key,
-            snapshot=_snapshot(state="merged"),
-            read_at=now,
-            full_read_at=now,
-        )
-        cache_module._write_entry(cache_module.pull_request_cache()._directory, merged)
-
-        adapter._pull_request_read(
-            cache_module.Read(SESSION_ID, merged, changed=True, local=True)
-        )
-        assert adapter._pr_discovery_task is not None
-        await adapter._pr_discovery_task
-
-        discover.assert_called_once_with(Path("/repo"), skip_heads=set())
-        assert "github.com/mistralai/vibe/pull/456" in [
-            a.external_key for a in service.list_artifacts()
-        ]
-
-    @pytest.mark.asyncio
-    async def test_a_read_finding_the_pr_still_open_discovers_nothing(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from vibe.app_server import _pull_request_cache as cache_module
-
-        adapter = _artifact_adapter(tmp_path, pr_monitoring=True, cwd="/repo")
-        stored = _github_artifact(source_branch="branch-123")
-        adapter._artifact_service._artifacts[stored.external_key] = stored
-        now = cache_module._now_iso()
-        read = cache_module.CachedPullRequest(
-            external_key=stored.external_key,
-            snapshot=_snapshot(state="open"),
-            read_at=now,
-            full_read_at=now,
-        )
-
-        adapter._pull_request_read(
-            cache_module.Read(SESSION_ID, read, changed=True, local=True)
-        )
-
-        assert adapter._pr_discovery_task is None
-
-    @pytest.mark.asyncio
-    async def test_a_turn_without_shell_commands_discovers_nothing(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _patch_discovery(monkeypatch, [_discovered_github(123)])
-        adapter = _artifact_adapter(tmp_path, pr_monitoring=True, cwd="/repo")
-
-        _complete_turn(adapter)
-
-        assert adapter._pr_discovery_task is None
-
-    @pytest.mark.asyncio
-    async def test_turns_ending_close_together_discover_once_then_after_the_window(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(
-            "vibe.app_server._unified_harness_backend_adapter"
-            "._TURN_END_PR_DISCOVERY_INTERVAL_S",
-            0.05,
-        )
-        _patch_discovery(monkeypatch, [])
-        adapter = _artifact_adapter(tmp_path, pr_monitoring=True, cwd="/repo")
-        calls: list[Path] = []
-
-        async def discover(path: Path) -> list[SessionArtifact]:
-            calls.append(path)
-            return []
-
-        monkeypatch.setattr(adapter._artifact_service, "discover_and_create", discover)
-
-        adapter._collect_pending_shell_effects(
-            _state_with_entries(_shell_effect_entry("e-1", "git push"))
-        )
-        _complete_turn(adapter)
-        assert adapter._pr_discovery_task is not None
-        await adapter._pr_discovery_task
-
-        adapter._collect_pending_shell_effects(
-            _state_with_entries(_shell_effect_entry("e-2", "gh pr create"))
-        )
-        _complete_turn(adapter)
-        assert len(calls) == 1
-
-        # The last turn's command is not lost: it runs once the window ends.
-        await asyncio.sleep(0.15)
-        assert adapter._pr_discovery_task is not None
-        await adapter._pr_discovery_task
-        assert len(calls) == 2
-
-    @pytest.mark.asyncio
-    async def test_shutdown_cancels_the_pending_turn_end_discovery(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(
-            "vibe.app_server._unified_harness_backend_adapter"
-            "._TURN_END_PR_DISCOVERY_INTERVAL_S",
-            0.05,
-        )
-        _patch_discovery(monkeypatch, [])
-        adapter = _artifact_adapter(tmp_path, pr_monitoring=True, cwd="/repo")
-        for effect_id in ("e-1", "e-2"):
-            adapter._collect_pending_shell_effects(
-                _state_with_entries(_shell_effect_entry(effect_id, "git push"))
-            )
-            _complete_turn(adapter)
-            if adapter._pr_discovery_task is not None:
-                await adapter._pr_discovery_task
-        first = adapter._pr_discovery_task
-
-        adapter._cancel_turn_end_pr_discovery()
-        await asyncio.sleep(0.15)
-
-        assert adapter._pr_discovery_task is first
-
-
 def _snapshot(
     *,
     state: str = "open",
     is_in_merge_queue: bool = False,
+    is_auto_merge_enabled: bool | None = None,
     title: str = "Fix login",
     checks: ChecksSummary | None = None,
     review_decision: Literal["APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED"]
@@ -3988,6 +3646,7 @@ def _snapshot(
     return PullRequestSnapshot(
         state=state,  # type: ignore[arg-type]
         is_in_merge_queue=is_in_merge_queue,
+        is_auto_merge_enabled=is_auto_merge_enabled,
         title=title,
         source_branch="fix/login",
         target_branch="main",
@@ -4000,6 +3659,22 @@ def _snapshot(
         optional_checks_state=optional_checks_state,
         review_decision=review_decision,
         merge_status=merge_status,
+    )
+
+
+def _stored_github_artifact(tmp_path: Path) -> GitHubPullRequestArtifact:
+    session_dir = tmp_path / "unified" / SESSION_ID
+    session_dir.mkdir(parents=True)
+    artifact = _github_artifact()
+    _write_metadata(session_dir, artifacts=[artifact])
+    return artifact
+
+
+def _patch_set_auto_merge(
+    monkeypatch: pytest.MonkeyPatch, set_auto_merge: Callable[..., None]
+) -> None:
+    monkeypatch.setattr(
+        "vibe.app_server._pull_request_cache.set_github_auto_merge", set_auto_merge
     )
 
 
@@ -4088,6 +3763,264 @@ class TestReopenDetection:
         assert artifact == []
 
 
+_CHECKED_OUT = DetectedPullRequest(
+    provider="github",
+    url="https://github.com/mistralai/dashboard/pull/42",
+    host="github.com",
+    owner="mistralai",
+    repo="dashboard",
+    number=42,
+)
+
+
+def _patch_checkout_resolution(
+    monkeypatch: pytest.MonkeyPatch, resolved: DetectedPullRequest | None
+) -> AsyncMock:
+    resolve = AsyncMock(return_value=resolved)
+    monkeypatch.setattr(
+        "vibe.app_server._session_artifacts.resolve_checked_out_pr", resolve
+    )
+    return resolve
+
+
+class TestCheckoutDetection:
+    @pytest.mark.asyncio
+    async def test_checkout_is_resolved_in_the_session_checkout(
+        self, service: SessionArtifactService, monkeypatch: pytest.MonkeyPatch
+    ):
+        resolve = _patch_checkout_resolution(monkeypatch, _CHECKED_OUT)
+
+        [artifact] = await service.on_shell_effect(
+            "gh pr checkout 42",
+            "Switched to branch 'fix/login'\n",
+            "",
+            "completed",
+            cwd="/repo",
+            returncode=0,
+        )
+
+        resolve.assert_awaited_once_with(
+            CheckedOutPullRequest(provider="github", ref="42"), "/repo"
+        )
+        assert isinstance(artifact, GitHubPullRequestArtifact)
+        assert artifact.external_url == "https://github.com/mistralai/dashboard/pull/42"
+        assert artifact.external_key == "github.com/mistralai/dashboard/pull/42"
+        assert [a.id for a in service.list_artifacts()] == [artifact.id]
+
+    @pytest.mark.asyncio
+    async def test_checkout_without_an_exit_code_is_recorded(
+        self, service: SessionArtifactService, monkeypatch: pytest.MonkeyPatch
+    ):
+        _patch_checkout_resolution(monkeypatch, _CHECKED_OUT)
+
+        [artifact] = await service.on_shell_effect(
+            "gh pr checkout 42", "", "", "completed", cwd="/repo", returncode=None
+        )
+
+        assert artifact.external_key == "github.com/mistralai/dashboard/pull/42"
+
+    @pytest.mark.asyncio
+    async def test_checkout_by_url_needs_no_checkout(
+        self, service: SessionArtifactService
+    ):
+        [artifact] = await service.on_shell_effect(
+            "gh pr checkout https://github.com/mistralai/vibe/pull/123",
+            "",
+            "",
+            "completed",
+            cwd=None,
+            returncode=0,
+        )
+
+        assert artifact.external_key == "github.com/mistralai/vibe/pull/123"
+        assert artifact.external_url == "https://github.com/mistralai/vibe/pull/123"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status", "returncode"), [("completed", 1), ("failed", 1), ("failed", None)]
+    )
+    async def test_unsuccessful_checkout_records_nothing(
+        self,
+        service: SessionArtifactService,
+        monkeypatch: pytest.MonkeyPatch,
+        status: str,
+        returncode: int | None,
+    ):
+        resolve = _patch_checkout_resolution(monkeypatch, _CHECKED_OUT)
+
+        created = await service.on_shell_effect(
+            "gh pr checkout 42",
+            "",
+            "GraphQL: Could not resolve to a PullRequest with the number of 42.",
+            status,
+            cwd="/repo",
+            returncode=returncode,
+        )
+
+        assert created == []
+        assert service.list_artifacts() == []
+        resolve.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_unresolved_checkout_records_nothing(
+        self, service: SessionArtifactService, monkeypatch: pytest.MonkeyPatch
+    ):
+        resolve = _patch_checkout_resolution(monkeypatch, None)
+
+        created = await service.on_shell_effect(
+            "gh pr checkout fix/login", "", "", "completed", cwd="/repo", returncode=0
+        )
+
+        resolve.assert_awaited_once_with(
+            CheckedOutPullRequest(provider="github", ref="fix/login"), "/repo"
+        )
+        assert created == []
+        assert service.list_artifacts() == []
+
+    @pytest.mark.asyncio
+    async def test_checkout_in_a_creation_command_is_recorded_too(
+        self, service: SessionArtifactService, monkeypatch: pytest.MonkeyPatch
+    ):
+        resolve = _patch_checkout_resolution(monkeypatch, _CHECKED_OUT)
+
+        created = await service.on_shell_effect(
+            f"{GH_COMMAND} --draft && gh pr checkout 42",
+            GH_STDOUT,
+            "",
+            "completed",
+            cwd="/repo",
+            returncode=0,
+        )
+
+        resolve.assert_awaited_once_with(
+            CheckedOutPullRequest(provider="github", ref="42"), "/repo"
+        )
+        assert [
+            (a.external_key, a.details.state if a.details else None) for a in created
+        ] == [
+            ("github.com/mistralai/vibe/pull/123", "draft"),
+            ("github.com/mistralai/dashboard/pull/42", "open"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_checkout_of_a_recorded_pr_is_not_recorded_again(
+        self, service: SessionArtifactService, monkeypatch: pytest.MonkeyPatch
+    ):
+        [created] = await service.on_shell_effect(
+            GH_COMMAND, GH_STDOUT, "", "completed"
+        )
+        _patch_checkout_resolution(
+            monkeypatch,
+            DetectedPullRequest(
+                provider="github",
+                url="https://github.com/mistralai/vibe/pull/123",
+                host="github.com",
+                owner="mistralai",
+                repo="vibe",
+                number=123,
+            ),
+        )
+
+        checked_out = await service.on_shell_effect(
+            "gh pr checkout 123", "", "", "completed", cwd="/repo", returncode=0
+        )
+
+        assert checked_out == []
+        assert [a.id for a in service.list_artifacts()] == [created.id]
+
+    @pytest.mark.asyncio
+    async def test_checkout_telemetry_says_checked_out_and_detects_nothing(
+        self,
+        session_dir: Path,
+        telemetry_events: list[dict[str, Any]],
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        _patch_checkout_resolution(monkeypatch, _CHECKED_OUT)
+        service = _telemetry_service(session_dir)
+
+        await service.on_shell_effect(
+            "gh pr checkout 42",
+            "",
+            "",
+            "completed",
+            message_id="msg-1",
+            cwd="/repo",
+            returncode=0,
+        )
+
+        assert _artifact_events(telemetry_events, "vibe.artifact_detected") == []
+        (created,) = _artifact_events(telemetry_events, "vibe.artifact_created")
+        assert created["properties"]["source"] == "checked_out"
+        assert created["properties"]["message_id"] == "msg-1"
+
+
+def _patch_checkout_remote(monkeypatch: pytest.MonkeyPatch, remote_url: str) -> None:
+    fake_repo = MagicMock()
+    fake_repo.status.return_value.repo_url = remote_url
+    fake_repo.__enter__ = MagicMock(return_value=fake_repo)
+    fake_repo.__exit__ = MagicMock(return_value=False)
+    monkeypatch.setattr(
+        "vibe.app_server._session_artifacts.WorktreeRepository",
+        MagicMock(open=MagicMock(return_value=fake_repo)),
+    )
+
+
+class TestContinuedBranch:
+    @pytest.mark.asyncio
+    async def test_the_branch_is_resolved_in_the_worktree(
+        self, service: SessionArtifactService, monkeypatch: pytest.MonkeyPatch
+    ):
+        _patch_checkout_remote(monkeypatch, "git@github.com:mistralai/dashboard.git")
+        resolve = _patch_checkout_resolution(monkeypatch, _CHECKED_OUT)
+
+        [artifact] = await service.on_branch_continued("fix/login", "/worktree")
+
+        resolve.assert_awaited_once_with(
+            CheckedOutPullRequest(provider="github", ref="fix/login"), "/worktree"
+        )
+        assert artifact.external_key == "github.com/mistralai/dashboard/pull/42"
+        assert [a.id for a in service.list_artifacts()] == [artifact.id]
+        assert service.opened_by_session(artifact.external_key) == "continued"
+
+    @pytest.mark.asyncio
+    async def test_telemetry_reports_a_continued_branch_as_checked_out(
+        self,
+        session_dir: Path,
+        telemetry_events: list[dict[str, Any]],
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        _patch_checkout_remote(monkeypatch, "git@github.com:mistralai/dashboard.git")
+        _patch_checkout_resolution(monkeypatch, _CHECKED_OUT)
+        service = _telemetry_service(session_dir)
+
+        await service.on_branch_continued("fix/login", "/worktree")
+
+        (created,) = _artifact_events(telemetry_events, "vibe.artifact_created")
+        assert created["properties"]["source"] == "checked_out"
+
+    @pytest.mark.asyncio
+    async def test_a_gitlab_remote_resolves_with_glab(
+        self, service: SessionArtifactService, monkeypatch: pytest.MonkeyPatch
+    ):
+        _patch_checkout_remote(monkeypatch, "https://gitlab.com/g/p.git")
+        resolve = _patch_checkout_resolution(monkeypatch, None)
+
+        assert await service.on_branch_continued("fix/login", "/worktree") == []
+        resolve.assert_awaited_once_with(
+            CheckedOutPullRequest(provider="gitlab", ref="fix/login"), "/worktree"
+        )
+
+    @pytest.mark.asyncio
+    async def test_another_forge_resolves_nothing(
+        self, service: SessionArtifactService, monkeypatch: pytest.MonkeyPatch
+    ):
+        _patch_checkout_remote(monkeypatch, "https://bitbucket.org/o/r.git")
+        resolve = _patch_checkout_resolution(monkeypatch, _CHECKED_OUT)
+
+        assert await service.on_branch_continued("fix/login", "/worktree") == []
+        resolve.assert_not_awaited()
+
+
 class TestWireProjection:
     """The wire projection converts the storage checks model explicitly."""
 
@@ -4135,3 +4068,806 @@ class TestWireProjection:
         from vibe.app_server._session_artifacts import _to_public_checks
 
         assert _to_public_checks(None) is None
+
+
+def _stored_dismiss_host(tmp_path: Path) -> Any:
+    host = _artifact_host(tmp_path, pr_monitoring=True, auto_fix=True)
+    # The inert harness has no stored cwd to check the PRs' checkouts against.
+    host._stored_auto_fixable = AsyncMock(return_value=[])
+    return host
+
+
+_NO_AUTOMATIONS = {
+    "had_auto_fix": False,
+    "had_archive_on_merge": False,
+    "had_auto_merge": False,
+}
+
+
+class TestDismiss:
+    @pytest.mark.asyncio
+    async def test_a_dismissed_pr_leaves_the_session_and_is_saved(
+        self, service: SessionArtifactService, session_dir: Path
+    ) -> None:
+        artifact = _seed_service_with_artifact(service)
+
+        dismissed = await service.dismiss(artifact.id, **_NO_AUTOMATIONS)
+
+        assert dismissed == artifact
+        assert service.list_artifacts() == []
+        assert service.watched() == []
+        on_disk = json.loads((session_dir / "meta.json").read_text(encoding="utf-8"))
+        assert on_disk["artifacts"] == []
+        assert [a["id"] for a in on_disk["dismissed_artifacts"]] == [artifact.id]
+        reloaded = SessionArtifactService(
+            session_id=SESSION_ID, session_dir=session_dir
+        )
+        reloaded.load(SessionMetadata.model_validate(on_disk))
+        assert reloaded.list_artifacts() == []
+        assert reloaded.find_dismissed(artifact.id) == artifact
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_id_dismisses_nothing(
+        self, service: SessionArtifactService
+    ) -> None:
+        artifact = _seed_service_with_artifact(service)
+
+        assert await service.dismiss("no-such-artifact", **_NO_AUTOMATIONS) is None
+        assert service.list_artifacts() == [artifact]
+
+    @pytest.mark.asyncio
+    async def test_two_dismisses_waiting_on_a_save_dismiss_once(
+        self, session_dir: Path
+    ) -> None:
+        lock = asyncio.Lock()
+        service = SessionArtifactService(
+            session_id=SESSION_ID, session_dir=session_dir, metadata_lock=lock
+        )
+        artifact = _seed_service_with_artifact(service)
+
+        async with lock:
+            first = asyncio.create_task(service.dismiss(artifact.id, **_NO_AUTOMATIONS))
+            second = asyncio.create_task(
+                service.dismiss(artifact.id, **_NO_AUTOMATIONS)
+            )
+            await asyncio.sleep(0)
+
+        assert await first == artifact
+        assert await second is None
+        assert service.list_dismissed() == [artifact]
+
+    @pytest.mark.asyncio
+    async def test_creating_the_pr_again_does_not_bring_it_back(
+        self, service: SessionArtifactService
+    ) -> None:
+        [artifact] = await service.on_shell_effect(
+            GH_COMMAND, GH_STDOUT, "", "completed"
+        )
+        await service.dismiss(artifact.id, **_NO_AUTOMATIONS)
+
+        again = await service.on_shell_effect(GH_COMMAND, GH_STDOUT, "", "completed")
+
+        assert again == []
+        assert service.list_artifacts() == []
+
+    @pytest.mark.asyncio
+    async def test_checking_the_pr_out_does_not_bring_it_back(
+        self, service: SessionArtifactService
+    ) -> None:
+        [artifact] = await service.on_shell_effect(
+            GH_COMMAND, GH_STDOUT, "", "completed"
+        )
+        await service.dismiss(artifact.id, **_NO_AUTOMATIONS)
+
+        again = await service.on_shell_effect(
+            "gh pr checkout https://github.com/mistralai/vibe/pull/123",
+            "",
+            "",
+            "completed",
+            cwd=None,
+            returncode=0,
+        )
+
+        assert again == []
+        assert service.list_artifacts() == []
+
+    @pytest.mark.asyncio
+    async def test_a_replacement_session_keeps_the_pr_dismissed(
+        self, service: SessionArtifactService, tmp_path: Path
+    ) -> None:
+        [artifact] = await service.on_shell_effect(
+            GH_COMMAND, GH_STDOUT, "", "completed"
+        )
+        await service.dismiss(artifact.id, **_NO_AUTOMATIONS)
+        replacement_id = "01929a3b-7c4d-7e5f-8a9b-0c1d2e3f4a99"
+        replacement_dir = tmp_path / "sessions" / replacement_id
+        replacement_dir.mkdir(parents=True)
+        _write_metadata(replacement_dir, session_id=replacement_id)
+        replacement = SessionArtifactService(
+            session_id=replacement_id, session_dir=replacement_dir
+        )
+
+        await replacement.carry_dismissed(service.list_dismissed())
+        again = await replacement.on_shell_effect(
+            GH_COMMAND, GH_STDOUT, "", "completed"
+        )
+
+        assert again == []
+        [carried] = replacement.list_dismissed()
+        assert carried.session_id == replacement_id
+        assert carried.id != artifact.id
+        on_disk = json.loads(
+            (replacement_dir / "meta.json").read_text(encoding="utf-8")
+        )
+        assert [a["id"] for a in on_disk["dismissed_artifacts"]] == [carried.id]
+
+    @pytest.mark.asyncio
+    async def test_the_dismissal_is_counted(self, session_dir: Path) -> None:
+        telemetry = MagicMock(spec=SessionTelemetry)
+        service = SessionArtifactService(
+            session_id=SESSION_ID, session_dir=session_dir, telemetry=telemetry
+        )
+        artifact = _seed_service_with_artifact(service)
+
+        await service.dismiss(
+            artifact.id,
+            had_auto_fix=True,
+            had_archive_on_merge=False,
+            had_auto_merge=True,
+        )
+
+        telemetry.record_artifact_dismissed.assert_called_once_with(
+            provider="github",
+            state="open",
+            had_auto_fix=True,
+            had_archive_on_merge=False,
+            had_auto_merge=True,
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_failed_save_keeps_the_pr_listed(
+        self, session_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vibe.app_server._session_data_store import SessionDataStore
+
+        telemetry = MagicMock(spec=SessionTelemetry)
+        seen: list[tuple[list[SessionArtifact], list[SessionArtifact]]] = []
+        service = SessionArtifactService(
+            session_id=SESSION_ID,
+            session_dir=session_dir,
+            telemetry=telemetry,
+            on_artifacts_changed=lambda artifacts, dismissed, _worktrees: seen.append((
+                artifacts,
+                dismissed,
+            )),
+        )
+        artifact = _seed_service_with_artifact(service)
+        recorded_meanwhile = artifact.model_copy(
+            update={
+                "id": "01929a3b-7c4d-7e5f-8a9b-0c1d2e3f4a5d",
+                "external_key": "github.com/mistralai/vibe/pull/124",
+                "external_url": "https://github.com/mistralai/vibe/pull/124",
+                "discovered_at": "2026-10-13T10:06:00+00:00",
+            }
+        )
+
+        async def fail_after_a_record(fields: dict[str, Any]) -> NoReturn:
+            service._artifacts[recorded_meanwhile.external_key] = recorded_meanwhile
+            raise OSError("disk full")
+
+        monkeypatch.setattr(
+            SessionDataStore,
+            "patch_metadata_fields",
+            lambda _store, fields: fail_after_a_record(fields),
+        )
+
+        with pytest.raises(OSError, match="disk full"):
+            await service.dismiss(artifact.id, **_NO_AUTOMATIONS)
+
+        assert service.list_artifacts() == [artifact, recorded_meanwhile]
+        assert service.list_dismissed() == []
+        assert seen[-1] == ([artifact, recorded_meanwhile], [])
+        telemetry.record_artifact_dismissed.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_stored_session_turns_off_archive_on_merge_and_drops_the_pr(
+        self, tmp_path: Path, github: _GitHub, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        artifact = _stored_github_artifact(tmp_path)
+        github.snapshot = _snapshot()
+        _patch_set_auto_merge(
+            monkeypatch, Mock(side_effect=AssertionError("GitHub must not be called"))
+        )
+        host = _stored_dismiss_host(tmp_path)
+        await _archive_on_merge(host, artifact)
+
+        try:
+            response = await host.run_artifact_action(_dismiss(artifact))
+            repeated = await host.run_artifact_action(_dismiss(artifact))
+        finally:
+            await _close_cache()
+
+        assert response.artifact.id == artifact.id
+        assert repeated.artifact.id == artifact.id
+        listed = await host.list_artifacts(ArtifactsListParams(session_id=SESSION_ID))
+        assert listed.artifacts == []
+        assert _stored_automations(tmp_path) == [(False, False)]
+
+    @pytest.mark.asyncio
+    async def test_auto_merge_set_on_github_since_the_last_read_is_turned_off_first(
+        self, tmp_path: Path, github: _GitHub, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        artifact = _stored_github_artifact(tmp_path)
+        # Nothing read it before: the cache cannot know auto-merge is on.
+        github.snapshot = _snapshot(is_auto_merge_enabled=True)
+        subscriptions_when_called: list[list[tuple[bool, bool]]] = []
+
+        def set_auto_merge(gh_path, host, ref, *, enabled):
+            subscriptions_when_called.append(_stored_automations(tmp_path))
+            github.snapshot = _snapshot(is_auto_merge_enabled=enabled)
+
+        _patch_set_auto_merge(monkeypatch, set_auto_merge)
+        host = _stored_dismiss_host(tmp_path)
+        host._stored_auto_fixable = AsyncMock(return_value=[artifact.external_key])
+        await _auto_fix(host, artifact)
+        await _archive_on_merge(host, artifact)
+
+        try:
+            await host.run_artifact_action(_dismiss(artifact))
+        finally:
+            await _close_cache()
+
+        assert subscriptions_when_called == [[(True, True)]]
+        assert _stored_automations(tmp_path) == [(False, False)]
+        listed = await host.list_artifacts(ArtifactsListParams(session_id=SESSION_ID))
+        assert listed.artifacts == []
+
+    @pytest.mark.asyncio
+    async def test_a_pr_reopened_since_the_last_read_has_auto_merge_turned_off(
+        self, tmp_path: Path, github: _GitHub, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vibe.app_server._pull_request_cache import pull_request_cache
+
+        artifact = _stored_github_artifact(tmp_path)
+        assert artifact.details is not None
+        github.snapshot = _snapshot(state="closed")
+        await pull_request_cache().read_now(artifact.external_key, artifact.details)
+        github.snapshot = _snapshot(is_auto_merge_enabled=True)
+        calls: list[bool] = []
+
+        def set_auto_merge(gh_path, host, ref, *, enabled):
+            calls.append(enabled)
+            github.snapshot = _snapshot(is_auto_merge_enabled=enabled)
+
+        _patch_set_auto_merge(monkeypatch, set_auto_merge)
+        host = _stored_dismiss_host(tmp_path)
+
+        try:
+            await host.run_artifact_action(_dismiss(artifact))
+        finally:
+            await _close_cache()
+
+        assert calls == [False]
+        listed = await host.list_artifacts(ArtifactsListParams(session_id=SESSION_ID))
+        assert listed.artifacts == []
+
+    @pytest.mark.asyncio
+    async def test_a_github_refusal_changes_nothing(
+        self, tmp_path: Path, github: _GitHub, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vibe.core.git.forge_sync import GitHubRefusedError
+
+        artifact = _stored_github_artifact(tmp_path)
+        github.snapshot = _snapshot(is_auto_merge_enabled=True)
+
+        def refuse(gh_path, host, ref, *, enabled):
+            raise GitHubRefusedError("Must have admin rights")
+
+        _patch_set_auto_merge(monkeypatch, refuse)
+        host = _stored_dismiss_host(tmp_path)
+        await _archive_on_merge(host, artifact)
+
+        try:
+            with pytest.raises(RequestFailure, match="admin rights"):
+                await host.run_artifact_action(_dismiss(artifact))
+        finally:
+            await _close_cache()
+
+        listed = await host.list_artifacts(ArtifactsListParams(session_id=SESSION_ID))
+        assert [a.id for a in listed.artifacts] == [artifact.id]
+        assert _stored_automations(tmp_path) == [(False, True)]
+
+    @pytest.mark.parametrize(
+        ("last_read", "dismissed"),
+        [
+            pytest.param(None, False, id="never-read"),
+            pytest.param({"is_auto_merge_enabled": True}, False, id="auto-merge-on"),
+            pytest.param({"is_auto_merge_enabled": False}, True, id="auto-merge-off"),
+            pytest.param({"state": "closed"}, True, id="closed"),
+            pytest.param({"state": "merged"}, True, id="merged"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_while_github_cannot_be_read_only_a_pr_that_may_auto_merge_stays(
+        self,
+        tmp_path: Path,
+        github: _GitHub,
+        monkeypatch: pytest.MonkeyPatch,
+        last_read: dict[str, Any] | None,
+        dismissed: bool,
+    ) -> None:
+        from vibe.app_server._pull_request_cache import pull_request_cache
+
+        artifact = _stored_github_artifact(tmp_path)
+        assert artifact.details is not None
+        if last_read is not None:
+            github.snapshot = _snapshot(**last_read)
+            await pull_request_cache().read_now(artifact.external_key, artifact.details)
+        github.snapshot = None
+        _patch_set_auto_merge(
+            monkeypatch, Mock(side_effect=AssertionError("GitHub must not be called"))
+        )
+        host = _stored_dismiss_host(tmp_path)
+        await _archive_on_merge(host, artifact)
+
+        try:
+            if dismissed:
+                await host.run_artifact_action(_dismiss(artifact))
+            else:
+                with pytest.raises(RequestFailure, match="may be on") as refused:
+                    await host.run_artifact_action(_dismiss(artifact))
+                assert refused.value.code is ProtocolErrorCode.INVALID_REQUEST
+        finally:
+            await _close_cache()
+
+        listed = await host.list_artifacts(ArtifactsListParams(session_id=SESSION_ID))
+        assert [a.id for a in listed.artifacts] == ([] if dismissed else [artifact.id])
+        assert _stored_automations(tmp_path) == [(False, not dismissed)]
+
+    @pytest.mark.asyncio
+    async def test_a_dismiss_that_fails_halfway_completes_on_retry(
+        self, tmp_path: Path, github: _GitHub, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vibe.app_server import _unified_harness_backend_adapter as module
+
+        artifact = _stored_github_artifact(tmp_path)
+        github.snapshot = _snapshot(is_auto_merge_enabled=True)
+        calls: list[bool] = []
+
+        def set_auto_merge(gh_path, host, ref, *, enabled):
+            calls.append(enabled)
+            github.snapshot = _snapshot(is_auto_merge_enabled=enabled)
+
+        _patch_set_auto_merge(monkeypatch, set_auto_merge)
+        host = _stored_dismiss_host(tmp_path)
+        await _archive_on_merge(host, artifact)
+        real = module.set_stored_subscription
+        failures = iter([SessionBackendError(ProtocolErrorCode.INTERNAL_ERROR, "io")])
+
+        async def fail_once(*args: Any, **kwargs: Any) -> Any:
+            if (failure := next(failures, None)) is not None:
+                raise failure
+            return await real(*args, **kwargs)
+
+        monkeypatch.setattr(module, "set_stored_subscription", fail_once)
+
+        try:
+            with pytest.raises(SessionBackendError, match="io"):
+                await host.run_artifact_action(_dismiss(artifact))
+            listed = await host.list_artifacts(
+                ArtifactsListParams(session_id=SESSION_ID)
+            )
+            assert [a.id for a in listed.artifacts] == [artifact.id]
+            await host.run_artifact_action(_dismiss(artifact))
+        finally:
+            await _close_cache()
+
+        assert calls == [False]
+        assert _stored_automations(tmp_path) == [(False, False)]
+        listed = await host.list_artifacts(ArtifactsListParams(session_id=SESSION_ID))
+        assert listed.artifacts == []
+
+    @pytest.mark.asyncio
+    async def test_a_session_another_process_holds_is_left_alone(
+        self, tmp_path: Path, github: _GitHub, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from mistralai_vibe_local_harness.vibe._storage import SessionLease
+
+        artifact = _stored_github_artifact(tmp_path)
+        github.snapshot = _snapshot(is_auto_merge_enabled=True)
+        _patch_set_auto_merge(
+            monkeypatch, Mock(side_effect=AssertionError("GitHub must not be called"))
+        )
+        host = _stored_dismiss_host(tmp_path)
+        lease = SessionLease(tmp_path, SESSION_ID)
+        lease.acquire()
+
+        try:
+            with pytest.raises(SessionBackendError, match="Another Vibe") as refused:
+                await host.run_artifact_action(_dismiss(artifact))
+        finally:
+            lease.release()
+            await _close_cache()
+
+        assert refused.value.code is ProtocolErrorCode.INVALID_REQUEST
+        listed = await host.list_artifacts(ArtifactsListParams(session_id=SESSION_ID))
+        assert [a.id for a in listed.artifacts] == [artifact.id]
+
+    @pytest.mark.asyncio
+    async def test_an_attached_session_turns_everything_off_and_reports_it(
+        self, tmp_path: Path, github: _GitHub, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        github.snapshot = _snapshot(is_auto_merge_enabled=True)
+
+        def set_auto_merge(gh_path, host, ref, *, enabled):
+            github.snapshot = _snapshot(is_auto_merge_enabled=enabled)
+
+        _patch_set_auto_merge(monkeypatch, set_auto_merge)
+        services = FakeSessionBackendServices()
+        adapter = _artifact_adapter(
+            tmp_path, pr_monitoring=True, auto_fix=True, services=services
+        )
+        adapter._artifact_service._session_dir.mkdir(parents=True, exist_ok=True)
+        telemetry = MagicMock(spec=SessionTelemetry)
+        adapter._artifact_service._telemetry = telemetry
+        artifact = _seed_service_with_artifact(adapter._artifact_service)
+        host = _artifact_host(tmp_path, pr_monitoring=True, auto_fix=True)
+        host._adapters[SESSION_ID] = adapter
+        await _archive_on_merge(host, artifact)
+        services.notifications.clear()
+
+        try:
+            await host.run_artifact_action(_dismiss(artifact))
+        finally:
+            await _close_cache()
+
+        assert adapter._artifact_service.list_artifacts() == []
+        assert adapter._artifact_service.find_dismissed(artifact.id) == artifact
+        telemetry.record_artifact_dismissed.assert_called_once_with(
+            provider="github",
+            state="open",
+            had_auto_fix=False,
+            had_archive_on_merge=True,
+            had_auto_merge=True,
+        )
+        [subscription] = adapter._subscriptions.snapshot()
+        assert subscription.archive_on_merge is None
+        method, params = services.notifications[-1]
+        assert method == "subscriptions/updated"
+        assert isinstance(params, SubscriptionsUpdatedParams)
+        assert [item.archive_on_merge for item in params.subscriptions] == [False]
+
+
+def _dismiss(artifact: SessionArtifact) -> ArtifactsRunActionParams:
+    return ArtifactsRunActionParams(
+        session_id=SESSION_ID, artifact_id=artifact.id, action=DismissArtifactAction()
+    )
+
+
+async def _auto_fix(host: Any, artifact: SessionArtifact) -> None:
+    await host.set_subscription(
+        SubscriptionsSetParams(
+            session_id=SESSION_ID, external_key=artifact.external_key, enabled=True
+        )
+    )
+
+
+async def _archive_on_merge(host: Any, artifact: SessionArtifact) -> None:
+    await host.set_subscription(
+        SubscriptionsSetParams(
+            session_id=SESSION_ID,
+            external_key=artifact.external_key,
+            archive_on_merge=True,
+        )
+    )
+
+
+def _stored_automations(tmp_path: Path) -> list[tuple[bool, bool]]:
+    from vibe.app_server._session_subscriptions import (
+        SUBSCRIPTIONS_FILE,
+        read_stored_subscriptions,
+    )
+
+    return [
+        (item.enabled, item.archive_on_merge is not None)
+        for item in read_stored_subscriptions(
+            tmp_path / "unified" / SESSION_ID / SUBSCRIPTIONS_FILE
+        )
+    ]
+
+
+_REF = GitHubPullRequestRef("mistralai", "dashboard", 86105)
+
+
+class TestAttachGitHubPullRequest:
+    @pytest.fixture(autouse=True)
+    def readable(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            "vibe.app_server._session_artifacts.find_cli_binary", lambda name: name
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_number_attaches_the_checkouts_pull_request_once(
+        self, service: SessionArtifactService, github: _GitHub
+    ) -> None:
+        from vibe.app_server import _pull_request_cache as cache_module
+
+        github.snapshot = _snapshot()
+
+        first, attached = await service.attach_github_pull_request(_REF)
+        again, attached_again = await service.attach_github_pull_request(_REF)
+
+        assert first.external_key == "github.com/mistralai/dashboard/pull/86105"
+        assert first.external_url == "https://github.com/mistralai/dashboard/pull/86105"
+        assert (attached, attached_again) == (True, False)
+        assert github.reads == 1
+        assert cache_module.pull_request_cache().get(first.external_key) is not None
+        assert again.id == first.id
+        assert [artifact.id for artifact in service.list_artifacts()] == [first.id]
+
+    @pytest.mark.asyncio
+    async def test_a_dismissed_pull_request_is_not_attached_again(
+        self, service: SessionArtifactService, github: _GitHub
+    ) -> None:
+        github.snapshot = _snapshot()
+        artifact, _ = await service.attach_github_pull_request(_REF)
+        await service.dismiss(artifact.id, **_NO_AUTOMATIONS)
+
+        with pytest.raises(PullRequestAttachError, match="was dismissed"):
+            await service.attach_github_pull_request(_REF)
+
+        assert service.list_artifacts() == []
+
+    @pytest.mark.asyncio
+    async def test_an_attached_pull_request_is_logged_as_attached(
+        self, session_dir: Path, github: _GitHub, telemetry_events: list[dict[str, Any]]
+    ) -> None:
+        github.snapshot = _snapshot()
+        service = _telemetry_service(session_dir)
+
+        await service.attach_github_pull_request(_REF)
+
+        (created,) = _artifact_events(telemetry_events, "vibe.artifact_created")
+        assert created["properties"]["source"] == "attached"
+        assert _artifact_events(telemetry_events, "vibe.artifact_detected") == []
+
+    @pytest.mark.asyncio
+    async def test_a_pull_request_github_cannot_read_is_not_attached(
+        self, service: SessionArtifactService, github: _GitHub
+    ) -> None:
+        github.snapshot = None
+
+        with pytest.raises(PullRequestAttachError, match="Could not read"):
+            await service.attach_github_pull_request(
+                GitHubPullRequestRef("mistralai", "dashboard", 99999)
+            )
+
+        assert service.list_artifacts() == []
+
+    @pytest.mark.asyncio
+    async def test_a_pull_request_is_not_read_while_github_reads_are_paused(
+        self, service: SessionArtifactService, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vibe.app_server import _pull_request_cache as cache_module
+        from vibe.core.git.forge_sync import RateLimitedSyncError
+
+        checks: list[object] = []
+
+        def rate_limited(*args: object, **kwargs: object) -> NoReturn:
+            checks.append(args)
+            raise RateLimitedSyncError("rate limited", reset_at=time.time() + 600)
+
+        monkeypatch.setattr(cache_module, "read_github_checks", rate_limited)
+
+        try:
+            for _ in range(2):
+                with pytest.raises(PullRequestAttachError, match="rate limiting"):
+                    await service.attach_github_pull_request(_REF)
+        finally:
+            await _close_cache()
+
+        assert len(checks) == 1
+        assert service.list_artifacts() == []
+
+    @pytest.mark.asyncio
+    async def test_a_pull_request_not_shown_is_not_attached_when_asked_not_to(
+        self, service: SessionArtifactService, github: _GitHub
+    ) -> None:
+        github.snapshot = _snapshot()
+
+        with pytest.raises(PullRequestAttachError, match="does not show"):
+            await service.attach_github_pull_request(_REF, attach_missing=False)
+
+        assert service.list_artifacts() == []
+
+
+# github-mcp-server v2.3.0 (pkg/github/pullrequests.go, CreatePullRequest),
+# which connector_github_app runs, answers {"id", "url"} with the PR's html_url.
+GH_TOOL_OUTPUT = (
+    '{"id":"5645630404","url":"https://github.com/mistralai/vibe/pull/123"}'
+)
+GH_TOOL_INPUT: dict[str, object] = {
+    "owner": "mistralai",
+    "repo": "vibe",
+    "base": "main",
+    "head": "fix/login",
+    "title": "Fix login",
+    "draft": True,
+}
+
+
+def _tool_effect_entry(
+    effect_id: str,
+    *,
+    tool_name: str = "connector_github_app.create_pull_request",
+    tool_input: dict[str, object] | None = None,
+    output_text: str = GH_TOOL_OUTPUT,
+    status: str = "completed",
+) -> dict[str, Any]:
+    return {
+        "type": "effect",
+        "id": effect_id,
+        "detail": {
+            "kind": "tool",
+            "toolName": tool_name,
+            "input": GH_TOOL_INPUT if tool_input is None else tool_input,
+        },
+        "state": {
+            "status": status,
+            "output": {
+                "type": "success",
+                "content": [{"type": "text", "text": output_text}],
+            },
+            "outputText": output_text,
+        },
+    }
+
+
+class TestToolCreatedPullRequests:
+    @pytest.mark.asyncio
+    async def test_records_the_pull_request(
+        self, session_dir: Path, telemetry_events: list[dict[str, Any]]
+    ) -> None:
+        service = _telemetry_service(session_dir)
+
+        [artifact] = await service.on_tool_effect(
+            "connector_github_app.create_pull_request",
+            GH_TOOL_INPUT,
+            GH_TOOL_OUTPUT,
+            message_id="msg-1",
+        )
+
+        assert isinstance(artifact, GitHubPullRequestArtifact)
+        assert artifact.external_key == "github.com/mistralai/vibe/pull/123"
+        assert artifact.details is not None
+        assert artifact.details.state == "draft"
+        (detected,) = _artifact_events(telemetry_events, "vibe.artifact_detected")
+        assert detected["properties"]["provider"] == "github"
+        assert detected["properties"]["cli_source"] == "tool"
+        assert detected["properties"]["message_id"] == "msg-1"
+        (created,) = _artifact_events(telemetry_events, "vibe.artifact_created")
+        assert created["properties"]["source"] == "detected"
+        assert created["properties"]["is_draft"] is True
+
+    @pytest.mark.asyncio
+    async def test_a_pull_request_the_shell_already_recorded_is_not_recorded_twice(
+        self, service: SessionArtifactService
+    ) -> None:
+        await service.on_shell_effect(GH_COMMAND, GH_STDOUT, "", "completed")
+
+        assert (
+            await service.on_tool_effect(
+                "mcp_github.create_pull_request", GH_TOOL_INPUT, GH_TOOL_OUTPUT
+            )
+            == []
+        )
+        assert len(service.list_artifacts()) == 1
+
+    @pytest.mark.asyncio
+    async def test_an_output_without_a_pull_request_is_detected_but_not_recorded(
+        self, session_dir: Path, telemetry_events: list[dict[str, Any]]
+    ) -> None:
+        service = _telemetry_service(session_dir)
+
+        assert (
+            await service.on_tool_effect(
+                "connector_github_app.create_pull_request",
+                GH_TOOL_INPUT,
+                "Pull request created.",
+            )
+            == []
+        )
+
+        assert len(_artifact_events(telemetry_events, "vibe.artifact_detected")) == 1
+        assert _artifact_events(telemetry_events, "vibe.artifact_created") == []
+        assert (
+            _artifact_events(telemetry_events, "vibe.artifact_detection_failed") == []
+        )
+
+    @pytest.mark.asyncio
+    async def test_other_tools_are_ignored(
+        self, session_dir: Path, telemetry_events: list[dict[str, Any]]
+    ) -> None:
+        service = _telemetry_service(session_dir)
+
+        assert (
+            await service.on_tool_effect(
+                "connector_github_app.create_pull_request_review_comment_reply",
+                GH_TOOL_INPUT,
+                GH_TOOL_OUTPUT,
+            )
+            == []
+        )
+        assert telemetry_events == []
+
+    @pytest.mark.asyncio
+    async def test_a_gitlab_merge_request_keeps_its_project_id(
+        self, service: SessionArtifactService, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        resolve = AsyncMock(return_value=None)
+        monkeypatch.setattr(
+            "vibe.app_server._session_artifacts.resolve_gitlab_repo_id", resolve
+        )
+
+        # zereight gitlab-mcp (index.ts, create_merge_request) answers the
+        # GitLab merge request as JSON.
+        [artifact] = await service.on_tool_effect(
+            "mcp_gitlab.create_merge_request",
+            {"project_id": "team/project", "source_branch": "fix", "title": "Fix"},
+            '{"iid":7,"project_id":42,'
+            '"web_url":"https://gitlab.com/team/project/-/merge_requests/7"}',
+        )
+
+        assert isinstance(artifact, GitLabMergeRequestArtifact)
+        assert artifact.details is not None
+        assert artifact.details.repo_id == 42
+        assert artifact.details.state == "open"
+        resolve.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_collects_completed_creation_tool_effects_only(
+        self, tmp_path: Path
+    ) -> None:
+        adapter = _artifact_adapter(tmp_path)
+        adapter._collect_pending_shell_effects(
+            _state_with_entries(
+                _tool_effect_entry("e-1"),
+                _tool_effect_entry("e-2", status="failed"),
+                _tool_effect_entry("e-3", status="running"),
+                _tool_effect_entry(
+                    "e-4", tool_name="mcp_github.create_pull_request_with_copilot"
+                ),
+                _tool_effect_entry("e-5", tool_input=cast(Any, ["not", "a", "map"])),
+            )
+        )
+        assert [e.effect_id for e in adapter._pending_shell_effects] == ["e-1"]
+        assert adapter._processed_effect_ids == {(SESSION_ID, "e-1")}
+
+    @pytest.mark.asyncio
+    async def test_collect_then_drain_records_and_notifies(
+        self, tmp_path: Path
+    ) -> None:
+        services = FakeSessionBackendServices()
+        adapter = _artifact_adapter(tmp_path, services=services)
+        adapter._collect_shell_effects(
+            "child-1",
+            [_tool_effect_entry("e-1", tool_name="mcp_github.create_pull_request")],
+        )
+
+        await adapter._drain_pending_shell_effects()
+
+        [artifact] = adapter._artifact_service.list_artifacts()
+        assert artifact.external_key == "github.com/mistralai/vibe/pull/123"
+        assert [method for method, _ in services.notifications] == ["artifacts/created"]
+
+    @pytest.mark.asyncio
+    async def test_a_seeded_tool_effect_is_not_recollected(
+        self, tmp_path: Path
+    ) -> None:
+        adapter = _artifact_adapter(tmp_path)
+        history = _state_with_entries(_tool_effect_entry("e-1"))
+
+        adapter._seed_artifact_effects(history)
+        adapter._collect_pending_shell_effects(history)
+
+        assert adapter._pending_shell_effects == []

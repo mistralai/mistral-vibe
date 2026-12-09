@@ -527,10 +527,10 @@ class ClientEvent(Event):
 
     A payload of a type added after your SDK version, or with a value or a union variant
     added after it (a status, a kind, an operation), reads as `UnknownEventPayload`, so the
-    reader can skip it. History entries and content blocks of a type added after your SDK
-    version are the exception: they read as `UnknownHistoryEntry` and
-    `UnknownContentBlock`, and the event keeps its type. A payload that is malformed, a
-    wrong JSON type, a missing field or a missing tag, still fails.
+    reader can skip it. History entries and content blocks of a type, and callbacks of a kind,
+    added after your SDK version are the exception: they read as `UnknownHistoryEntry`,
+    `UnknownContentBlock` and `UnknownCallback`, and the event keeps its type. A payload that
+    is malformed, a wrong JSON type, a missing field or a missing tag, still fails.
     """
 
     payload: ClientEventPayload  # pyright: ignore[reportIncompatibleVariableOverride]

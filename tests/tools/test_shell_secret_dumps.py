@@ -2574,6 +2574,6 @@ def test_powershell_holds_windows_git_suffixes(command: str) -> None:
 
 def test_repeated_env_split_flags_do_not_blow_up_recursively() -> None:
     cmd = "env " + "-S " * 25 + "echo hi"
-    started = time.monotonic()
+    started = time.thread_time()
     _dump(cmd)
-    assert time.monotonic() - started < 0.2
+    assert time.thread_time() - started < 0.2

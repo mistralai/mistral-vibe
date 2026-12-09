@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from enum import StrEnum, auto
 import logging
-import os
 from pathlib import Path
 import re
 import shlex
@@ -35,6 +34,7 @@ from vibe.core.config._defaults import (
 from vibe.core.paths import SESSION_LOG_DIR
 from vibe.core.types import Backend
 from vibe.utils.platform import is_windows
+from vibe.utils.session_environment import session_getenv
 
 logger = logging.getLogger(__name__)
 
@@ -427,7 +427,9 @@ class MCPStaticAuth(BaseModel):
         if (
             not has_explicit_api_key_header
             and self.api_key_env
-            and (token := os.getenv(self.api_key_env))
+            # The session's environment, else the process's: never a stored
+            # provider key (keyring, ``.env``), which this variable may name.
+            and (token := session_getenv(self.api_key_env))
         ):
             hdrs[self.api_key_header] = self.api_key_format.format(token=token)
         return hdrs
@@ -438,7 +440,8 @@ class MCPOAuth(BaseModel):
 
     type: Literal["oauth"]
     scopes: list[str] = Field(
-        description="OAuth scopes to request. Pass an empty list to accept the AS default."
+        default_factory=list,
+        description="OAuth scopes to request. Empty or omitted accepts the AS default.",
     )
     client_id: str | None = Field(
         default=None,

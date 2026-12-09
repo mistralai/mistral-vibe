@@ -227,6 +227,7 @@ fn programmatic_pre_tool_skip_commits_the_normalized_result() {
     assert_eq!(observations[0]["type"], "tool_result_committed");
     assert_eq!(observations[0]["action_id"], tool_action_id);
     assert_eq!(observations[0]["call_id"], tool_call_id);
+    assert!(observations[0].get("duration_ms").is_none());
     assert_eq!(
         observations[0]["call"],
         hook_action["input"]["tool_call"]["call"]
@@ -329,6 +330,7 @@ fn programmatic_pre_tool_skip_without_visible_reason_keeps_the_generic_message()
         .as_array()
         .expect("observations are an array");
     assert_eq!(observations[0]["type"], "tool_result_committed");
+    assert!(observations[0].get("duration_ms").is_none());
     assert_eq!(observations[0]["result"]["error"]["code"], "tool_skipped");
     assert_eq!(observations[0]["result"]["content"], reason);
     assert_eq!(
@@ -510,6 +512,7 @@ fn programmatic_post_tool_failure_commits_only_the_hook_failure() {
     assert_eq!(observations[0]["type"], "tool_result_committed");
     assert_eq!(observations[0]["action_id"], tool_action["action_id"]);
     assert_eq!(observations[0]["call_id"], tool_action["call_id"]);
+    assert_eq!(observations[0]["duration_ms"], 1);
     assert_eq!(observations[0]["result"]["type"], "failure");
     assert_eq!(observations[0]["result"]["error"]["code"], "hook_timeout");
     assert_eq!(
@@ -588,12 +591,12 @@ fn parallel_programmatic_tools_survive_checkpoint_restore() {
 
     // Do
     let uninterrupted_second = accepted_value(uninterrupted.apply(input(3, second_result.clone())));
-    let restored_second = accepted_value(restored.apply(input(1, second_result)));
+    let restored_second = accepted_value(restored.apply(input_at(1, 3, second_result)));
     let uninterrupted_checkpoint_after_second = checkpoint_value(&uninterrupted);
     let restored_checkpoint_after_second = checkpoint_value(&restored);
     let uninterrupted_completed =
         accepted_value(uninterrupted.apply(input(4, first_result.clone())));
-    let restored_completed = accepted_value(restored.apply(input(2, first_result)));
+    let restored_completed = accepted_value(restored.apply(input_at(2, 4, first_result)));
 
     // Assert
     assert_eq!(

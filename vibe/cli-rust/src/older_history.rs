@@ -37,16 +37,27 @@ pub struct OlderHistory {
     loading: bool,
 }
 
+/// Whether the shown history has an older page left that the transcript top can load.
+fn can_page(app: &App) -> bool {
+    // A layout that left out its oldest entries can no longer place older rows.
+    app.view.transcript_cache.trimmed() == 0
+        && app.subagents.viewed_subagent_id.is_none()
+        // A switch paints the preview's copy of a session not resumed yet.
+        && !crate::sessions_page::switching(app)
+        && app.view.transcript.history_before_cursor().is_some()
+}
+
+/// Whether an older page is loading or can still load.
+pub fn pending(app: &App) -> bool {
+    app.older_history.loading || can_page(app)
+}
+
 /// Load the older history page for the shown history, live or a `/resume` preview.
 pub fn load_older_history_page(app: &mut App, client: &Arc<Client>) {
-    // A saturated `u16` document height can no longer place older rows.
     if app.older_history.loading
         || !app.view.at_top
-        || app.view.last_total == u16::MAX
-        || app.subagents.viewed_subagent_id.is_some()
         || app.view.transcript_cache.preparing_history()
-        // A switch paints the preview's copy of a session not resumed yet.
-        || crate::sessions_page::switching(app)
+        || !can_page(app)
     {
         return;
     }

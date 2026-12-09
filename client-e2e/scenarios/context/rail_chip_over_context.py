@@ -21,8 +21,8 @@ _WIDTH = 120
 _GAUGE = "ctx █▎     42.3k/200k"
 _CLICK_X = _WIDTH - len(_GAUGE) + 2
 _CLICK_CTX = f"\x1b[<0;{_CLICK_X};{_ROW}M\x1b[<0;{_CLICK_X};{_ROW}m"
-# With `/context` open the rail sits on row 23; the todo chip `≡ 0/1` ends a column before the edge.
-_CLICK_TODO = "\x1b[<0;118;23M\x1b[<0;118;23m"
+# With `/context` open the rail sits on row 23; `≡ 0/1` sits just left of ` · ⌕ search`.
+_CLICK_TODO = "\x1b[<0;107;23M\x1b[<0;107;23m"
 
 timeline: Timeline = [
     "hello\r",

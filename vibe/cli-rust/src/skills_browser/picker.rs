@@ -9,6 +9,7 @@ use super::list::navigate;
 use super::model::{self, Choice, Install, Subject, LATEST};
 use super::page::{self, Page};
 use super::pins::{effective_choice, scope_choice, sole_scope};
+use super::tracking::{self, Tracked};
 use super::State;
 use crate::app::App;
 use crate::hints::{self, action, key, Hint};
@@ -129,8 +130,11 @@ fn choose(app: &mut App, client: &Arc<Client>, scope: SkillScope, choice: Choice
             page::back(app);
         }
         Subject::Registry { skill_id, .. } => {
-            let change = changes::import(skill_id, scope, &choice);
-            if changes::change(app, client, &labels::choosing(&choice), vec![change]) {
+            let skill_id = skill_id.clone();
+            let change = changes::import(&skill_id, scope, &choice);
+            let tracked = tracking::pinned(&app.skills_browser, &skill_id, scope, &choice);
+            let label = labels::choosing(&choice);
+            if changes::change(app, client, &label, tracked, vec![change]) {
                 page::back(app);
             }
         }
@@ -151,10 +155,11 @@ fn unpin(app: &mut App, client: &Arc<Client>, scope: SkillScope) {
         choices.remove(&scope);
         return page::back(app);
     }
+    let tracked = page.subject.skill_id().map(Tracked::removed);
     let name = page.subject.name().to_owned();
     let label = labels::unpinning(&name);
     let change = SkillChange::Remove { name, scope };
-    if changes::change(app, client, &label, vec![change]) {
+    if changes::change(app, client, &label, tracked, vec![change]) {
         page::back(app);
     }
 }

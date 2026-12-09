@@ -86,6 +86,7 @@ class _PullRequestSharedEnrichment(BaseModel):
     author: str
     state: PullRequestLifecycleState
     is_in_merge_queue: bool = False
+    is_auto_merge_enabled: bool | None = None
     provider_created_at: str | None
     # When the PR/MR was last read from its provider, successfully (the same
     # meaning as cloud sessions'). A failed read keeps the previous value.
@@ -192,6 +193,15 @@ class WorktreeArtifact(BaseModel):
     discovered_at: str
 
 
+# Built once: building a TypeAdapter costs more than validating with it, and a
+# listing reads one ``meta.json`` per Session.
+_ARTIFACT_ADAPTERS: tuple[tuple[str, TypeAdapter[object]], ...] = (
+    ("artifacts", TypeAdapter(SessionArtifact)),
+    ("dismissed_artifacts", TypeAdapter(SessionArtifact)),
+    ("worktrees", TypeAdapter(WorktreeArtifact)),
+)
+
+
 def sanitize_artifacts_in_raw_metadata(
     raw: dict[str, object], *, session_dir: object = None
 ) -> dict[str, object]:
@@ -204,11 +214,7 @@ def sanitize_artifacts_in_raw_metadata(
     """
     from vibe.observability.logging import logger
 
-    adapters = (
-        ("artifacts", TypeAdapter(SessionArtifact)),
-        ("worktrees", TypeAdapter(WorktreeArtifact)),
-    )
-    for key, adapter in adapters:
+    for key, adapter in _ARTIFACT_ADAPTERS:
         entries = raw.get(key)
         if not isinstance(entries, list):
             continue

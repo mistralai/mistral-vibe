@@ -56,6 +56,7 @@ fn a_provider_without_auth_urls_maps_to_the_wizard_empty_state() {
             browser_auth_base_url: None,
             browser_auth_api_base_url: None,
             browser_auth_allow_origin_rewrite: false,
+            allow_mistral_api_key_setup: None,
         },
         theme: "auto".into(),
         supports_browser_sign_in: false,

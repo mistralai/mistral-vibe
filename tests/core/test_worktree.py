@@ -790,6 +790,16 @@ def test_creates_named_worktree_for_separate_branch(tmp_path: Path) -> None:
     assert worktree.branch == "feat/feature"
     assert _track_repo(Repo(worktree.root)).active_branch.name == "feat/feature"
     assert "feat/feature" in (head.name for head in repo.heads)
+    assert worktree.continues_branch is False
+
+
+def test_a_worktree_on_a_local_branch_continues_it(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    repo.git.branch("feat/feature")
+
+    worktree = _prepare("feature-worktree", tmp_path, branch="feat/feature")
+
+    assert worktree.continues_branch is True
 
 
 def test_prepare_worktree_forwards_branch(tmp_path: Path) -> None:
@@ -810,6 +820,7 @@ def test_reuses_named_worktree_for_separate_branch(tmp_path: Path) -> None:
     assert second.root == first.root
     assert second.branch == first.branch
     assert second.created is False
+    assert second.continues_branch is True
 
 
 def test_prepare_does_not_require_worktree_listing(
@@ -4028,6 +4039,7 @@ def test_a_branch_only_the_remote_has_is_checked_out_from_it(tmp_path: Path) -> 
 
     assert worktree.branch == "feat/pr"
     assert _track_repo(Repo(worktree.path)).head.commit.hexsha == pr_tip
+    assert worktree.continues_branch is True
 
 
 def test_a_remote_branch_is_continued_from_its_last_known_tip_when_the_fetch_fails(

@@ -1,5 +1,6 @@
 //! Config editor state keeps one authoritative value and invalidates stale geometry.
 
+use crossterm::event::MouseEventKind;
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use serde_json::json;
@@ -133,6 +134,114 @@ fn a_multiline_draft_scrolls_only_once_the_caret_leaves_the_view() {
     assert_eq!(draw(&mut app, &mut terminal), 19);
 }
 
+fn screen(terminal: &Terminal<TestBackend>) -> Vec<String> {
+    let buffer = terminal.backend().buffer();
+    (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_locked_value_opens_at_its_first_row_and_scrolls_with_the_wheel() {
+    let mut app = App::default();
+    let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+    let lines: Vec<String> = (0..30).map(|index| format!("line{index:02}")).collect();
+    let mut field = enum_field("first");
+    field.kind = "list".into();
+    field.enum_choices = Vec::new();
+    field.raw_value = json!(lines);
+    field.writable = false;
+    config_edit::open(&mut app, field);
+    let draw = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
+        terminal
+            .draw(|frame| ui::config::draw(app, frame, frame.area()))
+            .unwrap();
+        app.config_screen.edit.as_ref().unwrap().scroll
+    };
+    let wheel = |app: &mut App, kind, at: (u16, u16), times| {
+        for _ in 0..times {
+            let event = crossterm::event::MouseEvent {
+                kind,
+                column: at.0,
+                row: at.1,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            };
+            mouse::route(app, event);
+        }
+    };
+
+    assert_eq!(draw(&mut app, &mut terminal), 0);
+    let rows = screen(&terminal);
+    let y = rows.iter().position(|row| row.contains("line00")).unwrap();
+    let x = rows[y].find("line00").unwrap();
+    let at = (rows[y][..x].chars().count() as u16, y as u16);
+    assert!(rows.iter().any(|row| row.contains("scroll")));
+    assert!(
+        !rows.iter().any(|row| row.contains("One item per line.")),
+        "no editing caption on a read-only value"
+    );
+    wheel(&mut app, MouseEventKind::ScrollDown, at, 25);
+    assert_eq!(draw(&mut app, &mut terminal), 20, "clamped to the last row");
+    wheel(&mut app, MouseEventKind::ScrollUp, at, 3);
+    assert_eq!(draw(&mut app, &mut terminal), 17);
+    assert_eq!(
+        app.config_screen.edit.as_ref().unwrap().draft,
+        lines.join("\n"),
+        "scrolling edits nothing"
+    );
+}
+
+#[test]
+fn a_locked_value_that_fits_offers_no_scrolling() {
+    let mut app = App::default();
+    let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+    let mut field = enum_field("first");
+    field.kind = "str".into();
+    field.enum_choices = Vec::new();
+    field.writable = false;
+    config_edit::open(&mut app, field);
+
+    terminal
+        .draw(|frame| ui::config::draw(&mut app, frame, frame.area()))
+        .unwrap();
+
+    let rows = screen(&terminal);
+    assert!(rows.iter().any(|row| row.contains("Esc back")));
+    assert!(!rows.iter().any(|row| row.contains("scroll")));
+}
+
+#[test]
+fn a_locked_choice_outside_the_list_shows_as_is() {
+    let mut app = App::default();
+    let mut field = enum_field("removed");
+    field.writable = false;
+
+    config_edit::open(&mut app, field);
+
+    assert_eq!(app.config_screen.edit.as_ref().unwrap().draft, "removed");
+}
+
+#[test]
+fn a_locked_choice_shows_its_label() {
+    let mut app = App::default();
+    let mut field = enum_field("second");
+    field.writable = false;
+    field.value_labels = [("second".to_owned(), "Second choice".to_owned())]
+        .into_iter()
+        .collect();
+
+    config_edit::open(&mut app, field);
+
+    assert_eq!(
+        app.config_screen.edit.as_ref().unwrap().draft,
+        "Second choice"
+    );
+}
+
 #[test]
 fn tiny_config_browser_remains_visible_and_modal() {
     let mut app = App::default();
@@ -180,7 +289,7 @@ fn caret_inside_a_grapheme_is_drawn_on_that_grapheme() {
 }
 
 #[test]
-fn an_admin_enforced_setting_opens_no_editor_and_resets_nothing() {
+fn an_admin_enforced_setting_opens_read_only_and_resets_nothing() {
     let mut app = App::default();
     app.session.session_id = Some("session".into());
     app.config_screen.open = true;
@@ -200,20 +309,35 @@ fn an_admin_enforced_setting_opens_no_editor_and_resets_nothing() {
     let key = |code, modifiers| crossterm::event::KeyEvent::new(code, modifiers);
     use crossterm::event::{KeyCode, KeyModifiers};
 
-    config::handle_key(
-        &mut app,
-        &client,
-        &tx,
-        key(KeyCode::Enter, KeyModifiers::NONE),
-    );
-    config::handle_key(
-        &mut app,
-        &client,
-        &tx,
-        key(KeyCode::Char('r'), KeyModifiers::CONTROL),
-    );
+    for (code, modifiers) in [
+        (KeyCode::Enter, KeyModifiers::NONE),
+        (KeyCode::Down, KeyModifiers::NONE),
+        (KeyCode::Enter, KeyModifiers::NONE),
+    ] {
+        config::handle_key(&mut app, &client, &tx, key(code, modifiers));
+    }
+    let draft = app
+        .config_screen
+        .edit
+        .as_ref()
+        .map(|edit| edit.draft.clone());
+    for (code, modifiers) in [
+        (KeyCode::Esc, KeyModifiers::NONE),
+        (KeyCode::Char('r'), KeyModifiers::CONTROL),
+    ] {
+        config::handle_key(&mut app, &client, &tx, key(code, modifiers));
+    }
 
+    assert_eq!(
+        draft.as_deref(),
+        Some("False"),
+        "Enter opens it; keys change nothing"
+    );
     assert!(app.config_screen.edit.is_none());
     assert!(app.config_screen.open);
+    assert!(
+        app.config_screen.status.is_some(),
+        "the reset says who pins it"
+    );
     assert!(vibe_rs::work::idle(), "no write is started");
 }

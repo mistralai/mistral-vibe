@@ -1,9 +1,12 @@
 """Transport contract for the stateless Session Protocol."""
 
 from collections.abc import AsyncIterator
-from typing import Final, Literal, Protocol, Self, runtime_checkable
+from typing import Annotated, Final, Literal, Protocol, Self, runtime_checkable
 from uuid import UUID
 
+from pydantic import Field
+
+from ...session_values import EXPERIMENTAL
 from .models.base import SessionModel
 from .models.common import ProtocolError
 from .models.events import ClientTransportStreamItem
@@ -44,6 +47,31 @@ CHILD_SESSION_COMMAND_REFUSED = "child_session_command_refused"
 
 The Vibe Agents API sends it as the `detail.code` of a 403, and the SDK transport turns it into
 `ChildSessionProcedureRefusedError`.
+"""
+
+SESSION_FORK_REFUSED = "session_fork_refused"
+"""The wire code of the Agents API's refusal to fork a session.
+
+The Vibe Agents API sends it as the `detail.code` of a 422 whose `refusal` is a
+`SessionForkRejectedCode`. Not exported from the package, unlike
+`CHILD_SESSION_COMMAND_REFUSED`: only an experimental route sends it.
+"""
+
+SESSION_CONFIG_REJECTED = "session_config_rejected"
+"""The wire code of the Agents API's refusal of a fork's `agent_config`.
+
+The Vibe Agents API sends it as the `detail.code` of a 422 whose `refusal` is a
+`SessionConfigRejectedCode` and whose `fields` names the refused fields. Not exported from the
+package: only an experimental route sends it.
+"""
+
+FORK_NOT_STARTED = "fork_not_started"
+"""The wire code of a fork the Agents API created and then deleted, as its run could not read the
+source's history.
+
+The Vibe Agents API sends it as the `detail.code` of a 503. Nothing of the fork is left, and a
+repeat with the same idempotency key creates it again. Not exported from the package: only an
+experimental route sends it.
 """
 
 
@@ -309,22 +337,62 @@ class SessionRewindRejectedError(RuntimeError):
         """A machine-readable rejection code."""
 
 
-type SessionForkRejectedCode = Literal[
-    "unknown_turn",
-    "turn_not_ended",
-    "before_compaction",
-    "not_in_model_context",
-    "keyed_instructions",
+type DurableSessionForkRejectedCode = Annotated[
+    Literal[
+        "source_build_unsupported",
+        "history_unavailable",
+        "encrypted_source",
+        "session_inputs_unavailable",
+        "history_too_large",
+    ],
+    Field(json_schema_extra=EXPERIMENTAL),
 ]
+"""Experimental: a minor release may change or remove them. The codes of
+`SessionForkRejectedCode` only a Session on the Agents API raises."""
+type SessionForkRejectedCode = (
+    Literal[
+        "unknown_turn",
+        "turn_not_ended",
+        "before_compaction",
+        "not_in_model_context",
+        "keyed_instructions",
+    ]
+    | DurableSessionForkRejectedCode
+)
 """Why a Session refused to be forked, before creating anything.
 
+Some codes come only from a Session that runs in this process, others only from a Session on
+the Agents API.
+
 ``unknown_turn``: the source has no Turn with ``after_turn_id``. ``turn_not_ended``: the
-Turn named by ``after_turn_id`` has not ended. ``before_compaction``: the Turn comes before
-the source's latest compaction, which merged every earlier Turn into one; the Turn the
+Turn named by ``after_turn_id`` has not ended. For a deployed agent's Session, a Turn that its
+dead run left open counts as ended, and a Turn whose events were not all stored before its run
+died answers ``turn_not_ended``. ``before_compaction`` (in this process only): the Turn comes
+before the source's latest compaction, which merged every earlier Turn into one; the Turn the
 compaction ran during, or, if it ran between Turns, the last ended Turn, can still be named.
-``not_in_model_context``: the source cannot place the Turn in its model context for a reason
-no other code names. ``keyed_instructions``: the source has keyed instructions, which a fork
-cannot carry with their keys.
+``not_in_model_context`` (in this process only): the source cannot place the Turn in its model
+context for a reason no other code names. ``keyed_instructions`` (in this process only): the
+source has keyed instructions, which a fork cannot carry with their keys.
+``source_build_unsupported`` (Agents API only): the source's agent was deployed with a
+``mistralai-agents`` version too old to open a fork, or without a ``uv.lock`` that pins it; only
+Sessions started after the agent is redeployed or restarted on a newer version, with a
+``uv.lock`` that pins it, can be forked.
+``history_unavailable`` (Agents API only): the source has no subagent policy, and its fork would
+open without its history: its agent is a deployed agent whose ``mistralai-agents`` version is
+before 1.3.0rc1 or unknown, an agent without code, or a builtin agent that does not restore it.
+A Session with a subagent policy needs only the version that ``source_build_unsupported`` asks
+for.
+``encrypted_source`` (Agents API only): the source's content is encrypted. A fork keeps
+its source's encryption: a source without encrypted content forks into a Session without it,
+whatever key the client holds.
+``session_inputs_unavailable`` (Agents API only): the source's agent declares session
+inputs, which are never stored, so a fork cannot be given them.
+``history_too_large`` (Agents API only): the source's stored history, counted whole and not
+only through the cut, is over the size limit, in stored rows or bytes, that the operator of the
+Agents API sets. Under that limit a fork copies every row through the cut, and when that
+history is longer than the fork's model reads back, the model starts from its latest entries
+with a notice.
+The five codes of the Agents API are experimental: a minor release can change them.
 Treat a code outside this set as a refusal that created nothing.
 """
 
@@ -332,10 +400,13 @@ Treat a code outside this set as a refusal that created nothing.
 class SessionForkRejectedError(RuntimeError):
     """The Session cannot be forked there, and this call created nothing.
 
-    A fork without ``after_turn_id`` raises `SessionBusyError` (a `SessionTurnActiveError` that
-    names the running Turn) instead while a compaction during that Turn has merged the ended
-    Turns with it, or while the source's conversation was saved before Turns were labelled:
-    once the Turn ends, the same request copies through it. An
+    In this process, a fork without ``after_turn_id`` raises `SessionBusyError` (a
+    `SessionTurnActiveError` that names the running Turn) instead while a compaction during that
+    Turn has merged the ended Turns with it, or while the source's history was saved before Turns
+    were labelled: once the Turn ends, the same request copies through it. For a deployed agent's
+    Session, the Agents API's fork route answers 429 ``session_busy`` while the source is still
+    starting, while the events of its latest Turn are still being stored, or while the fork has not
+    opened yet: retry with the same idempotency key. An
     ``agent_config`` the fork cannot apply raises `SessionConfigRejectedError`, and a
     subagent's Session raises `ChildSessionProcedureRefusedError`.
 

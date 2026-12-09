@@ -7,18 +7,22 @@ use crate::transcript::TranscriptEntry;
 
 /// Per-frame queue state a queued prompt renders with.
 #[derive(Clone, Copy, Default)]
-pub(in crate::ui::transcript) struct QueueView {
+pub(in crate::ui::transcript) struct QueueView<'a> {
     /// Whether this prompt is the queue-mode highlight.
     pub selected: bool,
     /// Whether the header names the paused queue's shortcuts (held, queue mode closed).
     pub paused: bool,
     /// The queue keys the header shows after its label.
-    pub hints: &'static [crate::hints::Hint],
+    pub hints: &'a [crate::hints::Hint],
+    /// The header's note on the slash command deferred while starting.
+    pub note: Option<&'a str>,
 }
 
 #[derive(Clone, Copy)]
 pub(in crate::ui::transcript) struct ExpansionView<'a> {
     pub entry: bool,
+    /// A prompt's pastes shown in full, bit `i` for its `i`th.
+    pub pastes: u64,
     pub group: bool,
     /// `/raw`: an agent message shows its Markdown source.
     pub raw: bool,
@@ -37,6 +41,7 @@ impl<'a> ExpansionView<'a> {
         let group = entry.group.as_ref();
         Self {
             entry: entry.is_open(expanded),
+            pastes: entry.pastes_open(expanded),
             group: group.is_some_and(|group| expanded.contains(&group.key)),
             raw,
             details: details.map(|details| DetailsView {

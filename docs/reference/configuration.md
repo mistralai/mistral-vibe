@@ -19,7 +19,7 @@ The effective order is:
 3. `GrowthbookLayer`, materialized from remote or hydrated experiment
    assignments. It adds no models: the catalog lists them and recommends its
    own default; when it lists none (off, not fetched, or not served), the
-   built-in models (Mistral Large 4, then Mistral Medium 3.5) remain, unless
+   built-in model (Mistral Large 4) remains, unless
    `enable_builtin_models` is off: then only the `[[models]]` entries of the
    layers above remain, and with none the config fails validation with "No
    models are configured. Define at least one model under [[models]]." The
@@ -300,7 +300,9 @@ session keeps running the higher layer's value.
 - `config/fields/read` returns each field's `origin` (the layer its value comes
   from) and `locked` (the origin is the environment or admin layer above the
   default write target). Older servers send neither; clients treat a missing
-  `locked` as writable.
+  `locked` as writable. The CLI's `/config` opens a field the admin config sets
+  read-only: its editor shows the layers, the admin one on top, and says the
+  administrator sets it.
 - `config/write` keeps a shadowed write and lists it in `shadowed`
   (`{path, origin}` per top-level field), so a client can say why the value it
   wrote does not run. Only whole top-level fields are checked. The session's
@@ -322,13 +324,27 @@ every session open in the process re-reads its config files, applies the
 change when idle or at its next turn boundary, and announces it with
 `runtime/updated`.
 
+### Session-less pull request defaults
+
+`config/pr_automations/read` and `config/pr_automations/update` serve the same
+kind of settings screen for `pr_auto_fix_new_prs` and
+`pr_archive_on_merge_new_prs`, read from the user config with no project
+config: `{available, autoFix: {enabled, origin, locked}, archiveOnMerge: {...}}`.
+`available` says a Vibe Desktop session opened now offers PR auto-fix
+(`enable_pr_monitoring`, `experimental_enable_pr_auto_fix`, and not the target
+runtime). An update writes only the defaults it names, or answers `rejected`
+while the environment or the org admin config decides one of them; once
+written, open sessions re-read their config as for usage telemetry.
+
 ### Config change notifications
 
 A connection that calls `config/subscribe` receives `config/changed` (no
 params) when the config a session opened now would run may have changed: the
 process's held org admin config changed (refreshed every 10 minutes, or
 adopted from another process), its model catalog changed (a plan upgrade can
-unlock models), or a session-less settings update landed. The client re-reads
+unlock models), a session-less settings update landed, or a connection stored
+or cleared a credential (`setup/store-credential`, an OIDC sign-in or
+sign-out). The client re-reads
 what it shows. It is opt-in, so clients that reject unknown notifications are
 unaffected. An attached session keeps reporting its own config with
 `runtime/updated`.

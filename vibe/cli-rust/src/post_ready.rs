@@ -8,16 +8,18 @@ use crate::app::App;
 use crate::commands::CommandEvent;
 use crate::server::{method, Client};
 
-/// The `identity` and `account` objects behind the banner and `/whoami`.
+/// The `identity`, `account`, and (when needed) `providerAuth/read` objects
+/// behind the banner and `/whoami`.
 #[derive(Clone, Default)]
 pub struct AccountReads {
     pub identity: Value,
     pub account: Value,
+    pub auth: Option<Value>,
 }
 
 /// Read identity and account together; `None` when either call fails, so a
 /// failed read is never cached as an answer.
-pub async fn read(client: &Arc<Client>, session_id: &str) -> Option<AccountReads> {
+pub async fn read_identity_account(client: &Arc<Client>, session_id: &str) -> Option<AccountReads> {
     let params = json!({"sessionId": session_id});
     let (identity, account) = tokio::join!(
         client.request(method::IDENTITY_READ, params.clone()),
@@ -26,7 +28,24 @@ pub async fn read(client: &Arc<Client>, session_id: &str) -> Option<AccountReads
     Some(AccountReads {
         identity: field(identity.ok()?, "identity"),
         account: field(account.ok()?, "account"),
+        auth: None,
     })
+}
+
+/// Read identity and account together, plus `providerAuth/read` when
+/// `planOffer` asks to switch keys so the Pro-plan banner can name the active
+/// credential source.
+pub async fn read(client: &Arc<Client>, session_id: &str) -> Option<AccountReads> {
+    let mut reads = read_identity_account(client, session_id).await?;
+    if reads
+        .account
+        .pointer("/planOffer/kind")
+        .and_then(Value::as_str)
+        == Some("switch_api_key")
+    {
+        reads.auth = crate::commands::provider_auth::read(client, session_id).await;
+    }
+    Some(reads)
 }
 
 fn field(response: Value, key: &str) -> Value {

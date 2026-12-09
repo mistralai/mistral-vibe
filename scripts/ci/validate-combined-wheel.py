@@ -25,6 +25,14 @@ def main() -> None:
     if "mistralai-vibe-local-harness" in installed_distributions:
         raise RuntimeError("standalone Harness distribution is installed")
 
+    license_files = {
+        file.name
+        for file in metadata.distribution("mistral-vibe").files or []
+        if file.parent.name == "licenses"
+    }
+    if not {"LICENSE", "NOTICE"} <= license_files:
+        raise RuntimeError(f"license files are missing: {sorted(license_files)}")
+
     native_path = Path(harness_native.__file__ or "")
     if not native_path.is_file():
         raise RuntimeError("Harness native extension is missing")

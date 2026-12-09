@@ -3,9 +3,7 @@
 Requests and replies cross as JSON between the local and target copies of the
 Session API models. The transport also tracks the root's active Turn, the Turns
 its subagents run, and the latest queued Turn's details
-(``vibe.turn_details``), and gives the Session's
-background processes as ``vibe.background_processes_updated``, where the
-app server reads them. A new Session starts only on its first command; until
+(``vibe.turn_details``). A new Session starts only on its first command; until
 then reads are answered locally and the stream waits. Its bookmark is ``""``
 until an event follows the start, as the stream follows from the start: a
 command that adds no event, such as context between Turns, would otherwise
@@ -23,8 +21,9 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, suppress
 import logging
+import time
 from typing import Any, cast
 from uuid import uuid4
 
@@ -38,8 +37,6 @@ from mistralai.vibe.harness.app_server.session.transport import (
 from pydantic import TypeAdapter
 
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
-    BackgroundProcess,
-    BackgroundProcessesUpdatedEvent,
     Event,
     EventBatch,
     Page,
@@ -47,17 +44,17 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     Session,
     SessionModel,
     SessionState,
+    ToolDefinition,
     TurnStartedEvent,
     TurnTerminatedEvent,
-    UnknownValue,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.models.events import (
     TransportStreamItem,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
     BackgroundProcessOutputChunk,
+    BackgroundProcessOutputParams,
     BackgroundProcessStopParams,
-    BackgroundProcessStopResponse,
     CallbacksTreeResponse,
     EventsReadParams,
     SessionHistoryListResponse,
@@ -69,18 +66,15 @@ from mistralai_vibe_local_harness.session_api.app_server.session.procedures impo
     TurnStartResponse,
     TurnSteerParams,
 )
-from mistralai_vibe_local_harness.session_protocol import (
-    JsonValue,
-    PublicBackgroundProcess,
-)
+from mistralai_vibe_local_harness.session_protocol import JsonValue
 from mistralai_vibe_local_harness.vibe._session_api_extensions import (
-    BACKGROUND_PROCESSES_UPDATED,
+    NOTICE,
     TURN_DETAILS,
     StreamBatch,
     VibeExtensionEvent,
     VibeSessionReadResponse,
 )
-from vibe.app_server._time import iso_from_time_ms, now_ms
+from vibe.app_server._time import now_ms
 
 logger = logging.getLogger(__name__)
 
@@ -101,8 +95,10 @@ class TargetSessionApiTransport:
         *,
         start: StartSession | None,
         running_turn_id: str | None = None,
+        pending_title: Callable[[], str | None] = lambda: None,
     ) -> None:
         """``start`` is set for a new Session; a reopened one is already started.
+        ``pending_title`` is the title it gets once started.
 
         ``running_turn_id`` is a Turn the reopened Session still runs, which a
         model write waits for (``idle_admission``).
@@ -110,6 +106,7 @@ class TargetSessionApiTransport:
         self._attachment = attachment
         self._session_id = session_id
         self._start = start
+        self._pending_title = pending_title
         self._start_lock = asyncio.Lock()
         # Held by a Turn start until it records its Turn, and by a write that
         # must not land during one (``idle_admission``).
@@ -143,9 +140,33 @@ class TargetSessionApiTransport:
         # its model calls answer. Recorded when the start or steer is sent, so
         # the Turn's first model call has it before its start event arrives.
         self.message_id: str | None = None
+        # The app server's tools, declared while the Session is not started:
+        # writing them would start it, so its start sends them.
+        self.declared_tools: tuple[ToolDefinition, ...] = ()
         self._closed = False
         self._stream_tasks: dict[object, asyncio.Task[object] | None] = {}
         self._stream_exited = asyncio.Event()
+        self._notice_queues: dict[
+            str, set[asyncio.Queue[StreamBatch | BaseException | None]]
+        ] = {}
+
+    def push_notice(
+        self, data: dict[str, JsonValue], *, session_id: str | None = None
+    ) -> None:
+        target_session_id = session_id or self._session_id
+        queues = self._notice_queues.get(target_session_id)
+        if self._closed or not queues:
+            return
+        event = VibeExtensionEvent(
+            event_id=f"notice-{uuid4().hex}",
+            emitted_at=time.time_ns() // 1_000_000,
+            session_id=target_session_id,
+            type=NOTICE,
+            data=data,
+        )
+        batch = StreamBatch(events=(event,))
+        for queue in tuple(queues):
+            queue.put_nowait(batch)
 
     @property
     def session_id(self) -> str:
@@ -172,6 +193,9 @@ class TargetSessionApiTransport:
 
     async def close(self) -> None:
         self._closed = True
+        for queues in tuple(self._notice_queues.values()):
+            for queue in tuple(queues):
+                queue.put_nowait(None)
         self._started.set()
         await self._attachment.close()
         current = asyncio.current_task()
@@ -230,12 +254,12 @@ class TargetSessionApiTransport:
         self, method: str, params: SessionModel, result_type: type[ResultT]
     ) -> ResultT:
         if not self._started.is_set():
-            unstarted = self._unstarted_read(method)
+            unstarted = self._unstarted_answer(method, params)
             if unstarted is not None:
                 if not isinstance(unstarted, result_type):
                     raise TypeError(f"{method} answers {type(unstarted).__name__}")
                 return unstarted
-            await self._ensure_started()
+            await self.ensure_started()
         previous_message_id = self.message_id
         named: str | None = None
         if (
@@ -304,41 +328,20 @@ class TargetSessionApiTransport:
         return read, VibeSessionReadResponse(
             session_id=params.session_id,
             last_event_id=read.last_event_id or "",
-            extensions={
-                TURN_DETAILS: _by_turn(self._turn_details if root else None),
-                BACKGROUND_PROCESSES_UPDATED: _processes(
-                    read.state.background_processes
-                ),
-            },
-        )
-
-    async def stop_background_process(
-        self, process_id: str
-    ) -> BackgroundProcessStopResponse:
-        """Stop one background process; an unstarted Session has none."""
-        if not self._started.is_set():
-            raise _no_process(process_id)
-        return await self.request(
-            "app_server/session/backgroundProcess/stop",
-            BackgroundProcessStopParams(
-                session_id=self._session_id, process_id=process_id
-            ),
-            BackgroundProcessStopResponse,
+            extensions={TURN_DETAILS: _by_turn(self._turn_details if root else None)},
         )
 
     async def read_background_process_output(
-        self, process_id: str, *, after_cursor: str | None
+        self, params: BackgroundProcessOutputParams
     ) -> AsyncGenerator[BackgroundProcessOutputChunk]:
         """Follow one background process's output, as Vibe's models."""
         if not self._started.is_set():
-            raise _no_process(process_id)
+            raise _no_process(params.process_id)
         chunks = cast(
             AsyncGenerator[target_procedures.BackgroundProcessOutputChunk],
             self._attachment.read_background_process_output(
-                target_procedures.BackgroundProcessOutputParams(
-                    session_id=self._session_id,
-                    process_id=process_id,
-                    after_cursor=after_cursor,
+                target_procedures.BackgroundProcessOutputParams.model_validate(
+                    params.model_dump(mode="json", by_alias=True)
                 )
             ),
         )
@@ -380,17 +383,50 @@ class TargetSessionApiTransport:
                 self._subagent_streams.get(subagent, 0) + 1
             )
         items = cast(AsyncGenerator[TransportStreamItem], self.read_events(params))
+        queue: asyncio.Queue[StreamBatch | BaseException | None] = asyncio.Queue()
+        session_queues = self._notice_queues.setdefault(params.session_id, set())
+        session_queues.add(queue)
+
+        async def _pump() -> None:
+            try:
+                async with aclosing(items):
+                    async for item in items:
+                        batch = self._item_batch(item)
+                        if batch is not None:
+                            queue.put_nowait(batch)
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:
+                queue.put_nowait(exc)
+            else:
+                queue.put_nowait(None)
+
+        pump = asyncio.create_task(_pump())
         try:
-            async with aclosing(items):
-                async for item in items:
-                    if isinstance(item, EventBatch):
-                        yield self._batch(item.events)
-                    elif isinstance(item, Event):
-                        yield self._batch([item])
-                    # Other items are stream markers (start, heartbeat, end).
+            while True:
+                entry = await queue.get()
+                if entry is None:
+                    return
+                if isinstance(entry, BaseException):
+                    raise entry
+                yield entry
         finally:
+            session_queues.discard(queue)
+            if not session_queues:
+                self._notice_queues.pop(params.session_id, None)
+            if not pump.done():
+                pump.cancel()
+                with suppress(asyncio.CancelledError):
+                    await pump
             if subagent is not None:
                 self._unfollow_subagent(subagent)
+
+    def _item_batch(self, item: TransportStreamItem) -> StreamBatch | None:
+        if isinstance(item, EventBatch):
+            return self._batch(item.events)
+        if isinstance(item, Event):
+            return self._batch([item])
+        return None
 
     async def read_events(
         self, params: EventsReadParams
@@ -401,10 +437,8 @@ class TargetSessionApiTransport:
         """
         token = object()
         task = asyncio.current_task()
-        on_done = (
-            (lambda _done: self._stream_exited.set()) if task is not None else None
-        )
-        if task is not None and on_done is not None:
+        on_done = lambda _done: self._stream_exited.set()
+        if task is not None:
             task.add_done_callback(on_done)
         self._stream_tasks[token] = task
         try:
@@ -446,11 +480,11 @@ class TargetSessionApiTransport:
                         self._stream_tasks[token] = task
         finally:
             self._stream_tasks.pop(token, None)
-            if task is not None and on_done is not None:
+            if task is not None:
                 task.remove_done_callback(on_done)
             self._stream_exited.set()
 
-    async def _ensure_started(self) -> None:
+    async def ensure_started(self) -> None:
         async with self._start_lock:
             if self._start is None:
                 return
@@ -464,13 +498,18 @@ class TargetSessionApiTransport:
         self._start = None
         self._started.set()
 
-    def _unstarted_read(self, method: str) -> SessionModel | None:
-        """An empty, waiting answer to a read for an unstarted Session."""
+    def _unstarted_answer(
+        self, method: str, params: SessionModel
+    ) -> SessionModel | None:
+        """An empty, waiting answer to a read for an unstarted Session, which
+        has no background process to stop.
+        """
         match method:
             case "app_server/session/read":
                 session = Session(
                     id=self._session_id,
                     root_session_id=self._session_id,
+                    title=self._pending_title(),
                     status="waiting",
                     created_at=self._created_at,
                     updated_at=self._created_at,
@@ -485,6 +524,9 @@ class TargetSessionApiTransport:
                 return SubagentsListResponse()
             case "app_server/session/callbacks/tree":
                 return CallbacksTreeResponse(session_id=self._session_id, callbacks=[])
+            case "app_server/session/backgroundProcess/stop":
+                assert isinstance(params, BackgroundProcessStopParams)
+                raise _no_process(params.process_id)
         return None
 
     def _batch(self, events: Sequence[Event]) -> StreamBatch:
@@ -515,16 +557,6 @@ class TargetSessionApiTransport:
                 self._ended_turns.add(payload.turn.id)
                 if payload.turn.id == self.active_turn_id:
                     self.active_turn_id = None
-            if isinstance(payload, BackgroundProcessesUpdatedEvent):
-                items.append(
-                    VibeExtensionEvent(
-                        event_id=f"{event.event_id}:{BACKGROUND_PROCESSES_UPDATED}",
-                        emitted_at=event.emitted_at,
-                        session_id=event.session_id,
-                        type=BACKGROUND_PROCESSES_UPDATED,
-                        data=_processes(payload.processes),
-                    )
-                )
             items.append(event)
         return StreamBatch(events=tuple(items))
 
@@ -625,28 +657,6 @@ def _target_model(model: type[SessionModel]) -> type[Any]:
         return getattr(target_procedures, model.__name__)
     except AttributeError:
         raise TypeError(f"The target runtime has no {model.__name__}") from None
-
-
-def _processes(processes: Sequence[BackgroundProcess]) -> dict[str, JsonValue]:
-    """The ``vibe.background_processes_updated`` data of ``processes``.
-
-    A process whose status a newer runtime added is left out: clients know only
-    the statuses this build lists, and one such process must not fail the whole
-    read or event batch.
-    """
-    return {
-        "processes": [
-            PublicBackgroundProcess.model_validate({
-                "processId": process.process_id,
-                "command": process.command,
-                "status": process.status,
-                "exitCode": process.exit_code,
-                "createdAt": iso_from_time_ms(process.started_at),
-            }).model_dump(mode="json", by_alias=True)
-            for process in processes
-            if not isinstance(process.status, UnknownValue)
-        ]
-    }
 
 
 def _no_process(process_id: str) -> SessionBackgroundProcessError:

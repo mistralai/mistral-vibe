@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Literal
 
 from vibe.utils.images import IMAGE_EXTENSIONS
+from vibe.utils.session_environment import fallback_cwd
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,7 +29,7 @@ def build_path_prompt_payload(
     if not message:
         return PathPromptPayload(message, message, [], [])
 
-    resolved_base = (base_dir or Path.cwd()).resolve()
+    resolved_base = (base_dir or fallback_cwd()).resolve()
     prompt_parts: list[str] = []
     resources: list[PathResource] = []
     pos = 0

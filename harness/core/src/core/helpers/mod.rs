@@ -19,7 +19,7 @@ pub(crate) use normalize_image::{
 };
 pub(crate) use prompt_template::{render_template, validate_template};
 pub(crate) use schema_errors::{
-    allowed_fields, schema_error_detail, schema_error_detail_with_fields,
+    HINT_START, allowed_fields, schema_error_detail, schema_error_detail_with_fields,
     schema_error_detail_without_value,
 };
 pub(crate) use strings::{edit_distance, normalized_similarity_score};

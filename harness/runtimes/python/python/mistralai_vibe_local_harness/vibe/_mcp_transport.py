@@ -29,6 +29,7 @@ from mistralai_vibe_local_harness.vibe._http_transport import (
     keepalive_socket_options,
     proxy_settings,
 )
+from mistralai_vibe_local_harness.vibe._mcp_before_call import BeforeCallStep
 from mistralai_vibe_local_harness.vibe._mcp_models import (
     JsonObject,
     JsonSchema,
@@ -139,6 +140,7 @@ async def call_http(
         raise MCPRuntimeFailure(
             "mcp_invalid_configuration", "MCP HTTP server has no URL"
         )
+    step: BeforeCallStep | None = "initialize"
     try:
         async with _http_session(
             server,
@@ -146,6 +148,9 @@ async def call_http(
             http_transport_policy,
             sampling_callback=sampling_callback,
         ) as session:
+            step = "tools/list"
+            await _list_tools_through(session, tool_name)
+            step = None
             result = await session.call_tool(
                 tool_name,
                 cast(dict[str, Any], arguments),
@@ -156,7 +161,36 @@ async def call_http(
     except asyncio.CancelledError:
         raise
     except BaseException as exc:
-        raise _translate_failure(exc, operation="call") from exc
+        failure = _translate_failure(
+            exc, operation="call" if step is None else f"{step} before the call"
+        )
+        # Before `tools/call` was sent, the tool has not run.
+        failure.before_call_step = step
+        raise failure from exc
+
+
+async def _list_tools_through(session: ClientSession, tool_name: str) -> None:
+    """List the server's tools up to the page that names *tool_name*.
+
+    The MCP SDK checks a call's result against its tool's output schema, and lists
+    the tools to learn that schema when the session has not, after the call. There,
+    a failed listing reports a tool that ran as failed, and its side effects repeat
+    when the call is tried again. Listed before the call, a failed listing means the
+    tool has not run. When no page names the tool, or the server repeats a cursor,
+    the call still runs, and the SDK lists after it as it did before.
+    """
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    for _ in range(_MAX_TOOLS_LIST_PAGES):
+        page = await session.list_tools(
+            params=None if cursor is None else PaginatedRequestParams(cursor=cursor)
+        )
+        if any(tool.name == tool_name for tool in page.tools):
+            return
+        cursor = page.next_cursor
+        if cursor is None or cursor in seen_cursors:
+            return
+        seen_cursors.add(cursor)
 
 
 async def read_resource_http(
@@ -240,8 +274,13 @@ class _HttpSessionContext:
                         policy=self._http_transport_policy,
                     )
                 )
+            # A tool result, such as a long file or an image, often arrives as one
+            # server-sent event over the SDK's default 1 MiB cap. Lift the cap here:
+            # results are bounded where they reach the model, not at the transport.
             read, write = await self._stack.enter_async_context(
-                streamable_http_client(cast(str, server.url), http_client=client)
+                streamable_http_client(
+                    cast(str, server.url), http_client=client, max_sse_event_size=None
+                )
             )
             session = await self._stack.enter_async_context(
                 ClientSession(

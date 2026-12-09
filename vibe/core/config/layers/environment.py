@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+from contextvars import ContextVar
 import copy
 import functools
 import os
@@ -9,7 +11,13 @@ from typing import TYPE_CHECKING, Any, get_args
 from pydantic import BaseModel, ValidationError, create_model
 from pydantic.fields import FieldInfo
 from pydantic_core.core_schema import ErrorType
-from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
+from pydantic_settings import (
+    BaseSettings,
+    EnvSettingsSource,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+    SettingsError,
+)
 
 from vibe.core.config.fingerprint import create_dict_fingerprint
 from vibe.core.config.layer import ConfigLayer, RawConfig
@@ -18,6 +26,23 @@ from vibe.observability.logging import logger
 
 if TYPE_CHECKING:
     from pydantic_core import ErrorDetails
+
+
+# The variables a parse reads, instead of ``os.environ``: the layer's own.
+_parsed_variables: ContextVar[Mapping[str, str] | None] = ContextVar(
+    "parsed_variables", default=None
+)
+
+
+class _VariablesSource(EnvSettingsSource):
+    """pydantic-settings' environment source, over ``_parsed_variables``."""
+
+    def _load_env_vars(self) -> Mapping[str, str | None]:
+        return {
+            name if self.case_sensitive else name.lower(): value
+            for name, value in (_parsed_variables.get() or {}).items()
+            if not (self.env_ignore_empty and value == "")
+        }
 
 
 class _EnvBase(BaseSettings):
@@ -29,6 +54,17 @@ class _EnvBase(BaseSettings):
         extra="ignore",
     )
 
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        return (init_settings, _VariablesSource(settings_cls))
+
 
 class EnvironmentLayer(ConfigLayer[RawConfig]):
     """Reads VIBE_* env vars via pydantic-settings, which handles type coercion
@@ -38,14 +74,24 @@ class EnvironmentLayer(ConfigLayer[RawConfig]):
     unrelated tool exporting a colliding ``VIBE_*`` name cannot block startup. A
     nested field such as ``VIBE_SESSION_LOGGING__ENABLED`` drops its whole
     ``VIBE_SESSION_LOGGING`` group.
+
+    ``environ`` is a session's own environment, read instead of the process's.
     """
 
     NAME = "environment"
 
-    def __init__(self, *, name: str = NAME, schema: type[BaseModel]) -> None:
+    def __init__(
+        self,
+        *,
+        name: str = NAME,
+        schema: type[BaseModel],
+        environ: Mapping[str, str] | None = None,
+    ) -> None:
         super().__init__(name=name)
 
         self._settings_class = _schema_settings_class(schema)
+        # A copy: layers are deep-copied with their orchestrator.
+        self._environ = None if environ is None else dict(environ)
         self._load_warnings: tuple[str, ...] = ()
 
     @property
@@ -66,7 +112,9 @@ class EnvironmentLayer(ConfigLayer[RawConfig]):
         )
 
     def _read_environment(self) -> dict[str, Any]:
-        variables = _vibe_variables()
+        variables = _vibe_variables(
+            os.environ if self._environ is None else self._environ
+        )
         parse = (
             _parse_environment.__wrapped__
             if _resolves_paths(self._settings_class, variables)
@@ -76,11 +124,11 @@ class EnvironmentLayer(ConfigLayer[RawConfig]):
         return copy.deepcopy(data)
 
 
-def _vibe_variables() -> tuple[tuple[str, str], ...]:
+def _vibe_variables(environ: Mapping[str, str]) -> tuple[tuple[str, str], ...]:
     return tuple(
         sorted(
             (name, value)
-            for name, value in os.environ.items()
+            for name, value in environ.items()
             if name.upper().startswith("VIBE_")
         )
     )
@@ -116,7 +164,17 @@ def _may_resolve_paths(annotation: object) -> bool:
 # Every config build reads the environment: the same variables parse once.
 @functools.lru_cache(maxsize=16)
 def _parse_environment(
-    settings_class: type[BaseSettings], _variables: tuple[tuple[str, str], ...]
+    settings_class: type[BaseSettings], variables: tuple[tuple[str, str], ...]
+) -> tuple[dict[str, Any], tuple[str, ...]]:
+    token = _parsed_variables.set(dict(variables))
+    try:
+        return _parse_variables(settings_class)
+    finally:
+        _parsed_variables.reset(token)
+
+
+def _parse_variables(
+    settings_class: type[BaseSettings],
 ) -> tuple[dict[str, Any], tuple[str, ...]]:
     try:
         return settings_class().model_dump(exclude_unset=True), ()

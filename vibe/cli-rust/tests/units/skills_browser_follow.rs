@@ -6,7 +6,7 @@ use serde_json::json;
 use vibe_rs::app::App;
 use vibe_rs::server::{SkillScope, SkillUpdate};
 use vibe_rs::skills_browser::page::Property;
-use vibe_rs::skills_browser::{self, Event, Outcome};
+use vibe_rs::skills_browser::{self, Event, Failure, Outcome};
 
 use crate::skills_browser_support::{
     catalog_row, highlight, highlight_row, highlighted, installed_row, notice, open, open_page,
@@ -17,6 +17,7 @@ use crate::support::{messages, stub};
 
 fn changed(installed: Vec<serde_json::Value>) -> Event {
     Event::Changed {
+        tracked: None,
         outcome: Outcome {
             answer: Some(json!({})),
             error: None,
@@ -202,9 +203,10 @@ async fn closing_keeps_the_spinner_of_a_change_in_flight_under_its_label() {
 
 fn reread_failed(error: Option<&str>) -> Event {
     Event::Changed {
+        tracked: None,
         outcome: Outcome {
             answer: Some(json!({})),
-            error: error.map(str::to_owned),
+            error: error.map(|text| Failure::new("invalid_params", text)),
         },
         installed: Err("server gone".to_owned()),
     }

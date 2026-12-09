@@ -102,3 +102,110 @@ pub(crate) fn validate_json_schema<'a>(
             explained: None,
         })
 }
+
+/// Keywords that let an object schema accept fields its `properties` does not
+/// list, or declare fields outside it. A schema with any of them is checked as
+/// it is: its `properties` alone cannot tell a misspelt field from a valid one.
+/// The list spans drafts (`unevaluatedProperties` and `dependentSchemas` are
+/// 2019-09 and later): an MCP server's schema may follow any of them.
+const OPEN_OBJECT_KEYWORDS: &[&str] = &[
+    "additionalProperties",
+    "patternProperties",
+    "propertyNames",
+    "unevaluatedProperties",
+    "dependencies",
+    "dependentSchemas",
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "not",
+    "if",
+    "$ref",
+];
+
+/// The schema a pre-tool hook's arguments are checked against: `schema`, with
+/// only the top-level fields it declares and those the model sent allowed.
+///
+/// An app's tool schema rarely says `"additionalProperties": false`, and the
+/// app then drops a field it does not declare. Checked against such a schema,
+/// a hook that misspells `dry_run` as `dryrun` would run the tool for real,
+/// silently. The fields the model sent stay allowed, so a hook that passes the
+/// model's arguments on behaves as the call would without it. Only top-level
+/// fields are checked. `None` when the schema is checked as it is: it has no
+/// `properties` object, or uses a keyword of [`OPEN_OBJECT_KEYWORDS`]. An empty
+/// `properties` closes it: a tool without arguments takes none from a hook.
+pub(crate) fn hook_arguments_schema(schema: &Value, model_arguments: &Value) -> Option<Value> {
+    let object = schema.as_object()?;
+    let mut properties = object.get("properties")?.as_object()?.clone();
+    if OPEN_OBJECT_KEYWORDS
+        .iter()
+        .any(|keyword| object.contains_key(*keyword))
+    {
+        return None;
+    }
+    for field in model_arguments
+        .as_object()
+        .into_iter()
+        .flat_map(|sent| sent.keys())
+    {
+        properties.entry(field.clone()).or_insert(Value::Bool(true));
+    }
+    let mut closed = object.clone();
+    closed.insert("properties".to_string(), Value::Object(properties));
+    closed.insert("additionalProperties".to_string(), Value::Bool(false));
+    Some(Value::Object(closed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_arguments_schema_leaves_open_schemas_as_they_are() {
+        let field = json!({"type": "string"});
+        for (keyword, value) in [
+            ("additionalProperties", json!(true)),
+            ("patternProperties", json!({"^x_": field})),
+            ("propertyNames", json!({"pattern": "^(a|x_.*)$"})),
+            ("unevaluatedProperties", json!(false)),
+            ("dependencies", json!({"a": ["b"]})),
+            ("dependentSchemas", json!({"a": {}})),
+            ("allOf", json!([{}])),
+            ("anyOf", json!([{}])),
+            ("oneOf", json!([{}])),
+            ("not", json!({})),
+            ("if", json!({})),
+            ("$ref", json!("#/definitions/a")),
+        ] {
+            let schema = json!({"type": "object", "properties": {"a": field}, keyword: value});
+            assert_eq!(
+                hook_arguments_schema(&schema, &json!({})),
+                None,
+                "{keyword}"
+            );
+        }
+        for schema in [
+            json!({"type": "object"}),
+            json!(true),
+            json!({"properties": true}),
+        ] {
+            assert_eq!(hook_arguments_schema(&schema, &json!({})), None, "{schema}");
+        }
+    }
+
+    #[test]
+    fn hook_arguments_schema_allows_the_declared_fields_and_those_the_model_sent() {
+        let schema = json!({"type": "object", "properties": {"a": {"type": "string"}}});
+
+        let closed = hook_arguments_schema(&schema, &json!({"note": 1})).unwrap();
+
+        assert_eq!(
+            closed,
+            json!({
+                "type": "object",
+                "properties": {"a": {"type": "string"}, "note": true},
+                "additionalProperties": false,
+            })
+        );
+    }
+}

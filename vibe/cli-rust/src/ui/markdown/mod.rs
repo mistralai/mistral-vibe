@@ -7,11 +7,15 @@ mod fence;
 mod heading;
 mod links;
 mod parse;
+mod parse_html;
+mod parse_list;
 mod parse_table;
 mod plain;
 mod render;
 mod table;
 mod table_layout;
+#[cfg(test)]
+mod tests;
 mod text;
 
 use std::borrow::Cow;
@@ -190,6 +194,8 @@ pub enum Block {
         items: Vec<Item>,
     },
     Quote(Vec<Sc>),
+    /// A block inside `depth` more blockquote levels than its container, drawn behind that many bars.
+    Quoted(usize, Box<Block>),
     /// Thematic break `---` — a full-width horizontal rule.
     Rule,
     Table {
@@ -259,7 +265,10 @@ pub(super) fn prepare(text: &str, width: u16, frame: Frame, command: bool) -> Pr
         out.lines.link(target, LinkKind::External);
     }
     let mut prev_bottom: Option<usize> = None;
-    for block in &parsed.blocks {
+    let mut prev_depth = 0;
+    let mut prev_quotes: &[usize] = &[];
+    debug_assert_eq!(parsed.blocks.len(), parsed.quotes.len());
+    for (block, quotes) in parsed.blocks.iter().zip(&parsed.quotes) {
         // Command results strip the first block's margins entirely and
         // every heading's.
         let (top, bottom) = match (command, prev_bottom.is_none()) {
@@ -268,7 +277,7 @@ pub(super) fn prepare(text: &str, width: u16, frame: Frame, command: bool) -> Pr
         };
         // A marginless ANSI chat fence still stands one row apart from a neighbouring block.
         let apart = usize::from(
-            matches!(block, Block::Code(..))
+            matches!(innermost(block), Block::Code(..))
                 && frame.profile == Profile::Assistant
                 && super::theme::is_ansi(),
         );
@@ -281,12 +290,22 @@ pub(super) fn prepare(text: &str, width: u16, frame: Frame, command: bool) -> Pr
             },
             Some(previous) => previous.max(top).max(apart),
         };
+        // Rows between two blocks of one quote keep its bars, so the quote reads as one; two quotes side by side stay apart.
+        let shared = quotes
+            .iter()
+            .zip(prev_quotes)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let depth = quote_depth(block).min(prev_depth).min(shared);
         for _ in 0..gap {
             match prev_bottom {
                 None => out.lines.push_gap(),
+                Some(_) if depth > 0 => out.lines.push(render::quote_gap(depth, frame)),
                 Some(_) => out.lines.push(Line::from("")),
             }
         }
+        prev_depth = quote_depth(block);
+        prev_quotes = quotes;
         render::render_block(block, width, frame, &mut out);
         prev_bottom = Some(bottom.max(apart));
     }
@@ -309,11 +328,29 @@ pub(super) fn prepare(text: &str, width: u16, frame: Frame, command: bool) -> Pr
     }
 }
 
+/// The block a quote wraps, through every level.
+fn innermost(block: &Block) -> &Block {
+    match block {
+        Block::Quoted(_, inner) => innermost(inner),
+        _ => block,
+    }
+}
+
+/// How many blockquote levels `block` sits in.
+fn quote_depth(block: &Block) -> usize {
+    match block {
+        Block::Quote(_) => 1,
+        Block::Quoted(depth, inner) => depth + quote_depth(inner),
+        _ => 0,
+    }
+}
+
 /// (top, bottom) margin in blank rows for each block. ``command`` strips
 /// heading margins entirely, so every command-message heading sits directly
 /// against its content.
 fn margins(b: &Block, frame: Frame, command: bool) -> (usize, usize) {
     match b {
+        Block::Quoted(..) => margins(innermost(b), frame, command),
         Block::Heading(..) if command => (0, 0),
         Block::Heading(1 | 2, _) => (2, 1),
         Block::Heading(_, _) => (1, 1),

@@ -132,6 +132,11 @@ pub(super) fn inset(geometry: &Geometry<'_>, position: u16) -> u16 {
     measure(geometry, position).map_or(0, |(_, _, shown)| shown)
 }
 
+/// Whether `at` is on the separator, the last row of the pinned prompt's `area`, which takes no click.
+pub fn on_separator(area: Rect, at: (u16, u16)) -> bool {
+    at.1 + 1 == area.bottom()
+}
+
 /// Paint the `measured` pinned prompt over the top of `area`.
 pub(super) fn draw(app: &mut App, f: &mut Frame, area: Rect, measured: Option<Measured>) {
     app.view.sticky_prompt = None;

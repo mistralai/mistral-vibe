@@ -98,7 +98,7 @@ fn the_manual_response_adopts_the_replacement_session_and_drops_the_queue() {
     }))
     .unwrap();
 
-    compact::apply_manual_compacted(&mut app, state, "status");
+    compact::apply_manual_compacted(&mut app, &stub(), "old-session", state, "status");
 
     assert_eq!(app.session.session_id.as_deref(), Some("new-session"));
     assert!(!app.compacting);
@@ -156,7 +156,7 @@ fn every_session_handoff_adopts_the_new_sessions_background_work() {
             handoff_notification(app, notification::SESSION_CONTEXT_CLEARED)
         }),
         ("manual compact", |app| {
-            compact::apply_manual_compacted(app, handoff_state(), "status")
+            compact::apply_manual_compacted(app, &stub(), "old-session", handoff_state(), "status")
         }),
         ("clear", |app| {
             clear::apply_cleared(app, &handoff_state());
@@ -196,4 +196,53 @@ fn every_session_handoff_adopts_the_new_sessions_background_work() {
         }
     }
     assert!(dropped.is_empty(), "{dropped:#?}");
+}
+
+fn stats(session_id: &str, context_tokens: u64) -> Notification {
+    Notification {
+        method: notification::SESSION_STATS_UPDATED.to_owned(),
+        params: json!({
+            "sessionId": session_id,
+            "stats": {"contextTokens": context_tokens},
+            "contextWindow": 600_000,
+        }),
+    }
+}
+
+#[test]
+fn only_a_drop_within_the_same_session_reads_unmeasured() {
+    let mut app = with_status(Status::Ready);
+    app.session.session_id = Some("old-session".into());
+    assert!(event_handler::apply_notification(
+        &mut app,
+        &stub(),
+        &stats("old-session", 23_000)
+    ));
+
+    // A resumed session's first reading of zero is a measurement, not a reset.
+    app.sessions_page.busy = Some("new-session".into());
+    let ticket = app.sessions_page.ticket;
+    let opened = actions::Event::Opened(ticket, Ok(Box::new(handoff_state())));
+    actions::apply_event(&mut app, &stub(), opened);
+    // The switch alone paints no `0/…` before the new session reports.
+    assert_ne!(app.session.tokens.0, 0);
+    assert!(event_handler::apply_notification(
+        &mut app,
+        &stub(),
+        &stats("new-session", 0)
+    ));
+    assert!(!app.session.context_unmeasured);
+
+    // Within one session, a reading that drops to zero was reset by a compaction.
+    assert!(event_handler::apply_notification(
+        &mut app,
+        &stub(),
+        &stats("new-session", 9_000)
+    ));
+    assert!(event_handler::apply_notification(
+        &mut app,
+        &stub(),
+        &stats("new-session", 0)
+    ));
+    assert!(app.session.context_unmeasured);
 }

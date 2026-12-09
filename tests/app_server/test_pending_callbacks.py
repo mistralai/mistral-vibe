@@ -20,7 +20,7 @@ import respx
 import tomli_w
 
 from mistralai_vibe_local_harness.vibe import _local_actions
-from tests.app_server.test_parked_sessions import _Multiplex, _sse
+from tests.app_server.test_parked_sessions import _close, _Multiplex, _sse
 from tests.app_server.test_turns_in_flight import _register_peer
 from tests.app_server.test_unified_api_callbacks import _RootSpawnsAskingChild
 from tests.constants import (
@@ -1151,6 +1151,55 @@ async def test_an_ask_open_before_its_session_reopens_tells_its_end_on_interrupt
         # Assert
         await _until(lambda: _changes(reopened, "3") > before)
         assert await _read(reopened, "3") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("model", "_persistent_sessions")
+async def test_an_ask_open_before_its_session_reopens_is_listed_as_blocked_on_it(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    """*Prepare*: A session waiting on alice's answer to a question, in an app
+    server that then exits; a new process reopens it on channel 1, its
+    question still open.
+    *Do*: List the sessions from channel 3 while channel 1 holds the session,
+    then again once channel 1 closes and the session is parked.
+    *Assert*: Both rows are blocked on the question channel 1 was asked.
+    """
+    if request.node.callspec.params["_runtime_path"] == "direct":
+        pytest.skip("Only the Session API path lists a live question (VIBE-6497).")
+    # Prepare
+    async with _serve(monkeypatch) as first:
+        await _connect(first, "1")
+        session_id, _ = await _blocked(
+            first, "1", "ask me", tools=("ask_user_question",)
+        )
+    async with _serve(monkeypatch) as reopened:
+        await _connect(reopened, "1", listens=False)
+        await _connect(reopened, "3", listens=False)
+        await reopened.request("1", "session/resume", {"sessionId": session_id})
+        call = await reopened.wait_for_method("1", "callback/call")
+        await reopened.accept("1", call)
+
+        # Do
+        held = await _listed_status(reopened, "3", session_id)
+        await _close(reopened, "1")
+        parked = await _listed_status(reopened, "3", session_id)
+
+    # Assert
+    for status in (held, parked):
+        assert (status["type"], status["reason"], status["callbackId"]) == (
+            "blocked",
+            "user_input",
+            _callback_id(call),
+        )
+
+
+async def _listed_status(
+    desktop: _Multiplex, channel: str, session_id: str
+) -> dict[str, Any]:
+    listed = await desktop.request(channel, "session/list", {})
+    [row] = [item for item in listed["items"] if item["id"] == session_id]
+    return row["status"]
 
 
 def _reply(reason: str | None = None) -> PendingCallbackAnswerResponse:

@@ -1,0 +1,64 @@
+//! `vibe status`: the shared app servers of this Vibe home and the sessions open in each.
+
+use std::io::{self, Write};
+use std::path::PathBuf;
+
+use super::hello::{ask, HelloRequest, Intent};
+use super::registry::{shared_servers, Host};
+use super::report::{
+    endpoint_closed, not_taking_connections, now_ms, refusal, server_line, server_name,
+    session_line, unanswered_status, unreadable_line,
+};
+
+/// Which servers the commands reach, and the build they say they are.
+#[derive(Clone, Debug)]
+pub struct Scope {
+    pub registry: PathBuf,
+    pub host: Host,
+    /// `VIBE_APP_SERVER_BUILD`, else empty: `status` and `stop` cross builds.
+    pub build: String,
+}
+
+/// Print every server and its sessions; false when a registration cannot be read, as the list
+/// may then miss a server.
+pub async fn status(scope: &Scope, out: &mut dyn Write) -> io::Result<bool> {
+    let registry = shared_servers(&scope.registry, &scope.host)?;
+    if !registry.any() {
+        writeln!(out, "No shared app server is running.")?;
+        return Ok(true);
+    }
+    let request = HelloRequest::new(Intent::Status, scope.build.as_str());
+    for (index, entry) in registry.servers.iter().enumerate() {
+        if index > 0 {
+            writeln!(out)?;
+        }
+        match ask(&entry.endpoint, &request).await {
+            Ok(answer) if answer.ok => {
+                writeln!(out, "{}", server_line(entry, &answer, now_ms()))?;
+                if answer.sessions.is_empty() {
+                    writeln!(out, "  No open session.")?;
+                }
+                for session in &answer.sessions {
+                    writeln!(out, "{}", session_line(session))?;
+                }
+            }
+            Ok(answer) => writeln!(
+                out,
+                "{} refused to answer ({}).",
+                server_name(entry),
+                refusal(&answer)
+            )?,
+            Err(failure) if endpoint_closed(&failure) => {
+                writeln!(out, "{}", not_taking_connections(entry))?
+            }
+            Err(failure) => writeln!(out, "{}", unanswered_status(entry, &failure))?,
+        }
+    }
+    if !registry.servers.is_empty() && !registry.unreadable.is_empty() {
+        writeln!(out)?;
+    }
+    for unreadable in &registry.unreadable {
+        writeln!(out, "{}", unreadable_line(unreadable))?;
+    }
+    Ok(registry.unreadable.is_empty())
+}

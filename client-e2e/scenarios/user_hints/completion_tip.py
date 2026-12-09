@@ -9,7 +9,7 @@ env = {"VIBE_REPLAY_USER_HINT": "sequence"}
 
 screen_contains = (
     "Reply 3.",
-    "Tip: Press ← on an empty prompt or run /sessions to browse and resume saved sessions.",
+    "? Tip: Press ← on an empty prompt or run /sessions to browse and resume saved sessions.",
 )
 
 

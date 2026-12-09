@@ -48,9 +48,12 @@ impl Layout {
         }
         let inner_width = width - 6;
         let help_height = hint_line::height(help, inner_width);
-        let chrome = 9 + help_height;
+        let controls_height = super::persistence::controls_height(&edit.field, inner_width);
+        let chrome = 7 + controls_height + help_height;
         let side_width = if edit.field.layers.is_empty() { 0 } else { 37 };
         let multiline = choices.is_empty() && is_multiline(&edit.field);
+        // The "One item per line." / "Edit as JSON." caption, only on a field the user can edit.
+        let caption = multiline && edit.field.writable;
         let minimum_editor = if choices.is_empty() { 3 } else { 1 };
         let side_by_side_width = inner_width.saturating_sub(side_width);
         let side_by_side_description = if edit.field.description.is_empty() {
@@ -58,7 +61,7 @@ impl Layout {
         } else {
             height(&edit.field.description, side_by_side_width)
         }
-        .saturating_add(u16::from(multiline));
+        .saturating_add(u16::from(caption));
         let stacked = side_width > 0
             && (inner_width < 60
                 || side_by_side_description.saturating_add(minimum_editor)
@@ -73,7 +76,7 @@ impl Layout {
         } else {
             height(&edit.field.description, main_width)
         }
-        .saturating_add(u16::from(multiline));
+        .saturating_add(u16::from(caption));
         let editor_height = if choices.is_empty() {
             if multiline {
                 12
@@ -135,8 +138,13 @@ impl Layout {
             modal,
             main,
             side,
-            targets: Rect::new(body.x, body.bottom() + 3, inner_width, 2),
-            help: Rect::new(body.x, body.bottom() + 6, inner_width, help_height),
+            targets: Rect::new(body.x, body.bottom() + 3, inner_width, controls_height),
+            help: Rect::new(
+                body.x,
+                body.bottom() + 4 + controls_height,
+                inner_width,
+                help_height,
+            ),
             description_height,
         })
     }

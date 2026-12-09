@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
+import copy
 from pathlib import Path
 import tomllib
 from typing import Annotated, Any
@@ -267,6 +269,52 @@ async def test_load_auto_resolves_trust() -> None:
 
     await layer.resolve_trust()
     assert layer.fingerprint == "fp-1"
+
+
+class _GatedStubLayer(StubLayer):
+    """A layer whose reads first await ``before_read``, while one is set."""
+
+    def __init__(
+        self, *, before_read: Callable[[], Awaitable[None]] | None, **kwargs: Any
+    ) -> None:
+        super().__init__(**kwargs)
+        self.before_read = before_read
+
+    async def _build_config_snapshot(self) -> LayerConfigSnapshot:
+        if self.before_read is not None:
+            await self.before_read()
+        return await super()._build_config_snapshot()
+
+
+@pytest.mark.asyncio
+async def test_a_copy_taken_while_a_load_runs_loads_on_its_own() -> None:
+    """*Prepare*: A layer in the middle of a load.
+    *Do*: Copy it, as an orchestrator copy does, and load the copy.
+    *Assert*: The copy loads without waiting for the load of the original.
+    """
+    # Prepare
+    reading = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold() -> None:
+        reading.set()
+        await release.wait()
+
+    layer = _GatedStubLayer(before_read=hold, data={"key": "value"})
+    loading = asyncio.create_task(layer.load())
+    await reading.wait()
+
+    # Do
+    copied = copy.deepcopy(layer)
+    copied.before_read = None
+    try:
+        result = await asyncio.wait_for(copied.load(), timeout=5)
+    finally:
+        release.set()
+        await loading
+
+    # Assert
+    assert result.model_dump() == {"key": "value"}
 
 
 @pytest.mark.asyncio

@@ -1,9 +1,19 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+import os
+from pathlib import Path
+from typing import IO
+
 import pytest
 
 from tests.conftest import build_test_vibe_config
 import vibe.acp.entrypoint as entrypoint
+from vibe.utils.platform import is_windows
+
+_POSIX_ONLY = pytest.mark.skipif(
+    is_windows(), reason="Windows reads stdio from threads, not the event loop"
+)
 
 
 def _forbid(*_args: object, **_kwargs: object) -> None:
@@ -23,16 +33,26 @@ def _record_exec(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
 
 
 @pytest.mark.parametrize(
-    ("api_base", "telemetry", "enabled"),
+    ("api_base", "console_base_url", "telemetry", "enabled"),
     [
-        ("https://api.mistral.ai/v1", True, True),
-        ("https://api.customer.mistral.ai/v1", True, True),
-        ("https://api.asml.example/v1", True, False),
-        ("https://api.mistral.ai/v1", False, False),
+        ("https://api.mistral.ai/v1", "https://console.mistral.ai", True, True),
+        (
+            "https://api.customer.mistral.ai/v1",
+            "https://console.mistral.ai",
+            True,
+            True,
+        ),
+        ("https://api.asml.example/v1", "https://console.mistral.ai", True, False),
+        ("https://api.mistral.ai/v1", "https://console.asml.example", True, False),
+        ("https://api.mistral.ai/v1", "https://console.mistral.ai", False, False),
     ],
 )
 def test_crash_reports_follow_telemetry_and_stay_off_self_hosted(
-    api_base: str, telemetry: bool, enabled: bool, monkeypatch: pytest.MonkeyPatch
+    api_base: str,
+    console_base_url: str,
+    telemetry: bool,
+    enabled: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from vibe.core.config import ProviderConfig
     from vibe.core.types import Backend
@@ -46,6 +66,7 @@ def test_crash_reports_follow_telemetry_and_stay_off_self_hosted(
     monkeypatch.setenv("SENTRY_DSN", "https://key@sentry.example/1")
     config = build_test_vibe_config(
         enable_telemetry=telemetry,
+        console_base_url=console_base_url,
         providers=[
             ProviderConfig(
                 name="mistral",
@@ -137,3 +158,59 @@ def test_setup_help_mentions_sign_in_and_api_key(
     assert exit_info.value.code == 0
     help_output = capsys.readouterr().out
     assert "Sign in to Mistral or register an API key, then exit" in help_output
+
+
+@pytest.fixture
+def pipe() -> Iterator[tuple[IO[str], IO[str]]]:
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd) as reader, os.fdopen(write_fd, "w") as writer:
+        yield reader, writer
+
+
+def _start_acp(
+    monkeypatch: pytest.MonkeyPatch, stdin: IO[str], stdout: IO[str]
+) -> None:
+    monkeypatch.setattr("sys.stdin", stdin)
+    monkeypatch.setattr("sys.stdout", stdout)
+    monkeypatch.setattr("sys.argv", ["vibe-acp"])
+    monkeypatch.setattr(entrypoint, "bootstrap_vibe_home", _forbid)
+    entrypoint.main()
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize(
+    ("redirected", "target"),
+    [("stdin", "file"), ("stdin", "/dev/null"), ("stdout", "file")],
+)
+def test_acp_exits_before_startup_when_not_launched_over_stdio_pipes(
+    redirected: str,
+    target: str,
+    pipe: tuple[IO[str], IO[str]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    reader, writer = pipe
+    path = Path(target)
+    if target == "file":
+        path = tmp_path / "stdio.txt"
+        path.touch()
+    with path.open("r+", encoding="utf-8") as redirect:
+        stdin, stdout = (
+            (redirect, writer) if redirected == "stdin" else (reader, redirect)
+        )
+        with pytest.raises(SystemExit) as exit_info:
+            _start_acp(monkeypatch, stdin, stdout)
+
+    assert exit_info.value.code == 1
+    assert "must be launched by an ACP client" in capsys.readouterr().err
+
+
+@_POSIX_ONLY
+def test_acp_starts_over_stdio_pipes(
+    pipe: tuple[IO[str], IO[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reader, writer = pipe
+
+    with pytest.raises(AssertionError, match="ACP startup ran"):
+        _start_acp(monkeypatch, reader, writer)

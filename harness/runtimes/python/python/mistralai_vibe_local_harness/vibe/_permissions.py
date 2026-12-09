@@ -25,14 +25,17 @@ from mistralai_vibe_local_harness.vibe._tool_policy import call_key
 
 
 @dataclass(frozen=True, slots=True)
-class PushHold:
-    """A git push the Host sends to the user whatever the classifier or a grant says."""
+class GitHold:
+    """A git call the Host sends to the user whatever the classifier or a grant says."""
 
     reason: str
     """The case, as the user reads it in the prompt."""
 
     can_remember: bool = False
     """Whether the answer may cover a repeat of this exact call for the session."""
+
+    kind: Literal["risky_push", "skipped_hooks"] = "risky_push"
+    """What the hold is about, as approval analytics count it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,8 +97,8 @@ class PermissionOutcome:
     call to the user.
     """
 
-    push_hold: PushHold | None = None
-    """A git push in this shell call that is asked about even when allowed."""
+    git_hold: GitHold | None = None
+    """A git call in this shell call that is asked about even when allowed."""
 
     allow_source: Literal["rule", "session_grant"] | None = None
     """What cleared an ``allow``: a configured rule, or an answer given earlier
@@ -150,9 +153,9 @@ def approval_mode[ModeT: str](
 
 __all__ = [
     "ALWAYS_ASK",
+    "GitHold",
     "PermissionOutcome",
     "PermissionResolver",
-    "PushHold",
     "approval_mode",
     "exact_call_key",
 ]

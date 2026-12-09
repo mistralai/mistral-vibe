@@ -345,7 +345,7 @@ fn context_message_stays_with_its_steer_when_a_completion_is_retried() {
     runtime.finish_turn_with_text(turn_id, &follow_up, "switched");
 }
 
-fn completion_failed(action: &Value, error: &Value) -> Value {
+pub(super) fn completion_failed(action: &Value, error: &Value) -> Value {
     json!({
         "type": "completion_failed",
         "action_id": action_id(action),
@@ -353,7 +353,7 @@ fn completion_failed(action: &Value, error: &Value) -> Value {
     })
 }
 
-fn failed_candidate(turn_id: &str, action: &Value, error: &Value) -> Value {
+pub(super) fn failed_candidate(turn_id: &str, action: &Value, error: &Value) -> Value {
     json!({
         "type": "agent_completion_candidate_discarded",
         "turn_id": turn_id,
@@ -362,7 +362,7 @@ fn failed_candidate(turn_id: &str, action: &Value, error: &Value) -> Value {
     })
 }
 
-fn turn_failed(turn_id: &str, error: &Value) -> Value {
+pub(super) fn turn_failed(turn_id: &str, error: &Value) -> Value {
     json!({
         "type": "turn_failed",
         "turn_id": turn_id,
@@ -414,9 +414,9 @@ fn completion_failure_ends_the_turn() {
     );
 }
 
-const REJECTED_INPUT_NOTE: &str = "<system>A user message was removed here: the model provider rejected the request that carried it, for example because of an image it could not read.</system>";
+pub(super) const REJECTED_INPUT_NOTE: &str = "<system>A user message was removed here: the model provider rejected the request that carried it, for example because of an image it could not read.</system>";
 
-fn rejected_input_note() -> Value {
+pub(super) fn rejected_input_note() -> Value {
     model_context_text(REJECTED_INPUT_NOTE)
 }
 
@@ -679,7 +679,7 @@ fn rejected_request_after_a_tool_call_keeps_the_turn_and_its_steering() {
             tool_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(&tool, &tool_result)
+                .observe_tool_result(&tool, &tool_result, 2)
                 .observe(tool_execution_finished(
                     turn_id,
                     "call-read",
@@ -742,7 +742,7 @@ fn final_iteration_tool_call_runs_then_stops_with_a_limit_reason() {
     runtime.apply(
         tool_result.clone(),
         completed(turn_id, vec![])
-            .observe_tool_result(&tool, &tool_result)
+            .observe_tool_result(&tool, &tool_result, 1)
             .observe(tool_execution_finished(
                 turn_id,
                 "call-final",
@@ -811,7 +811,7 @@ fn iteration_limit_output_is_the_latest_assistant_text() {
     runtime.apply(
         tool_result.clone(),
         completed(turn_id, vec![text.clone()])
-            .observe_tool_result(&tool, &tool_result)
+            .observe_tool_result(&tool, &tool_result, 1)
             .observe(tool_execution_finished(
                 turn_id,
                 "call-final",
@@ -921,7 +921,7 @@ fn unlimited_turn_continues_after_a_tool_call() {
             tool_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(&tool, &tool_result)
+                .observe_tool_result(&tool, &tool_result, 1)
                 .observe(tool_execution_finished(
                     turn_id,
                     "call-unlimited",

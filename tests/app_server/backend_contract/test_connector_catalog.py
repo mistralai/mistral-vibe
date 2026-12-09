@@ -3,11 +3,14 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 import json
+from pathlib import Path
+import tomllib
 from typing import Any
 
 import httpx
 import pytest
 import respx
+import tomli_w
 
 from tests.app_server.backend_contract.conftest import (
     BackendContractConnection,
@@ -514,6 +517,139 @@ async def test_targeted_unknown_connector_alias_is_rejected_without_persistence(
         await session.close()
 
 
+@pytest.fixture
+def connector_tools_outside_enabled_tools(
+    config_dir: Path, connectors_enabled: None
+) -> None:
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    config["enabled_tools"] = ["read_file"]
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_enabling_a_connector_tool_hidden_by_enabled_tools_names_the_filter(
+    connector_tools_outside_enabled_tools: None,
+    config_dir: Path,
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_mistral_api,
+    respx_mock: respx.MockRouter,
+) -> None:
+    """*Prepare*: The global enabled_tools lists no connector tool.
+    *Do*: Enable one connector tool from the catalog.
+    *Assert*: The toggle is rejected with the setting to change, and nothing is written.
+    """
+    session, _ = await _open_connector_session(
+        backend_contract_connection,
+        respx_mock,
+        _payload(_connector("github/raw", "github")),
+    )
+    config_file = config_dir / "config.toml"
+    before = config_file.read_text(encoding="utf-8")
+    try:
+        with pytest.raises(AppServerResponseError) as exc_info:
+            await backend_contract_connection.client.request(
+                "connector_catalog/toggle",
+                ConnectorCatalogToggleParams(
+                    session_id=session.session_id,
+                    alias="github",
+                    disabled=False,
+                    tool_name="search",
+                ),
+            )
+
+        assert exc_info.value.error.code is ProtocolErrorCode.INVALID_PARAMS
+        assert exc_info.value.error.message == (
+            "'search' stays off: your enabled_tools setting does not match "
+            "connector_github_search. "
+            "Change enabled_tools/disabled_tools to turn it on."
+        )
+        assert config_file.read_text(encoding="utf-8") == before
+    finally:
+        await session.close()
+
+
+@pytest.fixture
+def broken_regex_in_disabled_tools(config_dir: Path, connectors_enabled: None) -> None:
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    config["disabled_tools"] = ["re:broken("]
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_a_broken_regex_in_disabled_tools_does_not_refuse_a_connector_enable(
+    broken_regex_in_disabled_tools: None,
+    config_dir: Path,
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_mistral_api,
+    respx_mock: respx.MockRouter,
+) -> None:
+    session, _ = await _open_connector_session(
+        backend_contract_connection,
+        respx_mock,
+        _payload(_connector("github/raw", "github")),
+    )
+    try:
+        await backend_contract_connection.client.request(
+            "connector_catalog/toggle",
+            ConnectorCatalogToggleParams(
+                session_id=session.session_id,
+                alias="github",
+                disabled=False,
+                tool_name="search",
+            ),
+        )
+
+        config = tomllib.loads((config_dir / "config.toml").read_text(encoding="utf-8"))
+        assert config["connectors"] == [{"name": "github", "disabled_tools": []}]
+    finally:
+        await session.close()
+
+
+@pytest.fixture
+def search_disabled_on_connector(config_dir: Path, connectors_enabled: None) -> None:
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    config["connectors"] = [{"name": "github", "disabled_tools": ["search"]}]
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_enabling_a_connector_tool_hidden_on_its_entry_and_globally_clears_the_entry(
+    search_disabled_on_connector: None,
+    connector_tools_outside_enabled_tools: None,
+    config_dir: Path,
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_mistral_api,
+    respx_mock: respx.MockRouter,
+) -> None:
+    """*Prepare*: The connector's disabled_tools and the global enabled_tools both hide one tool.
+    *Do*: Enable that tool from the catalog.
+    *Assert*: The connector entry is cleared without a refusal.
+    """
+    session, _ = await _open_connector_session(
+        backend_contract_connection,
+        respx_mock,
+        _payload(_connector("github/raw", "github")),
+    )
+    try:
+        await backend_contract_connection.client.request(
+            "connector_catalog/toggle",
+            ConnectorCatalogToggleParams(
+                session_id=session.session_id,
+                alias="github",
+                disabled=False,
+                tool_name="search",
+            ),
+        )
+
+        config = tomllib.loads((config_dir / "config.toml").read_text(encoding="utf-8"))
+        assert config["connectors"] == [{"name": "github", "disabled_tools": []}]
+    finally:
+        await session.close()
+
+
 @pytest.mark.asyncio
 async def test_connector_refresh_is_full_catalog_and_compatibility_adapter_matches(
     backend_contract_connection: BackendContractConnection,
@@ -661,6 +797,7 @@ async def test_connector_toggle_persistence_and_convergence_ordering(
             is_connector: bool,
             disabled: bool,
             tool_name: str | None = None,
+            published_name: str | None = None,
             preflight: Callable[[VibeConfigSchema], Awaitable[None]] | None = None,
         ) -> None:
             events.append("persist")
@@ -672,6 +809,7 @@ async def test_connector_toggle_persistence_and_convergence_ordering(
                 is_connector=is_connector,
                 disabled=disabled,
                 tool_name=tool_name,
+                published_name=published_name,
                 preflight=preflight,
             )
 

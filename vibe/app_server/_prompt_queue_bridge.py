@@ -15,6 +15,7 @@ from typing import Protocol
 
 from vibe.app_server._prompt_queue import QueuedItem, StartedTurn, TurnStartRefused
 from vibe.app_server._session_backend_port import SessionBackendError
+from vibe.app_server._skill_invocation import is_invoked_skill_context_entry
 from vibe.app_server._turn_input import vibe_content_blocks
 from vibe.app_server.models import (
     PublicHistoryEntry,
@@ -81,16 +82,17 @@ class QueueBridge:
 
     async def start_queued_turn(self, item: QueuedItem, key: str) -> StartedTurn:
         entry = _user_entry(item)
+        params = TurnStartParams(
+            idempotency_key=key,
+            session_id=self.adapter.session_id,
+            message=vibe_content_blocks(entry.content),
+            client_user_message_id=entry.entry_id,
+            user_display_content=entry.annotations.vibe_user_display_content,
+        )
+        if context_messages := _skill_context_messages(item):
+            params = params.with_context_messages(context_messages)
         try:
-            turn_id = await self.adapter.start_queued_turn_params(
-                TurnStartParams(
-                    idempotency_key=key,
-                    session_id=self.adapter.session_id,
-                    message=vibe_content_blocks(entry.content),
-                    client_user_message_id=entry.entry_id,
-                    user_display_content=entry.annotations.vibe_user_display_content,
-                )
-            )
+            turn_id = await self.adapter.start_queued_turn_params(params)
         except SessionBackendError as exc:
             if exc.code is ProtocolErrorCode.CONFLICT and _turn_conflict(exc):
                 raise TurnStartRefused from exc
@@ -98,11 +100,16 @@ class QueueBridge:
         return StartedTurn(turn_id=turn_id)
 
     async def send_queued_context(self, entries: tuple[TurnInputEntry, ...]) -> None:
+        remaining = [
+            entry for entry in entries if not is_invoked_skill_context_entry(entry)
+        ]
+        if not remaining:
+            return
         await self.adapter.inject_queued_context(
             ContextInjectParams(
                 session_id=self.adapter.session_id,
                 input=vibe_content_blocks([
-                    block for entry in entries for block in entry.content
+                    block for entry in remaining for block in entry.content
                 ]),
             )
         )
@@ -111,18 +118,19 @@ class QueueBridge:
         self, item: QueuedItem, *, expected_turn_id: str, key: str
     ) -> None:
         entry = _user_entry(item)
-        await self.adapter.steer_queued_params(
-            TurnSteerParams(
-                idempotency_key=key,
-                session_id=self.adapter.session_id,
-                expected_turn_id=expected_turn_id,
-                message=vibe_content_blocks(entry.content),
-                client_user_message_id=entry.entry_id,
-                user_display_content=entry.annotations.vibe_user_display_content,
-                # The queue stored the skill bodies at enqueue time.
-                inject_invoked_skill=False,
-            )
+        params = TurnSteerParams(
+            idempotency_key=key,
+            session_id=self.adapter.session_id,
+            expected_turn_id=expected_turn_id,
+            message=vibe_content_blocks(entry.content),
+            client_user_message_id=entry.entry_id,
+            user_display_content=entry.annotations.vibe_user_display_content,
+            # The queue stored the skill bodies at enqueue time.
+            inject_invoked_skill=False,
         )
+        if context_messages := _skill_context_messages(item):
+            params = params.with_context_messages(context_messages)
+        await self.adapter.steer_queued_params(params)
 
     async def was_taken(self, entry_id: str, queue_item_id: str) -> bool:
         return await self.adapter.history_has_entry(entry_id)
@@ -144,6 +152,16 @@ class QueueBridge:
 
     def queued_steer_landed(self) -> None:
         self.adapter.note_queued_steer()
+
+
+def _skill_context_messages(item: QueuedItem) -> tuple[object, ...]:
+    from vibe.app_server._target_display_content import invoked_skill_context_message
+
+    return tuple(
+        msg
+        for entry in item.entries
+        if (msg := invoked_skill_context_message(entry)) is not None
+    )
 
 
 def _user_entry(item: QueuedItem) -> TurnUserInputEntry:

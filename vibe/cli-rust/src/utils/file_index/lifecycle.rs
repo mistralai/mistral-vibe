@@ -13,16 +13,12 @@ mod thread;
 pub use thread::watch_events;
 
 /// Whether `VIBE_ENABLE_FILE_AUTOCOMPLETE` names a false value; the server
-/// layer parses it too, this only avoids a launch-time index build. The list
-/// matches pydantic's false values exactly ('n' and 'f' included), so a
-/// falsy shortcut here never disagrees with the server's verdict.
+/// layer parses it too, this only avoids a launch-time index build. It reads
+/// booleans as pydantic does, so a falsy shortcut here never disagrees with
+/// the server's verdict.
 pub fn env_opt_out() -> bool {
-    std::env::var("VIBE_ENABLE_FILE_AUTOCOMPLETE").is_ok_and(|value| {
-        matches!(
-            value.to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off" | "n" | "f"
-        )
-    })
+    std::env::var("VIBE_ENABLE_FILE_AUTOCOMPLETE")
+        .is_ok_and(|value| crate::utils::env::read_bool(&value) == Some(false))
 }
 
 /// What the reducer asks the loop to do with the file index.

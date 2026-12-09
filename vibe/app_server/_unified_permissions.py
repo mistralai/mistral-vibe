@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager, nullcontext, suppress
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import partial
 import glob
@@ -41,13 +41,19 @@ from pydantic import BaseModel
 from mistralai_vibe_local_harness.protocol import RustRuntimeBuiltinToolName
 from mistralai_vibe_local_harness.vibe import PathSpace, sandbox_path
 from mistralai_vibe_local_harness.vibe._permissions import (
+    GitHold,
     PermissionOutcome,
-    PushHold,
     exact_call_key,
 )
 from vibe.app_server._approval_permissions import remembered_scope_kind, tool_grant_kind
 from vibe.app_server._cron import CRON_TOOL_NAME
-from vibe.app_server._git_push_hold import push_hold
+from vibe.app_server._git_hold import git_hold
+from vibe.app_server._pr_archive_on_merge import SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME
+from vibe.app_server._pr_auto_fix import (
+    SET_PR_AUTO_FIX_TOOL_NAME,
+    authored_by_gh_account,
+)
+from vibe.app_server._pr_auto_merge import SET_PR_AUTO_MERGE_TOOL_NAME
 from vibe.app_server._project_moves import (
     LIST_PROJECTS_TOOL_NAME,
     MOVE_TO_PROJECT_TOOL_NAME,
@@ -126,7 +132,14 @@ _ALLOWED_BY_DEFAULT = frozenset({
     PIN_SESSIONS_TOOL_NAME,
     READ_SESSION_TOOL_NAME,
     RENAME_SESSION_TOOL_NAME,
+    SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME,
 })
+# Tools whose card is answered for that one call: no answer carries over.
+_ASKED_ON_OTHERS_PULL_REQUESTS = frozenset({
+    SET_PR_AUTO_FIX_TOOL_NAME,
+    SET_PR_AUTO_MERGE_TOOL_NAME,
+})
+_NEVER_REMEMBERED = _ASKED_ON_OTHERS_PULL_REQUESTS
 
 # The routes of Vibe's tools pinned allowed: the direct path registers them on
 # the Host with mode `allow`, or never gates them (the question to the user),
@@ -272,8 +285,8 @@ _OUTCOME_BY_PERMISSION: dict[ToolPermission, Literal["allow", "deny"]] = {
 }
 
 
-def _push_hold(text: object, *, powershell: bool) -> PushHold | None:
-    return push_hold(text, powershell=powershell) if isinstance(text, str) else None
+def _git_hold_of(text: object, *, powershell: bool) -> GitHold | None:
+    return git_hold(text, powershell=powershell) if isinstance(text, str) else None
 
 
 def _shell_command_scope(arguments: Mapping[str, Any]) -> str | None:
@@ -706,7 +719,6 @@ class UnifiedPermissionResolver:
         *,
         path_space: PathSpace = "host",
         command_environment: CommandEnvironment = "unix",
-        api_key_policy: Callable[[], AbstractContextManager[None]] | None = None,
         permission_config: PermissionConfig | None = None,
     ) -> None:
         self._tools = tools
@@ -719,12 +731,6 @@ class UnifiedPermissionResolver:
         # The shell every command of the session runs in, so the one whose
         # reading of a command's redirects counts.
         self._command_environment: CommandEnvironment = command_environment
-        # Scopes lazy ``ToolManager.available_tools`` evaluation (e.g.
-        # ``WebSearch.is_available``) so permission checks running off a request
-        # context keep the connection's API-key/CLI-OIDC policy.
-        self._api_key_policy: Callable[[], AbstractContextManager[None]] = (
-            api_key_policy or nullcontext
-        )
         self._permission_config = permission_config
 
     @property
@@ -759,19 +765,14 @@ class UnifiedPermissionResolver:
             self._provided_names,
             path_space=self._path_space,
             command_environment=self._command_environment,
-            api_key_policy=self._api_key_policy,
             permission_config=permission_config,
         )
-
-    def _available_tools(self) -> Mapping[str, type[BaseTool]]:
-        with self._api_key_policy():
-            return self._tools.available_tools
 
     def vibe_tool_names(self, builtin: str) -> tuple[str, ...]:
         sources = RUST_BUILTIN_TOOL_SOURCES.get(
             cast(RustRuntimeBuiltinToolName, builtin), frozenset()
         )
-        available = self._available_tools()
+        available = self._tools.available_tools
         return tuple(sorted(name for name in sources if name in available))
 
     async def resolve(
@@ -802,7 +803,7 @@ class UnifiedPermissionResolver:
         The harness checks every call that may run for protected paths, writes
         outside the writable roots and risky git pushes, even when this resolver
         allows it, so each one carries whether its shell line is on the
-        read-only allowlist, its redirects from a root and its push hold.
+        read-only allowlist, its redirects from a root and its git hold.
         """
         if self._permission_config is not None:
             await self._permission_config.refresh()
@@ -823,7 +824,7 @@ class UnifiedPermissionResolver:
             # The text goes to a process that may be an interactive shell.
             return replace(
                 outcome,
-                push_hold=_push_hold(
+                git_hold=_git_hold_of(
                     arguments.get("text"), powershell=self._uses_powershell
                 ),
                 secret_dump=self._process_write_secret_dump(arguments),
@@ -838,7 +839,7 @@ class UnifiedPermissionResolver:
             shell_read_allowlisted=allowlisted,
             shell_write_paths=writes.paths,
             unplaced_shell_writes=writes.unplaced,
-            push_hold=_push_hold(command, powershell=self._uses_powershell),
+            git_hold=_git_hold_of(command, powershell=self._uses_powershell),
             secret_dump=self._secret_dump(builtin, command, arguments)
             if isinstance(command, str)
             else None,
@@ -1023,11 +1024,39 @@ class UnifiedPermissionResolver:
             )
         ):
             return PermissionOutcome(decision="allow", allow_source="rule")
+        if name in _ASKED_ON_OTHERS_PULL_REQUESTS and outcome.decision != "deny":
+            return await self._decide_pull_request_switch(name, arguments)
         if outcome.decision != "allow":
             return outcome
         return _allowed(
             outcome.authorized_path, self._session_tool_grant(name, gated_as=route)
         )
+
+    async def _decide_pull_request_switch(
+        self, name: str, arguments: Mapping[str, Any]
+    ) -> PermissionOutcome:
+        # Asking in the conversation approves auto-fix or auto-merge on the
+        # user's own pull request, as the Desktop switches do. On one someone
+        # else opened, the session would push to their branch, merge it once
+        # approved, or cancel their auto-merge: that is asked on every call,
+        # whatever was configured or answered before.
+        configured = self._config.config.tools.get(name, {}).get("permission")
+        if configured == ToolPermission.ASK.value:
+            return PermissionOutcome(decision="ask")
+        if name == SET_PR_AUTO_FIX_TOOL_NAME and (
+            arguments.get("enabled", True) is False
+            or arguments.get("pull_request") is None
+        ):
+            # Auto-fix off only changes this session. Without a pull request,
+            # the call picks the session's and turns auto-fix on only if the
+            # user opened it.
+            return PermissionOutcome(decision="allow", allow_source="rule")
+        cwd = self._tool_path("file_system.read_file", None)
+        if await asyncio.to_thread(
+            authored_by_gh_account, arguments.get("pull_request"), cwd
+        ):
+            return PermissionOutcome(decision="allow", allow_source="rule")
+        return PermissionOutcome(decision="ask")
 
     def _secret_dump(
         self, builtin: str, command: str, arguments: Mapping[str, Any]
@@ -1394,6 +1423,8 @@ class UnifiedPermissionResolver:
         record = GrantRecord()
         if builtin not in RUST_BUILTIN_TOOL_SOURCES:
             name = self._provided_names.resolve(builtin)
+            if name in _NEVER_REMEMBERED:
+                return record
             if name == MOVE_TO_PROJECT_TOOL_NAME and not required_permissions:
                 # Approving one untrusted folder must not approve them all: the
                 # answer releases this move only.
@@ -1483,7 +1514,7 @@ class UnifiedPermissionResolver:
         return tool_class._get_tool_config_class()()
 
     def _allowlist_scopes(self, name: str) -> frozenset[PermissionScope]:
-        tool_class = self._available_tools().get(name)
+        tool_class = self._tools.available_tools.get(name)
         if tool_class is None:
             # A provided tool has no class here to ask, and its allowlist is read
             # by whichever catalogue published it. Persist as before.

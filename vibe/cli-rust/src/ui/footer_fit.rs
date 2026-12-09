@@ -59,6 +59,8 @@ pub struct Inputs<'a> {
     /// The quit hint's width; it replaces the cwd and never shrinks.
     pub quit: Option<usize>,
     pub tokens: (u64, u64),
+    /// No reading since a compaction reset it.
+    pub context_unmeasured: bool,
     pub usage: Option<Usage>,
 }
 
@@ -97,7 +99,7 @@ pub fn fit(inputs: Inputs) -> Fitted {
     let quit = inputs.quit.is_some();
     let mut segments = [
         Segment::new(usage_forms(inputs.usage)),
-        Segment::new(context_forms(inputs.tokens)),
+        Segment::new(context_forms(inputs.tokens, inputs.context_unmeasured)),
     ];
     let cwd_full = inputs.quit.unwrap_or_else(|| inputs.cwd.width());
     let floor = if quit {

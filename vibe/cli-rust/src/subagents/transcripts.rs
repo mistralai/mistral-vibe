@@ -6,7 +6,8 @@ use serde_json::{json, Value};
 
 use crate::server::{PublicChildSession, SessionStatus};
 use crate::subagents::child::{
-    ChildTranscript, FetchState, Severity, MAX_CACHED_SUBAGENT_TRANSCRIPTS, READY_MESSAGE,
+    failed_message, ChildTranscript, FetchState, Severity, MAX_CACHED_SUBAGENT_TRANSCRIPTS,
+    READY_MESSAGE,
 };
 use crate::subagents::is_active;
 use crate::transcript::local;
@@ -180,40 +181,43 @@ impl SubagentTranscripts {
     }
 
     /// Once per active period, append the
-    /// ready message when a child leaves running/blocked for idle. A new
-    /// active period retires the parked row first, so at most one shows and
-    /// only while the child is actually idle.
-    pub fn announce_ready_transition(&mut self, session: &PublicChildSession) -> bool {
+    /// ready message when a child leaves running/blocked for idle, or its
+    /// error when it leaves for failed. A new active period retires the parked
+    /// row first, so at most one shows and only while the child stays put.
+    pub fn announce_transition(&mut self, session: &PublicChildSession) -> bool {
         if is_active(session.status) {
             if self.active_session_ids.insert(session.id.clone()) {
-                self.remove_ready_message(&session.id);
+                self.remove_parked_message(&session.id);
             }
             return false;
         }
-        if session.status != SessionStatus::Idle {
-            self.active_session_ids.remove(&session.id);
-            return false;
-        }
+        let (message, severity) = match session.status {
+            SessionStatus::Idle => (READY_MESSAGE.to_owned(), Severity::Info),
+            SessionStatus::Failed => (failed_message(session.failure.as_deref()), Severity::Error),
+            _ => {
+                self.active_session_ids.remove(&session.id);
+                return false;
+            }
+        };
         if !self.active_session_ids.remove(&session.id) {
             return false;
         }
-        self.append_local_user_message(&session.id, READY_MESSAGE, Severity::Info);
+        self.append_local_user_message(&session.id, &message, severity);
+        if let Some(transcript) = self.child_mut(&session.id) {
+            transcript.parked_row = transcript.local_user_messages.len().checked_sub(1);
+        }
         true
     }
 
-    /// Drop the parked ready row: its period ended when the child started work
-    /// on a new instruction (one shows at a time).
+    /// Drop the parked ready or failed row: its period ended when the child
+    /// started work on a new instruction (one shows at a time).
     /// Local ids are positional, so every later row re-renders under a fresh
     /// one; reusing the vacated id would overwrite a live row on the next append.
-    fn remove_ready_message(&mut self, session_id: &str) {
+    fn remove_parked_message(&mut self, session_id: &str) {
         let Some(transcript) = self.child_mut(session_id) else {
             return;
         };
-        let Some(index) = transcript
-            .local_user_messages
-            .iter()
-            .position(|(message, _)| message == READY_MESSAGE)
-        else {
+        let Some(index) = transcript.parked_row.take() else {
             return;
         };
         for i in index..transcript.local_user_messages.len() {

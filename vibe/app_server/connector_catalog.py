@@ -412,6 +412,10 @@ def connector_source_enabled(selection: ResolvedConnectorSelection, alias: str) 
     return not setting.disabled
 
 
+def connector_tool_config_name(alias: str, raw_tool_name: str) -> str:
+    return f"connector_{alias}_{raw_tool_name}"
+
+
 def connector_tool_enabled(
     selection: ResolvedConnectorSelection, *, alias: str, raw_tool_name: str
 ) -> bool:
@@ -422,7 +426,7 @@ def connector_tool_enabled(
     )
     if setting is not None and raw_tool_name in setting.disabled_tools:
         return False
-    published_name = f"connector_{alias}_{raw_tool_name}"
+    published_name = connector_tool_config_name(alias, raw_tool_name)
     if selection.enabled_tools and not name_matches(
         published_name, list(selection.enabled_tools)
     ):
@@ -1062,6 +1066,11 @@ class ConnectorCatalogService:
                 is_connector=True,
                 disabled=params.disabled,
                 tool_name=params.tool_name,
+                published_name=(
+                    connector_tool_config_name(params.alias, params.tool_name)
+                    if params.tool_name is not None
+                    else None
+                ),
                 preflight=preflight,
             )
         except ConcurrencyConflictError as exc:
@@ -2447,6 +2456,7 @@ __all__ = [
     "SharedConnectorCatalog",
     "connector_cache_fingerprint",
     "connector_source_enabled",
+    "connector_tool_config_name",
     "connector_tool_enabled",
     "normalize_connector_alias",
     "resolve_connector_selection",

@@ -12,9 +12,13 @@ use crate::hints::{self, action, key, Hint};
 use crate::log_level_picker::{draft_chain, options, BADGE_CONFIG, BADGE_SESSION};
 use crate::observability::level::LogLevelChain;
 
-/// Borders + title + subtitle + margin + rows + margin + help.
+/// The scope of each badge: `session` is this terminal's own logging, while
+/// `config` is saved to config.toml and read by terminals that start later.
+const SCOPE: &str = "session: this terminal only · config: saved for new terminals";
+
+/// Borders + title + subtitle + scope + margin + rows + margin + help.
 fn box_height() -> u16 {
-    options().len() as u16 + 7
+    options().len() as u16 + 8
 }
 
 pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
@@ -31,12 +35,17 @@ fn draw_box(app: &mut App, f: &mut Frame, area: Rect) {
     popup_box::title(f, area, "Log Level");
     let (bx, by) = (area.x, area.y);
     let chain = draft_chain(app);
+    // Clipped inside the box: on a narrow terminal the text would otherwise
+    // run over the right border.
+    let text_width = usize::from(area.width.saturating_sub(4));
     f.buffer_mut()
-        .set_string(bx + 2, by + 2, subtitle(&chain), on_bg::muted());
+        .set_stringn(bx + 2, by + 2, subtitle(&chain), text_width, on_bg::muted());
+    f.buffer_mut()
+        .set_stringn(bx + 2, by + 3, SCOPE, text_width, on_bg::muted());
 
     let rows = options().len() as u16;
-    let list_area = Rect::new(bx + 1, by + 4, area.width.saturating_sub(2), rows);
-    let option_area = Rect::new(bx + 3, by + 4, area.width.saturating_sub(6), rows);
+    let list_area = Rect::new(bx + 1, by + 5, area.width.saturating_sub(2), rows);
+    let option_area = Rect::new(bx + 3, by + 5, area.width.saturating_sub(6), rows);
     app.log_level_picker
         .list
         .layout_rows(options().len(), option_area);
@@ -44,7 +53,7 @@ fn draw_box(app: &mut App, f: &mut Frame, area: Rect) {
 
     let mut badges = Vec::new();
     for (row, level) in options().iter().enumerate() {
-        badges.extend(draw_row(app, f, area, by + 4 + row as u16, level, &chain));
+        badges.extend(draw_row(app, f, area, by + 5 + row as u16, level, &chain));
     }
     app.log_level_picker.badges = badges;
     hint_line::draw_footer(f, area, HINTS);

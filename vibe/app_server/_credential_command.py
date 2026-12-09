@@ -17,12 +17,14 @@ AWS ``credential_process`` format, as ``aws configure export-credentials
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+import hashlib
 import json
 import os
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 import shutil
 import subprocess
 import sys
@@ -169,6 +171,7 @@ def command_to_launch(
     platform: str = sys.platform,
     which: Callable[[str], str | None] = shutil.which,
     comspec: str | None = None,
+    pin_executable: bool = False,
 ) -> list[str] | str:
     """What to hand ``subprocess.run`` so that ``argv`` runs as written.
 
@@ -181,10 +184,19 @@ def command_to_launch(
     if platform != "win32" or not argv:
         return list(argv)
     resolved = which(argv[0])
-    if resolved is None or PureWindowsPath(resolved).suffix.lower() not in (
-        _BATCH_SUFFIXES
-    ):
+    if resolved is None:
+        if pin_executable and PureWindowsPath(argv[0]).name == argv[0]:
+            # ``CreateProcess`` would search this process's ``PATH`` for the
+            # bare name: another terminal's helper, with its credential.
+            raise CredentialCommandError(
+                f"The credential command {argv[0]!r} was not found."
+            )
         return list(argv)
+    if PureWindowsPath(resolved).suffix.lower() not in _BATCH_SUFFIXES:
+        # ``CreateProcess`` searches this process's ``PATH``, not the one a
+        # session's command runs with: ``pin_executable`` names the executable
+        # ``which`` found there.
+        return [resolved, *argv[1:]] if pin_executable else list(argv)
     words = [resolved, *argv[1:]]
     if any(_BATCH_UNSAFE_CHARS.intersection(word) for word in words):
         raise CredentialCommandError(
@@ -199,16 +211,33 @@ def command_to_launch(
     return f'"{shell}" /d /v:off /s /c "{quoted}"'
 
 
-def run_credential_command(argv: Sequence[str]) -> str:
+def run_credential_command(
+    argv: Sequence[str], env: Mapping[str, str] | None = None, cwd: Path | None = None
+) -> str:
     """Run ``argv`` without a shell and return its standard output.
 
     A Windows batch helper is the one exception, run by ``cmd.exe`` with every
-    argument quoted; see ``command_to_launch``.
+    argument quoted; see ``command_to_launch``. ``env`` is the session's
+    environment and ``cwd`` the folder its client started in; ``None``
+    inherits the process's.
     """
     program = argv[0] if argv else ""
+    if cwd is not None and program and _is_relative_path(program):
+        # A relative helper (``./helper.sh``) is the client's, not one beside
+        # the server process: find it from the client's folder.
+        argv = [str(cwd / program), *argv[1:]]
+    # A session without PATH searches what the OS would, never the process's.
+    search_path = None if env is None else env.get("PATH", os.defpath)
     try:
         completed = subprocess.run(
-            command_to_launch(argv),
+            command_to_launch(
+                argv,
+                which=lambda name: shutil.which(name, path=search_path),
+                comspec=None if env is None else env.get("COMSPEC"),
+                pin_executable=env is not None,
+            ),
+            env=None if env is None else dict(env),
+            cwd=cwd,
             capture_output=True,
             text=True,
             timeout=_TIMEOUT_S,
@@ -238,42 +267,84 @@ def run_credential_command(argv: Sequence[str]) -> str:
     return completed.stdout
 
 
+def _is_relative_path(program: str) -> bool:
+    """A program named by a relative path, not a bare name ``PATH`` finds."""
+    path = Path(program)
+    return path.name != program and not path.is_absolute()
+
+
 class CredentialCommands:
     """The last credential each command printed, until it is invalidated.
 
     One lock serializes every run, so concurrent model calls that find no
-    cached credential start the command once rather than once each.
+    cached credential start the command once rather than once each. A command
+    run with another session environment is another entry: its output may
+    depend on it (``AWS_PROFILE``, for one).
     """
 
     def __init__(
         self,
-        run: Callable[[Sequence[str]], str] = run_credential_command,
+        run: Callable[
+            [Sequence[str], Mapping[str, str] | None, Path | None], str
+        ] = run_credential_command,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._run = run
         self._clock = clock
-        self._cached: dict[tuple[str, ...], CommandCredential] = {}
+        self._cached: OrderedDict[
+            tuple[tuple[str, ...], str | None, Path | None], CommandCredential
+        ] = OrderedDict()
         self._lock = threading.Lock()
 
     def read(self, argv: Sequence[str]) -> CommandCredential:
         """The cached credential of ``argv``, running it when none is cached
         or the cached one expires within a few minutes.
 
-        Blocks while the command runs; call it off the event loop.
+        Runs with the session environment in effect, if any, from the folder
+        its client started in. Blocks while the command runs; call it off the
+        event loop.
         """
-        key = tuple(argv)
+        from vibe.utils.session_environment import current_session_environment
+
+        environment = current_session_environment()
+        env = None if environment is None else environment.vars
+        cwd = None if environment is None else environment.cwd
+        key = (tuple(argv), _environment_key(env), cwd)
         with self._lock:
+            now = self._clock()
+            # Ones that would run again anyway, kept by no one.
+            for stale in [k for k, c in self._cached.items() if not c.fresh(now)]:
+                del self._cached[stale]
             cached = self._cached.get(key)
-            if cached is not None and cached.fresh(self._clock()):
+            if cached is not None:
+                self._cached.move_to_end(key)
                 return cached
-            credential = parse_command_output(self._run(key))
+            credential = parse_command_output(self._run(key[0], env, cwd))
             self._cached[key] = credential
+            # One entry per command and client environment: a long-lived shared
+            # server keeps the most recent ones only.
+            while len(self._cached) > _MAX_CACHED:
+                self._cached.popitem(last=False)
             return credential
 
     def invalidate(self, argv: Sequence[str]) -> None:
-        """Drop the cached credential so the next read runs the command."""
+        """Drop the cached credentials so the next read runs the command."""
+        command = tuple(argv)
         with self._lock:
-            self._cached.pop(tuple(argv), None)
+            for key in [key for key in self._cached if key[0] == command]:
+                del self._cached[key]
+
+
+_MAX_CACHED = 32
+
+
+def _environment_key(env: Mapping[str, str] | None) -> str | None:
+    if env is None:
+        return None
+    digest = hashlib.sha256()
+    for name, value in sorted(env.items()):
+        digest.update(f"{name}\0{value}\0".encode())
+    return digest.hexdigest()
 
 
 CREDENTIAL_COMMANDS = CredentialCommands()

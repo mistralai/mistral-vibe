@@ -10,10 +10,11 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import time
 from typing import Any, Protocol
+from uuid import uuid4
 
 from vibe.app_server._goal import GOAL_TOOL_NAMES, GoalChange, GoalController, GoalHost
 from vibe.app_server._goal_engine import (
@@ -29,6 +30,7 @@ from vibe.app_server._goal_engine import (
     with_running_turns,
 )
 from vibe.app_server._goal_notices import (
+    MODEL_GOAL_SET_ID_PREFIX,
     GoalNotice,
     change_notice,
     continuation_notice,
@@ -298,6 +300,32 @@ class UnifiedSessionGoal:
             logger.warning("Failed to release the goal", exc_info=exc)
         return handed
 
+    def set_since(self, at_ms: int) -> bool:
+        """Whether the goal was set at or after ``at_ms``.
+
+        A rewind to a message older than the goal goes back to a conversation
+        that never had it.
+        """
+        goal = self.store.goal
+        return goal is not None and goal.created_at >= at_ms
+
+    async def forget_set_since(self, at_ms: int) -> None:
+        """Clear a goal set at or after ``at_ms``, for an in-place rewind before it.
+
+        A goal set earlier stays, with its counters. The notes the model has
+        not received yet are about that goal, so they go with it. The rewind
+        has landed by then: a failure to clear only leaves the goal behind.
+        """
+        cleared = await self._clear_if(
+            lambda goal: goal.created_at >= at_ms,
+            source="rewind",
+            failure="Failed to clear the goal a rewind went back past",
+        )
+        if not cleared:
+            return
+        self._pending_notes.clear()
+        self._publish()
+
     async def persist_after_promotion(self, *, was_ephemeral: bool) -> None:
         if not was_ephemeral:
             return
@@ -325,6 +353,10 @@ class UnifiedSessionGoal:
             if notice is not None:
                 if change.source == "model":
                     notice = made_in_turn(notice, change.turn_id)
+                if change.source == "model" and change.action == "set":
+                    notice = replace(
+                        notice, entry_id=f"{MODEL_GOAL_SET_ID_PREFIX}{uuid4()}"
+                    )
                 self._pending_notices.append((notice, None))
         else:
             self._note_stop(change.previous, change.goal)
@@ -370,8 +402,12 @@ class UnifiedSessionGoal:
                 if self._stop_at is not None and index < self._stop_at:
                     self._stop_at -= 1
 
-    async def continuation_started(self, turn_id: str) -> None:
-        """Bind the continuation turn and mark where it starts in the transcript."""
+    async def continuation_started(self, turn_id: str, *, notice_id: str) -> None:
+        """Bind the continuation turn and mark where it starts in the transcript.
+
+        The notice is recorded as ``notice_id``, the id of the turn's hidden
+        message: a rewind to the notice is a rewind to that message.
+        """
         await self.turn_started(turn_id, TurnOrigin.CONTINUATION)
         goal = self.store.goal
         # Only a turn bound to the active goal works on it; one started just
@@ -382,7 +418,8 @@ class UnifiedSessionGoal:
             and self.bound(turn_id)
         ):
             number = self.store.accounting.continuations
-            self._pending_notices.append((continuation_notice(goal, number), turn_id))
+            notice = replace(continuation_notice(goal, number), entry_id=notice_id)
+            self._pending_notices.append((notice, turn_id))
         await self.flush_notices()
 
     async def flush_notes(self) -> None:
@@ -599,28 +636,38 @@ class UnifiedSessionGoal:
         yields, so a goal set meanwhile must survive. The clear ends the goal's
         life, so it is reported like the user's ``/goal clear``.
         """
+        return await self._clear_if(
+            lambda goal: (
+                goal.goal_id == complete_id and goal.status is GoalStatus.COMPLETE
+            ),
+            source="engine",
+            failure="Failed to clear the complete goal",
+        )
+
+    async def _clear_if(
+        self, clear: Callable[[PublicGoal], bool], *, source: str, failure: str
+    ) -> bool:
+        """Clear the goal if ``clear`` holds for it, under the store lock; whether
+        it was cleared. The clear is reported as ``source`` made it.
+        """
         cleared: list[PublicGoal] = []
 
-        def clear_if_still_complete(
+        def mutation(
             current: PublicGoal | None, accounting: GoalAccounting
         ) -> tuple[PublicGoal | None, GoalAccounting]:
-            if (
-                current is None
-                or current.goal_id != complete_id
-                or current.status is not GoalStatus.COMPLETE
-            ):
+            if current is None or not clear(current):
                 return current, accounting
             cleared.append(current)
             return None, GoalAccounting()
 
         try:
-            await self.store.update(clear_if_still_complete)
+            await self.store.update(mutation)
         except GoalStoreError as exc:
-            logger.warning("Failed to clear the complete goal", exc_info=exc)
+            logger.warning(failure, exc_info=exc)
             return False
         if not cleared:
             return False
-        _record_change(self._hooks, "engine", cleared[0], None)
+        _record_change(self._hooks, source, cleared[0], None)
         return True
 
     def bound(self, turn_id: str) -> bool:

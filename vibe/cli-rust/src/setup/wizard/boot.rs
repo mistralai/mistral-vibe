@@ -51,17 +51,17 @@ impl std::fmt::Debug for SetupBoot {
 }
 
 impl SetupBoot {
-    /// Print the failed boot's message after the wizard closed (the print
-    /// restores the alternate screen first, like every close print).
-    pub fn print_failure(&self) {
+    /// The failed boot's exit message, printed after the caller restores the
+    /// terminal once.
+    pub fn failure_message(&self) -> Option<String> {
         use crate::setup::exit;
         match self {
-            Self::Init => exit::print_setup_failed("the app-server did not start"),
-            Self::Unavailable => {
-                exit::print_setup_unavailable("this app-server does not support the setup methods")
-            }
-            Self::Status(error) => exit::print_setup_failed(error),
-            _ => {}
+            Self::Init => Some(exit::setup_failed_message("the app-server did not start")),
+            Self::Unavailable => Some(exit::setup_unavailable_message(
+                "this app-server does not support the setup methods",
+            )),
+            Self::Status(error) => Some(exit::setup_failed_message(error)),
+            _ => None,
         }
     }
 }

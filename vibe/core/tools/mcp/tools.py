@@ -131,10 +131,10 @@ async def list_tools_http(
     async with create_vibe_mcp_http_client(
         headers, auth=auth, user_agent=user_agent
     ) as http_client:
-        async with streamable_http_client(url, http_client=http_client) as (
-            read,
-            write,
-        ):
+        # MCP 2 caps one server-sent event at 1 MiB; a large tool list can come as one.
+        async with streamable_http_client(
+            url, http_client=http_client, max_sse_event_size=None
+        ) as (read, write):
             async with ClientSession(
                 read, write, read_timeout_seconds=timeout
             ) as session:

@@ -63,7 +63,7 @@ fn an_output_type_applies_to_the_turn_it_starts_only() {
             tool_result.clone(),
             running("turn-city")
                 .dispatch(typed_llm_call(1))
-                .observe_tool_result(&tool, &tool_result)
+                .observe_tool_result(&tool, &tool_result, 0)
                 .observe(tool_execution_finished(
                     "turn-city",
                     "call-city",

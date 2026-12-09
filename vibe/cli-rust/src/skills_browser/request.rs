@@ -8,8 +8,10 @@ use serde_json::{json, Value};
 use super::bodies::BodyKey;
 use super::labels::{self, BODY_MISSING};
 use super::list::Row;
+use super::tracking::Tracked;
+use crate::config_write;
 use crate::server::deadline::{within, REQUEST_TIMEOUT};
-use crate::server::request_error::describe;
+use crate::server::request_error::{code, describe};
 use crate::server::{
     method, Client, InstalledSkills, SkillCatalog, SkillChange, SkillDetail, SkillUpdate,
     SkillUpdates, SkillVersion, SkillVersions,
@@ -22,8 +24,12 @@ const CHANGE_TIMEOUT: Duration = Duration::from_secs(120);
 pub enum Opening {
     /// The list, waiting for its first read.
     List,
-    /// The page of `row`, waiting for its versions.
-    Page { row: Row, label: String },
+    /// The page of `row`, waiting for its versions; `searched` when a search narrowed the list as it was asked for.
+    Page {
+        row: Row,
+        label: String,
+        searched: bool,
+    },
 }
 
 impl Opening {
@@ -53,6 +59,7 @@ pub enum Event {
         body: Result<String, String>,
     },
     Changed {
+        tracked: Option<Tracked>,
         outcome: Outcome,
         installed: Result<InstalledSkills, String>,
     },
@@ -65,20 +72,45 @@ pub enum Event {
 #[derive(Debug, Default)]
 pub struct Outcome {
     pub answer: Option<Value>,
-    pub error: Option<String>,
+    pub error: Option<Failure>,
 }
 
-/// One request that gives up after `timeout`; its failure, or the deadline, as text.
+impl Outcome {
+    /// The change went through, but a running turn holds it until the turn ends.
+    pub fn parked(&self) -> bool {
+        self.error.is_none() && self.answer.as_ref().is_some_and(config_write::is_parked)
+    }
+}
+
+/// A request that failed: the text its notice shows, its code for analytics, and how many requests before it were answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub code: String,
+    pub text: String,
+    pub landed: usize,
+}
+
+impl Failure {
+    pub fn new(code: &str, text: &str) -> Self {
+        Self {
+            code: code.to_owned(),
+            text: text.to_owned(),
+            landed: 0,
+        }
+    }
+}
+
+/// One request that gives up after `timeout`; its failure, or the deadline, with its code.
 async fn ask(
     client: &Client,
     method: &str,
     params: Value,
     timeout: Duration,
-) -> Result<Value, String> {
+) -> Result<Value, Failure> {
     let answer = within(method, timeout, client.request(method, params))
         .await
-        .map_err(|error| error.to_string())?;
-    answer.map_err(|error| describe(&error))
+        .map_err(|error| Failure::new("timeout", &error.to_string()))?;
+    answer.map_err(|error| Failure::new(&code(&error), &describe(&error)))
 }
 
 /// A read that gives up after `REQUEST_TIMEOUT`, so one stuck answer never holds the next fetch back for good.
@@ -87,7 +119,9 @@ async fn call<T: DeserializeOwned>(
     method: &str,
     params: Value,
 ) -> Result<T, String> {
-    let value = ask(client, method, params, REQUEST_TIMEOUT).await?;
+    let value = ask(client, method, params, REQUEST_TIMEOUT)
+        .await
+        .map_err(|failure| failure.text)?;
     serde_json::from_value(value).map_err(|error| error.to_string())
 }
 
@@ -148,13 +182,13 @@ async fn send(
     timeout: Duration,
 ) -> Outcome {
     let mut outcome = Outcome::default();
-    for change in changes {
+    for (landed, change) in changes.iter().enumerate() {
         let mut params = serde_json::to_value(change).unwrap_or_default();
         params["sessionId"] = json!(session_id);
         match ask(client, change.method(), params, timeout).await {
             Ok(answer) => outcome.answer = Some(answer),
-            Err(error) => {
-                outcome.error = Some(error);
+            Err(failure) => {
+                outcome.error = Some(Failure { landed, ..failure });
                 break;
             }
         }

@@ -9,6 +9,11 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, runtime_checkable
 
+from mistralai_vibe_local_harness.vibe._mcp_models import (
+    MCPRemoteToolDescriptor,
+    ResolvedMCPServerConfig as HarnessMCPServerConfig,
+)
+from mistralai_vibe_local_harness.vibe._mcp_naming import build_route_snapshot
 from vibe.app_server._dispatch import DispatchResult, RequestFailure, method_not_found
 from vibe.app_server._mcp_add import persist_mcp_add
 from vibe.app_server._mcp_auth import MCPAuthenticationService
@@ -358,6 +363,11 @@ class MCPCatalogService:
             )
         context = await self._mutation_target(params.session_id, root)
         _reject_plugin_mutation(context, params.name)
+        published_name = (
+            await _published_tool_name(context, params.name, params.tool_name)
+            if not params.disabled and params.tool_name is not None
+            else None
+        )
         original = (
             await self._resolved(context.orchestrator, owner=context.catalog_owner)
             if context.control is not None and params.disabled
@@ -374,6 +384,7 @@ class MCPCatalogService:
                 is_connector=False,
                 disabled=params.disabled,
                 tool_name=params.tool_name,
+                published_name=published_name,
             )
         except ConcurrencyConflictError as exc:
             await self._restore_after_restrictive_failure(
@@ -1089,6 +1100,33 @@ def _reject_plugin_mutation(context: _CatalogContext, name: str) -> None:
         f"MCP server '{name}' is managed by the '{entry.plugin_name}' plugin and "
         "cannot be toggled or removed from the MCP catalog.",
     )
+
+
+async def _published_tool_name(
+    context: _CatalogContext, name: str, tool_name: str
+) -> str:
+    if context.control is not None:
+        state = await context.control.read_mcp()
+        source = next((item for item in state.sources if item.name == name), None)
+        for tool in source.tools if source is not None else ():
+            if tool.remote_name == tool_name:
+                return tool.display_name
+    return _sessionless_display_name(name, tool_name)
+
+
+def _sessionless_display_name(name: str, tool_name: str) -> str:
+    # The harness naming for this tool alone: only a collision with another server's tool, unknown here, would rename it.
+    snapshot = build_route_snapshot(
+        catalog_revision="",
+        resolved=[
+            (
+                HarnessMCPServerConfig(name=name, transport="stdio"),
+                (MCPRemoteToolDescriptor(remote_name=tool_name),),
+            )
+        ],
+        sources=(),
+    )
+    return snapshot.tools[0].display_name
 
 
 def _project_tools(state: SessionMCPSourceState) -> list[MCPToolSummary]:

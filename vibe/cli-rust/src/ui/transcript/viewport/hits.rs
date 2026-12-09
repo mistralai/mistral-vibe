@@ -1,9 +1,14 @@
-//! Hit-map rows a painted entry adds: its groups' header rows and its chrome columns.
+//! Hit-map rows a painted entry adds: its groups' header rows, its chrome columns and its groups' outlines.
 
 use std::ops::Range;
 
+use ratatui::buffer::Buffer;
+
 use super::entry;
 use crate::selection::RowChrome;
+use crate::transcript::TranscriptEntry;
+use crate::ui::markdown;
+use crate::ui::transcript::Outline;
 
 /// Register the header row a group `key` paints after its gap row at `y`, returning where its content starts.
 pub(super) fn push_header(
@@ -22,6 +27,27 @@ pub(super) fn push_header(
     y + 2
 }
 
+/// Register the chrome and the outlines of an entry's rows `(rail, content, bottom)`, its columns starting at `left`.
+pub(super) fn push_edges(
+    (chrome, outlines): (&mut Vec<RowChrome>, &mut Vec<Outline>),
+    rows: (i32, i32, i32),
+    left: u16,
+    expansion: &entry::ExpansionView<'_>,
+    value: &TranscriptEntry<'_>,
+) {
+    let railed = expansion.details.is_some_and(|step| step.expanded);
+    let visible = expansion.content_visible(value);
+    let own = visible.then(|| entry::chrome(value, expansion.entry));
+    push_chrome(chrome, rows, railed, own.unwrap_or_default());
+    let rail = (expansion.details)
+        .filter(|_| railed)
+        .map(|step| &step.details.key);
+    let group = (value.group.as_ref())
+        .filter(|_| visible)
+        .map(|group| &group.key);
+    push_outlines(outlines, rows, left, (rail, group));
+}
+
 /// Register the chrome of rows `(rail, content, bottom)`: a `Worked for` rail, then the entry's own columns.
 pub(in crate::ui::transcript) fn push_chrome(
     chrome: &mut Vec<RowChrome>,
@@ -35,5 +61,42 @@ pub(in crate::ui::transcript) fn push_chrome(
     }
     if indent > 0 || border > 0 || gutter > 0 {
         chrome.push((content as u16, bottom as u16, indent, border, gutter));
+    }
+}
+
+/// Paint the hover style on the links under the pointer.
+pub(super) fn hover(
+    buffer: &mut Buffer,
+    links: &[markdown::Link],
+    mouse_position: Option<(u16, u16)>,
+) {
+    let Some(position) = mouse_position else {
+        return;
+    };
+    for link in links.iter().filter(|link| link.contains(position)) {
+        link.paint_hover(buffer);
+    }
+}
+
+/// Register the outline glyph columns of rows `(rail, content, bottom)`: an open `Worked for` rail, then an open tool group's border.
+fn push_outlines(
+    outlines: &mut Vec<Outline>,
+    (rail, content, bottom): (i32, i32, i32),
+    mut left: u16,
+    (details, group): (Option<&String>, Option<&String>),
+) {
+    let mut push = |top: i32, left: u16, key: &String| {
+        if bottom > top {
+            let (rows, columns) = (top as u16..bottom as u16, left..left + 1);
+            let key = key.clone();
+            outlines.push(Outline { rows, columns, key });
+        }
+    };
+    if let Some(key) = details {
+        push(rail, left, key);
+        left += entry::DETAILS_INDENT;
+    }
+    if let Some(key) = group {
+        push(content, left, key);
     }
 }

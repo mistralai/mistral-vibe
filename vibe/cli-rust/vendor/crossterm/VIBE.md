@@ -9,6 +9,6 @@ The crates.io package `crossterm` 0.29.0, extracted unchanged (its sha256, `d8b9
 
 ## Changing it
 
-Keep every other file byte-identical to the package, line endings included (most sources are CRLF): verify by extracting the `.crate` from the registry cache and comparing. List each patch above, with its reason and upstream reference. Run crossterm's parser tests with `cargo test --manifest-path vendor/crossterm/Cargo.toml --target-dir /tmp/crossterm-target --lib event::sys::unix::parse`.
+Keep every other file byte-identical to the package, line endings included (most sources are CRLF; `cli-rust/.gitattributes` turns off line-ending conversion under `vendor/`). List each patch above, with its reason and upstream reference: `vibe/tests/test_vendored_sources.py` fails when a file differs from `UPSTREAM.sha256` (the sha256 of every file in the package) without being listed, or a listed patch matches upstream again. Regenerate `UPSTREAM.sha256` only when moving to another upstream release, from the extracted `.crate`: `find . -type f | sed 's|^\./||' | LC_ALL=C sort | while read f; do shasum -a 256 "$f"; done`. Run crossterm's parser tests with `cargo test --manifest-path vendor/crossterm/Cargo.toml --target-dir /tmp/crossterm-target --lib event::sys::unix::parse`.
 
 Delete this directory, the `[patch.crates-io]` entry and the pin once a crossterm release carries every patch listed here.

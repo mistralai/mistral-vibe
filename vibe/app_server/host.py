@@ -24,6 +24,7 @@ from vibe.app_server.protocol import (
     ConfigReadResponse,
     ConfigSchemaReadParams,
     ConfigSchemaReadResponse,
+    ConnectionEnvironment,
     EmptyResponse,
     PageRequest,
     SessionDeleteParams,
@@ -84,10 +85,11 @@ class AppServerHost:
         continue_session: bool = False,
         client_tool_handler: ClientToolHandler | None = None,
         client_factory: Callable[[], AppServerClient] | None = None,
+        environment: ConnectionEnvironment | None = None,
     ) -> AppServerHost:
         try:
             await client.start()
-            await client.initialize(client_info, capabilities)
+            await client.initialize(client_info, capabilities, environment=environment)
             await client.notify("initialized")
         except BaseException:
             await client.close()
@@ -265,12 +267,14 @@ class AppServerHost:
         )
 
     async def oidc_start(
-        self, *, flow: OidcFlowPreference | None = None
+        self, *, flow: OidcFlowPreference | None = None, delegated: bool = False
     ) -> OidcStartResponse:
         self._require_host()
         return validate_wire(
             OidcStartResponse,
-            await self._client.request("setup/oidc-start", OidcStartParams(flow=flow)),
+            await self._client.request(
+                "setup/oidc-start", OidcStartParams(flow=flow, delegated=delegated)
+            ),
         )
 
     async def oidc_poll(self, attempt_id: str) -> OidcPollResponse:

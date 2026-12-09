@@ -9,6 +9,7 @@ fn reads(account: serde_json::Value) -> AccountReads {
     AccountReads {
         identity: json!({"id": "user-1", "email": "ada@example.com"}),
         account,
+        auth: None,
     }
 }
 
@@ -120,13 +121,84 @@ fn ends_with_the_plan_offer_after_the_credential_source() {
         text.ends_with(
             "- **Key scope**: workspace\n\
              - **Credential source (MISTRAL\\_API\\_KEY)**: OS keyring\n\n\
-             You have Vibe Pro, but this API key does not use it.\n\n\
+             You have Vibe Pro, but this API key (saved `MISTRAL_API_KEY` from OS keyring) does not use it.\n\n\
              To use your plan, quit and run `vibe --setup`, then choose **Launch browser** \
              and sign in. Or copy your [Vibe Pro API key](https://example.test/key), \
              choose **Use an API key** and paste it."
         ),
         "{text}"
     );
+}
+
+#[test]
+fn warns_about_shell_override_in_whoami_plan_offer() {
+    let view = auth(json!([
+        {"kind": "process_env", "state": "in_use"},
+        {"kind": "os_keyring", "state": "available"},
+    ]));
+    let text = whoami_text(
+        &reads(json!({
+            "status": "ready",
+            "plan": {"kind": "api", "name": "FREE", "title": "Free"},
+            "planOffer": {"kind": "switch_api_key", "url": "https://example.test/key"},
+        })),
+        Some(&view),
+    );
+    assert!(
+        text.contains("`MISTRAL_API_KEY` from your shell environment"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "`MISTRAL_API_KEY` in your shell environment overrides any saved sign-in or key"
+        ),
+        "{text}"
+    );
+
+    let cached = AccountReads {
+        identity: json!({"id": "user-1", "email": "ada@example.com"}),
+        account: json!({
+            "status": "ready",
+            "plan": {"kind": "api", "name": "FREE", "title": "Free"},
+            "planOffer": {"kind": "switch_api_key", "url": "https://example.test/key"},
+        }),
+        auth: Some(view),
+    };
+    let fallback = whoami_text(&cached, None);
+    assert!(
+        fallback.contains("- **Credential source (MISTRAL\\_API\\_KEY)**: Process environment"),
+        "{fallback}"
+    );
+    assert!(
+        fallback.contains(
+            "`MISTRAL_API_KEY` in your shell environment overrides any saved sign-in or key"
+        ),
+        "{fallback}"
+    );
+}
+
+#[test]
+fn a_key_setup_holds_gets_no_shell_advice_in_the_plan_offer() {
+    let view = auth(json!([
+        {"kind": "process_env", "state": "in_use", "heldBySetup": true},
+        {"kind": "os_keyring", "state": "unavailable"},
+    ]));
+    let text = whoami_text(
+        &reads(json!({
+            "status": "ready",
+            "plan": {"kind": "api", "name": "FREE", "title": "Free"},
+            "planOffer": {"kind": "switch_api_key", "url": "https://example.test/key"},
+        })),
+        Some(&view),
+    );
+    assert!(
+        text.contains(
+            "You have Vibe Pro, but this API key (`MISTRAL_API_KEY` kept in memory by setup) \
+             does not use it.\n\nTo use your plan, quit and run `vibe --setup`"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("shell"), "{text}");
 }
 
 #[test]
@@ -143,6 +215,7 @@ fn shows_the_switch_offer_without_an_identity() {
     let reads = AccountReads {
         identity: serde_json::Value::Null,
         account: json!({"planOffer": {"kind": "switch_api_key", "url": "u"}}),
+        auth: None,
     };
     let text = whoami_text(&reads, None);
     assert!(text.starts_with("## Who am I\n\nNo Mistral account information is available."));

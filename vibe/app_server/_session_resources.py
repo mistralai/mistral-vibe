@@ -80,6 +80,8 @@ from vibe.app_server.protocol import (
     SessionRewindReadParams,
     SessionRewindReadResponse,
     SessionRewindResponse,
+    SessionRewindSummarizeParams,
+    SessionRewindSummarizeResponse,
     SessionSettingsUpdateParams,
     SessionShellCommandParams,
     SessionShellCommandResponse,
@@ -412,8 +414,11 @@ class SessionResource:
         return bool(await self.rewind_preview(entry_id))
 
     async def rewind_preview(self, entry_id: str) -> list[str]:
+        return (await self.rewind_read(entry_id)).paths
+
+    async def rewind_read(self, entry_id: str) -> SessionRewindReadResponse:
         client = await self._connection.connect()
-        response = validate_wire(
+        return validate_wire(
             SessionRewindReadResponse,
             await client.request(
                 "session/rewind/read",
@@ -422,7 +427,6 @@ class SessionResource:
                 ),
             ),
         )
-        return response.paths
 
     async def rewind(
         self,
@@ -443,6 +447,31 @@ class SessionResource:
                     restore_files=restore_files,
                     inplace=inplace,
                     stop_background_processes=stop_background_processes,
+                ),
+            ),
+        )
+        self._state.projection.replace_state(response.state)
+        self._state.session_log = response.session_log
+        self._connection.mark_session_attached()
+        return response
+
+    async def summarize(
+        self,
+        entry_id: str,
+        *,
+        scope: Literal["from_here", "up_to_here"],
+        extra_instructions: str = "",
+    ) -> SessionRewindSummarizeResponse:
+        client = await self._connection.connect()
+        response = validate_wire(
+            SessionRewindSummarizeResponse,
+            await client.request(
+                "session/rewind/summarize",
+                SessionRewindSummarizeParams(
+                    session_id=self._state.session_id,
+                    entry_id=entry_id,
+                    scope=scope,
+                    extra_instructions=extra_instructions,
                 ),
             ),
         )

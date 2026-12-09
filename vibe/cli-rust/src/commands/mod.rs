@@ -7,8 +7,10 @@ pub mod clear;
 #[allow(clippy::module_inception)]
 mod commands;
 pub mod compact;
+pub mod compact_queue;
 mod dispatch;
 pub mod event;
+pub mod logout;
 pub mod provider_auth;
 mod raw;
 pub mod retry;

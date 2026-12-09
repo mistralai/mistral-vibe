@@ -538,21 +538,21 @@ class TestModelThinkingFieldUpdate:
         ],
     ) -> None:
         config_file = config_dir / "config.toml"
-        data = {"active_model": "mistral-medium-3.5"}
+        data = {"active_model": "mistral-large-4-0"}
         with config_file.open("wb") as f:
             tomli_w.dump(data, f)
 
         orch = await make_orchestrator()
-        await orch.set_field("/models/mistral-medium-3.5/thinking", "off")
+        await orch.set_field("/models/mistral-large-4-0/thinking", "low")
 
         with config_file.open("rb") as f:
             result = tomllib.load(f)
-        assert result["models"] == [{"alias": "mistral-medium-3.5", "thinking": "off"}]
+        assert result["models"] == [{"alias": "mistral-large-4-0", "thinking": "low"}]
 
         await orch.reload()
 
-        model = orch.config.models["mistral-medium-3.5"]
-        assert model.thinking == "off"
+        model = orch.config.models["mistral-large-4-0"]
+        assert model.thinking == "low"
         assert model.supports_images is True
 
 

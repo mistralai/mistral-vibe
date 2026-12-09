@@ -85,9 +85,16 @@ _ZIG_ARCHITECTURES = {
 }
 # Windows does not ship the VC++ runtime, and pip and uv do not put it next to
 # vibe-rs.exe, so a vibe-rs.exe that imports it fails to start (0xC0000135).
-_MSVC_TARGETS = ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc")
+_MSVC_TARGETS = (
+    "i686-pc-windows-msvc",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+)
 _STATIC_CRT_FLAG = "-C target-feature=+crt-static"
 _PE32_PLUS_MAGIC = 0x20B
+_ELFCLASS32 = 1
+_ELFCLASS64 = 2
+_PT_INTERP = 3
 _VC_REDIST_DLL = re.compile(r"(?:vcruntime|msvcp)\d+(?:_\w+)?\.dll", re.IGNORECASE)
 # Maturin's platform tag option and its alias.
 _COMPATIBILITY_FLAGS = frozenset({"--compatibility", "--manylinux"})
@@ -123,10 +130,7 @@ def get_requires_for_build_wheel(
 ) -> list[str]:
     if _prebuilt_natives() is not None:
         return [_UV_BUILD_REQUIREMENT]
-    requirements = maturin.get_requires_for_build_wheel(config_settings)
-    if sys.platform.startswith("linux") and not _from_sdist():
-        requirements.append("ziglang==0.16.0")
-    return requirements
+    return _maturin_requirements(config_settings, editable=False)
 
 
 def get_requires_for_build_editable(
@@ -134,7 +138,42 @@ def get_requires_for_build_editable(
 ) -> list[str]:
     if _external_harness():
         return [_UV_BUILD_REQUIREMENT]
-    return maturin.get_requires_for_build_editable(config_settings)
+    return _maturin_requirements(config_settings, editable=True)
+
+
+def _maturin_requirements(
+    config_settings: Mapping[str, Any] | None, *, editable: bool
+) -> list[str]:
+    hook = (
+        maturin.get_requires_for_build_editable
+        if editable
+        else maturin.get_requires_for_build_wheel
+    )
+    portable = not editable and not _from_sdist()
+    if shutil.which("rustc") is None:
+        # Maturin 1.14.1 __init__.py:169-183 declares puccinialin before its
+        # _get_env bootstraps Rust. No host triple is needed to discover it.
+        requirements = hook(config_settings)
+        arguments = list(maturin.get_maturin_pep517_args(config_settings))
+        if "--" in arguments:
+            arguments = arguments[: arguments.index("--")]
+        target = _cargo_target_triple(arguments) or os.environ.get("CARGO_BUILD_TARGET")
+        if not target and sys.platform.startswith("linux"):
+            # Dependency discovery cannot require rustc. The guessed Linux
+            # target needs only the interpreter libc, not a supported CPU.
+            libc = "musl" if _interpreter_uses_musl() else "gnu"
+            target = f"{platform.machine().lower()}-unknown-linux-{libc}"
+        arguments = _wheel_arguments(arguments, target, portable)
+        if "--zig" in arguments:
+            requirements.append("ziglang==0.16.0")
+        return requirements
+    with _maturin_environment(
+        config_settings, portable_linux_wheel=portable
+    ) as settings:
+        requirements = hook(settings)
+        if "--zig" in shlex.split(os.environ["MATURIN_PEP517_ARGS"]):
+            requirements.append("ziglang==0.16.0")
+        return requirements
 
 
 def get_requires_for_build_sdist(
@@ -151,11 +190,12 @@ def prepare_metadata_for_build_wheel(
         return _uv_build().prepare_metadata_for_build_wheel(
             metadata_directory, config_settings
         )
-    _require_cargo()
-    with _wheel_harness(), _maturin_environment():
-        return maturin.prepare_metadata_for_build_wheel(
-            metadata_directory, config_settings
-        )
+    with (
+        _require_cargo(),
+        _maturin_environment(config_settings) as settings,
+        _wheel_harness(),
+    ):
+        return maturin.prepare_metadata_for_build_wheel(metadata_directory, settings)
 
 
 def prepare_metadata_for_build_editable(
@@ -165,13 +205,13 @@ def prepare_metadata_for_build_editable(
         return _uv_build().prepare_metadata_for_build_editable(
             metadata_directory, config_settings
         )
-    _require_cargo()
-    with _exclusive_build_lock():
+    with (
+        _require_cargo(),
+        _maturin_environment(config_settings) as settings,
+        _exclusive_build_lock(),
+    ):
         _stage_harness()
-        with _maturin_environment():
-            return maturin.prepare_metadata_for_build_editable(
-                metadata_directory, config_settings
-            )
+        return maturin.prepare_metadata_for_build_editable(metadata_directory, settings)
 
 
 def build_wheel(
@@ -182,12 +222,15 @@ def build_wheel(
     prebuilt = _prebuilt_natives()
     if prebuilt is not None:
         return _assemble_wheel(*prebuilt, Path(wheel_directory), config_settings)
-    _require_cargo()
-    with _wheel_harness(), _maturin_environment(portable_linux_wheel=not _from_sdist()):
+    with (
+        _require_cargo(),
+        _maturin_environment(
+            config_settings, portable_linux_wheel=not _from_sdist()
+        ) as settings,
+        _wheel_harness(),
+    ):
         _stage_rust_cli()
-        wheel_name = maturin.build_wheel(
-            wheel_directory, config_settings, metadata_directory
-        )
+        wheel_name = maturin.build_wheel(wheel_directory, settings, metadata_directory)
     _validate_wheel_contents(Path(wheel_directory) / wheel_name)
     return wheel_name
 
@@ -201,13 +244,13 @@ def build_editable(
         return _uv_build().build_editable(
             wheel_directory, config_settings, metadata_directory
         )
-    _require_cargo()
-    with _exclusive_build_lock():
+    with (
+        _require_cargo(),
+        _maturin_environment(config_settings) as settings,
+        _exclusive_build_lock(),
+    ):
         _stage_harness()
-        with _maturin_environment():
-            return maturin.build_editable(
-                wheel_directory, config_settings, metadata_directory
-            )
+        return maturin.build_editable(wheel_directory, settings, metadata_directory)
 
 
 def _external_harness() -> bool:
@@ -342,10 +385,24 @@ def _runtime_source_only(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
     return None
 
 
-def _require_cargo() -> None:
-    # Without MATURIN_NO_INSTALL_RUST, maturin installs a temporary Rust toolchain.
+@contextmanager
+def _require_cargo() -> Iterator[None]:
+    # Maturin 1.14.1 __init__.py:81-91 returns bootstrap PATH/RUSTUP_HOME
+    # overrides; it does not mutate os.environ. Share them with both components.
     if os.environ.get("MATURIN_NO_INSTALL_RUST") and shutil.which("cargo") is None:
         raise NativeBuildError(_CARGO_MISSING)
+    environment = maturin._get_env()
+    original = {name: os.environ.get(name) for name in environment or {}}
+    if environment:
+        os.environ.update(environment)
+    try:
+        yield
+    finally:
+        for name, value in original.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
 def _harness_root() -> Path:
@@ -530,6 +587,12 @@ def _stage_rust_cli() -> None:
     _link_msvc_crt_statically(environment)
     build_flags = _rust_cli_build_flags()
     _link_rust_cli_with_zig(environment, build_flags)
+    triple = _cargo_target_triple(
+        shlex.split(os.environ.get("MATURIN_PEP517_ARGS", ""))
+    ) or os.environ.get("CARGO_BUILD_TARGET")
+    _check_rust_cli_target(build_flags, triple)
+    if triple and not _cargo_target_triple(build_flags):
+        build_flags.extend(["--target", triple])
     command = [
         "cargo",
         "build",
@@ -542,14 +605,9 @@ def _stage_rust_cli() -> None:
         *build_flags,
     ]
     try:
-        subprocess.run(command, cwd=_PROJECT_ROOT, env=environment, check=True)
+        built = _build_rust_cli(command, environment)
     except FileNotFoundError as error:
         raise NativeBuildError(_CARGO_MISSING) from error
-
-    # Cargo writes a --target build under target/<triple>/ instead.
-    triple = _cargo_target_triple(build_flags) or os.environ.get("CARGO_BUILD_TARGET")
-    release_dir = _TUI_TARGET / triple if triple else _TUI_TARGET
-    built = release_dir / "release" / _TUI_NAME
     if not built.is_file():
         raise NativeBuildError(f"Rust CLI build did not produce {built}")
     promised = _wheel_manylinux_glibc()
@@ -576,6 +634,36 @@ def _stage_rust_cli() -> None:
         staged.replace(_BUNDLED_TUI)
     finally:
         staged.unlink(missing_ok=True)
+
+
+def _build_rust_cli(command: list[str], environment: dict[str, str]) -> Path:
+    triple = _cargo_target_triple(command)
+    release_dir = _TUI_TARGET / triple if triple else _TUI_TARGET
+    built = release_dir / "release" / _TUI_NAME
+    if triple == "universal2-apple-darwin":
+        # Maturin 1.14.1 src/cargo_options.rs:26 treats this as a virtual
+        # target; Cargo needs the two real targets, and lipo joins them.
+        targets = ("aarch64-apple-darwin", "x86_64-apple-darwin")
+        for target in targets:
+            replacements = {triple: target, f"--target={triple}": f"--target={target}"}
+            thin_command = [replacements.get(arg, arg) for arg in command]
+            subprocess.run(thin_command, cwd=_PROJECT_ROOT, env=environment, check=True)
+        built.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [
+                "lipo",
+                "-create",
+                *[str(_TUI_TARGET / t / "release" / _TUI_NAME) for t in targets],
+                "-output",
+                str(built),
+            ],
+            cwd=_PROJECT_ROOT,
+            env=environment,
+            check=True,
+        )
+    else:
+        subprocess.run(command, cwd=_PROJECT_ROOT, env=environment, check=True)
+    return built
 
 
 def _link_msvc_crt_statically(environment: dict[str, str]) -> None:
@@ -638,11 +726,18 @@ def _zig_rust_cli_arch(build_flags: list[str]) -> str | None:
     """
     if not sys.platform.startswith("linux"):
         return None
-    if "--zig" not in shlex.split(os.environ.get("MATURIN_PEP517_ARGS", "")):
+    arguments = shlex.split(os.environ.get("MATURIN_PEP517_ARGS", ""))
+    if "--zig" not in arguments:
+        return None
+    arch = _ZIG_ARCHITECTURES.get(platform.machine().lower())
+    if arch is None:
+        return None
+    triple = _cargo_target_triple(arguments)
+    if triple and triple != f"{arch}-unknown-linux-gnu":
         return None
     if _cargo_target_triple(build_flags) or os.environ.get("CARGO_BUILD_TARGET"):
         return None
-    return _ZIG_ARCHITECTURES.get(platform.machine().lower())
+    return arch
 
 
 def _wheel_manylinux_glibc() -> tuple[int, int] | None:
@@ -662,8 +757,7 @@ def _wheel_manylinux_glibc() -> tuple[int, int] | None:
         # Maturin's `--zig` then tags it manylinux2014, its x86_64/aarch64 minimum.
         return _LEGACY_MANYLINUX_GLIBC["manylinux2014"]
     tags = []
-    for argument in arguments:
-        tag = re.sub(r"^--(?:compatibility|manylinux)=", "", argument)
+    for tag in _compatibility_tags(arguments):
         if match := re.fullmatch(r"manylinux_(\d+)_(\d+)", tag):
             tags.append((int(match[1]), int(match[2])))
         elif tag in _LEGACY_MANYLINUX_GLIBC:
@@ -677,6 +771,26 @@ def _has_compatibility(arguments: list[str]) -> bool:
         or argument.startswith(tuple(f"{flag}=" for flag in _COMPATIBILITY_FLAGS))
         for argument in arguments
     )
+
+
+def _compatibility_tags(arguments: list[str]) -> list[str]:
+    # Maturin 1.14.1 src/build_options.rs:51-58 accepts repeated compatibility
+    # options and multiple values; --manylinux is an alias.
+    tags = []
+    reading_tags = False
+    for argument in arguments:
+        if argument == "--":
+            break
+        flag, equals, value = argument.partition("=")
+        if flag in _COMPATIBILITY_FLAGS:
+            reading_tags = True
+            if equals:
+                tags.append(value)
+        elif argument.startswith("-"):
+            reading_tags = False
+        elif reading_tags:
+            tags.append(argument)
+    return tags
 
 
 def _glibc_floor(binary: bytes) -> tuple[int, int] | None:
@@ -724,68 +838,229 @@ def _pe_imports(binary: bytes) -> list[str]:
 
 
 def _rust_cli_build_flags() -> list[str]:
-    return shlex.split(os.environ.get("CARGO_BUILD_FLAGS", ""))
+    arguments = shlex.split(os.environ.get("CARGO_BUILD_FLAGS", ""))
+    if "--" in arguments:
+        raise NativeBuildError(
+            "CARGO_BUILD_FLAGS contains cargo build options, not trailing rustc "
+            "arguments. Pass rustc options through RUSTFLAGS instead."
+        )
+    return arguments
 
 
 def _cargo_target_triple(arguments: list[str]) -> str | None:
+    targets = []
     for index, argument in enumerate(arguments):
+        # Maturin 1.14.1 forwards everything after -- to rustc.
+        if argument == "--":
+            break
         if argument.startswith("--target="):
-            return argument.removeprefix("--target=")
-        if argument == "--target" and index + 1 < len(arguments):
-            return arguments[index + 1]
+            targets.append(argument.removeprefix("--target="))
+        elif argument == "--target":
+            value = arguments[index + 1 : index + 2]
+            if not value or value[0].startswith("-"):
+                raise NativeBuildError("--target needs a Rust target triple")
+            targets.append(value[0])
+    if len(targets) > 1 or targets == [""]:
+        raise NativeBuildError("Set exactly one nonempty --target for both components")
+    return targets[0] if targets else None
+
+
+def _check_rust_cli_target(build_flags: list[str], target: str | None) -> None:
+    cli_target = _cargo_target_triple(build_flags)
+    if cli_target and target and cli_target != target:
+        raise NativeBuildError(
+            f"CARGO_BUILD_FLAGS target {cli_target!r} contradicts the Harness "
+            f"target {target!r}. Set --target in maturin.build-args (or "
+            "MATURIN_PEP517_ARGS) for both components; remove the CLI-only target."
+        )
+
+
+def _interpreter_uses_musl() -> bool:
+    """Probe Python's actual ELF loader, not platform.libc_ver's symbol guess."""
+    try:
+        with open(sys.executable, "rb") as executable:
+            header = executable.read(64)
+            if (
+                len(header) < 52  # noqa: PLR2004 -- ELF32 header size
+                or header[:4] != b"\x7fELF"
+                or header[4] not in {_ELFCLASS32, _ELFCLASS64}
+            ):
+                return False
+            endian = "<" if header[5] == 1 else ">"
+            if header[4] == _ELFCLASS64:
+                offset = struct.unpack_from(endian + "Q", header, 32)[0]
+                size, count = struct.unpack_from(endian + "HH", header, 54)
+                program_format = endian + "IIQQQQQQ"
+            else:
+                offset = struct.unpack_from(endian + "I", header, 28)[0]
+                size, count = struct.unpack_from(endian + "HH", header, 42)
+                program_format = endian + "IIIIIIII"
+            for index in range(count):
+                executable.seek(offset + index * size)
+                program = struct.unpack(program_format, executable.read(size))
+                if program[0] == _PT_INTERP:
+                    executable.seek(
+                        program[2] if header[4] == _ELFCLASS64 else program[1]
+                    )
+                    loader = executable.read(
+                        program[5] if header[4] == _ELFCLASS64 else program[4]
+                    )
+                    return b"ld-musl-" in loader
+    except (OSError, struct.error):
+        pass
+    return False
+
+
+def _native_target() -> str | None:
+    try:
+        result = subprocess.run(
+            ["rustc", "-vV"],
+            cwd=_PROJECT_ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        for line in result.stdout.splitlines():
+            if line.startswith("host: "):
+                return line.removeprefix("host: ").strip()
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    if sys.platform.startswith("linux"):
+        arch = _ZIG_ARCHITECTURES.get(platform.machine().lower())
+        if arch:
+            libc = "musl" if _interpreter_uses_musl() else "gnu"
+            return f"{arch}-unknown-linux-{libc}"
+        raise NativeBuildError(
+            "Cannot resolve the native Rust target. Install rustc or set --target "
+            "in maturin.build-args (or MATURIN_PEP517_ARGS) for both components."
+        )
     return None
 
 
+def _resolved_target(arguments: list[str]) -> str | None:
+    # Maturin 1.14.1 src/cargo_options.rs:69 and src/target/mod.rs:267:
+    # explicit --target, CARGO_BUILD_TARGET, then rustc's host triple.
+    target = _cargo_target_triple(arguments) or os.environ.get("CARGO_BUILD_TARGET")
+    if target and (target.endswith(".json") or "/" in target or "\\" in target):
+        raise NativeBuildError(
+            f"Cannot consistently resolve custom Cargo target {target!r}. "
+            "Use a Rust target triple in maturin.build-args or MATURIN_PEP517_ARGS."
+        )
+    # Maturin 1.14.1 __init__.py:65-72 injects i686 for 32-bit Python on
+    # AMD64 Windows. It precedes user argv in both wheel and metadata hooks.
+    interpreter_target = _cargo_target_triple(maturin._additional_pep517_args())
+    if interpreter_target:
+        if target and target != interpreter_target:
+            raise NativeBuildError(
+                f"Maturin's interpreter target {interpreter_target!r} conflicts "
+                f"with {target!r}. Use a matching Python interpreter or remove "
+                "the conflicting --target / CARGO_BUILD_TARGET."
+            )
+        return interpreter_target
+    return target or _native_target()
+
+
 @contextmanager
-def _maturin_environment(*, portable_linux_wheel: bool = False) -> Iterator[None]:
+def _maturin_environment(
+    config_settings: Mapping[str, Any] | None = None,
+    *,
+    portable_linux_wheel: bool = False,
+) -> Iterator[dict[str, Any]]:
     original_arguments = os.environ.get("MATURIN_PEP517_ARGS")
     original_target = os.environ.get("CARGO_TARGET_DIR")
     original_strip = os.environ.get("CARGO_PROFILE_RELEASE_STRIP")
-    arguments = shlex.split(original_arguments or "")
-    if "--locked" not in arguments and "--frozen" not in arguments:
-        arguments.append("--locked")
-    if (
-        portable_linux_wheel
-        and sys.platform.startswith("linux")
-        and not _has_compatibility(arguments)
-    ):
-        arguments.extend(["--compatibility", "manylinux_2_28"])
-    native_linux_wheel = any(
-        argument in {"--compatibility=linux", "--manylinux=linux"}
-        or (
-            argument in _COMPATIBILITY_FLAGS
-            and arguments[index + 1 : index + 2] == ["linux"]
-        )
-        for index, argument in enumerate(arguments)
-    )
-    if (
-        portable_linux_wheel
-        and sys.platform.startswith("linux")
-        and not native_linux_wheel
-        and "--zig" not in arguments
-    ):
-        arguments.append("--zig")
+    original_build_target = os.environ.get("CARGO_BUILD_TARGET")
+    # Maturin 1.14.1 maturin/__init__.py:35-49: config replaces env; the
+    # namespaced key wins, strings are shlex-split, lists are already argv.
+    arguments = list(maturin.get_maturin_pep517_args(config_settings))
+    rustc_arguments = []
+    if "--" in arguments:
+        boundary = arguments.index("--")
+        rustc_arguments = arguments[boundary:]
+        arguments = arguments[:boundary]
+    target = _resolved_target(arguments)
+    _check_rust_cli_target(_rust_cli_build_flags(), target)
+    interpreter_target = _cargo_target_triple(maturin._additional_pep517_args())
+    if interpreter_target:
+        # Leave Maturin's own --target injection as the only copy, including
+        # when the caller supplied the same target. Cargo gets it via env below.
+        if explicit_target := _cargo_target_triple(arguments):
+            if "--target" in arguments:
+                index = arguments.index("--target")
+                del arguments[index : index + 2]
+            else:
+                arguments.remove(f"--target={explicit_target}")
+    elif target and not _cargo_target_triple(arguments):
+        # Deliberately override Cargo [build].target, even for native builds:
+        # both components must use this resolved triple, not separate configs.
+        arguments.extend(["--target", target])
+    arguments = _wheel_arguments(arguments, target, portable_linux_wheel)
+    arguments.extend(rustc_arguments)
+    # Remove config build-args after normalization so Maturin reads the adjusted
+    # environment, not the original config that would discard our defaults.
+    settings = dict(config_settings or {})
+    settings.pop("maturin.build-args", None)
+    settings.pop("build-args", None)
     os.environ["MATURIN_PEP517_ARGS"] = shlex.join(arguments)
     os.environ["CARGO_TARGET_DIR"] = str(_HARNESS_TARGET)
-    # rustc strips Mach-O in-process instead of calling Apple's strip(1), and its
-    # writer puts the symbol string table straight after an odd-sized indirect
-    # symbol table, leaving it 4-byte aligned. dyld on macOS 26+ requires 8 and
-    # refuses the image, so the built extension cannot be imported at all.
-    # rust-lang/rust#157750. Drop this once the pinned toolchain carries the fix.
+    if interpreter_target:
+        os.environ["CARGO_BUILD_TARGET"] = interpreter_target
+    # Maturin src/compile.rs:526 adds -crt-static only for the musl extension.
+    # Do not set RUSTFLAGS here: the CLI must keep Cargo's flag precedence.
+    # rustc's Mach-O strip writer currently misaligns the symbol string table.
+    # rust-lang/rust#157750. Drop once the pinned toolchain carries the fix.
     if sys.platform == "darwin" and original_strip is None:
         os.environ["CARGO_PROFILE_RELEASE_STRIP"] = "none"
     try:
-        yield
+        yield settings
     finally:
-        if original_arguments is None:
-            os.environ.pop("MATURIN_PEP517_ARGS", None)
-        else:
-            os.environ["MATURIN_PEP517_ARGS"] = original_arguments
-        if original_target is None:
-            os.environ.pop("CARGO_TARGET_DIR", None)
-        else:
-            os.environ["CARGO_TARGET_DIR"] = original_target
-        if original_strip is None:
-            os.environ.pop("CARGO_PROFILE_RELEASE_STRIP", None)
-        else:
-            os.environ["CARGO_PROFILE_RELEASE_STRIP"] = original_strip
+        for name, original in (
+            ("MATURIN_PEP517_ARGS", original_arguments),
+            ("CARGO_TARGET_DIR", original_target),
+            ("CARGO_PROFILE_RELEASE_STRIP", original_strip),
+            ("CARGO_BUILD_TARGET", original_build_target),
+        ):
+            if original is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = original
+
+
+def _wheel_arguments(
+    arguments: list[str], target: str | None, portable_linux_wheel: bool
+) -> list[str]:
+    # Maturin 1.14.1 __init__.py:112-114 recognizes only standalone flags
+    # before injecting its default compatibility, so normalize equals forms.
+    arguments = [
+        part
+        for argument in arguments
+        for part in (
+            argument.split("=", 1)
+            if argument.partition("=")[0] in _COMPATIBILITY_FLAGS
+            else [argument]
+        )
+    ]
+    if "--locked" not in arguments and "--frozen" not in arguments:
+        arguments.append("--locked")
+    if not target or "-linux-" not in target:
+        return arguments
+    musl = "-linux-musl" in target
+    tags = _compatibility_tags(arguments)
+    if (musl and any(tag.startswith("manylinux") for tag in tags)) or (
+        not musl and any(tag.startswith("musllinux") for tag in tags)
+    ):
+        raise NativeBuildError(
+            f"Wheel compatibility contradicts target {target!r}. Set a matching "
+            "--target and --compatibility in maturin.build-args or MATURIN_PEP517_ARGS."
+        )
+    if not portable_linux_wheel:
+        return arguments
+    if not _has_compatibility(arguments):
+        arguments.extend([
+            "--compatibility",
+            "musllinux_1_2" if musl else "manylinux_2_28",
+        ])
+    native_linux_wheel = "linux" in tags
+    if not musl and not native_linux_wheel and "--zig" not in arguments:
+        arguments.append("--zig")
+    return arguments

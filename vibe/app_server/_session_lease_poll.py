@@ -5,12 +5,10 @@ from collections.abc import AsyncGenerator, Callable, Iterable
 from contextlib import aclosing, suppress
 import contextvars
 from dataclasses import dataclass
-import os
 from pathlib import Path
-import select
-import sys
 
 from mistralai_vibe_local_harness.vibe._storage import sweep_session_leases
+from vibe.core.utils._posix_exit_descriptor import open_posix_exit_descriptor
 from vibe.observability.logging import logger
 
 # Polled, not watched: lease probes touch lease files and would wake every watcher.
@@ -231,50 +229,8 @@ class _HolderExits:
         close()
 
 
-_SYS_PIDFD_OPEN = 434  # __NR_pidfd_open, same number on all Linux arches
-
-
-def _pidfd_open(pid: int) -> int:
-    """Open a pidfd for ``pid``.
-
-    Falls back to a raw ``syscall(2)`` when the interpreter was built
-    without ``os.pidfd_open`` (some python-build-standalone 3.14 builds
-    lack it because they are configured without ``HAVE_GETRANDOM_SYSCALL``).
-    """
-    pidfd_open = getattr(os, "pidfd_open", None)
-    if pidfd_open is not None:
-        return pidfd_open(pid)
-    import ctypes
-
-    libc = ctypes.CDLL(None, use_errno=True)
-    libc.syscall.restype = ctypes.c_long
-    descriptor = libc.syscall(_SYS_PIDFD_OPEN, pid, 0)
-    if descriptor < 0:
-        errno = ctypes.get_errno()
-        raise OSError(errno, os.strerror(errno))
-    return descriptor
-
-
 def _process_exit_descriptor(pid: int) -> tuple[int, Callable[[], None]] | None:
-    if sys.platform == "linux":
-        descriptor = _pidfd_open(pid)
-        return descriptor, lambda: os.close(descriptor)
-    if sys.platform == "darwin" or sys.platform.startswith("freebsd"):
-        queue = select.kqueue()
-        try:
-            queue.control(
-                [
-                    select.kevent(
-                        pid,
-                        filter=select.KQ_FILTER_PROC,
-                        flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
-                        fflags=select.KQ_NOTE_EXIT,
-                    )
-                ],
-                0,
-            )
-        except BaseException:
-            queue.close()
-            raise
-        return queue.fileno(), queue.close
-    return None
+    watched = open_posix_exit_descriptor(pid, allow_linux_syscall_fallback=True)
+    if watched is None:
+        return None
+    return watched.fd, watched.close

@@ -43,6 +43,7 @@ _KEPT_FIELDS = frozenset({
     "max_price",
     "max_session_tokens",
     "headless",
+    "todo_plan",
 })
 
 

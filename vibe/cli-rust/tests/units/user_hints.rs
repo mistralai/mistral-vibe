@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use vibe_rs::clock;
 use vibe_rs::ui::theme;
-use vibe_rs::ui::user_hint::wrap_tip;
+use vibe_rs::ui::transcript::GUTTER;
+use vibe_rs::ui::user_hint::tip_line;
 use vibe_rs::user_hints::catalog::{self, TipContext};
 use vibe_rs::user_hints::{
     Kind, Mode, UserHints, COMPLETION_MIN_TURN, COMPLETION_TURN_SPACING, MAX_COMPLETION_TIPS,
@@ -20,11 +21,12 @@ fn full_context() -> TipContext {
         voice_enabled: false,
         collapse_turn_details: false,
         vim_keybindings: false,
+        recent_commands: 0,
     }
 }
 
 #[test]
-fn catalog_entries_are_unique_balanced_and_fit_at_80_cols() {
+fn catalog_entries_are_unique_balanced_and_fit_one_row_at_100_cols() {
     let mut seen = HashSet::new();
     for tip in catalog::all_tips() {
         assert!(!tip.trim().is_empty(), "empty tip in catalog");
@@ -34,10 +36,10 @@ fn catalog_entries_are_unique_balanced_and_fit_at_80_cols() {
             0,
             "unbalanced backticks in tip: {tip}"
         );
-        let lines = wrap_tip(tip, 80);
+        let line = tip_line(tip, 100 - GUTTER).expect("tip renders at 100 cols");
         assert!(
-            !lines.is_empty() && lines.len() <= 2,
-            "tip does not fit at 80 cols: {tip}"
+            !plain(&line).ends_with('…'),
+            "tip does not fit one row beside the transcript gutter at 100 cols: {tip}"
         );
     }
 }
@@ -51,6 +53,7 @@ fn catalog_gates_respect_runtime_context() {
         voice_enabled: true,
         collapse_turn_details: true,
         vim_keybindings: true,
+        recent_commands: 0,
     };
     let gates = [
         "`/pr`",
@@ -66,6 +69,34 @@ fn catalog_gates_respect_runtime_context() {
         assert!(!hidden.iter().any(|t| t.contains(needle)), "hide {needle}");
         assert!(all.iter().any(|t| t.contains(needle)), "include {needle}");
     }
+}
+
+#[test]
+fn catalog_hides_tips_for_recently_ran_commands() {
+    let history = ["/GOAL ship it", "!git status", "/copy", "/fork", "/proxy"];
+    let ctx = TipContext {
+        recent_commands: catalog::recently_ran(history),
+        ..full_context()
+    };
+    let shown = catalog::eligible(ctx);
+    for hidden in [
+        "`/goal <objective>`",
+        "`!git status`",
+        "`/copy`",
+        "`/branch`",
+    ] {
+        assert!(!shown.iter().any(|t| t.contains(hidden)), "hide {hidden}");
+    }
+    for kept in ["`/pr`", "`/sessions`", "`Ctrl+R`"] {
+        assert!(shown.iter().any(|t| t.contains(kept)), "keep {kept}");
+    }
+    let resumed = TipContext {
+        recent_commands: catalog::recently_ran(["/continue"]),
+        ..full_context()
+    };
+    assert!(!catalog::eligible(resumed)
+        .iter()
+        .any(|t| t.contains("`/sessions`")));
 }
 
 #[test]
@@ -93,7 +124,25 @@ fn working_tip_waits_for_delay_and_clears_on_completion() {
     hints.mark_rendered();
     assert!(hints.active().expect("still active").rendered);
 
-    // Completing the turn clears the working tip.
+    // Completing the turn keeps the painted working tip, and no completion tip replaces it.
+    hints.on_turn_completed(Some("t1"), true, full_context(), true);
+    assert_eq!(
+        hints.active().expect("kept after the turn").kind,
+        Kind::Working
+    );
+
+    // The next turn clears it.
+    hints.on_turn_started(Some("t2"), t0);
+    assert!(hints.active().is_none());
+}
+
+#[test]
+fn unpainted_working_tip_clears_with_its_turn() {
+    let mut hints = UserHints::with_mode(Mode::Sequence);
+    let t0 = clock::now();
+    hints.on_turn_started(Some("t1"), t0);
+    hints.on_working_due(t0 + WORKING_DELAY, full_context(), true);
+    assert!(hints.active().is_some());
     hints.on_turn_completed(Some("t1"), true, full_context(), true);
     assert!(hints.active().is_none());
 }
@@ -191,12 +240,12 @@ fn completion_tip_skipped_when_working_tip_rendered_or_turn_failed() {
         hints.on_turn_completed(Some(&id), true, ctx, true);
     }
 
-    // Turn 3 shows a rendered working tip -> no completion tip on turn 3.
+    // Turn 3 shows a rendered working tip -> it stays, and no completion tip replaces it.
     hints.on_turn_started(Some("t3"), t0);
     hints.on_working_due(t0 + WORKING_DELAY, ctx, true);
     hints.mark_rendered();
     hints.on_turn_completed(Some("t3"), true, ctx, true);
-    assert!(hints.active().is_none());
+    assert_eq!(hints.active().map(|tip| tip.kind), Some(Kind::Working));
 
     // Turn 4 fails (eligible = false) -> no completion tip.
     hints.on_turn_started(Some("t4"), t0);
@@ -258,7 +307,7 @@ fn disable_live_and_session_reset_clear_active_tip() {
 }
 
 #[test]
-fn clear_working_drops_timer_and_working_tip_without_touching_completion() {
+fn clear_working_drops_timer_and_keeps_painted_tips() {
     let mut hints = UserHints::with_mode(Mode::Sequence);
     let t0 = clock::now();
     let ctx = full_context();
@@ -273,14 +322,14 @@ fn clear_working_drops_timer_and_working_tip_without_touching_completion() {
     hints.on_turn_started(Some("t2"), t0);
     hints.on_turn_completed(Some("t2"), true, ctx, true);
 
-    // Clearing a rendered working tip preserves working_tip_shown_this_turn so turn 3 skips completion.
+    // A rendered working tip outlives clear_working and its turn, so turn 3 shows no completion tip.
     hints.on_turn_started(Some("t3"), t0);
     hints.on_working_due(t0 + WORKING_DELAY, ctx, true);
     hints.mark_rendered();
     hints.clear_working();
-    assert!(hints.active().is_none());
+    assert_eq!(hints.active().map(|tip| tip.kind), Some(Kind::Working));
     hints.on_turn_completed(Some("t3"), true, ctx, true);
-    assert!(hints.active().is_none());
+    assert_eq!(hints.active().map(|tip| tip.kind), Some(Kind::Working));
 
     // Leaves an active completion tip untouched.
     hints.on_turn_started(Some("t4"), t0);
@@ -291,31 +340,36 @@ fn clear_working_drops_timer_and_working_tip_without_touching_completion() {
     assert_eq!(hints.active(), Some(completion));
 }
 
-#[test]
-fn wrap_tip_preserves_punctuation_styles_code_and_omits_when_too_narrow() {
-    let lines = wrap_tip(
-        "Start with `!` to run a shell command (e.g. `!git status`).",
-        80,
-    );
-    assert_eq!(lines.len(), 1);
-    let plain: String = lines[0]
-        .spans
+fn plain(line: &ratatui::text::Line) -> String {
+    line.spans
         .iter()
         .map(|span| span.content.as_ref())
-        .collect();
+        .collect()
+}
+
+#[test]
+fn tip_line_preserves_punctuation_styles_code_and_omits_when_too_narrow() {
+    let tip = "Start with `!` to run a shell command (e.g. `!git status`).";
+    let line = tip_line(tip, 80).expect("fits");
     assert_eq!(
-        plain,
-        "Tip: Start with ! to run a shell command (e.g. !git status)."
+        plain(&line),
+        "? Tip: Start with ! to run a shell command (e.g. !git status)."
     );
     let code_style = theme::text(theme::secondary());
-    assert!(lines[0]
+    assert!(line
         .spans
         .iter()
         .any(|span| span.content == "!git status" && span.style == code_style));
+    assert!(tip_line(tip, 20).is_none());
+}
 
-    assert!(wrap_tip(
-        "Start with `!` to run a shell command (e.g. `!git status`).",
-        20
-    )
-    .is_empty());
+#[test]
+fn tip_line_cuts_after_a_whole_word_with_an_ellipsis() {
+    let tip = "Start with `!` to run a shell command (e.g. `!git status`).";
+    let line = tip_line(tip, 40).expect("fits");
+    assert_eq!(plain(&line), "? Tip: Start with ! to run a shell…");
+    assert!(line.width() <= 40);
+    let exact = tip_line(tip, 62).expect("fits");
+    assert_eq!(exact.width(), 62);
+    assert!(!plain(&exact).ends_with('…'));
 }

@@ -1,12 +1,16 @@
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Mapping
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from pydantic import JsonValue
+
+if TYPE_CHECKING:
+    from vibe.setup.auth._oidc_migration import OidcMigrationEligibility
 
 from vibe.app_server._dispatch import DispatchResult
 from vibe.app_server._model import ProtocolModel
@@ -26,6 +30,8 @@ from vibe.app_server.protocol import (
     ArtifactsListParams,
     ArtifactsListResponse,
     ArtifactsMarkViewedParams,
+    ArtifactsRunActionParams,
+    ArtifactsRunActionResponse,
     ArtifactsSyncParams,
     CallbackResultError,
     CallbackResultParams,
@@ -463,6 +469,7 @@ class SessionBackendResult[ResponseT: ProtocolModel]:
     after_response: Callable[[], None] | None = None
     on_response_abandoned: Callable[[], None] | None = None
     runtime_updated: bool = False
+    events_flushed: bool = False
 
 
 class SessionBackend(Protocol):
@@ -643,6 +650,18 @@ class SessionBackendOpenCallbacks(Protocol):
 
 
 @runtime_checkable
+class SessionBackendCompactionWork(Protocol):
+    """A manual compaction keeps its session open without a running turn."""
+
+    @property
+    def compacting(self) -> bool: ...
+
+    async def abandon_compaction_reply(self) -> None:
+        """Release updates waiting for a disconnected writer, not the work."""
+        ...
+
+
+@runtime_checkable
 class SessionBackendOwnIds(Protocol):
     """Optional: the ids a session goes by, its own and those it had before a
     `/clear` gave it a new one.
@@ -672,8 +691,9 @@ class TurnFacts:
     title: str | None
     status: OwnTurnStatus
     has_turn_work: bool
-    # A subagent whose summary in a read shows it running or blocked.
-    subagent_runs: bool
+    # The strongest of the subagents' statuses in a read: ``waiting_for_user``
+    # when one waits, else ``running`` when one runs.
+    subagent_status: OwnTurnStatus
 
 
 def own_turn_status(status: PublicSessionStatus) -> OwnTurnStatus:
@@ -684,6 +704,16 @@ def own_turn_status(status: PublicSessionStatus) -> OwnTurnStatus:
             return "running"
         case _:
             return "none"
+
+
+def strongest_turn_status(statuses: Iterable[OwnTurnStatus]) -> OwnTurnStatus:
+    """``waiting_for_user`` over ``running`` over ``none``."""
+    found = set(statuses)
+    if "waiting_for_user" in found:
+        return "waiting_for_user"
+    if "running" in found:
+        return "running"
+    return "none"
 
 
 def status_runs(status: PublicSessionStatus) -> bool:
@@ -800,6 +830,19 @@ class SessionBackendClientWidening(Protocol):
 
 
 @runtime_checkable
+class SessionBackendAnnouncements(Protocol):
+    """Optional: the backend numbers a session event the Vibe Host announces
+    itself (an artifact, a folder or worktree change, a worktree failure) on
+    the session's own sequence, in its event stream.
+
+    ``announce`` returns ``False`` for an event it cannot number: one of
+    another session, or of a kind it does not stream.
+    """
+
+    def announce(self, method: str, params: EventNotificationParams) -> bool: ...
+
+
+@runtime_checkable
 class SessionBackendHeldEvents(Protocol):
     """Optional barrier on the events a backend held for its next subscriber."""
 
@@ -811,6 +854,15 @@ class SessionBackendChildSessionIndex(Protocol):
     """Optional child-session index used to reject deletion of live children."""
 
     def references_child(self, session_id: str) -> bool: ...
+
+
+@runtime_checkable
+class SessionBackendOidcMigration(Protocol):
+    """Optional server-side OIDC soft-migration eligibility check on the active session."""
+
+    def console_base_url(self) -> str: ...
+
+    async def check_oidc_migration_eligibility(self) -> OidcMigrationEligibility: ...
 
 
 class SessionBackendHost(Protocol):
@@ -847,8 +899,11 @@ class SessionBackendHostPin(Protocol):
 
 @runtime_checkable
 class SessionBackendHostStorageRoot(Protocol):
-    async def storage_root(self) -> Path:
-        """The store sessions are saved in, as a session read finds it."""
+    async def storage_root(self, options: AgentConfig | None = None) -> Path:
+        """The store sessions are saved in, as a session read finds it; with
+        ``options``, the one a resume with them opens from (a project's config
+        may name its own).
+        """
         ...
 
 
@@ -907,6 +962,10 @@ class SessionBackendHostArtifacts(Protocol):
     ) -> EmptyResponse: ...
 
     async def sync_artifacts(self, params: ArtifactsSyncParams) -> EmptyResponse: ...
+
+    async def run_artifact_action(
+        self, params: ArtifactsRunActionParams
+    ) -> ArtifactsRunActionResponse: ...
 
     def subscribe_artifacts(
         self, notify: Callable[[str, EventNotificationParams], None]
@@ -989,6 +1048,21 @@ class SessionBackendHostClientLoss(Protocol):
     def mark_client_disconnected(self) -> None: ...
 
     def mark_client_reconnected(self) -> None: ...
+
+
+@runtime_checkable
+class SessionBackendHostGatedContinue(Protocol):
+    """Optional ``session/continue`` that opens the session it picks under
+    ``opening(session_id)``, as a resume opens its own: on the shared app
+    server, a session another connection holds is refused there, before it is
+    opened.
+    """
+
+    async def continue_latest_opening(
+        self,
+        params: SessionContinueParams,
+        opening: Callable[[str], AbstractAsyncContextManager[None]],
+    ) -> SessionLifecycleResult: ...
 
 
 @runtime_checkable

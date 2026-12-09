@@ -8,8 +8,10 @@ from dataclasses import fields, replace
 import json
 from pathlib import Path
 import time
+from types import SimpleNamespace
 from typing import Any, cast
 
+from pydantic import JsonValue
 import pytest
 
 from mistralai_vibe_local_harness.protocol import (
@@ -62,8 +64,10 @@ from vibe.app_server.models import TextContentBlock
 from vibe.app_server.protocol import (
     CallbackResult,
     CallbackResultParams,
+    ContextInjectParams,
     TurnStartParams,
 )
+from vibe.utils.images import MAX_IMAGE_BYTES
 
 USAGE = RustTokenUsage(input_tokens=10, output_tokens=5, total_tokens=15)
 
@@ -833,6 +837,10 @@ _KNOWN_LOCAL_FIELDS = frozenset({
     "agent_max_tokens",
     "api_style",
     "backend",
+    # The same function in every derivation of a Session (``base_environ_for``:
+    # the client's environment, else ``child_process_environ``), so a model
+    # switch keeps it.
+    "base_env",
     "base_url",
     "bypass_approval",
     "classifier_model",
@@ -1153,49 +1161,46 @@ def test_a_refused_question_fails_its_call_with_a_fixed_code() -> None:
     )
 
 
-@pytest.mark.asyncio
-async def test_target_session_api_commands_forward_content_meta_over_transport(
-    tmp_path: Path,
-) -> None:
-    from mistralai_vibe_local_harness.session_api.app_server.session.models import (
-        ImageContentBlock as ApiImageContentBlock,
-        TextContentBlock as ApiTextContentBlock,
-        TurnState,
-    )
-    from vibe.app_server._session_api_projection import INJECTED
-    from vibe.app_server._session_backend_port import SessionBackendError
+class _FakeTargetTransport:
+    """Records each request; answers a target Session's Turn commands."""
+
+    session_id = "s-target"
+
+    active_turn_id: str | None = None
+    idle_admission = staticmethod(contextlib.nullcontext)
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, Any]] = []
+
+    async def open(self) -> None:
+        return None
+
+    async def start_queued_turn(self, params: Any, *, entry_id: str) -> None:
+        self.sent.append(("start_queued_turn", params))
+
+    async def close(self) -> None:
+        return None
+
+    async def request(
+        self, method: str, params: Any, result_type: Any, **_: Any
+    ) -> Any:
+        from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+            TurnState,
+        )
+
+        self.sent.append((method, params))
+        if method == "app_server/session/turn/start":
+            return result_type(
+                turn=TurnState(id="turn-1", status="running", started_at=100),
+                last_event_id="e1",
+            )
+        return result_type(last_event_id="e2")
+
+
+def _target_session(transport: _FakeTargetTransport, tmp_path: Path) -> Any:
     from vibe.app_server._target_runtime_session import TargetRuntimeSession
-    from vibe.app_server.models import (
-        ImageAttachment,
-        ImageContentBlock,
-        InlineImageSource,
-    )
-    from vibe.app_server.protocol import TurnSteerParams
-    from vibe.user_content import UserDisplayContent
 
-    sent: list[tuple[str, Any]] = []
-
-    class _FakeTargetTransport:
-        session_id = "s-target"
-        idle_admission = staticmethod(contextlib.nullcontext)
-
-        async def open(self) -> None:
-            return None
-
-        async def close(self) -> None:
-            return None
-
-        async def request(self, method: str, params: Any, result_type: Any) -> Any:
-            sent.append((method, params))
-            if method == "app_server/session/turn/start":
-                return result_type(
-                    turn=TurnState(id="turn-1", status="running", started_at=100),
-                    last_event_id="e1",
-                )
-            return result_type(last_event_id="e2")
-
-    transport = _FakeTargetTransport()
-    session = TargetRuntimeSession(
+    return TargetRuntimeSession(
         cast(Any, transport),
         cwd=str(tmp_path),
         ephemeral=False,
@@ -1206,24 +1211,42 @@ async def test_target_session_api_commands_forward_content_meta_over_transport(
         provider=None,
         pins=cast(Any, None),
         observations=cast(Any, object()),
+        mcp=cast(Any, None),
+        connectors=cast(Any, None),
     )
-    commands = SessionApiCommands.for_target(
-        session, cast(Any, transport), cast(Any, object()), lambda _: None
+
+
+def _target_commands(
+    transport: _FakeTargetTransport, tmp_path: Path
+) -> SessionApiCommands:
+    return SessionApiCommands.for_target(
+        _target_session(transport, tmp_path),
+        cast(Any, transport),
+        cast(Any, object()),
+        lambda _: None,
     )
+
+
+@pytest.mark.asyncio
+async def test_target_session_api_commands_forward_content_meta_over_transport(
+    tmp_path: Path,
+) -> None:
+    from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+        ImageContentBlock as ApiImageContentBlock,
+        TextContentBlock as ApiTextContentBlock,
+    )
+    from vibe.app_server.models import (
+        ImageAttachment,
+        ImageContentBlock,
+        InlineImageSource,
+    )
+    from vibe.app_server.protocol import TurnSteerParams
+
+    transport = _FakeTargetTransport()
+    commands = _target_commands(transport, tmp_path)
     sender_meta: dict[str, Any] = {
         "vibe.fromSession": {"sessionId": "starter-1", "role": "starter"}
     }
-
-    started = await commands.start_turn(
-        TurnStartParams(
-            session_id="s-target",
-            message=[TextContentBlock(text="handed task")],
-            injected=True,
-        ),
-        content_meta=sender_meta,
-    )
-    assert started.response.id == "turn-1"
-
     image_only = ImageContentBlock(
         attachment=ImageAttachment(
             alias="shot",
@@ -1231,11 +1254,11 @@ async def test_target_session_api_commands_forward_content_meta_over_transport(
             mime_type="image/png",
         )
     )
+
     await commands.start_turn(
         TurnStartParams(session_id="s-target", message=[image_only]),
         content_meta=sender_meta,
     )
-
     await commands.steer_turn(
         TurnSteerParams(
             session_id="s-target",
@@ -1245,34 +1268,378 @@ async def test_target_session_api_commands_forward_content_meta_over_transport(
         content_meta=sender_meta,
     )
 
-    assert [method for method, _ in sent] == [
-        "app_server/session/turn/start",
+    assert [method for method, _ in transport.sent] == [
         "app_server/session/turn/start",
         "app_server/session/turn/steer",
     ]
-    start_text_block = sent[0][1].message[0]
-    assert isinstance(start_text_block, ApiTextContentBlock)
-    assert start_text_block.meta == {INJECTED: True, **sender_meta}
-
-    start_image_block = sent[1][1].message[0]
+    start_image_block = transport.sent[0][1].message[0]
     assert isinstance(start_image_block, ApiImageContentBlock)
     assert start_image_block.meta == sender_meta
-
-    steer_text_block = sent[2][1].message[0]
+    steer_text_block = transport.sent[1][1].message[0]
     assert isinstance(steer_text_block, ApiTextContentBlock)
     assert steer_text_block.meta == sender_meta
 
-    with pytest.raises(SessionBackendError):
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt", ["injected", "loop"])
+async def test_vibes_own_prompt_on_a_target_session_starts_its_turn_with_its_marker(
+    tmp_path: Path, prompt: str
+) -> None:
+    """A goal continuation or ``/retry`` (injected) and a fired loop start their
+    Turn with a message of their own, named by their ID, as on the local runtime.
+    """
+    from vibe.app_server._loop_prompt import scheduled_loop_display
+    from vibe.app_server._session_api_projection import INJECTED
+    from vibe.app_server._vibe_annotations import USER_DISPLAY_CONTENT
+
+    transport = _FakeTargetTransport()
+    commands = _target_commands(transport, tmp_path)
+    origin: dict[str, Any] = {"vibe.loopOrigin": {"id": "loop-1"}}
+    display = scheduled_loop_display("loop-1", 1)
+
+    if prompt == "injected":
+        started = await commands.start_turn(
+            TurnStartParams(
+                session_id="s-target",
+                message=[TextContentBlock(text="keep going")],
+                injected=True,
+                client_user_message_id="goal-continuation-1",
+            )
+        )
+        expected_meta: dict[str, Any] = {INJECTED: True}
+    else:
+        started = await commands.start_scheduled_turn(
+            TurnStartParams(
+                session_id="s-target",
+                message=[TextContentBlock(text="keep going")],
+                user_display_content=display,
+                client_user_message_id="loop-message-1",
+            ),
+            "loop-1",
+            content_meta=origin,
+        )
+        expected_meta = {USER_DISPLAY_CONTENT: display.model_dump(), **origin}
+
+    assert started.response.id == "turn-1"
+    [(method, params)] = transport.sent
+    assert method == "app_server/session/turn/start"
+    assert params.message_entry_id in {"goal-continuation-1", "loop-message-1"}
+    assert [(b.text, b.meta) for b in params.message] == [("keep going", expected_meta)]
+
+
+def _queued(uri: str, media_type: str | None = "image/png") -> Any:
+    from mistralai_vibe_local_harness.session_protocol import TurnEnqueueParams
+
+    return TurnEnqueueParams.model_validate({
+        "sessionId": "s-target",
+        "entries": [
+            {
+                "role": "user",
+                "content": [{"type": "image", "uri": uri, "mediaType": media_type}],
+            }
+        ],
+    })
+
+
+_PNG_BYTES = b"png"
+_PNG_DATA_URI = "data:image/png;base64,cG5n"
+
+
+@pytest.fixture
+def image_file(tmp_path: Path) -> Path:
+    path = tmp_path / "shot.png"
+    path.write_bytes(_PNG_BYTES)
+    return path
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("form", ["file_uri", "path"])
+async def test_a_queued_target_image_file_is_sent_as_data(
+    tmp_path: Path, image_file: Path, form: str
+) -> None:
+    transport = _FakeTargetTransport()
+    session = _target_session(transport, tmp_path)
+
+    await session.enqueue_turn(
+        _queued(image_file.as_uri() if form == "file_uri" else str(image_file))
+    )
+
+    [(_, params)] = transport.sent
+    assert params.message[0].uri == _PNG_DATA_URI
+
+
+@pytest.mark.asyncio
+async def test_a_queued_target_image_url_is_sent_as_it_is(tmp_path: Path) -> None:
+    transport = _FakeTargetTransport()
+    session = _target_session(transport, tmp_path)
+
+    await session.enqueue_turn(_queued("HTTPS://example.com/shot.png"))
+
+    [(_, params)] = transport.sent
+    assert params.message[0].uri == "HTTPS://example.com/shot.png"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "content", "reason"),
+    [
+        ("gone.png", None, "failed to read"),
+        ("notes.txt", b"notes", "is not an image"),
+        pytest.param(
+            "huge.png", b"x" * (MAX_IMAGE_BYTES + 1), "image too large", id="huge"
+        ),
+    ],
+)
+async def test_a_queued_target_image_file_that_cannot_be_sent_is_refused(
+    tmp_path: Path, name: str, content: bytes | None, reason: str
+) -> None:
+    from vibe.app_server._session_backend_port import SessionBackendError
+
+    path = tmp_path / name
+    if content is not None:
+        path.write_bytes(content)
+    transport = _FakeTargetTransport()
+    session = _target_session(transport, tmp_path)
+
+    with pytest.raises(SessionBackendError, match=reason):
+        await session.enqueue_turn(
+            _queued(str(path), None if name == "notes.txt" else "image/png")
+        )
+
+    assert transport.sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["shot12:30.png", "shot:v2.png"])
+async def test_a_queued_target_image_relative_name_with_a_colon_is_a_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    (tmp_path / name).write_bytes(_PNG_BYTES)
+    monkeypatch.chdir(tmp_path)
+    transport = _FakeTargetTransport()
+    session = _target_session(transport, tmp_path)
+
+    await session.enqueue_turn(_queued(name))
+
+    [(_, params)] = transport.sent
+    assert params.message[0].uri == _PNG_DATA_URI
+
+
+@pytest.mark.asyncio
+async def test_a_queued_target_image_with_another_scheme_is_refused(
+    tmp_path: Path,
+) -> None:
+    from vibe.app_server._session_backend_port import SessionBackendError
+
+    transport = _FakeTargetTransport()
+    session = _target_session(transport, tmp_path)
+
+    with pytest.raises(SessionBackendError, match="neither a file"):
+        await session.enqueue_turn(_queued("ftp://example.com/shot.png"))
+
+    assert transport.sent == []
+
+
+@pytest.mark.asyncio
+async def test_a_queued_target_data_image_is_sent(tmp_path: Path) -> None:
+    transport = _FakeTargetTransport()
+    session = _target_session(transport, tmp_path)
+
+    await session.enqueue_turn(_queued("data:image/png;base64,cG5n"))
+
+    [(method, params)] = transport.sent
+    assert method == "start_queued_turn"
+    assert params.message[0].uri == "data:image/png;base64,cG5n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["start", "steer", "injected_start"])
+async def test_a_target_image_named_by_its_path_is_sent_as_data(
+    tmp_path: Path, image_file: Path, command: str
+) -> None:
+    """A Turn start, a steer, or a start of Vibe's own prompt whose image is
+    named by a file path sends the file's bytes inline.
+    """
+    from vibe.app_server.models import (
+        ContentBlock,
+        FileImageSource,
+        ImageAttachment,
+        ImageContentBlock,
+    )
+    from vibe.app_server.protocol import TurnSteerParams
+
+    transport = _FakeTargetTransport()
+    commands = _target_commands(transport, tmp_path)
+    message: list[ContentBlock] = [
+        ImageContentBlock(
+            attachment=ImageAttachment(
+                alias="shot",
+                source=FileImageSource(path=str(image_file)),
+                mime_type="image/png",
+            )
+        )
+    ]
+
+    if command == "steer":
+        await commands.steer_turn(
+            TurnSteerParams(
+                session_id="s-target", expected_turn_id="turn-1", message=message
+            )
+        )
+    else:
         await commands.start_turn(
             TurnStartParams(
                 session_id="s-target",
-                message=[TextContentBlock(text="with display")],
-                user_display_content=UserDisplayContent(
-                    version="1", host="vibe", content=[]
-                ),
-            ),
-            content_meta=sender_meta,
+                message=message,
+                injected=command == "injected_start",
+            )
         )
+
+    [(_, params)] = transport.sent
+    assert [(b.uri, b.media_type) for b in params.message] == [
+        (_PNG_DATA_URI, "image/png")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_reply_notice_is_context_and_a_kept_row_on_target(
+    tmp_path: Path,
+) -> None:
+    """The model reads it at the next Turn, and the app server keeps the entry
+    the local runtime records: a user message of no Turn, written by the harness.
+    """
+    from vibe.app_server._session_message import (
+        SessionMessageInjectParams,
+        session_reply_dropped_display,
+    )
+    from vibe.app_server._vibe_annotations import USER_DISPLAY_CONTENT
+
+    transport = _FakeTargetTransport()
+    session = _target_session(transport, tmp_path)
+    kept: list[dict[str, JsonValue]] = []
+
+    async def keep(entry: dict[str, JsonValue]) -> None:
+        kept.append(entry)
+
+    session.keep_host_effect = keep
+    display = session_reply_dropped_display("peer-1", "gone")
+
+    result = await session.inject_context(
+        SessionMessageInjectParams(
+            session_id="s-target",
+            input=[TextContentBlock(text="Your reply to peer-1 was dropped.")],
+            as_message=True,
+            user_display_content=display,
+        )
+    )
+
+    [(method, params)] = transport.sent
+    assert method == "app_server/session/turn/steer"
+    [context] = params.context_messages
+    assert [(b.text, b.meta) for b in context.content] == [
+        (
+            "Your reply to peer-1 was dropped.",
+            {USER_DISPLAY_CONTENT: display.model_dump()},
+        )
+    ]
+    [entry] = kept
+    assert result.response == {"entries": [entry]}
+    assert {k: entry.get(k) for k in ("type", "role", "source", "turnId")} == {
+        "type": "message",
+        "role": "user",
+        "source": "harness",
+        "turnId": None,
+    }
+    assert entry["content"] == [
+        {"type": "text", "text": "Your reply to peer-1 was dropped."}
+    ]
+    assert entry["userDisplayContent"] == display.model_dump(mode="json", by_alias=True)
+
+
+@pytest.mark.asyncio
+async def test_a_queued_message_from_another_session_keeps_its_sender_on_target(
+    tmp_path: Path,
+) -> None:
+    """The sender's meta rides on the blocks, as on a Turn it starts, and the
+    entry takes the message's ID, as the local runtime names it.
+    """
+    from vibe.app_server._session_message import SessionMessageInjectParams
+    from vibe.user_content import UserDisplayContent
+
+    transport = _FakeTargetTransport()
+    session = _target_session(transport, tmp_path)
+    kept: list[dict[str, JsonValue]] = []
+
+    async def keep(entry: dict[str, JsonValue]) -> None:
+        kept.append(entry)
+
+    session.keep_host_effect = keep
+    sender_meta: dict[str, JsonValue] = {
+        "vibe.fromSession": {"sessionId": "peer-1", "role": "peer"}
+    }
+
+    await session.inject_context(
+        SessionMessageInjectParams(
+            session_id="s-target",
+            input=[TextContentBlock(text="hello")],
+            as_message=True,
+            client_user_message_id="message-1",
+            user_display_content=UserDisplayContent(
+                version="1",
+                host="vibe",
+                content=[{"type": "vibe.session_message", "sessionId": "peer-1"}],
+            ),
+        ),
+        content_meta=sender_meta,
+    )
+
+    [(_, params)] = transport.sent
+    [context] = params.context_messages
+    assert context.content[0].meta is not None
+    assert (
+        context.content[0].meta["vibe.fromSession"] == sender_meta["vibe.fromSession"]
+    )
+    [entry] = kept
+    assert entry["id"] == "message-1"
+
+
+@pytest.mark.asyncio
+async def test_a_context_message_whose_row_cannot_be_saved_is_still_sent_once(
+    tmp_path: Path,
+) -> None:
+    """The model has it: a caller that retries a failed call would send it again."""
+    transport = _FakeTargetTransport()
+    session = _target_session(transport, tmp_path)
+
+    async def keep(entry: dict[str, JsonValue]) -> None:
+        raise OSError(28, "No space left on device")
+
+    session.keep_host_effect = keep
+
+    result = await session.inject_context(
+        ContextInjectParams(
+            session_id="s-target", input=[TextContentBlock(text="n")], as_message=True
+        )
+    )
+
+    assert len(transport.sent) == 1
+    [entry] = result.response["entries"]
+    assert entry["role"] == "user"
+
+
+@pytest.mark.asyncio
+async def test_context_that_is_not_a_message_keeps_no_row_on_target(
+    tmp_path: Path,
+) -> None:
+    transport = _FakeTargetTransport()
+    session = _target_session(transport, tmp_path)
+
+    result = await session.inject_context(
+        ContextInjectParams(session_id="s-target", input=[TextContentBlock(text="n")])
+    )
+
+    assert result.response == {"entries": []}
+    assert len(transport.sent) == 1
 
 
 @pytest.mark.asyncio
@@ -1286,8 +1653,6 @@ async def test_interrupt_turn_treats_unloaded_known_child_as_stale_turn_on_both_
     *Assert*: Both raise ``HarnessStaleTurnError`` with ``active_turn_id=None``
     rather than reporting the child as not found or unsupported.
     """
-    from types import SimpleNamespace
-
     from mistralai_vibe_local_harness.session_api.app_server.session import (
         UnsupportedSessionProcedureError,
     )
@@ -1335,3 +1700,69 @@ async def test_interrupt_turn_treats_unloaded_known_child_as_stale_turn_on_both_
 
     assert direct_error.value.details == {"active_turn_id": None}
     assert api_error.value.details == {"active_turn_id": None}
+
+
+@pytest.mark.asyncio
+async def test_write_tools_rejection_is_caught_by_tool_bridge_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: ``SessionApiCommands.write_tools`` wired into ``SessionToolBridge``
+        where the underlying config write raises ``HarnessConfigurationRejectedError``
+        for an optional client tool group.
+    *Do*: Call ``bridge.sync(drop_refused=frozenset({"bad"}))``.
+    *Assert*: ``SessionToolBridge.sync`` catches the ``SessionConfigRejectedError``
+        raised by ``write_tools``, excludes ``"bad"``, and writes the remaining tools.
+    """
+    from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+        AgentConfig,
+    )
+    from mistralai_vibe_local_harness.vibe import HarnessConfigurationRejectedError
+    from vibe.app_server._tool_bridge import SessionToolBridge
+
+    class _NoopTransport:
+        async def open(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    commands = SessionApiCommands(
+        cast(Any, SimpleNamespace(session_id="root")),
+        cast(Any, SimpleNamespace()),
+        transport=cast(Any, _NoopTransport()),
+    )
+
+    written_namespaces: list[list[str | None]] = []
+
+    async def fake_update(transform: Any, **_kwargs: Any) -> None:
+        updated = transform(AgentConfig(tools=[]))
+        namespaces = [t.namespace for t in (updated.tools or ())]
+        if "bad" in namespaces:
+            raise HarnessConfigurationRejectedError("unsupported tool group: bad")
+        written_namespaces.append(namespaces)
+
+    monkeypatch.setattr(commands._config, "update", fake_update)
+
+    async def _noop_answer(_session_id: str, _result: Any) -> None:
+        return None
+
+    async def _noop_run(_session_id: str, _call: Any) -> Any:
+        raise AssertionError("not called")
+
+    bridge = SessionToolBridge(
+        root_session_id="root",
+        write_tools=commands.write_tools,
+        answer=_noop_answer,
+        run=_noop_run,
+        owns=lambda _namespace: True,
+    )
+    bridge.declare([
+        ToolDefinition(namespace="vibe", name="todo", model_access="direct"),
+        ToolDefinition(namespace="bad", name="act", model_access="direct"),
+    ])
+
+    dropped = await bridge.sync(drop_refused=frozenset({"bad"}))
+
+    assert dropped == ("bad",)
+    assert written_namespaces == [["vibe"]]
+    await bridge.close()

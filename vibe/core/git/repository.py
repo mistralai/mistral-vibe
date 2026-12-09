@@ -20,6 +20,7 @@ from vibe.utils.platform import (
     configure_git_python_executable,
     git_python_import_environment,
 )
+from vibe.utils.session_environment import fallback_cwd
 
 _GIT_EXECUTABLE = configure_git_python_executable()
 if _GIT_EXECUTABLE is None:
@@ -60,7 +61,7 @@ class GitRepoInfo:
 
 class GitRepository:
     def __init__(self, workdir: Path | None = None) -> None:
-        self._workdir = workdir or Path.cwd()
+        self._workdir = workdir or fallback_cwd()
         self._repo: Repo | None = None
         self._executor = AsyncExecutor(max_workers=2, timeout=60.0, name="git")
 

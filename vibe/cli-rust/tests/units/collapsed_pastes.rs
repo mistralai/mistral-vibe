@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use vibe_rs::collapsed_pastes::{collapse, collapse_marked, CollapsedPastes};
+use vibe_rs::collapsed_pastes::{collapse, collapse_marked, mark, Collapsed, CollapsedPastes, Run};
 
 fn pastes(texts: &[&str]) -> CollapsedPastes {
     let mut pastes = CollapsedPastes::default();
@@ -10,6 +10,13 @@ fn pastes(texts: &[&str]) -> CollapsedPastes {
         pastes.remember(Arc::from(*text));
     }
     pastes
+}
+
+/// Each line's runs as `(text, flag)` pairs, the flag read by `flag`.
+fn runs(collapsed: &Collapsed, flag: fn(&Run) -> bool) -> Vec<Vec<(&str, bool)>> {
+    (collapsed.lines())
+        .map(|line| line.iter().map(|run| (run.text, flag(run))).collect())
+        .collect()
 }
 
 #[test]
@@ -87,9 +94,9 @@ fn collapsing_reports_where_each_placeholder_lands() {
 
     let label = "[Pasted 9 characters]";
     assert_eq!(collapsed.text, format!("é {label}\nx {label}"));
-    let lines: Vec<Vec<(&str, bool)>> = collapsed.lines().collect();
+    assert_eq!(collapsed.pastes, collapsed.marks);
     assert_eq!(
-        lines,
+        runs(&collapsed, |run| run.marked),
         [
             vec![("é ", false), (label, true)],
             vec![("x ", false), (label, true)]
@@ -106,7 +113,37 @@ fn a_truncated_preview_keeps_its_placeholders_after_the_prefix() {
     let title = collapsed.truncated("Go: ", 10);
 
     assert_eq!(title.text, "Go: see [Paste");
-    let lines: Vec<Vec<(&str, bool)>> = title.lines().collect();
-    assert_eq!(lines, [vec![("Go: see ", false), ("[Paste", true)]]);
+    assert_eq!(
+        runs(&title, |run| run.marked),
+        [vec![("Go: see ", false), ("[Paste", true)]]
+    );
+    assert_eq!(title.pastes, title.marks);
     assert_eq!(collapsed.truncated("", 100), collapsed);
+}
+
+#[test]
+fn an_open_paste_shows_in_full_across_lines_and_the_others_stay_placeholders() {
+    let text = "see PASTE\nTWO then OTHER-PASTE";
+    let display = pastes(&["PASTE\nTWO", "OTHER-PASTE"]).display(text);
+
+    let marked = mark(text, display.as_ref(), 0b01);
+
+    let label = "[Pasted 11 characters]";
+    assert_eq!(marked.text, format!("see PASTE\nTWO then {label}"));
+    assert_eq!(marked.pastes, [4..13, 19..41]);
+    assert_eq!(
+        marked.marks,
+        marked.pastes[1..],
+        "only the placeholder is colored"
+    );
+    assert_eq!(
+        (marked.lines())
+            .map(|line| line.iter().map(|run| (run.text, run.pasted)).collect())
+            .collect::<Vec<Vec<_>>>(),
+        [
+            vec![("see ", None), ("PASTE", Some(0))],
+            vec![("TWO", Some(0)), (" then ", None), (label, Some(1))],
+        ]
+    );
+    assert_eq!(mark(text, display.as_ref(), u64::MAX).text, text);
 }

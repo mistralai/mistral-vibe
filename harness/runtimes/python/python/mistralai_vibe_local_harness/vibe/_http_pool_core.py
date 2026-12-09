@@ -422,7 +422,9 @@ class ScopedAsyncClient:
         return _StreamContext()
 
     async def aclose(self) -> None:
-        return None
+        """Called at scope exit: the client must not be used afterwards, it sends without hooks."""
+        self._response_hooks = ()
+        self._transform_request = None
 
     async def __aenter__(self) -> Self:
         return self

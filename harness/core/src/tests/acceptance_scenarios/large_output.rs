@@ -240,10 +240,9 @@ fn direct_large_output_is_written_before_the_effective_result_is_committed() {
             filesystem_succeeded(&write_action, resolved_path),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe(tool_result_committed(
-                    turn_id,
-                    &direct_action,
-                    effective_result.clone(),
+                .observe(with_duration(
+                    tool_result_committed(turn_id, &direct_action, effective_result.clone()),
+                    1,
                 ))
                 .observe(tool_execution_finished(turn_id, call_id, effective_result)),
         )
@@ -257,6 +256,87 @@ fn direct_large_output_is_written_before_the_effective_result_is_committed() {
             model_assistant_tool_calls(&calls),
             model_tool_text(call_id, "large_lookup", &receipt),
         ],
+    );
+}
+
+///
+/// *Prepare*: A direct provided tool returns JSON above the configured Core limit, and Core
+/// checkpoints while its private filesystem write is pending. The checkpoint is rewritten into
+/// the shape of an earlier release, which did not save how long the tool ran.
+/// *Do*: Restore that checkpoint and complete the write.
+/// *Assert*: Core restores it and commits the effective result without a duration.
+///
+#[test]
+fn earlier_checkpoint_of_a_pending_large_output_write_commits_without_a_duration() {
+    // Prepare
+    let turn_id = "turn-earlier-large-output";
+    let call_id = "direct-large";
+    let value = json!({"text": "x".repeat(200)});
+    let serialized = serde_json::to_string_pretty(&value).unwrap();
+    let relative_path = "tool-results/large_lookup-direct-large.json";
+    let resolved_path = "/home/user/tool-results/large_lookup-direct-large.json";
+    let type_definition = "export interface Output {\ntext: string\n}\n";
+    let receipt = saved_receipt(
+        resolved_path,
+        &serialized,
+        80,
+        20,
+        &cut_middle(&serialized, 20),
+        type_definition,
+    );
+    let effective_result = json!({
+        "type": "success",
+        "content": [{"type": "text", "text": receipt}],
+        "structured_content": null,
+    });
+    let mut runtime = SynchronousRuntime::new(large_output_config(ProvidedToolExposure::Direct));
+    let first_completion = runtime.start_turn(turn_id, "look up the large result");
+    let direct_action = runtime
+        .complete_with_tool_calls(
+            turn_id,
+            &first_completion,
+            &[tool_call(call_id, "large_lookup", json!({}))],
+            [provided_action(json!({}))],
+        )
+        .only_action();
+    let write_action = runtime
+        .apply(
+            structured_tool_success(&direct_action, value),
+            running(turn_id)
+                .dispatch(filesystem_write(relative_path))
+                .observe(serialized_observation(
+                    turn_id,
+                    call_id,
+                    "large_lookup",
+                    serialized.encode_utf16().count(),
+                )),
+        )
+        .only_action();
+    let mut checkpoint = runtime.checkpoint_value();
+    let source = &mut checkpoint["turn"]["phase"]["batch"]["executions"][0]["source"];
+    assert_eq!(source["duration_ms"], 1);
+    source
+        .as_object_mut()
+        .expect("the pending write names its source")
+        .remove("duration_ms");
+
+    // Do
+    runtime.restore_checkpoint_value(
+        checkpoint,
+        large_output_config(ProvidedToolExposure::Direct),
+    );
+
+    // Assert
+    runtime.apply(
+        filesystem_succeeded(&write_action, resolved_path),
+        running(turn_id)
+            .dispatch(llm_call(1))
+            .observe(tool_result_committed(
+                turn_id,
+                &direct_action,
+                effective_result.clone(),
+            ))
+            .observe(tool_execution_finished(turn_id, call_id, effective_result)),
     );
 }
 
@@ -305,7 +385,7 @@ fn failed_write_returns_the_complete_result_within_the_hard_inline_limit() {
             filesystem_failed(&write_action, "filesystem unavailable"),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_completed_tool_result(&direct_action, &direct_result),
+                .observe_completed_tool_result(&direct_action, &direct_result, 1),
         )
         .only_action();
     runtime.assert_last_model_message_update(
@@ -377,10 +457,9 @@ fn disabled_mode_truncates_only_results_above_the_hard_inline_limit() {
                     "large_lookup",
                     serialized.encode_utf16().count(),
                 ))
-                .observe(tool_result_committed(
-                    turn_id,
-                    &direct_action,
-                    effective_result.clone(),
+                .observe(with_duration(
+                    tool_result_committed(turn_id, &direct_action, effective_result.clone()),
+                    1,
                 ))
                 .observe(tool_execution_finished(turn_id, call_id, effective_result)),
         )
@@ -426,7 +505,7 @@ fn programmatic_subtool_results_bypass_offloading() {
             nested_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(&nested_action, &nested_result)
+                .observe_tool_result(&nested_action, &nested_result, 1)
                 .observe(serialized_observation(
                     turn_id,
                     "program-large",
@@ -516,10 +595,9 @@ fn programmatic_result_beyond_the_nested_result_limit_fails_before_the_post_tool
             ),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe(tool_result_committed(
-                    turn_id,
-                    &nested_action,
-                    rejected_result.clone(),
+                .observe(with_duration(
+                    tool_result_committed(turn_id, &nested_action, rejected_result.clone()),
+                    1,
                 ))
                 .observe(serialized_observation(
                     turn_id,
@@ -583,7 +661,7 @@ fn programmatic_results_beyond_what_one_program_can_replay_fail_on_arrival() {
         let expected = actions[index + 1..]
             .iter()
             .fold(running(turn_id), |expected, pending| expected.keep(pending))
-            .observe_tool_result(action, &result);
+            .observe_tool_result(action, &result, index as u64 + 1);
         runtime.apply(result, expected);
     }
     let message = format!(
@@ -599,9 +677,10 @@ fn programmatic_results_beyond_what_one_program_can_replay_fail_on_arrival() {
     // Do
     runtime.apply(
         large_result(&actions[2]),
-        running(turn_id)
-            .keep(&actions[3])
-            .observe(tool_result_committed(turn_id, &actions[2], rejected_result)),
+        running(turn_id).keep(&actions[3]).observe(with_duration(
+            tool_result_committed(turn_id, &actions[2], rejected_result),
+            3,
+        )),
     );
     let checkpoint_bytes = runtime.checkpoint_value().to_string().len();
     let small_result = text_tool_success(&actions[3], "small page");
@@ -619,7 +698,7 @@ fn programmatic_results_beyond_what_one_program_can_replay_fail_on_arrival() {
             small_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(&actions[3], &small_result)
+                .observe_tool_result(&actions[3], &small_result, 4)
                 .observe(serialized_observation(
                     turn_id,
                     call_id,
@@ -714,7 +793,7 @@ fn programmatic_results_awaiting_a_post_tool_hook_count_once() {
             .keep(&actions[1])
             .keep(&actions[2])
             .keep(&actions[3])
-            .observe_tool_result(&actions[0], &first),
+            .observe_tool_result(&actions[0], &first, 1),
     );
     let second = text_tool_success(&actions[1], &"x".repeat(15 * MIB / 2));
     let second_hook = runtime
@@ -746,7 +825,7 @@ fn programmatic_results_awaiting_a_post_tool_hook_count_once() {
         running(turn_id)
             .keep(&third_hook)
             .keep(&actions[3])
-            .observe_tool_result(&actions[1], &second),
+            .observe_tool_result(&actions[1], &second, 3),
     );
     runtime.apply(
         hook_completed(
@@ -754,13 +833,10 @@ fn programmatic_results_awaiting_a_post_tool_hook_count_once() {
             "post_tool_call",
             json!({"tool_result": rejected}),
         ),
-        running(turn_id)
-            .keep(&actions[3])
-            .observe(tool_result_committed(
-                turn_id,
-                &actions[2],
-                rejected.clone(),
-            )),
+        running(turn_id).keep(&actions[3]).observe(with_duration(
+            tool_result_committed(turn_id, &actions[2], rejected.clone()),
+            4,
+        )),
     );
     let fourth_hook = runtime
         .apply(
@@ -782,10 +858,9 @@ fn programmatic_results_awaiting_a_post_tool_hook_count_once() {
             pass_through(&fourth_hook, &grown),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe(tool_result_committed(
-                    turn_id,
-                    &actions[3],
-                    rejected.clone(),
+                .observe(with_duration(
+                    tool_result_committed(turn_id, &actions[3], rejected.clone()),
+                    7,
                 ))
                 .observe(serialized_observation(
                     turn_id,
@@ -846,7 +921,7 @@ fn programmatic_results_count_only_what_replay_keeps() {
         let expected = actions[index + 1..]
             .iter()
             .fold(running(turn_id), |expected, pending| expected.keep(pending))
-            .observe_tool_result(action, &result);
+            .observe_tool_result(action, &result, index as u64 + 1);
         runtime.apply(result, expected);
     }
     let structured = json!({"items": "y".repeat(3584 * 1024)});
@@ -870,7 +945,7 @@ fn programmatic_results_count_only_what_replay_keeps() {
             structured_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(&actions[2], &structured_result)
+                .observe_tool_result(&actions[2], &structured_result, 3)
                 .observe(serialized_observation(
                     turn_id,
                     call_id,
@@ -965,7 +1040,7 @@ fn sequential_programmatic_batches_report_memory_limit_and_continue() {
         let expected = first_actions[index + 1..]
             .iter()
             .fold(running(turn_id), |expected, pending| expected.keep(pending))
-            .observe_tool_result(action, &result);
+            .observe_tool_result(action, &result, index as u64 + 1);
         runtime.apply(result, expected);
     }
 
@@ -978,7 +1053,7 @@ fn sequential_programmatic_batches_report_memory_limit_and_continue() {
                 .iter()
                 .map(|query| provided_action(json!({"query": query})))
                 .fold(running(turn_id), ExpectedTransition::dispatch)
-                .observe_tool_result(last_first_action, &last_first_result),
+                .observe_tool_result(last_first_action, &last_first_result, 6),
         )
         .actions();
     assert_eq!(second_actions.len(), second_queries.len());
@@ -992,7 +1067,7 @@ fn sequential_programmatic_batches_report_memory_limit_and_continue() {
         let expected = second_actions[index + 1..]
             .iter()
             .fold(running(turn_id), |expected, pending| expected.keep(pending))
-            .observe_tool_result(action, &result);
+            .observe_tool_result(action, &result, index as u64 + 1);
         runtime.apply(result, expected);
     }
 
@@ -1006,7 +1081,7 @@ fn sequential_programmatic_batches_report_memory_limit_and_continue() {
             last_second_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(last_second_action, &last_second_result)
+                .observe_tool_result(last_second_action, &last_second_result, 36)
                 .observe(serialized_observation(
                     turn_id,
                     call_id,
@@ -1240,7 +1315,7 @@ fn assert_page_is_not_offloaded(
             read_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_completed_tool_result(&read_action, &read_result),
+                .observe_completed_tool_result(&read_action, &read_result, 1),
         )
         .only_action();
 
@@ -1318,7 +1393,7 @@ fn completion_after_large_screenshot(image_input: bool) -> Value {
                     "large_lookup",
                     serialized.encode_utf16().count(),
                 ))
-                .observe_completed_tool_result(&direct_action, &direct_result),
+                .observe_completed_tool_result(&direct_action, &direct_result, 1),
         )
         .only_action();
     next_completion["model_input"]["messages"]["messages"]
@@ -1436,10 +1511,9 @@ fn a_source_image_follows_the_notice_of_a_saved_large_output() {
             write_result,
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe(tool_result_committed(
-                    turn_id,
-                    &direct_action,
-                    effective_result.clone(),
+                .observe(with_duration(
+                    tool_result_committed(turn_id, &direct_action, effective_result.clone()),
+                    1,
                 ))
                 .observe(tool_execution_finished(
                     turn_id,

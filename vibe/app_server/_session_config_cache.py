@@ -11,11 +11,10 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Hashable
+from collections.abc import Awaitable, Callable, Hashable, Mapping
 from dataclasses import dataclass, replace
 import hashlib
 import json
-import os
 from pathlib import Path
 import time
 
@@ -36,6 +35,12 @@ from vibe.core.platform_auth import CachedPrincipal, PlatformCredentialFactory
 from vibe.core.platform_auth._mistral import default_platform_credentials
 from vibe.core.telemetry.send import mistral_credential_cache_key
 from vibe.utils.io import file_signature
+from vibe.utils.session_environment import (
+    current_session_environment,
+    fallback_cwd,
+    session_environ,
+    session_variables,
+)
 
 # A backstop for what the inputs cannot see change: the cached variants and
 # catalog expire after days, which no file signature shows.
@@ -52,6 +57,10 @@ class SessionConfigKey:
     overrides_json: str
     org_config: bool
     user_config_hash: str
+    # The client environment the config is built with (a shared server):
+    # clients with different ones keep their own entries instead of
+    # invalidating each other's. ``""``: the process's environment.
+    environment_hash: str = ""
 
     @classmethod
     def of(
@@ -72,7 +81,16 @@ class SessionConfigKey:
             overrides_json=json.dumps(overrides, sort_keys=True),
             org_config=org_config,
             user_config_hash=_user_config_hash(harness_files),
+            environment_hash=_environment_hash(),
         )
+
+
+def _environment_hash() -> str:
+    """A digest of the client environment in effect, ``""`` without one."""
+    if current_session_environment() is None:
+        return ""
+    items = sorted(session_environ().items())
+    return hashlib.sha256(json.dumps(items).encode()).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -642,7 +660,7 @@ def session_config_inputs(harness_files: HarnessFilesManager) -> Hashable:
         files.append(harness_files.user_config_file)
     project_trust: bool | None = None
     if harness_files.project_source_enabled:
-        candidates = project_config_candidates(harness_files.cwd or Path.cwd())
+        candidates = project_config_candidates(harness_files.cwd or fallback_cwd())
         files.extend(candidates)
         project_file = next((path for path in candidates if path.is_file()), None)
         if project_file is not None:
@@ -650,8 +668,17 @@ def session_config_inputs(harness_files: HarnessFilesManager) -> Hashable:
     return (
         tuple((str(path), file_signature(path)) for path in files),
         project_trust,
-        frozenset(os.environ.items()),
+        # What the ``VIBE_*`` settings layer reads: a client's variables, with
+        # the process-wide settings (TLS, log level) the process's.
+        frozenset(_settings_variables().items()),
     )
+
+
+def _settings_variables() -> Mapping[str, str]:
+    environment = current_session_environment()
+    if environment is None:
+        return session_variables()
+    return environment.settings_variables()
 
 
 def _credential(

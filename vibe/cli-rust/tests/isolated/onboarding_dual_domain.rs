@@ -83,6 +83,7 @@ async fn an_http_tenant_url_is_not_adopted_by_whoami() {
         browser_auth_base_url: None,
         browser_auth_api_base_url: None,
         browser_auth_allow_origin_rewrite: false,
+        allow_mistral_api_key_setup: None,
     };
     // The whoami route advertises http tenant URLs; sanitize rejects them,
     // so the entered provider and chat base come back unchanged.

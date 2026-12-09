@@ -11,12 +11,16 @@ use crate::server::Client;
 use crate::transcript::local;
 use anyhow::Result;
 
-pub(super) fn apply_command(app: &mut App, client: &Arc<Client>, command: CommandEvent) {
+pub(super) fn apply_command(app: &mut App, client: &Arc<Client>, command: CommandEvent) -> bool {
     if app.session.shell_operation_id.is_none() {
         app.view.command_loading = false;
     }
     let id = format!("rs-command-{}", app.view.transcript.revision());
     match command {
+        CommandEvent::LoggedOut(message) => {
+            app.exit_message = Some(message);
+            return true;
+        }
         CommandEvent::Plugins(event) => crate::plugins::apply_event(app, *event),
         CommandEvent::PluginMentions(loaded) => {
             crate::completion_manager::plugin_entries::apply(app, *loaded)
@@ -72,9 +76,13 @@ pub(super) fn apply_command(app: &mut App, client: &Arc<Client>, command: Comman
             let plan = reads
                 .as_ref()
                 .and_then(|reads| post_ready::plan_title(&reads.account));
+            let account = reads.as_ref().map(|reads| reads.account.clone());
             cache_reads(app, model, reads);
             crate::startup::banners::sync_plan_offer(app);
             app.view.banner.set_account(plan);
+            if let Some(account) = account {
+                crate::oidc_migration::maybe_open(app, &account);
+            }
         }
         CommandEvent::ArtifactsRead {
             session_id,
@@ -107,13 +115,21 @@ pub(super) fn apply_command(app: &mut App, client: &Arc<Client>, command: Comman
                 clear::start_seed_turn(app, client, state.session.id, seed);
             }
         }
-        CommandEvent::Compacted { state, status_id } => {
-            crate::commands::compact::apply_manual_compacted(app, *state, &status_id);
+        CommandEvent::Compacted {
+            session_id,
+            state,
+            status_id,
+        } => {
+            crate::commands::compact::apply_manual_compacted(
+                app,
+                client,
+                &session_id,
+                *state,
+                &status_id,
+            );
         }
         CommandEvent::CompactError { status_id, error } => {
-            // Failed compactions never see session/compacted either.
-            crate::commands::compact::settle_compact(app);
-            local::settle_compact_status(&mut app.view.transcript, &status_id, Some(&error));
+            crate::commands::compact::apply_compact_error(app, client, &status_id, &error);
         }
         CommandEvent::RetryStarted => {}
         CommandEvent::RetryFailed { error } => {
@@ -137,6 +153,13 @@ pub(super) fn apply_command(app: &mut App, client: &Arc<Client>, command: Comman
                 reads.as_ref().unwrap_or(&AccountReads::default()),
                 auth.as_ref(),
             );
+            let reads = reads.map(|mut reads| {
+                // Keep a previously cached auth read if this refresh failed.
+                if let Some(auth) = auth {
+                    reads.auth = Some(auth);
+                }
+                reads
+            });
             cache_reads(app, model, reads);
             local::add_command_result(&mut app.view.transcript, &id, &text);
         }
@@ -150,6 +173,7 @@ pub(super) fn apply_command(app: &mut App, client: &Arc<Client>, command: Comman
             }
         }
     }
+    false
 }
 
 /// Cache reads under the model they were asked for, which may no longer be the active one.
@@ -168,13 +192,13 @@ pub(super) fn step_scroll(app: &mut App, replaying: bool) {
     view.scroll = crate::utils::scroll::ease_scroll(view.scroll, view.scroll_target);
 }
 
+/// Draw, then the side writes that follow a frame; the frame goes out as one synchronized write.
 pub(super) fn draw_synchronized(terminal: &mut crate::terminal::Tui, app: &mut App) -> Result<()> {
-    use crossterm::SynchronizedUpdate;
-
-    std::io::stdout().sync_update(|_| crate::terminal::draw(terminal, app))??;
+    crate::terminal::draw(terminal, app)?;
     crate::pointer::sync(app);
     crate::terminal_notifier::flush(app);
     crate::program_resume::flush(app);
+    crate::terminal_cwd::flush(app);
     Ok(())
 }
 

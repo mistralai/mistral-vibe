@@ -19,6 +19,16 @@ fn titles_are_normalized_and_control_sequences_cannot_escape() {
 }
 
 #[test]
+fn only_regaining_terminal_focus_signals_a_change() {
+    let mut notifier = TerminalNotifier::default();
+    assert!(!notifier.set_focus(true));
+    assert!(notifier.set_focus(false));
+    assert!(!notifier.set_focus(false));
+    assert!(notifier.set_focus(true));
+    assert!(!notifier.set_focus(true));
+}
+
+#[test]
 fn focus_acknowledges_suffix_but_preserves_waiting() {
     let mut notifier = TerminalNotifier::default();
     notifier.configure(true, true);

@@ -245,6 +245,96 @@ async def test_starting_an_agent_with_one_bash_timeout_is_a_configuration_error(
 
 
 @pytest.mark.parametrize(
+    ("agent_file", "problem"),
+    [
+        pytest.param(
+            '[instructions]\ntext = "Be terse."\n',
+            "instructions must be a string, not a table.",
+            id="table instructions",
+        ),
+        pytest.param(
+            'instructions = ["Be terse."]\n',
+            "instructions must be a string, not an array.",
+            id="array instructions",
+        ),
+        pytest.param(
+            "instructions = 1\n",
+            "instructions must be a string, not a number.",
+            id="number instructions",
+        ),
+        pytest.param(
+            "[description]\ntext = 1\n",
+            "description must be a string, not a table.",
+            id="table description",
+        ),
+        pytest.param(
+            "display_name = true\n",
+            "display_name must be a string, not a boolean.",
+            id="boolean display name",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_starting_an_agent_with_a_text_setting_that_is_not_a_string_is_a_configuration_error(
+    config_dir: Path,
+    write_config: Callable[[str], None],
+    client: AppServerClient,
+    agent_file: str,
+    problem: str,
+) -> None:
+    # Prepare
+    write_config("")
+    agents = config_dir / "agents"
+    agents.mkdir()
+    (agents / "terse.toml").write_text(agent_file, encoding="utf-8")
+
+    # Do
+    with pytest.raises(AppServerResponseError) as exc_info:
+        await client.request(
+            "session/start", SessionStartParams(agent_config=AgentConfig(agent="terse"))
+        )
+
+    # Assert
+    error = exc_info.value.error
+    assert error.code is ProtocolErrorCode.INVALID_PARAMS
+    assert error.data == {"kind": "configuration"}
+    assert error.message == (
+        "Cannot load the Vibe config."
+        f" Agent 'terse' in {agents / 'terse.toml'}: {problem}"
+    )
+
+
+@pytest.mark.parametrize(
+    "agent_file",
+    [
+        pytest.param('description = "Helps."\ninstructions = {}\n', id="instructions"),
+        pytest.param("description = 1\n", id="description"),
+        pytest.param('description = "Helps."\ndisplay_name = 1\n', id="display name"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_subagent_with_a_text_setting_that_is_not_a_string_does_not_stop_a_session(
+    config_dir: Path,
+    write_config: Callable[[str], None],
+    client: AppServerClient,
+    agent_file: str,
+) -> None:
+    # Prepare
+    write_config("")
+    agents = config_dir / "agents"
+    agents.mkdir()
+    (agents / "helper.toml").write_text(
+        f'agent_type = "subagent"\n{agent_file}', encoding="utf-8"
+    )
+
+    # Do
+    started = await client.request("session/start", SessionStartParams())
+
+    # Assert
+    assert started["state"]["session"]["id"]
+
+
+@pytest.mark.parametrize(
     ("agent", "message"),
     [
         pytest.param("typo", "Agent 'typo' not found.", id="unknown"),

@@ -217,7 +217,7 @@ async fn the_overlay_persist_then_retry_reaches_ready() {
     )
     .await;
     assert!(
-        matches!(close, Some(Close::Completed { .. })),
+        matches!(close, Some(Close::Completed(..))),
         "the wizard's persist completes: {close:?}"
     );
 

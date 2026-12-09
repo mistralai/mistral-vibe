@@ -17,7 +17,7 @@ use crate::server::signal::ShutdownSignal;
 use crate::server::Client;
 use crate::setup::auth::rpc;
 use crate::startup::StartupRecorder;
-use crate::terminal::Tui;
+use crate::terminal::{TerminalGuard, Tui};
 
 use super::exit;
 use super::rounds::BOOT_CANCEL_GRACE;
@@ -28,6 +28,8 @@ use super::{run_setup_round, SetupVerdict};
 /// The round's booted child: every path that leaves the round hands the
 /// same initialized child to the session handshake.
 pub struct PreloopBoot {
+    pub terminal: Tui,
+    pub terminal_guard: TerminalGuard,
     pub client: Arc<Client>,
     pub child: crate::server::child::ChildHandle,
     pub notifications: mpsc::Receiver<crate::server::Notification>,
@@ -46,9 +48,8 @@ pub enum PreloopEnd {
     /// Boxed: the child parts dwarf the exit code (clippy's large-variant
     /// rule), matching the rounds driver's `Round`.
     Booted(Box<PreloopBoot>),
-    /// The wizard was cancelled (exit 0) or failed (exit 1): the child is
-    /// reaped and the messages printed inside; the entrypoint restores the
-    /// terminal like the `--setup` exit.
+    /// The wizard was cancelled (exit 0) or failed (exit 1): the terminal is
+    /// already restored and any exit message printed before the child reap.
     Exit(std::process::ExitCode),
 }
 
@@ -79,8 +80,10 @@ struct ChildParts {
 /// while the joined boot overlaps behind the welcome screen (the spawn
 /// mark records into `timings`, whose borrow cannot cross a task
 /// boundary). The seed rides the same pending-boot flow `--setup` uses.
+#[allow(clippy::too_many_arguments)]
 pub async fn round(
-    terminal: &mut Tui,
+    mut terminal: Tui,
+    terminal_guard: TerminalGuard,
     app: &mut App,
     input: &mut mpsc::Receiver<crossterm::event::Event>,
     shutdown: &mut ShutdownSignal,
@@ -122,37 +125,84 @@ pub async fn round(
         }
     };
     tokio::pin!(boot);
-    let mut wizard = OnboardingState::default();
-    let round = run_setup_round(
-        terminal,
-        app,
-        input,
-        shutdown,
-        &mut wizard,
-        super::wizard::boot::Boot::Pending(seed_rx),
-    );
-    tokio::pin!(round);
-    enum Step {
+    enum Outcome {
         Closed(SetupVerdict),
-        Answered(BootAnswer),
+        Spawn(anyhow::Error),
+        Handshake {
+            client: Arc<Client>,
+            version: Option<String>,
+        },
+        Missing {
+            client: Arc<Client>,
+            version: Option<String>,
+            verdict: SetupVerdict,
+        },
     }
-    let step = tokio::select! {
-        biased;
-        // Cancel wins the race with the boot's answer: the user who quit
-        // during the welcome window exits, never lands in the chat.
-        first = &mut round => Step::Closed(first?),
-        answer = &mut boot => Step::Answered(answer),
+    // Scope `round` so its `&mut terminal` borrow ends before teardown can
+    // restore the terminal immediately, ahead of any boot grace wait or reap.
+    let outcome = {
+        let mut wizard = OnboardingState::default();
+        let round = run_setup_round(
+            &mut terminal,
+            app,
+            input,
+            shutdown,
+            &mut wizard,
+            super::wizard::boot::Boot::Pending(seed_rx),
+        );
+        tokio::pin!(round);
+        enum Step {
+            Closed(Result<SetupVerdict>),
+            Answered(BootAnswer),
+        }
+        let step = tokio::select! {
+            biased;
+            // Cancel wins the race with the boot's answer: the user who quit
+            // during the welcome window exits, never lands in the chat.
+            first = &mut round => Step::Closed(first),
+            answer = &mut boot => Step::Answered(answer),
+        };
+        match step {
+            Step::Closed(verdict) => verdict.map(Outcome::Closed),
+            Step::Answered(BootAnswer::Spawn(error)) => Ok(Outcome::Spawn(error)),
+            Step::Answered(BootAnswer::Handshake { client, version }) => {
+                Ok(Outcome::Handshake { client, version })
+            }
+            Step::Answered(BootAnswer::Missing {
+                client,
+                status,
+                version,
+            }) => {
+                let _ = seed_tx.send(SetupBoot::Ready {
+                    client: client.clone(),
+                    status,
+                });
+                round.await.map(|verdict| Outcome::Missing {
+                    client,
+                    version,
+                    verdict,
+                })
+            }
+        }
     };
-    match step {
-        Step::Closed(verdict) => {
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            exit::restore_and_print(terminal, terminal_guard, None);
+            return Err(error);
+        }
+    };
+    match outcome {
+        Outcome::Closed(verdict) => {
             // The welcome gate holds every choice until the seed lands, so
             // only Cancel can close before the boot answered; a Continue
             // here means the boot answer never armed its seed, so the run
             // fails rather than pretending the wizard completed.
-            let code = match verdict {
-                SetupVerdict::Exit(code) => code,
-                SetupVerdict::Continue { .. } => std::process::ExitCode::from(1),
+            let (code, message) = match verdict {
+                SetupVerdict::Exit { code, message } => (code, message),
+                SetupVerdict::Continue { .. } => (std::process::ExitCode::from(1), None),
             };
+            exit::restore_and_print(terminal, terminal_guard, message.as_deref());
             match timeout(BOOT_CANCEL_GRACE, &mut boot).await {
                 Ok(BootAnswer::Missing { client, .. } | BootAnswer::Handshake { client, .. }) => {
                     let parts = parts_rx
@@ -170,41 +220,53 @@ pub async fn round(
             }
             Ok(PreloopEnd::Exit(code))
         }
-        Step::Answered(BootAnswer::Spawn(error)) => Err(error),
-        Step::Answered(BootAnswer::Handshake { client, version }) => {
+        Outcome::Spawn(error) => {
+            exit::restore_and_print(terminal, terminal_guard, None);
+            Err(error)
+        }
+        Outcome::Handshake { client, version } => {
             // Only the welcome screen was ever up and the gate held every
             // choice, so dropping the wizard loses nothing.
             let parts = parts_rx
                 .await
                 .expect("the boot sends the child parts first");
-            Ok(booted(client, version, None, parts))
+            Ok(booted(
+                terminal,
+                terminal_guard,
+                client,
+                version,
+                None,
+                parts,
+            ))
         }
-        Step::Answered(BootAnswer::Missing {
+        Outcome::Missing {
             client,
-            status,
             version,
-        }) => {
-            let _ = seed_tx.send(SetupBoot::Ready {
-                client: client.clone(),
-                status,
-            });
-            match round.await? {
-                SetupVerdict::Continue { warnings } => {
-                    let warning = exit::warnings_message(&warnings);
-                    let parts = parts_rx
-                        .await
-                        .expect("the boot sends the child parts first");
-                    Ok(booted(client, version, warning, parts))
-                }
-                SetupVerdict::Exit(code) => {
-                    let parts = parts_rx
-                        .await
-                        .expect("the boot sends the child parts first");
-                    super::reap_round_child(&client, parts.child).await;
-                    Ok(PreloopEnd::Exit(code))
-                }
+            verdict,
+        } => match verdict {
+            SetupVerdict::Continue { outcome } => {
+                let warning = exit::warnings_message(&outcome.warnings);
+                let parts = parts_rx
+                    .await
+                    .expect("the boot sends the child parts first");
+                Ok(booted(
+                    terminal,
+                    terminal_guard,
+                    client,
+                    version,
+                    warning,
+                    parts,
+                ))
             }
-        }
+            SetupVerdict::Exit { code, message } => {
+                exit::restore_and_print(terminal, terminal_guard, message.as_deref());
+                let parts = parts_rx
+                    .await
+                    .expect("the boot sends the child parts first");
+                super::reap_round_child(&client, parts.child).await;
+                Ok(PreloopEnd::Exit(code))
+            }
+        },
     }
 }
 
@@ -213,12 +275,16 @@ pub async fn round(
 /// server's own `os.environ` mutation is what makes a persisted key
 /// visible to the session.
 fn booted(
+    terminal: Tui,
+    terminal_guard: TerminalGuard,
     client: Arc<Client>,
     version: Option<String>,
     warning: Option<String>,
     parts: ChildParts,
 ) -> PreloopEnd {
     PreloopEnd::Booted(Box::new(PreloopBoot {
+        terminal,
+        terminal_guard,
         client,
         child: parts.child,
         notifications: parts.notifications,

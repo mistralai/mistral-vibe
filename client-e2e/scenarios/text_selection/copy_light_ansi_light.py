@@ -1,4 +1,4 @@
-"""On ansi-light, a bright cyan band crosses the copied selection: named terminal colors cannot blend into a smooth light."""
+"""Without a palette reply, ansi-light falls back to a bright cyan band across the copied selection."""
 
 from __future__ import annotations
 

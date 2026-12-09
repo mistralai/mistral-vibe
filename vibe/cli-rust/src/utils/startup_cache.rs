@@ -10,6 +10,8 @@ use serde_json::Value;
 use super::now_unix;
 use crate::server::{AgentSafety, AgentSummary, ApprovalPolicySummary, RuntimeSnapshot};
 use crate::skill::Skill;
+use crate::terminal_detect::EnvSource;
+use crate::utils::env::read_bool;
 use crate::utils::paths;
 
 const SCHEMA_VERSION: u32 = 10;
@@ -124,6 +126,10 @@ pub struct StartupConfig {
     /// entries from before this field default to the bundled roots.
     #[serde(default = "default_enable_system_trust_store")]
     pub enable_system_trust_store: bool,
+    /// The config's `experimental_shared_app_server`, which the next launch
+    /// reads before any app server runs. Additive: older entries are off.
+    #[serde(flatten)]
+    pub shared_app_server: SharedAppServerFlag,
     /// Unix seconds when the cache was written; drives the TTL check.
     pub cached_at: i64,
 }
@@ -154,6 +160,7 @@ impl Default for StartupConfig {
             narrator_enabled: false,
             enable_update_checks: true,
             enable_system_trust_store: false,
+            shared_app_server: SharedAppServerFlag::default(),
             cached_at: 0,
         }
     }
@@ -215,6 +222,12 @@ impl StartupConfig {
         release_prefix(&self.server_version) == release_prefix(client_version)
             && now.saturating_sub(self.cached_at) <= MAX_AGE_SECONDS
             && self.cached_at.saturating_sub(now) <= MAX_AGE_SECONDS
+    }
+
+    /// The thinking level `active_model` carries after its display name, if any.
+    pub fn active_thinking(&self) -> Option<&str> {
+        let model = self.active_model.strip_suffix(']')?;
+        model.rsplit_once('[').map(|(_, level)| level)
     }
 
     /// True iff every field except `cached_at` matches, so a fresh stamp does
@@ -285,8 +298,69 @@ impl StartupConfig {
             narrator_enabled: config.narrator_enabled,
             enable_update_checks: config.enable_update_checks,
             enable_system_trust_store: config.enable_system_trust_store,
+            shared_app_server: SharedAppServerFlag {
+                on: config.experimental_shared_app_server,
+                enforced: config.experimental_shared_app_server_enforced,
+            },
         })
     }
+}
+
+/// Turns the shared app server on (`1`) or off (`0`) for one launch, over
+/// the user's config but never over the organization's.
+pub const SHARED_APP_SERVER_ENV: &str = "VIBE_EXPERIMENTAL_SHARED_APP_SERVER";
+
+/// The cached `experimental_shared_app_server`, and whether the
+/// organization's config set it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SharedAppServerFlag {
+    #[serde(default, rename = "sharedAppServer")]
+    pub on: bool,
+    #[serde(default, rename = "sharedAppServerEnforced")]
+    pub enforced: bool,
+}
+
+impl SharedAppServerFlag {
+    /// The flag from the startup cache, whatever release wrote it and however
+    /// old it is: the setting does not depend on the version, so an opted-in
+    /// user keeps it across upgrades. Only the cache's schema must match.
+    pub fn load() -> Option<Self> {
+        cache_file().as_deref().and_then(Self::load_from)
+    }
+
+    pub fn load_from(path: &Path) -> Option<Self> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Entry {
+            schema_version: u32,
+            #[serde(flatten)]
+            flag: SharedAppServerFlag,
+        }
+        let body = fs::read(path).ok()?;
+        if body.len() > MAX_FILE_BYTES {
+            return None;
+        }
+        let entry: Entry = serde_json::from_slice(&body).ok()?;
+        (entry.schema_version == SCHEMA_VERSION).then_some(entry.flag)
+    }
+}
+
+/// Whether this launch asks for the shared app server. The organization's
+/// cached value wins; otherwise [`SHARED_APP_SERVER_ENV`], when it reads as
+/// a boolean; otherwise the user's cached value; otherwise off. The cache
+/// lags a config change by one launch.
+pub fn shared_app_server_requested(
+    env: &dyn EnvSource,
+    cached: Option<SharedAppServerFlag>,
+) -> bool {
+    let cached = cached.unwrap_or_default();
+    if cached.enforced {
+        return cached.on;
+    }
+    env.get(SHARED_APP_SERVER_ENV)
+        .as_deref()
+        .and_then(read_bool)
+        .unwrap_or(cached.on)
 }
 
 fn cache_file() -> Option<PathBuf> {

@@ -47,7 +47,7 @@ fn start(app: &mut App, client: &Arc<Client>, command: String) {
     else {
         return;
     };
-    app.begin_command_loading();
+    app.begin_command_loading(crate::ui::loading::COMMAND_LOADING_STATUS);
     app.terminal_notifier.clear_outcome();
     let operation_id = new_message_id();
     app.session.shell_operation_id = Some(operation_id.clone());

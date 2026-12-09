@@ -7,6 +7,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::Frame;
 
+use super::interrupt_keys::stop_narrator;
 use super::theme;
 use crate::app::App;
 use crate::turn_summary::NarratorState;
@@ -18,7 +19,6 @@ pub const BAR_FRAMES: [&str; 6] = ["▂▅▇", "▃▆▅", "▅▃▇", "▇�
 /// Delay between narrator animation frames.
 pub const ANIMATION_INTERVAL: Duration = Duration::from_millis(150);
 
-const KEY: &str = crate::hints::key::ESC_CTRL_C;
 const STOP: &str = " to stop";
 
 /// The animated marker and its label; all frames of a state share one width.
@@ -41,7 +41,8 @@ fn marker(app: &App) -> Option<(String, &'static str)> {
 /// reserve it.
 pub fn width(app: &App) -> u16 {
     marker(app).map_or(0, |(glyph, label)| {
-        (glyph.chars().count() + label.len() + KEY.len() + STOP.len()) as u16
+        let stop = stop_narrator(app).map_or(0, |keys| keys.len() + STOP.len());
+        (glyph.chars().count() + label.len() + stop) as u16
     })
 }
 
@@ -58,10 +59,10 @@ pub fn draw(app: &App, f: &mut Frame, area: Rect) {
         height: 1,
         ..area
     };
-    let key = Style::default()
+    let key_style = Style::default()
         .fg(theme::primary())
         .add_modifier(Modifier::BOLD);
-    let spans = vec![
+    let mut spans = vec![
         Span::styled(
             glyph,
             Style::default()
@@ -69,8 +70,13 @@ pub fn draw(app: &App, f: &mut Frame, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(label),
-        Span::styled(KEY, key),
-        Span::styled(STOP, Style::default().add_modifier(Modifier::DIM)),
     ];
+    if let Some(keys) = stop_narrator(app) {
+        spans.push(Span::styled(keys, key_style));
+        spans.push(Span::styled(
+            STOP,
+            Style::default().add_modifier(Modifier::DIM),
+        ));
+    }
     f.render_widget(Line::from(spans), content);
 }

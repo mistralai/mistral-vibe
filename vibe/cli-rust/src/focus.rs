@@ -22,6 +22,7 @@ pub enum Focus {
     ContextApp,
     McpOAuth,
     ConnectorAuth,
+    OidcMigration,
     Rewind,
     ProviderKey,
     ThemePicker,
@@ -47,12 +48,14 @@ impl Focus {
 impl App {
     /// The first open surface, checked from highest to lowest precedence.
     pub fn focus(&self) -> Focus {
+        // Entered from an approval or question, the rail ranks above the box, which comes back once it is left.
+        let answer_first = !self.rail.above_answer;
         [
             (self.trust.open, Focus::Trust),
             (self.config_screen.open, Focus::Config),
             (self.release_notes.open, Focus::ReleaseNotes),
-            (self.approval.open, Focus::Approval),
-            (self.question_app.open, Focus::Question),
+            (answer_first && self.approval.open, Focus::Approval),
+            (answer_first && self.question_app.open, Focus::Question),
             (self.voice_app.open, Focus::VoiceApp),
             (self.branch_app.open, Focus::BranchApp),
             (self.proxy_setup.open, Focus::ProxySetup),
@@ -66,6 +69,7 @@ impl App {
             (self.context_app.open, Focus::ContextApp),
             (self.mcp_oauth.open, Focus::McpOAuth),
             (self.connector_auth.open, Focus::ConnectorAuth),
+            (self.oidc_migration.open, Focus::OidcMigration),
             (self.rewind.open, Focus::Rewind),
             (self.provider_key.open, Focus::ProviderKey),
             (self.theme_picker.open, Focus::ThemePicker),
@@ -79,6 +83,8 @@ impl App {
             (crate::rail::window(self).is_some(), Focus::RailWindow),
             (self.subagents.list.focused, Focus::SubagentList),
             (self.rail.focused, Focus::Rail),
+            (self.approval.open, Focus::Approval),
+            (self.question_app.open, Focus::Question),
         ]
         .into_iter()
         .find_map(|(open, focus)| open.then_some(focus))
@@ -110,7 +116,14 @@ pub fn tab_navigates(app: &App) -> bool {
             let browser = &app.skills_browser;
             browser.confirm.is_some() || (browser.registry && browser.page.is_none())
         }
-        Focus::Config => app.config_screen.edit.is_some() && !app.config_screen.targets.is_empty(),
+        // A locked field's read-only view has no save target to move through.
+        Focus::Config => {
+            app.config_screen
+                .edit
+                .as_ref()
+                .is_some_and(|edit| edit.field.writable)
+                && !app.config_screen.targets.is_empty()
+        }
         _ => false,
     }
 }

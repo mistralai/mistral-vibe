@@ -69,7 +69,7 @@ async def test_refuses_non_cli_clients(monkeypatch, tokens, process_services) ->
 
 @pytest.mark.asyncio
 async def test_refuses_api_key_mode(monkeypatch, process_services) -> None:
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.setenv("MISTRAL_API_KEY", "api-key")
     client, client_transport, server_transport = await setup_client(
         entrypoint="cli", process_services=process_services
@@ -86,11 +86,8 @@ async def test_refuses_api_key_mode(monkeypatch, process_services) -> None:
 async def test_signed_out_reports_reauthentication_without_a_fallback(
     monkeypatch, tokens, process_services
 ) -> None:
-    from vibe.core.config import (
-        EnvValueOrigin,
-        forget_env_value_origin,
-        record_env_value_origin,
-    )
+    from tests.conftest import forget_env_value_origin
+    from vibe.core.config import EnvValueOrigin, record_env_value_origin
     from vibe.setup.auth._auth_mechanism import (
         AuthMechanism,
         write_persisted_auth_mechanism,

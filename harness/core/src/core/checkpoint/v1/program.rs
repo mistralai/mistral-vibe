@@ -41,7 +41,7 @@ pub(super) struct CheckpointProgramExecution {
     paused_since_unix_ms: Option<u64>,
 }
 
-pub(super) fn is_zero(value: &u64) -> bool {
+fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
@@ -250,9 +250,9 @@ enum CheckpointProgramExternalExecution {
         hook_binding_ids: Vec<String>,
         call: CheckpointExternalTool,
         result: CheckpointToolResult,
-        /// Earlier V1 checkpoints do not record it.
-        #[serde(default, skip_serializing_if = "is_zero")]
-        duration_ms: u64,
+        /// Earlier V1 checkpoints do not record it, nor one that was 0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
     },
     Resolved {
         value: Value,

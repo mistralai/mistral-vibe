@@ -15,6 +15,9 @@ use crate::program_status::detection::Detection;
 use crate::terminal_input_filter::TerminalInputFilter;
 use crate::terminal_read;
 
+mod palette;
+pub(crate) use palette::refresh_palette;
+
 const CHANNEL_CAP: usize = 256;
 /// Bounds how late the reader notices a pause, a closed channel, or an expired report.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -132,7 +135,7 @@ fn read_terminal(
             // Leave the event queued for whoever reads the terminal after the TUI.
             Ok(true) if tx.is_closed() => return,
             Ok(true) => match terminal_read::read() {
-                Ok(event) => filter.push(event),
+                Ok(event) => filter.push_with_palette(event, palette::record),
                 Err(error) => {
                     tracing::warn!(%error, "terminal event read failed");
                     return;

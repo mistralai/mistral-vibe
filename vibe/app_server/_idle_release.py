@@ -41,14 +41,16 @@ IDLE_SESSION_RELEASE_GRACE_S = 900.0
 ARCHIVED_SESSION_RELEASE_GRACE_S = 5.0
 BUSY_RECHECK_S = 30.0
 
-REQUESTS_A_VIEW_SENDS = frozenset({
+PROCESS_SUBSCRIBE_REQUESTS = frozenset({"config/subscribe", "session/stored/subscribe"})
+
+REQUESTS_A_VIEW_SENDS = PROCESS_SUBSCRIBE_REQUESTS | frozenset({
     "agents/list",
     "artifacts/list",
     "artifacts/markViewed",
     "artifacts/subscribe",
     "artifacts/sync",
     "config/read",
-    "config/subscribe",
+    "events/read",
     "goal/get",
     "loops/list",
     "plugin/reload",
@@ -173,7 +175,11 @@ class IdleSessionRelease:
             self._view_only = False
             self._rearm()
             return
-        if self._idle_enabled and method != "session/view":
+        if (
+            self._idle_enabled
+            and method != "session/view"
+            and method not in PROCESS_SUBSCRIBE_REQUESTS
+        ):
             self._rearm()
 
     def activity(self) -> None:

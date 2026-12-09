@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -19,15 +20,20 @@ from mistralai_vibe_local_harness.protocol import (
 )
 from mistralai_vibe_local_harness.vibe import _local_actions
 from tests.app_server._session_api_harness import api_host, model_answer
-from tests.stubs.subagent_programs import spawn_only
+from tests.stubs.subagent_programs import spawn_and_wait, spawn_only
 from vibe.app_server._event_id_ceilings import CEILING_FILENAME
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._unified_harness_backend_adapter import (
     UnifiedHarnessBackendAdapter,
     UnifiedHarnessBackendHostAdapter,
+    _stored_child_summaries,
 )
 from vibe.app_server.events import HistoryEntryUpdated, TurnCompleted
-from vibe.app_server.models import PublicChildSession, TextContentBlock
+from vibe.app_server.models import (
+    IdleSessionStatus,
+    PublicChildSession,
+    TextContentBlock,
+)
 from vibe.app_server.protocol import (
     PageRequest,
     SessionOptions,
@@ -499,3 +505,252 @@ async def test_a_resumed_root_lists_its_idle_subagents_without_reading_them(
     ] == [(stored.child_id, SUBAGENT, AGENT_TYPE, "idle")]
     assert stored.child_id in loaded
     assert child.state.session.id == stored.child_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finished", [True, False], ids=["finished", "left-running"])
+async def test_a_stored_root_read_without_resuming_it_lists_its_subagent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    finished: bool,
+) -> None:
+    """*Prepare*: A stored root whose subagent "researcher" of type "reviewer"
+        finished its Turn, or was waiting on its model when the first Host
+        shut down.
+    *Do*: Read the root on a new Host, without resuming it.
+    *Assert*: The read lists the subagent with its name, type, agent path and
+        status, as an open root does, so a client keeps it after the session
+        is closed. Nothing runs in a closed root, so none reads as running.
+    """
+    # Prepare
+    stored = await _store_root_with_subagent(
+        tmp_path, monkeypatch, process_services, _IdleChildModel() if finished else None
+    )
+    host = await _host(tmp_path, process_services)
+
+    # Do
+    try:
+        read = await host.read(
+            SessionReadParams(session_id=stored.root_id, history=PageRequest(limit=100))
+        )
+    finally:
+        await host.shutdown()
+
+    # Assert
+    assert [
+        (child.id, child.name, child.agent_type, child.agent_path, child.status.type)
+        for child in read.state.child_sessions
+    ] == [(stored.child_id, SUBAGENT, AGENT_TYPE, f"/root/{SUBAGENT}", "idle")]
+
+
+def test_a_retired_subagent_of_a_stored_root_lists_as_archived_and_a_lost_one_not_at_all() -> (
+    None
+):
+    # Prepare
+    def record(child_id: str, state: Any) -> Any:
+        return SimpleNamespace(
+            child_session_id=child_id,
+            agent_name=f"agent-{child_id}",
+            agent_type=None,
+            state=state,
+        )
+
+    def saved(child_id: str, created_at: int) -> Any:
+        return SimpleNamespace(
+            id=child_id,
+            status=IdleSessionStatus(),
+            token_usage=None,
+            context_usage=None,
+            created_at=created_at,
+            updated_at=created_at,
+        )
+
+    records = [
+        record("live", SimpleNamespace(type="idle")),
+        record("retired", SimpleNamespace(type="tombstone")),
+        record("lost", SimpleNamespace(type="idle")),
+    ]
+
+    # Do
+    children = _stored_child_summaries(records, [saved("retired", 1), saved("live", 2)])
+
+    # Assert
+    assert [(child.id, child.status.type, child.agent_type) for child in children] == [
+        ("retired", "archived", "subagent"),
+        ("live", "idle", "subagent"),
+    ]
+
+
+def test_a_subagent_whose_turn_failed_stays_listed_as_it_is_open_or_stored() -> None:
+    """*Prepare*: A root whose subagent's last Turn failed, one the subagent
+        cannot recover from, and its saved Session, still there.
+    *Do*: List its subagents as an open root and as a stored root.
+    *Assert*: Neither says archived: only a retired subagent does.
+    """
+    # Prepare
+    failed: Any = SimpleNamespace(
+        child_session_id="failed",
+        agent_name="agent-failed",
+        agent_type=None,
+        state=SimpleNamespace(type="turn_failed", reusable=False),
+    )
+    saved: Any = SimpleNamespace(
+        id="failed",
+        status=IdleSessionStatus(),
+        token_usage=None,
+        context_usage=None,
+        created_at=1,
+        updated_at=1,
+    )
+    open_root = cast(
+        Any,
+        SimpleNamespace(
+            _host=SimpleNamespace(child_session_records=lambda _root_id: [failed]),
+            _child_states={"failed": object()},
+            _child_listings={},
+            session_id="root",
+        ),
+    )
+
+    # Do
+    open_gone = UnifiedHarnessBackendAdapter._gone_child_ids(open_root)
+    stored = _stored_child_summaries([failed], [saved])
+
+    # Assert
+    assert open_gone == frozenset()
+    assert [(child.id, child.status.type) for child in stored] == [("failed", "idle")]
+
+
+@pytest.mark.asyncio
+async def test_a_stored_root_whose_subagent_records_cannot_be_read_still_reads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """*Prepare*: A stored root with a subagent, whose subagent records this
+        build cannot read (as when a newer build wrote a field it does not
+        know).
+    *Do*: Read the root on a new Host, without resuming it.
+    *Assert*: The read succeeds, lists no subagent, and says why in the log.
+    """
+    # Prepare
+    from mistralai_vibe_local_harness.vibe._subagents import SubagentRuntimeState
+
+    stored = await _store_root_with_subagent(
+        tmp_path, monkeypatch, process_services, _IdleChildModel()
+    )
+
+    def unreadable(*_args: Any, **_kwargs: Any) -> Any:
+        raise ValueError("a field this build does not know")
+
+    monkeypatch.setattr(SubagentRuntimeState, "model_validate", unreadable)
+    host = await _host(tmp_path, process_services)
+
+    # Do
+    try:
+        with caplog.at_level("WARNING"):
+            read = await host.read(
+                SessionReadParams(
+                    session_id=stored.root_id, history=PageRequest(limit=100)
+                )
+            )
+    finally:
+        await host.shutdown()
+
+    # Assert
+    assert read.state.session.id == stored.root_id
+    assert read.state.child_sessions == []
+    assert "Subagent records left out of a stored read" in caplog.text
+
+
+class _EvictingModel:
+    """Turn 1 spawns "first" and waits for it; turn 2 spawns "second", which
+    evicts "first" once the root may keep one subagent. Subagents answer at once.
+    """
+
+    def __init__(self) -> None:
+        self.root_completions = 0
+
+    async def __call__(
+        self, action: Any, _messages: Any, _tools: Any, _config: Any, **_kwargs: Any
+    ) -> RustCompletionSucceededEvent:
+        if action.turn_id is not None and action.turn_id.startswith("child-"):
+            return model_answer(action, [RustTextContentBlock(text="child done")])
+        self.root_completions += 1
+        program = {1: spawn_and_wait("first", "Look"), 3: spawn_only("second", "Look")}
+        if self.root_completions in program:
+            call = RustCompletionResultToolCallPart(
+                id=f"program-{self.root_completions}",
+                name="run_typescript",
+                arguments_json=json.dumps({"code": program[self.root_completions]}),
+            )
+            return model_answer(action, [call], finish_reason="tool_call")
+        return model_answer(action, [RustTextContentBlock(text="done")])
+
+
+@pytest.mark.asyncio
+async def test_a_stored_root_lists_a_subagent_its_spawn_retired_as_archived(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """*Prepare*: A root that may keep one subagent: it spawned "first", then
+        "second", which retired "first" (its store stays on disk).
+    *Do*: Read the root on a new Host, without resuming it.
+    *Assert*: The read lists "first" as archived, which clients skip, and
+        "second" as the live one.
+    """
+    # Prepare
+    from mistralai_vibe_local_harness.vibe._subagents import _configuration
+    from mistralai_vibe_local_harness.vibe._subagents._models import SubagentLimits
+
+    monkeypatch.setattr(
+        _configuration,
+        "_adapter_limits",
+        lambda _adapter: SubagentLimits(max_children=1),
+    )
+    monkeypatch.setattr(_local_actions, "execute_completion", _EvictingModel())
+    host = await _host(tmp_path, process_services)
+    try:
+        started = await host.start(SessionStartParams(agent_config=_options(tmp_path)))
+        adapter = cast(UnifiedHarnessBackendAdapter, started.backend)
+        root_id = adapter.session_id
+        for text in ("Delegate", "Delegate again"):
+            subscription = await adapter.subscribe(
+                SessionReadParams(session_id=root_id, history=PageRequest(limit=100))
+            )
+            await adapter.start_turn(
+                TurnStartParams(
+                    session_id=root_id, message=[TextContentBlock(text=text)]
+                )
+            )
+            events = cast(AsyncIterator[Any], subscription.events)
+            async with asyncio.timeout(15):
+                async for backend_event in events:
+                    if not backend_event.child_session and isinstance(
+                        backend_event.event, TurnCompleted
+                    ):
+                        break
+            await cast(Any, events).aclose()
+        children = {
+            record.agent_name: record.child_session_id
+            for record in host._host.child_session_records(root_id)
+        }
+    finally:
+        await host.shutdown()
+    reader = await _host(tmp_path, process_services)
+
+    # Do
+    try:
+        read = await reader.read(
+            SessionReadParams(session_id=root_id, history=PageRequest(limit=100))
+        )
+    finally:
+        await reader.shutdown()
+
+    # Assert
+    assert set(children) == {"first", "second"}
+    assert {child.id: child.status.type for child in read.state.child_sessions} == {
+        children["first"]: "archived",
+        children["second"]: "idle",
+    }

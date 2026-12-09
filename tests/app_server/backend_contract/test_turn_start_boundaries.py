@@ -227,13 +227,18 @@ async def test_a_queued_prompt_waits_for_a_fork(
     # Prepare
     _forbid_private_runtime_boundaries(monkeypatch)
     running, finish = asyncio.Event(), asyncio.Event()
+    # Never held back: the event only tells the test the queued Turn started.
+    queued, unblocked = asyncio.Event(), asyncio.Event()
+    unblocked.set()
     backend_contract_mistral_api.mock(
         side_effect=[
             backend_contract_mistral_response("First answer"),
             backend_contract_gated_mistral_response(
                 "Running answer", started=running, release=finish
             ),
-            backend_contract_mistral_response("Queued answer"),
+            backend_contract_gated_mistral_response(
+                "Queued answer", started=queued, release=unblocked
+            ),
         ]
     )
     session = backend_contract_persistent_session
@@ -258,8 +263,14 @@ async def test_a_queued_prompt_waits_for_a_fork(
         started_during_fork = backend_contract_mistral_api.call_count > 2
         release.set()
         await asyncio.wait_for(fork, timeout=10)
-        # The client's act returns once the queue it waits behind is done.
+        # The client's act returns when its own Turn ends. The runtime starts
+        # the queued Turn from a task it schedules when that Turn ends; the task
+        # waits for the fork to release the Session, so wait for its model call.
         await asyncio.wait_for(turn, timeout=10)
+        try:
+            await asyncio.wait_for(queued.wait(), timeout=10)
+        except TimeoutError:
+            pytest.fail("The queued prompt did not start within 10s of the fork ending")
     finally:
         finish.set()
         release.set()

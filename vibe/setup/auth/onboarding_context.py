@@ -5,8 +5,6 @@ import os
 from typing import NamedTuple
 from urllib.parse import urlsplit
 
-from pydantic import HttpUrl, TypeAdapter, ValidationError
-
 from vibe.core.config import (
     DEFAULT_CONSOLE_BASE_URL,
     DEFAULT_MISTRAL_BROWSER_AUTH_API_BASE_URL,
@@ -16,41 +14,21 @@ from vibe.core.config import (
     ProviderConfig,
     VibeConfigSchema,
 )
-from vibe.core.config._self_hosted import is_mistral_host
+from vibe.core.config._self_hosted import (
+    is_valid_custom_domain,
+    normalize_origin,
+    self_hosted_console,
+)
 from vibe.observability.logging import logger
 from vibe.setup.auth.browser_sign_in_gateway import normalize_url_origin
-
-
-def _normalize_origin(value: str) -> str:
-    origin = value.strip()
-    if "://" not in origin:
-        origin = f"https://{origin}"
-    return origin.rstrip("/")
-
-
-_HTTP_URL_ADAPTER = TypeAdapter(HttpUrl)
-
-
-def is_valid_custom_domain(value: str) -> bool:
-    # http:// is accepted on purpose so users can target local auth gateways
-    # (e.g. http://localhost:8080); _normalize_origin only upgrades scheme-less
-    # inputs to https://, an explicit scheme is always respected.
-    origin = value.strip()
-    if "://" not in origin and ":/" in origin:
-        return False
-    try:
-        _HTTP_URL_ADAPTER.validate_python(_normalize_origin(origin))
-    except ValidationError:
-        return False
-    return True
 
 
 def resolve_browser_auth_urls(
     domain: str, api_base_url: str | None = None
 ) -> tuple[str, str]:
-    base = _normalize_origin(domain)
+    base = normalize_origin(domain)
     if api_base_url:
-        return base, _normalize_origin(api_base_url)
+        return base, normalize_origin(api_base_url)
     return base, f"{base}/api"
 
 
@@ -58,7 +36,7 @@ _DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
 def _origin_key(value: str) -> tuple[str, str | None, int | None]:
-    parsed = urlsplit(_normalize_origin(value))
+    parsed = urlsplit(normalize_origin(value))
     # A malformed port in hand-edited config must not crash callers like ACP
     # auth; treat it as "no port" and let the HTTP gateway reject
     # the bad URL later. The shared normalize_url_origin raises on bad ports;
@@ -86,12 +64,12 @@ def browser_auth_account_base(browser_base_url: str, api_base_url: str | None) -
     browser base verbatim — path included — so a console mounted under a path
     prefix keeps it and /whoami still resolves under `{browser_base}/api/...`.
     """
-    browser_base = _normalize_origin(browser_base_url)
+    browser_base = normalize_origin(browser_base_url)
     if not api_base_url or not browser_auth_requires_origin_rewrite(
         browser_base_url, api_base_url
     ):
         return browser_base
-    parsed = urlsplit(_normalize_origin(api_base_url))
+    parsed = urlsplit(normalize_origin(api_base_url))
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
@@ -126,7 +104,7 @@ def pinned_console_url_from_env() -> str | None:
             value,
         )
         return None
-    return _normalize_origin(stripped)
+    return normalize_origin(stripped)
 
 
 def pinned_console_api_base(provider: ProviderConfig, pin: str) -> str | None:
@@ -141,7 +119,7 @@ def pinned_console_api_base(provider: ProviderConfig, pin: str) -> str | None:
     if (
         browser_base is not None
         and api_base is not None
-        and _normalize_origin(browser_base) == pin
+        and normalize_origin(browser_base) == pin
     ):
         return api_base
     return None
@@ -216,12 +194,8 @@ def _console_sign_in_urls(console_base_url: str) -> SignInUrls | None:
     consoles Mistral hosts, the default and Private Cloud ones included, and
     for a value that is not a URL: they sign in on console.mistral.ai.
     """
-    if not is_valid_custom_domain(console_base_url):
-        return None
-    console = _normalize_origin(console_base_url)
-    if is_mistral_host(console):
-        return None
-    return _sign_in_urls_on(console)
+    console = self_hosted_console(console_base_url)
+    return None if console is None else _sign_in_urls_on(console)
 
 
 def provider_on_console(

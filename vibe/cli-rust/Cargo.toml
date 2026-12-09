@@ -1,6 +1,6 @@
 [package]
 name = "vibe-rs"
-version = "3.2.1"
+version = "3.2.2"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
@@ -23,7 +23,7 @@ clap = { version = "4", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 shlex = "1"
-tokio = { version = "1", features = ["rt", "macros", "process", "io-util", "io-std", "sync", "time", "signal"] }
+tokio = { version = "1", features = ["rt", "macros", "process", "io-util", "io-std", "net", "sync", "time", "signal"] }
 futures = "0.3"
 ignore = "0.4"
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
@@ -37,6 +37,7 @@ tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
 base64 = "0.22"
 notify = "8"
 nucleo-matcher = "0.3"
+unicode-normalization = "0.1"
 unicode-segmentation = "1"
 unicode-width = "0.2"
 caseless = "0.2"

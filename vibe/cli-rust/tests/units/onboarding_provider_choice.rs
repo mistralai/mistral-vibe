@@ -17,6 +17,7 @@ fn litellm_status() -> SetupStatus {
             browser_auth_base_url: None,
             browser_auth_api_base_url: None,
             browser_auth_allow_origin_rewrite: false,
+            allow_mistral_api_key_setup: None,
         },
         supports_browser_sign_in: false,
         mistral_provider: Some(mistral.provider.clone()),
@@ -214,4 +215,41 @@ fn choosing_mistral_on_a_configured_console_preselects_other() {
     screens::handle_key(&mut state, enter());
     assert_eq!(state.screen, Screen::SignInTarget);
     assert_eq!(state.sign_in_target_selected, 1);
+}
+
+#[test]
+fn provider_choice_carries_per_provider_allow_mistral_api_key_setup() {
+    let mut status = litellm_status();
+    status.oidc_enabled = true;
+    status.allow_mistral_api_key_setup = Some(false);
+    status.provider.allow_mistral_api_key_setup = Some(true);
+    if let Some(mistral) = status.mistral_provider.as_mut() {
+        mistral.allow_mistral_api_key_setup = Some(false);
+    }
+    let mut state = OnboardingState {
+        offers_provider_choice: true,
+        ..OnboardingState::default()
+    };
+    wizard::seed(&mut state, &status);
+    assert_eq!(
+        state.context.provider.allow_mistral_api_key_setup,
+        Some(true)
+    );
+
+    state.screen = Screen::ProviderChoice;
+    screens::handle_key(&mut state, enter());
+    assert_eq!(state.context.provider.name, "mistral");
+    assert_eq!(
+        state.context.provider.allow_mistral_api_key_setup,
+        Some(false)
+    );
+
+    screens::handle_key(&mut state, esc());
+    screens::handle_key(&mut state, down());
+    screens::handle_key(&mut state, enter());
+    assert_eq!(state.context.provider.name, "litellm");
+    assert_eq!(
+        state.context.provider.allow_mistral_api_key_setup,
+        Some(true)
+    );
 }

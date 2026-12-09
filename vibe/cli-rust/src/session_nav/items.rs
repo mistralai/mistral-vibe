@@ -198,8 +198,8 @@ pub fn list(
             top,
             bottom,
             parent,
-            folds: transcript.is_expandable(entry.id),
-            open: entry.is_open(expanded),
+            folds: transcript.folds(entry.id),
+            open: entry.is_open(expanded) || entry.pastes_open(expanded) != 0,
         });
     }
     items

@@ -704,7 +704,7 @@ async def test_resume_attaches_the_requested_persisted_session_and_keeps_it_usab
 
 
 @pytest.mark.asyncio
-async def test_auto_approve_starts_the_auto_approve_policy_and_stays_a_bypass_on_resume(
+async def test_auto_approve_starts_and_resumes_in_the_auto_approve_policy(
     backend_contract_mistral_api: respx.Route,
     backend_contract_mistral_response: Callable[[str], httpx.Response],
     backend_contract_persistent_config: None,
@@ -712,8 +712,7 @@ async def test_auto_approve_starts_the_auto_approve_policy_and_stays_a_bypass_on
 ) -> None:
     """*Prepare*: A session saved on ``ask``.
     *Do*: Start a new session, then resume the saved one, both with auto-approve.
-    *Assert*: The new one runs the auto-approve policy; the resumed one stays on
-    ``ask`` with every call approved.
+    *Assert*: Both run the auto-approve policy, which approves every call.
     """
     # Prepare
     backend_contract_mistral_api.mock(
@@ -759,7 +758,85 @@ async def test_auto_approve_starts_the_auto_approve_policy_and_stays_a_bypass_on
 
     # Assert
     assert (started_policy, started_bypass) == ("auto-approve", True)
-    assert (resumed_policy, resumed_bypass) == ("ask", True)
+    assert (resumed_policy, resumed_bypass) == ("auto-approve", True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "project_config",
+    ['disabled_agents = ["auto-approve"]', "enable_auto_approve = false"],
+)
+async def test_auto_approve_on_resume_keeps_the_policy_where_the_session_turns_it_off(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[[str], httpx.Response],
+    backend_contract_persistent_config: None,
+    process_services: ProcessServices,
+    tmp_path: Path,
+    project_config: str,
+) -> None:
+    """*Prepare*: A session saved on ``accept-edits`` in a folder whose project
+    config turns auto-approve off; the resume comes from another folder.
+    *Do*: Resume it with auto-approve, then without.
+    *Assert*: Both keep ``accept-edits`` with prompts on, the flagged one says
+    why, and the saved policy is untouched.
+    """
+    from vibe.core.trusted_folders import trusted_folders_manager
+
+    # Prepare
+    project, other = tmp_path / "project", tmp_path / "other"
+    project.mkdir()
+    other.mkdir()
+    backend_contract_mistral_api.mock(
+        side_effect=[backend_contract_mistral_response("saved")]
+    )
+    saving = await connect_backend_contract_host(
+        session_options=SessionOptions(
+            cwd=str(project), approval_policy="accept-edits"
+        ),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    try:
+        saved = await saving.host.open_session()
+        _ = [event async for event in saved.act("save this")]
+        saved_id = saved.session_id
+        await saved.close()
+    finally:
+        await saving.host.close()
+    (project / ".vibe").mkdir()
+    (project / ".vibe" / "config.toml").write_text(project_config + "\n")
+    trusted_folders_manager.trust_for_session(project)
+
+    # Do
+    async def reopen(auto_approve: bool) -> tuple[str, bool, list[str]]:
+        connection = await connect_backend_contract_host(
+            session_options=SessionOptions(cwd=str(other), auto_approve=auto_approve),
+            capabilities=ClientCapabilities(),
+            process_services=process_services,
+        )
+        try:
+            session = await connection.host.resume_session(saved_id)
+            runtime = session.resources.runtime
+            opened = (
+                session.resources.agents.active_policy.name,
+                runtime.bypass_tool_permissions,
+                [issue.message for issue in runtime.issues],
+            )
+            await session.close()
+            return opened
+        finally:
+            await connection.host.close()
+
+    try:
+        flagged = await reopen(auto_approve=True)
+        plain = await reopen(auto_approve=False)
+    finally:
+        trusted_folders_manager.revoke_session_trust(project)
+
+    # Assert
+    assert flagged[:2] == ("accept-edits", False)
+    assert any("turned off for this session" in message for message in flagged[2])
+    assert plain[:2] == ("accept-edits", False)
 
 
 @pytest.mark.asyncio

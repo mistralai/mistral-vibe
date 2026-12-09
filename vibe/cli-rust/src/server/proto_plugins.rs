@@ -61,4 +61,31 @@ pub struct PluginCatalogState {
     pub plugins: Vec<PluginCatalogEntry>,
     #[serde(default)]
     pub dropped: Vec<PluginCatalogDropped>,
+    /// Installed plugins that are off, read from `plugins/local/list`, not this answer.
+    #[serde(skip)]
+    pub off: Vec<LocalPluginSummary>,
+    /// Installed plugins `/plugins` cannot switch: locked, required, or from the user's library.
+    #[serde(skip)]
+    pub fixed: Vec<String>,
+    /// Why `plugins/local/list` failed, shown in place of `off`.
+    #[serde(skip)]
+    pub off_error: Option<String>,
+}
+
+/// A `plugins/local/list` row (`LocalPluginSummary` in `vibe/app_server/protocol.py`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalPluginSummary {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub required: bool,
+    /// `remote` for a plugin from the user's library.
+    #[serde(default)]
+    pub scope: String,
 }

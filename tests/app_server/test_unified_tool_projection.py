@@ -3326,3 +3326,48 @@ def test_an_unknown_goal_status_stays_generic():
 
     # Assert
     assert projected == entry
+
+
+def test_projects_unwrapped_read_file_result_with_string_content() -> None:
+    entry = _effect(
+        "file_system.read_file",
+        {"path": "src/main.py", "offset": 0, "limit": None},
+        result={
+            "path": "/workspace/src/main.py",
+            "content": "hello\nworld\n",
+            "file_size_bytes": 12,
+            "returned_bytes": 12,
+            "offset": 0,
+            "lines_read": 2,
+            "was_truncated": False,
+        },
+    )
+
+    projected = project_unified_history_entry(entry)
+
+    assert isinstance(projected, PublicEffectEntry)
+    assert isinstance(projected.detail, FileReadEffectDetail)
+    assert isinstance(projected.state, CompletedEffectState)
+    assert FileReadEffectOutput.model_validate(projected.state.output) == (
+        FileReadEffectOutput(
+            file_path="/workspace/src/main.py",
+            content="hello\nworld\n",
+            num_lines=2,
+            start_line=1,
+            requested_offset=None,
+            requested_limit=None,
+            was_truncated=False,
+        )
+    )
+
+
+def test_unwrapped_tool_result_envelope_hoists_meta() -> None:
+    envelope = _unified_tool_projection._ToolResultEnvelope.model_validate({
+        "path": "/workspace/note.txt",
+        "content": "hello",
+        "_meta": {"source": "target"},
+    })
+
+    assert envelope.structured_content["content"] == "hello"
+    assert envelope.meta == {"source": "target"}
+    assert envelope.content == []

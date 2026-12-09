@@ -6,7 +6,9 @@ the process holding that one (``answer_held``).
 A multiplexed process registers once, before it serves any channel: it listens
 on a loopback port and writes, in ``$VIBE_HOME/active/app-servers``,
 ``<id>.lock``, an OS file lock held until it closes, and ``<id>.json``, its
-pid, port and a token a peer must send. Only a process removes its own files;
+pid, port and a token a peer must send. A shared app server (ADR 0023) adds
+``role: "cli-shared"``, its ``build``, ``endpoint``, ``startedAt``, ``host``,
+``machineId`` and ``bootId``. Only a process removes its own files;
 a registration whose lock is free belongs to a process that died, and is
 skipped. A peer sends one request line, ``{"token", "method": "read" |
 "interrupt" | "pending_callbacks" | "pending_callback_answer" |
@@ -21,6 +23,13 @@ connections that the state of one of the owner's sessions changed elsewhere
 A ``"held"`` request, ``{"token", "method": "held", "sessionId", "request",
 "params"}``, is answered by the channel of that process holding the session, as
 ``{"held", "result"?, "error"?}``.
+
+Any process of the user can read the token, so on the shared app server this
+route is a way around the access checks (ADR 0023): there, a process answers
+its peers' reads only (``refuse_writes``). A held request is left to
+``answer_held``: session ownership refuses a write to a session another
+connection holds, not a change routed through its holder (``_shared_access``,
+VIBE-6440).
 
 Loopback TCP rather than a Unix socket: asyncio on Windows serves none, and a
 socket path under the Vibe home can pass macOS's 104-byte limit.
@@ -39,7 +48,7 @@ import secrets
 from typing import IO, Any, Literal, Protocol
 import uuid
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pydantic.alias_generators import to_camel
 
 from vibe.app_server._dispatch import RequestFailure
@@ -119,6 +128,16 @@ HELD_METHODS: frozenset[str] = frozenset({
 })
 
 
+# The requests a process that refuses writes from its peers still answers:
+# any other, a method added later too, is closed unanswered, and its asker
+# counts it as not answering.
+PEER_READS: frozenset[Method] = frozenset({
+    "read",
+    "states_changed",
+    "pending_callbacks",
+})
+
+
 class ProcessUnreachable(Exception):
     """No process ``process_id`` took the request: it was not sent."""
 
@@ -144,10 +163,67 @@ class SessionStatesChangeHeard(ProtocolModel):
     pass
 
 
+@dataclass(frozen=True, slots=True)
+class SharedRegistration:
+    """What a shared app server adds to its registration (ADR 0023), so that
+    ``vibe status`` and ``vibe stop`` find the servers of every build, and
+    skip those of another machine or boot when a network file system shares
+    the Vibe home.
+    """
+
+    build: str
+    endpoint: str
+    # Unix time, in milliseconds.
+    started_at: int
+    # For display only: the machine id tells hosts apart.
+    host: str
+    machine_id: str
+    boot_id: str
+
+
+SHARED_ROLE = "cli-shared"
+
+
 class _Registration(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     process_id: int
     port: int
     token: str
+    # A shared app server's (``SharedRegistration``), named as the protocol
+    # reference names them; absent for the other processes. Any string: a
+    # later build may add roles.
+    role: str | None = None
+    build: str | None = None
+    endpoint: str | None = None
+    started_at: int | None = Field(default=None, alias="startedAt")
+    host: str | None = None
+    machine_id: str | None = Field(default=None, alias="machineId")
+    boot_id: str | None = Field(default=None, alias="bootId")
+
+    @classmethod
+    def of(
+        cls,
+        *,
+        process_id: int,
+        port: int,
+        token: str,
+        shared: SharedRegistration | None,
+    ) -> _Registration:
+        if shared is None:
+            return cls(process_id=process_id, port=port, token=token)
+        return cls(
+            process_id=process_id,
+            port=port,
+            token=token,
+            role=SHARED_ROLE,
+            build=shared.build,
+            endpoint=shared.endpoint,
+            startedAt=shared.started_at,
+            host=shared.host,
+            machineId=shared.machine_id,
+            bootId=shared.boot_id,
+        )
 
 
 class _Request(BaseModel):
@@ -204,6 +280,26 @@ class TurnsInFlightPeers:
         self._listening = False
         self._answering: set[asyncio.Task[object]] = set()
         self._telling: set[asyncio.Task[object]] = set()
+        self._shared: SharedRegistration | None = None
+        self._refusing_writes = False
+
+    def register_as_shared(self, shared: SharedRegistration) -> None:
+        """Register as a shared app server, with ``shared``. Call it before
+        :meth:`start`, which writes the registration.
+        """
+        if self._server is not None:
+            raise RuntimeError("Already registered")
+        self._shared = shared
+
+    def refuse_writes(self) -> None:
+        """Answer only the peers' reads (``PEER_READS``) from now on: any other
+        request, such as an interrupt or a callback answer, is closed
+        unanswered. A peer reads no open callbacks: they are their holder's.
+        Held requests are left to ``answer_held``: session ownership
+        (``_session_ownership``) refuses a write to a session another
+        connection holds, not a change routed through its holder.
+        """
+        self._refusing_writes = True
 
     def set_listening_states(self, listening: bool) -> None:
         """Advertise whether this process currently has any session-state listener."""
@@ -228,6 +324,7 @@ class TurnsInFlightPeers:
             self._token,
             self._process_id,
             listening=initial_listening,
+            shared=self._shared,
         )
         if self._server is None:
             await asyncio.to_thread(_unregister, self._directory, self._id, lock)
@@ -397,16 +494,9 @@ class TurnsInFlightPeers:
                 request = _request(await reader.readline(), self._token)
             if request is None:
                 return
-            if isinstance(request, _HeldRequest):
-                reply: BaseModel = await self._held_reply(request)
-            else:
-                reply = await self._answer_here(
-                    request.owner,
-                    request.account,
-                    request.method,
-                    request.answer,
-                    request.session_id,
-                )
+            reply = await self._reply(request)
+            if reply is None:
+                return
             writer.write(reply.model_dump_json(by_alias=True).encode() + b"\n")
             await writer.drain()
         except Exception:
@@ -416,6 +506,29 @@ class TurnsInFlightPeers:
             writer.close()
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
+
+    async def _reply(self, request: _Request | _HeldRequest) -> BaseModel | None:
+        """The answer to a peer's request; None to close it unanswered."""
+        if isinstance(request, _HeldRequest):
+            return await self._held_reply(request)
+        if self._refusing_writes:
+            if request.method not in PEER_READS:
+                logger.warning(
+                    "Refused a peer's %s: this process answers its peers' reads only",
+                    request.method,
+                )
+                return None
+            if request.method == "pending_callbacks":
+                # Only a session's holder sees its open callbacks, and a peer
+                # holds none of this process's sessions.
+                return PendingCallbacksReadResponse()
+        return await self._answer_here(
+            request.owner,
+            request.account,
+            request.method,
+            request.answer,
+            request.session_id,
+        )
 
     async def _held_reply(self, request: _HeldRequest) -> _HeldReply:
         if self._answer_held is None or request.request not in HELD_METHODS:
@@ -528,14 +641,18 @@ def _register(
     process_id: int,
     *,
     listening: bool = False,
+    shared: SharedRegistration | None = None,
 ) -> IO[bytes]:
     # The lock comes first: a registration a peer can read is always held.
     lock = take_lock(directory / f"{name}.lock")
     if lock is None:
         raise RuntimeError(f"Another process holds {name}.lock")
-    registration = _Registration(process_id=process_id, port=port, token=token)
+    registration = _Registration.of(
+        process_id=process_id, port=port, token=token, shared=shared
+    )
     atomic_write_bytes(
-        directory / f"{name}.json", registration.model_dump_json().encode()
+        directory / f"{name}.json",
+        registration.model_dump_json(by_alias=True, exclude_none=True).encode(),
     )
     if listening:
         _set_states_marker(directory, name, True)
@@ -598,11 +715,14 @@ def _peer(path: Path) -> _Peer | None:
 __all__ = [
     "APP_SERVERS",
     "HELD_METHODS",
+    "PEER_READS",
+    "SHARED_ROLE",
     "AnswerHeld",
     "AnswerHere",
     "Method",
     "ProcessAnswerLost",
     "ProcessUnreachable",
     "SessionStatesChangeHeard",
+    "SharedRegistration",
     "TurnsInFlightPeers",
 ]

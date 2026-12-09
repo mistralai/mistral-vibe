@@ -43,6 +43,19 @@ pub fn enter(app: &mut App) -> bool {
     true
 }
 
+/// Navigation mode set over an approval or a question: Esc and Ctrl+C come back to it.
+pub fn over_answer(app: &App) -> bool {
+    app.focus() == crate::focus::Focus::Rail && (app.approval.open || app.question_app.open)
+}
+
+/// A picker navigation mode opened over the approval or question it set aside; the loop list, which `leave_box` hands to the rail, is not one.
+pub fn picker_over_answer(app: &App) -> bool {
+    app.rail.above_answer
+        && (app.approval.open || app.question_app.open)
+        && app.picker_focused()
+        && app.focus() != crate::focus::Focus::Loops
+}
+
 /// Hand the keyboard back to the prompt; the jump letters go with the focus.
 pub fn leave(app: &mut App) {
     app.rail.focused = false;

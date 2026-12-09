@@ -288,3 +288,27 @@ fn the_preview_shows_facts_and_drops_the_conversation_when_too_short() {
         "a conversation with no room is not drawn:\n{short}"
     );
 }
+
+/// The current session's preview names the model the composer shows, not the
+/// default its listed row falls back to before a turn pins the pick.
+#[test]
+fn the_current_session_preview_names_the_live_model() {
+    let mut sessions = hostile();
+    sessions[0].model = None;
+    sessions[0].reasoning_effort = None;
+    let mut app = App::default();
+    app.set_status(Status::Ready);
+    app.session.cwd = Some("/w/dashboard".into());
+    app.session.session_id = Some("session-0001".into());
+    app.session.startup_config.active_model = "Gemini Neon[high]".into();
+    app.session.startup_config.active_model_display_name = "Gemini Neon".into();
+    app.model_picker.default_display_name = "Mistral Large 4".into();
+    sessions_page::open(&mut app, &stub(), Trigger::Left);
+    app.sessions_page.loading = false;
+    app.sessions_page.sessions = sessions;
+    sessions_page::relayout(&mut app);
+    let text = rows(&draw(&mut app, 140, 30)).join("\n");
+    assert!(text.contains("current session"), "{text}");
+    assert!(text.contains("Gemini Neon · high reasoning"), "{text}");
+    assert!(!text.contains("(default)"), "{text}");
+}

@@ -772,19 +772,27 @@ fn apply_completion_finish(
 
 /// Replaces the active Turn's input in the model context with a note when the provider
 /// rejected the agent request carrying it for good: sent again, the same input fails again
-/// on every later Turn. A retryable rejection may succeed with the same input, so it keeps it.
+/// on every later Turn. A refusal that names an image also replaces each image from the
+/// model's last answer on; any other refusal keeps them, since they may be valid.
+/// A retryable rejection may succeed with the same request, so it keeps everything.
 /// A compaction request never carries the input as it is (the in-context request ends
 /// before it, the standalone one renders images as text), so its rejection removes nothing.
 ///
 /// Runs before finishing the Turn, which adds pending steering to its group. After a
 /// compaction reduced the Turn's input into its summary view, no single message is the
-/// input, so nothing is removed.
+/// input, so the input stays; the images from the model's last answer on are still replaced.
 fn remove_rejected_turn_input(
     state: &mut HarnessState,
     error: &ProtocolError,
 ) -> Result<(), CoreError> {
-    let active = state.require_active_mut()?;
-    if !is_rejected_request(error) || error.retryable || active.input_reduced {
+    let input_reduced = state.require_active_mut()?.input_reduced;
+    if !is_rejected_request(error) || error.retryable {
+        return Ok(());
+    }
+    if error.code == IMAGE_REJECTED_REQUEST {
+        state.context.omit_images_since_last_answer();
+    }
+    if input_reduced {
         return Ok(());
     }
     let note = state.config().settings.prompts.rejected_input_note.clone();
@@ -792,12 +800,15 @@ fn remove_rejected_turn_input(
     Ok(())
 }
 
-/// The code a Runtime reports for a request the provider rejected as invalid, such as an
-/// unreadable image.
+/// The code a Runtime reports for a request the provider rejected as invalid.
 const REJECTED_REQUEST: &str = "completion_rejected";
 
+/// The code a Runtime reports for a request the provider rejected as invalid because of an
+/// image it holds, such as one it cannot read. The Runtime publishes it as `REJECTED_REQUEST`.
+const IMAGE_REJECTED_REQUEST: &str = "completion_image_rejected";
+
 fn is_rejected_request(error: &ProtocolError) -> bool {
-    error.code == REJECTED_REQUEST
+    error.code == REJECTED_REQUEST || error.code == IMAGE_REJECTED_REQUEST
 }
 
 fn apply_accepted_completion(

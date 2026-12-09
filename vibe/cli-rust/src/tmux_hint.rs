@@ -1,13 +1,15 @@
-//! Startup warnings inside tmux, `mouse off` and the config Shift+Enter needs; Ctrl+X then `h` stops showing them.
+//! Startup warnings inside tmux, `mouse off`, the config Shift+Enter needs and the one links need; Ctrl+X then `h` stops showing them.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::app::App;
+use crate::cli::StartupResume;
 use crate::hints::key;
 use crate::utils::cache_store;
 
 const CACHE_SECTION: &str = "tmux_mouse_hint";
 const KEYS_CACHE_SECTION: &str = "tmux_keys_hint";
+const LINKS_CACHE_SECTION: &str = "tmux_links_hint";
 const CACHE_KEY: &str = "dismissed";
 
 /// The `mouse off` warning as markdown: what happens, the config line, then the way around it, one per line.
@@ -33,6 +35,16 @@ pub fn keys_text(lines: &[&str]) -> Option<String> {
     ))
 }
 
+/// The warning for links tmux drops before the terminal can open them.
+pub fn links_text() -> String {
+    hint(
+        "tmux hides link URLs from your terminal.",
+        "To Cmd or Ctrl+click links, add to `~/.tmux.conf`, then restart tmux:",
+        &["set -as terminal-features '*:hyperlinks'"],
+        "Until then, `/raw` shows the URLs.",
+    )
+}
+
 /// A tmux warning: a bold summary, the fix, its config lines as code, the workaround and how to hide the tmux warnings, joined by hard breaks.
 fn hint(summary: &str, fix: &str, config: &[&str], workaround: &str) -> String {
     let mut rows = vec![format!("**{summary}**"), fix.to_owned()];
@@ -48,6 +60,27 @@ fn hint(summary: &str, fix: &str, config: &[&str], workaround: &str) -> String {
 pub fn show(app: &mut App) {
     show_mouse(app);
     show_keys(app);
+    show_links(app);
+}
+
+/// The links warning, at one startup only, when the terminal opens links: Vibe opens them itself on click while it captures the mouse, except over SSH.
+fn show_links(app: &mut App) {
+    let vibe_opens =
+        crate::terminal::captures_mouse(app.session.startup_config.enable_mouse_capture)
+            && !crate::terminal_detect::is_ssh(&crate::terminal_detect::Env);
+    // The resume picker or a startup prompt closes the box before it is read: keep the one showing for a later startup.
+    let unread = app.session.startup_resume == StartupResume::Picker
+        || crate::startup::banners::submission_waiting(app);
+    if vibe_opens
+        || unread
+        || !crate::tmux::keys().drops_links()
+        || !crate::notices::startup_open(app)
+        || dismissed(LINKS_CACHE_SECTION)
+    {
+        return;
+    }
+    crate::notices::warn_markdown(app, &links_text());
+    cache_store::write_int(LINKS_CACHE_SECTION, CACHE_KEY, 1);
 }
 
 /// The `mouse off` warning, when tmux took the mouse capture the setting asked for.
@@ -111,6 +144,7 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     let armed = std::mem::take(&mut app.tmux_hint_armed);
     if crate::rail::is_toggle_key(key) {
         let listed = crate::notices::startup_lists(app, &text())
+            || crate::notices::startup_lists(app, &links_text())
             || app
                 .tmux_keys_hint
                 .as_ref()
@@ -130,7 +164,8 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
         cache_store::write_int(CACHE_SECTION, CACHE_KEY, 1);
         crate::telemetry::tmux_mouse_hint_disabled(app, "rail_h");
     }
-    keys || mouse
+    let links = crate::notices::withdraw(app, &links_text());
+    keys || mouse || links
 }
 
 fn dismissed(section: &str) -> bool {

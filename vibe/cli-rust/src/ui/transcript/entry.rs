@@ -32,6 +32,7 @@ pub(super) use rendered::{RenderedEntry, RenderedParts};
 use status::push_checkpoint;
 pub(super) use turn_details::{DetailsView, INDENT as DETAILS_INDENT};
 use user::push_queue_header;
+pub(super) use user::queue_header_line;
 pub(super) use user_text::sticky;
 pub(super) use view::{ExpansionView, QueueView};
 
@@ -41,7 +42,7 @@ pub(super) fn render(
     width: u16,
     expansion: ExpansionView<'_>,
     pulse_frame: usize,
-    queue: QueueView,
+    queue: QueueView<'_>,
     rewind: bool,
     cache: Option<&mut markdown::MarkdownCache>,
 ) -> RenderedEntry {
@@ -58,7 +59,7 @@ fn render_entry(
     width: u16,
     expansion: ExpansionView<'_>,
     pulse_frame: usize,
-    (queue, rewind): (QueueView, bool),
+    (queue, rewind): (QueueView<'_>, bool),
     cache: Option<&mut markdown::MarkdownCache>,
 ) -> RenderedEntry {
     use crate::server::HistoryEntry as H;
@@ -67,12 +68,13 @@ fn render_entry(
         let view = message::MessageView {
             selected,
             expanded,
+            pastes: expansion.pastes,
             raw: expansion.raw,
         };
         let mut rendered = message::render(entry, value, width, view, pulse_frame, cache);
         if entry.queue_header {
             let mut header = LinkedLines::default();
-            push_queue_header(&mut header, width, queue.paused, queue.hints);
+            push_queue_header(&mut header, width, queue);
             rendered.prepend(header);
         }
         return rendered;
@@ -140,14 +142,14 @@ fn render_entry(
             &mut content,
             notice,
             content_width,
-            entry.local,
+            (entry.local, rewind),
             entry.group.is_some(),
         ),
         H::Checkpoint(checkpoint) => push_checkpoint(
             &mut content,
             checkpoint,
             content_width,
-            entry.local,
+            (entry.local, expansion.entry),
             in_progress,
             pulse_frame,
         ),

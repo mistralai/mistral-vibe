@@ -728,15 +728,21 @@ class UnifiedScheduledLoops:
                 stored[loop_id] = entry
         return stored
 
+    @staticmethod
+    def _prepare_store_file(path: Path) -> None:
+        path.parent.mkdir(parents=True, mode=PRIVATE_DIRECTORY_MODE, exist_ok=True)
+        # Scheduled loops reference session content, so the store file is
+        # created owner-only; an existing file keeps its current mode.
+        path.touch(mode=0o600, exist_ok=True)
+
     async def _persist_origins(self, origins: Mapping[str, JsonValue]) -> None:
         if not self._persistent():
             return
         path = self._origins_path
         try:
-            if not origins and not path.exists():
+            if not origins and not await asyncio.to_thread(path.exists):
                 return
-            path.parent.mkdir(parents=True, mode=PRIVATE_DIRECTORY_MODE, exist_ok=True)
-            path.touch(mode=0o600, exist_ok=True)
+            await asyncio.to_thread(self._prepare_store_file, path)
             stored = _StoredOriginsV1(origins=dict(origins))
             payload = stored.model_dump_json(indent=2) + "\n"
             async with file_write_lock(path):
@@ -750,12 +756,7 @@ class UnifiedScheduledLoops:
         if not self._persistent():
             return
         try:
-            self._path.parent.mkdir(
-                parents=True, mode=PRIVATE_DIRECTORY_MODE, exist_ok=True
-            )
-            # Scheduled loops reference session content, so the store file is
-            # created owner-only; an existing file keeps its current mode.
-            self._path.touch(mode=0o600, exist_ok=True)
+            await asyncio.to_thread(self._prepare_store_file, self._path)
             payload = stored.model_dump_json(indent=2, exclude_none=True) + "\n"
             async with file_write_lock(self._path):
                 await atomic_replace(self._path, payload)

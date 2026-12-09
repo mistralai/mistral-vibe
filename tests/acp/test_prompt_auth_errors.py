@@ -24,6 +24,8 @@ from vibe.app_server.session import AppServerSession, AppServerTurnError
 
 def _agent_whose_turn_fails(error: PublicError) -> tuple[VibeAcpAgent, AcpSession]:
     app_server = MagicMock(spec=AppServerSession)
+    app_server.turn_active = False
+    app_server.unsolicited_events_pending = False
     app_server.resources = MagicMock()
     app_server.resources.runtime.stats = AgentStatsSnapshot()
     app_server.state.turns = []

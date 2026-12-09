@@ -96,11 +96,51 @@ This section is for developers who want to set up the repository for local devel
 package (`vibe-acp` and `vibe-app-server`), the Rust terminal UI, and the
 Unified Harness runtime. The build requires a working Rust toolchain and fails
 if either native component cannot be built.
-On Linux, a wheel built from a checkout is a portable `manylinux_2_28` wheel:
-the terminal UI is linked with zig for glibc 2.28, like the published Linux
-wheels. Voice mode needs no audio development package: miniaudio loads ALSA or
-PulseAudio at runtime. `CARGO_BUILD_FLAGS=--no-default-features` builds the
-terminal UI without voice mode.
+On glibc Linux, a wheel built from a checkout defaults to portable
+`manylinux_2_28`: the terminal UI is linked with zig for glibc 2.28. On native
+musl Linux, it defaults to `musllinux_1_2` without zig or a ziglang build dependency. The primary musl
+wheel target is x86_64, tested on Alpine 3.21 with CPython 3.12; the combined
+wheel includes the Local Harness extension and the Rust CLI.
+
+To build an x86_64 musl wheel on a musl build host, with its native Rust target
+and C/C++ development toolchain installed:
+
+```bash
+CARGO_BUILD_FLAGS=--no-default-features \
+MATURIN_PEP517_ARGS="--target x86_64-unknown-linux-musl --compatibility musllinux_1_2" \
+uv build --wheel --python 3.12
+```
+
+Install a matching wheel with `uv pip install /path/to/mistral_vibe-*.whl` in
+an activated environment. The wheel bundles both native components, so using
+it does not require Rust; building from source still needs Python 3.12+, uv,
+Rust, and the platform's usual compiler, linker and development headers.
+Chimera Linux source/archive support is deferred, not covered by this target.
+
+The backend resolves the target from Maturin's `--target`, then
+`CARGO_BUILD_TARGET`, then `rustc -vV` (with an interpreter-loader fallback
+when rustc is unavailable). Both native components use that same target.
+For 32-bit Python on AMD64 Windows, Maturin selects `i686-pc-windows-msvc`
+for both components; conflicting target overrides fail before building.
+The backend passes the resolved target explicitly even for native builds,
+overriding `[build].target` in Cargo configuration rather than parsing it.
+A custom or unresolved target present only in Cargo config is therefore
+ignored, not rejected: to request another target, use the inputs below.
+Set it through `MATURIN_PEP517_ARGS` or `uv build --config-setting
+maturin.build-args="--target x86_64-unknown-linux-musl --compatibility musllinux_1_2"`.
+Maturin's `maturin.build-args` config key is preferred over legacy `build-args`;
+either replaces, rather than appends to, `MATURIN_PEP517_ARGS`. A conflicting
+CLI-only `--target` in `CARGO_BUILD_FLAGS` fails before building. Custom Cargo
+JSON targets are not supported by the combined backend.
+`CARGO_BUILD_FLAGS` accepts `cargo build` options only, not arguments after
+`--`; pass compiler options through `RUSTFLAGS` instead.
+
+On glibc Linux, voice mode needs no audio development package: miniaudio loads
+ALSA or PulseAudio at runtime. Static-musl CLI builds cannot load those audio
+libraries; the musl release and qualification scripts therefore use
+`CARGO_BUILD_FLAGS=--no-default-features` to build the terminal UI without
+voice mode. Explicit Cargo features are passed through unchanged; audio on
+musl is not qualified by these builds.
 
 `VIBE_SKIP_RUST_TUI=1` may be used by development-only checks that do not need
 the terminal binary, and by test-only vibe-acp bundles that skip the setup

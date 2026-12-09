@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 import json
+import logging
 from typing import Any
 
 from pydantic import JsonValue
@@ -13,6 +14,7 @@ import pytest
 
 from vibe.app_server.approvals import (
     AnswerRejectedError,
+    ApprovalClosedError,
     ApprovalGate,
     ApprovalLine,
     ListedSubagent,
@@ -31,6 +33,7 @@ from vibe.app_server.approvals.policy import (
     ConversationFacts,
     Deny,
     GatedCall,
+    GitHold,
     PolicyAnswer,
     RuleOutcome,
     Settlement,
@@ -231,6 +234,7 @@ class Harness:
     policy: FakePolicy | None = None
     timeouts: Any = None
     on_timeout: Any = None
+    headless_denials: list[tuple[str, bool]] = field(default_factory=list)
 
     def gate(self) -> ApprovalGate:
         async def record(line: ApprovalLine) -> None:
@@ -251,6 +255,10 @@ class Harness:
             policy=self.policy,
             timeouts=self.timeouts,
             on_timeout=self.on_timeout,
+            on_headless_deny=lambda approval, remembers: self.headless_denials.append((
+                approval.callback_id,
+                remembers,
+            )),
         )
 
 
@@ -322,7 +330,15 @@ async def test_an_approval_answers_the_runtime_allow_once_and_keeps_the_grant(
     assert harness.transport.answers == [(ROOT, "callback-1", ALLOW_ONCE)]
     assert harness.rules.granted == granted
     assert harness.lines == [
-        ApprovalLine(ROOT, "call-1", "execute", "ask", "user", grant=line_grant)
+        ApprovalLine(
+            ROOT,
+            "call-1",
+            "execute",
+            "ask",
+            "user",
+            grant=line_grant,
+            reason="plain_ask",
+        )
     ]
 
 
@@ -342,7 +358,9 @@ async def test_a_deny_reaches_the_model_with_the_text_the_headless_cli_reads() -
             },
         )
     ]
-    assert harness.lines == [ApprovalLine(ROOT, "call-1", "skip", "ask", "user")]
+    assert harness.lines == [
+        ApprovalLine(ROOT, "call-1", "skip", "ask", "user", reason="plain_ask")
+    ]
 
 
 @pytest.mark.asyncio
@@ -368,7 +386,15 @@ async def test_cancel_the_turn_interrupts_without_answering() -> None:
     assert harness.transport.answers == []
     assert harness.transport.interrupts == [(ROOT, "turn-1", "approval cancel_turn")]
     assert harness.lines == [
-        ApprovalLine(ROOT, "call-1", "skip", "ask", "user", grant="cancel_turn")
+        ApprovalLine(
+            ROOT,
+            "call-1",
+            "skip",
+            "ask",
+            "user",
+            grant="cancel_turn",
+            reason="plain_ask",
+        )
     ]
 
 
@@ -492,6 +518,33 @@ async def test_a_tool_vibe_never_gates_runs_with_no_prompt_and_no_line(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tool_id", ["process.output", "process.list", "process.stop"])
+@pytest.mark.parametrize("bypass", [False, True])
+async def test_a_process_read_or_stop_is_denied_when_its_live_mode_denies_it(
+    tool_id: str, bypass: bool
+) -> None:
+    """*Prepare*: A Session whose tools leave no shell (``--disabled-tools bash``),
+    so the process family's live mode is ``deny``.
+    *Do*: The model reads, lists or stops a process.
+    *Assert*: Denied without a prompt, also in auto-approve, as the local
+    runtime's mode denies it.
+    """
+    harness = Harness(bypass=bypass)
+    harness.rules.builtin_modes[tool_id] = "deny"
+
+    await settle(harness.gate(), approval(tool_id, arguments={}))
+
+    assert harness.prompts.shown == []
+    assert harness.transport.answers == [
+        (
+            ROOT,
+            "callback-1",
+            {"decision": "deny", "reason": f"Tool '{tool_id}' is disabled"},
+        )
+    ]
+
+
+@pytest.mark.asyncio
 async def test_a_provided_group_in_allow_mode_runs_with_no_prompt() -> None:
     """Client tools are registered in ``allow`` mode, as today."""
     harness = Harness()
@@ -605,6 +658,33 @@ async def test_a_headless_session_denies_what_it_would_ask() -> None:
         (callback, str(output["decision"]))
         for _, callback, output in harness.transport.answers
     } == {("callback-1", "deny"), ("callback-2", "deny")}
+    # The local runtime asks the headless client, which denies: a plain ask.
+    assert {(line.decision, line.source, line.reason) for line in harness.lines} == {
+        ("skip", "user", "plain_ask")
+    }
+    # And reports that denial as the user's, from a prompt that could remember.
+    assert sorted(harness.headless_denials) == [
+        ("callback-1", True),
+        ("callback-2", True),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_headless_denial_reports_the_answers_the_prompt_would_offer() -> None:
+    """*Prepare*: A headless Session with no tool call policy, whose rules hold
+        a push that cannot be remembered.
+    *Do*: Settle the call the rules ask about.
+    *Assert*: The denial reports a prompt that could remember: the gate drops
+        the hold before such a prompt, which offers every answer.
+    """
+    harness = Harness(headless=True)
+    harness.rules.answers[("file_system.bash", None)] = RuleAnswer(
+        "ask", git_hold=GitHold("Pushes to main")
+    )
+
+    await settle(harness.gate(), approval())
+
+    assert harness.headless_denials == [("callback-1", True)]
 
 
 @pytest.mark.asyncio
@@ -1103,6 +1183,80 @@ async def test_a_rejected_answer_grants_nothing() -> None:
 
     assert harness.rules.granted == []
     assert harness.lines == []
+
+
+@pytest.mark.asyncio
+async def test_an_answer_to_an_approval_the_runtime_closed_logs_no_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """*Prepare*: The runtime closed the approval (a Turn interrupt) before the
+      user's ``approve_permanently`` reached it.
+    *Do*: Settle the approval.
+    *Assert*: Nothing is granted, no line is written, and no error is logged.
+    """
+    caplog.set_level(logging.INFO, logger="vibe.app_server.approvals.gate")
+    harness = Harness(
+        transport=FakeTransport(answer_error=ApprovalClosedError("no longer pending")),
+        prompts=FakePrompts(replies=[UserAnswer("approve_permanently")]),
+    )
+
+    await settle(harness.gate(), approval())
+
+    assert harness.rules.granted == []
+    assert harness.lines == []
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        ("INFO", "Approval callback-1 was already closed")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_timeout_denial_of_an_approval_the_runtime_closed_is_not_retried() -> (
+    None
+):
+    from vibe.app_server._approval_timeout import ApprovalTimeoutState
+
+    attempts = 0
+    timeouts = ApprovalTimeoutState(lambda: 0.01)
+    harness = Harness(
+        prompts=FakePrompts(replies=[UserAnswer("approve")], hold=asyncio.Event()),
+        timeouts=timeouts,
+    )
+
+    async def closed(
+        session_id: str, callback_id: str, output: Mapping[str, JsonValue]
+    ) -> None:
+        nonlocal attempts
+        attempts += 1
+        raise ApprovalClosedError("no longer pending")
+
+    harness.transport.answer = closed  # type: ignore[method-assign]
+    gate = harness.gate()
+    gate.timeout_retry_delay_s = 0.01
+
+    await asyncio.wait_for(settle(gate, approval()), timeout=1.0)
+
+    assert attempts == 1
+    assert timeouts.consecutive_timeouts == 0
+
+
+@pytest.mark.asyncio
+async def test_the_session_api_transport_names_a_settled_callback_closed() -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.session_api")
+    from mistralai_vibe_local_harness.session_api.app_server.session.transport import (
+        SessionCallbackSettledError,
+    )
+    from vibe.app_server.approvals.session_api import SessionApiApprovalTransport
+
+    class SettledRequester:
+        async def request(
+            self, method: str, params: Any, result_type: type[Any]
+        ) -> Any:
+            raise SessionCallbackSettledError("no longer pending")
+
+    transport = SessionApiApprovalTransport(SettledRequester())
+
+    with pytest.raises(ApprovalClosedError):
+        await transport.answer(ROOT, "callback-1", {"decision": "deny"})
 
 
 @pytest.mark.asyncio
@@ -1951,3 +2105,36 @@ async def test_gate_unshown_timeout_retry_does_not_block_prompt_lock_for_later_a
     answers_by_id = {cid: out for _, cid, out in harness.transport.answers}
     assert answers_by_id["callback-2"] == {"decision": "allow", "scope": "once"}
     assert answers_by_id["callback-1"]["decision"] == "deny"
+
+
+@pytest.mark.asyncio
+async def test_a_detached_gate_stops_deciding_and_takes_no_more_approvals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = Harness(
+        prompts=FakePrompts(replies=[UserAnswer("approve")], hold=asyncio.Event()),
+        policy=FakePolicy(),
+    )
+    gate = harness.gate()
+    gate.opened(approval(number=1))
+    await asyncio.sleep(0)
+    deciding = list(gate._tasks.values())
+    assert len(deciding) == 1 and not deciding[0].done()
+
+    gate.detach()
+    asked: list[str] = []
+
+    async def open_approvals(root_session_id: str) -> list[OpenApproval]:
+        asked.append(root_session_id)
+        return [approval(number=3)]
+
+    monkeypatch.setattr(harness.transport, "open_approvals", open_approvals)
+    gate.opened(approval(number=2))
+    await gate.attach()
+    await asyncio.sleep(0)
+
+    assert deciding[0].cancelled()
+    assert not gate._tasks
+    assert asked == []
+    assert harness.transport.answers == []
+    assert harness.policy is not None and ROOT in harness.policy.closed

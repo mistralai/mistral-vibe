@@ -12,7 +12,10 @@ every later user message of the Turn is a steer. A subagent's task is the user
 message that starts its Turn. A Turn that another input started, such as a
 subagent's result or a message from another agent, has no start message, so
 each of its user messages is a steer. Context that a client sent with a user
-message never decides. A user message outside any Turn has no source.
+message never decides. A user message outside any Turn has no source. The rows
+the app server keeps beside a target Session (``HostEffectRows``), such as a
+context message sent between Turns, are never input to the rule, so the prompt
+after one is still its Turn's start.
 
 Two cases the history cannot tell apart:
 

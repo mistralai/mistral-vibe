@@ -9,6 +9,7 @@ from typing import Literal, Protocol
 
 from pydantic import JsonValue
 
+from mistralai_vibe_local_harness.vibe._mcp_before_call import BeforeCallStep
 from mistralai_vibe_local_harness.vibe._tool_schemas import ToolsLeftOutSignal
 
 type JsonObject = dict[str, JsonValue]
@@ -147,10 +148,12 @@ class ConnectorRuntimeFailure(Exception):
         *,
         retryable: bool = False,
         retry_after_s: int | None = None,
+        before_call_step: BeforeCallStep | None = None,
     ) -> None:
         self.code = code
         self.retryable = retryable
         self.retry_after_s = retry_after_s
+        self.before_call_step = before_call_step
         super().__init__(message)
 
 

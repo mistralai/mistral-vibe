@@ -167,6 +167,20 @@ def _agent(
             "Register your API Key",
             "Register your API Key inside Mistral Vibe",
         ),
+        (
+            OIDC,
+            _mistral_provider(api_base="https://api.eu.mistral.ai/v1"),
+            None,
+            "Register your API Key",
+            "Register your API Key inside Mistral Vibe",
+        ),
+        (
+            OIDC,
+            _mistral_provider(api_base="https://api.us.mistral.ai/v1"),
+            None,
+            "Register your API Key",
+            "Register your API Key inside Mistral Vibe",
+        ),
     ],
 )
 async def test_terminal_auth_method_follows_the_sign_in_method(

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from types import SimpleNamespace
@@ -14,8 +13,6 @@ import pytest
 
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     AgentConfig,
-    BackgroundProcess,
-    BackgroundProcessesUpdatedEvent,
     Event,
     MessageHistoryEntry,
     Page,
@@ -27,8 +24,6 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     TurnState,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
-    BackgroundProcessOutputChunk,
-    BackgroundProcessStopResponse,
     ConfigReadResponse,
     ConfigWriteResponse,
     EventsReadParams,
@@ -37,11 +32,8 @@ from mistralai_vibe_local_harness.session_api.app_server.session.procedures impo
     TurnStartParams,
     TurnStartResponse,
 )
-from mistralai_vibe_local_harness.session_protocol import BackgroundProcessOutputRead
-from mistralai_vibe_local_harness.vibe import HarnessSessionError
 from mistralai_vibe_local_harness.vibe._runtime_config import LocalModelRoute
 from mistralai_vibe_local_harness.vibe._session_api_extensions import (
-    BACKGROUND_PROCESSES_UPDATED,
     TURN_DETAILS,
     VibeExtensionEvent,
 )
@@ -49,8 +41,6 @@ from vibe.app_server._config_writer import SessionConfigWriter
 from vibe.app_server._session_api_commands import SessionApiCommands
 
 _transport = pytest.importorskip("vibe.app_server._target_session_transport")
-_session = pytest.importorskip("vibe.app_server._target_runtime_session")
-_observations = pytest.importorskip("vibe.app_server._target_observations")
 
 SESSION_ID = "session-1"
 ENTRY_ID = "entry-1"
@@ -278,8 +268,11 @@ async def test_a_target_switch_writes_the_new_thinking_level_and_keeps_the_endpo
         cast(Any, transport),
         cast(Any, None),
         lambda _: (
-            lambda running: {
-                "completion": {**picked, "thinking": f"low on {running['type']}"},
+            lambda current: {
+                "completion": {
+                    **picked,
+                    "thinking": f"low on {current.completion['type']}",
+                },
                 "compaction_completion": picked,
             }
         ),
@@ -357,119 +350,6 @@ async def test_a_write_the_admission_refuses_sends_nothing_and_an_unchanged_one_
     # Assert
     assert transport.written == []
     assert kept.completion == {"model": "a"}
-
-
-def test_a_process_with_a_status_a_newer_runtime_added_is_left_out_of_the_list() -> (
-    None
-):
-    """The Session API reads a status it does not know as ``UnknownValue``;
-    the processes Vibe lists keep the statuses its clients know.
-    """
-    # Prepare
-    transport = _transport.TargetSessionApiTransport(
-        cast(Any, _Attachment()), SESSION_ID, start=None
-    )
-    processes = [
-        BackgroundProcess.model_validate({
-            "processId": process_id,
-            "command": "npm run dev",
-            "status": status,
-            "startedAt": 1,
-        })
-        for process_id, status in (("known", "running"), ("newer", "paused"))
-    ]
-    event = Event(
-        event_id="event-1",
-        emitted_at=1,
-        session_id=SESSION_ID,
-        root_session_id=SESSION_ID,
-        payload=BackgroundProcessesUpdatedEvent(processes=processes),
-    )
-
-    # Do
-    batch = transport._batch([event])
-
-    # Assert
-    [updated] = [
-        item
-        for item in batch.events
-        if isinstance(item, VibeExtensionEvent)
-        and item.type == BACKGROUND_PROCESSES_UPDATED
-    ]
-    listed = cast(Any, updated.data)["processes"]
-    assert [(p["processId"], p["status"]) for p in listed] == [("known", "running")]
-
-
-class _StoppingTransport:
-    session_id = SESSION_ID
-    started = True
-
-    async def stop_background_process(
-        self, process_id: str
-    ) -> BackgroundProcessStopResponse:
-        return BackgroundProcessStopResponse(
-            process=BackgroundProcess.model_validate({
-                "processId": process_id,
-                "command": "npm run dev",
-                "status": "killed_by_host",
-                "startedAt": 1,
-            }),
-            last_event_id="event-1",
-        )
-
-
-@pytest.mark.asyncio
-async def test_a_stopped_process_with_an_end_status_a_newer_runtime_added_reads_as_stopped() -> (
-    None
-):
-    # Prepare
-    session = _session.TargetRuntimeSession(
-        cast(Any, _StoppingTransport()),
-        cwd="/tmp",
-        ephemeral=False,
-        started_by_session_id=None,
-        ended_left_turn=False,
-        on_shutdown=lambda: None,
-        derived=cast(Any, None),
-        provider=None,
-        observations=_observations.TargetObservationQueue(),
-        pins=cast(Any, None),
-    )
-
-    # Do
-    stopped = await session.stop_background_process("process-1")
-
-    # Assert
-    assert (stopped.process_id, stopped.status) == ("process-1", "stopped")
-
-
-def _chunk(data: bytes, cursor: int, *, truncated_before: bool = False) -> Any:
-    return BackgroundProcessOutputChunk(
-        output_base64=base64.b64encode(data).decode("ascii"),
-        cursor=str(cursor),
-        truncated_before=truncated_before,
-    )
-
-
-def test_a_read_from_the_end_past_a_gap_reports_no_older_output_than_kept() -> None:
-    """The stream skipped output the reader fell behind on: what it skipped is
-    gone, so a page that starts at the oldest output kept has nothing older.
-    """
-    # Prepare
-    output = _session._Output.first(_chunk(b"old", 3))
-
-    # Do
-    output.add(_chunk(b"new", 10, truncated_before=True), keep=None)
-    page = output.page(
-        BackgroundProcessOutputRead(
-            process_id="process-1", from_end=True, cursor=0, wait_ms=0, max_bytes=3
-        )
-    )
-
-    # Assert
-    assert (page.output_start_cursor, page.next_cursor) == (7, 10)
-    assert not page.has_more
-    assert page.truncated_before
 
 
 class _ReadAttachment:
@@ -606,55 +486,6 @@ async def test_a_read_with_pages_gets_them() -> None:
     assert read.state.turns is not None and len(read.state.turns.items) == 2
 
 
-class _TerminatedTransport:
-    """A target Session closed while a client reads a process's output."""
-
-    session_id = SESSION_ID
-    started = True
-
-    async def read_background_process_output(
-        self, process_id: str, *, after_cursor: str | None
-    ) -> AsyncIterator[Any]:
-        from mistralai.vibe.harness.app_server.session.transport import (
-            SessionTerminatedError,
-        )
-
-        raise SessionTerminatedError("closed")
-        yield
-
-
-@pytest.mark.asyncio
-async def test_an_output_read_of_a_session_closed_meanwhile_is_process_unavailable() -> (
-    None
-):
-    """As on a local Session whose processes are no longer attached."""
-    # Prepare
-    session = _session.TargetRuntimeSession(
-        cast(Any, _TerminatedTransport()),
-        cwd="/tmp",
-        ephemeral=False,
-        started_by_session_id=None,
-        ended_left_turn=False,
-        on_shutdown=lambda: None,
-        derived=cast(Any, None),
-        provider=None,
-        observations=_observations.TargetObservationQueue(),
-        pins=cast(Any, None),
-    )
-
-    # Do
-    with pytest.raises(HarnessSessionError) as raised:
-        await session.read_background_process_output(
-            BackgroundProcessOutputRead(
-                process_id="process-1", from_end=True, cursor=0, wait_ms=0, max_bytes=10
-            )
-        )
-
-    # Assert
-    assert raised.value.code == "process_unavailable"
-    assert raised.value.details == {"process_id": "process-1"}
-
-
 def _started_at(event_id: str) -> Any:
     async def start() -> str:
         return event_id
@@ -678,7 +509,7 @@ async def test_a_read_after_the_start_has_the_unstarted_bookmark_until_an_event_
     transport = _transport.TargetSessionApiTransport(
         cast(Any, _ReadAttachment()), SESSION_ID, start=_started_at(start_event_id)
     )
-    await transport._ensure_started()
+    await transport.ensure_started()
 
     # Do
     _, extensions = await transport.read_with_extensions(
@@ -719,7 +550,7 @@ async def test_a_stream_at_the_unstarted_bookmark_follows_from_the_start(
     transport = _transport.TargetSessionApiTransport(
         cast(Any, attachment), SESSION_ID, start=_started_at("event-1")
     )
-    await transport._ensure_started()
+    await transport.ensure_started()
 
     # Do
     _ = [
@@ -739,7 +570,7 @@ async def test_a_move_write_ends_even_when_its_first_message_is_cancelled() -> N
     message while the move is sent must not leave the move unsent.
     """
     # Prepare
-    from vibe.app_server._target_session_store import _to_the_end
+    from vibe.app_server._execution import run_to_the_end
 
     sent = asyncio.Event()
     release = asyncio.Event()
@@ -750,7 +581,7 @@ async def test_a_move_write_ends_even_when_its_first_message_is_cancelled() -> N
         await release.wait()
         landed.append("moved")
 
-    caller = asyncio.create_task(_to_the_end(write()))
+    caller = asyncio.create_task(run_to_the_end(write()))
     await sent.wait()
 
     # Do

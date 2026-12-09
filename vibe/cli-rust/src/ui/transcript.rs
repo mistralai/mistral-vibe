@@ -7,17 +7,21 @@ mod difflib;
 mod document;
 mod entry;
 mod layout;
+mod outline;
 mod paint;
 mod preview;
+mod search_highlight;
 mod session_cursor;
 pub mod sticky;
 mod table_cells;
 mod viewport;
+mod waiting;
 
 pub use diff::{gutter_width, language, occurrences, render_edit_diff, DiffOccurrence, DiffRow};
 pub use difflib::{unified_diff, Hunk};
 
 pub(crate) use document::selection_slice;
+pub use outline::{fold_target_at, FoldTarget, Outline};
 pub use preview::{draw_tail, Shown, Tail};
 
 use ratatui::layout::Rect;
@@ -28,22 +32,31 @@ use self::viewport::{document_height, measure, Hitmaps, Viewport};
 use super::{markdown, scrollbar, theme};
 use crate::app::{App, Surface};
 use crate::selection::{RegionId, ScrollTarget};
-use crate::utils::scroll::{absorb_growth, scroll_view};
+use crate::utils::scroll::{absorb_growth, hold_top, scroll_view};
 use crate::utils::transcript_cache::QueueSpacer;
 
 /// Columns right of the content: a blank one, then the scrollbar's, so text never moves when it shows.
-const GUTTER: u16 = 2;
+pub const GUTTER: u16 = 2;
 
-pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
+/// Draw the transcript with `tail` blank rows after its document; return the screen row where they start.
+pub fn draw(app: &mut App, f: &mut Frame, area: Rect, tail: u16) -> i32 {
     crate::mouse::register_region(app, area, crate::mouse::MouseTarget::Transcript);
+    let queue_note = waiting::note(app);
+    let paused = app.queue.header_shortcuts();
+    let queue_hints = crate::ui::loading::queue_hints(app);
+    let area = match &queue_note {
+        // No queued prompt carries the header: the command waits under its own, at the bottom.
+        Some(note) if !waiting::queues_prompts(app) => {
+            waiting::draw_header(f, area, GUTTER, note, paused, &queue_hints)
+        }
+        _ => area,
+    };
     let content_w = area.width.saturating_sub(GUTTER);
     let content_area = Rect {
         width: content_w,
         ..area
     };
     let selected = app.queue.selected.clone();
-    let paused = app.queue.header_shortcuts();
-    let queue_hints = crate::ui::loading::queue_hints(app);
     let rewind = app.rewind.entry_id.clone();
     let raw = app.view.raw;
     let selected_table = app
@@ -55,6 +68,8 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let banner = banner(app, content_w, app.view.transcript.is_empty());
     let details = layout::DetailsContext::of(app);
     let cursor = session_cursor::Cursor::of(app);
+    let search_highlight = search_highlight::SearchHighlight::of(app);
+    let pending_search_scroll = app.transcript_search.pending_scroll.take();
     let selecting = app
         .selection
         .region
@@ -67,6 +82,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
             .region
             .as_ref()
             .is_some_and(|selection| selection.scroll_target == ScrollTarget::Transcript);
+    let older_pages = crate::older_history::pending(app);
     let view = &mut app.view;
     // The gutter, scrollbar included, is outside the selectable content.
     view.selection_region.area = content_area;
@@ -84,12 +100,15 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     view.entry_hitmap.clear();
     view.link_hitmap.clear();
     view.chrome_hitmap.clear();
+    view.outline_hitmap.clear();
     view.raw_hitmap.clear();
     view.table_hitmap.clear();
     view.entry_rows.clear();
     view.banner_cat_area = None;
     let mouse_position = view.mouse_position;
     let pulse_frame = view.pulse_frame;
+    // Rows the last frame's layout left out above: a new trim moves the rows the viewport shows.
+    let last_trimmed = view.transcript_cache.trimmed();
 
     // Measuring stops once entries pass the rows under the banner.
     let banner_rows = measure(banner.lines(), content_w).saturating_add(1);
@@ -99,9 +118,9 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         &view.expanded,
         &view.transcript,
         (paused, raw, details),
-        area.height.saturating_sub(banner_rows),
+        Some(area.height.saturating_sub(banner_rows)),
     )
-    .map(|layout| document_height(banner.lines(), layout, content_w))
+    .map(|layout| document_height(banner.lines(), layout, content_w).saturating_add(tail))
     .filter(|&total| !scroll_view(total, area.height, view.scroll).overflow);
     if let Some(total) = fitting {
         // Short content flows from the top (banner top-left), no scrollbar; the queue stays at the bottom.
@@ -115,6 +134,8 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         // A drag held as the content first overflows keeps the top rows it shows.
         view.last_total = area.height;
         view.at_top = true;
+        // Fitting content's top is offset 0: Home keeps holding it until a page overflows it.
+        view.top_pin = view.top_pin.and(older_pages.then_some(0));
         let top = area.y as i32;
         view.selection_region.top = top;
         let layout = view
@@ -130,6 +151,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
                 entries: &mut view.entry_hitmap,
                 links: &mut view.link_hitmap,
                 chrome: &mut view.chrome_hitmap,
+                outlines: &mut view.outline_hitmap,
                 raws: &mut view.raw_hitmap,
                 tables: &mut view.table_hitmap,
                 rows: &mut view.entry_rows,
@@ -150,9 +172,11 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
                 selected: selected.as_deref(),
                 selected_table: selected_table.as_ref(),
                 paused,
-                queue_hints,
+                queue_hints: &queue_hints,
+                queue_note: queue_note.as_deref(),
                 raw,
                 rewind: rewind.as_deref(),
+                highlight: search_highlight.as_ref(),
             },
         );
         cursor.settle(
@@ -161,7 +185,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
             f,
             (content_area, top + i32::from(banner_rows)),
         );
-        return;
+        return top + i32::from(total - tail + spacer.height);
     }
 
     // Overflow: the scrollbar takes the gutter's last column.
@@ -173,10 +197,10 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         &view.expanded,
         &view.transcript,
         (paused, raw, details),
-        u16::MAX,
+        None,
     )
     .expect("an unbounded layout is cached");
-    let total = document_height(banner.lines(), content_layout, content_w);
+    let total = document_height(banner.lines(), content_layout, content_w).saturating_add(tail);
     let document_top = measure(banner.lines(), content_w).saturating_add(1);
     let pin = sticky::Geometry {
         layout: content_layout,
@@ -199,15 +223,16 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
             },
         )
     });
-    // Scrolled up: keep the viewport on the same lines as the document grows.
+    // Rows trimmed while history streams in are rows it just added above: the kept rows stay put.
+    let newly_trimmed = match preparing {
+        true => 0,
+        false => i64::from(content_layout.trimmed) - i64::from(last_trimmed),
+    };
+    // Scrolled up: keep the viewport on the same lines as the document grows or trims its top.
     if !preparing && anchored.is_none() {
-        absorb_growth(
-            &mut view.scroll,
-            &mut view.scroll_target,
-            total,
-            view.last_total,
-            dragging,
-        );
+        let growth = i64::from(total) - i64::from(view.last_total) + newly_trimmed;
+        let (scroll, target, pin) = (&mut view.scroll, &mut view.scroll_target, &mut view.top_pin);
+        absorb_growth(scroll, target, pin, growth, dragging);
     }
     view.last_total = total;
     if let Some((scroll, target)) = anchored {
@@ -221,6 +246,20 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         view.scroll = scroll;
         view.scroll_target = scroll;
     }
+    if let Some(request) = pending_search_scroll.as_ref() {
+        if let Some(scroll) = search_highlight::resolve_scroll(
+            request,
+            content_layout,
+            &view.transcript,
+            &view.expanded,
+            &mut view.markdown_cache,
+            &pin,
+            (total, area.height, content_w, raw, pulse_frame),
+        ) {
+            view.scroll = scroll;
+            view.scroll_target = scroll;
+        }
+    }
     let shown = (&view.transcript, &view.expanded);
     let scroll = (&mut view.scroll, &mut view.scroll_target);
     let items = cursor.reveal(
@@ -229,10 +268,18 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         content_layout,
         (document_top, total, area.height, pin),
     );
+    let paging = preparing || older_pages;
+    let max_scroll = total.saturating_sub(area.height);
+    hold_top(
+        &mut view.top_pin,
+        &mut view.scroll_target,
+        max_scroll,
+        paging,
+    );
     let scroll = scroll_view(total, area.height, view.scroll);
     view.scroll = scroll.scroll;
     view.at_top = scroll.position == 0;
-    view.scroll_target = view.scroll_target.min(total.saturating_sub(area.height));
+    view.scroll_target = view.scroll_target.min(max_scroll);
     let scrollbar_area = Rect {
         x: area.right().saturating_sub(1),
         width: 1,
@@ -253,6 +300,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
             entries: &mut view.entry_hitmap,
             links: &mut view.link_hitmap,
             chrome: &mut view.chrome_hitmap,
+            outlines: &mut view.outline_hitmap,
             raws: &mut view.raw_hitmap,
             tables: &mut view.table_hitmap,
             rows: &mut view.entry_rows,
@@ -273,9 +321,11 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
             selected: selected.as_deref(),
             selected_table: selected_table.as_ref(),
             paused,
-            queue_hints,
+            queue_hints: &queue_hints,
+            queue_note: queue_note.as_deref(),
             raw,
             rewind: rewind.as_deref(),
+            highlight: search_highlight.as_ref(),
         },
     );
     cursor.paint(
@@ -284,6 +334,9 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         f,
         (content_area, top + i32::from(document_top)),
     );
+    // Rows trimmed above moved the document up: keep a selection on its text.
+    let moved = (-newly_trimmed).clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+    crate::selection::shift(app, RegionId::Main, moved);
     sticky::draw(app, f, content_area, pinned);
     scrollbar::draw(
         app,
@@ -294,5 +347,5 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         area.height,
         scroll.position,
     );
-    super::jump_to_bottom::draw(app, f, content_area);
+    top + i32::from(total - tail)
 }

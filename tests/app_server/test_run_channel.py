@@ -575,3 +575,71 @@ async def test_a_conflicting_mistral_run_key_fails_session_start_in_oidc_mode(
     assert "Conflicting authentication configuration" in response["error"]["message"]
     assert "MISTRAL_API_KEY" in response["error"]["message"]
     assert "sk-conflicting-run-secret" not in response["error"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_per_run_mistral_key_succeeds_on_clean_host_with_oidc_enabled(
+    run_client: _RunClient,
+    sockets: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: Clean host (no persisted ``auth_mechanism.json``, no ambient
+      ``MISTRAL_API_KEY``) with OIDC enabled.
+    *Do*: Start a run channel targeting Mistral with a per-run ``MISTRAL_API_KEY``.
+    *Assert*: The channel binds ``api_key`` (without writing ``auth_mechanism.json``)
+      and ``session/start`` succeeds instead of raising a conflict error.
+    """
+    from vibe.setup.auth._auth_mechanism import read_persisted_auth_mechanism
+
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
+
+    async with FakeAgentServer(sockets[0], tmp_path):
+        init_response = await run_client.call(
+            "1",
+            "initialize",
+            {
+                "clientInfo": {
+                    "name": "run-channel-test",
+                    "version": "1",
+                    "entrypoint": "programmatic",
+                }
+            },
+            open=_open(
+                sockets[0],
+                config={
+                    "active_model": "devstral-latest",
+                    "providers": [
+                        {
+                            "name": "mistral",
+                            "api_base": "https://api.mistral.ai/v1",
+                            "api_key_env_var": "MISTRAL_API_KEY",
+                            "backend": "mistral",
+                        }
+                    ],
+                    "models": [
+                        {
+                            "name": "mistral-vibe-cli-latest",
+                            "provider": "mistral",
+                            "alias": "devstral-latest",
+                        }
+                    ],
+                    "enable_telemetry": False,
+                    "enable_connectors": False,
+                    "enable_model_catalog": False,
+                },
+                credentials={"MISTRAL_API_KEY": "sk-clean-host-run-secret"},
+            ),
+        )
+        assert init_response["result"]["cliAuthMechanism"] == "api_key"
+        await run_client.transport.send({
+            "channelId": "1",
+            "message": {"jsonrpc": "2.0", "method": "initialized", "params": {}},
+        })
+        response = await run_client.call(
+            "1", "session/start", {"agentConfig": {"headless": True}}
+        )
+
+    assert "result" in response, response
+    assert read_persisted_auth_mechanism() is None

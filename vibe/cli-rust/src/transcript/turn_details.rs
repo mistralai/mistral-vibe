@@ -1,5 +1,9 @@
 //! A turn's details: the steps between its prompt and its final answer, one `Worked for` group per segment between the user's rows.
 
+mod elapsed;
+
+use std::ops::RangeInclusive;
+
 use super::{goal_notice, StoredEntry, Transcript};
 use crate::server::{is_discarded_draft, is_steer, HistoryEntry};
 
@@ -21,7 +25,8 @@ pub struct TurnDetails {
     pub messages: usize,
     /// Tool calls in the group.
     pub tools: usize,
-    /// Milliseconds from the row the group follows to the row after it, when both carry a creation time.
+    /// Milliseconds the group worked, as `elapsed::worked_ms` counts them; `None` unless the
+    /// row it follows and the row after it carry a creation time.
     pub elapsed_ms: Option<u64>,
 }
 
@@ -68,7 +73,7 @@ impl Transcript {
         let mut opener = index;
         for at in index + 1..=answer {
             if at == answer || self.opens_steps(at) {
-                groups.extend(self.steps_between(opener, at));
+                groups.extend(self.steps_between(index..=answer, opener, at));
                 opener = at;
             }
         }
@@ -92,8 +97,13 @@ impl Transcript {
         (!(answer..end).any(after)).then_some(answer)
     }
 
-    /// The group of the steps after `opener`, the prompt or a row of the user's own, and before `end`.
-    fn steps_between(&self, opener: usize, end: usize) -> Option<TurnDetails> {
+    /// The group of the steps after `opener`, the prompt or a row of the user's own, and before `end`, in `turn`.
+    fn steps_between(
+        &self,
+        turn: RangeInclusive<usize>,
+        opener: usize,
+        end: usize,
+    ) -> Option<TurnDetails> {
         let steps: Vec<usize> = (opener + 1..end)
             .filter(|&at| self.in_details(at))
             .collect();
@@ -115,7 +125,11 @@ impl Transcript {
             close: last,
             messages,
             tools,
-            elapsed_ms: elapsed_ms(opened, &self.entries[end]),
+            elapsed_ms: elapsed::worked_ms(
+                &self.entries[turn.clone()],
+                opener - turn.start(),
+                end - turn.start(),
+            ),
         })
     }
 
@@ -130,14 +144,65 @@ impl Transcript {
     /// The `Worked for` group key the row `id` opens, set ahead of its details while Ctrl+O expands all.
     pub fn details_key(&self, id: &str) -> Option<String> {
         let index = *self.indices.get(id)?;
+        // A subagent result makes the reply it woke the model after open a group.
+        let index = self.woke_after(index).unwrap_or(index);
+        let id = &self.entries[index].id;
         self.opens_steps(index).then(|| format!("{KEY_PREFIX}{id}"))
     }
 
-    /// A shown row of the user's own (a prompt, a steer, a `!` command, answers) or a goal notice: the steps after it form a new group.
+    /// A shown row of the user's own (a prompt, a steer, a `!` command, answers), a goal notice
+    /// or a reply a subagent's result woke the model after: the steps after it form a new group.
     fn opens_steps(&self, index: usize) -> bool {
-        let stands_apart =
-            self.is_users(index) || goal_notice::is_server_goal(&self.entries[index]);
+        let stands_apart = self.is_users(index)
+            || goal_notice::is_server_goal(&self.entries[index])
+            || self.answers_before_wake(index);
         stands_apart && !self.is_hidden(index)
+    }
+
+    /// A reply the model ended on, then only waited until a subagent's result woke it.
+    fn answers_before_wake(&self, index: usize) -> bool {
+        if !self.is_answer(index) {
+            return false;
+        }
+        let next = (index + 1..self.entries.len()).find(|&at| {
+            self.is_subagent_result(at)
+                || self.is_users(at) && !self.is_hidden(at)
+                || self.is_model_step(at) && !self.is_wait(at)
+        });
+        next.is_some_and(|wake| self.woke_after(wake) == Some(index))
+    }
+
+    /// The reply the subagent result at `index` woke the model after, when the user asked it
+    /// something after the subagent started: that reply answered them and stays shown.
+    fn woke_after(&self, index: usize) -> Option<usize> {
+        if !self.is_subagent_result(index) {
+            return None;
+        }
+        let shown_users = |at: &usize| self.is_users(*at) && !self.is_hidden(*at);
+        let reply = (0..index)
+            .rev()
+            .take_while(|at| !shown_users(at))
+            .find(|&at| self.is_model_step(at) && !self.is_wait(at))
+            .filter(|&at| self.is_answer(at))?;
+        // A subagent this segment started is the reply's own work: the reply is a step.
+        let spawned = (0..reply)
+            .rev()
+            .take_while(|at| !shown_users(at))
+            .any(|at| super::subagent::is_effect(&self.entries[at].typed) && !self.is_wait(at));
+        (!spawned).then_some(reply)
+    }
+
+    /// A subagent's result reaching the session: a completed one attaches to its spawn row.
+    fn is_subagent_result(&self, index: usize) -> bool {
+        let typed = &self.entries[index].typed;
+        matches!(typed, HistoryEntry::AgentResult(_))
+            || super::subagent::notification(typed).is_some()
+    }
+
+    /// The model waiting for background work or a subagent.
+    fn is_wait(&self, index: usize) -> bool {
+        matches!(&self.entries[index].typed, HistoryEntry::Effect(effect)
+            if effect.is_model_wait() || effect.is_subagent_wait())
     }
 
     /// The last step of `details` that paints a row: a folded tool group paints only its first call.
@@ -223,11 +288,6 @@ impl Transcript {
             _ => false,
         }
     }
-}
-
-fn elapsed_ms(prompt: &StoredEntry, answer: &StoredEntry) -> Option<u64> {
-    let created = |stored: &StoredEntry| stored.raw["createdAt"].as_u64();
-    created(answer)?.checked_sub(created(prompt)?)
 }
 
 fn is_user(stored: &StoredEntry) -> bool {

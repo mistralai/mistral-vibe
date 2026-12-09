@@ -63,6 +63,7 @@ from vibe.core.tools.utils import (
 from vibe.core.utils import is_windows
 from vibe.core.workspace import Workspace
 from vibe.observability.logging import logger
+from vibe.utils.session_environment import session_environ
 
 if TYPE_CHECKING:
     from vibe.core.config import VibeConfigSchema
@@ -944,7 +945,7 @@ class WindowsShellPermissionMixin[ConfigT: BashToolConfig](
             command_cwd=command_cwd,
             workspace=self.workspace,
             scratchpad_dir=self.scratchpad_dir,
-            environment={**os.environ, **(env or {})},
+            environment={**session_environ(), **(env or {})},
             supplied_cwd=cwd,
             sensitive_patterns=self.config.sensitive_file_patterns,
             pipe_sources=_windows_pipe_sources(command, command_parts),

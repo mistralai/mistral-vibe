@@ -128,7 +128,7 @@ async def test_http_client_attaches_only_access_token_and_does_not_replay_401(
 @pytest.mark.asyncio
 async def test_flag_off_never_calls_token_resolver(credentials, monkeypatch):
     provider, target, resolver, _ = credentials
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED")
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     with pytest.raises(OidcError, match="disabled"):
         await provider.resolve(target)
     resolver.assert_not_awaited()

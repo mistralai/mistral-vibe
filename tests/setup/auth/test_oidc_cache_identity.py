@@ -50,11 +50,8 @@ def _cached_key() -> str | None:
 
 @pytest.fixture
 def credentials(monkeypatch, tmp_path):
-    from vibe.core.config import (
-        EnvValueOrigin,
-        forget_env_value_origin,
-        record_env_value_origin,
-    )
+    from tests.conftest import forget_env_value_origin
+    from vibe.core.config import EnvValueOrigin, record_env_value_origin
 
     for name in list(os.environ):
         if name.startswith("VIBE_CLI_OIDC_"):
@@ -653,7 +650,7 @@ async def test_disabled_remote_features_do_not_discover_oidc_tenant(
 
 
 def test_disabled_oidc_preserves_api_key_cache_keys(credentials, monkeypatch):
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED")
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.setenv("MISTRAL_API_KEY", "api-key")
     monkeypatch.setattr(
         OidcCredentialStore, "_load", lambda self: pytest.fail("OIDC read")

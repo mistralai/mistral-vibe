@@ -112,7 +112,7 @@ fn finish_turn_reading_a_file(runtime: &mut SynchronousRuntime, turn_id: &str, t
             result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_completed_tool_result(tool, &result),
+                .observe_completed_tool_result(tool, &result, 0),
         )
         .only_action();
     runtime.finish_turn_with_text(turn_id, &completion, "the notes say hello");

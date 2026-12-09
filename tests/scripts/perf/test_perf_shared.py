@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from scripts.perf import __main__ as perf_main, shared, shared_probe
+from scripts.perf import __main__ as perf_main, shared, shared_budget, shared_probe
 from scripts.perf.launch import Launcher, Variant
 
 
@@ -202,6 +202,46 @@ def test_shared_probe_collects_light_and_traced_snapshots(
         assert s2["top_traced_diff_prev"] == []
 
 
+_READ_STORES_PROBE_SCRIPT = """
+import json, sys
+sys.path.insert(0, {perf!r})
+import shared_probe
+
+class SharedReadStores:
+    def __init__(self, count, size):
+        self.count, self.size = count, size
+    def __len__(self):
+        return self.count
+    def retained_bytes(self):
+        return self.size
+
+probe = shared_probe.SharedProbe()
+none = probe.take_snapshot()
+kept = [SharedReadStores(2, 300), SharedReadStores(1, 40)]
+print(json.dumps({{"none": none, "some": probe.take_snapshot(), "kept": len(kept)}}))
+"""
+
+
+@pytest.mark.timeout(60)
+def test_shared_probe_reports_what_the_read_store_pools_hold(tmp_path: Path) -> None:
+    script = tmp_path / "probe_read_stores.py"
+    script.write_text(
+        _READ_STORES_PROBE_SCRIPT.format(perf=str(Path(shared_probe.__file__).parent))
+    )
+
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+
+    data = json.loads(result.stdout)
+    assert data["none"]["read_stores"] == {"count": 0, "bytes": 0}
+    assert data["some"]["read_stores"] == {"count": 3, "bytes": 340}
+
+
 def _make_snap(
     *,
     fp: float,
@@ -345,6 +385,129 @@ def test_finalize_scenario_computes_steady_state_deltas() -> None:
     assert summary["steady_wall_ms_per_session"] == 200.0
     assert summary["total_http_clients"] == 20
     assert summary["steady_traced_kib_per_session"] == 2048.0
+
+
+def test_finalize_scenario_reports_the_bytes_each_session_keeps() -> None:
+    def snap(bytes_total: int) -> dict[str, Any]:
+        return {
+            **_make_snap(fp=100.0, rss=110.0),
+            "bytes_total": bytes_total,
+            "chunk_body_pool_bytes": bytes_total // 10,
+        }
+
+    scenario = shared.finalize_scenario(
+        name="history",
+        counts=(1, 3),
+        snapshots={
+            "0_sessions": snap(1_000_000),
+            "1_sessions": snap(1_500_000),
+            "3_sessions": snap(2_700_000),
+            "after_close": snap(1_100_000),
+        },
+        step_walls={"1_sessions": 0.1, "3_sessions": 0.2},
+    )
+
+    assert scenario["summary"]["steady_bytes_per_session"] == 600_000
+    assert scenario["summary"]["post_close_bytes"] == 100_000
+    assert scenario["summary"]["post_close_chunk_body_bytes"] == 110_000
+
+
+_BYTES_PROBE_SCRIPT = """
+import json, sys
+sys.path.insert(0, {perf!r})
+import shared_probe
+
+probe = shared_probe.SharedProbe(count_bytes=True)
+before = probe.take_snapshot()
+class Slotted:
+    __slots__ = ("payload",)
+    def __init__(self):
+        self.payload = bytes(11_000)
+
+kept = [
+    {{"body": bytes(50_000)}},
+    (bytes(7_000), "x"),
+    [bytes(3_000)],
+    Slotted(),
+    {{"outer": {{"inner": bytes(9_000)}}}},
+]
+after = probe.take_snapshot()
+print(json.dumps({{"before": before, "after": after, "kept": len(kept)}}))
+"""
+
+
+@pytest.mark.timeout(60)
+def test_shared_probe_counts_the_bytes_objects_the_process_holds(
+    tmp_path: Path,
+) -> None:
+    script = tmp_path / "probe_bytes.py"
+    script.write_text(
+        _BYTES_PROBE_SCRIPT.format(perf=str(Path(shared_probe.__file__).parent))
+    )
+
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+
+    data = json.loads(result.stdout)
+    assert data["after"]["bytes_total"] - data["before"]["bytes_total"] == 80_000
+
+
+_POOL_PROBE_SCRIPT = """
+import gc, json, sys, types
+sys.path.insert(0, {perf!r})
+import shared_probe
+from collections import OrderedDict
+
+class Pool:
+    def __init__(self):
+        self._bodies = OrderedDict()
+    @property
+    def size(self):
+        return sum(len(body) for body in self._bodies.values())
+
+storage = types.ModuleType("mistralai_vibe_local_harness.vibe._storage")
+storage._CHUNK_BODIES = Pool()
+sys.modules[storage.__name__] = storage
+if {freeze!r}:
+    gc.freeze()
+
+probe = shared_probe.SharedProbe(count_bytes=True)
+before = probe.take_snapshot()
+storage._CHUNK_BODIES._bodies[(1, "a")] = bytes(1_000_000)
+after = probe.take_snapshot()
+print(json.dumps({{"before": before, "after": after}}))
+"""
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("freeze", [True, False])
+def test_shared_probe_counts_the_chunk_body_pool_once_even_after_gc_freeze(
+    tmp_path: Path, freeze: bool
+) -> None:
+    script = tmp_path / "probe_pool.py"
+    script.write_text(
+        _POOL_PROBE_SCRIPT.format(
+            perf=str(Path(shared_probe.__file__).parent), freeze=freeze
+        )
+    )
+
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+
+    data = json.loads(result.stdout)
+    assert data["after"]["bytes_total"] - data["before"]["bytes_total"] == 1_000_000
+    assert data["after"]["chunk_body_pool_bytes"] == 1_000_000
+    assert data["before"]["chunk_body_pool_bytes"] == 0
 
 
 def test_render_run_and_compare_markdown_show_deltas_and_retainers() -> None:
@@ -494,6 +657,7 @@ def test_scenario_history_orchestration_with_stub_driver(
             self.requests: list[tuple[str, str, dict[str, Any]]] = []
             self.closed_channels: list[str] = []
             self.stopped = False
+            self.reads_held = 0
 
         def new_channel(self) -> str:
             self._ch += 1
@@ -503,6 +667,10 @@ def test_scenario_history_orchestration_with_stub_driver(
             self, channel: str, method: str, params: dict[str, Any], **_kw: Any
         ) -> dict[str, Any]:
             self.requests.append((channel, method, params))
+            if method == "session/read":
+                self.reads_held = 2
+            elif method == "session/resume":
+                self.reads_held = 0
             if method == "session/start":
                 return {"state": {"session": {"id": f"sess-{channel}"}}}
             return {}
@@ -528,11 +696,16 @@ def test_scenario_history_orchestration_with_stub_driver(
 
         async def snapshot(self) -> dict[str, Any]:
             self.snap_calls += 1
-            return _make_snap(
+            snap = _make_snap(
                 fp=100.0 + self.snap_calls * 10.0,
                 rss=110.0 + self.snap_calls * 10.0,
                 cpu_s=float(self.snap_calls),
             )
+            snap["read_stores"] = {
+                "count": self.app.reads_held,
+                "bytes": 2048 * self.app.reads_held,
+            }
+            return snap
 
     drivers: list[StubDriver] = []
 
@@ -544,6 +717,7 @@ def test_scenario_history_orchestration_with_stub_driver(
         *,
         control_dir: Path | None,
         traced: bool,
+        count_bytes: bool = False,
     ) -> StubDriver:
         drv = StubDriver(probed=control_dir is not None)
         drivers.append(drv)
@@ -569,7 +743,13 @@ def test_scenario_history_orchestration_with_stub_driver(
         for _, method, params in drivers[1].app.requests
         if method == "session/resume"
     ]
-    assert resumed_ids == ["sess-2", "sess-3"]
+    viewed_ids = [
+        params["sessionId"]
+        for _, method, params in drivers[1].app.requests
+        if method == "session/read"
+    ]
+    assert viewed_ids == ["sess-2", "sess-3"]
+    assert resumed_ids == ["sess-2", "sess-3", "sess-2", "sess-3"]
     assert res["status"] == "ok"
     assert res["turns"] == 2
     assert set(res["snapshots"]) == {
@@ -577,8 +757,227 @@ def test_scenario_history_orchestration_with_stub_driver(
         "1_sessions",
         "2_sessions",
         "after_close",
+        "after_views",
+        "after_views_closed",
     }
+    assert res["snapshots"]["after_views"]["read_stores"]["count"] == 2
+    assert res["summary"]["post_close_read_store_bytes"] == 0
     assert drivers[0].app.stopped and drivers[1].app.stopped
+
+
+def test_the_target_history_scenario_views_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(shared, "SETTLE_DELAY_S", 0.0)
+    monkeypatch.setattr(shared, "POST_CLOSE_DELAY_S", 0.0)
+    requests: list[str] = []
+
+    class StubApp:
+        def __init__(self) -> None:
+            self._ch = 1
+
+        def new_channel(self) -> str:
+            self._ch += 1
+            return str(self._ch)
+
+        async def request(
+            self, channel: str, method: str, params: dict[str, Any], **_kw: Any
+        ) -> dict[str, Any]:
+            requests.append(method)
+            if method == "session/start":
+                return {"state": {"session": {"id": f"sess-{channel}"}}}
+            return {}
+
+        async def stop(self, **_kw: Any) -> None:
+            pass
+
+    class StubDriver:
+        def __init__(self) -> None:
+            self.app = StubApp()
+            self.snap_calls = 0
+
+        async def init_channel(self, channel: str) -> None:
+            pass
+
+        async def close_channel(self, channel: str) -> None:
+            pass
+
+        async def run_turn(self, channel: str, session_id: str, text: str) -> None:
+            pass
+
+        async def snapshot(self) -> dict[str, Any]:
+            self.snap_calls += 1
+            return _make_snap(fp=100.0, rss=110.0, cpu_s=float(self.snap_calls))
+
+    async def fake_spawn(*_args: Any, **_kwargs: Any) -> StubDriver:
+        return StubDriver()
+
+    monkeypatch.setattr(shared, "_spawn_driver", fake_spawn)
+    launcher = Launcher(Variant.parse(".@target"), tmp_path, "c" * 40)
+    spec = shared.SharedSpec(scenarios=("history",), counts=(1, 2), turns=2)
+    workdir = tmp_path / "repo"
+    workdir.mkdir()
+
+    res = asyncio.run(
+        shared.run_scenario_history(
+            launcher, workdir, spec, scratch_root=tmp_path / "run_hist"
+        )
+    )
+
+    assert "session/read" not in requests
+    assert set(res["snapshots"]) == {
+        "0_sessions",
+        "1_sessions",
+        "2_sessions",
+        "after_close",
+    }
+    assert "post_close_read_store_bytes" not in res["summary"]
+
+
+def test_the_first_send_scenario_sends_a_turn_to_each_session_it_resumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(shared, "SETTLE_DELAY_S", 0.0)
+    monkeypatch.setattr(shared, "POST_CLOSE_DELAY_S", 0.0)
+    events: list[tuple[str, str]] = []
+
+    class StubApp:
+        def __init__(self) -> None:
+            self._ch = 1
+
+        def new_channel(self) -> str:
+            self._ch += 1
+            return str(self._ch)
+
+        async def request(
+            self, channel: str, method: str, params: dict[str, Any], **_kw: Any
+        ) -> dict[str, Any]:
+            events.append((method, str(params.get("sessionId", ""))))
+            if method == "session/start":
+                return {"state": {"session": {"id": f"sess-{channel}"}}}
+            return {}
+
+        async def stop(self, **_kw: Any) -> None:
+            pass
+
+    class StubDriver:
+        def __init__(self) -> None:
+            self.app = StubApp()
+            self.snap_calls = 0
+
+        async def init_channel(self, channel: str) -> None:
+            pass
+
+        async def close_channel(self, channel: str) -> None:
+            pass
+
+        async def run_turn(self, channel: str, session_id: str, text: str) -> None:
+            events.append(("turn", session_id))
+
+        async def snapshot(self) -> dict[str, Any]:
+            self.snap_calls += 1
+            return _make_snap(fp=100.0, rss=110.0, cpu_s=float(self.snap_calls))
+
+    probed_with_bytes: list[bool] = []
+
+    async def fake_spawn(*_args: Any, **kwargs: Any) -> StubDriver:
+        if kwargs["control_dir"] is not None:
+            probed_with_bytes.append(kwargs.get("count_bytes", False))
+        return StubDriver()
+
+    monkeypatch.setattr(shared, "_spawn_driver", fake_spawn)
+    launcher = Launcher(Variant.parse(".@local"), tmp_path, "c" * 40)
+    spec = shared.SharedSpec(scenarios=("first_send",), counts=(1, 2), turns=1)
+    workdir = tmp_path / "repo"
+    workdir.mkdir()
+
+    res = asyncio.run(
+        shared.run_scenario_first_send(
+            launcher, workdir, spec, scratch_root=tmp_path / "run_first_send"
+        )
+    )
+
+    after_populate = events[events.index(("session/resume", "sess-2")) :]
+    assert [e for e in after_populate if e[0] in {"session/resume", "turn"}] == [
+        ("session/resume", "sess-2"),
+        ("turn", "sess-2"),
+        ("session/resume", "sess-3"),
+        ("turn", "sess-3"),
+    ]
+    assert probed_with_bytes == [True]
+    assert res["name"] == "first_send"
+    assert res["status"] == "ok"
+    assert "session/read" not in {method for method, _ in events}
+    assert set(res["snapshots"]) == {
+        "0_sessions",
+        "1_sessions",
+        "2_sessions",
+        "after_close",
+    }
+    assert "post_close_read_store_bytes" not in res["summary"]
+
+
+def test_run_variant_skips_the_local_only_first_send_scenario_on_target(
+    tmp_path: Path,
+) -> None:
+    launcher = Launcher(Variant.parse(".@target"), tmp_path, "b" * 40)
+    spec = shared.SharedSpec(scenarios=("first_send",), counts=(1, 2), turns=2)
+
+    result = asyncio.run(shared.run_variant(launcher, spec))
+
+    assert result["scenarios"]["first_send"]["status"] == "skipped"
+
+
+def test_only_the_scenarios_that_guard_the_bytes_a_session_keeps_get_that_budget() -> (
+    None
+):
+    first_send = _sample_report("a@local", fp20=180.0, http20=1)
+    for name in ("empty", "first_send"):
+        first_send["scenarios"][name] = {
+            **first_send["scenarios"]["empty"],
+            "summary": {
+                "steady_bytes_per_session": 5,
+                "post_close_chunk_body_bytes": 0,
+                "total_http_clients": 1,
+            },
+            "counts": [1, 3],
+        }
+
+    limits = shared_budget.updated([first_send])["local"]
+
+    assert limits["first_send"]["steady_bytes_per_session"] == 1 << 20
+    assert limits["first_send"]["post_close_chunk_body_bytes"] == 0
+    assert "steady_bytes_per_session" not in limits["empty"]
+    assert "post_close_chunk_body_bytes" not in limits["empty"]
+
+
+def test_a_padded_history_turn_carries_a_distinct_padding_of_the_promised_size() -> (
+    None
+):
+    plain = shared.history_prompt(1, 1)
+    first = shared.history_prompt(1, 1, padded=True)
+    other = shared.history_prompt(1, 2, padded=True)
+
+    assert plain == "Session 1 turn 1: summarize shared resource pooling."
+    assert first.startswith(plain)
+    assert len(first) >= shared.HISTORY_TURN_PADDING_BYTES
+    assert first == shared.history_prompt(1, 1, padded=True)
+    assert first[len(plain) :] != other[len(plain) :]
+
+
+def test_the_first_send_history_is_big_enough_for_its_bytes_budget_to_catch_a_twin() -> (
+    None
+):
+    budget = shared_budget.load()["runtimes"]["local"]["first_send"][
+        "steady_bytes_per_session"
+    ]
+    turns = shared_budget.load()["runtimes"]["local"]["first_send"]["turns"]
+
+    # The history is held twice by a store that keeps its encoded chunks: as the
+    # checkpoint's messages and as the projection's entries.
+    twin = 2 * shared.HISTORY_TURN_PADDING_BYTES * turns
+
+    assert twin >= 1.5 * budget
 
 
 def test_delta_cell_handles_zero_to_negative_as_improvement() -> None:
@@ -651,11 +1050,24 @@ def test_shared_fake_model_reuses_keepalive_connection_and_supports_non_streamin
     assert "data: [DONE]" in resp2
 
 
-def test_shared_probe_excludes_self_cpu_and_does_not_retain_raw_snapshots() -> None:
-    import tracemalloc
+def _run_isolated_probe(script: Path, body: str) -> None:
+    perf_dir = str(Path(shared_probe.__file__).resolve().parent)
+    script.write_text(
+        f"import sys\nsys.path.insert(0, {perf_dir!r})\nimport shared_probe\n"
+        + textwrap.dedent(body),
+        encoding="utf-8",
+    )
+    # Isolate the heap; the child timeout allows cleanup before pytest's guard.
+    subprocess.run([sys.executable, "-I", str(script)], check=True, timeout=45)
 
-    was_tracing = tracemalloc.is_tracing()
-    try:
+
+@pytest.mark.timeout(60)
+def test_shared_probe_excludes_self_cpu_and_does_not_retain_raw_snapshots(
+    tmp_path: Path,
+) -> None:
+    _run_isolated_probe(
+        tmp_path / "probe_snapshot_retention.py",
+        """
         probe = shared_probe.SharedProbe(traced=True)
         s1 = probe.take_snapshot()
         kept = ["x" * 1024 for _ in range(200)]
@@ -670,9 +1082,33 @@ def test_shared_probe_excludes_self_cpu_and_does_not_retain_raw_snapshots() -> N
         for item in (*s2["top_traced_diff_prev"], *s3["top_traced_diff_prev"]):
             assert "shared_probe.py" not in item["loc"]
             assert "tracemalloc.py" not in item["loc"]
-    finally:
-        if not was_tracing and tracemalloc.is_tracing():
-            tracemalloc.stop()
+        """,
+    )
+
+
+@pytest.mark.parametrize(("flag", "counted"), [("1", True), ("0", False)])
+@pytest.mark.timeout(60)
+def test_the_probe_counts_bytes_only_when_the_environment_asks(
+    tmp_path: Path, flag: str, counted: bool
+) -> None:
+    _run_isolated_probe(
+        tmp_path / "probe_bytes_from_env.py",
+        f"""
+        import os
+
+        # Exercise the environment flag without running the snapshot server.
+        shared_probe.serve_snapshots = lambda *_args: None
+        os.environ["VIBE_SHARED_PROBE_DIR"] = {str(tmp_path)!r}
+        os.environ["VIBE_SHARED_PROBE_BYTES"] = {flag!r}
+        os.environ.pop("VIBE_SHARED_PROBE_TRACED", None)
+        os.environ.pop("VIBE_SHARED_PROBE_SUBAGENT_IDLE_UNLOAD_S", None)
+
+        probe = shared_probe.install_from_env()
+
+        assert probe is not None
+        assert (probe.take_snapshot()["bytes_total"] is not None) is {counted!r}
+        """,
+    )
 
 
 def test_shared_compare_disambiguates_colliding_variant_labels(

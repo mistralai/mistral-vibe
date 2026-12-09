@@ -8,6 +8,9 @@ use super::{Transcript, TURN_DETAILS_PREFIX};
 impl Transcript {
     /// Fold `id` open or shut in `expanded`; `None` when it does not fold, else whether it opened.
     pub fn toggle_fold(&self, expanded: &mut HashSet<String>, id: &str) -> Option<bool> {
+        if super::is_paste_key(id) {
+            return self.toggle_paste(expanded, id);
+        }
         if !self.is_expandable(id) {
             return None;
         }
@@ -26,5 +29,10 @@ impl Transcript {
             expanded.insert(id.to_owned());
         }
         Some(reveal)
+    }
+
+    /// Whether navigation mode can fold `id`: an expandable entry, or a prompt holding a collapsed paste.
+    pub fn folds(&self, id: &str) -> bool {
+        self.is_expandable(id) || self.holds_paste(id)
     }
 }

@@ -22,6 +22,7 @@ pub fn default_provider() -> ProviderView {
         browser_auth_base_url: Some(DEFAULT_MISTRAL_BROWSER_AUTH_URL.into()),
         browser_auth_api_base_url: Some(DEFAULT_MISTRAL_BROWSER_AUTH_API_URL.into()),
         browser_auth_allow_origin_rewrite: false,
+        allow_mistral_api_key_setup: None,
     }
 }
 
@@ -36,9 +37,6 @@ pub struct OnboardingContext {
     /// client-side guess: it also weighs the provider's backend.
     pub supports_browser_sign_in: bool,
     pub oidc_enabled: bool,
-    /// Whether the server permits storing a Mistral API key on this setup
-    /// flow (from `SetupStatus.allowMistralApiKeySetup`).
-    pub allow_mistral_api_key_setup: bool,
     /// The server-resolved TLS trust flag (ADR 0015).
     pub enable_system_trust_store: bool,
     /// The administrator-pinned console URL (`VIBE_CUSTOM_CONSOLE_URL`), when
@@ -62,7 +60,6 @@ impl Default for OnboardingContext {
             theme: "auto".into(),
             supports_browser_sign_in: true,
             oidc_enabled: false,
-            allow_mistral_api_key_setup: true,
             enable_system_trust_store: false,
             pinned_console_url: None,
             sign_in_urls_derived: false,
@@ -93,11 +90,6 @@ impl OnboardingContext {
             theme,
             supports_browser_sign_in: status.supports_browser_sign_in,
             oidc_enabled: status.oidc_enabled,
-            // Legacy skew fallback when an older server omits `allowMistralApiKeySetup`
-            // (or when the rollout flag is off): mirrors `credentials::oidc::uses_oidc_for_client`.
-            allow_mistral_api_key_setup: status
-                .allow_mistral_api_key_setup
-                .unwrap_or(!status.oidc_enabled),
             enable_system_trust_store: status.enable_system_trust_store,
             pinned_console_url: status.pinned_console_url.clone(),
             sign_in_urls_derived: status.sign_in_urls_derived,

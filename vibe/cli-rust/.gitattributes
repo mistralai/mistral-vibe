@@ -1,0 +1,2 @@
+# Keep vendored sources byte-identical to upstream on every checkout, line endings included.
+vendor/** -text

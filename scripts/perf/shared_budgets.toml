@@ -1,0 +1,265 @@
+# Ceilings for `python -m scripts.perf.shared_budget check`. Written by `shared_budget update`.
+# Seeded from macOS runs; Linux CI build 422438 of dashboard-prs agreed within 2 fds and 1 %
+# gc objects. Re-ratchet from the lane's `perf-budget/shared-*.json` artifacts (README, "Ratcheting
+# budgets"). `post_close_live_children` has a floor of 2: one transient child.
+# `target_memory` (target runtime only): Linux CI build 439333 of dashboard-prs (9 repeats),
+# limits at the worst median of 3 repeats plus headroom; `shared_budget lower` only lowers them.
+# Its CPU and work rows: Linux CI builds 440649 (9 repeats, 3 work runs) and 440634 (lane run).
+# Lowered once #95722 and #95724 landed: lane build 443228 (three reports of one head) and five
+# earlier lane attempts on main, pooled, worst median of 3 plus headroom; the two turn `fsyncs`
+# rows were raised to what main does (README, "Main moved").
+
+[why]
+total_http_clients = "Each httpx/httpx2 client builds its own connection pool and TLS context instead of reusing the process-shared transport."
+post_close_live_children = "Children still alive after every session closed: the background worker, plus slack for one transient child; a stdio MCP server that outlives its sessions shows here."
+peak_open_fds = "File descriptors the process holds with every session open."
+post_close_open_fds = "File descriptors still held after every session closed: a leak per session shows here."
+steady_open_fds_per_session = "File descriptors each extra session (and its subagents) keeps open."
+post_close_read_store_bytes = "Decoded history the shared read-store cache still holds after every viewed session was opened and closed again: a read that an open does not retire, or one too big to keep, shows here."
+steady_bytes_per_session = "Payload bytes of the `bytes` objects each extra held session keeps once it has published (first send): the encoded twin of its history, or a chunk cache of its own, shows here. On the commit before the chunk plans dropped their bodies it measured 2.0 MiB per session at 48 KiB per turn over 20 turns; after, a few bytes."
+post_close_chunk_body_bytes = "Verified chunk bodies the process-wide pool still holds after every session closed (first send): a store whose bodies are not given back when it is dropped or deleted shows here. The probe reads the pool itself, which the app server's gc.freeze() hides from the object walk."
+steady_gc_objects_per_session = "Live Python objects each extra session (and its subagents) adds, after gc.collect()."
+gc_objects_per_child_loaded = "Live Python objects each settled, loaded subagent holds (subagent_memory, `<history>_<children>_` prefix)."
+children_loaded_after_close = "Subagent Sessions still loaded after the root closed: a subagent that outlives its session shows here."
+open_fds_per_child_loaded = "File descriptors each settled, loaded subagent keeps open."
+peak_mib = "The highest the app server's memory went during the phase and the second after it, over its level just before the phase (macOS: physical footprint; Linux: peak resident set, `VmHWM`). `attach` is `session/resume`, `turn` one turn with big tool outputs, `reopen` an attach after a close."
+held_mib = "What the app server still holds after the phase, over its level before the session was touched: memory the session keeps, or the allocator does not give back."
+cpu_s = "Seconds of process CPU (user + system, all threads) in the phase and the second after it, median of 3 fresh app servers. Loose: a phase that costs 2x what it did shows here; the limit sits above the highest build seen on Linux CI."
+store_read_mib = "MiB the app server opened for reading from the saved session (`target/session.json` and `session.record.json`) in the phase: the same session parsed again shows here."
+store_written_mib = "MiB the app server replaced of the saved session in the phase: a record rewritten once more per event shows here."
+store_writes = "Times the saved session was replaced on disk in the phase: one rewrite more per event shows here, exactly."
+fsyncs = "`fsync` calls under the Vibe home or the project in the phase."
+json_dump_kib = "KiB of text `json.dumps` produced in Python in the phase: model input or session state serialized again shows here."
+core_restores = "Times the Core was rebuilt from a saved record (`HarnessSession.restore`) in the phase: a restore on a turn, or a second one on attach, shows here."
+worker_restores = "Times a Session was re-bound to its Runtime (`LocalSessionExecution.restore`) in the phase."
+
+[runtimes.local.empty]
+counts = [1, 3]
+peak_open_fds = 23
+post_close_live_children = 2
+post_close_open_fds = 20
+steady_gc_objects_per_session = 7593
+steady_open_fds_per_session = 3
+total_http_clients = 1
+
+[runtimes.local.first_send]
+counts = [1, 3]
+peak_open_fds = 21
+post_close_chunk_body_bytes = 0
+post_close_live_children = 2
+post_close_open_fds = 18
+steady_bytes_per_session = 1048576
+steady_gc_objects_per_session = 9612
+steady_open_fds_per_session = 3
+total_http_clients = 1
+turns = 20
+
+[runtimes.local.history]
+counts = [1, 3]
+peak_open_fds = 20
+post_close_live_children = 2
+post_close_open_fds = 17
+post_close_read_store_bytes = 0
+steady_gc_objects_per_session = 7187
+steady_open_fds_per_session = 3
+total_http_clients = 0
+turns = 20
+
+[runtimes.local.stdio_mcp]
+counts = [1, 3]
+mcp_servers = 2
+peak_open_fds = 29
+post_close_live_children = 2
+post_close_open_fds = 20
+steady_gc_objects_per_session = 9278
+steady_open_fds_per_session = 3
+total_http_clients = 1
+
+[runtimes.local.subagent_memory]
+counts = [1, 5, 32]
+histories = ["small", "large"]
+idle_s = 25.0
+idle_unload_s = 20.0
+large_1_children_loaded_after_close = 0
+large_1_gc_objects_per_child_loaded = 40449
+large_1_open_fds_per_child_loaded = 4
+large_32_children_loaded_after_close = 0
+large_32_gc_objects_per_child_loaded = 6860
+large_32_open_fds_per_child_loaded = 3
+large_5_children_loaded_after_close = 0
+large_5_gc_objects_per_child_loaded = 12692
+large_5_open_fds_per_child_loaded = 4
+large_reply_bytes = 100000
+large_rounds = 6
+relief = false
+small_1_children_loaded_after_close = 0
+small_1_gc_objects_per_child_loaded = 36133
+small_1_open_fds_per_child_loaded = 4
+small_32_children_loaded_after_close = 0
+small_32_gc_objects_per_child_loaded = 4558
+small_32_open_fds_per_child_loaded = 3
+small_5_children_loaded_after_close = 0
+small_5_gc_objects_per_child_loaded = 10090
+small_5_open_fds_per_child_loaded = 4
+
+[runtimes.local.subagents]
+counts = [1, 3]
+peak_open_fds = 29
+post_close_live_children = 2
+post_close_open_fds = 20
+steady_gc_objects_per_session = 13083
+steady_open_fds_per_session = 5
+subagents = 2
+total_http_clients = 1
+
+[runtimes.target.empty]
+counts = [1, 3]
+peak_open_fds = 22
+post_close_live_children = 2
+post_close_open_fds = 19
+steady_gc_objects_per_session = 6535
+steady_open_fds_per_session = 3
+total_http_clients = 6
+
+[runtimes.target.history]
+counts = [1, 3]
+peak_open_fds = 20
+post_close_live_children = 2
+post_close_open_fds = 17
+steady_gc_objects_per_session = 8133
+steady_open_fds_per_session = 3
+total_http_clients = 3
+turns = 20
+
+[runtimes.target.subagents]
+counts = [1, 3]
+peak_open_fds = 28
+post_close_live_children = 2
+post_close_open_fds = 19
+steady_gc_objects_per_session = 12013
+steady_open_fds_per_session = 5
+subagents = 2
+total_http_clients = 24
+
+[runtimes.target.target_memory]
+shapes_turns = [12, 96]
+t12_attach_core_restores = 2
+t12_attach_cpu_s = 0.8
+t12_attach_fsyncs = 5
+t12_attach_held_mib = 166
+t12_attach_json_dump_kib = 6344
+t12_attach_peak_mib = 166
+t12_attach_store_read_mib = 50.0
+t12_attach_store_writes = 3
+t12_attach_store_written_mib = 15.8
+t12_attach_worker_restores = 1
+t12_close_core_restores = 0
+t12_close_cpu_s = 0.3
+t12_close_fsyncs = 2
+t12_close_held_mib = 218
+t12_close_json_dump_kib = 5
+t12_close_peak_mib = 8
+t12_close_store_read_mib = 0.0
+t12_close_store_writes = 0
+t12_close_store_written_mib = 0.0
+t12_close_worker_restores = 0
+t12_idle_core_restores = 0
+t12_idle_cpu_s = 0.3
+t12_idle_fsyncs = 0
+t12_idle_held_mib = 218
+t12_idle_json_dump_kib = 2
+t12_idle_peak_mib = 8
+t12_idle_store_read_mib = 0.0
+t12_idle_store_writes = 0
+t12_idle_store_written_mib = 0.0
+t12_idle_worker_restores = 0
+t12_reopen_close_core_restores = 0
+t12_reopen_close_cpu_s = 0.3
+t12_reopen_close_fsyncs = 2
+t12_reopen_close_held_mib = 324
+t12_reopen_close_json_dump_kib = 5
+t12_reopen_close_peak_mib = 8
+t12_reopen_close_store_read_mib = 0.0
+t12_reopen_close_store_writes = 0
+t12_reopen_close_store_written_mib = 0.0
+t12_reopen_close_worker_restores = 0
+t12_reopen_core_restores = 2
+t12_reopen_cpu_s = 0.8
+t12_reopen_fsyncs = 5
+t12_reopen_held_mib = 324
+t12_reopen_json_dump_kib = 6632
+t12_reopen_peak_mib = 139
+t12_reopen_store_read_mib = 44.9
+t12_reopen_store_writes = 3
+t12_reopen_store_written_mib = 16.2
+t12_reopen_worker_restores = 1
+t12_turn_core_restores = 0
+t12_turn_cpu_s = 2.3
+t12_turn_fsyncs = 57
+t12_turn_held_mib = 218
+t12_turn_json_dump_kib = 13739
+t12_turn_peak_mib = 76
+t12_turn_store_read_mib = 0.0
+t12_turn_store_writes = 51
+t12_turn_store_written_mib = 266.4
+t12_turn_worker_restores = 0
+t96_attach_core_restores = 2
+t96_attach_cpu_s = 1.4
+t96_attach_fsyncs = 5
+t96_attach_held_mib = 479
+t96_attach_json_dump_kib = 43706
+t96_attach_peak_mib = 534
+t96_attach_store_read_mib = 171.6
+t96_attach_store_writes = 3
+t96_attach_store_written_mib = 49.2
+t96_attach_worker_restores = 1
+t96_close_core_restores = 0
+t96_close_cpu_s = 0.3
+t96_close_fsyncs = 2
+t96_close_held_mib = 562
+t96_close_json_dump_kib = 5
+t96_close_peak_mib = 8
+t96_close_store_read_mib = 0.0
+t96_close_store_writes = 0
+t96_close_store_written_mib = 0.0
+t96_close_worker_restores = 0
+t96_idle_core_restores = 0
+t96_idle_cpu_s = 0.3
+t96_idle_fsyncs = 0
+t96_idle_held_mib = 562
+t96_idle_json_dump_kib = 2
+t96_idle_peak_mib = 8
+t96_idle_store_read_mib = 0.0
+t96_idle_store_writes = 0
+t96_idle_store_written_mib = 0.0
+t96_idle_worker_restores = 0
+t96_reopen_close_core_restores = 0
+t96_reopen_close_cpu_s = 0.3
+t96_reopen_close_fsyncs = 2
+t96_reopen_close_held_mib = 697
+t96_reopen_close_json_dump_kib = 5
+t96_reopen_close_peak_mib = 8
+t96_reopen_close_store_read_mib = 0.0
+t96_reopen_close_store_writes = 0
+t96_reopen_close_store_written_mib = 0.0
+t96_reopen_close_worker_restores = 0
+t96_reopen_core_restores = 2
+t96_reopen_cpu_s = 1.1
+t96_reopen_fsyncs = 5
+t96_reopen_held_mib = 723
+t96_reopen_json_dump_kib = 42551
+t96_reopen_peak_mib = 252
+t96_reopen_store_read_mib = 51.8
+t96_reopen_store_writes = 3
+t96_reopen_store_written_mib = 25.7
+t96_reopen_worker_restores = 1
+t96_turn_core_restores = 0
+t96_turn_cpu_s = 7.5
+t96_turn_fsyncs = 93
+t96_turn_held_mib = 562
+t96_turn_json_dump_kib = 28749
+t96_turn_peak_mib = 341
+t96_turn_store_read_mib = 0.0
+t96_turn_store_writes = 85
+t96_turn_store_written_mib = 1531.9
+t96_turn_worker_restores = 0

@@ -26,8 +26,19 @@ pub(crate) struct Prompts {
     pub closing_guidance: String,
     /// The agents section for an agent that cannot create children.
     pub messaging_guidance: String,
-    /// Describes `tools.agents` in tool search for an agent that can create children.
+    /// Opens the `tools.agents` description in tool search for an agent that can create
+    /// children. A line for each operation the agent has follows it.
     pub search_description: String,
+    // The tool search lines, one per operation; `list` and `list_configs` share a line.
+    /// The `spawn` line for an agent that cannot call `list_configs`.
+    pub search_spawn: String,
+    /// The `spawn` line for an agent that can call `list_configs`: it says where the named
+    /// configurations come from.
+    pub search_spawn_with_list_configs: String,
+    pub search_send_message: String,
+    pub search_interrupt: String,
+    pub search_list: String,
+    pub search_list_configs: String,
     /// Describes `tools.agents` in tool search for an agent that can only send messages.
     pub messaging_search_description: String,
     pub list_configs: String,
@@ -51,6 +62,12 @@ impl Prompts {
             &self.closing_guidance,
             &self.messaging_guidance,
             &self.search_description,
+            &self.search_spawn,
+            &self.search_spawn_with_list_configs,
+            &self.search_send_message,
+            &self.search_interrupt,
+            &self.search_list,
+            &self.search_list_configs,
             &self.messaging_search_description,
             &self.list_configs,
             &self.list,

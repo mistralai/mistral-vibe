@@ -34,6 +34,7 @@ from vibe.app_server.session import AppServerSession
 from vibe.app_server.transport import memory_transport_pair
 from vibe.core.config import VibeConfigSchema
 from vibe.core.paths import GLOBAL_ENV_FILE
+from vibe.utils.api_keys import resolve_api_key
 from vibe.utils.keyring import clear_api_key_keyring_cache
 
 _GATEWAY_ADMIN_CONFIG = """
@@ -95,8 +96,6 @@ def stored_keys(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[tuple[str, str
     )
     clear_api_key_keyring_cache()
     yield written
-    # The store writes the process environment directly, past monkeypatch.
-    os.environ.pop("GATEWAY_TEST_KEY", None)
     clear_api_key_keyring_cache()
 
 
@@ -139,7 +138,9 @@ async def test_a_key_stored_for_an_admin_provider_clears_its_missing_mark(
     )
     assert response.outcome == "completed"
     assert stored_keys == [("GATEWAY_TEST_KEY", "gateway-secret")]
-    assert os.environ["GATEWAY_TEST_KEY"] == "gateway-secret"
+    # Resolution reads the store; the process environment is never written.
+    assert resolve_api_key("GATEWAY_TEST_KEY") == "gateway-secret"
+    assert "GATEWAY_TEST_KEY" not in os.environ
     assert after["gateway-model"] is None
     assert "gateway-secret" not in response.model_dump_json()
     assert "gateway-secret" not in caplog.text
@@ -215,7 +216,9 @@ async def test_loading_a_key_another_process_stored_writes_nothing(
     assert response.outcome == "completed"
     assert stored_keys == []
     assert not GLOBAL_ENV_FILE.path.exists()
-    assert os.environ["GATEWAY_TEST_KEY"] == "gateway-secret"
+    # Held in this process's memory, never in its environment.
+    assert resolve_api_key("GATEWAY_TEST_KEY") == "gateway-secret"
+    assert "GATEWAY_TEST_KEY" not in os.environ
     assert after["gateway-model"] is None
 
 

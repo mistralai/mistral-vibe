@@ -8,7 +8,7 @@ env = {"SSH_TTY": "/dev/pts/0"}
 expected_clipboard = "Log Level"
 
 # Drag across the picker title (1-based SGR coordinates), then scroll down over the box.
-_DRAG_TITLE = "\x1b[<0;3;29M\x1b[<32;60;29M\x1b[<0;60;29m"
+_DRAG_TITLE = "\x1b[<0;3;28M\x1b[<32;60;28M\x1b[<0;60;28m"
 _WHEEL_DOWN = "\x1b[<65;20;33M"
 
 timeline: Timeline = ["/log-level\r", _DRAG_TITLE, "j", _DRAG_TITLE, _WHEEL_DOWN]

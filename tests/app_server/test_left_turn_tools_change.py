@@ -71,10 +71,11 @@ class _NewBuild:
 
         async def recorded(
             self_: SessionApiCommands, tools: Sequence[ToolDefinition]
-        ) -> None:
-            await write_tools(self_, tools)
+        ) -> bool:
+            written = await write_tools(self_, tools)
             if _NEW_TOOL in tools:
                 self.written.append(self.release.is_set())
+            return written
 
         async def execute_completion(action: Any, *_args: Any, **_kwargs: Any) -> Any:
             self.asked.set()

@@ -25,7 +25,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import logging
 import os
@@ -96,6 +96,7 @@ from vibe.core.plugins.remote import (
 )
 from vibe.core.plugins.unsupported import UnsupportedPart, unsupported_note
 from vibe.core.skills.models import SkillInfo, SkillScope
+from vibe.utils.session_environment import fallback_cwd
 
 if TYPE_CHECKING:
     from pydantic import JsonValue
@@ -119,6 +120,7 @@ if TYPE_CHECKING:
     )
     from vibe.app_server._plugin_mcp import PluginMCPCatalog
     from vibe.app_server._sandbox_skills import SandboxSkills
+    from vibe.app_server._unified_harness_backend_adapter import UnifiedSessionContext
     from vibe.app_server._workspace_assets import WorkspaceAssetsCache
     from vibe.core.config.models import MCPServer
     from vibe.core.platform_auth import PlatformCredentialFactory
@@ -220,7 +222,7 @@ async def resolve_session_plugins(
     return SessionPlugins(
         materialized=materialized,
         snapshot=build_snapshot(materialized),
-        workdir=harness_files.cwd or Path.cwd(),
+        workdir=harness_files.cwd or fallback_cwd(),
     )
 
 
@@ -273,6 +275,26 @@ async def resolve_plugin_hooks(
         workspace_assets,
     )
     return resolution.runtime_hooks
+
+
+async def resolve_plugin_mcp_servers(
+    harness_files: HarnessFilesManager,
+    *,
+    config_orchestrator: ConfigOrchestrator[VibeConfigSchema],
+    builtin_plugin_roots: Sequence[Path],
+    credentials: PlatformCredentialFactory | None = None,
+    workspace_assets: WorkspaceAssetsCache | None = None,
+) -> tuple[PluginMCPServerDefinition, ...]:
+    """The MCP servers installed plugins declare, for listing: none is connected."""
+    resolution = await asyncio.to_thread(
+        _resolve_installed,
+        harness_files,
+        config_orchestrator,
+        list(builtin_plugin_roots),
+        credentials,
+        workspace_assets,
+    )
+    return resolution.mcp_servers
 
 
 async def resolve_plugin_skills(
@@ -863,6 +885,13 @@ class UnifiedPluginProvider:
             for definition in definitions
         ]
 
+    def agent_types(self, bound: SessionPlugins) -> SessionPluginProjection:
+        """The agent types ``bound`` and the agents folders declare, with each
+        one's per-call resolver, resolved as a bind resolves them, from the
+        agent files as the last rescan (``config/reload``) read them.
+        """
+        return self._project(bound)
+
     def _project(self, bound: SessionPlugins) -> SessionPluginProjection:
         # Both halves out of the same resolve: an advertised agent type with no
         # profile is a name the model can call and the Runtime cannot spawn.
@@ -899,6 +928,13 @@ class UnifiedPluginProvider:
                 rejected_agent_types=_rejected_agent_types(unloaded),
             )
         tools = self._agent_tools()
+        if "skill" in tools.available:
+            plugin_skill_names = frozenset(
+                skill.name
+                for definition in definitions
+                for skill in definition.capabilities.skills
+            )
+            tools = replace(tools, loadable_skills=plugin_skill_names)
         # A plugin advertises its agent types inside its own capabilities,
         # which this module cannot edit, so a workspace agent cannot take a
         # name a plugin claims without the model reading one owner's
@@ -1202,6 +1238,40 @@ class UnifiedPluginProvider:
 
     def _discard_runtime_files(self, session_id: str) -> None:
         shutil.rmtree(self._data_root(session_id) / ".runtime", ignore_errors=True)
+
+
+class AgentTypesCache:
+    """A Session's ``UnifiedPluginProvider.agent_types``, resolved again only
+    once something it reads is replaced: the context (a move), its
+    configuration (a write or a reload), its bound plugins, or the subagents
+    its agents folders declare (a reload's rescan).
+
+    The target runtime's approval gate and price limit read it at each
+    subagent call, which a resolve per call would slow down; a local Session
+    resolves once per bind.
+    """
+
+    def __init__(self) -> None:
+        self._read: tuple[object, ...] = ()
+        self._projection: SessionPluginProjection | None = None
+
+    def __call__(self, context: UnifiedSessionContext) -> SessionPluginProjection:
+        read = (
+            context,
+            context.config_orchestrator.config,
+            context.plugins,
+            *context.agents.get_subagents(),
+        )
+        if (
+            self._projection is None
+            or len(read) != len(self._read)
+            or any(
+                now is not before for now, before in zip(read, self._read, strict=True)
+            )
+        ):
+            self._projection = context.plugin_provider.agent_types(context.plugins)
+            self._read = read
+        return self._projection
 
 
 def _write_record(recorded: Path, content: str | None) -> None:

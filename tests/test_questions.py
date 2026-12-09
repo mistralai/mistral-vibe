@@ -37,9 +37,12 @@ def test_question_models_ignore_unknown_extra_fields() -> None:
         questions=[
             UserQuestion(
                 question="Ship it?",
+                context="CI is green and approvals landed.",
                 header="Release",
                 options=[
-                    QuestionChoice(label="Yes", description="Merge now"),
+                    QuestionChoice(
+                        label="Yes", description="Merge now", recommended=True
+                    ),
                     QuestionChoice(label="No"),
                 ],
                 multi_select=True,

@@ -1,6 +1,6 @@
 """Durable callback requests and results for the Session API."""
 
-from typing import Annotated, Literal, get_args
+from typing import Annotated, Any, Literal, get_args
 
 from pydantic import (
     BaseModel,
@@ -8,6 +8,8 @@ from pydantic import (
     Discriminator,
     Field,
     JsonValue,
+    SerializationInfo,
+    SerializerFunctionWrapHandler,
     Tag,
     TypeAdapter,
     field_validator,
@@ -17,8 +19,8 @@ from pydantic import (
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import PydanticCustomError
 
-from ....session_values import EXPERIMENTAL
-from .base import JsonSchema, SessionModel
+from ....session_values import EXPERIMENTAL, refuse_known_original
+from .base import JsonSchema, SessionModel, read_unknown_variant, write_unknown_variant
 from .common import (
     CallbackId,
     EncryptedValue,
@@ -136,9 +138,9 @@ class UserInputCallback(BaseSessionCallback):
 
     # For the rolling deploy only: a reader one release older cannot read such a callback, and
     # an Agents SDK of that release fails the whole callbacks list on it. Refused here, as
-    # before UnknownContentBlock, the callback stays out of the Agent Controller's callbacks
-    # list, and its event reads as unknown.
-    # TODO: remove in the release after the Agent Controller with UnknownContentBlock is in
+    # before UnknownContentBlock, the callback stays out of the Session API's callbacks list,
+    # and its event reads as unknown.
+    # TODO: remove in the release after the Session API server with UnknownContentBlock is in
     # production.
     @field_validator("message")
     @classmethod
@@ -266,22 +268,75 @@ class EncryptedCallback(BaseSessionCallback):
     encrypted: EncryptedValue
 
 
-# TODO: a new callback kind breaks an older client that cannot answer it. Gate each new kind
-# behind a flag the client sets at session creation, so an older client never gets a kind it
-# cannot handle (user, 3 Nov). Linear: https://linear.app/mistral-ai/issue/AGE-2316/session-v1-an-older-client-never-gets-a-callback-kind-it-cannot-answer
+class UnknownCallback(BaseSessionCallback):
+    """A callback of a kind added after your SDK version.
+
+    Such a callback is kept, so that it does not fail the callbacks list or the event that
+    holds it. Its kind is saved in ``original_kind`` and its other fields are kept as they
+    came. Its own ``kind`` is ``unknown``, so a ``match`` on ``kind`` still works for the
+    known ones. Leave it open for a client that knows its kind, or refuse it so that the
+    turn goes on. Serialized, it has its own ``kind`` and no ``original_kind``; its own
+    fields are as they came, the fields every callback shares as this reader models them. A
+    writer never sends one.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    kind: Literal["unknown"] = "unknown"
+    original_kind: str
+
+    @model_validator(mode="before")
+    @classmethod
+    def wrap_wire_callback(cls, value: object) -> object:
+        return read_unknown_variant(value, _CALLBACK_KINDS, "kind")
+
+    @model_serializer(mode="wrap")
+    def write_wire_callback(
+        self, handler: SerializerFunctionWrapHandler, info: SerializationInfo
+    ) -> dict[str, Any]:
+        return write_unknown_variant(
+            handler(self), self.original_kind, self.model_extra, info, "kind"
+        )
+
+
+def _callback_variant(value: object) -> str | None:
+    kind = value.get("kind") if isinstance(value, dict) else getattr(value, "kind", None)
+    # A missing or non-string kind is malformed, not unknown: no variant accepts it.
+    if not isinstance(kind, str):
+        return None
+    return kind if kind in _CALLBACK_KINDS else "unknown"
+
+
+# TODO: an older client reads a new callback kind but cannot answer it, so its turn waits. Gate
+# each new kind behind a flag the client sets at session creation, so an older client never gets
+# a kind it cannot handle.
 type SessionCallback = Annotated[
-    ApprovalCallback
-    | UserInputCallback
-    | AuthCallback
-    | ClientToolCallback
-    | ClientHookCallback
-    | ExecuteCodeCallback
-    | StartSubagentCallback
-    | EncryptedCallback,
-    Field(discriminator="kind"),
+    Annotated[ApprovalCallback, Tag("approval")]
+    | Annotated[UserInputCallback, Tag("user_input")]
+    | Annotated[AuthCallback, Tag("auth")]
+    | Annotated[ClientToolCallback, Tag("client_tool")]
+    | Annotated[ClientHookCallback, Tag("client_hook")]
+    | Annotated[ExecuteCodeCallback, Tag("execute_code")]
+    | Annotated[StartSubagentCallback, Tag("start_subagent")]
+    | Annotated[EncryptedCallback, Tag("encrypted")]
+    | Annotated[UnknownCallback, Tag("unknown")],
+    Discriminator(_callback_variant),
 ]
 
+# The tags of the union's variants, so a new kind is known once it joins the union.
+_CALLBACK_KINDS: frozenset[str] = frozenset(
+    metadata.tag
+    for variant in get_args(get_args(SessionCallback.__value__)[0])
+    for metadata in variant.__metadata__
+    if isinstance(metadata, Tag) and metadata.tag != "unknown"
+)
+
 SessionCallbackAdapter: TypeAdapter[SessionCallback] = TypeAdapter(SessionCallback)
+
+
+def callback_wire_kind(callback: SessionCallback) -> str:
+    """The callback's kind as the wire names it, also for a kind this reader does not know."""
+    return callback.original_kind if isinstance(callback, UnknownCallback) else callback.kind
 
 
 class TreeCallback(SessionModel):
@@ -448,12 +503,13 @@ class UnknownCallbackOutcome(SessionModel):
         """Read an outcome off the wire, where it carries its own outcome and fields.
 
         An outcome that already has this model's shape, with an original outcome and the
-        outcome ``unknown``, is read as it is.
+        outcome ``unknown``, is read as it is, unless that outcome is a known one.
         """
         if not isinstance(value, dict):
             return value
         has_original = "original_outcome" in value or "originalOutcome" in value
         if has_original and value.get("outcome", "unknown") == "unknown":
+            refuse_known_original(value, _CALLBACK_OUTCOMES, "outcome")
             return value
         return {"original_outcome": value.get("outcome"), "raw": value}
 

@@ -14,9 +14,15 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 if TYPE_CHECKING:
-    from mistralai_vibe_local_harness.session_protocol import JsonObject
+    from mistralai_vibe_local_harness.session_protocol import (
+        BackgroundProcessOutputRead,
+        BackgroundProcessOutputResult,
+        BackgroundProcessStopResult,
+        JsonObject,
+    )
     from mistralai_vibe_local_harness.vibe import (
         SessionConfig,
+        UnifiedHarnessSessionBackend,
         UnifiedHarnessSessionBackendHost,
     )
     from vibe.app_server._runtime_session_port import RuntimeSessionPort
@@ -64,13 +70,19 @@ class SessionCommands(Protocol):
     async def start_turn(
         self, params: TurnStartParams, *, content_meta: JsonObject | None = None
     ) -> CommandResult[StartedTurn]:
-        """``content_meta`` lands on the turn's first content block."""
+        """``content_meta`` lands on the first block (each block on a target)."""
+        ...
+
+    async def start_scheduled_turn(
+        self, params: TurnStartParams, loop_id: str, *, content_meta: JsonObject | None
+    ) -> CommandResult[StartedTurn]:
+        """Start the Turn of the fired ``/loop`` ``loop_id``."""
         ...
 
     async def steer_turn(
         self, params: TurnSteerParams, *, content_meta: JsonObject | None = None
     ) -> CommandResult[Accepted]:
-        """``content_meta`` lands on the input's first content block."""
+        """``content_meta`` lands on the first block (each block on a target)."""
         ...
 
     async def interrupt_turn(
@@ -89,6 +101,18 @@ class SessionCommands(Protocol):
     async def apply_config(
         self, config: SessionConfig, *, allow_reserved_turn: bool = False
     ) -> None: ...
+
+    async def stop_background_process(
+        self, session_id: str, process_id: str
+    ) -> BackgroundProcessStopResult:
+        """Stop a process of this Session or of one of its subagents."""
+        ...
+
+    async def read_background_process_output(
+        self, session_id: str, request: BackgroundProcessOutputRead
+    ) -> BackgroundProcessOutputResult:
+        """One page of the output of a process of this Session or of a subagent."""
+        ...
 
     async def close(self) -> None: ...
 
@@ -124,6 +148,15 @@ class DirectCommands(SessionCommands):
             return turn_started(await self._session.start_turn(params))
         return turn_started(
             await self._session.start_turn(params, content_meta=content_meta)
+        )
+
+    async def start_scheduled_turn(
+        self, params: TurnStartParams, loop_id: str, *, content_meta: JsonObject | None
+    ) -> CommandResult[StartedTurn]:
+        return turn_started(
+            await self._session.start_scheduled_turn(
+                params, loop_id, content_meta=content_meta
+            )
         )
 
     async def steer_turn(
@@ -181,6 +214,42 @@ class DirectCommands(SessionCommands):
         await self._session.apply_config(
             config, allow_reserved_turn=allow_reserved_turn
         )
+
+    async def stop_background_process(
+        self, session_id: str, process_id: str
+    ) -> BackgroundProcessStopResult:
+        root = self._root
+        if session_id == root.session_id:
+            return await root.stop_background_process(process_id)
+        return await self._child_host(session_id).stop_child_background_process(
+            root.session_id, session_id, process_id
+        )
+
+    async def read_background_process_output(
+        self, session_id: str, request: BackgroundProcessOutputRead
+    ) -> BackgroundProcessOutputResult:
+        root = self._root
+        if session_id == root.session_id:
+            return await root.read_background_process_output(request)
+        return await self._child_host(session_id).read_child_background_process_output(
+            root.session_id, session_id, request
+        )
+
+    @property
+    def _root(self) -> UnifiedHarnessSessionBackend:
+        """The Runtime session: the direct commands run on the local runtime only."""
+        return cast("UnifiedHarnessSessionBackend", self._session)
+
+    def _child_host(self, session_id: str) -> UnifiedHarnessSessionBackendHost:
+        """The Host, which also serves a subagent that is not loaded from its store."""
+        host = self._host
+        if host is None or not host.references_child(
+            self._session.session_id, session_id
+        ):
+            from mistralai_vibe_local_harness.vibe import HarnessSessionNotFoundError
+
+            raise HarnessSessionNotFoundError(session_id)
+        return host
 
     async def close(self) -> None:
         """Nothing to close: the adapter shuts the Runtime session down itself."""

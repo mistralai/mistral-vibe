@@ -124,7 +124,7 @@ fn command_environments_change_model_tools_without_changing_the_runtime_route() 
                 direct_result.clone(),
                 running(&turn_id)
                     .dispatch(llm_call(1))
-                    .observe_completed_tool_result(&direct_action, &direct_result),
+                    .observe_completed_tool_result(&direct_action, &direct_result, 0),
             )
             .only_action();
         let source = format!(
@@ -147,7 +147,7 @@ fn command_environments_change_model_tools_without_changing_the_runtime_route() 
                 program_result.clone(),
                 running(&turn_id)
                     .dispatch(llm_call(2))
-                    .observe_tool_result(&program_action, &program_result)
+                    .observe_tool_result(&program_action, &program_result, 0)
                     .observe_tool_execution_finished("program-command", outer_program_result),
             )
             .only_action();
@@ -464,7 +464,7 @@ fn restoring_with_commands_disabled_accepts_an_existing_command_result() {
             command_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_completed_tool_result(&command_action, &command_result),
+                .observe_completed_tool_result(&command_action, &command_result, 0),
         )
         .only_action();
 
@@ -874,14 +874,14 @@ fn three_programmatic_tool_calls_resume_the_model_and_complete_the_turn() {
         running(turn_id)
             .keep(&second_tool)
             .keep(&third_tool)
-            .observe_tool_result(&first_tool, &first_result),
+            .observe_tool_result(&first_tool, &first_result, 1),
     );
     let second_result = file_read_success(&second_tool, "second");
     runtime.apply(
         second_result.clone(),
         running(turn_id)
             .keep(&third_tool)
-            .observe_tool_result(&second_tool, &second_result),
+            .observe_tool_result(&second_tool, &second_result, 2),
     );
     let third_result = file_read_success(&third_tool, "third");
     let outer_result = run_typescript_success(json!({
@@ -894,7 +894,7 @@ fn three_programmatic_tool_calls_resume_the_model_and_complete_the_turn() {
             third_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(&third_tool, &third_result)
+                .observe_tool_result(&third_tool, &third_result, 3)
                 .observe_tool_execution_finished("program-three-reads", outer_result),
         )
         .only_action();
@@ -978,7 +978,7 @@ fn programs_read_embedded_resources_next_to_text() {
             read_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(&read, &read_result)
+                .observe_tool_result(&read, &read_result, 1)
                 .observe_tool_execution_finished(
                     call_id,
                     json!({
@@ -1163,7 +1163,7 @@ fn promise_selection_waits_for_each_pending_programmatic_batch() {
         race_first_result.clone(),
         running(turn_id)
             .keep(&race_second)
-            .observe_tool_result(&race_first, &race_first_result),
+            .observe_tool_result(&race_first, &race_first_result, 1),
     );
 
     let race_second_result = file_read_success(&race_second, "race second");
@@ -1179,7 +1179,7 @@ fn promise_selection_waits_for_each_pending_programmatic_batch() {
                     "file_system.read_file",
                     json!({"path": "any-second.txt"}),
                 ))
-                .observe_tool_result(&race_second, &race_second_result),
+                .observe_tool_result(&race_second, &race_second_result, 2),
         )
         .actions();
     let [any_first, any_second]: [Value; 2] = any_actions
@@ -1191,7 +1191,7 @@ fn promise_selection_waits_for_each_pending_programmatic_batch() {
         any_first_result.clone(),
         running(turn_id)
             .keep(&any_second)
-            .observe_tool_result(&any_first, &any_first_result),
+            .observe_tool_result(&any_first, &any_first_result, 1),
     );
 
     let any_second_result = file_read_success(&any_second, "any second");
@@ -1204,7 +1204,7 @@ fn promise_selection_waits_for_each_pending_programmatic_batch() {
             any_second_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(&any_second, &any_second_result)
+                .observe_tool_result(&any_second, &any_second_result, 2)
                 .observe_tool_execution_finished(call_id, outer_result),
         )
         .only_action();
@@ -1315,7 +1315,7 @@ fn completed_programmatic_sibling_is_observed_before_another_sibling_resumes() {
             callback_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(&callback_action, &callback_result)
+                .observe_tool_result(&callback_action, &callback_result, 0)
                 .observe_tool_execution_finished(
                     pending_call_id,
                     run_typescript_success(json!({
@@ -1367,7 +1367,7 @@ fn multiple_completion_and_tool_rounds_complete_one_turn() {
         first_result.clone(),
         running(turn_id)
             .keep(&second_tool)
-            .observe_completed_tool_result(&first_tool, &first_result),
+            .observe_completed_tool_result(&first_tool, &first_result, 1),
     );
     let second_result = text_tool_success(&second_tool, "second contents");
     let second_completion = runtime
@@ -1375,7 +1375,7 @@ fn multiple_completion_and_tool_rounds_complete_one_turn() {
             second_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_completed_tool_result(&second_tool, &second_result),
+                .observe_completed_tool_result(&second_tool, &second_result, 2),
         )
         .only_action();
     runtime.assert_last_model_message_update(
@@ -1409,7 +1409,7 @@ fn multiple_completion_and_tool_rounds_complete_one_turn() {
             third_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(2))
-                .observe_completed_tool_result(&third_tool, &third_result),
+                .observe_completed_tool_result(&third_tool, &third_result, 1),
         )
         .only_action();
     runtime.assert_last_model_message_update(

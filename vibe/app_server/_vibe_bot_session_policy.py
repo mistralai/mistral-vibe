@@ -32,7 +32,11 @@ def is_vibe_bot_sender(session_id: str) -> bool:
 def bot_session_options(options: SessionOptions) -> SessionOptions:
     disabled = list(options.disabled_tools)
     disabled += [name for name in _OFF_IN_BOT_SESSIONS if name not in disabled]
-    return options.model_copy(update={"disabled_tools": disabled})
+    # Never the session-wide bypass, on a reopen either: as at its start
+    # (`vibe_bot_start`), the bot's ceiling caps its policy.
+    return options.model_copy(
+        update={"disabled_tools": disabled, "todo_plan": False, "auto_approve": False}
+    )
 
 
 def cut_utf16(text: str, limit: int) -> str:

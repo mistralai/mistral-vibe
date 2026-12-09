@@ -20,7 +20,7 @@ use crate::core::wire::content::ContentBlock;
 use crate::core::wire::message::{Message, ToolOutcome};
 use crate::core::wire::tool::ToolCall;
 
-use super::program::{CheckpointProgramExecution, is_zero};
+use super::program::CheckpointProgramExecution;
 use super::schema::{CheckpointExternalTool, CheckpointToolResult};
 use super::validate_derived_hook_action_id;
 
@@ -89,9 +89,9 @@ enum CheckpointToolExecutionState {
         hook_binding_ids: Vec<String>,
         call: CheckpointExternalTool,
         result: CheckpointToolResult,
-        /// Earlier V1 checkpoints do not record it.
-        #[serde(default, skip_serializing_if = "is_zero")]
-        duration_ms: u64,
+        /// Earlier V1 checkpoints do not record it, nor one that was 0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
     },
     ProgramPending {
         execution: CheckpointProgramExecution,
@@ -284,15 +284,21 @@ impl CheckpointToolExecutionState {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum CheckpointLargeOutputSource {
-    Direct { call: CheckpointExternalTool },
+    Direct {
+        call: CheckpointExternalTool,
+        /// Absent in checkpoints of earlier releases.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+    },
     RunTypescript,
 }
 
 impl CheckpointLargeOutputSource {
     fn capture(source: &LargeOutputSource, model_call_id: &str) -> Result<Self, String> {
         match source {
-            LargeOutputSource::Direct { call } => Ok(Self::Direct {
+            LargeOutputSource::Direct { call, duration_ms } => Ok(Self::Direct {
                 call: capture_external_tool_call(call, model_call_id, ToolOrigin::TopLevel)?,
+                duration_ms: *duration_ms,
             }),
             LargeOutputSource::RunTypescript => Ok(Self::RunTypescript),
         }
@@ -300,13 +306,14 @@ impl CheckpointLargeOutputSource {
 
     fn restore(self, model_call_id: &str, invocation_name: String) -> LargeOutputSource {
         match self {
-            Self::Direct { call } => LargeOutputSource::Direct {
+            Self::Direct { call, duration_ms } => LargeOutputSource::Direct {
                 call: restore_external_tool_call(
                     call,
                     model_call_id,
                     ToolOrigin::TopLevel,
                     invocation_name,
                 ),
+                duration_ms,
             },
             Self::RunTypescript => LargeOutputSource::RunTypescript,
         }
@@ -513,7 +520,7 @@ fn validate_tool_execution(execution: &ToolExecution) -> Result<(), String> {
         }
         ToolExecutionState::ProgramPending { .. } => return Ok(()),
         ToolExecutionState::AwaitingLargeOutputWrite { source, .. } => {
-            if let LargeOutputSource::Direct { call } = source {
+            if let LargeOutputSource::Direct { call, .. } = source {
                 validate_direct_tool_call(model_call, call)?;
             }
             return Ok(());

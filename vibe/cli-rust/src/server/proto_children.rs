@@ -19,28 +19,15 @@ pub enum SessionStatus {
 }
 
 impl SessionStatus {
-    fn from_tag(tag: &str) -> Self {
-        match tag {
-            "running" => Self::Running,
-            "blocked" => Self::Blocked,
-            "failed" => Self::Failed,
-            "archived" => Self::Archived,
-            "idle" => Self::Idle,
+    fn from_union(union: &Value) -> Self {
+        match union.get("type").and_then(Value::as_str) {
+            Some("running") => Self::Running,
+            Some("blocked") => Self::Blocked,
+            Some("failed") => Self::Failed,
+            Some("archived") => Self::Archived,
+            Some("idle") => Self::Idle,
             _ => Self::Unknown,
         }
-    }
-}
-
-impl<'de> Deserialize<'de> for SessionStatus {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let value = Value::deserialize(deserializer)?;
-        Ok(match value.get("type").and_then(Value::as_str) {
-            Some(tag) => Self::from_tag(tag),
-            None => Self::Unknown,
-        })
     }
 }
 
@@ -62,21 +49,60 @@ impl ChildModel {
 /// A child (subagent) session (app-server `PublicChildSession`). Required fields
 /// have no default, so a malformed child fails its own parse.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(from = "WireChildSession")]
 pub struct PublicChildSession {
     pub id: String,
     pub name: String,
     pub agent_type: String,
     pub status: SessionStatus,
+    /// The error a `failed` status carries; `None` for every other status.
+    pub failure: Option<String>,
     /// The model its agent type declares; `None` runs on the session's.
-    #[serde(default)]
     pub model: Option<ChildModel>,
-    #[serde(default)]
     pub token_usage: TokenUsage,
-    #[serde(default)]
     pub context_usage: Option<TokenUsage>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// `PublicChildSession` as sent: `status` is the whole union, split into the tag and its error.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireChildSession {
+    id: String,
+    name: String,
+    agent_type: String,
+    status: Value,
+    #[serde(default)]
+    model: Option<ChildModel>,
+    #[serde(default)]
+    token_usage: TokenUsage,
+    #[serde(default)]
+    context_usage: Option<TokenUsage>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl From<WireChildSession> for PublicChildSession {
+    fn from(wire: WireChildSession) -> Self {
+        let status = SessionStatus::from_union(&wire.status);
+        let failure = match status {
+            SessionStatus::Failed => wire.status.get("message").and_then(Value::as_str),
+            _ => None,
+        };
+        Self {
+            failure: failure.map(str::to_owned),
+            id: wire.id,
+            name: wire.name,
+            agent_type: wire.agent_type,
+            status,
+            model: wire.model,
+            token_usage: wire.token_usage,
+            context_usage: wire.context_usage,
+            created_at: wire.created_at,
+            updated_at: wire.updated_at,
+        }
+    }
 }
 
 impl PublicChildSession {

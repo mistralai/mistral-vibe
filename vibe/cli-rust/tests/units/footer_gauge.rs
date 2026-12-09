@@ -17,7 +17,14 @@ fn app(usage: Value) -> App {
     let account = json!({ "status": "ready", "budget": usage });
     let model = app.session.startup_config.active_model.clone();
     let identity = Value::Null;
-    app.whoami.store(model, AccountReads { identity, account });
+    app.whoami.store(
+        model,
+        AccountReads {
+            identity,
+            account,
+            auth: None,
+        },
+    );
     app
 }
 
@@ -85,6 +92,23 @@ fn without_a_budget_no_usage_gauge_is_painted() {
 }
 
 #[test]
+fn a_compacted_context_reads_unmeasured_but_a_viewed_subagent_its_own() {
+    let mut app = app(Value::Null);
+    app.session.tokens = (0, 600_000);
+    app.session.context_unmeasured = true;
+
+    let row = bottom_bar_row(&mut app, 120);
+    assert!(row.ends_with("   ctx –/600k"), "{row:?}");
+    let narrow = bottom_bar_row(&mut app, 18);
+    assert!(narrow.trim_end().ends_with(" ctx –"), "{narrow:?}");
+
+    // A viewed subagent's gauge is its own reading.
+    app.subagents.viewed_subagent_id = Some("child".into());
+    let row = bottom_bar_row(&mut app, 120);
+    assert!(row.ends_with(" 0/600k"), "{row:?}");
+}
+
+#[test]
 fn pay_as_you_go_reads_by_the_gauge_and_a_spent_allowance_reads_full() {
     let mut payg = app(json!({ "usagePercentage": 40.0, "paygEnabled": true }));
     let mut billed = app(json!({ "usagePercentage": 104.0, "paygEnabled": true }));
@@ -118,6 +142,20 @@ fn narrowing_turns_bars_into_levels_then_drops_their_numbers() {
     assert_eq!(row(38), "/tmp/project    usage ▃ 40% · ctx ▁ 4%");
     assert_eq!(row(34), "…/project ⧉ usage ▃ 40% · ctx ▁ 4%");
     assert_eq!(row(32), "/tmp/project usage ▃ 40% · ctx ▁");
+}
+
+#[test]
+fn an_unmeasured_context_narrows_like_a_measured_one_and_never_hides() {
+    let mut app = app(json!({ "usagePercentage": 40.0 }));
+    app.session.tokens = (0, 600_000);
+    app.session.context_unmeasured = true;
+    let mut row = |width| bottom_bar_row(&mut app, width).trim_end().to_owned();
+
+    assert_eq!(row(38), "/tmp/project  usage ██▍    40% · ctx –");
+    assert_eq!(row(32), "/tmp/project usage ▃ 40% · ctx –");
+    // Every narrowing step taken, the context still reads.
+    let narrowest = row(24);
+    assert!(narrowest.ends_with(" usage ▃ · ctx –"), "{narrowest:?}");
 }
 
 /// The usage fill's color at `percent`, with or without pay-as-you-go.

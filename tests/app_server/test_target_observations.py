@@ -9,6 +9,7 @@ from mistralai.vibe.harness.runtime.completion.models import (
 )
 from mistralai.vibe.harness.runtime.observability import (
     AgentOperationStarted,
+    ContextCompactionFinished,
     ModelAttemptFinished,
     ModelAttemptStarted,
     ModelOperationStarted,
@@ -17,6 +18,7 @@ from mistralai.vibe.harness.runtime.observability import (
 )
 
 from vibe.app_server._target_observations import (
+    CompactionRecord,
     ModelAttemptRecord,
     TargetObservationQueue,
     TargetObservations,
@@ -479,3 +481,47 @@ def test_the_latest_live_open_gives_the_sessions_attribution() -> None:
     assert while_reopened == {"session_id": "root", "message_id": "m-2"}
     assert after == {"session_id": "root", "message_id": "m-1"}
     assert observations.host_context_of("child") == {}
+
+
+def test_a_subagents_compaction_waits_for_its_turn_then_goes_to_its_root() -> None:
+    """*Prepare*: A followed root Session and a subagent adopted under it.
+    *Do*: A compaction of a Turn not learned yet fails; then the Turn starts.
+    *Assert*: The root's queue holds the compaction once its Turn names the
+        subagent, with its threshold and Vibe's failure reason.
+    """
+    # Prepare
+    observations = TargetObservations()
+    queue = TargetObservationQueue()
+    observations.follow("root", queue, host_context=lambda: {"message_id": "m-1"})
+    observations.adopt("child", "root")
+
+    # Do
+    observations.emit(
+        ContextCompactionFinished(
+            turn_id="turn-1",
+            compaction_id="compaction-1",
+            attempt=1,
+            outcome="failed",
+            compaction_threshold=60_000,
+            code="invalid_compaction_summary",
+            reason="tool_call",
+        )
+    )
+    held = queue.drain()
+    observations.emit(
+        AgentOperationStarted(session_id="child", turn_id="turn-1", input=[])
+    )
+
+    # Assert
+    assert held == []
+    assert queue.drain() == [
+        CompactionRecord(
+            session_id="child",
+            turn_id="turn-1",
+            compaction_id="compaction-1",
+            context={"message_id": "m-1"},
+            succeeded=False,
+            compaction_threshold=60_000,
+            reason="tool_call",
+        )
+    ]

@@ -58,6 +58,11 @@ pub(super) fn dispatch(
                 connector_auth::select(app);
             }
         }
+        MouseTarget::OidcMigration => {
+            if picked(app, event, |app| &mut app.oidc_migration.list) {
+                crate::oidc_migration::select(app, client);
+            }
+        }
         MouseTarget::ModelPicker => model_picker::mouse(app, event, client),
         MouseTarget::ThemePicker => {
             if picked(app, event, |app| &mut app.theme_picker.list) {
@@ -70,6 +75,7 @@ pub(super) fn dispatch(
                 crate::tasks_panel::show_output(app, client);
             }
         }
+        MouseTarget::TranscriptSearch => crate::transcript_search::mouse(app, event),
         MouseTarget::ThinkingPicker => {
             if confirmed(app, event, |app| &mut app.thinking_picker.list) {
                 let scope = thinking_picker::enter_scope(app);
@@ -125,7 +131,10 @@ pub(super) fn dispatch(
             }
         }
         MouseTarget::StickyPrompt => {
-            if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
+            let at = (event.column, event.row);
+            let separator = crate::mouse::region_at(app, at)
+                .is_some_and(|(_, area)| crate::ui::transcript::sticky::on_separator(area, at));
+            if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) && !separator {
                 let steer = app.view.sticky_steer.filter(|&(_, row)| row == event.row);
                 let prompt = app.view.sticky_prompt.map(|(index, _)| index);
                 app.view.scroll_to_entry = steer.map(|(index, _)| index).or(prompt);
@@ -195,6 +204,7 @@ pub(crate) fn option_list(app: &mut App, target: MouseTarget) -> Option<&mut dyn
         MouseTarget::ThinkingPicker => &mut app.thinking_picker.list,
         MouseTarget::ModePicker => &mut app.mode_picker.list,
         MouseTarget::TasksPanel => &mut app.tasks_panel.list,
+        MouseTarget::TranscriptSearch => &mut app.transcript_search.list,
         MouseTarget::LogLevelPicker => &mut app.log_level_picker.list,
         MouseTarget::ArtifactsModal => &mut app.artifacts_modal.list,
         MouseTarget::Loops => &mut app.loops.list,
@@ -330,7 +340,7 @@ fn bottom_bar_event(app: &mut App, client: &Arc<Client>, event: MouseEvent) {
             let pressed = app.selection.press;
             let dragged = app.selection.dragged;
             let release = selection::release(app);
-            // A press and release on the copy icon copies the cwd.
+            // A press and release on the path copies it; on the sessions button it opens Sessions like Left.
             if !matches!(release, Release::Selected) {
                 let action = crate::ui::bottom_bar::link_at(app, at)
                     .filter(|link| pressed.is_some_and(|press| link.area.contains(press.into())))
@@ -338,6 +348,17 @@ fn bottom_bar_event(app: &mut App, client: &Arc<Client>, event: MouseEvent) {
                 match action {
                     Some(crate::ui::bottom_bar::BarLinkAction::CopyPath(path)) => {
                         crate::ui::notice::copied(app, &path)
+                    }
+                    Some(crate::ui::bottom_bar::BarLinkAction::OpenSessions) => {
+                        crate::sessions_page::open(
+                            app,
+                            client,
+                            crate::sessions_page::Trigger::Footer,
+                        );
+                        // A session switch in flight keeps the page shut: nothing to record.
+                        if app.sessions_page.open {
+                            crate::telemetry::slash_command_clicked(app, "/sessions", "footer");
+                        }
                     }
                     None => {}
                 }
@@ -439,7 +460,7 @@ fn selection_event(app: &mut App, client: &Arc<Client>, target: MouseTarget, eve
                         app.view.banner.restart();
                     }
                 } else {
-                    toggle_effect_at(app, event.row);
+                    toggle_effect_at(app, at);
                 }
             }
         }
@@ -447,7 +468,7 @@ fn selection_event(app: &mut App, client: &Arc<Client>, target: MouseTarget, eve
     }
 }
 
-/// Open a clicked markdown link: a URL in the browser, a file, or an inline image.
+/// Open a clicked markdown link: a URL in the browser, a file, or an inline image; a paste shows or collapses.
 pub fn open_link(app: &mut App, link: &crate::ui::markdown::Link) {
     match link.kind() {
         crate::ui::markdown::LinkKind::External => external_url::open(link.target()),
@@ -455,25 +476,34 @@ pub fn open_link(app: &mut App, link: &crate::ui::markdown::Link) {
         crate::ui::markdown::LinkKind::InlineImage => {
             crate::inline_images::open(app, link.target())
         }
+        // A click that clears a selection leaves the paste as it is, as on a fold's body.
+        crate::ui::markdown::LinkKind::Paste if app.selection.had_selection_at_press => {}
+        crate::ui::markdown::LinkKind::Paste => {
+            let row = link.rows().first().map_or(0, |&(y, _, _)| y);
+            toggle(app, row, link.target().to_owned(), false);
+        }
     }
 }
 
-/// Toggle the entry or group a transcript row hit, following the viewed
-/// child's transcript and cache when a sub-agent view is open.
-pub fn toggle_effect_at(app: &mut App, row: u16) {
-    let Some((header, id)) = app
-        .view
-        .entry_hitmap
-        .iter()
-        .find(|(top, bottom, _, _)| row >= *top && row < *bottom)
-        .map(|(_, _, header, id)| (*header, id.clone()))
+/// Toggle the group whose outline `at` hit, else the entry or group on its row,
+/// following the viewed child's transcript and cache when a sub-agent view is open.
+pub fn toggle_effect_at(app: &mut App, at: (u16, u16)) {
+    let row = at.1;
+    let (outlines, entries) = (&app.view.outline_hitmap, &app.view.entry_hitmap);
+    let Some((header, id, outline)) = crate::ui::transcript::fold_target_at(outlines, entries, at)
+        .map(|target| (target.header, target.key.to_owned(), target.outline))
     else {
         return;
     };
-    // With a selection showing, only the header row toggles.
+    // With a selection showing, only the header row toggles; an outline counts as the body.
     if app.selection.had_selection_at_press && header != Some(row) {
         return;
     }
+    toggle(app, row, id, outline);
+}
+
+/// Fold `id` open or shut from a click on `row`, holding it in view; `outline` when the click hit its group's outline.
+fn toggle(app: &mut App, row: u16, id: String, outline: bool) {
     // The child view swaps its transcript and cache in only at render time,
     // so the fold and the layout cache to invalidate both follow the viewed
     // child, like `App::toggle_tools`.
@@ -498,7 +528,21 @@ pub fn toggle_effect_at(app: &mut App, row: u16) {
     };
     // A toggling click ends the chain, so the next click toggles again instead of selecting a word.
     app.selection.chain = Default::default();
-    anchor_toggle(app, row, id, reveal);
+    // An outline folds its group from a member's row: a header that shows stays put, as when clicked; one scrolled
+    // out or under the pinned prompt lands just above the pointer.
+    let shown_from =
+        app.view.selection_region.area.y + app.view.sticky_prompt.map_or(0, |(_, rows)| rows);
+    let header_row = if outline {
+        (app.view.entry_hitmap.iter()).find(|(top, _, _, hit)| *hit == id && *top >= shown_from)
+    } else {
+        None
+    };
+    anchor_toggle(
+        app,
+        header_row.map_or(row, |(top, _, _, _)| *top),
+        id,
+        reveal,
+    );
 }
 
 /// Hold the clicked entry steady; an expansion then scrolls just enough to show what it revealed.

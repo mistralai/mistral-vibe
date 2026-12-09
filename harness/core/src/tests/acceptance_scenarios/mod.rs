@@ -289,6 +289,12 @@ fn tool_result_committed(turn_id: &str, action: &Value, result: Value) -> Value 
     })
 }
 
+/// `observation` for a tool that ran for `duration_ms`.
+fn with_duration(mut observation: Value, duration_ms: u64) -> Value {
+    observation["duration_ms"] = json!(duration_ms);
+    observation
+}
+
 fn tool_execution_started(turn_id: &str, call_id: &str) -> Value {
     json!({
         "type": "tool_execution_started",

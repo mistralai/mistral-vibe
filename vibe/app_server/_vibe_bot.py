@@ -130,8 +130,8 @@ RETIRED_TOOLS: Final = frozenset({
     "bot.send_to_local_session",
 })
 RETIRED: Final = (
-    'invalid_input: this tool is gone: start a local thread with spawn_thread(kind: "code_local"), '
-    "and write to it with send_message"
+    'invalid_input: this tool is gone: start a local thread with start_session(kind: "code_local") '
+    "(named spawn_thread before its rename), and write to it with send_message"
 )
 VIBE_BOT_PENDING_TOOLS_FILE: Final = "vibe_bot_pending_tools.json"
 VIBE_BOT_RUNS_DIR: Final = "vibe_bot_runs"
@@ -246,9 +246,14 @@ class VibeBotReportParams(ProtocolModel):
     event: dict[str, Any]
 
 
+type NotServedReason = Literal["unknown_bot", "starting", "held"]
+
+
 class VibeBotReportResponse(ProtocolModel):
     duplicate: bool = False
     refused: str | None = None
+    # The client serves no such bot: see `VibeBotNotServed`.
+    not_served: NotServedReason | None = None
 
 
 class VibeBotAnswerLocalParams(ProtocolModel):
@@ -269,6 +274,18 @@ class VibeBotLocalSessionGone(Exception):
 
 class VibeBotCallRefused(Exception):
     """The bot refused the claim: the call fails with this message, now."""
+
+
+class VibeBotNotServed(RuntimeError):
+    """The client serves no such bot. `unknown_bot`: the user has none such,
+    so nothing sent to it can land. `starting`: the client has not loaded its
+    bots yet. `held`: it cannot now (another account's bot, or one not
+    running) and may on a later open.
+    """
+
+    def __init__(self, bot: str, reason: NotServedReason) -> None:
+        super().__init__(f"This client does not serve the bot {bot}: {reason}")
+        self.reason = reason
 
 
 class VibeBotEmpty(ProtocolModel):
@@ -394,9 +411,11 @@ _MESSAGING_NOTE: Final = (
     "set to its handle; leave `session_id` out to ask the thread that gave you "
     "this task. A message sent with `start_turn` asks that thread for an answer, "
     "unless it answers a question that thread asked you; one sent with `queue` "
-    "only informs it. These threads are not sessions: `send_to_session` is never "
-    "refused for them while your turn runs, and `request_answer` does not reach "
-    "them."
+    "only informs it. These threads are the bot's, not sessions of this "
+    "project, so what `send_to_session` and `request_answer` say about the "
+    "session that started your turn does not apply to them: `send_to_session` "
+    "is never refused for them while your turn runs, and `request_answer` is "
+    "refused for them, so ask with a message sent with `start_turn`."
 )
 
 
@@ -765,6 +784,12 @@ class VibeBotLocalSessions:
             # Final: `send_reply` stops sending it (a thread the bot no longer
             # has, or that no longer runs this session). An error stays retried.
             raise SessionPeerError(str(exc), final=True) from exc
+        except VibeBotNotServed as exc:
+            if exc.reason == "starting":
+                raise
+            raise SessionPeerError(
+                str(exc), final=exc.reason == "unknown_bot", hold=exc.reason == "held"
+            ) from exc
         return SessionPeerSendResponse(
             session_id=params.target_session_id, queued=False
         )
@@ -2198,6 +2223,7 @@ __all__ = [
     "VibeBotController",
     "VibeBotEmpty",
     "VibeBotLocalSessions",
+    "VibeBotNotServed",
     "VibeBotReportParams",
     "VibeBotReportResponse",
     "VibeBotSendLocalParams",

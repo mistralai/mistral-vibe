@@ -47,6 +47,7 @@ from vibe.core.session.worktrees import (
 from vibe.core.telemetry.types import LaunchContext
 from vibe.core.trusted_folders import TrustedFoldersManager, is_in_scratch_dir
 from vibe.core.utils.slug import create_slug
+from vibe.utils.session_environment import fallback_cwd
 
 type MoveSession = Callable[[SessionOptions], Awaitable[None]]
 type AnnounceWorktree = Callable[
@@ -379,7 +380,7 @@ def _requested(options: SessionOptions) -> WorktreeRequest | None:
 
 
 def _base_cwd(options: SessionOptions) -> Path:
-    return Path(options.cwd or Path.cwd())
+    return Path(options.cwd or fallback_cwd())
 
 
 def _same_directory(left: Path, right: Path) -> bool:

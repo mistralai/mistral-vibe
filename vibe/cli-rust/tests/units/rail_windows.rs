@@ -179,7 +179,7 @@ fn a_chip_click_closes_the_picker_in_the_box_and_opens_its_window() {
 }
 
 #[test]
-fn a_chip_click_waits_for_a_tool_approval() {
+fn a_chip_click_over_a_tool_approval_opens_its_window_above_it() {
     let mut app = App::default();
     with_todos(&mut app, 1);
     draw(&mut app);
@@ -188,8 +188,8 @@ fn a_chip_click_waits_for_a_tool_approval() {
 
     let y = app.rail.area.y;
     click(&mut app, x, y);
-    assert!(app.approval.open);
-    assert_eq!(rail::window(&app), None);
+    assert!(app.approval.open, "the approval waits under the window");
+    assert_eq!(rail::window(&app), Some(Item::Plan));
 }
 
 #[test]

@@ -112,12 +112,12 @@ fn line(f: &mut Frame, area: Rect, y: u16, content: Line<'static>) {
     f.render_widget(Paragraph::new(content).style(on_bg::plain()), row);
 }
 
-/// `Context  21%  42.3k of 200k tokens`, or a note before the first model call.
+/// `Context  21%  42.3k of 200k tokens`, or a note until a model call measures the context.
 fn headline(b: &ContextBreakdown) -> Line<'static> {
     let title = Span::styled("Context", on_bg::title());
     let window = format_compact_count(b.context_window);
     if !b.measured || b.context_window == 0 {
-        let note = format!("   {window} token window · usage appears after the first response");
+        let note = format!("   {window} token window · usage appears after the next response");
         return Line::from(vec![title, Span::styled(note, on_bg::muted())]);
     }
     let used = b.used_tokens.min(b.context_window);

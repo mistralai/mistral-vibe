@@ -36,6 +36,7 @@ pub enum Kind {
     Context,
     McpOAuth,
     ConnectorAuth,
+    OidcMigration,
     Goal,
 }
 
@@ -71,8 +72,10 @@ pub(crate) fn draw(
         crate::selection::clear_region(app, RegionId::BottomApp);
     }
     selection::draw_transcript(app, f, transcript);
+    // Navigation mode can walk the conversation above an approval or question box.
+    crate::session_nav::settled(app);
     super::draw_loading_area(app, f, loading, area.height);
-    selection::loading_region(app, f, loading);
+    selection::loading_region(app, f, loading, Rect::default());
     mouse::register_region(app, box_area, kind.target());
     let content = content(box_area);
     app.view.bottom_app_selection_region = selection::frame_region(content);

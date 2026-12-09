@@ -1,5 +1,7 @@
 //! Live tool-group tail semantics (finalize lifecycle).
 
+use std::collections::HashSet;
+
 use serde_json::json;
 use vibe_rs::server::PublicSessionState;
 use vibe_rs::transcript::Transcript;
@@ -13,6 +15,16 @@ fn effect(id: &str, state: &str) -> serde_json::Value {
         "type": "effect",
         "detail": {"kind": "shell", "display": {"verb": "Running"}},
         "state": {"status": state},
+    })
+}
+
+/// A user's `!` command: the standalone `shell` tool, with what it printed.
+fn manual_shell(id: &str) -> serde_json::Value {
+    json!({
+        "id": id,
+        "type": "effect",
+        "detail": {"toolName": "shell", "kind": "shell", "display": {"verb": "Running"}},
+        "state": {"status": "completed", "output": {"stdout": "a.txt\n", "stderr": ""}},
     })
 }
 
@@ -168,4 +180,23 @@ fn a_loop_prompt_or_a_local_notice_splits_call_rounds() {
         let ids = live(&entries).expandable_ids();
         assert_eq!(ids, ["tool-group:e1", "tool-group:e3"], "{case}");
     }
+}
+
+/// A `!` command shows what it printed without a click, like a question, and Ctrl+O never folds it (VIBE-6599).
+#[test]
+fn a_manual_shell_command_opens_unfolded() {
+    let transcript = live(&[
+        manual_shell("s1"),
+        user_message("m1"),
+        effect("e1", "completed"),
+    ]);
+    let mut expanded = HashSet::new();
+    assert!(transcript.entry(0).unwrap().is_open(&expanded));
+    assert!(!transcript.entry(2).unwrap().is_open(&expanded));
+    assert!(!transcript.expandable_ids().contains(&"s1".to_owned()));
+    // A click folds it, and a second one opens it again.
+    assert_eq!(transcript.toggle_fold(&mut expanded, "s1"), Some(false));
+    assert!(!transcript.entry(0).unwrap().is_open(&expanded));
+    assert_eq!(transcript.toggle_fold(&mut expanded, "s1"), Some(true));
+    assert!(transcript.entry(0).unwrap().is_open(&expanded));
 }

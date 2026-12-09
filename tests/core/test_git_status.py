@@ -72,6 +72,18 @@ def test_reads_linked_worktree(tmp_path: Path) -> None:
     assert status.base_branch == "main"
 
 
+def test_tells_a_linked_worktree_from_the_main_checkout(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    with WorktreeRepository.open(tmp_path) as repository:
+        worktree = repository.prepare("feature-worktree", branch="feat/feature")
+    nested = worktree.path / "packages"
+    nested.mkdir()
+
+    with GitRepo.open(tmp_path) as main, GitRepo.open(nested) as linked:
+        assert not main.is_linked_worktree()
+        assert linked.is_linked_worktree()
+
+
 def test_resolves_from_a_subdirectory(tmp_path: Path) -> None:
     _init_repo(tmp_path)
     nested = tmp_path / "packages" / "app"
@@ -151,7 +163,7 @@ def test_reports_no_commits_on_an_unborn_branch(
         assert not checkout.has_commits()
 
 
-@pytest.mark.parametrize("git_cli_repo", ["files", "reftable"], indirect=True)
+@pytest.mark.parametrize("git_cli_repo", ["files", "reftable", "sha256"], indirect=True)
 @pytest.mark.parametrize("born", [True, False])
 def test_reads_commits_from_disk_as_git_does(
     tmp_path: Path, git_cli_repo: Repo, born: bool

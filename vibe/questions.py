@@ -1,6 +1,14 @@
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field
+from typing import Any
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+)
 from pydantic.alias_generators import to_camel
 
 __all__ = [
@@ -26,10 +34,20 @@ class QuestionModel(BaseModel):
 class QuestionChoice(QuestionModel):
     label: str = Field(description="Short label for the choice (1-5 words)")
     description: str = Field(default="", description="What choosing this option does")
+    recommended: bool = Field(
+        default=False,
+        description="Set to true when you clearly recommend this option. Put it first and do not write '(Recommended)' in the label or description.",
+    )
 
 
 class UserQuestion(QuestionModel):
-    question: str = Field(description="The question, naming what it is about")
+    question: str = Field(
+        description="Concise question to answer (one sentence, naming the subject)."
+    )
+    context: str = Field(
+        default="",
+        description="Optional background details the user needs to decide (status, findings, relevant links, why you ask). Keep it concise; plain text, bare URLs, short lists, and inline code work cleanly across surfaces.",
+    )
     header: str = Field(
         default="",
         description="Short chip/tag label for the question (max 20 chars)",
@@ -45,6 +63,13 @@ class UserQuestion(QuestionModel):
     hide_other: bool = Field(
         default=False, description="If true, hide the 'Other' free text option"
     )
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if not self.context.strip():
+            data.pop("context", None)
+        return data
 
 
 class UserQuestionRequest(QuestionModel):

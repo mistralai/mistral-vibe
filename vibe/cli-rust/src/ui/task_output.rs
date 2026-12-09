@@ -12,6 +12,8 @@ use crate::hints::{self, action, key, Hint};
 use crate::selection::{Fold, Folds, RegionId};
 use crate::tasks_panel::find::Hit;
 use crate::tasks_panel::{OutputView, Row};
+use crate::utils::text;
+use unicode_width::UnicodeWidthStr;
 
 #[cfg(test)]
 mod tests;
@@ -35,12 +37,45 @@ fn text_area(view: &OutputView, content: Rect) -> Rect {
     }
 }
 
-/// Rows the last lines, and the search row while searching, need at `width` content columns, up to `cap`.
-pub fn content_rows(view: &OutputView, width: u16, cap: u16) -> usize {
+/// `$ command` wrapped to a `width` wide content area when the title cuts it, so the whole command shows above the output; at most `max` rows, the last ending in `…` when cut.
+pub fn command_rows(command: &str, running: bool, width: u16, max: usize) -> Vec<String> {
+    let command = text::multi_line(command.trim_end());
+    // The window's frame takes four columns around its content.
+    let room = super::tasks_window::command_room(running, width.saturating_add(4));
+    if !command.contains('\n') && command.width() <= room {
+        return Vec::new();
+    }
+    let width = usize::from(text_width(width));
+    let command = format!("$ {command}");
+    let mut rows: Vec<String> = command
+        .lines()
+        .flat_map(|line| {
+            text::wrap_ranges(line, width)
+                .into_iter()
+                .map(|range| line[range].to_owned())
+        })
+        .collect();
+    if rows.len() > max {
+        rows.truncate(max);
+        if let Some(last) = rows.last_mut() {
+            *last = text::ellipsize(&format!("{last}…"), width);
+        }
+    }
+    rows
+}
+
+/// Output rows the window keeps under a command too tall to leave them within its usual height.
+const OUTPUT_ROWS: usize = 3;
+
+/// Rows the whole command, the last lines, and the search row while searching, need at `width` content columns: up to `cap`, or past it to keep the command whole.
+pub fn content_rows(view: &OutputView, running: bool, width: u16, cap: u16) -> usize {
+    let header = command_rows(&view.output.command, running, width, usize::MAX).len();
     let search = u16::from(searching(view));
-    let limit = usize::from(cap.saturating_sub(search));
-    let rows = view.output.tail_rows(text_width(width), limit);
-    rows.max(1) + usize::from(search)
+    let limit = usize::from(cap.saturating_sub(search)).saturating_sub(header);
+    let rows = view
+        .output
+        .tail_rows(text_width(width), limit.max(OUTPUT_ROWS));
+    header + rows.max(1) + usize::from(search)
 }
 
 /// `↑↓/jk scroll  n/N next/previous  s stop  / search  Esc back`, adjusted to the search's state.
@@ -69,12 +104,23 @@ pub fn hints(app: &App, view: &OutputView, scrolls: bool) -> Vec<Hint> {
     crate::search_field::hints(search.focused, !search.query.is_empty(), &list)
 }
 
-/// The framed window: the rows from the scroll top, a scrollbar when they overflow, and the search row under them while searching.
+/// The framed window: the command when the title cuts it, the rows from the scroll top, a scrollbar when they overflow, and the search row under them while searching.
 pub fn draw(app: &mut App, f: &mut Frame, area: Rect, content: Rect) {
+    let running = crate::tasks_panel::shown_index(app).is_some();
     let Some(view) = app.tasks_panel.shown_mut() else {
         return;
     };
-    let text = text_area(view, content);
+    // The command takes every row but one of output, so only one taller than the room is cut.
+    let search = u16::from(searching(view));
+    let max = usize::from(content.height.saturating_sub(search + 1));
+    let header = command_rows(&view.output.command, running, content.width, max);
+    let below = header.len() as u16;
+    let body = Rect {
+        y: content.y + below,
+        height: content.height - below,
+        ..content
+    };
+    let text = text_area(view, body);
     // A rewrap renumbers the rows a selection holds.
     let rewrapped = view.output.wrap(text.width);
     let (rows, searching) = (view.output.rows().len().max(1), searching(view));
@@ -102,6 +148,11 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect, content: Rect) {
         document: true,
         ..super::selection::frame_region(text)
     };
+    for (index, row) in header.iter().enumerate() {
+        let y = content.y + index as u16;
+        f.buffer_mut()
+            .set_stringn(content.x, y, row, text.width.into(), theme::muted_style());
+    }
     if let Some(view) = app.tasks_panel.shown() {
         for (index, line) in lines(view, top, text.height).into_iter().enumerate() {
             let y = text.y + index as u16;

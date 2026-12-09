@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Final, Literal
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import httpx2
 from mcp.client.auth import OAuthClientProvider, OAuthFlowError
@@ -13,20 +13,20 @@ from mcp.client.auth.utils import (
     build_protected_resource_metadata_discovery_urls,
     create_oauth_metadata_request,
     credentials_match_issuer,
+    extract_field_from_www_auth,
     handle_auth_metadata_response,
     handle_protected_resource_response,
     issuers_match,
     validate_metadata_issuer,
 )
+from mcp.shared.auth import OAuthClientMetadata
+from pydantic import PrivateAttr
 
 from vibe.core.auth.mcp_oauth import MCPOAuthInvalidGrant, MCPOAuthTransientRefreshError
+from vibe.observability.logging import logger
 
 if TYPE_CHECKING:
-    from mcp.shared.auth import (
-        AuthorizationCodeResult,
-        OAuthClientMetadata,
-        ProtectedResourceMetadata,
-    )
+    from mcp.shared.auth import AuthorizationCodeResult, ProtectedResourceMetadata
 
     from vibe.core.auth.mcp_oauth import KeyringTokenStorage
 
@@ -55,6 +55,28 @@ async def _classify_refresh_error(response: httpx2.Response) -> tuple[str, bool]
 async def _fetch_metadata(client: httpx2.AsyncClient, url: str) -> httpx2.Response:
     # Unauthenticated: the client's OAuth auth would refresh before sending it.
     return await client.send(create_oauth_metadata_request(url), auth=None)
+
+
+def _is_scope_step_up(response: httpx2.Response) -> bool:
+    return (
+        response.status_code == httpx2.codes.FORBIDDEN
+        and extract_field_from_www_auth(response, "error") == "insufficient_scope"
+    )
+
+
+class ConfiguredScopeClientMetadata(OAuthClientMetadata):
+    """Client metadata whose configured scope the SDK's scope selection cannot replace."""
+
+    _step_up: bool = PrivateAttr(default=False)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        # Works around modelcontextprotocol/python-sdk#2317; only a step-up may widen the scope.
+        if name == "scope" and not self._step_up:
+            logger.debug(
+                "Keeping configured MCP OAuth scope %r over %r", self.scope, value
+            )
+            return
+        super().__setattr__(name, value)
 
 
 class _ServerIssuedSecretContext(OAuthContext):
@@ -139,6 +161,26 @@ class RefreshAwareOAuthClientProvider(OAuthClientProvider):
     async def _initialize(self) -> None:
         await super()._initialize()
         self.context.token_expiry_time = self._storage.token_expiry_time
+
+    async def _auth_flow(
+        self, request: httpx2.Request
+    ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        # Mirrors RedirectAwareAuth.async_auth_flow; remove with ConfiguredScopeClientMetadata once python-sdk#2317 lands.
+        metadata = self.context.client_metadata
+        flow = super()._auth_flow(request)
+        try:
+            outgoing = await flow.__anext__()
+            while True:
+                response = yield outgoing
+                if outgoing is request and isinstance(
+                    metadata, ConfiguredScopeClientMetadata
+                ):
+                    metadata._step_up = _is_scope_step_up(response)
+                outgoing = await flow.asend(response)
+        except StopAsyncIteration:
+            return
+        finally:
+            await flow.aclose()
 
     async def discover_authorization_server(self, client: httpx2.AsyncClient) -> None:
         """Discover the token endpoint the SDK skips when it refreshes a stored token."""

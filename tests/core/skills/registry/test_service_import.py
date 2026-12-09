@@ -137,6 +137,25 @@ def test_remove_skill_leaves_a_manifest_it_cannot_read_unchanged() -> None:
     assert path.read_text(encoding="utf-8") == _BROKEN_MANIFEST
 
 
+@pytest.mark.asyncio
+@respx.mock
+async def test_an_import_into_a_manifest_it_cannot_read_is_a_skill_it_cannot_save(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_service, "_resolve_endpoint", _endpoint)
+    respx.get(f"{_URL}/cid").mock(
+        return_value=httpx.Response(200, json=_skill_payload("cid", "sk", version=3))
+    )
+    path = _manifest.global_manifest_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(_BROKEN_MANIFEST, encoding="utf-8")
+
+    with pytest.raises(_service.RegistrySkillsError) as failed:
+        await _service.import_skill(_config(), "cid", version=3)
+
+    assert failed.value.cause == "unsaved"
+
+
 def test_an_unreadable_manifest_is_a_config_issue() -> None:
     path = _manifest.global_manifest_path()
     path.parent.mkdir(parents=True, exist_ok=True)

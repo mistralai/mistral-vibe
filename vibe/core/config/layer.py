@@ -4,9 +4,10 @@ from abc import ABC, abstractmethod
 import asyncio
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager, nullcontext
+import copy
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Self
 
 from jsonpatch import JsonPatchException, apply_patch
 from jsonpointer import JsonPointerException
@@ -141,6 +142,19 @@ class ConfigLayer[S: BaseModel](ABC):
 
         self._state: _LayerState[S] = _LayerState()
         self._lock = asyncio.Lock()
+
+    def __deepcopy__(self, memo: dict[int, object]) -> Self:
+        """A copy with a lock of its own. A copy taken while a load holds this
+        layer's lock would otherwise inherit it held, and nothing would ever
+        release it: every load of the copy would wait forever.
+        """
+        copied = type(self).__new__(type(self))
+        memo[id(self)] = copied
+        for key, value in vars(self).items():
+            vars(copied)[key] = (
+                asyncio.Lock() if key == "_lock" else copy.deepcopy(value, memo)
+            )
+        return copied
 
     # --- Overridable ---
 

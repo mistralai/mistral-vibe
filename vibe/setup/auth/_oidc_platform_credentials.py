@@ -74,7 +74,7 @@ class OidcPlatformCredentialProvider:
             cache_namespace=f"cli-oidc:{namespace}",
             revision=sha256(token.get_secret_value().encode()).hexdigest(),
             expires_at=datetime.fromtimestamp(expires_at, tz=UTC),
-            source="the experimental CLI OIDC session",
+            source="the CLI OIDC session",
         )
         if snapshot.identity == self._rejected:
             return PlatformCredentialRequired(

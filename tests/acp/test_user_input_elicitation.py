@@ -8,9 +8,10 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 from acp.agent.connection import AgentSideConnection
+from acp.schema import ElicitationStringPropertySchema
 import pytest
 
-from vibe.acp.agent import VibeAcpAgent
+from vibe.acp.agent import VibeAcpAgent, _build_elicitation_schema, _elicit_user_answers
 from vibe.acp.session import AcpSession
 from vibe.app_server.models import (
     OpenCallbackState,
@@ -86,3 +87,58 @@ async def test_elicitation_answer_with_invalid_content_rejects_the_callback() ->
     finally:
         await connection.close()
         peer_writer.close()
+
+
+def test_build_elicitation_schema_includes_question_context_when_present() -> None:
+    request = UserQuestionRequest(
+        questions=[
+            UserQuestion(
+                question="Enqueue PR #90905?",
+                context="CI is green and lgtm passed.",
+                options=[QuestionChoice(label="Yes"), QuestionChoice(label="No")],
+            ),
+            UserQuestion(
+                question="Keep branch?",
+                context="   ",
+                options=[QuestionChoice(label="Yes"), QuestionChoice(label="No")],
+            ),
+        ]
+    )
+    schema = _build_elicitation_schema(request)
+    assert schema.properties is not None
+    assert (
+        schema.properties["q0"].description
+        == "Enqueue PR #90905?\n\nCI is green and lgtm passed."
+    )
+    assert schema.properties["q1"].description == "Keep branch?"
+
+
+def test_elicitation_schema_marks_recommended_title_and_keeps_raw_const() -> None:
+    request = UserQuestionRequest(
+        questions=[
+            UserQuestion(
+                question="Which database?",
+                options=[
+                    QuestionChoice(label="PostgreSQL", recommended=True),
+                    QuestionChoice(label="SQLite (Recommended)", recommended=True),
+                    QuestionChoice(label="  (Recommended)  ", recommended=True),
+                    QuestionChoice(label="MySQL"),
+                ],
+            )
+        ]
+    )
+
+    schema = _build_elicitation_schema(request)
+    assert schema.properties is not None
+    prop = schema.properties["q0"]
+    assert isinstance(prop, ElicitationStringPropertySchema)
+    assert prop.one_of is not None
+    assert [(opt.const, opt.title) for opt in prop.one_of] == [
+        ("PostgreSQL", "PostgreSQL (Recommended)"),
+        ("SQLite (Recommended)", "SQLite (Recommended)"),
+        ("  (Recommended)  ", "(Recommended)"),
+        ("MySQL", "MySQL"),
+    ]
+
+    answers = _elicit_user_answers(schema, request, {"q0": "PostgreSQL"})
+    assert [(a.answer, a.is_other) for a in answers] == [("PostgreSQL", False)]

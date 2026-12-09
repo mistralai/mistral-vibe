@@ -30,7 +30,7 @@ pub fn width(app: &App, max: u16) -> u16 {
     layout(app, max, false).2
 }
 
-/// The rail's width on a loading row of `row` columns, `others` of them already taken; the loading text keeps all it shows unless chips need the room: a waiting line shrinks to `◷ Waiting…` before a chip does, and pinned chips take what their short form needs.
+/// The rail's width on a loading row of `row` columns, `others` of them already taken; the loading text keeps all it shows unless status chips need the room: a waiting line shrinks to `◷ Waiting…` before a status chip does, and pinned chips take what their short form needs.
 pub fn width_beside(app: &App, row: u16, others: u16) -> u16 {
     let free = row.saturating_sub(others);
     let items = rail::items(app);
@@ -38,26 +38,42 @@ pub fn width_beside(app: &App, row: u16, others: u16) -> u16 {
         return 0;
     }
     let full = super::loading::width(app).max(LOADING_MIN);
-    // A waiting line shrinks before any chip; another line keeps its full width, and wraps only for pinned chips.
+    let room_beside_full = free.saturating_sub(full);
+    if !rail::has_status_items(app) {
+        return width(app, room_beside_full);
+    }
+    // A waiting line shrinks before any status chip; another line keeps its full width, and wraps only for pinned chips.
     let (keep, floor) = match super::loading::narrow_width(app) {
         Some(narrow) => (narrow, narrow),
         None => (full, super::loading::min_width(app).max(LOADING_MIN)),
     };
     let whole = total(&self::groups(app, &items, 0, false));
-    if whole <= free.saturating_sub(full) {
-        return width(app, free.saturating_sub(full));
+    if whole <= room_beside_full {
+        return width(app, room_beside_full);
     }
-    if whole <= free.saturating_sub(keep) {
-        return whole;
+    let status: Vec<Item> = items
+        .into_iter()
+        .filter(|&item| item != Item::Search)
+        .collect();
+    let whole_status = total(&self::groups(app, &status, 0, false));
+    if whole_status <= room_beside_full {
+        return width(app, room_beside_full);
     }
-    let (_, groups, width) = layout(app, free.saturating_sub(keep), false);
+    if whole_status <= free.saturating_sub(keep) {
+        return whole_status;
+    }
+    let (_, groups, width) = layout_items(app, status.clone(), free.saturating_sub(keep), false);
     let shown = |item: &Item| !pinned(*item) || groups.iter().any(|(painted, _)| painted == item);
-    if items.iter().all(shown) {
+    if status.iter().all(shown) {
         return width;
     }
-    let kept: Vec<Item> = items.into_iter().filter(|item| pinned(*item)).collect();
+    let kept: Vec<Item> = status
+        .iter()
+        .copied()
+        .filter(|&item| pinned(item))
+        .collect();
     let needed = total(&self::groups(app, &kept, kept.len(), false));
-    self::width(app, needed.min(free.saturating_sub(floor)))
+    layout_items(app, status, needed.min(free.saturating_sub(floor)), false).2
 }
 
 /// The `e ` that leads a title or footer target in navigation mode; the text after it shifts.
@@ -152,16 +168,41 @@ fn hint() -> Vec<Span<'static>> {
     spans
 }
 
-/// Whether the hint leads, the chips that fit in `max`, and their width: the hint goes first, then the leftmost chips shrink to their short form, then drop, pinned ones last.
+/// Whether the hint leads, the chips that fit in `max`, and their width: the hint goes first, then search shrinks and drops before status chips, then the leftmost chips shrink and drop, pinned ones last.
 fn layout(app: &App, max: u16, letters: bool) -> (bool, Vec<Group>, u16) {
-    let mut items = rail::items(app);
+    layout_items(app, rail::items(app), max, letters)
+}
+
+fn layout_items(
+    app: &App,
+    mut items: Vec<Item>,
+    max: u16,
+    letters: bool,
+) -> (bool, Vec<Group>, u16) {
+    let has_status = items.iter().any(|&item| item != Item::Search);
     // Once focused, the letters it announces take over; a week after the rail's last use, it comes back.
-    if !app.rail.focused && !rail::hint_hidden(app) && !items.is_empty() {
+    if !app.rail.focused && !rail::hint_hidden(app) && has_status {
         let groups = groups(app, &items, 0, letters);
         let width = total(&groups) + spans_width(&hint());
         if width <= max {
             return (true, groups, width);
         }
+    }
+    if has_status && items.contains(&Item::Search) {
+        for compact_search in [false, true] {
+            let groups: Vec<Group> = items
+                .iter()
+                .map(|&item| {
+                    let compact = compact_search && item == Item::Search;
+                    (item, item_spans(app, item, compact, letters))
+                })
+                .collect();
+            let width = total(&groups);
+            if width <= max {
+                return (false, groups, width);
+            }
+        }
+        items.retain(|&item| item != Item::Search);
     }
     while !items.is_empty() {
         for compact in 0..=items.len() {

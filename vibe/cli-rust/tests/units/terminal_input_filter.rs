@@ -58,6 +58,119 @@ fn drops_string_terminated_color_report_and_keeps_following_key() {
 }
 
 #[test]
+fn palette_reports_stay_out_of_input_and_preserve_interleaved_events_and_following_keys() {
+    let mut filter = TerminalInputFilter::default();
+    for terminator in [
+        modified('g', KeyModifiers::CONTROL),
+        modified('\\', KeyModifiers::ALT),
+    ] {
+        let mut palette = vibe_rs::terminal_probe::Palette::default();
+        let mut events = vec![modified(']', KeyModifiers::ALT)];
+        events.extend("4;12;rgb:".chars().map(key));
+        events.extend([
+            mouse_move(),
+            Event::FocusLost,
+            release('b', KeyModifiers::NONE),
+        ]);
+        events.extend("ABAB/cccc/ffff".chars().map(key));
+        events.extend([terminator, key('x')]);
+        let output: Vec<_> = events
+            .into_iter()
+            .flat_map(|event| {
+                filter.push_with_palette(event, |payload| {
+                    palette.record_report(payload);
+                })
+            })
+            .collect();
+        assert_eq!(output, [mouse_move(), Event::FocusLost, key('x')]);
+        assert_eq!(palette.color(12), Some([0xab, 0xcc, 0xff]));
+    }
+}
+
+#[test]
+fn malformed_palette_reports_drop_the_suffix_but_keep_surrounding_keys() {
+    for rgb in ["ab/cd/efZtail", "1//3", "1/2", "12345/2/3"] {
+        for terminator in [
+            modified('g', KeyModifiers::CONTROL),
+            modified('\\', KeyModifiers::ALT),
+        ] {
+            let mut filter = TerminalInputFilter::default();
+            let events = [key('a'), modified(']', KeyModifiers::ALT)]
+                .into_iter()
+                .chain("4;12;rgb:".chars().chain(rgb.chars()).map(key))
+                .chain([terminator, key('X')]);
+            let output: Vec<_> = events
+                .flat_map(|event| {
+                    filter.push_with_palette(event, |_| panic!("published malformed rgb:{rgb}"))
+                })
+                .collect();
+            assert_eq!(output, [key('a'), key('X')], "rgb:{rgb}");
+        }
+    }
+}
+
+#[test]
+fn overlong_palette_report_stays_discarded_across_fragments() {
+    let mut filter = TerminalInputFilter::default();
+    let mut push = |event| filter.push_with_palette(event, |_| panic!("published overlong report"));
+    assert!(push(modified(']', KeyModifiers::ALT)).is_empty());
+    for event in "4;231;rgb:".chars().map(key) {
+        assert!(push(event).is_empty());
+    }
+    for _ in 0..4096 {
+        assert!(push(key('f')).is_empty());
+    }
+    assert_eq!(push(mouse_move()), [mouse_move()]);
+    assert!(push(release('f', KeyModifiers::NONE)).is_empty());
+    for event in "/0/a".chars().map(key) {
+        assert!(push(event).is_empty());
+    }
+    assert!(push(modified('\\', KeyModifiers::ALT)).is_empty());
+    assert_eq!(push(key('X')), [key('X')]);
+}
+
+#[test]
+fn diverging_text_is_still_input_for_partial_palette_headers_and_osc11() {
+    for prefix in ["4;12;rgb", "11;rgb:ff/00/"] {
+        let mut filter = TerminalInputFilter::default();
+        let events = [modified(']', KeyModifiers::ALT)]
+            .into_iter()
+            .chain(prefix.chars().map(key))
+            .chain([key('Z'), key('X')]);
+        let output: Vec<_> = events.flat_map(|event| filter.push(event)).collect();
+        assert_eq!(output, [key('Z'), key('X')], "{prefix}");
+    }
+}
+
+#[test]
+fn real_key_interrupts_even_a_discarded_palette_report() {
+    let mut filter = TerminalInputFilter::default();
+    let down = Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    let events = [modified(']', KeyModifiers::ALT)]
+        .into_iter()
+        .chain("4;1;rgb:zz".chars().map(key))
+        .chain([down.clone(), key('X')]);
+    let output: Vec<_> = events.flat_map(|event| filter.push(event)).collect();
+    assert_eq!(output, [down, key('X')]);
+}
+
+#[test]
+fn a_late_palette_reply_is_discarded_even_without_an_active_query() {
+    let mut filter = TerminalInputFilter::default();
+    assert!(filter
+        .flush_expired(Instant::now() + Duration::from_secs(10))
+        .is_empty());
+    let mut events = vec![key('a'), modified(']', KeyModifiers::ALT)];
+    events.extend("4;231;rgb:f/0/a".chars().map(key));
+    events.extend([modified('g', KeyModifiers::CONTROL), key('b')]);
+    let output: Vec<_> = events
+        .into_iter()
+        .flat_map(|event| filter.push(event))
+        .collect();
+    assert_eq!(output, [key('a'), key('b')]);
+}
+
+#[test]
 fn drops_the_report_start_when_the_sequence_is_not_a_color_report() {
     let mut filter = TerminalInputFilter::default();
     let start = modified(']', KeyModifiers::ALT);

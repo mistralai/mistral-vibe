@@ -10,7 +10,8 @@ The built-in `herdr` plugin reports the session to the
 [herdr](https://herdr.dev) pane Vibe runs in: `working` during a turn,
 `blocked` on an approval or a question, `idle` otherwise, and the
 `vibe --resume <id>` command herdr runs to restore the pane after a restart.
-It releases the pane when Vibe quits. It is off by default: turn it on with
+It releases the pane when Vibe quits. It is off by default: turn it on from
+`/plugins` (highlight it under `Off` and press `e`), or with
 `enabled_plugins = ["herdr"]` in `config.toml`. It needs `python3` on `PATH`
 and a POSIX shell, so not native Windows without Git Bash, and does nothing
 outside herdr. `HERDR_REPORT=0` silences it for one run, such as a `vibe -p`

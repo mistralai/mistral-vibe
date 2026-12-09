@@ -1,4 +1,4 @@
-"""When the terminal is too narrow, a working tip is omitted instead of being clipped."""
+"""Below 32 columns, a working tip is hidden instead of cut."""
 
 from __future__ import annotations
 

@@ -362,8 +362,9 @@ class TestACPAuthenticateCustomDomain:
 
     @pytest.mark.asyncio
     async def test_start_with_mistral_target_resets_configured_custom_domain(
-        self,
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
         captured: list[ProviderConfig] = []
         provider = build_mistral_provider(
             browser_auth_base_url="https://console.acme.internal",
@@ -539,7 +540,10 @@ class TestACPAuthenticateCustomDomain:
         assert request.console_base_url == "https://connector.example:443"
 
     @pytest.mark.asyncio
-    async def test_completion_does_not_persist_provider_without_override(self) -> None:
+    async def test_completion_does_not_persist_provider_without_override(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
         (acp_agent_loop, _, api_key_persister, credentials_persister) = (
             build_acp_agent_with_credentials_persister()
         )
@@ -559,7 +563,10 @@ class TestACPAuthenticateCustomDomain:
         assert api_key_persister.custom_domain_flags == [False]
 
     @pytest.mark.asyncio
-    async def test_completion_persists_reset_to_mistral_defaults(self) -> None:
+    async def test_completion_persists_reset_to_mistral_defaults(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
         provider = build_mistral_provider(
             browser_auth_base_url="https://console.acme.internal",
             browser_auth_api_base_url="https://console.acme.internal/api",
@@ -658,7 +665,10 @@ class TestACPAuthenticateCustomDomain:
         assert request.vibe_base_url == "https://chat.acme.internal"
 
     @pytest.mark.asyncio
-    async def test_completion_skips_tenant_resolver_for_public_console(self) -> None:
+    async def test_completion_skips_tenant_resolver_for_public_console(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
         provider = build_mistral_provider()
         credentials_persister = InMemoryCredentialsPersister()
         resolver_calls: list[str] = []
@@ -968,7 +978,10 @@ class TestACPBrowserAuthWithExistingKey:
             await acp_agent_loop.authenticate("browser-auth")
 
     @pytest.mark.asyncio
-    async def test_delegated_sign_in_still_starts(self) -> None:
+    async def test_delegated_sign_in_still_starts(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
         acp_agent_loop, _, _ = build_acp_agent()
 
         response = await acp_agent_loop.authenticate(

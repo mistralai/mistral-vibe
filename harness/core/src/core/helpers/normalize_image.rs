@@ -7,7 +7,7 @@ use base64::engine::general_purpose::STANDARD;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage};
+use image::{DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageReader, RgbImage};
 
 /// The longest image side, in pixels, kept in history.
 ///
@@ -44,6 +44,10 @@ pub(crate) enum NormalizedImage<D = String> {
     Replaced { data: D, mime_type: &'static str },
     /// The image is over the limits and cannot be brought within them.
     Omitted,
+    /// The data starts as an image in a format the crate reads, but its header,
+    /// or its pixels when it is shrunk, are corrupt or cut off: a provider
+    /// refuses every request that holds it.
+    Invalid,
 }
 
 /// Normalizes the base64 image `data` to at most `MAX_IMAGE_SIDE_PX` on its
@@ -60,6 +64,7 @@ pub(crate) fn normalize_image(data: &str) -> NormalizedImage {
             mime_type,
         },
         NormalizedImage::Omitted => NormalizedImage::Omitted,
+        NormalizedImage::Invalid => NormalizedImage::Invalid,
     }
 }
 
@@ -71,12 +76,28 @@ pub(crate) fn normalize_image(data: &str) -> NormalizedImage {
 /// A PNG, JPEG, GIF or WebP image over a limit is decoded, shrunk to fit the
 /// side limit, and encoded as a JPEG at decreasing quality when it was a JPEG;
 /// otherwise as a PNG, or as such a JPEG when the PNG is too large. An image
-/// over `MAX_DECODED_PIXELS` is omitted without being decoded.
+/// over `MAX_DECODED_PIXELS` is omitted without being decoded. Bytes in no
+/// format the crate reads are kept while they fit, as the provider may take
+/// them; bytes in such a format whose header, or whose pixels when shrunk,
+/// are corrupt or cut off are `Invalid`.
 pub(crate) fn normalize_image_bytes(bytes: &[u8]) -> NormalizedImage<Vec<u8>> {
     let fits_bytes = fits_base64_limit(bytes.len());
     let reader = || ImageReader::new(Cursor::new(bytes)).with_guessed_format();
-    let Ok(Ok((width, height))) = reader().map(ImageReader::into_dimensions) else {
+    let Ok(guessed) = reader() else {
         return unreadable(fits_bytes);
+    };
+    // Only the header is read: a full decode of a 1540x1000 image costs 6 to 20 ms on each
+    // restore. An image with a valid header and broken pixel data reaches the provider,
+    // and the rejected Turn replaces it with a note.
+    let (width, height) = match guessed.into_dimensions() {
+        Ok(dimensions) => dimensions,
+        // A `Cursor` read fails only where the data ends: the header is cut off.
+        // shortcut: the JPEG and GIF readers report rare JPEG kinds (hierarchical, 12-bit, an
+        // unknown Adobe transform) and GIF blocks the gif crate refuses as `Decoding`, so
+        // these files are omitted too; arithmetic and lossless JPEG are `Unsupported`, kept.
+        Err(ImageError::Decoding(_) | ImageError::IoError(_)) => return NormalizedImage::Invalid,
+        // A format, feature or size the crate does not read, which a provider may.
+        Err(_) => return unreadable(fits_bytes),
     };
     let fits_side = width.max(height) <= MAX_IMAGE_SIDE_PX;
     if fits_side && fits_bytes {
@@ -89,8 +110,10 @@ pub(crate) fn normalize_image_bytes(bytes: &[u8]) -> NormalizedImage<Vec<u8>> {
         return NormalizedImage::Omitted;
     };
     let was_jpeg = reader.format() == Some(ImageFormat::Jpeg);
-    let Ok(image) = decode_upright(reader) else {
-        return NormalizedImage::Omitted;
+    let image = match decode_upright(reader) {
+        Ok(image) => image,
+        Err(ImageError::Decoding(_) | ImageError::IoError(_)) => return NormalizedImage::Invalid,
+        Err(_) => return NormalizedImage::Omitted,
     };
     let image = if fits_side {
         image
@@ -172,30 +195,34 @@ mod tests {
     }
 
     ///
-    /// *Prepare*: Image bytes within the limits, over the side limit, and
-    /// unreadable bytes under and over the size limit.
+    /// *Prepare*: Image bytes within the limits, over the side limit, PNG
+    /// magic bytes over junk, and unreadable bytes under and over the size
+    /// limit.
     /// *Do*: Normalize each as bytes and as base64 data.
     /// *Assert*: Both give the same outcome: the image within the limits and
     /// the small unreadable one stay unchanged, the large one is shrunk to
-    /// 1540 px, and the large unreadable one is omitted.
+    /// 1540 px, the junk PNG is invalid, and the large unreadable one is
+    /// omitted.
     ///
     #[test]
     fn bytes_are_normalized_as_base64_data_is() {
         // Prepare
         let small = png(10, 10);
         let large = png(3000, 100);
+        let invalid = b"\x89PNG\r\n\x1a\nnot an image".to_vec();
         let unreadable = b"not an image".to_vec();
         let too_large_to_read = vec![0; MAX_IMAGE_BASE64_BYTES];
 
         // Do
-        let as_bytes = [&small, &large, &unreadable, &too_large_to_read]
+        let as_bytes = [&small, &large, &invalid, &unreadable, &too_large_to_read]
             .map(|bytes| normalize_image_bytes(bytes));
-        let as_base64 = [&small, &large, &unreadable, &too_large_to_read]
+        let as_base64 = [&small, &large, &invalid, &unreadable, &too_large_to_read]
             .map(|bytes| normalize_image(&STANDARD.encode(bytes)));
 
         // Assert
-        let [small, large, unreadable, too_large_to_read] = as_bytes;
+        let [small, large, invalid, unreadable, too_large_to_read] = as_bytes;
         assert_eq!(small, NormalizedImage::Unchanged);
+        assert_eq!(invalid, NormalizedImage::Invalid);
         assert_eq!(unreadable, NormalizedImage::Unchanged);
         assert_eq!(too_large_to_read, NormalizedImage::Omitted);
         let NormalizedImage::Replaced { data, mime_type } = large else {
@@ -216,6 +243,7 @@ mod tests {
                     data: STANDARD.encode(&data),
                     mime_type: "image/png",
                 },
+                NormalizedImage::Invalid,
                 NormalizedImage::Unchanged,
                 NormalizedImage::Omitted,
             ]

@@ -45,6 +45,7 @@ ui_events! {
     McpOAuth(mcp_oauth::Event),
     ProviderKey(crate::provider_key::Event),
     ConnectorAuth(connector_auth::Event),
+    OidcMigration(crate::oidc_migration::Event),
     Queue(message_queue::QueueEvent),
     Approval(approval::Event),
     Question(question_app::Event),
@@ -62,6 +63,7 @@ ui_events! {
     Cd(crate::commands::cd::Event),
     Dirs(crate::dir_completion::Event),
     DirListing(crate::dir_complete::Listed),
+    TranscriptSearch(crate::transcript_search::Event),
 }
 
 /// Run `task` off the main thread and hand its answer back, holding the app busy until it lands.
@@ -87,6 +89,7 @@ pub fn apply(app: &mut App, client: &Arc<Client>, event: UiEvent) {
         UiEvent::McpOAuth(event) => mcp_oauth::apply_event(app, client, event),
         UiEvent::ProviderKey(event) => crate::provider_key::apply_event(app, client, event),
         UiEvent::ConnectorAuth(event) => connector_auth::apply_event(app, client, event),
+        UiEvent::OidcMigration(event) => crate::oidc_migration::apply_event(app, client, event),
         UiEvent::Feedback(event) => feedback::apply_event(app, event),
         UiEvent::Narrator(event) => turn_summary::apply_event(app, event),
         UiEvent::Sessions(event) => sessions_page::apply_event(app, client, event),
@@ -110,5 +113,6 @@ pub fn apply(app: &mut App, client: &Arc<Client>, event: UiEvent) {
         UiEvent::Cd(event) => crate::commands::cd::apply_event(app, event),
         UiEvent::Dirs(event) => crate::dir_completion::apply_event(app, event),
         UiEvent::DirListing(listed) => crate::dir_complete::apply_event(app, listed),
+        UiEvent::TranscriptSearch(event) => crate::transcript_search::apply_event(app, event),
     }
 }

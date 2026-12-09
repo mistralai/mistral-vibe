@@ -222,10 +222,9 @@ async def test_a_setting_on_a_hidden_models_alias_named_like_a_builtin_is_set_as
     """The catalog replaces the built-in models: its alias of a built-in's name
     names the catalog model.
     """
-    builtin = "mistral-medium-3.5"
-    assert builtin in {model.alias for model in DEFAULT_MODELS}
+    builtin = DEFAULT_ACTIVE_MODEL_CONFIG.alias
     catalog = parse_model_catalog_response({
-        "models": [_entry(_LARGE), _entry(_FLASH, aliases=[builtin])]
+        "models": [_entry(_GLM), _entry(_FLASH, aliases=[builtin])]
     })
     assert catalog is not None
 
@@ -247,14 +246,14 @@ async def test_a_setting_named_like_a_builtin_applies_to_it_when_every_model_is_
     """Hiding every catalog model brings the built-in models back: a name the
     hidden model shared with one of them names the built-in again.
     """
-    builtin = "mistral-medium-3.5"
+    builtin = DEFAULT_ACTIVE_MODEL_CONFIG.alias
     catalog = parse_model_catalog_response({
-        "models": [_entry(_LARGE), _entry(_FLASH, aliases=[builtin])]
+        "models": [_entry(_GLM), _entry(_FLASH, aliases=[builtin])]
     })
     assert catalog is not None
 
     config = await _config(
-        {"hide": [_FLASH, _LARGE]},
+        {"hide": [_FLASH, _GLM]},
         config_dir=config_dir,
         catalog=catalog,
         models={builtin: {"temperature": 0.3}},
@@ -424,8 +423,11 @@ async def test_the_users_own_setting_wins(config_dir: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_settings_for_an_unlisted_model_add_no_model() -> None:
-    config = await _config({"settings": {"not-in-the-catalog": {"temperature": 0.3}}})
+async def test_settings_for_an_unlisted_model_add_no_model(config_dir: Path) -> None:
+    config = await _config(
+        {"settings": {"not-in-the-catalog": {"temperature": 0.3}}},
+        config_dir=config_dir,
+    )
 
     assert "not-in-the-catalog" not in config.models
     assert config.validation_warnings == ()
@@ -596,11 +598,11 @@ async def test_a_filter_in_the_users_file_filters_nothing(
 
 
 @pytest.mark.asyncio
-async def test_the_filter_does_not_reach_a_user_setting_check() -> None:
+async def test_the_filter_does_not_reach_a_user_setting_check(config_dir: Path) -> None:
     """The filter rides the GrowthBook layer, never the user's files: it must
     not show as an unknown setting.
     """
-    config = await _config({"hide": [_FLASH]})
+    config = await _config({"hide": [_FLASH]}, config_dir=config_dir)
 
     assert config.validation_warnings == ()
 

@@ -145,15 +145,19 @@ fn quote_text_is_muted_and_text_after_it_is_not() {
 #[test]
 fn text_after_a_nested_quote_stays_in_the_outer_quote() {
     let blocks = parse("> a\n>\n> > b\n>\n> c\n\nafter");
-    let texts: Vec<(String, bool)> = blocks
+    let texts: Vec<(String, usize)> = blocks
         .iter()
         .map(|block| match block {
-            Block::Quote(inline) => (text(inline), true),
-            Block::Paragraph(inline) => (text(inline), false),
+            Block::Quote(inline) => (text(inline), 1),
+            Block::Quoted(depth, inner) => match &**inner {
+                Block::Quote(inline) => (text(inline), depth + 1),
+                _ => panic!("unexpected quoted block"),
+            },
+            Block::Paragraph(inline) => (text(inline), 0),
             _ => panic!("unexpected block"),
         })
         .collect();
-    let expected = [("a", true), ("b", true), ("c", true), ("after", false)];
+    let expected = [("a", 1), ("b", 2), ("c", 1), ("after", 0)];
     assert_eq!(texts, expected.map(|(t, q)| (t.to_string(), q)));
     let Block::Paragraph(after) = &blocks[3] else {
         panic!("expected a paragraph");
@@ -164,8 +168,11 @@ fn text_after_a_nested_quote_stays_in_the_outer_quote() {
 #[test]
 fn headings_inside_quotes_keep_the_heading_style() {
     let blocks = parse("> ### h\n\nafter");
-    let (Block::Heading(3, heading), Block::Paragraph(after)) = (&blocks[0], &blocks[1]) else {
-        panic!("expected a heading then a paragraph");
+    let (Block::Quoted(1, quoted), Block::Paragraph(after)) = (&blocks[0], &blocks[1]) else {
+        panic!("expected a quoted heading then a paragraph");
+    };
+    let Block::Heading(3, heading) = &**quoted else {
+        panic!("expected a heading inside the quote");
     };
     assert_eq!(heading[0].1, theme::md_heading(3));
     assert_eq!(fg(after), Some(theme::foreground()));
@@ -487,11 +494,12 @@ fn hard_breaks_split_inside_quotes_and_list_items() {
 }
 
 #[test]
-fn raw_html_is_not_rendered() {
-    let blocks = parse("<div>ignored</div>\n\nsay <b>bold</b> inline");
-    let Block::Paragraph(inline) = &blocks[0] else {
-        panic!("expected a paragraph");
+fn raw_html_shows_as_written() {
+    let blocks = parse("<div>shown</div>\n\nsay <b>bold</b> inline");
+    let (Block::Paragraph(html), Block::Paragraph(inline)) = (&blocks[0], &blocks[1]) else {
+        panic!("expected two paragraphs");
     };
+    assert_eq!(text(html), "<div>shown</div>");
     assert_eq!(text(inline), "say bold inline");
 }
 

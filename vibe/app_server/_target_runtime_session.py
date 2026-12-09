@@ -1,32 +1,27 @@
 """The ``RuntimeSessionPort`` of a target runtime Session.
 
 Turns, approvals, reads and events use the Session API path. This class serves
-the rest: identity, active Turn, context between Turns, pins, empty answers for
-MCP, connectors and plugins, and refusals for everything else. There is no
+the rest: identity, active Turn, context between Turns, pins, MCP, connectors,
+empty answers for plugins, and refusals for everything else. There is no
 prompt queue: a prompt is started if the Session is idle and refused otherwise.
 """
 
 from __future__ import annotations
 
 import asyncio
-import base64
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import AbstractAsyncContextManager, aclosing, nullcontext
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import AbstractAsyncContextManager, nullcontext
 from pathlib import Path
-from typing import TYPE_CHECKING, Never
+from typing import TYPE_CHECKING, Literal, Never
 from uuid import uuid4
 
 from mistralai.vibe.harness.app_server.session.transport import SessionTurnActiveError
 
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
-    ContentBlock,
+    ContentBlockAdapter,
     PageRequest,
-    TextContentBlock,
-    UnknownValue,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
-    BackgroundProcessOutputChunk,
     ContextMessage,
     SessionReadParams as ApiSessionReadParams,
     TurnStartParams as ApiTurnStartParams,
@@ -35,14 +30,8 @@ from mistralai_vibe_local_harness.session_api.app_server.session.procedures impo
 )
 from mistralai_vibe_local_harness.session_protocol import (
     TURN_QUEUE_MAX_ITEMS,
-    BackgroundProcessOutputAvailable,
-    BackgroundProcessOutputRead,
-    BackgroundProcessOutputResult,
-    BackgroundProcessOutputUnavailable,
-    BackgroundProcessStopResult,
     SessionReadResult,
     SessionSnapshot,
-    TextContentBlock as ProtocolTextContentBlock,
     TurnEnqueueResponse,
     TurnQueue,
     TurnQueueReadResponse,
@@ -56,16 +45,36 @@ from mistralai_vibe_local_harness.vibe import (
     SessionWorkspace,
 )
 from mistralai_vibe_local_harness.vibe._storage import PluginLockV1, SessionPin
-from vibe.app_server._runtime_host_port import LocalOnlyOperation, target_unsupported
-from vibe.app_server._session_api_commands import api_blocks
+from vibe.app_server._mcp_app_requests import UNAVAILABLE
+from vibe.app_server._runtime_host_port import (
+    TARGET_RUNTIME_UNSUPPORTED,
+    LocalOnlyOperation,
+    target_unsupported,
+)
+from vibe.app_server._session_api_commands import api_blocks, refuse_images_not_inline
 from vibe.app_server._session_api_session import ApiSessionState
+from vibe.app_server._session_backend_port import SessionBackendError
 from vibe.app_server._session_commands import CommandResult
-from vibe.app_server._target_session_errors import process_refusals, session_refusals
+from vibe.app_server._session_message import SessionMessageInjectParams
+from vibe.app_server._target_display_content import (
+    invoked_skill_context_message,
+    with_block_meta,
+    with_display_content,
+)
+from vibe.app_server._target_images import inline_image_files
+from vibe.app_server._target_session_errors import session_refusals
+from vibe.app_server._time import now_ms
+from vibe.app_server.models import PublicEntryGenerationStatus, PublicMessageEntry
 from vibe.app_server.protocol import ContextInjectParams, ProtocolErrorCode
 from vibe.observability.logging import logger
+from vibe.user_content import UserDisplayContent
 
 if TYPE_CHECKING:
     from mistralai_vibe_local_harness.protocol import RustHarnessConfig
+    from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+        McpSourceConfiguration as ApiMcpSource,
+        MistralConnectorConfiguration as ApiConnectorConfig,
+    )
     from mistralai_vibe_local_harness.session_protocol import (
         HostEffectRecord,
         JsonObject,
@@ -86,6 +95,8 @@ if TYPE_CHECKING:
         MCPReadAdmit,
         MCPToolDescriptor,
     )
+    from vibe.app_server._target_connectors import TargetSessionConnectors
+    from vibe.app_server._target_mcp import TargetSessionMCP
     from vibe.app_server._target_observations import TargetObservationQueue
     from vibe.app_server._target_session_pins import TargetSessionPins
     from vibe.app_server._target_session_transport import TargetSessionApiTransport
@@ -96,40 +107,12 @@ if TYPE_CHECKING:
 
 _MOVING: LocalOnlyOperation = "Moving a Session to another folder"
 _EMPTY_QUEUE = TurnQueue(items=[], paused=False, max_items=TURN_QUEUE_MAX_ITEMS)
-_FIRST_OUTPUT_WAIT_MS = 500
-"""The least an output read waits for the stream's first chunk, which comes at
-once when output is already there."""
-_FULL_CHUNK_BYTES = 64_000 - 2 * 3
-"""A chunk this long was cut at the stream's page size, the largest page a
-client may ask for: more output may wait. A page after a gap can lose part of
-a character at each end. A shorter chunk means the stream had caught up with
-the output written. The stream's page size and its cursor, read as a byte
-offset, are the target runtime's: the backend contract test
-``test_a_read_from_the_end_gets_the_newest_output_and_a_read_how_far_behind_it_is``
-fails if either changes."""
-_NEXT_CHUNK_WAIT_S = 0.05
-"""How long a read waits for a chunk after a full one: output already written
-comes at once."""
-_READ_LIMIT_S = 5.0
-"""How long a read keeps taking full chunks. A read stopped by it reports one
-byte more than it read, so the reader knows newer output waits."""
-_NO_MCP = MCPRouteSnapshot(
-    catalog_revision="", route_revision="", groups=(), routes={}, sources=()
-)
-_NO_CONNECTORS = ConnectorRouteSnapshot(
-    catalog_revision="",
-    selection_revision="",
-    route_revision="",
-    groups=(),
-    routes={},
-    sources=(),
-)
 
 
 class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
     """One root Session of the target runtime."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - one collaborator per concern, all keyword-only
         self,
         transport: TargetSessionApiTransport,
         *,
@@ -142,8 +125,17 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         provider: str | None,
         observations: TargetObservationQueue,
         pins: TargetSessionPins,
+        mcp: TargetSessionMCP,
+        connectors: TargetSessionConnectors,
+        attachments_root: Path | None = None,
+        workspace_roots: tuple[Path, ...] = (),
     ) -> None:
         self._transport = transport
+        self._attachments_root = attachments_root
+        self._workspace_roots = workspace_roots
+        self._widened_roots: tuple[Path, ...] = ()
+        self.mcp = mcp
+        self.connectors = connectors
         self._observations = observations
         self._pins = pins
         self._derived = derived
@@ -153,8 +145,28 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         self.check_by_writing: Callable[[SessionConfig], Awaitable[None]] | None = None
         """Writes a configuration's model, which the target refuses when the
         context does not fit it; set by the store once its commands exist."""
+        self.write_mcps: (
+            Callable[[Mapping[str, ApiMcpSource]], Awaitable[None]] | None
+        ) = None
+        self._mcps_dirty = False
+        self.write_connectors: (
+            Callable[[ApiConnectorConfig | None], Awaitable[None]] | None
+        ) = None
+        self._connectors_dirty = False
+        self._sync_locks: dict[
+            Literal["_mcps_dirty", "_connectors_dirty"], asyncio.Lock
+        ] = {"_mcps_dirty": asyncio.Lock(), "_connectors_dirty": asyncio.Lock()}
+        self._sync_revisions: dict[Literal["_mcps_dirty", "_connectors_dirty"], int] = {
+            "_mcps_dirty": 0,
+            "_connectors_dirty": 0,
+        }
+        self.keep_host_effect: Callable[[JsonObject], Awaitable[None]] | None = None
+        """Keeps a transcript row the app server authored, a public entry, and
+        shows it; set by the adapter that hosts this Session."""
         self._on_shutdown = on_shutdown
         self._workspace = SessionWorkspace(cwd=Path(cwd))
+        self._start_folder: tuple[Path, str] | None = None
+        self._start_waits_for: Callable[[], Awaitable[object]] | None = None
         self._ephemeral = ephemeral
         self._started_by_session_id = started_by_session_id
         self._ended_left_turn = ended_left_turn
@@ -218,26 +230,13 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
 
     async def read(self, params: SessionReadParams) -> SessionReadResult:
         """The Session as the local runtime would report it."""
-        read, extensions = await self._transport.read_with_extensions(
-            ApiSessionReadParams(
-                session_id=self.session_id,
-                history=PageRequest(limit=max(params.history_limit, 1)),
-                turns=PageRequest(limit=1),
-            )
-        )
-        state = ApiSessionState(self.session_id, [self._workspace.cwd])
-        await asyncio.to_thread(state.reset, read, extensions)
-        runtime = state.runtime_state()
-        limit = params.history_limit
-        entries = [
-            entry.model_dump(mode="json", by_alias=True)
-            for entry in (state.history[-limit:] if limit else [])
-        ]
-        runtime = runtime.model_copy(
-            update={"history": runtime.history.model_copy(update={"entries": entries})}
-        )
         return SessionReadResult(
-            snapshot=SessionSnapshot(state=runtime, history_limit=limit, watermark=0)
+            snapshot=await read_snapshot(
+                self._transport,
+                self.session_id,
+                self._workspace.cwd,
+                params.history_limit,
+            )
         )
 
     async def subscribe(self, params: SessionReadParams) -> HarnessSessionSubscription:
@@ -308,64 +307,10 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
             await self._transport.close()
         finally:
             self._on_shutdown()
-
-    # Background processes
-
-    async def stop_background_process(
-        self, process_id: str
-    ) -> BackgroundProcessStopResult:
-        with process_refusals(process_id):
-            stopped = await self._transport.stop_background_process(process_id)
-        process = stopped.process
-        # The stop returns the process once it has ended: an end status a newer
-        # runtime added, which clients do not know, reads as ``stopped``.
-        status = (
-            "stopped" if isinstance(process.status, UnknownValue) else process.status
-        )
-        return BackgroundProcessStopResult.model_validate({
-            "processId": process.process_id,
-            "status": status,
-            "exitCode": process.exit_code,
-        })
-
-    async def read_background_process_output(
-        self, request: BackgroundProcessOutputRead
-    ) -> BackgroundProcessOutputResult:
-        """One page of a process's output, read from the Session API's output stream.
-
-        The stream's cursor is the byte offset its chunk ends at, so pages keep
-        the byte cursors clients use. The stream starts from the oldest output
-        still kept: a ``from_end`` read follows it while its chunks are full,
-        up to the output already written, and keeps the last ``max_bytes``. A
-        read whose page was full also takes the next chunk, so
-        ``bytes_available`` shows the reader is behind.
-        """
-        process_id = request.process_id
-        after = None if request.from_end or request.cursor == 0 else request.cursor
-        chunks = self._transport.read_background_process_output(
-            process_id, after_cursor=None if after is None else str(after)
-        )
-        try:
-            with process_refusals(process_id):
-                async with aclosing(chunks):
-                    output = await _read_output(chunks, request)
-        except HarnessSessionError as exc:
-            if exc.code != "process_output_unavailable":
-                raise
-            return BackgroundProcessOutputUnavailable(process_id=process_id)
-        if output is None:
-            cursor = after or 0
-            return BackgroundProcessOutputAvailable(
-                process_id=process_id,
-                output_base64="",
-                output_start_cursor=cursor,
-                next_cursor=cursor,
-                bytes_available=cursor,
-                has_more=False,
-                truncated_before=False,
-                is_final=False,
-            )
-        return output.page(request)
+            try:
+                await self.mcp.aclose()
+            finally:
+                await self.connectors.aclose()
 
     # Prompt queue
 
@@ -380,15 +325,33 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
 
         The queue item ID is the prompt's entry ID.
         """
-        if len(params.entries) != 1 or params.entries[0].role != "user":
+        if not params.entries or params.entries[-1].role != "user":
             target_unsupported("Queueing context entries")
-        entry = params.entries[0]
-        message: list[ContentBlock] = []
-        for block in entry.content:
-            if not isinstance(block, ProtocolTextContentBlock):
-                target_unsupported("Images and resources in a queued prompt")
-            message.append(TextContentBlock(text=block.text))
+        context_messages: list[ContextMessage] = []
+        for context_entry in params.entries[:-1]:
+            msg = invoked_skill_context_message(context_entry)
+            if msg is None:
+                target_unsupported("Queueing context entries")
+            refuse_images_not_inline(msg.content)
+            context_messages.append(msg)
+        entry = params.entries[-1]
+        display = entry.annotations.vibe_user_display_content
+        blocks = [
+            ContentBlockAdapter.validate_python(
+                block.model_dump(mode="json", by_alias=True)
+            )
+            for block in entry.content
+        ]
+        blocks = await inline_image_files(blocks, self.image_source_roots)
+        message = with_display_content(
+            blocks,
+            None
+            if display is None
+            else UserDisplayContent.model_validate(display.model_dump()),
+        )
         entry_id = entry.entry_id or str(uuid4())
+        await self.push_mcp_capabilities()
+        await self.push_connector_capabilities()
         try:
             with session_refusals(self.session_id):
                 await self._transport.start_queued_turn(
@@ -397,6 +360,7 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
                         session_id=self.session_id,
                         message_entry_id=entry_id,
                         message=message,
+                        context_messages=context_messages,
                     ),
                     entry_id=entry_id,
                 )
@@ -484,8 +448,69 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         (``TargetSessionStore._start``).
         """
         self._workspace = SessionWorkspace(cwd=Path(cwd))
+        self._workspace_roots = derivation.adapter_config.workspace.roots
         self._context = context
         self._derived = derivation.session_config
+
+    def start_in(
+        self,
+        cwd: str,
+        context: UnifiedSessionContext,
+        derivation: UnifiedRuntimeDerivation,
+    ) -> Callable[[], None]:
+        """Start in ``cwd``, with the ``context`` and ``derivation`` built there,
+        as if it had opened there: no move is recorded.
+
+        For a Session started in a new worktree, which the app server makes
+        after the open, as a local Session moves into it then; its start waits
+        for it (``start_after``). Only before the Session starts in the runtime.
+        Returns what undoes it, for a move that fails after it: the worktree is
+        then deleted, and the Session starts where it opened.
+        """
+        if self.started:
+            raise RuntimeError(
+                f"Target Session {self.session_id!r} has started: move it instead"
+            )
+        before = (
+            self._workspace,
+            self._workspace_roots,
+            self._context,
+            self._derived,
+            self._start_folder,
+        )
+        self.moved_to(cwd, context, derivation)
+        self._start_folder = (Path(cwd), derivation.core_config.system_instructions)
+
+        def undo() -> None:
+            (
+                self._workspace,
+                self._workspace_roots,
+                self._context,
+                self._derived,
+                self._start_folder,
+            ) = before
+
+        return undo
+
+    def start_after(self, gate: Callable[[], Awaitable[object]]) -> None:
+        """Hold its start in the runtime, whichever command sends it, until
+        ``gate`` returns: the folder it starts in is decided then.
+        """
+        self._start_waits_for = gate
+
+    async def wait_to_start(self) -> None:
+        """Wait for what ``start_after`` named, if anything: the store's start
+        calls it first.
+        """
+        if self._start_waits_for is not None:
+            await self._start_waits_for()
+
+    @property
+    def start_folder(self) -> tuple[Path, str] | None:
+        """The folder ``start_in`` named and its instructions, which the start
+        takes instead of the folder it opened in; ``None`` without one.
+        """
+        return self._start_folder
 
     def move_workspace(
         self,
@@ -502,8 +527,25 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
 
     async def widen_workspace(self, roots: tuple[Path, ...]) -> bool:
         # The target runtime keeps the workspace it was started with, so the
-        # folders a client names beside its cwd stay out of its reach.
+        # folders a client names beside its cwd stay out of its reach, but an
+        # image file there is read, as on the local runtime.
+        self._widened_roots = tuple(dict.fromkeys((*self._widened_roots, *roots)))
         return False
+
+    @property
+    def image_source_roots(self) -> tuple[Path, ...]:
+        """Where an image file may be read from: the workspace roots, the folders
+        a client widened the Session with, and the Session's attachments folder.
+        """
+        attachments = (
+            () if self._attachments_root is None else (self._attachments_root,)
+        )
+        return (
+            *self._workspace.roots,
+            *self._workspace_roots,
+            *self._widened_roots,
+            *attachments,
+        )
 
     @property
     def widened_roots(self) -> tuple[Path, ...]:
@@ -535,21 +577,25 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         if alias is not None:
             await self._pins.persist(SessionPin.ACTIVE_MODEL, alias)
 
-    async def promote(self) -> Never:
-        target_unsupported("Saving a Session from the server")
-
-    # MCP, connectors and plugins: a core-only Session binds none.
+    async def promote(self) -> bool:
+        if not self.ephemeral:
+            return False
+        await self._transport.ensure_started()
+        if not self.ephemeral:
+            return False
+        self._ephemeral = False
+        return True
 
     @property
     def mcp_discovery_due(self) -> bool:
-        return False
+        return self.mcp.discovery_due
 
     @property
     def mcp_servers_failing(self) -> frozenset[str]:
-        return frozenset()
+        return self.mcp.failing_servers
 
     async def read_mcp(self) -> MCPRouteSnapshot:
-        return _NO_MCP
+        return await self.mcp.read()
 
     async def reconfigure_mcp(
         self,
@@ -559,26 +605,78 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         push_to_core: bool = True,
         cached_only: bool = False,
     ) -> MCPRouteSnapshot:
-        return _NO_MCP
+        snapshot = await self.mcp.reconfigure(
+            configuration,
+            force_remote_discovery=force_remote_discovery,
+            cached_only=cached_only,
+        )
+        if push_to_core:
+            await self._sync_mcps()
+        else:
+            self._mark_dirty("_mcps_dirty")
+        return snapshot
 
     async def discover_pending_mcp(self, *, refresh: bool = True) -> MCPRouteSnapshot:
-        return _NO_MCP
+        snapshot = await self.mcp.discover_pending(refresh=refresh)
+        await self._sync_mcps()
+        return snapshot
+
+    def _mark_dirty(self, attr: Literal["_mcps_dirty", "_connectors_dirty"]) -> None:
+        self._sync_revisions[attr] += 1
+        setattr(self, attr, True)
+
+    def mark_capabilities_dirty(self) -> None:
+        self._mark_dirty("_mcps_dirty")
+        self._mark_dirty("_connectors_dirty")
+
+    async def _try_sync(
+        self,
+        attr: Literal["_mcps_dirty", "_connectors_dirty"],
+        write: Callable[[], Awaitable[None]],
+    ) -> None:
+        self._mark_dirty(attr)
+        if not self._transport.started or self.active_turn_id is not None:
+            return
+        async with self._sync_locks[attr]:
+            if not self._transport.started or self.active_turn_id is not None:
+                return
+            revision = self._sync_revisions[attr]
+            try:
+                await write()
+            except HarnessTurnConflictError:
+                return
+            if self._sync_revisions[attr] == revision:
+                setattr(self, attr, False)
 
     async def push_mcp_capabilities(self) -> None:
-        return None
+        if self._mcps_dirty:
+            await self._sync_mcps()
+
+    async def _sync_mcps(self) -> None:
+        write = self.write_mcps
+        if write is None:
+            self._mcps_dirty = False
+            return
+        await self._try_sync("_mcps_dirty", lambda: write(self.mcp.api_sources()))
 
     async def authorization_changed(
         self, *, name: str, descriptor_revision: str
     ) -> MCPRouteSnapshot:
-        return _NO_MCP
+        snapshot = await self.mcp.authorization_changed(
+            name=name, descriptor_revision=descriptor_revision
+        )
+        await self._sync_mcps()
+        return snapshot
 
     async def suspend_mcp(
         self, *, name: str, tool_name: str | None
     ) -> MCPRouteSnapshot:
-        return _NO_MCP
+        snapshot = await self.mcp.suspend(name=name, tool_name=tool_name)
+        await self._sync_mcps()
+        return snapshot
 
     async def read_connectors(self) -> ConnectorRouteSnapshot:
-        return _NO_CONNECTORS
+        return await self.connectors.read()
 
     async def reconfigure_connectors(
         self,
@@ -587,33 +685,55 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         *,
         push_to_core: bool = True,
     ) -> ConnectorRouteSnapshot:
-        return _NO_CONNECTORS
+        snapshot = await self.connectors.reconfigure(
+            catalog, selection, push_to_core=push_to_core
+        )
+        if push_to_core:
+            await self._sync_connectors()
+        else:
+            self._mark_dirty("_connectors_dirty")
+        return snapshot
 
     async def push_connector_capabilities(self) -> None:
-        return None
+        if self._connectors_dirty:
+            await self._sync_connectors()
+
+    async def _sync_connectors(self) -> None:
+        write = self.write_connectors
+        if write is None:
+            self._connectors_dirty = False
+            return
+
+        async def _write() -> None:
+            await self.connectors.read()
+            await write(self.connectors.api_configuration())
+
+        await self._try_sync("_connectors_dirty", _write)
 
     def hold_connector_calls(
         self, *, timeout_s: float
     ) -> AbstractAsyncContextManager[None]:
-        return nullcontext()
+        return self.connectors.hold_calls(timeout_s=timeout_s)
 
     async def suspend_connectors(
         self, *, alias: str, tool_name: str | None
     ) -> ConnectorRouteSnapshot:
-        return _NO_CONNECTORS
+        snapshot = await self.connectors.suspend(alias=alias, tool_name=tool_name)
+        await self._sync_connectors()
+        return snapshot
 
     async def mcp_server_tools(self, server_name: str) -> tuple[MCPToolDescriptor, ...]:
-        return ()
+        return await self.mcp.server_tools(server_name)
 
     async def read_mcp_resource(
         self, *, server_name: str, uri: str, admit: MCPReadAdmit
     ) -> Never:
-        target_unsupported("MCP Apps")
+        _mcp_apps_unsupported()
 
     async def gate_mcp_app_tool_call(
         self, *, server_name: str, remote_name: str, arguments: JsonObject
     ) -> Never:
-        target_unsupported("MCP Apps")
+        _mcp_apps_unsupported()
 
     async def call_mcp_server_tool(
         self,
@@ -623,7 +743,7 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         arguments: JsonObject,
         admit: MCPCallAdmit,
     ) -> Never:
-        target_unsupported("MCP Apps")
+        _mcp_apps_unsupported()
 
     async def read_plugin_info(self) -> PluginInfo:
         target_unsupported("Plugin information")
@@ -723,18 +843,26 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
 
         It is a context-only ``turn/steer`` of no running Turn, which the
         target runtime keeps for the next Turn, across a reopen too. The
-        history records nothing. While a Turn runs it is refused, as on the
-        local runtime.
+        target runtime records no history entry for it, so a context message
+        (``as_message``), such as a queued message from another Session or a
+        dropped reply's notice, is kept beside the Session as the entry the
+        local runtime records (``keep_host_effect``). While a Turn runs it is
+        refused, as on the local runtime.
         """
-        if content_meta is not None:
-            target_unsupported("Adding context with content meta")
         if not isinstance(params, ContextInjectParams):
             raise TypeError(
                 f"Expected ContextInjectParams, got {type(params).__name__}"
             )
-        if params.as_message:
-            target_unsupported("A context message in the history")
-        content = api_blocks(params.input)
+        display = (
+            params.user_display_content
+            if params.as_message and isinstance(params, SessionMessageInjectParams)
+            else None
+        )
+        content = with_display_content(
+            await api_blocks(params.input, image_roots=self.image_source_roots), display
+        )
+        if content_meta:
+            content = [with_block_meta(block, content_meta) for block in content]
         if (active_turn_id := self.active_turn_id) is not None:
             raise HarnessTurnConflictError(active_turn_id)
         await self._transport.request(
@@ -750,7 +878,21 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         # The target runtime now keeps the Session, so Vibe's files are saved
         # too, as after a first Turn.
         self._ephemeral = False
-        return CommandResult(response={"entries": []})
+        if not params.as_message:
+            return CommandResult(response={"entries": []})
+        entry = _context_message_entry(self.session_id, params, display)
+        try:
+            await self._keep_row(entry)
+        except OSError:
+            # The model has the context: failing the call would make a caller
+            # that retries send it again.
+            logger.warning(
+                "Could not save context message %s of target Session %s",
+                entry["id"],
+                self.session_id,
+                exc_info=True,
+            )
+        return CommandResult(response={"entries": [entry]})
 
     async def holds_images(self) -> bool:
         return False
@@ -768,121 +910,62 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         )
 
     async def record_host_effect(self, record: HostEffectRecord) -> None:
-        """Not kept: target Sessions have no host effect entries yet.
+        """Keep one terminal effect the app server authored in the transcript.
 
-        The live event stream already showed the effect, so it is only
-        missing after a reopen.
+        The target runtime has no place for it, so the app server keeps it
+        beside the Session (``HostEffectRows``) as the entry the local runtime
+        keeps in its history, and joins it to the history it serves.
         """
-        return None
+        await self._keep_row({
+            **record.model_dump(mode="json"),
+            "type": "effect",
+            "sessionId": self.session_id,
+            "generationStatus": "completed",
+            "relatedEntryId": None,
+        })
+
+    async def _keep_row(self, entry: JsonObject) -> None:
+        keep = self.keep_host_effect
+        if keep is None:
+            raise RuntimeError(
+                f"Target Session {self.session_id} has no adapter to keep its rows"
+            )
+        await keep(entry)
 
 
-@dataclass(slots=True)
-class _Output:
-    """Output read from the stream: contiguous bytes ending at byte ``end``."""
-
-    data: bytes
-    end: int
-    oldest: int
-    """Where the read's output starts: for a ``from_end`` read, the oldest output
-    kept, moved up when the stream skips output."""
-    truncated_before: bool
-    ended: bool
-    cut_short: bool = False
-    """The read stopped at its time limit while more output may wait."""
-
-    @classmethod
-    def first(cls, chunk: BackgroundProcessOutputChunk) -> _Output:
-        data = base64.b64decode(chunk.output_base64)
-        end = int(chunk.cursor)
-        return cls(data, end, end - len(data), chunk.truncated_before, chunk.ended)
-
-    def add(self, chunk: BackgroundProcessOutputChunk, *, keep: int | None) -> None:
-        """Append ``chunk``, keeping only the last ``keep`` bytes when set."""
-        data = base64.b64decode(chunk.output_base64)
-        # The stream skipped output the reader fell behind on: start over, from
-        # the oldest output still kept.
-        if chunk.truncated_before:
-            self.data = data
-            self.oldest = int(chunk.cursor) - len(data)
-        else:
-            self.data += data
-        if keep is not None:
-            self.data = self.data[-keep:]
-        self.end = int(chunk.cursor)
-        self.truncated_before = self.truncated_before or chunk.truncated_before
-        self.ended = chunk.ended
-
-    @property
-    def start(self) -> int:
-        return self.end - len(self.data)
-
-    def page(
-        self, request: BackgroundProcessOutputRead
-    ) -> BackgroundProcessOutputAvailable:
-        """The page ``request`` asks for, as the local runtime pages it."""
-        if request.from_end:
-            data = self.data[-request.max_bytes :]
-            start = self.end - len(data)
-            has_more = start > self.oldest
-        else:
-            data = self.data[: request.max_bytes]
-            start = self.start
-            has_more = start + len(data) < self.end
-        return BackgroundProcessOutputAvailable(
-            process_id=request.process_id,
-            output_base64=base64.b64encode(data).decode("ascii"),
-            output_start_cursor=start,
-            next_cursor=start + len(data),
-            bytes_available=self.end + 1 if self.cut_short else self.end,
-            has_more=has_more,
-            truncated_before=self.truncated_before,
-            is_final=self.ended,
-        )
-
-
-async def _read_output(
-    chunks: AsyncIterator[BackgroundProcessOutputChunk],
-    request: BackgroundProcessOutputRead,
-) -> _Output | None:
-    """The chunks a read takes: the first within the read's wait, then, while
-    the last was full, those already written: to the end for a ``from_end``
-    read, one page past the first otherwise.
-    """
-    first = await _next_chunk(
-        chunks, max(request.wait_ms, _FIRST_OUTPUT_WAIT_MS) / 1000
+def _mcp_apps_unsupported() -> Never:
+    raise SessionBackendError(
+        ProtocolErrorCode.NOT_IMPLEMENTED,
+        "MCP Apps are not supported on target Sessions yet.",
+        {"code": UNAVAILABLE, "reason": TARGET_RUNTIME_UNSUPPORTED},
+        expected=True,
     )
-    if first is None:
-        return None
-    output = _Output.first(first)
-    keep = request.max_bytes if request.from_end else None
-    last = first
-    deadline = asyncio.get_running_loop().time() + _READ_LIMIT_S
-    while (
-        not output.ended
-        and len(base64.b64decode(last.output_base64)) >= _FULL_CHUNK_BYTES
-        and (request.from_end or len(output.data) <= request.max_bytes)
-    ):
-        if asyncio.get_running_loop().time() >= deadline:
-            output.cut_short = True
-            break
-        chunk = await _next_chunk(chunks, _NEXT_CHUNK_WAIT_S)
-        # A follow read ends its page at a gap: the next read reports it.
-        if chunk is None or (chunk.truncated_before and not request.from_end):
-            break
-        output.add(chunk, keep=keep)
-        last = chunk
-    return output
 
 
-async def _next_chunk(
-    chunks: AsyncIterator[BackgroundProcessOutputChunk], seconds: float
-) -> BackgroundProcessOutputChunk | None:
-    """The stream's next chunk, or None when none comes within ``seconds``."""
-    try:
-        async with asyncio.timeout(seconds):
-            return await anext(chunks, None)
-    except TimeoutError:
-        return None
+async def read_snapshot(
+    transport: TargetSessionApiTransport, session_id: str, cwd: Path, limit: int
+) -> SessionSnapshot:
+    """A target Session's state with its last ``limit`` history entries, as the
+    local runtime would report it.
+    """
+    read, extensions = await transport.read_with_extensions(
+        ApiSessionReadParams(
+            session_id=session_id,
+            history=PageRequest(limit=max(limit, 1)),
+            turns=PageRequest(limit=1),
+        )
+    )
+    state = ApiSessionState(session_id, [cwd], inputs_from_history=True)
+    await asyncio.to_thread(state.reset, read, extensions)
+    runtime = state.runtime_state()
+    entries = [
+        entry.model_dump(mode="json", by_alias=True)
+        for entry in (state.history[-limit:] if limit else [])
+    ]
+    runtime = runtime.model_copy(
+        update={"history": runtime.history.model_copy(update={"entries": entries})}
+    )
+    return SessionSnapshot(state=runtime, history_limit=limit, watermark=0)
 
 
 def model_change_refusal(
@@ -904,4 +987,25 @@ def model_change_refusal(
     )
 
 
-__all__ = ["TargetRuntimeSession", "model_change_refusal"]
+def _context_message_entry(
+    session_id: str, params: ContextInjectParams, display: UserDisplayContent | None
+) -> JsonObject:
+    """The entry the local runtime records for a context message: a user
+    message of no Turn, written by the harness, so it opens no Turn.
+    """
+    at = now_ms()
+    entry = PublicMessageEntry(
+        id=params.client_user_message_id or f"context-{uuid4().hex}",
+        session_id=session_id,
+        created_at=at,
+        updated_at=at,
+        generation_status=PublicEntryGenerationStatus.COMPLETED,
+        role="user",
+        content=params.input,
+        source="harness",
+        user_display_content=display,
+    )
+    return entry.model_dump(mode="json", by_alias=True, exclude_none=True)
+
+
+__all__ = ["TargetRuntimeSession", "model_change_refusal", "read_snapshot"]

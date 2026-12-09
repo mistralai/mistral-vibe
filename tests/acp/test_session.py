@@ -9,12 +9,18 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from vibe.acp.session import AcpSession
+from vibe.app_server.protocol import (
+    AppServerResponseError,
+    ProtocolError,
+    ProtocolErrorCode,
+)
 from vibe.app_server.session import AppServerSession
 
 
 def _make_session(*, turn_active: bool = False) -> AcpSession:
     app_server = MagicMock(spec=AppServerSession)
     app_server.turn_active = turn_active
+    app_server.unsolicited_events_pending = False
     app_server.interrupt = AsyncMock()
     app_server.close = AsyncMock()
     return AcpSession(
@@ -106,6 +112,41 @@ class TestCancelPrompt:
         session = _make_session()
         await session.cancel_prompt()
         cast(AsyncMock, session.app_server.interrupt).assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "[Errno 28] No space left on device",
+            "[Errno 30] Read-only file system: '/home/me/.vibe/.registry'",
+            "[WinError 112] There is not enough space on the disk",
+        ],
+    )
+    async def test_cancel_prompt_survives_a_full_or_read_only_disk(
+        self, message: str
+    ) -> None:
+        session = _make_session(turn_active=True)
+        error = AppServerResponseError(
+            ProtocolError(
+                code=ProtocolErrorCode.INTERNAL_ERROR,
+                message=message,
+                data={"exceptionType": "OSError"},
+            )
+        )
+        cast(AsyncMock, session.app_server.interrupt).side_effect = error
+
+        await session.cancel_prompt()
+
+    @pytest.mark.asyncio
+    async def test_cancel_prompt_raises_other_app_server_errors(self) -> None:
+        session = _make_session(turn_active=True)
+        error = AppServerResponseError(
+            ProtocolError(code=ProtocolErrorCode.INTERNAL_ERROR, message="boom")
+        )
+        cast(AsyncMock, session.app_server.interrupt).side_effect = error
+
+        with pytest.raises(AppServerResponseError):
+            await session.cancel_prompt()
 
 
 class TestClose:

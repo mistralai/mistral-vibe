@@ -52,6 +52,7 @@ from urllib.parse import SplitResult, unquote, urlsplit
 
 from vibe.core.utils import is_windows
 from vibe.utils.platform import resolve_ssh_executable
+from vibe.utils.session_environment import fallback_cwd, session_environ
 
 if TYPE_CHECKING:
     from git import Repo
@@ -255,7 +256,7 @@ def _valid_ssh_endpoint(user: str | None, host: str | None) -> bool:
 def _trusted_ssh_executable(repo: Repo) -> str | None:
     working_dir = getattr(repo, "working_dir", None)
     git_dir = getattr(repo, "git_dir", None)
-    project_dir = Path(str(working_dir or git_dir or Path.cwd())).resolve()
+    project_dir = Path(str(working_dir or git_dir or fallback_cwd())).resolve()
     return resolve_ssh_executable(cwd=project_dir)
 
 
@@ -263,9 +264,9 @@ def _trusted_path(repo: Repo) -> str:
     """Drop relative and checkout-controlled entries from inherited PATH."""
     working_dir = getattr(repo, "working_dir", None)
     git_dir = getattr(repo, "git_dir", None)
-    project_dir = Path(str(working_dir or git_dir or Path.cwd())).resolve()
+    project_dir = Path(str(working_dir or git_dir or fallback_cwd())).resolve()
     trusted: list[str] = []
-    for entry in os.environ.get("PATH", "").split(os.pathsep):
+    for entry in session_environ().get("PATH", "").split(os.pathsep):
         if not entry:
             continue
         if is_windows() and entry.startswith('"') and entry.endswith('"'):
@@ -370,7 +371,7 @@ def _inspect_fetch_config(
 
 
 def _git_config_read_environment(repo: Repo) -> dict[str, str]:
-    env = os.environ.copy()
+    env = dict(session_environ())
     env.pop("GIT_CONFIG_GLOBAL", None)
     env.pop("GIT_CONFIG_SYSTEM", None)
     env.pop("GIT_CONFIG_PARAMETERS", None)
@@ -386,7 +387,7 @@ def _ensure_global_config_paths_are_trusted(repo: Repo, env: dict[str, str]) -> 
     """Reject user config files that resolve inside the untrusted checkout."""
     working_dir = getattr(repo, "working_dir", None)
     git_dir = getattr(repo, "git_dir", None)
-    project_dir = Path(str(working_dir or git_dir or Path.cwd())).resolve()
+    project_dir = Path(str(working_dir or git_dir or fallback_cwd())).resolve()
 
     home_value = env.get("HOME")
     home_directories = [Path(home_value)] if home_value else []
@@ -436,7 +437,7 @@ def _trusted_git_exec_path(repo: Repo) -> str:
 
 @cache
 def _resolve_trusted_git_exec_path(executable: str) -> str:
-    env = os.environ.copy()
+    env = dict(session_environ())
     env.pop("GIT_EXEC_PATH", None)
     try:
         result = subprocess.run(

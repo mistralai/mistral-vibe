@@ -470,6 +470,13 @@ impl StoredMessage {
     pub(crate) fn is_generated_system(&self) -> bool {
         self.source == StoredMessageSource::GeneratedSystem
     }
+
+    /// A user message a person or a caller sent, not one Core or a Runtime injected, such
+    /// as a context message, a note or an agent's message. The carry, the cut of a new
+    /// message and the search for a carried Turn input all count these, so they agree.
+    pub(crate) fn is_sent_user_message(&self) -> bool {
+        self.source == StoredMessageSource::History && matches!(self.message, Message::User { .. })
+    }
 }
 
 #[cfg(test)]

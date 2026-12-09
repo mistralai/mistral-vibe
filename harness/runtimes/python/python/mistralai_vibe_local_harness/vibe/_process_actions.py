@@ -89,11 +89,15 @@ class ProcessActionError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class ValidatedProcessStart:
+    """A checked ``process.start``. Its environment is built only when it
+    starts (``resolve_process_start``), after any approval wait, so a key
+    another terminal signs out or replaces meanwhile never reaches it.
+    """
+
     process_id: str
     command: str
     cwd: Path
     explicit_env: dict[str, str]
-    process_env: dict[str, str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,12 +181,14 @@ def validate_process_config(config: LocalRuntimeAdapterConfig) -> None:
 def resolve_process_start(
     request: ValidatedProcessStart,
     *,
+    config: LocalRuntimeAdapterConfig,
     backend: TerminalBackend,
     configured_shell: str | None,
     created_at: str,
 ) -> ProcessStartRequest:
+    process_env = process_start_environment(request, config)
     try:
-        shell = backend.resolve_shell(configured_shell, request.process_env)
+        shell = backend.resolve_shell(configured_shell, process_env)
     except TerminalBackendError as error:
         raise ProcessActionError(
             process_error(
@@ -195,9 +201,26 @@ def resolve_process_start(
         process_id=request.process_id,
         command=request.command,
         cwd=request.cwd,
-        env=request.process_env,
+        env=process_env,
         shell=shell,
         created_at=created_at,
+    )
+
+
+def process_start_environment(
+    request: ValidatedProcessStart, config: LocalRuntimeAdapterConfig
+) -> dict[str, str]:
+    """The environment a start runs with, read now: the base environment
+    (``base_env`` at this moment) under ``config.env`` and the defaults, with
+    the explicit variables on top. In a sandbox, which supplies the
+    environment they are merged into, only the explicit variables.
+    """
+    if config.process_authority == "sandbox":
+        return request.explicit_env
+    return _merge_process_environment(
+        with_registry_path(_process_base(config)),
+        request.explicit_env,
+        command_environment=_process_command_environment(config),
     )
 
 
@@ -310,7 +333,6 @@ def _validate_start(
                 raw_cwd.strip() or config.workspace.cwd, cwd=config.workspace.cwd
             ),
             explicit_env=explicit_env,
-            process_env=explicit_env,
         )
     cwd, cwd_issue = _resolve_working_directory(
         raw_cwd, config.workspace.cwd, windows=_is_windows(config)
@@ -324,11 +346,6 @@ def _validate_start(
         command=command,
         cwd=cwd,
         explicit_env=explicit_env,
-        process_env=_merge_process_environment(
-            with_registry_path(config.env),
-            explicit_env,
-            command_environment=_process_command_environment(config),
-        ),
     )
 
 
@@ -528,6 +545,13 @@ def _resolve_working_directory(
     return resolved, None
 
 
+def _process_base(config: LocalRuntimeAdapterConfig) -> dict[str, str]:
+    # Without a ``base_env``, ``env`` is the whole environment.
+    if config.base_env is None:
+        return config.env
+    return {**config.base_env(), **config.env}
+
+
 def _merge_process_environment(
     base: dict[str, str],
     explicit: dict[str, str],
@@ -665,6 +689,7 @@ __all__ = [
     "process_failed",
     "process_id",
     "process_request_sha256",
+    "process_start_environment",
     "process_succeeded",
     "resolve_process_start",
     "validate_process_action",

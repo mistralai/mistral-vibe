@@ -316,7 +316,10 @@ fn user_question_requests_default_missing_optionals() {
     let request: UserQuestionRequest = serde_json::from_value(json!({
         "questions": [{
             "question": "Which db?",
-            "options": [{"label": "pg", "futureField": 1}],
+            "options": [
+                {"label": "pg", "recommended": true, "futureField": 1},
+                {"label": "sqlite"}
+            ],
             "multiSelect": true,
             "hideOther": true
         }],
@@ -325,9 +328,25 @@ fn user_question_requests_default_missing_optionals() {
     .unwrap();
     let question = &request.questions[0];
     assert!(request.footer_note.is_none());
+    assert_eq!(question.context, "");
     assert_eq!(question.header, "");
     assert_eq!(question.options[0].description, "");
+    assert!(question.options[0].recommended);
+    assert!(!question.options[1].recommended);
     assert!(question.multi_select && question.hide_other);
+
+    let with_context: UserQuestionRequest = serde_json::from_value(json!({
+        "questions": [{
+            "question": "Enqueue PR #90905?",
+            "context": "CI is green and lgtm passed.",
+            "options": [{"label": "Enqueue"}, {"label": "Wait"}]
+        }]
+    }))
+    .unwrap();
+    assert_eq!(
+        with_context.questions[0].context,
+        "CI is green and lgtm passed."
+    );
 }
 
 #[test]

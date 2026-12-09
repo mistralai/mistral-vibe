@@ -7,6 +7,11 @@ spelling and one owner. Today the local runtime writes these keys on the
 entries it projects; once the app server sends them as annotations on
 ``turn/start``, ``turn/steer`` and ``message/send``, the local runtime only
 translates entries it saved before.
+
+A target Session keeps no entry annotations, so its user display content rides
+whole in the first content block's ``meta`` under ``USER_DISPLAY_CONTENT``, and
+the app server works out ``INPUT_ENTRY_ID`` from its history instead
+(``_session_api_projection``).
 """
 
 from __future__ import annotations

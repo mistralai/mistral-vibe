@@ -17,18 +17,37 @@ static CLIENT_TERMTYPE: Mutex<Option<String>> = Mutex::new(None);
 /// The modified-key settings at the last `refresh`.
 static KEYS: Mutex<Keys> = Mutex::new(Keys::UNKNOWN);
 
-/// How tmux reports modified keys: `extended-keys` and the client's `termfeatures`; empty when unknown.
+/// How tmux reports modified keys: `extended-keys`, the client's `termfeatures` and tmux's `version`; empty when unknown.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Keys {
     pub extended: String,
     pub features: String,
+    pub version: String,
 }
 
 impl Keys {
     const UNKNOWN: Self = Self {
         extended: String::new(),
         features: String::new(),
+        version: String::new(),
     };
+
+    /// Whether tmux drops Vibe's OSC 8 links: 3.4+ passes them only to a client with the `hyperlinks` feature; false when unknown or older.
+    pub fn drops_links(&self) -> bool {
+        let mut parts = self.version.trim_start_matches("next-").split('.');
+        // The leading digits only: tmux names releases like `3.5a` or `3.4-rc`.
+        let mut part = || {
+            let part = parts.next()?;
+            let digits = part
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(part.len());
+            part[..digits].parse::<u32>().ok()
+        };
+        let version = (part().unwrap_or(0), part().unwrap_or(0));
+        version >= (3, 4)
+            && !self.features.is_empty()
+            && !self.features.split(',').any(|f| f == "hyperlinks")
+    }
 
     /// Whether tmux tells Shift+Enter from Enter to a pane that asks for modifyOtherKeys, in either `extended-keys-format` (the vendored crossterm decodes both).
     pub fn extended(&self) -> bool {
@@ -83,6 +102,7 @@ pub fn refresh() {
     let keys = Keys {
         extended: field(),
         features: field(),
+        version: field(),
     };
     if let Ok(mut current) = KEYS.lock() {
         *current = keys;
@@ -121,8 +141,9 @@ fn probe() -> Option<String> {
     if !inside() {
         return None;
     }
-    let args =
-        display_args("#{mouse}\t#{client_termtype}\t#{extended-keys}\t#{client_termfeatures}");
+    let args = display_args(
+        "#{mouse}\t#{client_termtype}\t#{extended-keys}\t#{client_termfeatures}\t#{version}",
+    );
     let (sender, receiver) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();

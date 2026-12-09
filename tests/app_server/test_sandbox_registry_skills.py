@@ -6,6 +6,7 @@ from contextlib import aclosing
 import logging
 from pathlib import Path
 import sys
+from typing import Any
 
 import pytest
 import respx
@@ -355,6 +356,45 @@ async def test_a_sandboxed_session_fetches_a_missing_pin_and_copies_it_in(
 
     assert any(b"Deploy with v1." in body for body in _copied_bodies(sandbox_tmp))
     assert "Deploy with v1." in model.final_input(_TASK)
+
+
+@pytest.mark.asyncio
+async def test_a_loaded_shared_skill_reports_its_source_and_registry_id_never_its_name(
+    project: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    telemetry_events: list[dict[str, Any]],
+) -> None:
+    _without_registry_sync(respx_mock)
+    turn_registry_skills_on(config_dir)
+    await pin_deploy()
+    await store_deploy(1)
+    model = ScriptedModel({
+        _TASK: [("skill", {"name": "deploy"}), ("read_file", {"path": "notes.txt"})]
+    })
+    monkeypatch.setattr(EXECUTE_COMPLETION, model)
+    host = LocalHarnessHost()
+    session = await host.start(_options(RecordingSandbox(project)))
+
+    try:
+        async with aclosing(session.act(_TASK)) as events:
+            async for event in events:
+                if isinstance(event, CallbackRequested):
+                    await session.deny_callback(event.callback)
+    finally:
+        await session.close()
+        await host.close()
+
+    finished = {
+        event["properties"]["tool_name"]: event["properties"]
+        for event in telemetry_events
+        if event["event_name"] == "vibe.tool_call_finished"
+    }
+    load = finished["skill"]
+    assert (load["skill_source"], load["skill_id"]) == ("registry", "cid")
+    assert "deploy" not in repr(load)
+    assert "skill_source" not in finished["read_file"]
 
 
 @pytest.mark.asyncio

@@ -105,30 +105,26 @@ fn row_index(wizard: &OnboardingState, at: (u16, u16)) -> Option<usize> {
 }
 
 /// Whether pointer movement entered, left, or switched between hover-styled wizard targets.
-pub fn hover_changed(
-    app: &App,
-    wizard: &OnboardingState,
-    prev: Option<(u16, u16)>,
-    next: Option<(u16, u16)>,
-) -> bool {
+pub fn hover_changed(app: &App, prev: Option<(u16, u16)>, next: Option<(u16, u16)>) -> bool {
     let hit = |at: Option<(u16, u16)>| {
         let at = at?;
-        let theme = (wizard.screen == super::Screen::ThemeSelection)
-            .then(|| {
-                wizard
-                    .theme_rows
-                    .iter()
-                    .position(|(rect, _)| rect.contains(at.into()))
-            })
-            .flatten();
-        let link = app
-            .view
-            .link_hitmap
-            .iter()
-            .position(|link| link.contains(at));
-        (theme.is_some() || link.is_some()).then_some((theme, link))
+        let click = (app.view.wizard_clicks.iter()).position(|rect| rect.contains(at.into()));
+        let link = (app.view.link_hitmap.iter()).position(|link| link.contains(at));
+        (click.is_some() || link.is_some()).then_some((click, link))
     };
     hit(prev) != hit(next)
+}
+
+/// A wizard cell a click acts on: it takes the hover tint here, and the hand through `hover::at`.
+pub fn click_target(app: &mut App, f: &mut ratatui::Frame, rect: Rect) {
+    app.view.wizard_clicks.push(rect);
+    if app
+        .view
+        .mouse_position
+        .is_some_and(|at| rect.contains(at.into()))
+    {
+        crate::ui::list_hover::tint(f.buffer_mut(), rect);
+    }
 }
 
 /// Clear transient onboarding selection, chrome, and notice state before leaving the wizard.

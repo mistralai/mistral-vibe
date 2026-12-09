@@ -24,6 +24,7 @@ from mistralai_vibe_local_harness.protocol import (
     RustFailedTurn,
     RustImageContentBlock,
     RustInterruptedTurn,
+    RustJsonToolArguments,
     RustLLMCallAction,
     RustModelToolCallPart,
     RustNotificationReceivedObservation,
@@ -40,6 +41,8 @@ from mistralai_vibe_local_harness.protocol import (
     RustTextContentBlock,
     RustToolCallAction,
     RustToolDiscoveryFinishedObservation,
+    RustToolExecutionFinishedObservation,
+    RustToolExecutionStartedObservation,
     RustToolFailureResult,
     RustToolResultCommittedObservation,
     RustToolSuccessResult,
@@ -125,6 +128,9 @@ SMART_APPROVE_META_KEY = "smart_approve"
 HOOK_ORIGINAL_TEXT_META_KEY = "vibe.hookOriginalText"
 HOOK_CONTEXT_META_KEY = "vibe.hookContext"
 OMIT_FROM_CUT_META_KEY = "core.omitFromCut"
+# Marks what Vibe injects for the model alone, such as a goal note or a goal
+# continuation's message: it is neither shown nor taken as the user's request.
+INJECTED_META_KEY = "vibe.injected"
 # Vibe's `/loop` instructions, which the app server appends to the user's `/loop`
 # message as a text block of their own: the Session marks that block as it hands
 # the message to Core, so the user's words show without it. Clients carry no
@@ -373,8 +379,13 @@ class SessionProjector:
         ))
 
     def apply(  # noqa: PLR0912, PLR0914, PLR0915 - one branch per observation
-        self, transition: RustSessionTransition, *, observed_at: int
+        self,
+        transition: RustSessionTransition,
+        *,
+        observed_at: int,
+        routed_tool_name: Callable[[str], str] | None = None,
     ) -> ProjectionUpdate:
+        """``routed_tool_name`` names a model tool call by the tool Core routes it to."""
         state = self._projection.snapshot
         entries = history_copy(state.history.entries)
         latest_turn = state.latest_turn
@@ -385,6 +396,10 @@ class SessionProjector:
         # Turns whose model call a pre_llm_call hook skipped: the Core discards
         # that call in the transition that completes the Turn.
         model_call_skipped: set[str] = set()
+        reply_calls: dict[str, RustModelToolCallPart] = {}
+        # Calls Core started for the Runtime in this transition and that no
+        # committed result has settled yet.
+        unsettled_calls: set[str] = set()
         for observation in transition.observations:
             if isinstance(observation, RustTurnStartedObservation):
                 latest_turn = InProgressPublicTurn(
@@ -462,6 +477,11 @@ class SessionProjector:
                     update={"input_entry_id": input_entry_id}
                 )
             elif isinstance(observation, RustAssistantMessageCommittedObservation):
+                reply_calls.update(
+                    (part.id, part)
+                    for part in observation.candidate.message.content
+                    if isinstance(part, RustModelToolCallPart)
+                )
                 input_entry_id = _active_input_entry_id(
                     latest_turn, observation.turn_id
                 )
@@ -552,7 +572,36 @@ class SessionProjector:
                         total_tokens=usage.total_tokens,
                         cached_input_tokens=usage.cached_input_tokens,
                     )
+            elif isinstance(observation, RustToolExecutionStartedObservation):
+                if not observation.executed_by_core:
+                    unsettled_calls.add(observation.call_id)
+            elif isinstance(observation, RustToolExecutionFinishedObservation):
+                call = reply_calls.get(observation.call_id)
+                # A call Core started and finished in one transition with no
+                # committed result never ran, so no other entry shows it.
+                if (
+                    call is not None
+                    and observation.call_id in unsettled_calls
+                    and isinstance(observation.result, RustToolFailureResult)
+                ):
+                    entry = _rejected_call_effect_entry(
+                        state.session.id,
+                        entries,
+                        observation.turn_id,
+                        call,
+                        routed_tool_name(call.name)
+                        if routed_tool_name is not None
+                        else call.name,
+                        observation.result,
+                        observed_at,
+                        input_entry_id=_active_input_entry_id(
+                            latest_turn, observation.turn_id
+                        ),
+                    )
+                    entries.append(entry)
+                    self._record_tool_call(entry, call.id, _call_input(call))
             elif isinstance(observation, RustToolResultCommittedObservation):
+                unsettled_calls.discard(observation.call_id)
                 entry = _completed_effect_entry(
                     state.session.id,
                     entries,
@@ -1100,7 +1149,7 @@ def displayed_user_content(content: Sequence[Any]) -> list[Any]:
 def content_is_injected(content: Sequence[Any]) -> bool:
     for part in content:
         meta = getattr(part, "meta", None)
-        if isinstance(meta, dict) and meta.get("vibe.injected") is True:
+        if isinstance(meta, dict) and meta.get(INJECTED_META_KEY) is True:
             return True
     return False
 
@@ -2023,7 +2072,7 @@ def _add_token_usage(current: TokenUsage | None, added: Any) -> TokenUsage:
     )
 
 
-def _completed_effect_entry(  # noqa: PLR0914 - one cohesive effect entry
+def _completed_effect_entry(
     session_id: str,
     entries: Sequence[JsonObject],
     observation: RustToolResultCommittedObservation,
@@ -2034,34 +2083,10 @@ def _completed_effect_entry(  # noqa: PLR0914 - one cohesive effect entry
     entry_id = effect_entry_id(entries, observation.action_id, observation.turn_id)
     existing = _find_entry(entries, entry_id)
     result = observation.result
-    output_text = "\n".join(
-        part.text for part in result.content if isinstance(part, RustTextContentBlock)
-    )
     serialized = _effect_output(result)
     approval = _approval_meta(result)
-    if (
-        isinstance(result, RustToolFailureResult)
-        and result.error.code == "tool_skipped"
-    ):
-        reason = output_text or result.error.message
-        effect_state: JsonObject = {
-            "status": "skipped",
-            "reason": reason,
-            "display": {"success": False, "message": reason},
-        }
-    elif isinstance(result, RustToolFailureResult):
-        message = result.error.message
-        effect_state = {
-            "status": "failed",
-            "error": {
-                "code": result.error.code,
-                "message": message,
-                "details": result.error.details,
-            },
-            "output": serialized,
-            "outputText": output_text,
-            "display": {"success": False, "message": message},
-        }
+    if isinstance(result, RustToolFailureResult):
+        effect_state = _failure_effect_state(result, serialized)
     else:
         title = _entry_title(existing) or _tool_effect_detail(observation.call)[0]
         message = _settled_message(existing) or f"{title} completed"
@@ -2070,12 +2095,7 @@ def _completed_effect_entry(  # noqa: PLR0914 - one cohesive effect entry
         note = _approval_note(result)
         if note is not None:
             display["approvalNote"] = note
-        effect_state = {
-            "status": "completed",
-            "output": output,
-            "outputText": output_text,
-            "display": display,
-        }
+        effect_state = {"status": "completed", "output": output, "display": display}
     if approval is not None:
         effect_state["decision"] = approval["decision"]
         effect_state["approvalType"] = approval["approvalType"]
@@ -2125,6 +2145,78 @@ def _completed_effect_entry(  # noqa: PLR0914 - one cohesive effect entry
             "toolCallId": observation.call_id,
         },
     )
+
+
+def _failure_effect_state(
+    result: RustToolFailureResult, serialized: JsonValue
+) -> JsonObject:
+    if result.error.code == "tool_skipped":
+        reason = effect_output_text({"output": serialized}) or result.error.message
+        return {
+            "status": "skipped",
+            "reason": reason,
+            "display": {"success": False, "message": reason},
+        }
+    message = result.error.message
+    return {
+        "status": "failed",
+        "error": {
+            "code": result.error.code,
+            "message": message,
+            "details": result.error.details,
+        },
+        "output": serialized,
+        "display": {"success": False, "message": message},
+    }
+
+
+def _rejected_call_effect_entry(
+    session_id: str,
+    entries: Sequence[JsonObject],
+    turn_id: str,
+    call: RustModelToolCallPart,
+    tool_name: str,
+    result: RustToolFailureResult,
+    observed_at: int,
+    *,
+    input_entry_id: str | None,
+) -> JsonObject:
+    """The failed entry of a model call Core rejected unrun, such as an unknown tool."""
+    display = _generic_display(tool_name, tool_name)
+    display["settledVerb"] = ""
+    return cast(
+        JsonObject,
+        {
+            "type": "effect",
+            "id": effect_entry_id(entries, f"rejected-{call.id}", turn_id),
+            "sessionId": session_id,
+            "turnId": turn_id,
+            "createdAt": observed_at,
+            "updatedAt": observed_at,
+            "generationStatus": "completed",
+            "relatedEntryId": None,
+            "inputEntryId": input_entry_id,
+            "title": tool_name,
+            "detail": {
+                "kind": "tool",
+                "toolName": tool_name,
+                "input": _call_input(call),
+                "display": display,
+            },
+            "state": _failure_effect_state(result, _effect_output(result)),
+            "toolCallId": call.id,
+        },
+    )
+
+
+def _call_input(call: RustModelToolCallPart) -> JsonObject:
+    """The call's arguments, wrapped when they are not a JSON object."""
+    arguments = call.arguments
+    if not isinstance(arguments, RustJsonToolArguments):
+        return {"arguments": arguments.raw}
+    if isinstance(arguments.value, dict):
+        return arguments.value
+    return {"arguments": arguments.value}
 
 
 def _effect_output(result: RustToolSuccessResult | RustToolFailureResult) -> JsonValue:

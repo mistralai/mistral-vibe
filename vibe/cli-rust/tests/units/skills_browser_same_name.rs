@@ -165,7 +165,11 @@ fn a_scope_another_skill_takes_meanwhile_gives_up_the_highlight() {
         answer: Some(json!({})),
         error: None,
     };
-    let changed = Event::Changed { outcome, installed };
+    let changed = Event::Changed {
+        tracked: None,
+        outcome,
+        installed,
+    };
     skills_browser::apply_event(&mut app, &stub(), changed);
     assert_eq!(page_row(&app), Some(Property::Scope(SkillScope::Global)));
 }

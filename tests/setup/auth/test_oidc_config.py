@@ -81,7 +81,27 @@ def test_unknown_issuer_requires_explicit_client_id(monkeypatch):
     assert OidcConfig.from_env().audience == ""
 
 
-def test_defaults_do_not_enable_experiment():
+@pytest.mark.parametrize(
+    "raw_value", [None, "", "  ", "1", "true", "TRUE", "yes", "on"]
+)
+def test_oidc_enabled_by_default_and_for_non_disable_values(
+    monkeypatch: pytest.MonkeyPatch, raw_value: str | None
+) -> None:
+    if raw_value is None:
+        monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", raw_value)
+    assert oidc_enabled() is True
+    assert OidcConfig.from_env().issuer == "https://auth.mistral.ai"
+
+
+@pytest.mark.parametrize(
+    "raw_value", ["0", "false", "FALSE", "False", " false ", "no", "NO", "off", "OFF"]
+)
+def test_explicit_rollback_values_disable_oidc(
+    monkeypatch: pytest.MonkeyPatch, raw_value: str
+) -> None:
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", raw_value)
     assert oidc_enabled() is False
     with pytest.raises(OidcError, match="disabled"):
         OidcConfig.from_env()
@@ -145,6 +165,45 @@ def test_resolve_oidc_flow_explicit_argument_wins_over_env() -> None:
             "auto", environ={"VIBE_CLI_OIDC_FLOW": "device"}, platform="darwin"
         )
         == "device"
+    )
+
+
+@pytest.mark.parametrize(
+    ("env", "platform", "expected"),
+    [
+        ({}, "darwin", "browser"),
+        ({}, "win32", "browser"),
+        ({"DISPLAY": ":0"}, "linux", "browser"),
+        ({}, "linux", "device"),
+        (
+            {"SSH_CONNECTION": "10.0.0.1 1234 10.0.0.2 22", "DISPLAY": ":10"},
+            "linux",
+            "device",
+        ),
+        ({"SSH_TTY": "/dev/pts/0", "WAYLAND_DISPLAY": "wayland-0"}, "linux", "device"),
+        ({"SSH_CLIENT": "10.0.0.1 1234 22", "DISPLAY": ":0"}, "darwin", "device"),
+        ({"REMOTE_CONTAINERS": "true", "DISPLAY": ":0"}, "linux", "device"),
+        ({"CODESPACES": "true", "DISPLAY": ":0"}, "linux", "device"),
+        ({"REMOTE_CONTAINERS": "false", "DISPLAY": ":0"}, "linux", "browser"),
+        ({"CODESPACES": "0", "DISPLAY": ":0"}, "linux", "browser"),
+        (
+            {
+                "SSH_CONNECTION": "10.0.0.1 1234 10.0.0.2 22",
+                "DISPLAY": ":10",
+                "VIBE_CLI_OIDC_FLOW": "browser",
+            },
+            "linux",
+            "browser",
+        ),
+        ({"VIBE_CLI_OIDC_FLOW": "device"}, "darwin", "device"),
+    ],
+)
+def test_resolve_oidc_flow_delegated_prefers_device_in_remote_sessions(
+    env: dict[str, str], platform: str, expected: str
+) -> None:
+    assert (
+        resolve_oidc_flow("auto", delegated=True, environ=env, platform=platform)
+        == expected
     )
 
 

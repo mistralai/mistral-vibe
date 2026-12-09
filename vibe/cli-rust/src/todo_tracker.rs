@@ -82,9 +82,14 @@ pub struct TodoSidebar {
 }
 
 impl TodoSidebar {
+    /// Open and laid out beside the session screen, so it takes Esc.
+    pub fn docked(&self) -> bool {
+        self.open && self.visible
+    }
+
     /// Undock on Esc; a dropped or already-closed panel lets the key through.
     pub fn close(&mut self) -> bool {
-        let docked = self.open && self.visible;
+        let docked = self.docked();
         self.open &= !docked;
         docked
     }

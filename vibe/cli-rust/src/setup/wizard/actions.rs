@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::server::{CliAuthMechanism, Client};
 use crate::setup::auth::browser_sign_in::{self, SignInHandle};
 use crate::setup::auth::rpc;
+use crate::setup::exit::{SavedCredential, SetupCompletion};
 use crate::setup::wizard::{BrowserSignInState, SignInVariant};
 
 use super::boot::SetupBoot;
@@ -18,11 +19,9 @@ use super::{Action, OnboardingState};
 #[derive(Debug)]
 pub enum Close {
     Cancelled,
-    /// The wizard's choices landed; the two continue-anyway warnings ride
-    /// along (printed in every mode).
-    Completed {
-        warnings: Vec<String>,
-    },
+    /// The wizard's choices landed; the completion summary and warnings ride
+    /// along for the caller's exit or pre-TUI surface.
+    Completed(SetupCompletion),
     /// `store-credential` answered `env_var_error`: nothing was saved, and
     /// the run exits 1.
     EnvVarError(String),
@@ -32,7 +31,7 @@ pub enum Close {
     /// A `setup/*` call failed on the wire.
     SetupFailed(String),
     /// `--setup`'s background boot failed behind the painted welcome
-    /// screen (the wizard already closed): the message prints here.
+    /// screen (the wizard already closed); its message rides the verdict.
     BootFailed(SetupBoot),
 }
 
@@ -129,8 +128,14 @@ pub async fn handle_onboarding_action(
         }
         Action::SubmitApiKey(key) => submit_api_key(wizard, client, &key).await,
         Action::CompleteOidc(cli_auth_mechanism) => {
-            let close = submit_choices(wizard, client, &mut Vec::new()).await;
-            if matches!(close, Some(Close::Completed { .. })) {
+            let close = submit_choices(
+                wizard,
+                client,
+                &mut Vec::new(),
+                Some(SavedCredential::OidcSignIn),
+            )
+            .await;
+            if matches!(close, Some(Close::Completed(..))) {
                 if let Some(mechanism) = cli_auth_mechanism {
                     client.set_cli_auth_mechanism(mechanism);
                 }
@@ -148,18 +153,16 @@ async fn submit_api_key(
     client: &Arc<Client>,
     api_key: &str,
 ) -> Option<Close> {
-    if !wizard.context.allow_mistral_api_key_setup
-        && wizard.context.provider.api_key_env_var == "MISTRAL_API_KEY"
-    {
+    // The telemetry `custom_domain` property: the wizard configured a
+    // non-default browser auth host or split-horizon connector API base.
+    let custom_domain = context::configured_custom_target(&wizard.context.provider).is_some();
+    if wizard.context.provider.allow_mistral_api_key_setup == Some(false) && !custom_domain {
         wizard.api_key_input.validation = super::ValidationState::Invalid(
             "OIDC mode requires browser sign-in; disable VIBE_CLI_OIDC_ENABLED to use an API key"
                 .into(),
         );
         return None;
     }
-    // The telemetry `custom_domain` property: the
-    // wizard configured a non-default browser auth base.
-    let custom_domain = context::configured_custom_domain(&wizard.context.provider).is_some();
     let outcome = match rpc::store_credential(
         client,
         &wizard.context.provider.name,
@@ -177,16 +180,18 @@ async fn submit_api_key(
         }
     };
     let mut warnings = Vec::new();
+    let mut persisted = false;
     match outcome {
         rpc::StoreOutcome::EnvVarError { detail: name } => return Some(Close::EnvVarError(name)),
         rpc::StoreOutcome::SaveError { detail: error } => {
             // `save_error`: warn and continue — the key lives in the
-            // server process env for this run, so the session still
+            // server process's memory for this run, so the session still
             // authenticates and the choices still submit.
             tracing::warn!(%error, "could not save API key");
             warnings.push(crate::setup::exit::save_warning_message(&error));
         }
         rpc::StoreOutcome::Completed { cli_auth_mechanism } => {
+            persisted = true;
             if let Some(mechanism) = cli_auth_mechanism
                 .as_deref()
                 .and_then(CliAuthMechanism::from_wire)
@@ -196,7 +201,11 @@ async fn submit_api_key(
         }
     }
     resolve_tenant(wizard, api_key).await;
-    submit_choices(wizard, client, &mut warnings).await
+    let saved = persisted.then(|| SavedCredential::ApiKey {
+        provider: wizard.context.provider.name.clone(),
+        env_var: wizard.context.provider.api_key_env_var.clone(),
+    });
+    submit_choices(wizard, client, &mut warnings, saved).await
 }
 
 /// The credentials' config half: a non-default console resolves
@@ -230,6 +239,7 @@ async fn submit_choices(
     wizard: &mut OnboardingState,
     client: &Arc<Client>,
     warnings: &mut Vec<String>,
+    saved: Option<SavedCredential>,
 ) -> Option<Close> {
     let choices = submit::choices(wizard);
     let outcome = match rpc::submit_choices(client, &choices).await {
@@ -248,38 +258,40 @@ async fn submit_choices(
         warnings.push(crate::setup::exit::provider_config_warning(&error));
     }
     super::close(wizard);
-    Some(Close::Completed {
+    Some(Close::Completed(SetupCompletion {
         warnings: std::mem::take(warnings),
-    })
+        saved,
+        shell_key_override: wizard.context.shell_key_override.clone(),
+    }))
 }
 
-/// The wizard's exit match, folded into the round's verdict:
-/// every terminal outcome prints inside — cancel exits 0, the failures
-/// exit 1, completion continues with its warnings riding along.
+/// Fold the wizard's close into the round's verdict (pure: the caller restores
+/// the terminal once before printing any exit message).
 pub fn onboarding_finished(close: Close) -> crate::setup::SetupVerdict {
+    use crate::setup::exit;
     match close {
-        Close::Cancelled => {
-            crate::setup::exit::print_setup_cancelled();
-            crate::setup::SetupVerdict::Exit(std::process::ExitCode::SUCCESS)
-        }
-        Close::Completed { warnings } => crate::setup::SetupVerdict::Continue { warnings },
-        Close::EnvVarError(name) => {
-            crate::setup::exit::print_env_var_error(&name);
-            crate::setup::SetupVerdict::Exit(std::process::ExitCode::from(1))
-        }
-        Close::SetupUnavailable => {
-            crate::setup::exit::print_setup_unavailable(
+        Close::Cancelled => crate::setup::SetupVerdict::Exit {
+            code: std::process::ExitCode::SUCCESS,
+            message: Some(exit::setup_cancelled_message()),
+        },
+        Close::Completed(outcome) => crate::setup::SetupVerdict::Continue { outcome },
+        Close::EnvVarError(name) => crate::setup::SetupVerdict::Exit {
+            code: std::process::ExitCode::from(1),
+            message: Some(exit::env_var_error_message(&name)),
+        },
+        Close::SetupUnavailable => crate::setup::SetupVerdict::Exit {
+            code: std::process::ExitCode::from(1),
+            message: Some(exit::setup_unavailable_message(
                 "this app-server does not support the setup methods",
-            );
-            crate::setup::SetupVerdict::Exit(std::process::ExitCode::from(1))
-        }
-        Close::SetupFailed(detail) => {
-            crate::setup::exit::print_setup_failed(&detail);
-            crate::setup::SetupVerdict::Exit(std::process::ExitCode::from(1))
-        }
-        Close::BootFailed(failure) => {
-            failure.print_failure();
-            crate::setup::SetupVerdict::Exit(std::process::ExitCode::from(1))
-        }
+            )),
+        },
+        Close::SetupFailed(detail) => crate::setup::SetupVerdict::Exit {
+            code: std::process::ExitCode::from(1),
+            message: Some(exit::setup_failed_message(&detail)),
+        },
+        Close::BootFailed(failure) => crate::setup::SetupVerdict::Exit {
+            code: std::process::ExitCode::from(1),
+            message: failure.failure_message(),
+        },
     }
 }

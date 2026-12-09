@@ -79,14 +79,14 @@ pub fn cleared(
 /// Wipe the screen once the server confirmed: a failed clear keeps its history.
 fn reset_transcript(app: &mut App) {
     app.view.transcript.clear();
+    crate::transcript_search::reset(app);
     crate::notices::clear(app);
     app.user_hints.on_session_reset();
     app.todo_tracker.clear();
     crate::goal::adopt(app, None, false);
     app.queue.clear();
     app.view.transcript_cache.invalidate_layout();
-    app.view.scroll = 0;
-    app.view.scroll_target = 0;
+    app.view.to_bottom();
 }
 
 /// Adopt the session `session/history/clear` created, on the main thread.
@@ -105,6 +105,8 @@ pub fn apply_cleared(app: &mut App, state: &PublicSessionState) {
     let baseline = usage.unwrap_or_else(|| crate::session_exit::current_usage(app));
     app.session.usage_baseline = Some(baseline);
     app.session.tokens = (0, app.session.tokens.1);
+    app.session.context_unmeasured = false;
+    app.session.context_reading = 0;
     app.subagents.main_tokens = app.session.tokens;
 }
 

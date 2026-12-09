@@ -725,6 +725,126 @@ async def _import_for_session(
     )
 
 
+def _refusing(status: int) -> Callable[[httpx.Request], httpx.Response]:
+    return lambda _request: httpx.Response(status)
+
+
+def _serving(
+    *, name: str = "ask-data", body: str = "Run the query.", skill_id: str = "cid"
+) -> Callable[[httpx.Request], httpx.Response]:
+    return lambda _request: httpx.Response(
+        200,
+        json={
+            "skillId": skill_id,
+            "skill": {
+                "skillName": name,
+                "skillDescription": "Query company data.",
+                "skillBody": body,
+            },
+            "version": 2,
+            "metadata": {"name": name},
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("registry", "code"),
+    [
+        (_refusing(401), ProtocolErrorCode.UNAUTHORIZED),
+        (_refusing(403), ProtocolErrorCode.FORBIDDEN),
+        (_refusing(404), ProtocolErrorCode.NOT_FOUND),
+        (_refusing(400), ProtocolErrorCode.INVALID_PARAMS),
+        (_refusing(429), ProtocolErrorCode.INTERNAL_ERROR),
+        (_refusing(503), ProtocolErrorCode.INTERNAL_ERROR),
+        (httpx.ConnectError("offline"), ProtocolErrorCode.INTERNAL_ERROR),
+        (_serving(body=""), ProtocolErrorCode.INTERNAL_ERROR),
+        (_serving(name="!!!", skill_id=""), ProtocolErrorCode.INTERNAL_ERROR),
+    ],
+    ids=[
+        "unauthorized",
+        "forbidden",
+        "not_found",
+        "bad_request",
+        "rate_limited",
+        "outage",
+        "unreachable",
+        "empty_body",
+        "nameless",
+    ],
+)
+async def test_an_import_the_registry_fails_says_why(
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_session: AppServerSession,
+    respx_mock: respx.MockRouter,
+    registry: Callable[[httpx.Request], httpx.Response] | Exception,
+    code: ProtocolErrorCode,
+) -> None:
+    """A refused credential, a skill the registry does not have, the registry
+    unavailable or a skill it serves that cannot be used is not bad input; a
+    refused request is.
+    """
+    respx_mock.get(f"{REGISTRY_SKILLS_URL}/cid").mock(side_effect=registry)
+
+    with pytest.raises(AppServerResponseError) as failed:
+        await backend_contract_connection.client.request(
+            "skills/import",
+            SkillsImportParams(
+                session_id=backend_contract_session.state.session.id,
+                skill_id="cid",
+                alias="latest",
+                scope="global",
+            ),
+        )
+
+    assert failed.value.error.code is code
+
+
+@pytest.mark.asyncio
+async def test_an_import_this_machine_cannot_save_is_not_bad_input(
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_session: AppServerSession,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    respx_mock.get(f"{REGISTRY_SKILLS_URL}/cid").mock(side_effect=_serving())
+
+    async def unsaved(*_args: object) -> Path | None:
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(_store, "materialize", unsaved)
+
+    with pytest.raises(AppServerResponseError) as failed:
+        await backend_contract_connection.client.request(
+            "skills/import",
+            SkillsImportParams(
+                session_id=backend_contract_session.state.session.id,
+                skill_id="cid",
+                alias="latest",
+                scope="global",
+            ),
+        )
+
+    assert failed.value.error.code is ProtocolErrorCode.INTERNAL_ERROR
+
+
+@pytest.mark.asyncio
+async def test_a_session_import_the_registry_refuses_stays_invalid_params(
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_session: AppServerSession,
+    respx_mock: respx.MockRouter,
+) -> None:
+    """Desktop shows an ``invalid_params`` refusal as a skill that could not load."""
+    respx_mock.get(f"{REGISTRY_SKILLS_URL}/cid").mock(side_effect=_refusing(403))
+
+    with pytest.raises(AppServerResponseError) as refused:
+        await _import_for_session(
+            backend_contract_connection, backend_contract_session.state.session.id
+        )
+
+    assert refused.value.error.code is ProtocolErrorCode.INVALID_PARAMS
+
+
 @pytest.mark.asyncio
 async def test_a_session_import_loads_without_registry_skills_on(
     backend_contract_connection: BackendContractConnection,

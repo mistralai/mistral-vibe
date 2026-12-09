@@ -31,10 +31,16 @@ def _prompt(
     variant: str,
     surface: ClientSurface,
     loadable_skills: frozenset[str] = _DESKTOP_SKILLS,
+    *,
+    final_message: bool = False,
 ) -> tuple[str, str]:
     common = build_vibe_code_system_instructions(variant=variant)
     return common, with_surface_instructions(
-        common, variant=variant, surface=surface, loadable_skills=loadable_skills
+        common,
+        variant=variant,
+        surface=surface,
+        loadable_skills=loadable_skills,
+        final_message=final_message,
     )
 
 
@@ -103,8 +109,49 @@ def test_the_surface_block_nests_in_the_overridable_defaults(
     assert "\n## " not in tail.removeprefix("## Overridable defaults")
 
 
+@pytest.mark.parametrize("surface", sorted(_HEADINGS))
 @pytest.mark.parametrize("variant", _VARIANTS)
-def test_the_cli_block_adds_no_rule_the_variant_never_had(variant: str) -> None:
+def test_every_surface_asks_for_a_final_message_that_stands_on_its_own(
+    variant: str, surface: ClientSurface
+) -> None:
+    """*Prepare*: Each variant on each surface, with the final-message
+    experiment on, since every client may fold or drop the text written before
+    the last tool call.
+    *Do*: Append the surface's block.
+    *Assert*: The block asks once, whatever the variant, for a final message
+    written after the last tool call.
+    """
+    # Do
+    common, instructions = _prompt(variant, surface, final_message=True)
+
+    # Assert
+    block = instructions.removeprefix(f"{common}\n\n")
+    assert block.count("**Final message.**") == 1
+    assert "Write that final message after your last tool call" in block
+
+
+@pytest.mark.parametrize("surface", sorted(_HEADINGS))
+@pytest.mark.parametrize("variant", _VARIANTS)
+def test_the_surface_block_has_no_final_message_while_its_experiment_is_off(
+    variant: str, surface: ClientSurface
+) -> None:
+    """*Prepare*: Each variant on each surface, with the final-message
+    experiment off.
+    *Do*: Append the surface's block.
+    *Assert*: The block carries no final-message paragraph, so sessions
+    outside the experiment keep the prompt they had.
+    """
+    # Do
+    _, instructions = _prompt(variant, surface, final_message=False)
+
+    # Assert
+    assert "**Final message.**" not in instructions
+
+
+@pytest.mark.parametrize("variant", _VARIANTS)
+def test_the_cli_block_adds_no_formatting_rule_the_variant_never_had(
+    variant: str,
+) -> None:
     """*Prepare*: Each variant, with or without its own response format.
     *Do*: Append the CLI block.
     *Assert*: Every variant says its output is shown in a terminal; only a

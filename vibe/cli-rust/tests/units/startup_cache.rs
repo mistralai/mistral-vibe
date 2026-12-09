@@ -3,7 +3,11 @@
 use serde_json::Value;
 
 use vibe_rs::server::{AgentSafety, AgentType};
-use vibe_rs::utils::startup_cache::{StartupConfig, MAX_AGE_SECONDS};
+use vibe_rs::terminal_detect::EnvSource;
+use vibe_rs::utils::startup_cache::{
+    shared_app_server_requested, SharedAppServerFlag, StartupConfig, MAX_AGE_SECONDS,
+    SHARED_APP_SERVER_ENV,
+};
 
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -222,4 +226,127 @@ fn runtime_flags_project_into_the_startup_config() {
     let config = StartupConfig::from_runtime("1.0.0", &runtime).unwrap();
     assert!(!config.enable_file_autocomplete);
     assert!(!config.file_watcher_for_autocomplete);
+}
+
+struct FakeEnv(Option<&'static str>);
+
+impl EnvSource for FakeEnv {
+    fn get(&self, name: &str) -> Option<String> {
+        (name == SHARED_APP_SERVER_ENV)
+            .then_some(self.0)
+            .flatten()
+            .map(str::to_owned)
+    }
+}
+
+#[test]
+fn the_shared_app_server_flag_is_cached_and_off_by_default() {
+    let mut runtime = runtime("safe");
+    let off = StartupConfig::from_runtime(CLIENT_VERSION, &runtime).unwrap();
+    assert_eq!(off.shared_app_server, SharedAppServerFlag::default());
+    assert_eq!(
+        StartupConfig::default().shared_app_server,
+        SharedAppServerFlag::default()
+    );
+    runtime["runtime"]["config"]["experimentalSharedAppServer"] = true.into();
+    runtime["runtime"]["config"]["experimentalSharedAppServerEnforced"] = true.into();
+    let on = StartupConfig::from_runtime(CLIENT_VERSION, &runtime).unwrap();
+    let flag = SharedAppServerFlag {
+        on: true,
+        enforced: true,
+    };
+    assert_eq!(on.shared_app_server, flag);
+    let mut cache = serde_json::to_value(&on).unwrap();
+    assert_eq!(cache["sharedAppServer"], true);
+    assert_eq!(cache["sharedAppServerEnforced"], true);
+    assert_eq!(
+        serde_json::from_value::<StartupConfig>(cache.clone()).unwrap(),
+        on
+    );
+    let entry = cache.as_object_mut().unwrap();
+    entry.remove("sharedAppServer");
+    entry.remove("sharedAppServerEnforced");
+    let older: StartupConfig = serde_json::from_value(cache).unwrap();
+    assert_eq!(older.shared_app_server, SharedAppServerFlag::default());
+}
+
+#[test]
+fn the_shared_app_server_flag_survives_an_upgrade_and_an_old_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui_startup_config.json");
+    let mut config = config_with("1.0.0", 0);
+    config.shared_app_server.on = true;
+    assert!(!config.is_fresh(CLIENT_VERSION, 30 * 24 * 3600));
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    assert_eq!(
+        SharedAppServerFlag::load_from(&path),
+        Some(SharedAppServerFlag {
+            on: true,
+            enforced: false
+        })
+    );
+
+    config.schema_version += 1;
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    assert_eq!(SharedAppServerFlag::load_from(&path), None);
+    assert_eq!(
+        SharedAppServerFlag::load_from(&dir.path().join("absent.json")),
+        None
+    );
+}
+
+#[test]
+fn the_variable_wins_over_the_users_flag_but_not_over_the_organizations() {
+    let user = |on| SharedAppServerFlag {
+        on,
+        enforced: false,
+    };
+    let org = |on| SharedAppServerFlag { on, enforced: true };
+    for (case, env, cached, requested) in [
+        ("no cache, no variable", None, None, false),
+        ("user on", None, Some(user(true)), true),
+        ("user off", None, Some(user(false)), false),
+        (
+            "variable on over user off",
+            Some("1"),
+            Some(user(false)),
+            true,
+        ),
+        ("variable on, no cache", Some("TRUE"), None, true),
+        (
+            "variable off over user on",
+            Some("0"),
+            Some(user(true)),
+            false,
+        ),
+        ("pydantic's short false", Some("n"), Some(user(true)), false),
+        (
+            "unreadable variable",
+            Some("enable"),
+            Some(user(true)),
+            true,
+        ),
+        ("empty variable", Some(""), Some(user(true)), true),
+        ("padded variable", Some(" 0"), Some(user(true)), true),
+        (
+            "org off beats variable on",
+            Some("1"),
+            Some(org(false)),
+            false,
+        ),
+        (
+            "org on beats variable off",
+            Some("0"),
+            Some(org(true)),
+            true,
+        ),
+        ("org on, no variable", None, Some(org(true)), true),
+    ] {
+        assert_eq!(
+            shared_app_server_requested(&FakeEnv(env), cached),
+            requested,
+            "{case}"
+        );
+    }
 }

@@ -202,6 +202,7 @@ class AppServerSession:  # noqa: PLR0904
             maxsize=_EVENT_QUEUE_MAX_SIZE
         )
         self._message_task: asyncio.Task[None] | None = None
+        self._handling_unsolicited_event = False
         self._closing = False
         self._client_tool_handler = client_tool_handler
         self._client_request_tasks: set[asyncio.Task[None]] = set()
@@ -404,6 +405,9 @@ class AppServerSession:  # noqa: PLR0904
             except asyncio.CancelledError:
                 await self._interrupt_abandoned_turn(request, response_model)
                 raise
+            except AppServerResponseError:
+                await self._requeue_events_as_unsolicited()
+                raise
             turn = validate_wire(response_model, raw).turn
             self._state.projection.begin_turn(turn)
             self._consumed_turn_id = turn.id
@@ -453,10 +457,34 @@ class AppServerSession:  # noqa: PLR0904
                 finally:
                     self._consumed_turn_id = None
 
+    async def _requeue_events_as_unsolicited(self) -> None:
+        # Events published while a refused turn was starting belong to another turn.
+        self._starting_turn = False
+        closed: _StreamClosed | None = None
+        while True:
+            while not self._events.empty():
+                item = self._events.get_nowait()
+                if isinstance(item, _StreamClosed):
+                    closed = item
+                else:
+                    await self._unsolicited_events.put(item)
+            # Lets a publish blocked on the full queue land before the last check.
+            await asyncio.sleep(0)
+            if self._events.empty():
+                break
+        if closed is not None:
+            self._events.put_nowait(closed)
+
+    @property
+    def unsolicited_events_pending(self) -> bool:
+        return self._handling_unsolicited_event or not self._unsolicited_events.empty()
+
     async def events(self) -> AsyncGenerator[AppServerEvent]:
         await self._ensure_attached()
         while True:
+            self._handling_unsolicited_event = False
             item = await self._unsolicited_events.get()
+            self._handling_unsolicited_event = True
             if isinstance(item, _StreamClosed):
                 if self._closing:
                     # Intentional shutdown: end the stream cleanly instead of

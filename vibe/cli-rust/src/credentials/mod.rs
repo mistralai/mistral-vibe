@@ -57,7 +57,7 @@ pub fn resolve_local_api_key(env_key: &str) -> Option<String> {
 /// handshake's typed missing-key verdict — the universal backstop that
 /// session start, resume, continue, and fork all raise server-side.
 pub fn default_key_present() -> bool {
-    if resolve_request_credential("MISTRAL_API_KEY", None).is_some() {
+    if resolve_local_api_key("MISTRAL_API_KEY").is_some() || oidc::has_stored_oidc_session() {
         return true;
     }
     // When VIBE_ACTIVE_MODEL is set, the active provider may not need a key

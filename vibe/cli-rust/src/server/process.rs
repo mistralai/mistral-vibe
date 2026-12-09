@@ -275,8 +275,7 @@ impl Client {
         self.shutdown_requested.load(Ordering::Relaxed)
     }
 
-    /// Close child stdin after queued frames, so the server sees EOF and exits.
-    /// The writer queue is unbounded, so this never blocks shutdown.
+    /// Close the transport after queued frames: a private server exits, a shared one drops this client.
     pub async fn close_stdin(&self) {
         self.shutdown_requested.store(true, Ordering::Relaxed);
         let _ = self.to_writer.send(None);

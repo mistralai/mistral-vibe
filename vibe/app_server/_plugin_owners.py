@@ -24,22 +24,18 @@ record names no plugin.
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from pathlib import Path
-import sys
 from typing import TYPE_CHECKING, Final
 
 from vibe.app_server._mcp_apps import connector_effect_tool_name
-from vibe.app_server._session_data_store import SessionDataStore
+from vibe.app_server._session_data_store import effect_tool_call_id
+from vibe.app_server._tool_call_record_writes import ToolCallRecordWrites
 from vibe.app_server.models import (
     GenericEffectDetail,
     PublicEffectEntry,
     PublicHistoryEntry,
-    PublicSessionState,
     SkillEffectDetail,
 )
-from vibe.observability.logging import logger
 
 if TYPE_CHECKING:
     # The catalog imports this module at startup; the Harness loads later.
@@ -63,14 +59,6 @@ def recorded_owners(
         for (_session_id, tool_call_id), record in records.items()
         if isinstance(plugin := record.data.get(PLUGIN_NAME_FIELD), str)
     }
-
-
-def effect_tool_call_id(entry: PublicEffectEntry) -> str:
-    """The ``tool_call_id`` that keys ``entry``'s call in ``tool-calls.jsonl``.
-
-    As ``tool_call_ids_of`` reads it, so a fork copies the record with the call.
-    """
-    return entry.tool_call_id or entry.id.removeprefix("effect-")
 
 
 class SessionPluginOwners:
@@ -97,13 +85,13 @@ class SessionPluginOwners:
     ) -> None:
         self._catalogue = catalogue
         self._opened_at = opened_at
-        self._record = record
         self._tools: dict[str, str] = {}
         self._skills: tuple[ResolvedPluginSnapshot | None, dict[str, str]] = (None, {})
         self._by_entry: dict[tuple[str, int], str] = {}
         self._recorded: dict[str, str] = {}
-        self._pending: list[tuple[str, str, str | None]] = []
-        self._writing: asyncio.Task[None] | None = None
+        self._writes = (
+            None if record is None else ToolCallRecordWrites(record, what="plugin")
+        )
 
     def restore(self, recorded: Mapping[str, str]) -> None:
         """Adopt the owners the session's earlier calls recorded, by call ID.
@@ -188,88 +176,13 @@ class SessionPluginOwners:
         return owners
 
     def _queue(self, record: tuple[str, str, str | None]) -> None:
-        if self._record is None:
-            return
-        self._pending.append(record)
-        if self._writing is not None and not self._writing.done():
-            return
-        try:
-            self._writing = asyncio.get_running_loop().create_task(
-                self._write_pending(), name="vibe-plugin-owners-record"
-            )
-        except RuntimeError:
-            # No loop to write from: ``flush`` writes it.
-            self._writing = None
-
-    async def _write_pending(self) -> None:
-        record = self._record
-        if record is None:
-            return
-        while self._pending:
-            session_id, call_id, owner = self._pending.pop(0)
-            try:
-                await record(session_id, call_id, owner)
-            except Exception:
-                # The call still shows its plugin while the session is open;
-                # only a later reopen would miss it.
-                logger.warning(
-                    "Could not record the plugin of tool call %s",
-                    call_id,
-                    exc_info=True,
-                )
+        if self._writes is not None:
+            self._writes.queue(*record)
 
     async def flush(self) -> None:
         """Write every plugin still to record, as the session closes."""
-        if self._writing is not None and not self._writing.done():
-            await self._writing
-        await self._write_pending()
+        if self._writes is not None:
+            await self._writes.flush()
 
 
-def _no_catalogue() -> ResolvedPluginSnapshot:
-    from vibe.core.plugins import ResolvedPluginSnapshot
-
-    return ResolvedPluginSnapshot()
-
-
-def _may_name_a_plugin(entry: PublicHistoryEntry) -> bool:
-    return isinstance(entry, PublicEffectEntry) and isinstance(
-        entry.detail, GenericEffectDetail | SkillEffectDetail
-    )
-
-
-class StoredPluginOwners:
-    """The owners of a session read without opening it, from its records alone.
-
-    It saw no call made, so every call takes only its recorded plugin, and
-    nothing is written. The records are read once, and only for a window
-    with a tool call or skill load: most windows of a long session have none.
-    """
-
-    def __init__(self, session_dir: Path, session_id: str) -> None:
-        self._session_dir = session_dir
-        self._session_id = session_id
-        self._owners: SessionPluginOwners | None = None
-
-    async def apply(self, state: PublicSessionState) -> PublicSessionState:
-        history = state.history or []
-        if not any(_may_name_a_plugin(entry) for entry in history):
-            return state
-        owners = self._owners
-        if owners is None:
-            records = await asyncio.to_thread(
-                SessionDataStore(self._session_dir).read_tool_calls,
-                session_id=self._session_id,
-            )
-            owners = SessionPluginOwners(_no_catalogue, opened_at=sys.maxsize)
-            owners.restore(recorded_owners(records))
-            self._owners = owners
-        return state.model_copy(update={"history": owners.apply(history)})
-
-
-__all__ = [
-    "PLUGIN_NAME_FIELD",
-    "SessionPluginOwners",
-    "StoredPluginOwners",
-    "effect_tool_call_id",
-    "recorded_owners",
-]
+__all__ = ["PLUGIN_NAME_FIELD", "SessionPluginOwners", "recorded_owners"]

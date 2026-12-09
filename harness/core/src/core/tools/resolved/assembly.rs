@@ -167,7 +167,7 @@ fn filesystem_tools(
 }
 
 fn subagent_tools(mode: &subagents::Mode, prompts: &subagents::Prompts) -> Vec<ToolBinding> {
-    subagents::tools(mode.supports_conversation_forking(), prompts)
+    subagents::tools(mode, prompts)
         .into_iter()
         .filter(|spec| mode.supports(spec.name))
         .map(|spec| ToolBinding {
@@ -754,6 +754,71 @@ Example:
             "{child}"
         );
         assert!(!child.contains("spawn:"), "{child}");
+    }
+
+    ///
+    /// *Prepare*: An agent with every agent operation, one without `list_configs` (the Vibe CLI's
+    /// set), and one with only `list` and `spawn`.
+    /// *Do*: Search for "agents" in best_match mode in each.
+    /// *Assert*: Each reads its whole text, written out: a line for each operation it has, in
+    /// order, once; the last two read nothing of `list_configs`.
+    ///
+    #[test]
+    fn agents_guidance_names_only_the_operations_the_agent_has() {
+        // Prepare
+        let configs = [
+            json!({"mode": "enabled"}),
+            json!({"mode": "enabled", "operations": ["list", "spawn", "send_message", "interrupt"]}),
+            json!({"mode": "enabled", "operations": ["list", "spawn"]}),
+        ]
+        .map(|subagents| {
+            let mut config = config();
+            config.settings.tools.subagents = serde_json::from_value(subagents).unwrap();
+            config
+        });
+
+        // Do
+        let [every, without_list_configs, spawn_and_list] = configs.each_ref().map(|config| {
+            search(
+                config,
+                SearchRequest {
+                    mode: SearchMode::BestMatch,
+                    query: Some("agents".to_string()),
+                    ..SearchRequest::default()
+                },
+            )
+        });
+
+        // Assert
+        let full = r#"Start child agents and coordinate their work.
+- spawn: start a child. `name` is one path segment, unique for this Session. `message` is its task, sent as its first message: what to do, with what inputs, and what to return. `config_name` starts it from a named configuration of list_configs, with that configuration's instructions; without `config_name`, give `instructions` written for the child's role. spawn returns at once: call `wait` for the result.
+- send_message: a follow-up to a child you already started, in this Turn or a later one. The child keeps its context: for more work on the same subject, reuse it with send_message instead of spawning a new child. Spawn only for new work.
+- interrupt: stop a child's current Turn; the child stays available.
+- list: your children. list_configs: the named configurations."#;
+        assert!(
+            every.contains(&format!("<guidance>{full}</guidance>")),
+            "{every}"
+        );
+        let without_list_configs_text = r#"Start child agents and coordinate their work.
+- spawn: start a child. `name` is one path segment, unique for this Session. `message` is its task, sent as its first message: what to do, with what inputs, and what to return. `config_name` starts it from a named configuration, with that configuration's instructions; without `config_name`, give `instructions` written for the child's role. spawn returns at once: call `wait` for the result.
+- send_message: a follow-up to a child you already started, in this Turn or a later one. The child keeps its context: for more work on the same subject, reuse it with send_message instead of spawning a new child. Spawn only for new work.
+- interrupt: stop a child's current Turn; the child stays available.
+- list: your children."#;
+        assert!(
+            without_list_configs
+                .contains(&format!("<guidance>{without_list_configs_text}</guidance>")),
+            "{without_list_configs}"
+        );
+        let spawn_and_list_text = r#"Start child agents and coordinate their work.
+- spawn: start a child. `name` is one path segment, unique for this Session. `message` is its task, sent as its first message: what to do, with what inputs, and what to return. `config_name` starts it from a named configuration, with that configuration's instructions; without `config_name`, give `instructions` written for the child's role. spawn returns at once: call `wait` for the result.
+- list: your children."#;
+        assert!(
+            spawn_and_list.contains(&format!("<guidance>{spawn_and_list_text}</guidance>")),
+            "{spawn_and_list}"
+        );
+        for output in [&without_list_configs, &spawn_and_list] {
+            assert!(!output.contains("list_configs"), "{output}");
+        }
     }
 
     #[test]

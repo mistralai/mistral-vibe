@@ -961,6 +961,45 @@ async def test_a_queued_steer_joins_the_running_turn_once() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_queued_skill_prompt_is_steerable_while_plain_context_is_not() -> None:
+    from vibe.app_server._skill_invocation import with_skill_invocation_display
+    from vibe.app_server.models import MessageAnnotations
+
+    runtime, host = _Runtime(active="turn-a"), _Host()
+    queue = _queue(runtime, host)
+    skill_entries: list[TurnInputEntry] = [
+        TurnContextInputEntry(
+            content=[SessionTextContentBlock(text="skill body")],
+            annotations=MessageAnnotations.model_validate({
+                "vibe_user_display_content": with_skill_invocation_display(
+                    None, ["review"]
+                )
+            }),
+        ),
+        TurnUserInputEntry(content=[SessionTextContentBlock(text="/review fix")]),
+    ]
+    skill_item_id, _, _ = await queue.enqueue(
+        skill_entries, idempotency_key=None, request=skill_entries
+    )
+    plain_ctx_entries: list[TurnInputEntry] = [
+        TurnContextInputEntry(content=[SessionTextContentBlock(text="note")]),
+        TurnUserInputEntry(content=[SessionTextContentBlock(text="follow up")]),
+    ]
+    plain_ctx_item_id, _, _ = await queue.enqueue(
+        plain_ctx_entries, idempotency_key=None, request=plain_ctx_entries
+    )
+
+    turn = await queue.steer(skill_item_id, "turn-a")
+    assert turn == "turn-a"
+    assert runtime.steered == [
+        ("/review fix", "turn-a", f"queue-steer:{skill_item_id}")
+    ]
+
+    with pytest.raises(SessionBackendError):
+        await queue.steer(plain_ctx_item_id, "turn-a")
+
+
+@pytest.mark.asyncio
 async def test_a_steer_aimed_at_an_ended_turn_is_stale() -> None:
     """*Prepare*: B queued; turn-b runs now.
     *Do*: Steer B into turn-a.
@@ -1008,7 +1047,7 @@ async def test_a_prompt_queued_while_the_turn_waits_joins_it() -> None:
     # Prepare
     runtime, host = _Runtime(active="turn-a"), _Host()
     queue = _queue(runtime, host)
-    queue.entry_reported(_tool("call-1", "wait", running=True))
+    queue.entry_reported(_tool("call-1", "self.wait", running=True))
     await _settle(queue)
 
     # Do
@@ -1032,7 +1071,7 @@ async def test_a_turn_with_another_tool_running_is_not_steered_into() -> None:
 
     # Do
     queue.entry_reported(_tool("call-1", "bash", running=True))
-    queue.entry_reported(_tool("call-2", "wait", running=True))
+    queue.entry_reported(_tool("call-2", "self.wait", running=True))
     await _settle(queue)
 
     # Assert

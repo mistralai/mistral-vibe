@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from vibe.core.tools.builtins._powershell_lexer import (
+    powershell_pipeline_inputs,
     powershell_redirection_targets,
     split_powershell_arguments,
     split_powershell_commands,
@@ -173,3 +174,33 @@ def test_arguments_match_what_powershell_passes(command, expected):
 )
 def test_redirection_targets(command, expected):
     assert powershell_redirection_targets(command) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("dir | Get-Content", [False, True]),
+        ("dir |\n Get-Content", [False, True]),
+        ("dir | # note\n Get-Content", [False, True]),
+        ("dir | <# note #>\n Get-Content", [False, True]),
+        ("dir | & Get-Content", [False, True]),
+        ("dir |\n & Get-Content", [False, True]),
+        ("dir | Get-Content\n echo ok", [False, True, False]),
+        ("dir & Get-Content", [False, False]),
+        ("dir | ; Get-Content", [False, False]),
+    ],
+)
+def test_pipeline_inputs_survive_newlines_comments_and_call_operator(command, expected):
+    assert powershell_pipeline_inputs(command) == expected
+
+
+def test_quoted_stop_parsing_can_be_disabled():
+    assert split_powershell_commands(
+        'git status "--%">$null; git push -f origin main', quoted_stop_parsing=False
+    ) == ['git status "--%">$null', "git push -f origin main"]
+    assert split_powershell_arguments(
+        'git commit -m "--%">$null --no-verif`y', quoted_stop_parsing=False
+    ) == ["git", "commit", "-m", "--%", "--no-verify"]
+    assert split_powershell_commands(
+        "git commit --% @args; echo ok", quoted_stop_parsing=False
+    ) == ["git commit --% @args; echo ok"]

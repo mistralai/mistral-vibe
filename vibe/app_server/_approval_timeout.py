@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 
 SMART_APPROVE_DEFAULT_TIMEOUT_SECONDS = 300
 CONSECUTIVE_TIMEOUT_LIMIT = 3
+TIMEOUT_REASON_PREFIX: Final = "Tool approval timed out"
 _SECONDS_PER_MINUTE = 60
 
 type TimeoutCallback = Callable[[str, str, str, bool], Awaitable[bool]]
@@ -40,7 +41,7 @@ def approval_timeout_reason(
 ) -> str:
     if fast_failed:
         return (
-            "Tool approval timed out immediately: the previous "
+            f"{TIMEOUT_REASON_PREFIX} immediately: the previous "
             f"{CONSECUTIVE_TIMEOUT_LIMIT} approval prompts went unanswered, "
             "so this call was denied without waiting. Treat it as denied and "
             "try a different approach or continue with other work; do not "
@@ -48,7 +49,7 @@ def approval_timeout_reason(
         )
     duration = format_timeout_duration(timeout_seconds)
     return (
-        f"Tool approval timed out after {duration}: the user did not respond "
+        f"{TIMEOUT_REASON_PREFIX} after {duration}: the user did not respond "
         "in time, so this call did not run. Treat it as denied and try a "
         "different approach or continue with other work; do not immediately "
         "retry the exact same call."
@@ -321,6 +322,7 @@ class ApprovalTimeoutScheduler:
 __all__ = [
     "CONSECUTIVE_TIMEOUT_LIMIT",
     "SMART_APPROVE_DEFAULT_TIMEOUT_SECONDS",
+    "TIMEOUT_REASON_PREFIX",
     "ApprovalTimeoutScheduler",
     "ApprovalTimeoutState",
     "approval_timeout_reason",

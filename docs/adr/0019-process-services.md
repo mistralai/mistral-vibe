@@ -18,6 +18,14 @@ never in a module global and never on `HarnessProcess`.
   the Vibe home), may be memoized in its module with a bounded `lru_cache`.
   What a link points to below those roots can change while the process runs,
   so it is resolved on each use.
+- One exception: the API keys setup holds in memory (`_held_api_keys`), what
+  it saved for child processes (`_env_file_api_key_names`,
+  `_keyring_api_keys_for_children`) and the parsed `$VIBE_HOME/.env`
+  (`_vibe_home_dotenv`) are module globals of `vibe/utils/api_keys.py`.
+  `vibe/setup` also serves `vibe-acp`, which has no `ProcessServices`, and
+  both are process-wide by nature: the process's own credentials and the one
+  `.env` of its Vibe home. The autouse `_release_process_api_keys` fixture
+  clears them after each test. VIBE-6645 moves them behind a service.
 
 A read that must never be served old (the account, the caller's identity, the
 registry skills listing) is not a remote value: no copy on disk, no background
@@ -57,9 +65,23 @@ experiments and the model catalog) follows one path:
      it (`/clear`, rewind) tries the value again until it changes or `/reload`.
    - Displaced by a turn that started first: nothing was installed either, and
      the value stays due for that turn's boundary.
+
+   A session no turn runs does not wait for a boundary: as soon as the
+   process holds a changed org config or catalog, and before a `config/read`
+   answers, it loads the remote values as its boundary would, so a client
+   shows what the session runs before the user types. A session that opened
+   without a copy (its fetch failed or outlasted the wait) takes the next one
+   held as a change and, for the org config, its `config/read` fetches one
+   once a failed fetch may be retried.
 4. **Followed by everything else**: once Core runs the value, MCP servers and
-   connectors follow the config (`_converge_integrations`), at the boundary or
-   before a reserved turn is promoted. A failure there leaves them due.
+   connectors follow the config (`_converge_integrations`), at the boundary,
+   before a reserved turn is promoted, or once a session no turn runs loaded
+   an org config. A failure there leaves them due.
+
+The org config is old after 10 minutes to a turn, and after 1 minute to a
+session start and a `config/read` (`ORG_CONFIG_OPEN_REFRESH_AFTER_S`): both
+follow a user's action, so an admin's change reaches a session opened a
+minute later, while sessions opened in a burst share one fetch.
 
 A running turn keeps the config it started with. `/reload` reloads the local
 files, refreshes the remote values, then converges at once. An org config the
@@ -76,10 +98,13 @@ the org config is refreshed mid-session, or failed or was slow at the start.
 
 The GrowthBook eval (`ExperimentsService`) is held in a `RemoteCache` too, with
 its own copy on disk (`experiment_held_eval_cache.json`: the response with the
-attributes and plan telemetry segments it by), but not followed: a session
-loads the eval held for its account and client once, after it opens, and keeps
-it for its life, a worktree move included, so a variant never changes under a
-running conversation. A refresh only reaches sessions opened after it.
+attributes and plan telemetry segments it by). A session loads the eval held
+for its account and client once, after it opens, and its config variants take
+steps 2 and 3 from the eval its context holds, not from the service: they
+change only when another session on the context settles that eval, or when a
+worktree move rebuilds the context from the copy on disk. A refresh therefore
+reaches the sessions opened after it and a session that moves, and a session
+loads no variants as they land.
 
 The model catalog (`ModelCatalogService`) takes steps 1 to 3, one catalog per
 account and endpoint with its own copy on disk (`model_catalog_cache.json`).
@@ -113,8 +138,9 @@ paths refresh a catalog, each in the process that holds it:
 - a turn on a locked model refreshes an old catalog and waits up to 2 seconds
   for it before it is refused.
 
-A session with no turn running loads the held catalog on its next
-`config/read` or turn. Loading the held catalog never fetches.
+A session with no turn running loads a changed catalog as it lands, and the
+held catalog on its next `config/read` or turn. Loading the held catalog never
+fetches.
 
 MCP tool descriptors take steps 1 and 4 only. `MCPDiscoveryService` holds the
 process's Harness `MCPDiscoveryFlights`, which every session's MCP runtime
@@ -162,7 +188,9 @@ installing it only once Core runs it leaves nothing to roll back.
     on that value's layer alone (`_candidate_on_layer`), and commits it
     through `_commit_value` (which calls `DeferredConfiguration.commit`);
   - a loader called from `_load_remote_values` that passes `_due_x` and a
-    commit step (`_runs_already`, then `_commit_x`) to `_load_due_value`.
+    commit step (`_runs_already`, then `_commit_x`) to `_load_due_value`;
+    also from `_load_idle_remote_values` when a client must show the value
+    before the user types, as for the org config and the catalog.
 
   Then follow these rules:
   - Never write the shared config before the push lands, and keep nothing to
@@ -179,7 +207,7 @@ installing it only once Core runs it leaves nothing to roll back.
   - Do not reconfigure MCP or connectors from the loader:
     `_converge_integrations` does.
 - Background work that runs Python for long (a walk over every worktree or
-  session on disk, PR discovery) is a job of the `background` worker process
+  session on disk) is a job of the `background` worker process
   (`_background_worker.py`), not a thread: a thread holds the GIL every
   session of a multiplexed server shares. Add a job set (`{name: Job}`) and
   register it with `add_jobs`, as `WorktreeHousekeeping` does.

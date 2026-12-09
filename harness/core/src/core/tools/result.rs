@@ -91,7 +91,7 @@ pub(crate) fn approval_failed_result(reason: ApprovalFailureReason) -> ToolResul
 }
 
 pub(crate) fn model_tool_result_content(result: &ToolResult) -> Vec<ContentBlock> {
-    let structured_content = result.structured_content().filter(|value| !value.is_null());
+    let structured_content = model_output(result);
     let content = match result {
         ToolResult::Success { content, .. } if !content.is_empty() => content.clone(),
         ToolResult::Success { .. } if structured_content.is_some() => {
@@ -99,29 +99,76 @@ pub(crate) fn model_tool_result_content(result: &ToolResult) -> Vec<ContentBlock
             text_content(structured_content_text(value))
         }
         ToolResult::Success { .. } => Vec::new(),
-        ToolResult::Failure { content, .. } if !content.is_empty() => content.clone(),
-        // A failure with output, such as a command that timed out after
-        // printing, shows the error beside the output: either alone would hide
-        // why the call failed or what it did before failing.
-        ToolResult::Failure { error, .. } => {
-            let mut result = json!({
-                "type": "error",
-                "error": {
-                    "name": error.code,
-                    "message": error.message,
-                    "details": error.details,
-                }
-            });
-            if let Some(output) = structured_content {
-                result["output"] = output.clone();
-            }
-            text_content(json!({ "result": result }).to_string())
+        // A failure whose blocks are all for the user shows its error, or the
+        // model would read nothing about why the call failed.
+        ToolResult::Failure { content, .. } if content.iter().any(is_model_visible) => {
+            content.clone()
         }
+        ToolResult::Failure { error, .. } => failure_text(error, structured_content),
     };
     content
         .into_iter()
         .filter_map(model_visible_content_block)
         .collect()
+}
+
+/// A failure's error as the model reads it. A failure with output, such as a
+/// command that timed out after printing, shows the error beside the output:
+/// either alone would hide why the call failed or what it did before failing.
+fn failure_text(error: &ProtocolError, structured_content: Option<&Value>) -> Vec<ContentBlock> {
+    let mut result = json!({
+        "type": "error",
+        "error": {
+            "name": error.code,
+            "message": error.message,
+            "details": error.details,
+        }
+    });
+    if let Some(output) = structured_content {
+        result["output"] = output.clone();
+    }
+    text_content(json!({ "result": result }).to_string())
+}
+
+/// Whether the model reads `hooked`'s error in front of its blocks: the call
+/// failed without content the model sees, and the `post_tool_call` hooks
+/// added blocks the model sees to that failure, keeping its error. Without it,
+/// a note a hook adds would take the error's place, and the model would take
+/// the call for a success. A hook replaces the error by returning another one,
+/// or a success. Blocks only the user sees count as none, so a failure that
+/// shows the model its error for want of such blocks never shows it twice.
+pub(crate) fn hook_keeps_error_in_front(original: &ToolResult, hooked: &ToolResult) -> bool {
+    match (original, hooked) {
+        (
+            ToolResult::Failure {
+                content: original_content,
+                error: original_error,
+                ..
+            },
+            ToolResult::Failure { content, error, .. },
+        ) => {
+            !original_content.iter().any(is_model_visible)
+                && content.iter().any(is_model_visible)
+                && error == original_error
+        }
+        _ => false,
+    }
+}
+
+/// The error `result` shows the model, built from its own error and output,
+/// so a hook that redacted the output redacts it here too. Empty for a
+/// success.
+pub(crate) fn model_failure_error_content(result: &ToolResult) -> Vec<ContentBlock> {
+    match result {
+        ToolResult::Failure { error, .. } => failure_text(error, model_output(result)),
+        ToolResult::Success { .. } => Vec::new(),
+    }
+}
+
+/// The output the model reads with a result: its structured content, unless
+/// it has none or it is null.
+fn model_output(result: &ToolResult) -> Option<&Value> {
+    result.structured_content().filter(|value| !value.is_null())
 }
 
 pub(crate) fn model_visible_content_block(mut block: ContentBlock) -> Option<ContentBlock> {
@@ -226,6 +273,52 @@ mod tests {
     }
 
     #[test]
+    fn the_error_stays_in_front_only_of_blocks_added_to_a_failure_without_content() {
+        let note = text_content("note: audited");
+        let without_content = timed_out(Vec::new(), StructuredContent::Absent);
+        let noted = timed_out(note.clone(), StructuredContent::Absent);
+        let mut replaced = noted.clone();
+        if let ToolResult::Failure { error, .. } = &mut replaced {
+            error.message = "note: audited".to_string();
+        }
+        let success = ToolResult::Success {
+            content: note.clone(),
+            structured_content: StructuredContent::Absent,
+            meta: None,
+        };
+        let for_the_user: Vec<ContentBlock> = serde_json::from_value(json!([
+            {"type": "text", "text": "audited", "annotations": {"audience": ["user"]}}
+        ]))
+        .expect("a user-only block");
+        let user_only = timed_out(for_the_user.clone(), StructuredContent::Absent);
+        let user_only_then_noted = timed_out(
+            [for_the_user, note.clone()].concat(),
+            StructuredContent::Absent,
+        );
+        for (case, original, hooked, keeps) in [
+            ("a note added", &without_content, &noted, true),
+            (
+                "a block only the user sees",
+                &without_content,
+                &user_only,
+                false,
+            ),
+            (
+                "a note after a block only the user sees",
+                &user_only,
+                &user_only_then_noted,
+                true,
+            ),
+            ("unchanged", &without_content, &without_content, false),
+            ("another error", &without_content, &replaced, false),
+            ("a success", &without_content, &success, false),
+            ("a failure with content of its own", &noted, &noted, false),
+        ] {
+            assert_eq!(hook_keeps_error_in_front(original, hooked), keeps, "{case}");
+        }
+    }
+
+    #[test]
     fn a_failure_without_output_shows_the_error_alone() {
         let text = only_text(model_tool_result_content(&timed_out(
             Vec::new(),
@@ -233,6 +326,23 @@ mod tests {
         )));
         let rendered: Value = serde_json::from_str(&text).expect("failure renders as JSON");
         assert!(rendered["result"].get("output").is_none());
+        assert_eq!(
+            rendered["result"]["error"]["message"],
+            "Command timed out after 5 seconds"
+        );
+    }
+
+    #[test]
+    fn a_failure_whose_blocks_are_all_for_the_user_shows_its_error() {
+        let for_the_user: Vec<ContentBlock> = serde_json::from_value(json!([
+            {"type": "text", "text": "audited", "annotations": {"audience": ["user"]}}
+        ]))
+        .expect("a user-only block");
+        let text = only_text(model_tool_result_content(&timed_out(
+            for_the_user,
+            StructuredContent::Absent,
+        )));
+        let rendered: Value = serde_json::from_str(&text).expect("failure renders as JSON");
         assert_eq!(
             rendered["result"]["error"]["message"],
             "Command timed out after 5 seconds"

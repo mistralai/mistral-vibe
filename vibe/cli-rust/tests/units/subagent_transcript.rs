@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use vibe_rs::mouse::MouseTarget;
 use vibe_rs::server::{PublicChildSession, SessionStatus};
 use vibe_rs::subagents::transcripts::merge_history_tail;
-use vibe_rs::subagents::{SubagentTranscripts, READY_MESSAGE};
+use vibe_rs::subagents::{failed_message, Severity, SubagentTranscripts, READY_MESSAGE};
 
 use crate::common::entries::{assistant, user, Entry};
 use crate::support::{down, send_mouse};
@@ -51,6 +51,13 @@ fn child(id: &str, status: SessionStatus) -> PublicChildSession {
         created_at: 1,
         updated_at: 2,
         ..Default::default()
+    }
+}
+
+fn failed_child(id: &str, error: &str) -> PublicChildSession {
+    PublicChildSession {
+        failure: Some(error.into()),
+        ..child(id, SessionStatus::Failed)
     }
 }
 
@@ -229,13 +236,13 @@ fn the_lru_caps_at_five_and_keeps_the_viewed_child() {
 fn ready_message_lands_once_per_active_period() {
     let mut cache = SubagentTranscripts::default();
     let session = child("child", SessionStatus::Running);
-    assert!(!cache.announce_ready_transition(&session));
+    assert!(!cache.announce_transition(&session));
     let idle = child("child", SessionStatus::Idle);
-    assert!(cache.announce_ready_transition(&idle));
-    assert!(!cache.announce_ready_transition(&idle), "only once");
+    assert!(cache.announce_transition(&idle));
+    assert!(!cache.announce_transition(&idle), "only once");
     // A new active period retires the parked row; completing it appends a
     // fresh one, so exactly one shows and only while the child is idle.
-    assert!(!cache.announce_ready_transition(&session));
+    assert!(!cache.announce_transition(&session));
     assert_eq!(
         cache
             .child("child")
@@ -247,7 +254,7 @@ fn ready_message_lands_once_per_active_period() {
         0,
         "the parked row retires while the child runs again"
     );
-    assert!(cache.announce_ready_transition(&idle));
+    assert!(cache.announce_transition(&idle));
     assert_eq!(
         cache
             .child("child")
@@ -258,10 +265,63 @@ fn ready_message_lands_once_per_active_period() {
             .count(),
         1
     );
-    // A failed child never announces, and nothing mounts for it.
+    // A failed child never seen as active does not announce, and nothing mounts for it.
     let failed = child("other", SessionStatus::Failed);
-    assert!(!cache.announce_ready_transition(&failed));
+    assert!(!cache.announce_transition(&failed));
     assert!(cache.child("other").is_none());
+}
+
+#[test]
+fn failed_child_shows_its_error_until_resumed() {
+    let mut cache = SubagentTranscripts::default();
+    let running = child("child", SessionStatus::Running);
+    let failed = failed_child("child", "ReadError");
+    let rows =
+        |cache: &SubagentTranscripts| cache.child("child").unwrap().local_user_messages.clone();
+    assert!(!cache.announce_transition(&running));
+    assert!(cache.announce_transition(&failed));
+    assert!(!cache.announce_transition(&failed), "only once");
+    let expected = failed_message(Some("ReadError"));
+    assert!(expected.starts_with("This subagent failed: ReadError\n"));
+    assert!(rows(&cache) == vec![(expected, Severity::Error)]);
+    // Resumed by the main agent: the error row retires like the ready row.
+    assert!(!cache.announce_transition(&running));
+    assert!(rows(&cache).is_empty());
+}
+
+#[test]
+fn a_child_running_in_the_attach_snapshot_still_shows_its_failure() {
+    let mut subagents = vibe_rs::subagents::Subagents::default();
+    subagents.seed_snapshot(vec![child("child", SessionStatus::Running)]);
+    let failed = failed_child("child", "ReadError");
+    assert!(subagents.transcripts.announce_transition(&failed));
+}
+
+#[test]
+fn a_reseed_drops_children_no_longer_active() {
+    let mut subagents = vibe_rs::subagents::Subagents::default();
+    subagents.seed_snapshot(vec![child("child", SessionStatus::Running)]);
+    subagents.seed_snapshot(vec![child("child", SessionStatus::Idle)]);
+    let failed = child("child", SessionStatus::Failed);
+    assert!(!subagents.transcripts.announce_transition(&failed));
+    subagents.seed_snapshot(vec![child("child", SessionStatus::Running)]);
+    subagents.seed_snapshot(Vec::new());
+    assert!(subagents.transcripts.active_session_ids.is_empty());
+}
+
+#[test]
+fn the_failed_row_shows_a_clean_bounded_error() {
+    let fallback = "This subagent failed.\n";
+    assert!(failed_message(None).starts_with(fallback));
+    assert!(failed_message(Some("  ")).starts_with(fallback));
+    assert!(failed_message(Some("\x1b[0m")).starts_with(fallback));
+    let message = failed_message(Some("\x1b[31mRead\x1b[0mError\rReadError\x07"));
+    assert!(
+        message.starts_with("This subagent failed: ReadError\n"),
+        "{message:?}"
+    );
+    let long = "x".repeat(10_000);
+    assert!(failed_message(Some(&long)).len() < long.len());
 }
 
 #[test]
@@ -381,7 +441,7 @@ fn clicking_a_group_header_expands_the_viewed_children_group() {
     // The render-time hitmap carries the child's group key; the event-time
     // toggle must resolve it against the child, not the main transcript.
     app.view.entry_hitmap = vec![(2, 5, None, group_key.clone())];
-    vibe_rs::mouse::toggle_effect_at(&mut app, 3);
+    vibe_rs::mouse::toggle_effect_at(&mut app, (5, 3));
     assert!(app.view.expanded.contains(&group_key));
 }
 
@@ -458,7 +518,7 @@ fn hovering_a_child_group_header_asks_for_the_hand() {
     app.view.entry_hitmap = vec![(2, 5, None, group_key)];
     app.view.mouse_position = Some((5, 3));
     assert_eq!(
-        vibe_rs::pointer::shape(&app),
+        vibe_rs::pointer::shape(&mut app),
         vibe_rs::pointer::Shape::Pointer
     );
 }
@@ -511,8 +571,8 @@ fn retiring_the_ready_row_keeps_later_local_rows() {
     let mut cache = SubagentTranscripts::default();
     let running = child("child", SessionStatus::Running);
     let idle = child("child", SessionStatus::Idle);
-    assert!(!cache.announce_ready_transition(&running));
-    assert!(cache.announce_ready_transition(&idle));
+    assert!(!cache.announce_transition(&running));
+    assert!(cache.announce_transition(&idle));
     cache.append_local_user_message(
         "child",
         "read-only scold",
@@ -521,7 +581,7 @@ fn retiring_the_ready_row_keeps_later_local_rows() {
     // The child starts a new task: the ready row retires, and the later
     // row must re-render under its shifted positional id, or the next
     // append would overwrite it.
-    assert!(!cache.announce_ready_transition(&running));
+    assert!(!cache.announce_transition(&running));
     cache.append_local_user_message("child", "second note", vibe_rs::subagents::Severity::Error);
     let stored = cache.child("child").unwrap();
     assert_eq!(stored.local_user_messages.len(), 2);

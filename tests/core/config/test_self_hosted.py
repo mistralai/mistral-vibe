@@ -16,7 +16,9 @@ from vibe.core.config import (
 from vibe.core.config._self_hosted import (
     crash_reports_allowed,
     experiments_allowed,
+    is_valid_custom_domain,
     log_self_hosted_services,
+    normalize_origin,
     self_hosted_host,
 )
 from vibe.core.types import Backend
@@ -45,6 +47,41 @@ def test_the_api_base_host_decides_self_hosted(
     assert self_hosted_host(config) == host
 
 
+@pytest.mark.parametrize(
+    ("console_base_url", "host"),
+    [
+        ("https://console.globalaegis.net", "console.globalaegis.net"),
+        ("console.globalaegis.net", "console.globalaegis.net"),
+        ("http://localhost:8080", "localhost"),
+        ("https://console.mistral.ai", None),
+        ("https://console.customer.mistral.ai", None),
+        ("not a url", None),
+        ("http:/console.globalaegis.net", None),
+        ("", None),
+    ],
+)
+def test_a_self_hosted_console_decides_self_hosted_on_the_default_api_base(
+    console_base_url: str, host: str | None, build_config: ConfigBuilder
+) -> None:
+    config = build_config(
+        console_base_url=console_base_url,
+        providers=[_mistral("https://api.mistral.ai/v1")],
+    )
+
+    assert self_hosted_host(config) == host
+
+
+def test_a_self_hosted_api_base_is_named_before_the_console(
+    build_config: ConfigBuilder,
+) -> None:
+    config = build_config(
+        console_base_url="https://console.globalaegis.net",
+        providers=[_mistral("https://api.globalaegis.net/v1")],
+    )
+
+    assert self_hosted_host(config) == "api.globalaegis.net"
+
+
 def _mistral(api_base: str) -> ProviderConfig:
     return ProviderConfig(
         name="mistral",
@@ -55,19 +92,21 @@ def _mistral(api_base: str) -> ProviderConfig:
 
 
 @pytest.mark.parametrize(
-    ("api_base", "allowed"),
+    ("api_base", "console_base_url", "allowed"),
     [
-        ("https://api.mistral.ai/v1", True),
-        ("https://api.customer.mistral.ai/v1", True),
-        ("https://api.asml.example/v1", False),
+        ("https://api.mistral.ai/v1", "https://console.mistral.ai", True),
+        ("https://api.customer.mistral.ai/v1", "https://console.mistral.ai", True),
+        ("https://api.asml.example/v1", "https://console.mistral.ai", False),
+        ("https://api.mistral.ai/v1", "https://console.globalaegis.net", False),
     ],
 )
 def test_telemetry_on_allows_experiments_and_crash_reports_off_self_hosted(
-    api_base: str, allowed: bool, build_config: ConfigBuilder
+    api_base: str, console_base_url: str, allowed: bool, build_config: ConfigBuilder
 ) -> None:
     config = build_config(
         enable_telemetry=True,
         experiments={"enable": True},
+        console_base_url=console_base_url,
         providers=[_mistral(api_base)],
     )
 
@@ -82,17 +121,22 @@ def test_telemetry_off_allows_neither(build_config: ConfigBuilder) -> None:
     assert crash_reports_allowed(config) is False
 
 
-def test_without_a_mistral_provider_only_telemetry_decides(
-    build_config: ConfigBuilder,
+@pytest.mark.parametrize(
+    ("console_base_url", "allowed"),
+    [("https://console.mistral.ai", True), ("https://console.globalaegis.net", False)],
+)
+def test_without_a_mistral_provider_the_console_decides(
+    console_base_url: str, allowed: bool, build_config: ConfigBuilder
 ) -> None:
     config = build_config(
         enable_telemetry=True,
+        console_base_url=console_base_url,
         providers=[ProviderConfig(name="local", api_base="http://127.0.0.1:8080/v1")],
         models={"m": ModelConfig(name="m", provider="local", alias="m")},
         active_model="m",
     )
 
-    assert crash_reports_allowed(config) is True
+    assert crash_reports_allowed(config) is allowed
 
 
 @pytest.mark.parametrize(
@@ -219,3 +263,52 @@ def test_saas_logs_nothing(
         log_self_hosted_services(config)
 
     assert "Self-hosted" not in caplog.text
+
+
+def test_normalize_origin_does_not_append_v1() -> None:
+    assert normalize_origin("https://api.custom.example.com") == (
+        "https://api.custom.example.com"
+    )
+
+
+def test_normalize_origin_strips_trailing_slash_and_adds_scheme() -> None:
+    assert normalize_origin("api.custom.example.com/") == (
+        "https://api.custom.example.com"
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "example.com",
+        "https://example.com",
+        "http://example.com",
+        "sub.domain.example.com",
+        "https://custom.example.com/api",
+        "http://localhost:8080",
+        "localhost",
+        "my-company.internal",
+        "192.168.1.10",
+        "http://[::1]:8080",
+    ],
+)
+def test_is_valid_custom_domain_accepts_valid_urls(value: str) -> None:
+    assert is_valid_custom_domain(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "https://",
+        "https:/",
+        "http://",
+        "https:// ",
+        "example .com",
+        "https://exa mple.com",
+        "ftp://example.com",
+        "http://example.com:notaport",
+    ],
+)
+def test_is_valid_custom_domain_rejects_invalid_urls(value: str) -> None:
+    assert not is_valid_custom_domain(value)

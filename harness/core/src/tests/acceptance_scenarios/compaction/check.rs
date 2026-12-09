@@ -71,7 +71,7 @@ fn oversized_agent_input_compacts_before_a_pre_llm_hook() {
 
 #[test]
 fn provider_reported_usage_over_threshold_triggers_compaction() {
-    // Regression (VIBE-4298): the automatic-compaction trigger must react to the
+    // Regression: the automatic-compaction trigger must react to the
     // provider-reported context size, not only the crude serialized-bytes
     // estimate (`bytes / APPROX_BYTES_PER_TOKEN`). For models whose tokenizer
     // counts far more tokens than that estimate (e.g. GLM-5.2), a tiny

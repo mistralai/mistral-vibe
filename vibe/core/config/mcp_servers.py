@@ -264,6 +264,9 @@ def _serialize_mcp_server(server: MCPServer) -> dict[str, object]:
         # exclude_defaults drops MCPStaticAuth's `type="static"`, but the persisted
         # auth union is discriminated by `type`, so re-add it.
         data["auth"] = {**data.get("auth", {}), "type": server.auth.type}
+        if isinstance(server.auth, MCPOAuth):
+            # Older versions require `scopes`, so keep writing it when empty.
+            data["auth"]["scopes"] = list(server.auth.scopes)
     return data
 
 

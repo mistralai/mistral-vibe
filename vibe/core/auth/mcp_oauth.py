@@ -826,11 +826,16 @@ def build_oauth_provider(
         )
     from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata
 
-    from vibe.core.auth._mcp_oauth_provider import RefreshAwareOAuthClientProvider
+    from vibe.core.auth._mcp_oauth_provider import (
+        ConfiguredScopeClientMetadata,
+        RefreshAwareOAuthClientProvider,
+    )
 
     redirect_uri = AnyUrl(f"http://127.0.0.1:{auth.redirect_port}/callback")
     scope = " ".join(s for s in auth.scopes if s) or None
-    metadata = OAuthClientMetadata(
+    # Without configured scopes, the SDK picks them from the server's metadata.
+    metadata_type = ConfiguredScopeClientMetadata if scope else OAuthClientMetadata
+    metadata = metadata_type(
         redirect_uris=[redirect_uri],
         scope=scope,
         grant_types=["authorization_code", "refresh_token"],

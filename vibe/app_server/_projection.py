@@ -40,6 +40,7 @@ from vibe.core.config import (
     VibeConfigSchema,
 )
 from vibe.core.config._self_hosted import crash_reports_allowed
+from vibe.core.config._shared_app_server import SHARED_APP_SERVER_KEY
 from vibe.core.config.layers.admin import AdminConfigLayer
 from vibe.core.config.layers.agent_profile import AgentProfileLayer
 from vibe.core.config.layers.default import DefaultConfigLayer
@@ -156,6 +157,10 @@ def project_config_view(
         experimental_enable_registry_skills=config.experimental_enable_registry_skills,
         enable_pr_monitoring=config.enable_pr_monitoring,
         experimental_enable_storage_usage=config.experimental_enable_storage_usage,
+        experimental_shared_app_server=config.experimental_shared_app_server,
+        experimental_shared_app_server_enforced=(
+            config.origin_of(SHARED_APP_SERVER_KEY) == AdminConfigLayer.NAME
+        ),
         models=[
             _project_model_config(
                 model,

@@ -34,8 +34,12 @@ pytest.importorskip("mistralai_vibe_local_harness.vibe")
 # at module scope -- it builds `PermissionOutcome`, so importing the resolver is
 # importing it. `mistralai-vibe-local-harness` is an optional extra, and an environment
 # without it must skip this module rather than fail to collect it.
+from vibe.app_server import _unified_permissions as permissions_module
 from vibe.app_server._approval_permissions import with_grant_scope
 from vibe.app_server._local_projects import LocalProjectStore
+from vibe.app_server._pr_archive_on_merge import SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME
+from vibe.app_server._pr_auto_fix import SET_PR_AUTO_FIX_TOOL_NAME
+from vibe.app_server._pr_auto_merge import SET_PR_AUTO_MERGE_TOOL_NAME
 from vibe.app_server._project_moves import (
     LIST_PROJECTS_TOOL_NAME,
     MOVE_TO_PROJECT_TOOL_NAME,
@@ -1318,6 +1322,130 @@ async def test_approving_one_move_does_not_approve_the_next(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "own", "enabled", "decision"),
+    [
+        pytest.param(None, True, True, "allow", id="own"),
+        pytest.param(None, False, True, "ask", id="someone-else-s"),
+        pytest.param("always", False, True, "ask", id="always-still-asks-for-others"),
+        pytest.param("always", True, True, "allow", id="always-own"),
+        pytest.param("ask", True, True, "ask", id="a-configured-ask"),
+        pytest.param("never", True, True, "deny", id="never"),
+        pytest.param(None, True, False, "allow", id="turning-off-own"),
+    ],
+)
+@pytest.mark.parametrize(
+    "tool_name", [SET_PR_AUTO_FIX_TOOL_NAME, SET_PR_AUTO_MERGE_TOOL_NAME]
+)
+async def test_pr_switches_ask_only_for_someone_else_s_pull_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+    configured: str | None,
+    own: bool,
+    enabled: bool,
+    decision: str,
+) -> None:
+    resolver, orchestrator = _resolver(
+        tmp_path,
+        **({} if configured is None else {tool_name: {"permission": configured}}),
+    )
+    resolver.provided_names.register(VIBE_TOOL_GROUP, VIBE_PROVIDED_TOOL_NAMES)
+    asked: list[object] = []
+    monkeypatch.setattr(
+        permissions_module,
+        "authored_by_gh_account",
+        lambda pull_request, _cwd: asked.append(pull_request) or own,
+    )
+    route = f"{VIBE_TOOL_GROUP}.{tool_name}"
+
+    await resolver.grant(route, [], permanent=True)
+    outcome = await resolver.resolve(
+        route, {"pull_request": "86105", "enabled": enabled}
+    )
+
+    assert outcome.decision == decision
+    assert orchestrator.config.tools.get(tool_name, {}).get("permission") == configured
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "decision"),
+    [
+        pytest.param(SET_PR_AUTO_FIX_TOOL_NAME, "allow", id="auto-fix-is-local"),
+        pytest.param(
+            SET_PR_AUTO_MERGE_TOOL_NAME, "ask", id="auto-merge-cancels-theirs"
+        ),
+    ],
+)
+async def test_turning_off_on_someone_else_s_pull_request_asks_only_for_auto_merge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool_name: str, decision: str
+) -> None:
+    resolver, _ = _resolver(tmp_path)
+    resolver.provided_names.register(VIBE_TOOL_GROUP, VIBE_PROVIDED_TOOL_NAMES)
+    monkeypatch.setattr(
+        permissions_module, "authored_by_gh_account", lambda _pr, _cwd: False
+    )
+
+    outcome = await resolver.resolve(
+        f"{VIBE_TOOL_GROUP}.{tool_name}", {"pull_request": "86105", "enabled": False}
+    )
+
+    assert outcome.decision == decision
+
+
+@pytest.mark.asyncio
+async def test_pr_auto_fix_on_the_session_s_pull_request_leaves_the_check_to_the_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resolver, _ = _resolver(tmp_path)
+    resolver.provided_names.register(VIBE_TOOL_GROUP, VIBE_PROVIDED_TOOL_NAMES)
+    asked: list[object] = []
+    monkeypatch.setattr(
+        permissions_module,
+        "authored_by_gh_account",
+        lambda pull_request, _cwd: asked.append(pull_request) or False,
+    )
+
+    outcome = await resolver.resolve(
+        f"{VIBE_TOOL_GROUP}.{SET_PR_AUTO_FIX_TOOL_NAME}", {}
+    )
+
+    assert outcome.decision == "allow"
+    assert asked == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "decision"),
+    [
+        pytest.param(None, "allow", id="default"),
+        pytest.param("ask", "ask", id="a-configured-ask"),
+        pytest.param("never", "deny", id="never"),
+    ],
+)
+async def test_pr_archive_on_merge_needs_no_card_unless_configured(
+    tmp_path: Path, configured: str | None, decision: str
+) -> None:
+    resolver, _ = _resolver(
+        tmp_path,
+        **(
+            {}
+            if configured is None
+            else {SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME: {"permission": configured}}
+        ),
+    )
+    resolver.provided_names.register(VIBE_TOOL_GROUP, VIBE_PROVIDED_TOOL_NAMES)
+
+    outcome = await resolver.resolve(
+        f"{VIBE_TOOL_GROUP}.{SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME}",
+        {"pull_request": "86105"},
+    )
+
+    assert outcome.decision == decision
+
+
+@pytest.mark.asyncio
 async def test_a_configured_ask_asks_even_for_a_trusted_folder(tmp_path: Path) -> None:
     """*Prepare*: A project in a trusted folder, with ``move_to_project`` set to ask.
     *Do*: Resolve a move to it.
@@ -2393,6 +2521,71 @@ async def test_outside_workdir_deny_refuses_a_bare_name_linking_outside(
     assert outcome.reason is not None
     assert f"Access denied: {link} is outside" in outcome.reason
     assert str(tmp_path.resolve()) not in outcome.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed_shell", [False, True], ids=["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    ["tee /etc/hosts", "echo x | tee -a /etc/hosts", "tee ok.txt /etc/hosts"],
+    ids=["tee", "pipe", "many-files"],
+)
+async def test_outside_workdir_deny_refuses_an_allowlisted_tee_writing_outside(
+    tmp_path: Path, command: str, managed_shell: bool
+) -> None:
+    """``tee`` writes to its operands, so an allowlisted ``tee`` must not carry
+    them outside the workdir past ``outside_workdir = "deny"``.
+    """
+    resolver, _ = _workdir_resolver(
+        tmp_path,
+        config={**_DENY_OUTSIDE, "managed_shell_tools_enabled": managed_shell},
+        bash={"allowlist": ["echo", "tee"]},
+    )
+
+    outcome = await resolver.resolve("file_system.bash", {"command": command})
+
+    assert outcome.decision == "deny"
+    assert outcome.reason is not None
+    assert "Access denied: /etc/hosts is outside" in outcome.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed_shell", [False, True], ids=["legacy", "managed"])
+async def test_an_allowlisted_tee_writing_outside_asks_by_default(
+    tmp_path: Path, managed_shell: bool
+) -> None:
+    resolver, _ = _workdir_resolver(
+        tmp_path,
+        config={"managed_shell_tools_enabled": managed_shell},
+        bash={"allowlist": ["echo", "tee"]},
+    )
+
+    outcome = await resolver.resolve(
+        "file_system.bash", {"command": "echo x | tee /etc/hosts"}
+    )
+
+    assert outcome.decision == "ask"
+    assert PermissionScope.OUTSIDE_DIRECTORY.value in [
+        permission["scope"] for permission in outcome.required_permissions
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed_shell", [False, True], ids=["legacy", "managed"])
+async def test_outside_workdir_deny_lets_an_allowlisted_tee_to_the_null_device_run(
+    tmp_path: Path, managed_shell: bool
+) -> None:
+    resolver, _ = _workdir_resolver(
+        tmp_path,
+        config={**_DENY_OUTSIDE, "managed_shell_tools_enabled": managed_shell},
+        bash={"allowlist": ["echo", "tee"]},
+    )
+
+    outcome = await resolver.resolve(
+        "file_system.bash", {"command": "echo x | tee /dev/null"}
+    )
+
+    assert outcome.decision == "allow"
 
 
 @pytest.mark.asyncio

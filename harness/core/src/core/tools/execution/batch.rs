@@ -28,8 +28,9 @@ use crate::core::tools::external::ExternalToolCall;
 use crate::core::tools::resolved::EffectiveCall;
 use crate::core::tools::result::{
     approval_failed_result, approval_rejected_result, invalid_tool_call_result,
-    model_tool_result_message,
+    model_failure_error_content, model_tool_result_message,
 };
+use crate::core::wire::content::ContentBlock;
 use crate::core::wire::message::Message;
 use crate::core::wire::tool::{ProtocolError, ToolCall, ToolResult};
 
@@ -201,7 +202,10 @@ fn start_tool_execution(
                 let completed = completed_top_level_result(
                     tools,
                     &call,
-                    LargeOutputSource::Direct { call: pending.call },
+                    LargeOutputSource::Direct {
+                        call: pending.call,
+                        duration_ms: None,
+                    },
                     result,
                 );
                 return Ok((
@@ -325,22 +329,32 @@ fn finalize_top_level_result(
     source: LargeOutputSource,
     completed: CompletedProgramResult,
 ) -> Result<FinalizedTopLevelResult, CoreError> {
-    finalize_tool_result(tools, model_call, source, completed.result)
+    finalize_tool_result(tools, model_call, source, completed.result, false)
 }
 
+/// `error_in_front`: the model reads the result's error in front of its
+/// blocks, as for a failure without content that post-tool-call hooks added
+/// blocks to. Only while large-output handling leaves that error as it is: a
+/// result it replaced with a receipt, inline or in a file, already says why,
+/// and showing the error's output again would undo the limit.
 fn finalize_tool_result(
     tools: ToolContext<'_>,
     model_call: &ToolCall,
     source: LargeOutputSource,
     result: ToolResult,
+    error_in_front: bool,
 ) -> Result<FinalizedTopLevelResult, CoreError> {
     // A file read already returns a bounded page and names the offset to read
     // on from; saving that page to another file would only add a detour.
     let excluded = matches!(
         &source,
-        LargeOutputSource::Direct { call }
+        LargeOutputSource::Direct { call, .. }
             if call.call.is_skill_read() || call.call.is_file_read()
     );
+    let kept_error = match &result {
+        ToolResult::Failure { error, .. } if error_in_front => Some(error.clone()),
+        _ => None,
+    };
     let evaluated = (!excluded)
         .then(|| {
             evaluate_result(
@@ -353,9 +367,10 @@ fn finalize_tool_result(
         .transpose()?
         .flatten();
     let Some(evaluated) = evaluated else {
-        return Ok(completed_top_level_result(
-            tools, model_call, source, result,
-        ));
+        let error = error_kept_in_front(&result, kept_error.as_ref());
+        let mut completed = completed_top_level_result(tools, model_call, source, result);
+        put_error_in_front(&mut completed.state, error);
+        return Ok(completed);
     };
     let observation = Observation::LargeOutputSerialized {
         turn_id: tools.turn_id.to_string(),
@@ -365,7 +380,9 @@ fn finalize_tool_result(
     };
     match evaluated.disposition {
         ResultDisposition::Inline(result) => {
+            let error = error_kept_in_front(&result, kept_error.as_ref());
             let mut completed = completed_top_level_result(tools, model_call, source, result);
+            put_error_in_front(&mut completed.state, error);
             completed.observations.insert(0, observation);
             Ok(completed)
         }
@@ -401,11 +418,12 @@ fn completed_top_level_result(
     result: ToolResult,
 ) -> FinalizedTopLevelResult {
     let mut observations = match source {
-        LargeOutputSource::Direct { call } => vec![accepted_direct_result(
+        LargeOutputSource::Direct { call, duration_ms } => vec![accepted_direct_result(
             tools.turn_id,
             &model_call.id,
             &call,
             result.clone(),
+            duration_ms,
         )],
         LargeOutputSource::RunTypescript => Vec::new(),
     };
@@ -428,6 +446,7 @@ fn accepted_program_result(turn_id: &str, accepted: AcceptedProgramResult) -> Ob
         call_id: accepted.operation_id,
         call: accepted.call,
         result: accepted.result,
+        duration_ms: accepted.duration_ms,
     }
 }
 
@@ -446,6 +465,7 @@ fn accepted_direct_result(
     operation_id: &str,
     call: &ExternalToolCall,
     result: ToolResult,
+    duration_ms: Option<u64>,
 ) -> Observation {
     Observation::ToolResultCommitted {
         turn_id: turn_id.to_string(),
@@ -453,6 +473,7 @@ fn accepted_direct_result(
         call_id: operation_id.to_string(),
         call: call.call.clone(),
         result,
+        duration_ms,
     }
 }
 
@@ -601,8 +622,10 @@ pub(crate) fn finish_tool_batch_action(
                     &execution.call,
                     LargeOutputSource::Direct {
                         call: pending.call.clone(),
+                        duration_ms: pending.run_duration_ms(determinism.time_unix_ms),
                     },
                     result,
+                    false,
                 )?;
                 execution.state = finalized.state;
                 effects.extend(finalized.actions);
@@ -664,6 +687,9 @@ pub(crate) fn finish_tool_batch_filesystem_write(
     };
     let effective_result = match result {
         Ok(FilesystemResult::Write { model_path }) => pending.complete(&model_path),
+        // shortcut: a failed write shows the hook's result inline without the call's error in
+        // front of its blocks, since `AwaitingLargeOutputWrite` does not carry that decision;
+        // carrying it needs a checkpoint field.
         Err(error) => pending.fail(&error),
     };
     let completed = completed_top_level_result(tools, &execution.call, source, effective_result);
@@ -786,7 +812,10 @@ pub(crate) fn finish_tool_batch_approval(
     let completed = completed_top_level_result(
         tools,
         &execution.call,
-        LargeOutputSource::Direct { call },
+        LargeOutputSource::Direct {
+            call,
+            duration_ms: None,
+        },
         result,
     );
     execution.state = completed.state;
@@ -796,6 +825,37 @@ pub(crate) fn finish_tool_batch_approval(
         observations: completed.observations,
         program_calls: Vec::new(),
     })
+}
+
+/// The error the model reads in front of `result`'s blocks: `result`'s own,
+/// while it is still `kept`, the error the post-tool-call hooks kept.
+fn error_kept_in_front(
+    result: &ToolResult,
+    kept: Option<&ProtocolError>,
+) -> Option<Vec<ContentBlock>> {
+    match (result, kept) {
+        (ToolResult::Failure { error, .. }, Some(kept)) if error == kept => {
+            Some(model_failure_error_content(result))
+        }
+        _ => None,
+    }
+}
+
+/// Puts a failure's error in front of the blocks the model reads for a call
+/// whose result a post-tool-call hook returned. Only the model's message
+/// changes: the committed result stays as the hook returned it, so its output
+/// is stored and measured once. A result written to a file is left as it is:
+/// the model reads its receipt, and the file holds the whole failure.
+fn put_error_in_front(state: &mut ToolExecutionState, error: Option<Vec<ContentBlock>>) {
+    if let (
+        Some(error),
+        ToolExecutionState::Completed {
+            message: Message::Tool { content, .. },
+        },
+    ) = (error, state)
+    {
+        content.splice(0..0, error);
+    }
 }
 
 fn completed_external_tool_state(call: &ToolCall, result: &ToolResult) -> ToolExecutionState {
@@ -865,6 +925,8 @@ pub(crate) fn finish_tool_batch_hook(
             let ToolExecutionState::Direct(pending) = &mut execution.state else {
                 unreachable!();
             };
+            let duration_ms = pending.run_duration_ms(determinism.time_unix_ms);
+            let mut error_in_front = false;
             let finished = match (side, result) {
                 (
                     HookSide::Pre,
@@ -893,6 +955,7 @@ pub(crate) fn finish_tool_batch_hook(
                                     &execution.call,
                                     LargeOutputSource::Direct {
                                         call: effective_call,
+                                        duration_ms: None,
                                     },
                                     result,
                                 );
@@ -916,6 +979,7 @@ pub(crate) fn finish_tool_batch_hook(
                 }
                 (HookSide::Post, HookResult::PostToolCall { tool_result }) => {
                     observations.extend(pending.post_hook_warning(&tool_result, tools.turn_id));
+                    error_in_front = pending.post_hook_keeps_error_in_front(&tool_result);
                     Some((tool_result, pending.call.clone()))
                 }
                 (HookSide::Pre, _) => {
@@ -933,8 +997,9 @@ pub(crate) fn finish_tool_batch_hook(
                 let finalized = finalize_tool_result(
                     tools,
                     &execution.call,
-                    LargeOutputSource::Direct { call },
+                    LargeOutputSource::Direct { call, duration_ms },
                     result,
+                    error_in_front,
                 )?;
                 execution.state = finalized.state;
                 effects.extend(finalized.actions);
@@ -1007,8 +1072,10 @@ pub(crate) fn fail_tool_batch_hook(
                 &execution.call,
                 LargeOutputSource::Direct {
                     call: pending.call.clone(),
+                    duration_ms: pending.run_duration_ms(determinism.time_unix_ms),
                 },
                 result,
+                false,
             )?;
             execution.state = finalized.state;
             effects.extend(finalized.actions);

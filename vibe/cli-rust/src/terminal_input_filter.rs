@@ -9,7 +9,8 @@ const PARTIAL_REPORT_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 pub struct TerminalInputFilter {
-    pending: Vec<Event>,
+    pending_events: usize,
+    discarding_palette: bool,
     payload: String,
     started: Option<Instant>,
     program_status_reply: bool,
@@ -17,13 +18,18 @@ pub struct TerminalInputFilter {
 
 impl TerminalInputFilter {
     pub fn push(&mut self, event: Event) -> Vec<Event> {
-        if self.pending.is_empty() {
-            if is_osc_start(&event) {
-                self.pending.push(event);
-                self.payload.push(']');
-                self.started = Some(crate::clock::real_now());
-                return Vec::new();
-            }
+        self.push_with_palette(event, |_| {})
+    }
+
+    pub fn push_with_palette(&mut self, event: Event, report: impl FnOnce(&[u8])) -> Vec<Event> {
+        if is_osc_start(&event) {
+            self.clear();
+            self.pending_events = 1;
+            self.payload.push(']');
+            self.started = Some(crate::clock::real_now());
+            return Vec::new();
+        }
+        if self.pending_events == 0 {
             return vec![event];
         }
 
@@ -37,6 +43,13 @@ impl TerminalInputFilter {
         if is_osc_terminator(&event) {
             // OSC 7501 revision 0.3: the reply starts with ?, future fields are ignored.
             self.program_status_reply |= self.payload.starts_with("]7501;?");
+            if !self.discarding_palette
+                && palette_rgb(&self.payload)
+                    .and_then(crate::theme_detection::parse_rgb)
+                    .is_some()
+            {
+                report(&self.payload.as_bytes()[1..]);
+            }
             // Report or not, the buffered bytes are terminal noise, never input.
             self.clear();
             return Vec::new();
@@ -50,21 +63,22 @@ impl TerminalInputFilter {
             self.clear();
             return vec![event];
         };
-        if self.payload.starts_with("]7501;?") && self.pending.len() + 1 >= MAX_REPORT_EVENTS {
-            // Ignore future reply fields without growing the buffer or leaking them as keys.
+        let at_limit = self.pending_events + 1 >= MAX_REPORT_EVENTS;
+        if self.discarding_palette || (at_limit && self.payload.starts_with("]7501;?")) {
             return Vec::new();
         }
         self.payload.push(character);
-        let diverged =
-            self.pending.len() + 1 >= MAX_REPORT_EVENTS || !is_partial_report(&self.payload);
-        self.pending.push(event);
-        if diverged {
-            // The payload diverged from a report: the buffered bytes stay
-            // dropped, but this character may be the user's own.
-            let event = self.pending.pop().expect("pushed above");
+        if at_limit || !is_partial_report(&self.payload) {
+            if palette_rgb(&self.payload).is_some() {
+                // After the full palette header, even malformed text belongs to the terminal.
+                self.discarding_palette = true;
+                return Vec::new();
+            }
+            // Before a report is recognized, the diverging character may be the user's own.
             self.clear();
             return vec![event];
         }
+        self.pending_events += 1;
         Vec::new()
     }
 
@@ -84,7 +98,8 @@ impl TerminalInputFilter {
     }
 
     fn clear(&mut self) {
-        self.pending.clear();
+        self.pending_events = 0;
+        self.discarding_palette = false;
         self.payload.clear();
         self.started = None;
     }
@@ -145,12 +160,21 @@ fn plain_character(event: &Event) -> Option<char> {
     }
 }
 
+fn palette_rgb(payload: &str) -> Option<&[u8]> {
+    let (_, rgb) = payload.strip_prefix("]4;")?.split_once(';')?;
+    rgb.starts_with("rgb:").then_some(rgb.as_bytes())
+}
+
 fn is_partial_report(payload: &str) -> bool {
     let reply = "]7501;?";
     if reply.starts_with(payload) || payload.starts_with(reply) {
         return true;
     }
-    let Some(payload) = payload.strip_prefix(']') else {
+    // OSC 4 has an extra palette index before the same `;rgb:` payload as OSC 11.
+    let Some(payload) = payload
+        .strip_prefix("]4;")
+        .or_else(|| payload.strip_prefix(']'))
+    else {
         return false;
     };
     let digit_count = payload.chars().take_while(char::is_ascii_digit).count();

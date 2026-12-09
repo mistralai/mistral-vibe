@@ -7,7 +7,7 @@ once, an old one is refreshed in the background, a failure backs off for every
 session, and a session only waits, within its cap, for an account never
 fetched on this machine (the fetch in flight, or the retry once the backoff is
 over). Each open session follows the catalog held
-(``followed``) and loads a change at its next turn boundary.
+(``followed``) and loads a change as soon as no turn runs.
 """
 
 from __future__ import annotations

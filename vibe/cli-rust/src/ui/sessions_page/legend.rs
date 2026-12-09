@@ -29,7 +29,7 @@ impl State {
     ];
 
     pub(super) fn of(app: &App, session: &Session, current: bool) -> Self {
-        if app.sessions_page.locked.contains(&session.id) {
+        if app.sessions_page.locked.contains_key(&session.id) {
             return Self::OpenElsewhere;
         }
         if current && (app.approval.open || app.question_app.open) {

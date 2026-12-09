@@ -17,8 +17,9 @@ Slash commands have two execution policies:
 
 A paused queue (after an interrupted or failed turn) waits for the user, so the
 session counts as idle for slash commands. Only commands that replace the
-session or its history, and drop the queue with it (`/clear`, `/compact`,
-`/rewind`, `/resume`), wait until the user resumes or empties the queue.
+session or its history (`/clear`, `/compact`, `/rewind`, `/resume`) wait
+until the user resumes or empties the queue: all but `/compact` drop the queue,
+and `/compact` does too when it hands off to a new session.
 `/retry` starts its injected turn ahead of the held prompts. The local runtime
 admits an injected `turn/start` past a paused queue, refuses any other direct
 start while the queue holds turns, and resumes the queue once the injected turn
@@ -28,6 +29,15 @@ an interrupt, the user's latest stop, pauses the queue again. App-server callers
 that inject turns on their own, such as goal continuations, keep checking for a
 paused queue first. The target runtime must match this before injected starts
 move to the Session API.
+
+`/compact` is the only command that can be queued behind a running turn: the
+client holds it as a queued row and starts it once the session is idle with no
+accepted prompt ahead of it. Prompts typed after it stay unsent client-side
+until that compaction ends. An interrupt, a failed turn or a running goal drops
+it and sends those prompts; the client says why unless the user pressed Esc.
+The command never enters the prompt queue, so it and the prompts held behind it
+exist only in that client: unlike accepted prompts, they are lost if the client
+quits and other clients of the session never see them.
 
 Shell commands also require an idle session. They are rejected while an agent
 turn, another shell command, or accepted queued prompt is active.
@@ -99,8 +109,8 @@ queued-message UI.
   turn, tool, or prompt reads it.
 - Mark a side-channel command `.after_jobs()` when its server write conflicts
   with a compaction, project request, or agent install.
-- Keep lifecycle commands such as `/clear`, `/compact`, `/rewind`, `/resume`,
-  and `/retry` on the idle-only path.
+- Keep lifecycle commands such as `/clear`, `/rewind`, `/resume`, and `/retry`
+  on the idle-only path; only `/compact` may be queued behind a running turn.
 - Keep settings commands that a turn reads on the idle-only path and write
   config directly after the user confirms the picker. Model and thinking picks
   are the exception: send them through `config/model/write`, never

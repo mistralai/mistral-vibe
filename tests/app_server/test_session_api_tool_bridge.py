@@ -78,15 +78,17 @@ async def test_closing_a_session_stops_following_its_tool_calls(
     # Prepare
     async with api_adapter(tmp_path, process_services=process_services) as harness:
         adapter = harness.adapter
-        feed = adapter._tool_feed
-        assert feed is not None and not feed.done()
+        api_path = adapter._api_path
+        assert api_path is not None
+        pump = api_path._pump
+        assert pump is not None and not pump.done()
 
         # Do
         await adapter.shutdown()
 
         # Assert
-        assert feed.done()
-        assert adapter._tool_feed is None
+        assert pump.done()
+        assert api_path._pump is None
 
 
 @pytest.mark.asyncio

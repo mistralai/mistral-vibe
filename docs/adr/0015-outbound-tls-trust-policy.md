@@ -82,6 +82,9 @@ users should turn it back on or issue a compliant CA. Vibe keeps the stricter
 validation deliberately. The Harness Runtime validates less strictly: it never
 sets `VERIFY_X509_STRICT`, and it layers certifi on top of the platform roots
 instead of replacing them.
+The model catalogue lookup (`GET /v1/models/{model}`) goes to the inference
+provider's server, so it takes the Harness Runtime's context, as completions
+do: a server completions reach must not fail the lookup.
 
 ## Agent Guidance
 

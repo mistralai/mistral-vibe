@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import TYPE_CHECKING, Annotated, Literal
+import ntpath
+import posixpath
+from typing import TYPE_CHECKING, Annotated, Final, Literal
 
 from pydantic import (
     ConfigDict,
@@ -9,6 +11,7 @@ from pydantic import (
     JsonValue,
     SerializerFunctionWrapHandler,
     StrictInt,
+    field_validator,
     model_serializer,
 )
 
@@ -33,7 +36,7 @@ type CallbackKind = Literal["approval", "user_input", "connector_auth"]
 type ClientToolCapability = Literal[
     "filesystem/read", "filesystem/write", "terminal", "tools/call"
 ]
-type TransportKind = Literal["in_process", "stdio"]
+type TransportKind = Literal["in_process", "stdio", "local_socket"]
 
 
 class ClientToolMethod(StrEnum):
@@ -119,6 +122,9 @@ class ClientCapabilities(ProtocolModel):
     callback_kinds: list[CallbackKind] = Field(default_factory=list)
     client_tools: list[ClientToolCapability] = Field(default_factory=list)
     session_spawn: bool = False
+    # Answer `session/spawn` for any session of the client's owner, named by
+    # its `parentSessionId`, so a session no client holds can start one.
+    session_spawn_any_parent: bool = False
     # Offer the session tools that reach other sessions, which the server
     # answers itself; the four after it offer one more tool each.
     session_peers: bool = False
@@ -141,6 +147,9 @@ class ClientCapabilities(ProtocolModel):
     # The client renders the MCP Apps of local MCP servers (DSK-2287), so a
     # plugin's are not reported to it, or to its sessions' model, as unsupported.
     mcp_server_apps: bool = False
+    # The client shows the agent's todo list while a turn runs, so the system
+    # prompt asks the agent to plan multi-step work in it.
+    todo_plan: bool = False
     # The server carries on, by itself, the turns this connection's owner
     # (``initialize.account``) left mid-flight in an earlier process.
     resume_left_turns: bool = False
@@ -162,6 +171,38 @@ class ClientAccount(ProtocolModel):
     user_id: str
 
 
+class ConnectionEnvironment(ProtocolModel):
+    """The client's environment and the folder it was started in.
+
+    Each session the connection opens runs with ``vars``: the processes the
+    server starts for it, and the variables it reads on its behalf. ``cwd``
+    only stands in for the server's own folder before a session exists.
+    """
+
+    # Never echoed: a validation error names the field only.
+    vars: dict[str, str] = Field(default_factory=dict, repr=False)
+    cwd: str | None = None
+
+    @field_validator("vars")
+    @classmethod
+    def _reject_bad_names(cls, value: dict[str, str]) -> dict[str, str]:
+        # Windows keeps per-drive folders in hidden variables named ``=C:``; a
+        # process cannot be given them, so they are dropped, not refused.
+        kept = {name: item for name, item in value.items() if not name.startswith("=")}
+        for name, item in kept.items():
+            if not name or "=" in name or "\0" in name or "\0" in item:
+                raise ValueError("Environment variable names and values are invalid")
+        return kept
+
+    @field_validator("cwd")
+    @classmethod
+    def _require_absolute_cwd(cls, value: str | None) -> str | None:
+        # A relative one would resolve against the server's own folder.
+        if value is not None and not (posixpath.isabs(value) or ntpath.isabs(value)):
+            raise ValueError("Environment cwd must be an absolute path")
+        return value
+
+
 class InitializeParams(ProtocolModel):
     client_info: ClientInfo
     capabilities: ClientCapabilities = Field(default_factory=ClientCapabilities)
@@ -171,6 +212,13 @@ class InitializeParams(ProtocolModel):
     # Which client instance this is (Desktop: its profile folder), among those
     # sharing this Vibe home (see `vibe.app_server._client_instance`).
     client_instance: str | None = Field(default=None, min_length=1, max_length=4096)
+    # The client's environment, for the sessions it opens. Without it they run
+    # with the server's own environment, as in a private server.
+    environment: ConnectionEnvironment | None = None
+    # Reserved (ADR 0023): a client reconnecting to the shared server may later
+    # present its previous connection's token to reclaim its sessions without
+    # a take-over. Clients do not send it yet, and the server ignores it.
+    hold_token: str | None = Field(default=None, max_length=4096)
 
 
 class ServerInfo(ProtocolModel):
@@ -227,8 +275,18 @@ class ClientToolTerminalOutputResponse(ProtocolModel):
 type CliAuthMechanism = AuthMechanism
 
 
+APP_SERVER_PROTOCOL_VERSION: Final[int] = 1
+
+
 class InitializeResponse(ProtocolModel):
     server_info: ServerInfo
+    # Wire protocol version exposed by the server (response-only so older
+    # servers with extra="forbid" on InitializeParams never reject newer
+    # clients). Absent (`None`) when parsing replies from older pre-versioned
+    # servers whose `events/read` is an empty stub.
+    protocol_version: int | None = Field(
+        default=None, ge=1, strict=True, exclude_if=lambda value: value is None
+    )
     process_id: int | None = None
     # Whether this connection uses the client's platform credentials. A client
     # sends `platformCredentials/invalidated` only when this is true, or once

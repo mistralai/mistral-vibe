@@ -1934,6 +1934,20 @@ def test_rename_tool_filters_apply_after_capability_gating() -> None:
     )
 
 
+def test_rename_session_description_tells_the_model_to_rename_only_when_asked() -> None:
+    tool = next(
+        tool
+        for group in vibe_tool_groups(
+            {"bash"}, session_peers=True, session_peer_rename=True
+        )
+        for tool in group.tools
+        if tool.name == RENAME_SESSION_TOOL_NAME
+    )
+
+    assert "only when" in tool.description.lower()
+    assert "automatically" in tool.description.lower()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "reference", [_PARENT_ID, "c07d9946", "Find articles", " find ARTICLES "]
@@ -2235,7 +2249,7 @@ async def test_runtime_derivation_gates_peer_rename_on_client_capabilities(
         derived = context.derive(UnifiedSessionSettings())
         names = {
             tool.name
-            for group in derived.core_config.capabilities.tool_groups
+            for group in derived.app_server_tool_groups
             for tool in group.tools
         }
         assert (RENAME_SESSION_TOOL_NAME in names) is (hosts_peers and can_rename)

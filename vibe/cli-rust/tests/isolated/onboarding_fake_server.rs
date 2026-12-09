@@ -69,11 +69,10 @@ async fn submit(client: &std::sync::Arc<vibe_rs::server::Client>) -> Option<Clos
     .await
 }
 
-/// The continue-anyway warnings of one completed submit, joined like the
-/// interactive rounds print them.
-async fn submitted_warnings(close: Option<Close>) -> Vec<String> {
+/// The completion summary of one completed submit.
+fn submitted_completion(close: Option<Close>) -> vibe_rs::setup::exit::SetupCompletion {
     match close {
-        Some(Close::Completed { warnings }) => warnings,
+        Some(Close::Completed(completion)) => completion,
         other => panic!("expected Completed, got {other:?}"),
     }
 }
@@ -133,7 +132,7 @@ async fn the_verdicts_provider_seeds_the_wizard_not_the_servers_default() {
 async fn a_completed_store_sends_the_key_then_submits_choices() {
     let (client, _child) = spawn(&test_name!("fake_server_setup_completed")).await;
     let close = submit(&client).await;
-    assert!(matches!(close, Some(Close::Completed { .. })));
+    assert!(matches!(close, Some(Close::Completed(..))));
 
     // The server derived the env var itself; the client sent only the
     // provider name, the secret, and the custom-domain flag.
@@ -170,7 +169,7 @@ async fn a_completed_store_with_a_theme_submits_it() {
         vibe_rs::setup::wizard::Action::SubmitApiKey("sk-mock-key".into()),
     )
     .await;
-    assert!(matches!(close, Some(Close::Completed { .. })));
+    assert!(matches!(close, Some(Close::Completed(..))));
     let submits = params_of(&client, "setup/submit-choices").await;
     assert_eq!(submits.len(), 1);
     assert_eq!(submits[0]["provider"]["apiBase"], "https://api.example/v1");
@@ -192,41 +191,59 @@ async fn env_var_error_fails_the_run_with_exit_one_print() {
         "got {close:?}"
     );
     assert!(params_of(&client, "setup/submit-choices").await.is_empty());
-    assert_eq!(
-        vibe_rs::setup::wizard::actions::onboarding_finished(close.unwrap()),
-        SetupVerdict::Exit(std::process::ExitCode::from(1)),
-        "the env-var error exits 1"
+    assert!(
+        matches!(
+            vibe_rs::setup::wizard::actions::onboarding_finished(close.unwrap()),
+            SetupVerdict::Exit { code, message: Some(ref msg) }
+                if code == std::process::ExitCode::from(1)
+                && msg.contains("invalid environment variable name")
+        ),
+        "the env-var error exits 1 with a clear message"
     );
 }
 
 #[tokio::test]
 async fn save_error_warns_and_still_submits_the_choices() {
     let (client, _child) = spawn(&test_name!("fake_server_setup_save_error")).await;
-    let close = submit(&client).await;
-    // The warning rides the close; the flow continued.
-    let warnings = submitted_warnings(close).await;
+    let mut wizard = OnboardingState::default();
+    wizard.context.shell_key_override = Some("MISTRAL_API_KEY".into());
+    let mut sign_in = None;
+    let close = handle_onboarding_action(
+        &mut wizard,
+        &mut sign_in,
+        &client,
+        vibe_rs::setup::wizard::Action::SubmitApiKey("sk-mock-key".into()),
+    )
+    .await;
+    // The warning rides the close; the flow continued, and nothing was persisted.
+    let completion = submitted_completion(close);
+    assert!(completion.saved.is_none(), "save_error persisted nothing");
     assert_eq!(
         params_of(&client, "setup/submit-choices").await.len(),
         1,
         "save_error continues into submit-choices"
     );
-    let message = vibe_rs::setup::exit::setup_exit_message(&warnings);
+    let message = vibe_rs::setup::exit::setup_exit_message(&completion);
     assert!(message.contains("Warning: Could not save API key"));
     assert!(message.contains("no space left"));
     assert!(!message.contains("Setup complete"));
+    assert!(
+        !message.contains("overrides your saved API key"),
+        "must not claim a saved key was overridden when save failed: {message}"
+    );
 }
 
 #[tokio::test]
 async fn provider_config_error_warns_and_continues() {
     let (client, _child) = spawn(&test_name!("fake_server_setup_provider_config_error")).await;
     let close = submit(&client).await;
-    let warnings = submitted_warnings(close).await;
+    let completion = submitted_completion(close);
     assert_eq!(
-        warnings.len(),
+        completion.warnings.len(),
         1,
         "the failures list surfaces as the warning"
     );
-    let message = vibe_rs::setup::exit::setup_exit_message(&warnings);
+    let message = vibe_rs::setup::exit::setup_exit_message(&completion);
     assert!(message.contains("Warning: Could not save provider config"));
     assert!(message.contains("provider"));
     assert!(!message.contains("Setup complete"));
@@ -234,8 +251,46 @@ async fn provider_config_error_warns_and_continues() {
 
 #[tokio::test]
 async fn a_clean_completion_prints_setup_complete() {
-    let message = vibe_rs::setup::exit::setup_exit_message(&[]);
-    assert!(message.contains("Setup complete"));
+    use vibe_rs::setup::exit::{setup_exit_message, SavedCredential, SetupCompletion};
+
+    let default_msg = setup_exit_message(&SetupCompletion::default());
+    assert!(default_msg.contains("Setup complete"));
+
+    let oidc_msg = setup_exit_message(&SetupCompletion {
+        warnings: vec![],
+        saved: Some(SavedCredential::OidcSignIn),
+        shell_key_override: None,
+    });
+    assert!(oidc_msg.contains("Setup complete"));
+    assert!(oidc_msg.contains("Mistral sign-in saved."));
+    assert!(!oidc_msg.contains("overrides"));
+
+    let oidc_override_msg = setup_exit_message(&SetupCompletion {
+        warnings: vec![],
+        saved: Some(SavedCredential::OidcSignIn),
+        shell_key_override: Some("MISTRAL_API_KEY".into()),
+    });
+    assert!(oidc_override_msg.contains("Mistral sign-in saved."));
+    assert!(oidc_override_msg.contains(
+        "MISTRAL_API_KEY is set in your shell environment and overrides your saved sign-in."
+    ));
+    assert!(oidc_override_msg.contains("Unset MISTRAL_API_KEY ("));
+    assert!(!oidc_override_msg.contains("Unset or update"));
+
+    let api_key_override_msg = setup_exit_message(&SetupCompletion {
+        warnings: vec![],
+        saved: Some(SavedCredential::ApiKey {
+            provider: "mistral".into(),
+            env_var: "MISTRAL_API_KEY".into(),
+        }),
+        shell_key_override: Some("MISTRAL_API_KEY".into()),
+    });
+    assert!(api_key_override_msg.contains("Saved Mistral API key (MISTRAL_API_KEY)."));
+    assert!(api_key_override_msg.contains(
+        "MISTRAL_API_KEY is set in your shell environment and overrides your saved API key."
+    ));
+    assert!(api_key_override_msg.contains("Unset MISTRAL_API_KEY ("));
+    assert!(!api_key_override_msg.contains("Unset or update"));
 }
 
 #[tokio::test]
@@ -251,10 +306,14 @@ async fn cancel_closes_the_wizard_without_touching_the_server() {
     )
     .await;
     assert!(matches!(close, Some(Close::Cancelled)));
-    assert_eq!(
-        vibe_rs::setup::wizard::actions::onboarding_finished(close.unwrap()),
-        SetupVerdict::Exit(std::process::ExitCode::SUCCESS),
-        "cancel exits 0"
+    assert!(
+        matches!(
+            vibe_rs::setup::wizard::actions::onboarding_finished(close.unwrap()),
+            SetupVerdict::Exit { code, message: Some(ref msg) }
+                if code == std::process::ExitCode::SUCCESS
+                && msg.contains(vibe_rs::setup::exit::SETUP_CANCELLED)
+        ),
+        "cancel exits 0 with the cancelled message"
     );
     // A cancelled wizard persists nothing: no setup call ever ran.
     assert!(requests(&client).await.is_empty());

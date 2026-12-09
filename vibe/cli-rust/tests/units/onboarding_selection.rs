@@ -238,9 +238,9 @@ fn pointer_shape_is_text_over_onboarding_copy_and_default_over_chrome() {
     draw_screen(&mut app, &mut wizard);
     // Margin cell (0, 0) is chrome; the welcome text center (60, 18) is selectable.
     app.view.mouse_position = Some((0, 0));
-    assert_eq!(shape(&app), Shape::Default);
+    assert_eq!(shape(&mut app), Shape::Default);
     app.view.mouse_position = Some((60, 18));
-    assert_eq!(shape(&app), Shape::Text);
+    assert_eq!(shape(&mut app), Shape::Text);
 }
 
 #[test]

@@ -17,6 +17,11 @@ fn helper_tmux_copy() {
 
 /// Runs a copy inside a fake tmux whose subcommands answer with `answers`; returns stdout and the tmux call log.
 fn copy_in_tmux(answers: &[(&str, String)]) -> (String, String) {
+    copy_with_term_program(answers, "tmux")
+}
+
+/// `copy_in_tmux` with `TMUX` set and `TERM_PROGRAM` naming `term_program`.
+fn copy_with_term_program(answers: &[(&str, String)], term_program: &str) -> (String, String) {
     let bin = tempfile::tempdir().expect("fake tmux dir");
     let log = bin.path().join("log");
     let cases: String = answers
@@ -33,6 +38,7 @@ fn copy_in_tmux(answers: &[(&str, String)]) -> (String, String) {
         .env("SSH_TTY", "test-ssh-session")
         .env("TMUX", "/tmp/tmux-test/default,1,0")
         .env("TMUX_PANE", "%3")
+        .env("TERM_PROGRAM", term_program)
         .output()
         .expect("run clipboard helper");
     assert!(output.status.success(), "{output:?}");
@@ -103,4 +109,12 @@ fn copy_falls_back_to_osc52_passthrough_when_tmux_cannot_forward() {
     }
     let (output, _) = copy_in_tmux(&failing_load);
     assert!(output.contains(PASSTHROUGH), "{output:?}");
+}
+
+#[test]
+fn a_terminal_started_from_a_tmux_pane_copies_with_plain_osc52() {
+    let (output, calls) = copy_with_term_program(&forwarding_tmux("true"), "vscode");
+    assert!(output.contains("\x1b]52;c;aGVsbG8=\x07"), "{output:?}");
+    assert!(!output.contains("\x1bPtmux;"), "{output:?}");
+    assert!(calls.is_empty(), "{calls}");
 }

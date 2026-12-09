@@ -25,7 +25,7 @@ async def test_oidc_dev_clear_allowed_with_flag_off_and_explicit_shell_api_key(
     ``api_key``.
     """
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.setenv("MISTRAL_API_KEY", "editor-key")
     assert effective_cli_auth_mechanism() is AuthMechanism.API_KEY
 
@@ -65,7 +65,7 @@ async def test_oidc_dev_clear_allowed_for_legacy_unpersisted_oidc_with_flag_off_
     from vibe.setup.auth._oidc_config import OidcConfig
     from vibe.setup.auth._oidc_credentials import OidcTokens, clear_oidc_token_cache
 
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
     monkeypatch.setenv("MISTRAL_API_KEY", "editor-key")
 

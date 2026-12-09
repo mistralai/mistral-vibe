@@ -53,10 +53,9 @@ fn post_tool_hook_content_only_rewrite_is_kept_and_warns() {
             running(turn_id)
                 .dispatch(llm_call(1))
                 .observe(inconsistent_result_warning(turn_id, call_id, &["redact"]))
-                .observe(tool_result_committed(
-                    turn_id,
-                    &lookup,
-                    hooked_result.clone(),
+                .observe(with_duration(
+                    tool_result_committed(turn_id, &lookup, hooked_result.clone()),
+                    1,
                 ))
                 .observe(tool_execution_finished(turn_id, call_id, hooked_result)),
         )
@@ -129,10 +128,9 @@ fn post_tool_hook_note_after_the_json_text_gets_no_warning() {
             ),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe(tool_result_committed(
-                    turn_id,
-                    &lookup,
-                    noted_result.clone(),
+                .observe(with_duration(
+                    tool_result_committed(turn_id, &lookup, noted_result.clone()),
+                    1,
                 ))
                 .observe(tool_execution_finished(turn_id, call_id, noted_result)),
         )
@@ -197,10 +195,9 @@ fn post_tool_hook_structured_only_rewrite_warns_and_names_every_binding() {
                     call_id,
                     &["mask", "audit"],
                 ))
-                .observe(tool_result_committed(
-                    turn_id,
-                    &lookup,
-                    hooked_result.clone(),
+                .observe(with_duration(
+                    tool_result_committed(turn_id, &lookup, hooked_result.clone()),
+                    1,
                 ))
                 .observe(tool_execution_finished(turn_id, call_id, hooked_result)),
         )
@@ -274,10 +271,9 @@ fn post_tool_hook_results_reach_the_program_as_returned() {
                     first_lookup["call_id"].as_str().expect("call id"),
                     &["redact"],
                 ))
-                .observe(tool_result_committed(
-                    turn_id,
-                    &first_lookup,
-                    first_hooked.clone(),
+                .observe(with_duration(
+                    tool_result_committed(turn_id, &first_lookup, first_hooked.clone()),
+                    1,
                 )),
         )
         .only_action();
@@ -306,10 +302,9 @@ fn post_tool_hook_results_reach_the_program_as_returned() {
             ),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe(tool_result_committed(
-                    turn_id,
-                    &second_lookup,
-                    second_hooked.clone(),
+                .observe(with_duration(
+                    tool_result_committed(turn_id, &second_lookup, second_hooked.clone()),
+                    1,
                 ))
                 .observe_tool_execution_finished(
                     call_id,
@@ -391,13 +386,307 @@ fn post_tool_hook_can_append_a_note_to_a_structured_only_result() {
             ),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe(tool_result_committed(turn_id, &read, noted_result.clone()))
+                .observe(with_duration(
+                    tool_result_committed(turn_id, &read, noted_result.clone()),
+                    1,
+                ))
                 .observe(tool_execution_finished(turn_id, call_id, noted_result)),
         )
         .only_action();
 
     // Assert
     runtime.finish_turn_with_text(turn_id, &final_completion, "read it");
+}
+
+/// *Prepare*: A post-tool hook is bound, and a direct call fails without content, its output only
+/// in structured content, as a failed command does. Large output is not measured, or measured and
+/// kept inline. The Runtime restarts while the hook runs.
+/// *Do*: The hook returns, in turn: the failure with a note added; with its output redacted and a
+/// note; unchanged; with another error and a note; a success with a note.
+/// *Assert*: Core commits each result as returned. The model reads the error, built from the
+/// hook's output, in front of the note while the hook kept the error, and the hook's result alone
+/// once it replaced the error.
+#[test]
+fn post_tool_hook_blocks_on_a_failure_without_content_come_after_its_error() {
+    for measured in [false, true] {
+        failure_without_content_scenario(measured);
+    }
+}
+
+fn failure_without_content_scenario(measured: bool) {
+    let output = json!({"stdout": "deploying billing", "stderr": "", "returncode": 1});
+    let error = json!({
+        "code": "command_failed",
+        "message": "Command failed. Return code: 1",
+        "retryable": false,
+        "details": null,
+    });
+    let note = json!({"type": "text", "text": "note: audited"});
+    let error_text = |output: &str| {
+        format!(
+            r#"{{"result":{{"type":"error","error":{{"name":"command_failed","message":"Command failed. Return code: 1","details":null}},"output":{output}}}}}"#
+        )
+    };
+    let failure = |content: Value, output: &Value, error: &Value| {
+        json!({
+            "type": "failure",
+            "content": content,
+            "structured_content": output,
+            "error": error,
+        })
+    };
+    let redacted = json!({"stdout": "[redacted]", "stderr": "", "returncode": 1});
+    let other_error = json!({
+        "code": "tool_returned_error",
+        "message": "note: audited",
+        "retryable": false,
+        "details": null,
+    });
+    let cases = [
+        (
+            "a note added",
+            failure(json!([note]), &output, &error),
+            vec![
+                error_text(r#"{"stdout":"deploying billing","stderr":"","returncode":1}"#),
+                "note: audited".to_string(),
+            ],
+        ),
+        (
+            "output redacted and a note added",
+            failure(json!([note]), &redacted, &error),
+            vec![
+                error_text(r#"{"stdout":"[redacted]","stderr":"","returncode":1}"#),
+                "note: audited".to_string(),
+            ],
+        ),
+        (
+            "unchanged",
+            failure(json!([]), &output, &error),
+            vec![error_text(
+                r#"{"stdout":"deploying billing","stderr":"","returncode":1}"#,
+            )],
+        ),
+        (
+            "another error",
+            failure(json!([note]), &output, &other_error),
+            vec!["note: audited".to_string()],
+        ),
+        (
+            "a success",
+            json!({"type": "success", "content": [note], "structured_content": output}),
+            vec!["note: audited".to_string()],
+        ),
+    ];
+    for (case, hooked_result, model_reads) in cases {
+        // Prepare
+        let turn_id = "turn-failed-note";
+        let call_id = "lookup";
+        let mut config = customer_config(&["note"]);
+        if measured {
+            config.settings.tools.large_output = crate::core::LargeOutputPolicy::Filesystem {
+                max_output_tokens: 10_000,
+                model_visible_output_tokens: 1_000,
+            };
+        }
+        let mut runtime = SynchronousRuntime::new(config);
+        let completion = runtime.start_turn(turn_id, "look up the customer");
+        let calls = vec![tool_call(call_id, "get_customer", json!({"id": 7}))];
+        let lookup = runtime
+            .apply(
+                tool_call_completion(action_id(&completion), calls.clone()),
+                running(turn_id)
+                    .dispatch(customer_action(json!({"id": 7})))
+                    .observe(assistant_tool_calls_committed(turn_id, &completion, &calls))
+                    .observe(tool_execution_started(turn_id, call_id)),
+            )
+            .only_action();
+        let raw_result = failure(json!([]), &output, &error);
+        let post_hook = runtime
+            .apply(
+                json!({
+                    "type": "tool_failed",
+                    "action_id": lookup["action_id"],
+                    "call_id": lookup["call_id"],
+                    "result": raw_result,
+                }),
+                running(turn_id).dispatch(hook_call(
+                    "post_tool_call",
+                    &["note"],
+                    json!({
+                        "tool_call": {"call_id": call_id, "call": lookup["call"]},
+                        "tool_result": raw_result,
+                    }),
+                )),
+            )
+            .only_action();
+
+        // Do
+        runtime.restart_from_checkpoint();
+        let hook_done = hook_completed(
+            &post_hook,
+            "post_tool_call",
+            json!({"tool_result": hooked_result}),
+        );
+        let mut expected = running(turn_id).dispatch(llm_call(1));
+        if measured {
+            let measurement = runtime.preview_observations(hook_done.clone())[0].clone();
+            assert_eq!(measurement["type"], "large_output_serialized");
+            expected = expected.observe(measurement);
+        }
+        let final_completion = runtime
+            .apply(
+                hook_done,
+                expected
+                    .observe(with_duration(
+                        tool_result_committed(turn_id, &lookup, hooked_result.clone()),
+                        1,
+                    ))
+                    .observe(tool_execution_finished(
+                        turn_id,
+                        call_id,
+                        hooked_result.clone(),
+                    )),
+            )
+            .only_action();
+
+        // Assert
+        let outcome = hooked_result["type"].as_str().expect("result has a type");
+        let content: Vec<Value> = model_reads
+            .iter()
+            .map(|text| json!({"type": "text", "text": text}))
+            .collect();
+        runtime.assert_last_model_message_update(
+            &final_completion,
+            "replace",
+            &[
+                model_system(),
+                model_user_text("look up the customer"),
+                model_assistant_tool_calls(&calls),
+                json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "name": "get_customer",
+                    "outcome": outcome,
+                    "content": content,
+                }),
+            ],
+        );
+        runtime.finish_turn_with_text(turn_id, &final_completion, case);
+    }
+}
+
+///
+/// *Prepare*: Large-output handling is disabled, and a call fails without
+/// content with an output above the hard inline limit.
+/// *Do*: A post-tool-call hook adds a note to that failure.
+/// *Assert*: The model reads only Core's bounded receipt: the error is not put
+/// in front of it, since its output is what the receipt replaced.
+///
+#[test]
+fn post_tool_hook_note_on_a_failure_above_the_hard_limit_reads_only_the_receipt() {
+    // Prepare
+    let turn_id = "turn-failed-huge-note";
+    let call_id = "lookup";
+    let mut config = customer_config(&["note"]);
+    config.settings.tools.large_output = crate::core::LargeOutputPolicy::Disabled;
+    let mut runtime = SynchronousRuntime::new(config);
+    let completion = runtime.start_turn(turn_id, "look up the customer");
+    let calls = vec![tool_call(call_id, "get_customer", json!({"id": 7}))];
+    let lookup = runtime
+        .apply(
+            tool_call_completion(action_id(&completion), calls.clone()),
+            running(turn_id)
+                .dispatch(customer_action(json!({"id": 7})))
+                .observe(assistant_tool_calls_committed(turn_id, &completion, &calls))
+                .observe(tool_execution_started(turn_id, call_id)),
+        )
+        .only_action();
+    let output = json!({"stdout": "x".repeat(150_000), "stderr": "", "returncode": 1});
+    let error = json!({
+        "code": "command_failed",
+        "message": "Command failed. Return code: 1",
+        "retryable": false,
+        "details": null,
+    });
+    let raw_result = json!({
+        "type": "failure",
+        "content": [],
+        "structured_content": output,
+        "error": error,
+    });
+    let post_hook = runtime
+        .apply(
+            json!({
+                "type": "tool_failed",
+                "action_id": lookup["action_id"],
+                "call_id": lookup["call_id"],
+                "result": raw_result,
+            }),
+            running(turn_id).dispatch(hook_call(
+                "post_tool_call",
+                &["note"],
+                json!({
+                    "tool_call": {"call_id": call_id, "call": lookup["call"]},
+                    "tool_result": raw_result,
+                }),
+            )),
+        )
+        .only_action();
+    let mut hooked_result = raw_result.clone();
+    hooked_result["content"] = json!([{"type": "text", "text": "note: audited"}]);
+    let hook_done = hook_completed(
+        &post_hook,
+        "post_tool_call",
+        json!({"tool_result": hooked_result}),
+    );
+    let observations = runtime.preview_observations(hook_done.clone());
+    let receipt = observations[1]["result"].clone();
+
+    // Do
+    let final_completion = runtime
+        .apply(
+            hook_done,
+            running(turn_id)
+                .dispatch(llm_call(1))
+                .observe(observations[0].clone())
+                .observe(with_duration(
+                    tool_result_committed(turn_id, &lookup, receipt.clone()),
+                    1,
+                ))
+                .observe(tool_execution_finished(turn_id, call_id, receipt.clone())),
+        )
+        .only_action();
+
+    // Assert
+    let receipt_text = receipt["content"][0]["text"]
+        .as_str()
+        .expect("the receipt is text");
+    assert!(
+        receipt_text.starts_with("<system>The get_customer tool output is unreasonably large"),
+        "{receipt_text:.200}"
+    );
+    runtime.assert_last_model_message_update(
+        &final_completion,
+        "append",
+        &[
+            model_assistant_tool_calls(&calls),
+            json!({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "name": "get_customer",
+                "outcome": "failure",
+                "content": [{"type": "text", "text": receipt_text}],
+            }),
+        ],
+    );
+    let (messages, _) = runtime.last_model_request();
+    assert_eq!(
+        messages.last().expect("the tool message")["content"]
+            .as_array()
+            .expect("tool content")
+            .len(),
+        1
+    );
 }
 
 /// A config with the `crm.get_customer` tool, callable directly and from

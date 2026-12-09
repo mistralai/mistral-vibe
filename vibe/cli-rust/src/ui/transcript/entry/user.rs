@@ -24,33 +24,69 @@ const LAST_ATTACHED_IMAGE: &str = "  └ attached image: ";
 /// The alias the harness gives a resumed image, which forgets its placeholder.
 const GENERIC_IMAGE_ALIAS: &str = "image";
 
-/// The queue header: a gap, the orange marker, the bold-italic label and the queue's keys, then a user message's separator.
-pub(super) fn push_queue_header(lines: &mut LinkedLines, width: u16, paused: bool, hints: &[Hint]) {
-    let emphasis = Modifier::BOLD | Modifier::ITALIC;
+/// The queue header: a gap, the header row, then a user message's separator.
+pub(super) fn push_queue_header(lines: &mut LinkedLines, width: u16, queue: super::QueueView<'_>) {
     lines.push_gap();
+    lines.push(queue_header_line(
+        width,
+        QUEUE_HEADER_LABEL,
+        queue.note,
+        queue.paused,
+        queue.hints,
+    ));
+    push_separator(lines, width);
+}
+
+/// One queue header row: the orange marker, the bold-italic label, the note, then the widest key list that fits `width`.
+pub(in crate::ui::transcript) fn queue_header_line(
+    width: u16,
+    label: &'static str,
+    note: Option<&str>,
+    paused: bool,
+    hints: &[Hint],
+) -> Line<'static> {
+    let emphasis = Modifier::BOLD | Modifier::ITALIC;
+    let width = usize::from(width);
     let mut spans = vec![
         Span::styled(
             QUEUE_HEADER_MARKER,
             theme::text(theme::ORANGE).add_modifier(emphasis),
         ),
         Span::styled(
-            QUEUE_HEADER_LABEL,
+            label,
             theme::text(theme::foreground()).add_modifier(emphasis),
         ),
     ];
-    let paused_keys: &[Hint] = if paused { QUEUE_PAUSED_HINTS } else { &[] };
+    let dash = || Span::styled(" — ", hint_line::action_style());
     let label_width: usize = spans.iter().map(Span::width).sum();
+    let note_width = note.map_or(0, |note| dash().width() + Span::raw(note).width());
+    let paused_keys: &[Hint] = if paused { QUEUE_PAUSED_HINTS } else { &[] };
     // The widest key list that fits the one measured row: the paused queue's Enter and ↑ drop last.
     let fitting = (0..=hints.len()).rev().find_map(|kept| {
         let keys: Vec<Hint> = paused_keys.iter().chain(&hints[..kept]).copied().collect();
-        let mut tail = vec![Span::styled(" — ", hint_line::action_style())];
+        let separator = if note.is_some() { " · " } else { " — " };
+        let mut tail = vec![Span::styled(separator, hint_line::action_style())];
         tail.extend(hint_line::inline_spans(&keys));
         let tail_width: usize = tail.iter().map(Span::width).sum();
-        (!keys.is_empty() && label_width + tail_width <= usize::from(width)).then_some(tail)
+        (!keys.is_empty() && label_width + note_width + tail_width <= width).then_some(tail)
     });
+    if let Some(note) = note {
+        // The note stays on the row, shortened when even no key fits beside it.
+        let room = width.saturating_sub(label_width + dash().width());
+        if room > 0 {
+            spans.push(dash());
+            let shown = crate::utils::text::ellipsize(note, room);
+            // The note opens with the command typed, painted as text so it stands out from the muted rest.
+            let (command, rest) = shown.split_at(shown.find(' ').unwrap_or(shown.len()));
+            spans.push(Span::styled(
+                command.to_owned(),
+                theme::text(theme::foreground()),
+            ));
+            spans.push(Span::styled(rest.to_owned(), hint_line::action_style()));
+        }
+    }
     spans.extend(fitting.unwrap_or_default());
-    lines.push(Line::from(spans));
-    push_separator(lines, width);
+    Line::from(spans)
 }
 
 pub(super) fn push_separator(lines: &mut LinkedLines, width: u16) {
@@ -73,14 +109,20 @@ pub(super) struct UserView<'a> {
     pub fired_loop: Option<&'a FiredLoop>,
     /// Whether a loop prompt shows its instructions under its title.
     pub expanded: bool,
-    /// The transcript entry id, naming its inline images for a click to open.
+    /// The pastes shown in full, bit `i` for the `i`th.
+    pub pastes: u64,
+    /// The transcript entry id, naming its inline images and pastes for a click to open or toggle.
     pub entry_id: &'a str,
     /// The pre-agent hook lines hanging under the prompt.
     pub hook_lines: &'a [&'a NoticeDetail],
 }
 
 impl<'a> UserView<'a> {
-    pub(super) fn of(entry: &'a TranscriptEntry<'a>, selected: bool, expanded: bool) -> Self {
+    pub(super) fn of(
+        entry: &'a TranscriptEntry<'a>,
+        selected: bool,
+        (expanded, pastes): (bool, u64),
+    ) -> Self {
         Self {
             pending: entry.pending,
             selected,
@@ -89,6 +131,7 @@ impl<'a> UserView<'a> {
             steer: entry.steer,
             fired_loop: entry.fired_loop,
             expanded,
+            pastes,
             entry_id: entry.id,
             hook_lines: &entry.hook_lines,
         }
@@ -129,6 +172,7 @@ pub(super) fn push_user(
         steer,
         fired_loop,
         expanded,
+        pastes,
         entry_id,
         hook_lines,
     } = view;
@@ -158,7 +202,16 @@ pub(super) fn push_user(
         false => user_text::PROMPT_MARKER,
     };
     let styles = (prompt, content);
-    let collapsed = user_text::push(lines, message, width, (marker, styles), padded, usize::MAX);
+    let paste = Some((entry_id, pastes)).filter(|(id, _)| !id.is_empty());
+    let collapsed = user_text::push(
+        lines,
+        message,
+        width,
+        (marker, styles),
+        padded,
+        usize::MAX,
+        paste,
+    );
     let images: Vec<&ImageAttachment> = message
         .content
         .iter()

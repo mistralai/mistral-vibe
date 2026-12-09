@@ -21,16 +21,25 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let Some(edit) = app.config_screen.edit.as_mut() else {
         return;
     };
-    let values = config_edit::choices(&edit.field);
+    let writable = edit.field.writable;
+    let values = if writable {
+        config_edit::choices(&edit.field)
+    } else {
+        Vec::new()
+    };
     let choices: Vec<_> = values
         .iter()
         .map(|choice| config_edit::choice_label(&edit.field, choice))
         .collect();
-    let help = help(
-        area.width.saturating_sub(8).min(80) < 66,
-        &choices,
-        &edit.field,
-    );
+    let help = if writable {
+        help(
+            area.width.saturating_sub(8).min(80) < 66,
+            &choices,
+            &edit.field,
+        )
+    } else {
+        vec![(key::NAV, action::SCROLL), hints::BACK]
+    };
     let Some(layout) = Layout::new(edit, &choices, area, &help) else {
         draw_too_small(
             app,
@@ -59,7 +68,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         layout.modal,
     );
     let mut description = edit.field.description.clone();
-    if choices.is_empty() && config_edit::is_multiline(&edit.field) {
+    if writable && choices.is_empty() && config_edit::is_multiline(&edit.field) {
         if !description.is_empty() {
             description.push('\n');
         }
@@ -79,11 +88,10 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         ),
     );
     let editor = layout.editor();
-    let scrollbar = if choices.is_empty() {
-        input(f, editor, edit);
-        None
+    let (scrollbar, overflows) = if choices.is_empty() {
+        (None, input(f, editor, edit, writable))
     } else {
-        Some(draw_choices(f, editor, edit, &choices))
+        (Some(draw_choices(f, editor, edit, &choices)), false)
     };
     persistence::inspector(f, layout.side, &edit.field);
     f.render_widget(
@@ -96,8 +104,20 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
             1,
         ),
     );
-    persistence::targets(f, layout.targets, &app.config_screen.targets, edit.target);
-    super::hint_line::draw(f, layout.help, &help);
+    persistence::controls(
+        f,
+        layout.targets,
+        &edit.field,
+        &app.config_screen.targets,
+        edit.target,
+    );
+    // A locked value offers scrolling only when it does not fit its box.
+    let help = if writable || overflows {
+        &help[..]
+    } else {
+        &[hints::BACK][..]
+    };
+    super::hint_line::draw(f, layout.help, help);
     if let Some(error) = &edit.error {
         f.render_widget(
             Paragraph::new(error.as_str()).style(Style::default().fg(theme::error())),
@@ -110,7 +130,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         );
     }
     crate::mouse::register_region(app, layout.modal, crate::mouse::MouseTarget::Blocked);
-    if !choices.is_empty() {
+    if !choices.is_empty() || !writable {
         crate::mouse::register_region(app, editor, crate::mouse::MouseTarget::ConfigEditor);
     }
     if let Some((total, offset)) = scrollbar {
@@ -120,26 +140,38 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     }
 }
 
-fn input(f: &mut Frame, mut area: Rect, edit: &mut ConfigEdit) {
+/// The draft in its box; a locked field's value shows without a caret, in a muted box.
+/// Returns whether the value has more rows than the box shows.
+fn input(f: &mut Frame, mut area: Rect, edit: &mut ConfigEdit, caret: bool) -> bool {
     if !config_edit::is_multiline(&edit.field) {
         area.height = area.height.min(3);
     }
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme::primary()));
+        .border_style(Style::default().fg(if caret {
+            theme::primary()
+        } else {
+            theme::muted()
+        }));
     let inner = layout::input_inner(area);
     edit.input_width = Some(inner.width);
     f.render_widget(block, area);
     let cursor_style = theme::block_caret(Style::default());
     let layout = ComposerLayout::hard_wrapped(&edit.draft, edit.cursor, inner.width);
-    let offset = layout.viewport_top(edit.scroll, usize::from(inner.height));
+    let visible = usize::from(inner.height);
+    let hidden = layout.rows().count().saturating_sub(visible);
+    let offset = if caret {
+        layout.viewport_top(edit.scroll, visible)
+    } else {
+        edit.scroll.min(hidden)
+    };
     edit.scroll = offset;
     let rows = layout
         .rows()
         .skip(offset)
-        .take(usize::from(inner.height))
+        .take(visible)
         .map(|row| {
-            let Some(at) = layout.caret_in(row) else {
+            let Some(at) = layout.caret_in(row).filter(|_| caret) else {
                 return Line::raw(row.shown(..));
             };
             let (lo, hi) = cells(row.text, row.column)
@@ -164,6 +196,7 @@ fn input(f: &mut Frame, mut area: Rect, edit: &mut ConfigEdit) {
         Paragraph::new(rows).style(Style::default().fg(theme::foreground())),
         inner,
     );
+    hidden > 0
 }
 
 pub fn vertical_cursor(edit: &ConfigEdit, down: bool) -> usize {

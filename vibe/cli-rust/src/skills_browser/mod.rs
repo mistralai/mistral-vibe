@@ -13,6 +13,7 @@ pub mod page;
 pub mod picker;
 pub mod pins;
 mod request;
+pub mod tracking;
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -44,7 +45,7 @@ pub use files::reread;
 pub use help::help;
 pub use keys::{handle_key, mouse, paste};
 pub use list::Tab;
-pub use request::{Event, Opening, Outcome};
+pub use request::{Event, Failure, Opening, Outcome};
 
 /// The open browser.
 #[derive(Default)]
@@ -59,6 +60,8 @@ pub struct State {
     pub catalog: Catalog,
     /// The catalog is still being read.
     pub catalog_pending: bool,
+    /// This opening already recorded its first look at the Shared tab.
+    pub catalog_viewed: bool,
     /// Registry skills are on, which reads the catalog and shows the Shared tab.
     pub registry: bool,
     /// The skill page shown instead of the list.
@@ -149,7 +152,7 @@ pub fn show(app: &mut App, client: &Arc<Client>) {
     });
     if started {
         app.skills_browser.opening = Some(Opening::List);
-        loading(app, labels::LOADING);
+        app.begin_command_loading(labels::LOADING);
     }
 }
 
@@ -188,13 +191,23 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
             key,
             body,
         } => bodies::loaded(app, generation, key, body),
-        Event::Changed { outcome, installed } => changes::changed(app, outcome, installed),
+        Event::Changed {
+            tracked,
+            outcome,
+            installed,
+        } => changes::changed(app, tracked, outcome, installed),
         Event::Reread(installed) => changes::reread(app, installed),
         Event::Updates(Ok(updates)) if !updates.is_empty() => announce_updates(app, &updates),
         Event::Updates(_) => {}
     }
-    bodies::sync(app, client);
+    settle(app, client);
     resume_loading(app);
+}
+
+/// After any change: the body pane follows the screen, and the first look at the Shared tab is recorded.
+pub(super) fn settle(app: &mut App, client: &Arc<Client>) {
+    bodies::sync(app, client);
+    tracking::catalog_viewed(app);
 }
 
 /// The list on screen, for the shared wheel, scrollbar and hover.
@@ -257,7 +270,7 @@ pub(crate) fn close(app: &mut App) {
         ..State::default()
     };
     if let Some(label) = app.skills_browser.busy.clone() {
-        return loading(app, &label);
+        return app.begin_command_loading(&label);
     }
     let shown = opening.is_some_and(|opening| app.view.loading.label() == opening.label());
     if shown {
@@ -269,13 +282,7 @@ pub(crate) fn close(app: &mut App) {
 fn announce_updates(app: &mut App, updates: &[SkillUpdate]) {
     let names: Vec<&str> = updates.iter().map(|update| update.name.as_str()).collect();
     crate::notices::warn(app, &labels::updates(&names));
-}
-
-/// Show the command spinner with `label` while a round-trip is in flight, unless a turn owns it.
-pub(super) fn loading(app: &mut App, label: &str) {
-    if app.begin_command_loading() {
-        app.view.loading.set_label(label);
-    }
+    tracking::update_notice_rendered(app, updates.len());
 }
 
 /// Every answer ends the spinner; a change, a list or a page still waiting keeps its own.
@@ -286,7 +293,7 @@ fn resume_loading(app: &mut App) {
         .as_ref()
         .map(|opening| opening.label().to_owned());
     if let Some(label) = state.busy.clone().or(opening) {
-        loading(app, &label);
+        app.begin_command_loading(&label);
     }
 }
 

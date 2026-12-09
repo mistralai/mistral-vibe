@@ -203,7 +203,7 @@ class TestRequireActiveProviderCredential:
         from vibe.setup.auth._oidc_tenant import OidcTenantResolver
 
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
-        monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
         selection = ConnectionCredentialSelection(
             client=ClientInfo(name="cli", version="1", entrypoint="cli"),
             connection=None,
@@ -272,11 +272,8 @@ class TestRequireActiveProviderCredential:
     def test_dotenv_mistral_key_does_not_conflict_on_cli_oidc_connection(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from vibe.core.config import (
-            EnvValueOrigin,
-            forget_env_value_origin,
-            record_env_value_origin,
-        )
+        from tests.conftest import forget_env_value_origin
+        from vibe.core.config import EnvValueOrigin, record_env_value_origin
         from vibe.setup.auth._cli_oidc_platform_credentials import (
             CliOidcPlatformCredentialProvider,
         )

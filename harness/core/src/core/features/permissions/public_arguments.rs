@@ -45,6 +45,14 @@ impl<'call> PublicArguments<'call> {
         Self { value }
     }
 
+    /// The arguments of a provided tool's call, which a permission rule reads
+    /// as they are.
+    pub(crate) fn from_arguments(arguments: &'call Value) -> Self {
+        Self {
+            value: Cow::Borrowed(arguments),
+        }
+    }
+
     pub(super) fn to_filter_texts(&self) -> FilterTexts {
         let mut value = self.value.clone().into_owned();
         value.sort_all_objects();

@@ -5,7 +5,7 @@ use crate::core::helpers::{
 };
 use crate::core::model_input_projection::{embedded_image, project_model_input_messages};
 use crate::core::step_protocol::ModelMessageUpdate;
-use crate::core::wire::content::{ContentBlock, ResourceContents, is_source_image};
+use crate::core::wire::content::{ContentBlock, ImageSource, ResourceContents, is_source_image};
 use crate::core::wire::message::{AssistantPart, Message, StoredMessage, StoredMessageSource};
 
 /// Gives every message except the generated system prompt a Turn group, numbered from zero.
@@ -86,9 +86,10 @@ pub(crate) struct ModelContextCursor {
 
 impl ModelContext {
     /// Every message enters history through `new`, `push`, `extend`,
-    /// `push_initial_instructions` or `replace_messages`, which normalize its images: history never holds an
-    /// image a provider refuses. A history restored with a larger image, kept
-    /// before this rule, is replaced in the Runtime's model messages.
+    /// `push_initial_instructions` or `replace_messages`, which normalize its images: history
+    /// never holds an image over the size limits or whose header does not parse. A history
+    /// restored with a larger image, kept before this rule, is replaced in the Runtime's model
+    /// messages.
     pub(crate) fn new(mut messages: Vec<StoredMessage>) -> Self {
         let mut normalized = false;
         for message in &mut messages {
@@ -215,7 +216,7 @@ impl ModelContext {
             .enumerate()
             .rev()
             .take_while(|(_, message)| message.turn_index == Some(latest))
-            .filter(|(_, message)| is_history_user_message(message))
+            .filter(|(_, message)| message.is_sent_user_message())
             .nth(usize::try_from(delivered_steering).unwrap_or(usize::MAX))
             .map(|(index, _)| index)
     }
@@ -261,6 +262,29 @@ impl ModelContext {
         self.turn_input = None;
         self.mark_replaced();
         true
+    }
+
+    /// Replaces each image from the model's last answer on with a note, after the provider
+    /// rejected a request because of an image: no accepted request held these images, and
+    /// sent again they fail every later Turn. They include the answer's own, a tool
+    /// result's, and a context message's or steering's that arrived before the Turn's input.
+    /// Replacing keeps the message count, as `replace_rejected_turn_input` does.
+    pub(crate) fn omit_images_since_last_answer(&mut self) {
+        // shortcut: with no answer left (a compaction that reduces the Turn's reply leaves
+        // none), images an earlier request held are replaced too; track the accepted prefix if
+        // users report lost images.
+        let since = self
+            .messages
+            .iter()
+            .rposition(|message| matches!(message.message, Message::Assistant { .. }))
+            .unwrap_or(0);
+        let mut replaced = false;
+        for message in &mut self.messages[since..] {
+            replaced |= omit_images(message);
+        }
+        if replaced {
+            self.mark_replaced();
+        }
     }
 
     /// Restores the count of trailing messages waiting for the next Turn from a checkpoint.
@@ -614,20 +638,22 @@ impl ModelContext {
     /// and the carry keeps the newest user messages from the history, the oldest one perhaps
     /// cut. The input is the one with as many such messages after it as before the
     /// compaction; none when the carry left it out, or when it was injected context, which
-    /// the carry never keeps.
+    /// the carry never keeps. The same count finds an input the rebuild cut in the middle
+    /// after the summary because it did not fit whole: its text changed, so the input no
+    /// longer matches where it was kept, but it stays a user message of the history.
     fn carried_input(&self, input: usize, messages: &[StoredMessage]) -> Option<usize> {
-        if !is_history_user_message(&self.messages[input]) {
+        if !self.messages[input].is_sent_user_message() {
             return None;
         }
         let after = self.messages[input + 1..]
             .iter()
-            .filter(|message| is_history_user_message(message))
+            .filter(|message| message.is_sent_user_message())
             .count();
         messages
             .iter()
             .enumerate()
             .rev()
-            .filter(|(_, message)| is_history_user_message(message))
+            .filter(|(_, message)| message.is_sent_user_message())
             .nth(after)
             .map(|(index, _)| index)
     }
@@ -662,38 +688,64 @@ impl ModelContext {
     }
 }
 
-fn is_history_user_message(message: &StoredMessage) -> bool {
-    message.source == StoredMessageSource::History
-        && matches!(message.message, Message::User { .. })
-}
-
 /// Normalizes each image `message` holds, an embedded image resource's
 /// included. Returns whether it changed one. Messages restored outside
 /// `ModelContext`, such as a compaction in progress, go through it too.
 pub(crate) fn normalize_images(message: &mut StoredMessage) -> bool {
     let mut changed = false;
-    let mut normalize = |block: &mut ContentBlock| {
+    for_each_block(&mut message.message, |block| {
         if let Some(normalized) = normalized_image_block(block) {
             *block = normalized;
             changed = true;
         }
-    };
-    match &mut message.message {
+    });
+    changed
+}
+
+/// The note history keeps in place of an image no accepted request held, after a refusal
+/// that names an image. A constant, as the other omitted-image notes: the model reads it, the
+/// user never does.
+const REJECTED_IMAGE_NOTE: &str =
+    "[Image omitted: the model provider rejected the request that held it.]";
+
+/// Replaces each image `message` holds, an embedded image resource's included, with
+/// `REJECTED_IMAGE_NOTE` and the image's URI, if any. Returns whether it replaced one.
+fn omit_images(message: &mut StoredMessage) -> bool {
+    let mut changed = false;
+    for_each_block(&mut message.message, |block| {
+        let uri = match block {
+            ContentBlock::Image(_) => {
+                ImageSource::of(block).map(|ImageSource::Uri(uri)| uri.to_string())
+            }
+            ContentBlock::Resource(resource) => match embedded_image(&resource.resource) {
+                Some((uri, _, _)) => Some(uri.to_string()),
+                None => return,
+            },
+            _ => return,
+        };
+        *block = omitted_image_note(REJECTED_IMAGE_NOTE, uri.as_deref());
+        changed = true;
+    });
+    changed
+}
+
+fn for_each_block(message: &mut Message, mut visit: impl FnMut(&mut ContentBlock)) {
+    match message {
         Message::System { content }
         | Message::User { content, .. }
-        | Message::Tool { content, .. } => content.iter_mut().for_each(&mut normalize),
+        | Message::Tool { content, .. } => content.iter_mut().for_each(visit),
         Message::Assistant { content } => {
             for part in content {
                 if let AssistantPart::Content(block) = part {
-                    normalize(block);
+                    visit(block);
                 }
             }
         }
     }
-    changed
 }
 
-/// The block history keeps in place of an image block over the limits, if any.
+/// The block history keeps in place of an image block over the limits or not
+/// valid, if any.
 /// A source image holds no bytes; the Runtime normalizes the ones it puts in.
 fn normalized_image_block(block: &ContentBlock) -> Option<ContentBlock> {
     if is_source_image(block) {
@@ -731,17 +783,27 @@ fn normalized_image_block(block: &ContentBlock) -> Option<ContentBlock> {
             }
             Some(normalized)
         }
-        NormalizedImage::Omitted => {
-            let note = format!(
+        NormalizedImage::Omitted => Some(omitted_image_note(
+            &format!(
                 "[Image omitted: it could not be shrunk to {MAX_IMAGE_SIDE_PX} px and {} MB. Crop or convert it.]",
                 MAX_IMAGE_BASE64_BYTES / (1024 * 1024)
-            );
-            Some(ContentBlock::text(match uri {
-                Some(uri) => format!("{note} [resource: {uri}]"),
-                None => note,
-            }))
-        }
+            ),
+            uri,
+        )),
+        NormalizedImage::Invalid => Some(omitted_image_note(
+            "[Image omitted: it could not be read as a PNG, JPEG, GIF or WebP image.]",
+            uri,
+        )),
     }
+}
+
+/// The text history keeps in place of an omitted image: `note`, followed by the
+/// resource that holds the image when `uri` names one.
+fn omitted_image_note(note: &str, uri: Option<&str>) -> ContentBlock {
+    ContentBlock::text(match uri {
+        Some(uri) => format!("{note} [resource: {uri}]"),
+        None => note.to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -770,6 +832,34 @@ mod tests {
         // Assert
         assert!(!changed);
         assert_eq!(message.message, Message::user(vec![image]));
+    }
+
+    /// *Prepare*: A user message that holds a source image.
+    /// *Do*: Omit its images after an image refusal.
+    /// *Assert*: The note names the image's source URI, as for an embedded resource.
+    #[test]
+    fn omitting_a_source_image_keeps_its_uri_in_the_note() {
+        // Prepare
+        let image = serde_json::from_value::<ContentBlock>(serde_json::json!({
+            "type": "image",
+            "data": "",
+            "mimeType": "image/png",
+            "_meta": {"ai.mistral.agents/source": {"version": 1, "type": "uri", "uri": "upload://agents/x"}},
+        }))
+        .expect("the source image decodes");
+        let mut message = StoredMessage::visible(Message::user(vec![image]));
+
+        // Do
+        let changed = omit_images(&mut message);
+
+        // Assert
+        assert!(changed);
+        assert_eq!(
+            message.message,
+            Message::user(vec![ContentBlock::text(format!(
+                "{REJECTED_IMAGE_NOTE} [resource: upload://agents/x]"
+            ))])
+        );
     }
 
     fn note(key: &str) -> StoredMessage {

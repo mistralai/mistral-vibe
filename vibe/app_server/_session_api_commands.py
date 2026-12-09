@@ -6,8 +6,8 @@ like the Runtime's own. Every ``config/write`` goes through one
 ``SessionConfigWriter``, so two changes never undo each other. Its stream
 raises ``SessionEventGapError`` when it cannot resume. ``rename_session`` and
 ``delete_session`` use the catalog. Commands the API cannot carry go to the
-Runtime directly: display content, a local ``injected`` Turn start, other
-settings changes and a model switch while a Turn is reserved.
+Runtime directly: on a local Session, display content and an ``injected`` Turn
+start; other settings changes and a model switch while a Turn is reserved.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Iterable,
     Mapping,
     Sequence,
 )
@@ -29,7 +30,7 @@ import json
 import logging
 from typing import TYPE_CHECKING, Any, Protocol, assert_never, cast
 
-from pydantic import JsonValue
+from pydantic import JsonValue, TypeAdapter
 
 from mistralai_vibe_local_harness.protocol import RustHarnessConfig
 from mistralai_vibe_local_harness.session_api.app_server.session import (
@@ -41,14 +42,19 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     ContentBlock,
     EmbeddedResourceContentBlock,
     ImageContentBlock,
+    McpSourceConfiguration,
+    MistralConnectorConfiguration,
     ProtocolError,
     ResourceLinkContentBlock,
     Session,
     SessionModel,
+    SubagentConfig,
     TextContentBlock,
     ToolDefinition,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
+    BranchingRewindParams as ApiRewindParams,
+    BranchingRewindResponse as ApiRewindResponse,
     CallbackResultParams as ApiCallbackResultParams,
     CallbackResultResponse as ApiCallbackResultResponse,
     CatalogDeleteParams,
@@ -71,10 +77,17 @@ from mistralai_vibe_local_harness.session_api.app_server.session.transport impor
     ChildSessionProcedureRefusedError,
     SessionCallbackRejectedError,
     SessionCallbackSettledError,
+    SessionConfigRejectedError,
     SessionIdempotencyConflictError,
     SessionTurnConflictError,
 )
+from mistralai_vibe_local_harness.session_protocol import (
+    BackgroundProcessOutputRead,
+    BackgroundProcessOutputResult,
+    BackgroundProcessStopResult,
+)
 from mistralai_vibe_local_harness.vibe import (
+    HarnessConfigurationRejectedError,
     HarnessSessionError,
     HarnessSessionNotFoundError,
     HarnessStaleTurnError,
@@ -82,12 +95,13 @@ from mistralai_vibe_local_harness.vibe import (
     HarnessTurnQueueIdempotencyConflictError,
     SessionConfig,
     UnifiedHarnessSessionBackend,
+    UnifiedHarnessSessionBackendHost,
 )
 from mistralai_vibe_local_harness.vibe._runtime_config import LocalRuntimeAdapterConfig
 from mistralai_vibe_local_harness.vibe._session_api_config import (
     COMPLETION_FIELDS_APPLIED,
     AppliedCompletion,
-    SessionConfigRejectedError,
+    SessionConfigRejectedError as LocalSessionConfigRejectedError,
 )
 from mistralai_vibe_local_harness.vibe._session_api_events import (
     SessionApiEventGapError,
@@ -100,17 +114,30 @@ from mistralai_vibe_local_harness.vibe._session_api_transport import (
 )
 from vibe.app_server._config_writer import SessionConfigWriter
 from vibe.app_server._runtime_host_port import target_unsupported
+from vibe.app_server._session_api_processes import (
+    ProcessRefusals,
+    local_process_refusals,
+    read_process_output,
+    stop_process,
+)
 from vibe.app_server._session_api_projection import INJECTED
 from vibe.app_server._session_commands import (
     Accepted,
     CommandResult,
+    DirectCommands,
     SessionCommands,
     StartedTurn,
     accepted,
     turn_started,
 )
 from vibe.app_server._session_projection import CLIENT_INTERRUPT
+from vibe.app_server._target_display_content import (
+    with_block_meta,
+    with_display_content,
+)
+from vibe.app_server._target_images import inline_image_files
 from vibe.app_server._time import now_ms
+from vibe.app_server.approvals.gate import ListedSubagent
 from vibe.app_server.models import (
     ContentBlock as VibeContentBlock,
     ImageContentBlock as VibeImageContentBlock,
@@ -128,8 +155,11 @@ from vibe.app_server.protocol import (
 from vibe.user_content import UserBlobResource, UserResourceLink, UserTextResource
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from mistralai_vibe_local_harness.session_protocol import JsonObject
     from vibe.app_server._runtime_session_port import RuntimeSessionPort
+    from vibe.app_server._target_runtime_session import TargetRuntimeSession
     from vibe.app_server._target_session_transport import TargetSessionApiTransport
     from vibe.app_server.approvals import ApprovalTransport
 
@@ -164,10 +194,11 @@ type StreamGapTranslation = Callable[[], AbstractAsyncContextManager[None]]
 ``SessionEventGapError``."""
 
 
-type TargetModelWrite = Callable[[Mapping[str, JsonValue]], Mapping[str, JsonValue]]
-"""The ``AgentConfig`` fields of a model write, for the ``completion`` the
-Session runs: its type names the model settings its own way. No fields write
-nothing."""
+type TargetModelWrite = Callable[[AgentConfig], Mapping[str, JsonValue]]
+"""The ``AgentConfig`` fields of a model write, for the ``AgentConfig`` the
+Session runs: its completion type names the model settings its own way. No
+fields write nothing. ``subagents``, the agent types as JSON, rides along with
+them when the Session runs subagents."""
 
 
 type TargetModelFields = Callable[[SessionConfig], TargetModelWrite | None]
@@ -178,13 +209,13 @@ builds the whole Agent from Vibe's settings then.
 """
 
 
-class SessionApiCommands(SessionCommands):
+class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements SessionCommands
     """The Session API commands of one root Session and its subagents.
 
     Built by ``local`` or ``for_target``, for the runtime the Session runs on.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - one collaborator per concern, all keyword-only
         self,
         session: RuntimeSessionPort,
         children: ChildSessions | None = None,
@@ -192,13 +223,16 @@ class SessionApiCommands(SessionCommands):
         transport: LocalSessionApiTransport | TargetSessionApiTransport,
         refusals: RefusalTranslation | None = None,
         stream_gaps: StreamGapTranslation | None = None,
+        process_refusals: ProcessRefusals = local_process_refusals,
         on_target: bool = False,
         approvals: ApprovalTransport | None = None,
         target_model: TargetModelFields | None = None,
         target_admission: Callable[[], AbstractAsyncContextManager[None]] | None = None,
+        direct: DirectCommands | None = None,
     ) -> None:
         self._session = session
         self._children = children
+        self._direct = direct
         self._on_target = on_target
         self._target_model = target_model
         self._target_admission = target_admission or contextlib.nullcontext
@@ -207,28 +241,39 @@ class SessionApiCommands(SessionCommands):
         self.transport = transport
         self.refusals: RefusalTranslation = refusals or _runtime_errors
         self._stream_gaps: StreamGapTranslation = stream_gaps or _runtime_stream_gaps
+        self._process_refusals = process_refusals
         self._config = SessionConfigWriter(transport, session.session_id)
+        self._known_subagents: set[str] = set()
         self._opened = False
         self._open_lock = asyncio.Lock()
+
+    def _target_image_roots(self) -> Sequence[Path] | None:
+        if not self._on_target:
+            return None
+        return cast("TargetRuntimeSession", self._session).image_source_roots
 
     @property
     def on_target(self) -> bool:
         """Whether the Session runs on the target runtime."""
         return self._on_target
 
+    def translate_stream_gaps(self) -> contextlib.AbstractAsyncContextManager[None]:
+        return self._stream_gaps()
+
     @classmethod
     def local(
         cls,
         session: UnifiedHarnessSessionBackend,
-        children: ChildSessions | None = None,
+        host: UnifiedHarnessSessionBackendHost | None = None,
     ) -> SessionApiCommands:
         """The commands of a local runtime Session, over its local transport."""
         return cls(
             session,
-            children,
+            host,
             transport=LocalSessionApiTransport(
-                session, session_api_view_of(session), children=children
+                session, session_api_view_of(session), children=host
             ),
+            direct=DirectCommands(session, host),
         )
 
     @classmethod
@@ -241,11 +286,12 @@ class SessionApiCommands(SessionCommands):
     ) -> SessionApiCommands:
         """The commands of a target runtime Session.
 
-        The approval gate answers its approvals. A hidden Turn is marked in its
-        blocks' ``meta`` for the projection to hide. ``model`` gives the
-        settings a model switch writes.
+        The approval gate answers its approvals. Display content goes in the
+        first block's ``meta`` (``_target_display_content``).
+        ``model`` gives the settings a model switch writes.
         """
         from vibe.app_server._target_session_errors import (
+            process_refusals,
             target_refusals,
             target_stream_gaps,
         )
@@ -256,6 +302,7 @@ class SessionApiCommands(SessionCommands):
             transport=transport,
             refusals=partial(target_refusals, session.session_id),
             stream_gaps=target_stream_gaps,
+            process_refusals=process_refusals,
             on_target=True,
             approvals=approvals,
             target_model=model,
@@ -285,27 +332,70 @@ class SessionApiCommands(SessionCommands):
             async for batch in stream:
                 yield batch
 
+    async def stop_background_process(
+        self, session_id: str, process_id: str
+    ) -> BackgroundProcessStopResult:
+        await self._require_known_session(session_id)
+        await self.ensure_open()
+        try:
+            return await stop_process(
+                self.transport, self._process_refusals, session_id, process_id
+            )
+        except UnsupportedSessionProcedureError as exc:
+            # The Session API stops only a loaded subagent's processes.
+            if (
+                session_id == self._session.session_id
+                or self._children is None
+                or self._children.live_child(self._session.session_id, session_id)
+                is not None
+            ):
+                raise
+            raise HarnessSessionError(
+                "process_unavailable",
+                "The subagent that started this process is not loaded",
+                details={"process_id": process_id},
+            ) from exc
+
+    async def read_background_process_output(
+        self, session_id: str, request: BackgroundProcessOutputRead
+    ) -> BackgroundProcessOutputResult:
+        await self._require_known_session(session_id)
+        await self.ensure_open()
+        if request.from_end and self._direct is not None:
+            # The Session API streams from the oldest output kept: the local
+            # runtime reads the newest page at once.
+            return await self._direct.read_background_process_output(
+                session_id, request
+            )
+        return await read_process_output(
+            self.transport, self._process_refusals, session_id, request
+        )
+
     async def start_turn(
         self, params: TurnStartParams, *, content_meta: JsonObject | None = None
     ) -> CommandResult[StartedTurn]:
-        if content_meta is not None and not self._on_target:
-            return turn_started(
-                await self._session.start_turn(params, content_meta=content_meta)
-            )
-        if params.user_display_content is not None or (
-            params.injected and not self._on_target
-        ):
-            # The API's Turn start has no field for Vibe display content.
-            return turn_started(await self._session.start_turn(params))
-        message = api_blocks(params.message)
-        extra_meta: JsonObject = {}
+        if not self._on_target:
+            if content_meta is not None:
+                return turn_started(
+                    await self._session.start_turn(params, content_meta=content_meta)
+                )
+            if params.user_display_content is not None or params.injected:
+                # The local transport takes no display content.
+                return turn_started(await self._session.start_turn(params))
+        message = with_display_content(
+            await api_blocks(params.message, image_roots=self._target_image_roots()),
+            params.user_display_content,
+        )
         if params.injected:
-            extra_meta[INJECTED] = True
+            # Vibe's own prompt, which the projection hides.
+            content_meta = {**(content_meta or {}), INJECTED: True}
         if content_meta:
-            extra_meta.update(content_meta)
-        if extra_meta:
-            message = _with_block_meta(message, extra_meta)
+            message = [with_block_meta(block, content_meta) for block in message]
+        context_messages = list(params.context_messages)
         await self.ensure_open()
+        if self._on_target:
+            await self._session.push_mcp_capabilities()
+            await self._session.push_connector_capabilities()
         async with self.refusals(self._active_turn_id):
             response = await self.transport.request(
                 "app_server/session/turn/start",
@@ -314,6 +404,7 @@ class SessionApiCommands(SessionCommands):
                     session_id=params.session_id,
                     message_entry_id=params.client_user_message_id,
                     message=message,
+                    context_messages=context_messages,
                 ),
                 ApiTurnStartResponse,
             )
@@ -330,16 +421,21 @@ class SessionApiCommands(SessionCommands):
     async def steer_turn(
         self, params: TurnSteerParams, *, content_meta: JsonObject | None = None
     ) -> CommandResult[Accepted]:
-        if content_meta is not None and not self._on_target:
-            return accepted(
-                await self._session.steer_turn(params, content_meta=content_meta)
-            )
-        if params.user_display_content is not None:
-            # The API's steer has no field for Vibe display content.
-            return accepted(await self._session.steer_turn(params))
-        message = api_blocks(params.message)
+        if not self._on_target:
+            if content_meta is not None:
+                return accepted(
+                    await self._session.steer_turn(params, content_meta=content_meta)
+                )
+            if params.user_display_content is not None:
+                # The local transport takes no display content.
+                return accepted(await self._session.steer_turn(params))
+        message = with_display_content(
+            await api_blocks(params.message, image_roots=self._target_image_roots()),
+            params.user_display_content,
+        )
         if content_meta:
-            message = _with_block_meta(message, content_meta)
+            message = [with_block_meta(block, content_meta) for block in message]
+        context_messages = list(params.context_messages)
         await self.ensure_open()
         async with self.refusals(self._active_turn_id):
             await self.transport.request(
@@ -350,15 +446,28 @@ class SessionApiCommands(SessionCommands):
                     expected_turn_id=params.expected_turn_id,
                     message_entry_id=params.client_user_message_id,
                     message=message,
+                    context_messages=context_messages,
                 ),
                 ApiTurnSteerResponse,
             )
         return _ACCEPTED
 
+    async def start_scheduled_turn(
+        self, params: TurnStartParams, loop_id: str, *, content_meta: JsonObject | None
+    ) -> CommandResult[StartedTurn]:
+        """A fired ``/loop``: on a target Session, a Turn start with its marker."""
+        if not self._on_target:
+            return turn_started(
+                await self._session.start_scheduled_turn(
+                    params, loop_id, content_meta=content_meta
+                )
+            )
+        return await self.start_turn(params, content_meta=content_meta)
+
     async def interrupt_turn(
         self, params: TurnInterruptParams, *, reason: str | None = None
     ) -> CommandResult[Accepted]:
-        self._require_known_session(params.session_id)
+        await self._require_known_session(params.session_id)
         await self.ensure_open()
         interrupt = ApiInterruptParams(
             session_id=params.session_id,
@@ -390,7 +499,7 @@ class SessionApiCommands(SessionCommands):
         self, params: CallbackResultParams
     ) -> CommandResult[Accepted]:
         """Answer a callback of this Session or of one of its subagents."""
-        self._require_known_session(params.session_id)
+        await self._require_known_session(params.session_id)
         await self.ensure_open()
         async with self.refusals(self._active_turn_id):
             await self.transport.request(
@@ -409,7 +518,7 @@ class SessionApiCommands(SessionCommands):
         """Answer a question to the user, the ``client_tool`` callback
         ``callback_id``, with the client's answer in ``params``.
         """
-        self._require_known_session(params.session_id)
+        await self._require_known_session(params.session_id)
         await self.ensure_open()
         async with self.refusals(self._active_turn_id):
             await self.transport.request(
@@ -432,6 +541,36 @@ class SessionApiCommands(SessionCommands):
                 ),
                 ApiCompactResponse,
             )
+
+    async def rewind(
+        self, before_message_entry_id: str, *, idempotency_key: str | None = None
+    ) -> ApiRewindResponse:
+        await self.ensure_open()
+        async with self.refusals(self._active_turn_id):
+            return await self.transport.request(
+                "app_server/branching/rewind",
+                ApiRewindParams(
+                    idempotency_key=idempotency_key,
+                    session_id=self._session.session_id,
+                    before_message_entry_id=before_message_entry_id,
+                ),
+                ApiRewindResponse,
+            )
+
+    async def running_background_processes(self) -> list[tuple[str, str]]:
+        """Running background processes ``(process_id, command)`` on this Session."""
+        await self.ensure_open()
+        async with self.refusals(self._active_turn_id):
+            read = await self.transport.request(
+                "app_server/session/read",
+                ApiReadParams(session_id=self._session.session_id),
+                ApiReadResponse,
+            )
+        return [
+            (process.process_id, process.command)
+            for process in read.state.background_processes
+            if process.status == "running"
+        ]
 
     async def rename(self, title: str) -> Session:
         """Rename this Session through ``catalog/rename``; see ``rename_session``.
@@ -469,7 +608,7 @@ class SessionApiCommands(SessionCommands):
         ):
             try:
                 await self._write_model(config)
-            except SessionConfigRejectedError:
+            except LocalSessionConfigRejectedError:
                 logger.info("config/write refused a model switch; pushing directly")
             else:
                 await self._apply_model_alias(config.local.active_model_alias)
@@ -544,8 +683,11 @@ class SessionApiCommands(SessionCommands):
                 admission=self._target_admission,
             )
 
-    async def write_tools(self, tools: Sequence[ToolDefinition]) -> None:
-        """Make ``tools`` the Session's ``AgentConfig.tools``.
+    async def write_tools(self, tools: Sequence[ToolDefinition]) -> bool:
+        """Make ``tools`` the Session's ``AgentConfig.tools``; ``False`` when
+        they are only recorded for an unstarted target Session's start, which
+        may fail to write those declared while it starts: write them again once
+        it started.
 
         The app server is the only client that declares tools on its Sessions,
         so it owns the whole list: a group an earlier process declared and this
@@ -556,13 +698,53 @@ class SessionApiCommands(SessionCommands):
         """
         await self.ensure_open()
         written = list(tools)
+        if self._on_target:
+            target = cast("TargetSessionApiTransport", self.transport)
+            if not target.started:
+                # A write would start the Session: its start sends them instead
+                # (``TargetSessionStore._start``).
+                target.declared_tools = tuple(written)
+                return False
         try:
-            await self._config.update(
-                lambda current: current.model_copy(update={"tools": written})
-            )
+            if self._on_target:
+                # The target takes a write during a Turn: held as a model write
+                # is, a running Turn, such as one a stopped process left,
+                # keeps the tools it was saved with.
+                async with self.refusals(self._active_turn_id):
+                    await self._config.update(
+                        lambda current: current.model_copy(update={"tools": written}),
+                        admission=self._target_admission,
+                    )
+            else:
+                await self._config.update(
+                    lambda current: current.model_copy(update={"tools": written})
+                )
         except HarnessTurnConflictError as exc:
             # The local runtime refuses it as its own Turn conflict.
             raise SessionTurnConflictError(str(exc)) from exc
+        except HarnessConfigurationRejectedError as exc:
+            raise SessionConfigRejectedError(
+                str(exc), code="invalid_config", fields=("tools",)
+            ) from exc
+        return True
+
+    async def write_mcps(self, mcps: Mapping[str, McpSourceConfiguration]) -> None:
+        written = dict(mcps)
+        async with self.refusals(self._active_turn_id):
+            await self._config.update(
+                lambda current: current.model_copy(update={"mcps": written}),
+                admission=self._target_admission,
+                force=True,
+            )
+
+    async def write_connectors(
+        self, connectors: MistralConnectorConfiguration | None
+    ) -> None:
+        async with self.refusals(self._active_turn_id):
+            await self._config.update(
+                lambda current: current.model_copy(update={"connectors": connectors}),
+                admission=self._target_admission,
+            )
 
     async def move_to(self, workdir: str, config: SessionConfig) -> None:
         """Move the Session to ``workdir``, on the ``config`` built there.
@@ -601,8 +783,13 @@ class SessionApiCommands(SessionCommands):
 
         Raises ``SessionCallbackSettledError`` when the callback already closed,
         for example because its Turn was interrupted.
+
+        A target Session has no index of its subagents here: the tool bridge
+        answers only the callbacks its tree's streams carried, as the approval
+        gate answers a subagent's approvals.
         """
-        self._require_known_session(session_id)
+        if not self._on_target:
+            await self._require_known_session(session_id)
         await self.ensure_open()
         await self.transport.request(
             "app_server/session/callback/result",
@@ -610,15 +797,29 @@ class SessionApiCommands(SessionCommands):
             ApiCallbackResultResponse,
         )
 
-    def _require_known_session(self, session_id: str) -> None:
-        """Refuse a Session that is neither this one nor one of its subagents."""
+    async def _require_known_session(self, session_id: str) -> None:
+        """Refuse a Session that is neither this one nor one of its subagents.
+
+        A target Session has no Host: the runtime's ``subagents/list`` says
+        which IDs are its subagents, as for the approval gate. A subagent
+        found stays known, so later calls for it, such as each page of a
+        process's output, list once. A failed lookup refuses, as the gate
+        fails closed, and is not remembered.
+        """
         root_id = self._session.session_id
-        if session_id == root_id:
+        if session_id == root_id or session_id in self._known_subagents:
             return
-        if self._children is None or not self._children.references_child(
-            root_id, session_id
+        if self._children is not None:
+            if self._children.references_child(root_id, session_id):
+                return
+        elif (
+            self._on_target
+            and self.approvals is not None
+            and await _lists_subagent(self.approvals, root_id, session_id)
         ):
-            raise HarnessSessionNotFoundError(session_id)
+            self._known_subagents.add(session_id)
+            return
+        raise HarnessSessionNotFoundError(session_id)
 
     async def _active_turn_id(self, session_id: str | None = None) -> str | None:
         response = await self.transport.request(
@@ -631,6 +832,22 @@ class SessionApiCommands(SessionCommands):
             ApiReadResponse,
         )
         return response.state.active_turn_id
+
+
+async def _lists_subagent(
+    approvals: ApprovalTransport, root_id: str, session_id: str
+) -> bool:
+    """Whether ``subagents/list`` lists ``session_id`` under ``root_id``; no on failure."""
+    try:
+        lookup = await approvals.subagent_profile(root_id, session_id)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.warning(
+            "Subagent lookup for %s failed; refusing it", session_id, exc_info=True
+        )
+        return False
+    return isinstance(lookup, ListedSubagent)
 
 
 class RequestTransport(Protocol):
@@ -714,6 +931,9 @@ async def _no_active_turn() -> str | None:
     return None
 
 
+_SUBAGENTS = TypeAdapter(dict[str, SubagentConfig])
+
+
 def _with_target_model(current: AgentConfig, *, write: TargetModelWrite) -> AgentConfig:
     """``current`` with the model fields ``write`` builds for it.
 
@@ -725,9 +945,12 @@ def _with_target_model(current: AgentConfig, *, write: TargetModelWrite) -> Agen
         "completion": current.completion,
         "compaction_completion": current.compaction_completion or current.completion,
     }
-    fields = write(current.completion)
+    fields = write(current)
     update: dict[str, object] = {}
     for name, written in fields.items():
+        if name == "subagents":
+            update[name] = _SUBAGENTS.validate_python(written)
+            continue
         if name not in running:
             update[name] = written
             continue
@@ -804,6 +1027,9 @@ def _without_model(core: RustHarnessConfig) -> dict[str, Any]:
     dumped = core.model_dump(mode="json")
     dumped.pop("task_id", None)
     dumped.pop("plugins", None)
+    # A promoted Core keeps its prompt across ``apply_config``; a model switch
+    # with per-model instructions updates it via ``reconfigure_system_instructions``.
+    dumped.pop("system_instructions", None)
     dumped["capabilities"].pop("hook_bindings", None)
     dumped["capabilities"].pop("tool_groups", None)
     dumped["settings"]["context"].pop("model_facts", None)
@@ -876,28 +1102,18 @@ async def _runtime_stream_gaps() -> AsyncIterator[None]:
         raise SessionEventGapError(str(exc)) from exc
 
 
-def api_blocks(message: Sequence[VibeContentBlock]) -> list[ContentBlock]:
-    """Vibe's message blocks in Session API form."""
-    return [_api_block(block) for block in message]
-
-
-def _with_block_meta(
-    blocks: list[ContentBlock], additions: JsonObject
+async def api_blocks(
+    message: Sequence[VibeContentBlock], *, image_roots: Sequence[Path] | None = None
 ) -> list[ContentBlock]:
-    return [
-        block.model_copy(update={"meta": {**(block.meta or {}), **additions}})
-        if isinstance(
-            block,
-            (
-                TextContentBlock,
-                ImageContentBlock,
-                ResourceLinkContentBlock,
-                EmbeddedResourceContentBlock,
-            ),
-        )
-        else block
-        for block in blocks
-    ]
+    """Vibe's message blocks in Session API form; ``image_roots``, given on the
+    target runtime (``None`` on a local Session), sends an image named by a file
+    path as inline data, which that runtime requires, and refuses a file
+    outside those roots.
+    """
+    blocks = [_api_block(block) for block in message]
+    if image_roots is None:
+        return blocks
+    return await inline_image_files(blocks, image_roots)
 
 
 def _api_block(block: VibeContentBlock) -> ContentBlock:
@@ -934,6 +1150,23 @@ def _api_block(block: VibeContentBlock) -> ContentBlock:
             assert_never(block.resource)
 
 
+NOT_INLINE_IMAGE = "An image that is not inline data"
+
+
+def refuse_images_not_inline(blocks: Iterable[object]) -> None:
+    """Refuse an image that is not a ``data:`` URI in a context entry.
+
+    A queued user prompt names its image files instead (``check_queued_images``
+    refuses what the queue cannot start). A context entry, such as an invoked
+    skill's, is sent as it is, so it must carry its images inline.
+    """
+    for block in blocks:
+        if getattr(block, "type", None) == "image" and not str(
+            getattr(block, "uri", "")
+        ).startswith("data:"):
+            target_unsupported(NOT_INLINE_IMAGE)
+
+
 __all__ = [
     "RequestTransport",
     "SessionApiCommands",
@@ -942,5 +1175,6 @@ __all__ = [
     "TargetModelWrite",
     "api_blocks",
     "delete_session",
+    "refuse_images_not_inline",
     "rename_session",
 ]

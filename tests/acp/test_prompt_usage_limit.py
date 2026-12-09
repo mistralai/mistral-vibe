@@ -31,6 +31,8 @@ def _agent_failing_with(
     error: PublicError, account_read: AsyncMock
 ) -> tuple[VibeAcpAgent, AcpSession]:
     app_server = MagicMock(spec=AppServerSession)
+    app_server.turn_active = False
+    app_server.unsolicited_events_pending = False
     app_server.resources = MagicMock()
     app_server.resources.runtime.stats = AgentStatsSnapshot()
     app_server.resources.account.read = account_read

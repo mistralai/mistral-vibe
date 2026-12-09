@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from pydantic import JsonValue
 import pytest
 
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
@@ -21,20 +22,25 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     JsonPatchReplaceOperation,
     MessageHistoryEntry,
     NoticeHistoryEntry,
+    ProtocolError,
     TextContentBlock,
     ToolCallHistoryEntry,
     ToolResultHistoryEntry,
     UnknownHistoryEntry,
 )
 from vibe.app_server import _session_api_projection
+from vibe.app_server._approval_timeout import approval_timeout_reason
 from vibe.app_server._session_api_projection import (
     ApiHistoryProjection,
     EntryChange,
     ReadProjections,
+    runtime_notice_data,
 )
 from vibe.app_server._unified_history_projection import project_raw_history_entry
+from vibe.app_server.approvals.gate import USER_DENIAL_REASON
 from vibe.app_server.models import (
     AnsweredCallbackState,
+    CancelledCallbackState,
     PublicAgentResultEntry,
     PublicCallbackEntry,
     PublicEntryGenerationStatus,
@@ -451,6 +457,116 @@ def test_a_tool_result_with_a_status_a_newer_host_added_shows_completed() -> Non
     assert effect["generationStatus"] == shown["generationStatus"] == "completed"
 
 
+@pytest.mark.parametrize(
+    ("message", "details", "expected"),
+    [
+        pytest.param(
+            USER_DENIAL_REASON,
+            None,
+            ("tool_denied", "skip", "ask", "user"),
+            id="the user's denial",
+        ),
+        pytest.param(
+            approval_timeout_reason(300),
+            None,
+            ("tool_denied", "skip", "ask", "user"),
+            id="an approval nobody answered",
+        ),
+        pytest.param(
+            approval_timeout_reason(300, fast_failed=True),
+            None,
+            ("tool_denied", "skip", "ask", "user"),
+            id="an approval skipped after earlier ones went unanswered",
+        ),
+        pytest.param(
+            "Tool call denied by permission policy.",
+            None,
+            ("tool_denied", "skip", "never", "never"),
+            id="a refusal with a generic reason",
+        ),
+        pytest.param(
+            "Tool 'file_system.bash' is disabled",
+            None,
+            ("tool_denied", "skip", "never", "never"),
+            id="the settings' refusal",
+        ),
+        pytest.param(
+            "Permission denied: /work/a.txt",
+            {"path": "/work/a.txt"},
+            ("permission_denied", None, None, None),
+            id="the operating system's refusal",
+        ),
+    ],
+)
+def test_a_refused_target_call_reads_as_who_refused_it(
+    message: str, details: dict[str, str] | None, expected: tuple[str | None, ...]
+) -> None:
+    """The result keeps the reason; the source comes from what refused the call."""
+    # Prepare
+    result = ToolResultHistoryEntry.model_validate({
+        **_completed_result().model_dump(by_alias=True),
+        "annotations": {},
+        "error": {
+            "code": "permission_denied",
+            "message": message,
+            "retryable": False,
+            "details": details,
+        },
+    })
+
+    # Do
+    state = _session_api_projection._unannotated_state("file_system.bash", result)
+
+    # Assert
+    error = state["error"]
+    display = state["display"]
+    assert isinstance(error, dict)
+    assert isinstance(display, dict)
+    assert error["message"] == message
+    assert display["message"] == message
+    assert (
+        error["code"],
+        state.get("decision"),
+        state.get("approvalType"),
+        state.get("approvalSource"),
+    ) == expected
+
+
+@pytest.mark.parametrize(
+    ("code", "details"),
+    [
+        pytest.param(
+            "permission_denied",
+            {"path": "/work/a.txt"},
+            id="an operating system refusal",
+        ),
+        pytest.param("tool_failed", {"exitCode": 2}, id="another failure"),
+    ],
+)
+def test_a_failed_target_call_keeps_the_details_of_its_error(
+    code: str, details: dict[str, object]
+) -> None:
+    # Prepare
+    result = ToolResultHistoryEntry.model_validate({
+        **_completed_result().model_dump(by_alias=True),
+        "annotations": {},
+        "error": {
+            "code": code,
+            "message": "It failed",
+            "retryable": False,
+            "details": details,
+        },
+    })
+
+    # Do
+    state = _session_api_projection._unannotated_state("file_system.bash", result)
+
+    # Assert
+    error = state["error"]
+    assert isinstance(error, dict)
+    assert error["details"] == details
+
+
 def test_a_skill_invocation_adds_its_message_and_skill_effect() -> None:
     """*Prepare*: An empty projection.
     *Do*: Apply the user message that invokes the lint skill.
@@ -582,6 +698,41 @@ def test_a_settled_question_in_history_shows_as_its_callback() -> None:
     assert callback.related_entry_id == "effect-question"
     assert callback.generation_status is PublicEntryGenerationStatus.COMPLETED
     assert callback.state == AnsweredCallbackState(output=_QUESTION_ANSWER)
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        # A ``post_tool`` hook's deny replaced the answer: no structured content.
+        {"type": "success", "content": [{"type": "text", "text": "Denied"}]},
+        # A client answered badly before the app server refused such answers.
+        {"type": "success", "content": [], "structured_content": {"cancelled": True}},
+    ],
+)
+def test_a_settled_question_whose_result_holds_no_answer_shows_as_cancelled(
+    result: JsonValue,
+) -> None:
+    """*Prepare*: A question to the user whose stored result holds no answer.
+    *Do*: Reset a projection from it.
+    *Assert*: The history reads, and the question shows as cancelled rather
+        than failing every read of the Session (VIBE-6653).
+    """
+    # Prepare
+    entries: list[HistoryEntry] = [
+        _question_call(),
+        _question_result().model_copy(update={"result": result}),
+    ]
+
+    # Do
+    history = _projection(entries).history
+
+    # Assert
+    callback = history[-1]
+    assert isinstance(callback, PublicCallbackEntry)
+    assert callback.callback_id == "user-input-turn-1-question-1"
+    assert callback.state == CancelledCallbackState(
+        reason="The answer to this question could not be read"
+    )
 
 
 def test_questions_of_two_turns_under_one_reused_call_id_keep_their_own_ids() -> None:
@@ -1140,6 +1291,65 @@ def test_a_resolution_after_its_entry_links_the_client_copy_next_time() -> None:
     assert second[-1] is kept
 
 
+def test_a_tool_approval_recorded_after_its_entry_annotates_the_full_window() -> None:
+    """*Prepare*: A Session API path that linked a terminal tool entry before
+        its approval line landed.
+    *Do*: Record the approval on the adapter and link again with no projection
+        changes.
+    *Assert*: The previously linked entry receives its approval decision, type,
+        source, and note.
+    """
+    from types import SimpleNamespace
+
+    from vibe.app_server._session_api_path import ApiSessionState, SessionApiPath
+    from vibe.app_server._tool_approvals import RecordedApproval
+    from vibe.app_server.models import CompletedEffectState, PublicEffectEntry
+
+    # Prepare
+    approvals: dict[tuple[str, str], RecordedApproval] = {}
+    path = SessionApiPath(
+        cast(
+            Any,
+            SimpleNamespace(
+                _mcp_apps=_RecordingApps(),
+                _plugin_owners=_RecordingApps(),
+                _tool_approvals=approvals,
+            ),
+        ),
+        cast(Any, SimpleNamespace(approvals=None)),
+    )
+    state = ApiSessionState(SESSION_ID, [ROOT])
+    state.history_projection.reset(_entries(_steps()))
+    client = _client_state([])
+    first = path._linked_history(state, client)
+    effect = next(
+        entry
+        for entry in first
+        if isinstance(entry, PublicEffectEntry)
+        and isinstance(entry.state, CompletedEffectState)
+        and entry.tool_call_id is not None
+    )
+    assert isinstance(effect.state, CompletedEffectState)
+    assert effect.state.decision is None
+
+    # Do
+    assert effect.tool_call_id is not None
+    approvals[(SESSION_ID, effect.tool_call_id)] = RecordedApproval(
+        decision="execute", type="ask", source="user", note="approved fast"
+    )
+    second = path._linked_history(state, client)
+
+    # Assert
+    updated = next(entry for entry in second if entry.id == effect.id)
+    assert isinstance(updated, PublicEffectEntry)
+    assert isinstance(updated.state, CompletedEffectState)
+    assert updated.state.decision == "execute"
+    assert updated.state.approval_type == "ask"
+    assert updated.state.approval_source == "user"
+    assert updated.state.display is not None
+    assert updated.state.display.approval_note == "approved fast"
+
+
 @pytest.mark.parametrize(
     ("role", "marked", "shown"),
     [
@@ -1280,6 +1490,75 @@ def test_a_reset_reuses_the_entries_of_unchanged_records() -> None:
     assert [id(entry) for entry in second] == [id(entry) for entry in first]
 
 
+def _meta_block(text: str, meta: dict[str, Any]) -> list[Any]:
+    return [TextContentBlock(text=text, meta=meta)]
+
+
+def test_a_target_sessions_messages_show_as_the_local_runtime_shows_them() -> None:
+    """*Prepare*: A target Session's history: a fired loop's prompt, the message
+        that started its Turn; then a user message with a plugin chip,
+        which Vibe sent with its title and report-back blocks appended.
+    *Do*: Project it.
+    *Assert*: The loop prompt is the Turn's start message with its marker, the
+        user's message reads back as the client sent it, without Vibe's
+        blocks.
+    """
+    # Prepare
+    from vibe.app_server._session_message import handed_task_text, session_title_text
+    from vibe.app_server._vibe_annotations import USER_DISPLAY_CONTENT
+
+    loop: dict[str, JsonValue] = {
+        "type": "vibe.scheduled_loop",
+        "loopId": "loop-1",
+        "firedAt": 5,
+    }
+    mention: dict[str, JsonValue] = {"type": "vibe.plugin_mention", "name": "linear"}
+    chip_copy: dict[str, Any] = {
+        "version": "1",
+        "host": "code-local",
+        "content": [{"type": "text", "text": "@linear now"}, mention],
+    }
+    entries: list[Any] = [
+        MessageHistoryEntry(
+            **{**_base("loop-1", 0), "turn_id": "turn-0"},
+            role="user",
+            content=_meta_block(
+                "check CI",
+                {
+                    USER_DISPLAY_CONTENT: {
+                        "version": "1",
+                        "host": "vibe",
+                        "content": [loop],
+                    }
+                },
+            ),
+        ),
+        MessageHistoryEntry(
+            **_base("user-1", 1),
+            role="user",
+            content=[
+                *_meta_block("@linear now", {USER_DISPLAY_CONTENT: chip_copy}),
+                TextContentBlock(text=session_title_text("Fix the build")),
+                TextContentBlock(
+                    text=handed_task_text("starter-1", asks_with_request_answer=False)
+                ),
+            ],
+        ),
+    ]
+
+    # Do
+    history = _projection(entries).history
+
+    # Assert
+    assert [entry.id for entry in history] == ["loop-1", "user-1"]
+    fired, user = cast(list[PublicMessageEntry], history)
+    assert (fired.role, fired.source, fired.text) == ("user", "turn_start", "check CI")
+    assert fired.user_display_content is not None
+    assert fired.user_display_content.content == [loop]
+    assert user.user_display_content is not None
+    assert user.user_display_content.model_dump() == chip_copy
+
+
 def test_projection_drops_raw_dicts_after_reset_and_rebuilds_raw_entries_on_demand(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1376,3 +1655,497 @@ def test_read_projections_invalidate_on_source_session_or_question_change() -> N
     _reset([question_call, question_running], kept=kept)
     settled = _reset([question_call, question_done], kept=kept)
     assert settled == _reset([question_call, question_done])
+
+
+def _spawn_call(
+    arguments: dict[str, Any], *, tool_kind: Literal["builtin", "local"] = "builtin"
+) -> ToolCallHistoryEntry:
+    return ToolCallHistoryEntry(
+        **_base("spawn-1:call", 2),
+        tool_call_id="typescript:1:x:0:tool:0",
+        tool_kind=tool_kind,
+        name="agents.spawn",
+        arguments=arguments,
+    )
+
+
+def _spawn_result(
+    *, error: str | None = None, generating: bool = False
+) -> ToolResultHistoryEntry:
+    return ToolResultHistoryEntry(
+        **_base("spawn-1:result", 3, generating=generating),
+        tool_call_id="typescript:1:x:0:tool:0",
+        name="agents.spawn",
+        result=None if error is not None or generating else {"type": "success"},
+        error=ProtocolError(code="refused", message=error) if error else None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("arguments", "agent"),
+    [
+        ({"name": "helper", "message": "look", "instructions": "You help."}, "generic"),
+        ({"name": "rev", "message": "review", "config_name": "reviewer"}, "reviewer"),
+    ],
+)
+def test_a_target_spawn_is_the_subagent_card_the_local_runtime_shows(
+    arguments: dict[str, str], agent: str
+) -> None:
+    """*Prepare*: A spawn the target runtime ran, a plain built-in call with no
+        Vibe detail, and its bare success.
+    *Do*: Reset a projection from them, while it runs, then settled.
+    *Assert*: The spawn is the local runtime's subagent card, named by the spawn
+        so clients attach the subagent's result to it, with no output.
+    """
+    # Do
+    running = _public(
+        _projection([_spawn_call(arguments), _spawn_result(generating=True)]), "spawn-1"
+    )
+    settled = _public(_projection([_spawn_call(arguments), _spawn_result()]), "spawn-1")
+
+    # Assert
+    name = arguments["name"]
+    for entry in (running, settled):
+        assert entry["detail"]["kind"] == "subagent"
+        assert entry["detail"]["agentName"] == name
+        assert entry["detail"]["input"] == {
+            "task": arguments["message"],
+            "agent": agent,
+        }
+        assert entry["detail"]["display"]["settledMessage"] == f"Started {name}"
+    assert running["state"]["status"] == "running"
+    assert settled["state"]["status"] == "completed"
+    assert settled["state"]["display"]["message"] == name
+    assert settled["state"].get("output") is None
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        pytest.param(
+            [_spawn_call({"name": "helper"}), _spawn_result(error="name taken")],
+            id="failed",
+        ),
+        pytest.param([_spawn_call({"message": "look"}), _spawn_result()], id="unnamed"),
+        pytest.param([_spawn_call({"name": ""}), _spawn_result()], id="empty name"),
+        pytest.param(
+            [
+                _spawn_call({"name": "helper"}),
+                _spawn_result().model_copy(
+                    update={
+                        "annotations": {
+                            "vibe.effect": {
+                                "detail": {
+                                    "kind": "tool",
+                                    "toolName": "agents.spawn",
+                                    "input": {"name": "helper"},
+                                    "display": {
+                                        "summary": "agents.spawn",
+                                        "verb": "Running",
+                                        "message": "agents.spawn",
+                                        "settledVerb": "Ran",
+                                        "settledMessage": "agents.spawn",
+                                        "statusText": "Running agents.spawn",
+                                    },
+                                },
+                                "state": {
+                                    "status": "completed",
+                                    "display": {"success": True, "message": "ran"},
+                                },
+                                "title": "agents.spawn",
+                            }
+                        }
+                    }
+                ),
+            ],
+            id="Vibe detail",
+        ),
+        pytest.param(
+            [_spawn_call({"name": "vm"}, tool_kind="local"), _spawn_result()],
+            id="provided tool",
+        ),
+    ],
+)
+def test_a_spawn_that_started_no_subagent_stays_a_plain_tool_call(
+    entries: list[HistoryEntry],
+) -> None:
+    """A failed spawn, as the local runtime keeps one that started no subagent
+    (a card would take another subagent's result by name), a tool that is not
+    the runtime's spawn, and a call whose runtime gave its own Vibe detail.
+    """
+    entry = _public(_projection(entries), "spawn-1")
+
+    assert entry["detail"]["kind"] == "tool"
+    assert entry["detail"]["toolName"] == "agents.spawn"
+
+
+def _turn_message(
+    entry_id: str,
+    index: int,
+    role: Literal["user", "assistant"],
+    *,
+    turn_id: str = "turn-1",
+    injected: bool = False,
+) -> MessageHistoryEntry:
+    meta: dict[str, JsonValue] | None = {"vibe.injected": True} if injected else None
+    base = {**_base(entry_id, index), "turn_id": turn_id}
+    return MessageHistoryEntry(
+        **base, role=role, content=[TextContentBlock(text=entry_id, meta=meta)]
+    )
+
+
+def _steered_turn() -> list[HistoryEntry]:
+    """A Turn that ran a tool and was steered; then a Turn Vibe's own hidden
+    prompt started.
+    """
+    return [
+        _turn_message("user-1", 0, "user"),
+        ToolCallHistoryEntry(
+            **_base("effect-read:call", 1),
+            tool_call_id="call-read",
+            tool_kind="builtin",
+            name="read_file",
+            arguments={"path": FILE},
+        ),
+        ToolResultHistoryEntry(
+            **_base("effect-read:result", 2),
+            tool_call_id="call-read",
+            name="read_file",
+            result="text",
+        ),
+        _turn_message("steer-1", 3, "user"),
+        _turn_message("assistant-1", 4, "assistant"),
+        _turn_message("retry-1", 5, "user", turn_id="turn-2", injected=True),
+        _turn_message("assistant-2", 6, "assistant", turn_id="turn-2"),
+    ]
+
+
+def _inputs(history: Sequence[PublicHistoryEntry]) -> dict[str, str | None]:
+    return {entry.id: entry.input_entry_id for entry in history}
+
+
+_STEERED_TURN_INPUTS = {
+    "user-1": None,
+    "effect-read": "user-1",
+    "steer-1": None,
+    "assistant-1": "steer-1",
+    "assistant-2": None,
+}
+
+
+def test_a_target_sessions_entries_answer_the_last_user_message_of_their_turn() -> None:
+    """*Prepare*: A target Session's history, whose entries name no input: a
+        Turn that ran a tool and was steered, then a Turn Vibe's hidden prompt
+        started.
+    *Do*: Project it from a read, and again event by event.
+    *Assert*: Each entry names the last user message of its Turn before it,
+        as the local runtime records it; a user message names none, nor does
+        the answer to a hidden prompt. Each Turn answers its latest steer.
+    """
+    # Prepare
+    entries = _steered_turn()
+    by_events = ApiHistoryProjection(SESSION_ID, [ROOT], inputs_from_history=True)
+    by_events.reset([])
+
+    # Do
+    read = ApiHistoryProjection(SESSION_ID, [ROOT], inputs_from_history=True)
+    history = read.reset(entries)
+    for entry in entries:
+        by_events.apply(HistoryEntryAddedEvent(entry=entry))
+
+    # Assert
+    assert _inputs(history) == _STEERED_TURN_INPUTS
+    assert _inputs(by_events.history) == _STEERED_TURN_INPUTS
+    assert (read.turn_input("turn-1"), read.turn_input("turn-2")) == ("steer-1", None)
+
+
+@pytest.mark.parametrize(
+    "opening",
+    [
+        pytest.param(
+            [_turn_message("retry-1", 0, "user", injected=True)], id="hidden prompt"
+        ),
+        pytest.param([], id="start outside the page"),
+    ],
+)
+def test_a_steer_not_taken_yet_is_no_input_of_a_turn_it_did_not_start(
+    opening: list[HistoryEntry],
+) -> None:
+    """*Prepare*: A target Session's Turn whose start is not shown (Vibe's
+        hidden prompt) or not in the page, with a tool call a steer follows.
+    *Do*: Ask for the Turn's input, then add the model's answer after the steer.
+    *Assert*: The history names no input until an answer follows the steer, so
+        the Turn keeps the input its details name, as the local runtime keeps
+        its input until the model takes the steer.
+    """
+    # Prepare
+    projection = ApiHistoryProjection(SESSION_ID, [ROOT], inputs_from_history=True)
+    projection.reset([
+        *opening,
+        ToolCallHistoryEntry(
+            **_base("effect-read:call", 1),
+            tool_call_id="call-read",
+            tool_kind="builtin",
+            name="read_file",
+            arguments={"path": FILE},
+        ),
+        _turn_message("steer-1", 2, "user"),
+    ])
+
+    # Do
+    waiting = projection.turn_input("turn-1")
+    projection.apply(
+        HistoryEntryAddedEvent(entry=_turn_message("assistant-1", 3, "assistant"))
+    )
+
+    # Assert
+    assert (waiting, projection.turn_input("turn-1")) == (None, "steer-1")
+
+
+@pytest.mark.parametrize("inputs_from_history", [True, False], ids=["target", "local"])
+def test_only_a_shown_user_message_or_an_unread_entry_may_be_a_turns_input(
+    inputs_from_history: bool,
+) -> None:
+    """*Prepare*: A page holding Vibe's hidden prompt, a subagent's result and
+        a user message.
+    *Do*: Ask which may be a Turn's input, and for an entry outside the page.
+    *Assert*: On a target Session the hidden prompt and the result may not, as
+        the local runtime names neither; a local Session's Turns keep theirs.
+    """
+    # Prepare
+    projection = ApiHistoryProjection(
+        SESSION_ID, [ROOT], inputs_from_history=inputs_from_history
+    )
+    projection.reset([
+        _turn_message("retry-1", 0, "user", injected=True),
+        _target_result({"outcome": "completed", "output": "done"}).model_copy(
+            update={"index": 1}
+        ),
+        _turn_message("user-1", 2, "user"),
+    ])
+
+    # Do
+    may_be = {
+        entry_id: projection.may_be_input(entry_id)
+        for entry_id in ["retry-1", "result-1", "user-1", "unread-1"]
+    }
+
+    # Assert
+    assert may_be == {
+        "retry-1": not inputs_from_history,
+        "result-1": not inputs_from_history,
+        "user-1": True,
+        "unread-1": True,
+    }
+
+
+def test_a_notice_context_or_subagent_result_names_no_input_as_on_the_local_runtime() -> (
+    None
+):
+    """*Prepare*: A target Session's Turn holding a Vibe notice, a subagent's
+        result and shown context sent to the model after its message.
+    *Do*: Project it.
+    *Assert*: None names an input: the local runtime links none of them.
+    """
+    # Prepare
+    entries: list[HistoryEntry] = [
+        _turn_message("user-1", 0, "user"),
+        NoticeHistoryEntry(
+            **_base("notice-1", 1),
+            level="info",
+            message="Agent changed",
+            details={"kind": "agent_changed", "agentName": "plan"},
+        ),
+        _target_result({
+            "outcome": "failed",
+            "error": {"message": "Timed out.", "retryable": True},
+        }).model_copy(update={"index": 2}),
+        InputContextMessageHistoryEntry(
+            **_base("context-1", 3),
+            content=[TextContentBlock(text="CI failed: lint")],
+            annotations={"vibe.userDisplayContent": _SUBSCRIPTION_DISPLAY},
+        ),
+    ]
+
+    # Do
+    history = ApiHistoryProjection(SESSION_ID, [ROOT], inputs_from_history=True).reset(
+        entries
+    )
+
+    # Assert
+    assert {entry.id: entry.input_entry_id for entry in history} == dict.fromkeys([
+        entry.id for entry in history
+    ])
+    assert len(history) == 4
+
+
+def test_a_kept_read_projection_takes_a_steer_that_arrived_since() -> None:
+    """*Prepare*: Two reads of a target Session sharing kept projections: the
+        first holds the Turn's message and an answer, the second also the
+        steer before that answer.
+    *Do*: Project both.
+    *Assert*: The second read's answer names the steer, not the kept start.
+    """
+    # Prepare
+    kept = ReadProjections()
+    first = [
+        _turn_message("user-1", 0, "user"),
+        _turn_message("assistant-1", 2, "assistant"),
+    ]
+
+    # Do
+    ApiHistoryProjection(
+        SESSION_ID, [ROOT], read_projections=kept, inputs_from_history=True
+    ).reset(first)
+    second = ApiHistoryProjection(
+        SESSION_ID, [ROOT], read_projections=kept, inputs_from_history=True
+    ).reset([*first, _turn_message("steer-1", 1, "user")])
+
+    # Assert
+    assert _inputs(second)["assistant-1"] == "steer-1"
+
+
+def test_a_local_sessions_entries_keep_the_input_its_runtime_named() -> None:
+    """*Prepare*: A local Session's Turn: an answer its runtime linked to the
+        Turn's message, and a notice it linked to none.
+    *Do*: Project it, as a local Session (the default) and as if its inputs
+        came from history.
+    *Assert*: The local Session shows exactly the runtime's links. Worked out
+        from history, the runtime's link still wins over the history's.
+    """
+    # Prepare
+    answer = MessageHistoryEntry(
+        **_base("assistant-1", 1),
+        role="assistant",
+        content=[TextContentBlock(text="Done")],
+        annotations={"vibe.inputEntryId": "other-1"},
+    )
+    entries = [_turn_message("user-1", 0, "user"), answer]
+
+    # Do
+    local = ApiHistoryProjection(SESSION_ID, [ROOT]).reset([
+        *entries,
+        _turn_message("assistant-2", 2, "assistant"),
+    ])
+    recomputed = ApiHistoryProjection(
+        SESSION_ID, [ROOT], inputs_from_history=True
+    ).reset(entries)
+
+    # Assert
+    assert _inputs(local) == {
+        "user-1": None,
+        "assistant-1": "other-1",
+        "assistant-2": None,
+    }
+    assert _inputs(recomputed) == {"user-1": None, "assistant-1": "other-1"}
+
+
+def _wait_entries(tool_kind: Literal["builtin", "local"]) -> list[HistoryEntry]:
+    return [
+        ToolCallHistoryEntry(
+            **_base("wait-1:call", 2),
+            tool_call_id="call-wait",
+            tool_kind=tool_kind,
+            name="wait",
+            arguments={"timeout_ms": 120_000},
+        ),
+        ToolResultHistoryEntry(
+            **_base("wait-1:result", 3, generating=True),
+            tool_call_id="call-wait",
+            name="wait",
+        ),
+    ]
+
+
+def test_a_target_wait_is_the_local_runtimes_wait() -> None:
+    """*Prepare*: A running ``wait``, the built-in the target runtime names as
+        the model calls it.
+    *Do*: Reset a projection from it.
+    *Assert*: It shows as the local runtime's ``self.wait``, waiting for
+        background work, so clients show the Turn as waiting.
+    """
+    # Do
+    entry = _public(_projection(_wait_entries("builtin")), "wait-1")
+
+    # Assert
+    assert entry["title"] == "self.wait"
+    assert entry["detail"]["toolName"] == "self.wait"
+    assert entry["detail"]["display"]["statusText"] == "Waiting for background work"
+
+
+def test_a_provided_tool_named_wait_keeps_its_name() -> None:
+    entry = _public(_projection(_wait_entries("local")), "wait-1")
+
+    assert entry["detail"]["toolName"] == "wait"
+
+
+@pytest.mark.parametrize(
+    ("level", "details", "expected_code"),
+    [
+        pytest.param(
+            "warning",
+            {"code": "tool_schema_not_object", "details": {"tool": "bad_tool"}},
+            "tool_schema_not_object",
+            id="core warning",
+        ),
+        pytest.param(
+            "error",
+            {"code": "request_too_long", "subject": "context"},
+            "request_too_long",
+            id="error notice",
+        ),
+    ],
+)
+def test_runtime_notice_data_extracts_warning_payload(
+    level: Literal["info", "warning", "error"],
+    details: dict[str, Any],
+    expected_code: str,
+) -> None:
+    entry = NoticeHistoryEntry(
+        **_base("notice-runtime-1", 1),
+        level=level,
+        message="Tool schema is not an object",
+        details=details,
+    )
+
+    data = runtime_notice_data(entry)
+
+    assert data == {
+        "type": "notice",
+        "message": "Tool schema is not an object",
+        "level": level,
+        "code": expected_code,
+        "details": details,
+    }
+    assert _projection([entry]).history == []
+
+
+@pytest.mark.parametrize(
+    ("notice_kind", "details"),
+    [
+        pytest.param(None, {"kind": "hook", "status": "warning"}, id="hook notice"),
+        pytest.param(None, {"kind": "goal", "event": "started"}, id="goal notice"),
+        pytest.param(
+            "tool_discovery", {"mode": "best_match", "tool_count": 3}, id="tool search"
+        ),
+        pytest.param(
+            None,
+            {"id": "n-1", "source": {"type": "process"}, "level": "info"},
+            id="notification without code",
+        ),
+        pytest.param(None, {"code": ""}, id="empty code"),
+        pytest.param(None, None, id="no details"),
+    ],
+)
+def test_runtime_notice_data_skips_non_runtime_notices(
+    notice_kind: Literal["tool_discovery"] | None, details: dict[str, Any] | None
+) -> None:
+    entry = NoticeHistoryEntry(
+        **_base("notice-other-1", 1),
+        level="warning",
+        notice_kind=notice_kind,
+        message="Other notice",
+        details=details,
+    )
+
+    assert runtime_notice_data(entry) is None

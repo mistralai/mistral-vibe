@@ -2,12 +2,19 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Coroutine
+from contextlib import suppress
 from pathlib import Path
+import time
 from typing import Any
 
 from vibe.acp.commands.registry import AcpCommandRegistry
+from vibe.acp.exceptions import TurnAlreadyRunningError, is_disk_unwritable
+from vibe.app_server.client import AppServerConnectionClosed
+from vibe.app_server.protocol import AppServerResponseError
 from vibe.app_server.session import AppServerSession
 from vibe.observability.logging import logger
+
+_TURN_RECHECK_SECONDS = 1.0
 
 
 class AcpSession:
@@ -23,11 +30,65 @@ class AcpSession:
         self.app_server = app_server
         self.cwd = cwd
         self.commands = commands
+        self.last_update_at = time.monotonic()
         self._accepting_tasks = True
         self.closing = False
         self._closed = False
         self._close_lock = asyncio.Lock()
         self._tasks: set[asyncio.Task[None]] = set()
+        self._prompt_in_flight = False
+        self._cancels = 0
+        self._cancels_before_prompt = 0
+        self._session_changed = asyncio.Event()
+        self._unsolicited_events_ended = False
+
+    @property
+    def cancel_count(self) -> int:
+        return self._cancels
+
+    def start_prompt(self, cancels_before: int) -> None:
+        # `cancels_before` is `cancel_count` when the prompt request arrived.
+        if self._prompt_in_flight:
+            raise TurnAlreadyRunningError
+        self._prompt_in_flight = True
+        self._cancels_before_prompt = cancels_before
+
+    def end_prompt(self) -> None:
+        self._prompt_in_flight = False
+
+    def unsolicited_event_arrived(self) -> None:
+        self._session_changed.set()
+
+    def unsolicited_events_ended(self) -> None:
+        self._unsolicited_events_ended = True
+        self._session_changed.set()
+
+    @property
+    def prompt_cancelled(self) -> bool:
+        return self._prompt_in_flight and self._cancels != self._cancels_before_prompt
+
+    async def wait_for_other_turn(self, *, backoff: float = 0.0) -> bool:
+        # Waits out turns no ACP prompt started, and at least `backoff` seconds,
+        # until session/cancel; True when such a turn ran meanwhile.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + backoff
+        other_turn_ran = False
+        while not self.prompt_cancelled and not self._unsolicited_events_ended:
+            turn_active = self.app_server.turn_active
+            other_turn_ran = other_turn_ran or turn_active
+            # The other turn's last updates and usage land before this prompt starts.
+            active = turn_active or self.app_server.unsolicited_events_pending
+            remaining = deadline - loop.time()
+            if not active and remaining <= 0:
+                break
+            self._session_changed.clear()
+            with suppress(TimeoutError):
+                # Recheck: a turn can end without an unsolicited event waking this wait.
+                async with asyncio.timeout(
+                    _TURN_RECHECK_SECONDS if active else remaining
+                ):
+                    await self._session_changed.wait()
+        return other_turn_ran
 
     def spawn(self, coroutine: Coroutine[Any, Any, None]) -> asyncio.Task[None] | None:
         if not self._accepting_tasks:
@@ -39,9 +100,18 @@ class AcpSession:
         return task
 
     async def cancel_prompt(self) -> None:
+        self._cancels += 1
+        self._session_changed.set()
         if not self.app_server.turn_active:
             return
-        await self.app_server.interrupt()
+        try:
+            await self.app_server.interrupt()
+        except AppServerConnectionClosed:
+            logger.debug("Cancel ignored: the session's connection is closed")
+        except AppServerResponseError as exc:
+            if not is_disk_unwritable(exc.error):
+                raise
+            logger.warning("Cancel failed: the disk is full or read-only: %s", exc)
 
     async def close(self) -> None:
         self.closing = True
@@ -63,7 +133,15 @@ class AcpSession:
         self._tasks.discard(task)
         if task.cancelled():
             return
-        if error := task.exception():
+        error = task.exception()
+        if isinstance(error, ConnectionError):
+            logger.info(
+                "ACP background task stopped, client disconnected session_id=%s error=%s",
+                self.id,
+                error,
+            )
+            return
+        if error:
             logger.error(
                 "ACP background task failed session_id=%s error=%s",
                 self.id,

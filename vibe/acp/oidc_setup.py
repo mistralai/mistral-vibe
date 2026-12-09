@@ -8,6 +8,7 @@ from typing import Literal, Protocol
 from vibe.app_server.client import AppServerConnectionClosed
 from vibe.app_server.host import AppServerHost
 from vibe.app_server.protocol import AppServerResponseError
+from vibe.setup.auth._oidc_config import OidcFlow, OidcFlowPreference
 
 type OidcPollStatus = Literal["waiting", "exchanging", "completed", "failed"]
 type HostLoader = Callable[[], Awaitable[AppServerHost]]
@@ -22,10 +23,33 @@ class OidcPoll:
     status: OidcPollStatus
     authorization_url: str | None = None
     detail: str | None = None
+    verification_uri: str | None = None
+    verification_uri_complete: str | None = None
+    user_code: str | None = None
+    expires_in: int | None = None
+
+    @property
+    def sign_in_url(self) -> str | None:
+        return (
+            self.authorization_url
+            or self.verification_uri_complete
+            or self.verification_uri
+            or None
+        )
+
+    @property
+    def flow(self) -> OidcFlow | None:
+        if self.authorization_url:
+            return "browser"
+        if self.verification_uri_complete or self.verification_uri:
+            return "device"
+        return None
 
 
 class OidcSetupPort(Protocol):
-    async def start(self) -> str: ...
+    async def start(
+        self, *, flow: OidcFlowPreference | None = None, delegated: bool = False
+    ) -> str: ...
 
     async def poll(self, attempt_id: str) -> OidcPoll: ...
 
@@ -44,13 +68,12 @@ class AppServerOidcSetup:
     def __init__(self, host_loader: HostLoader) -> None:
         self._load_host = host_loader
 
-    async def start(self) -> str:
+    async def start(
+        self, *, flow: OidcFlowPreference | None = None, delegated: bool = False
+    ) -> str:
         host = await self._load_host()
         try:
-            # ACP browser-auth and browser-auth-delegated only drive the
-            # loopback browser flow (authorization_url); device-code support is
-            # tracked separately in VIBE-6324.
-            response = await host.oidc_start(flow="browser")
+            response = await host.oidc_start(flow=flow, delegated=delegated)
         except AppServerResponseError as exc:
             raise OidcSetupError(exc.error.message) from None
         except AppServerConnectionClosed as exc:
@@ -69,6 +92,10 @@ class AppServerOidcSetup:
             status=response.status,
             authorization_url=response.authorization_url,
             detail=response.detail,
+            verification_uri=response.verification_uri,
+            verification_uri_complete=response.verification_uri_complete,
+            user_code=response.user_code,
+            expires_in=response.expires_in,
         )
 
     async def cancel(self, attempt_id: str) -> None:

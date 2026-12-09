@@ -33,7 +33,7 @@ fn a_new_tool_result_stays_out_of_the_summary_request_and_goes_back_after_it() {
             tool_result.clone(),
             running(turn_id)
                 .dispatch(compaction_call("automatic", 1, 1))
-                .observe_completed_tool_result(&tool_action, &tool_result),
+                .observe_completed_tool_result(&tool_action, &tool_result, 1),
         )
         .only_action();
 
@@ -120,7 +120,7 @@ fn a_long_request_is_carried_at_a_quarter_of_the_room_and_the_new_tool_result_go
             tool_result.clone(),
             running(turn_id)
                 .dispatch(compaction_call("automatic", 1, 1))
-                .observe_completed_tool_result(&tool_action, &tool_result),
+                .observe_completed_tool_result(&tool_action, &tool_result, 1),
         )
         .only_action();
 
@@ -201,7 +201,7 @@ fn a_huge_task_message_and_a_new_tool_result_over_the_threshold_both_give_way() 
             tool_result.clone(),
             running(turn_id)
                 .dispatch(compaction_call("automatic", 1, 1))
-                .observe_completed_tool_result(&tool_action, &tool_result),
+                .observe_completed_tool_result(&tool_action, &tool_result, 1),
         )
         .only_action();
 
@@ -249,7 +249,7 @@ fn new_items_larger_than_the_threshold_come_back_as_a_reduced_view() {
             tool_result.clone(),
             running(turn_id)
                 .dispatch(compaction_call("automatic", 1, 1))
-                .observe_completed_tool_result(&tool_action, &tool_result),
+                .observe_completed_tool_result(&tool_action, &tool_result, 1),
         )
         .only_action();
 
@@ -277,6 +277,68 @@ fn new_items_larger_than_the_threshold_come_back_as_a_reduced_view() {
     let resumed_text = Value::from(action_messages(&resumed).to_vec()).to_string();
     assert!(!resumed_text.contains(&tool_output));
     assert!(!resumed_text.contains("\"role\":\"tool\""));
+}
+
+/// *Prepare*: Automatic compaction is enabled with a 20,000-token threshold,
+/// after an earlier exchange.
+/// *Do*: Send a message that alone exceeds the threshold, with its request at
+/// its start, then answer the summary request.
+/// *Assert*: The message is the request the model has to answer, so the
+/// rebuilt history puts it back as the last message, cut in the middle to the
+/// room left, with its start and its end, rather than as a clipped line of a
+/// reduced view. Core warns with `compaction_inputs_reduced`.
+#[test]
+fn a_new_message_larger_than_the_threshold_comes_back_cut_as_the_last_message() {
+    let turn_id = "turn-message-too-large";
+    let mut runtime = SynchronousRuntime::new_with_history(
+        automatic_compaction_config_with_threshold(20_000),
+        vec![
+            Message::user_text("Reply with exactly: Output 1"),
+            assistant_text("Output 1"),
+        ],
+    );
+    let request = format!(
+        "Reply with exactly: Output 2\n{}\nend of the message",
+        "0123456789abcdef".repeat(6_000)
+    );
+    let compaction = runtime
+        .apply(
+            user_message(turn_id, &request, "queue"),
+            running(turn_id)
+                .dispatch(compaction_call("automatic", 0, 1))
+                .observe(turn_started(turn_id, &request)),
+        )
+        .only_action();
+
+    let resumed = runtime
+        .apply(
+            summary_completion(&compaction, "summary"),
+            running(turn_id)
+                .dispatch(llm_call(0))
+                .observe(context_compacted(turn_id, &compaction, "summary"))
+                .observe(inputs_reduced_with_cuts(turn_id, 2, None, 1)),
+        )
+        .only_action();
+    let messages = action_messages(&resumed);
+    let texts = messages.iter().filter_map(message_text).collect::<Vec<_>>();
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.starts_with(REDUCED_VIEW_HEADER)),
+        "nothing is left for a reduced view: {texts:?}"
+    );
+    let last = messages.last().expect("the rebuilt history has messages");
+    assert_eq!(last["role"], "user");
+    let cut = message_text(last).expect("the last message has text");
+    assert!(cut.starts_with("Reply with exactly: Output 2\n0123456789abcdef"));
+    assert!(cut.ends_with("0123456789abcdef\nend of the message"));
+    assert!(cut.contains(TRUNCATION_MARKER_END));
+    assert!(
+        cut.len() > request.len() / 2,
+        "the cut keeps most of the room: {} of {} bytes",
+        cut.len(),
+        request.len()
+    );
 }
 
 #[test]

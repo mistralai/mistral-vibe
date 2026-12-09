@@ -1,25 +1,36 @@
 """Run Sessions on the target runtime.
 
 Operations not yet routed to the target runtime are refused rather than sent
-to the local one. The store loads only to start, reopen, delete or title a
-Session, to find the folder of one it saved, or to read the model of one saved
-without its model pin.
+to the local one. The store loads only to start, reopen, fork, delete, title,
+archive or preview a Session, to list them once one is saved, to find the
+folder of one it saved, or to read the model of one saved without its model
+pin.
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Collection
+from dataclasses import dataclass
+import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Never, cast
+from typing import TYPE_CHECKING, Any, Never, cast
 
 from mistralai_vibe_local_harness.session_protocol import (
+    IdleSessionStatus,
+    PublicSession as HarnessPublicSession,
+    RunningSessionStatus,
     SessionReadParams as HarnessSessionReadParams,
 )
-from mistralai_vibe_local_harness.vibe import HarnessTurnConflictError
+from mistralai_vibe_local_harness.vibe import (
+    HarnessSessionListItem,
+    HarnessSessionReadResult,
+    HarnessTurnConflictError,
+)
 from mistralai_vibe_local_harness.vibe._session_id import generate_session_id
 from mistralai_vibe_local_harness.vibe._storage import SessionPin
 from vibe.app_server._execution import raise_if_cancelled
+from vibe.app_server._harness_errors import harness_call
 from vibe.app_server._runtime_host_port import (
     TARGET_JOURNAL,
     LocalOnlyOperation,
@@ -33,14 +44,20 @@ from vibe.app_server._session_backend_port import SessionBackendError
 from vibe.app_server._session_data_store import read_session_metadata
 from vibe.app_server._target_session_pins import read_target_pins
 from vibe.app_server.protocol import ProtocolErrorCode
+from vibe.core.session.session_loader import METADATA_FILENAME
 from vibe.observability.logging import logger
+from vibe.utils.io import FileSignature, file_signature
 
 if TYPE_CHECKING:
     from mistralai_vibe_local_harness.session_protocol import SessionSnapshot
     from vibe.app_server._http_pool import SharedHttpTransportPool
+    from vibe.app_server._runtime_host_port import ClosedContext
     from vibe.app_server._runtime_session_port import RuntimeSessionPort
     from vibe.app_server._session_api_commands import SessionApiCommands
     from vibe.app_server._target_session_store import TargetSessionStore
+    from vibe.app_server._unified_harness_backend_adapter import (
+        UnifiedRuntimeDerivation,
+    )
 
 
 class TargetRuntimeHost:
@@ -52,6 +69,10 @@ class TargetRuntimeHost:
         self._storage_root = storage_root
         self._http_pool = http_pool
         self._store: TargetSessionStore | None = None
+        # Each Session's folders and starter, read again only once its ``meta.json``
+        # changed.
+        self._recorded: dict[str, tuple[FileSignature, _Recorded]] = {}
+        self._folders = _SessionFolders()
 
     @property
     def runtime_type(self) -> RuntimeType:
@@ -84,15 +105,42 @@ class TargetRuntimeHost:
             )
         return await self._loaded().open(session_id, request, create=False)
 
+    async def fork(
+        self, source_id: str, request: OpenRequest, *, entry_id: str | None
+    ) -> tuple[OpenedSession, UnifiedRuntimeDerivation]:
+        opened = await harness_call(
+            self._loaded().fork(source_id, request, entry_id=entry_id)
+        )
+        return opened, request.derivation
+
     async def close_session(self, session: RuntimeSessionPort) -> None:
         if self._store is not None:
             await self._store.close_session(session)
 
-    async def rename(self, session_id: str, title: str) -> Never:
-        target_unsupported("Renaming a Session")
+    async def rename(
+        self, session_id: str, title: str, *, closed_context: ClosedContext
+    ) -> None:
+        del closed_context
+        await self._loaded().write_title(
+            session_id, title, closed=lambda: self._closed_folder(session_id)
+        )
 
     async def write_title(self, session_id: str, title: str) -> None:
         await self._loaded().write_title(session_id, title)
+
+    async def archive(
+        self, session_id: str, archived: bool, *, closed_context: ClosedContext
+    ) -> None:
+        del closed_context
+        await self._loaded().archive(
+            session_id, archived, closed=lambda: self._closed_folder(session_id)
+        )
+
+    async def _closed_folder(self, session_id: str) -> tuple[str, None]:
+        cwd = await self.session_cwd(session_id)
+        if cwd is None:
+            raise _not_found(session_id)
+        return cwd, None
 
     async def read_closed(
         self,
@@ -103,18 +151,96 @@ class TargetRuntimeHost:
     ) -> Never:
         target_unsupported("Reading a closed Session")
 
+    async def read_preview(
+        self,
+        params: HarnessSessionReadParams,
+        *,
+        resuming_owner: object = None,
+        resuming_session_ids: Collection[str] | None = None,
+    ) -> HarnessSessionReadResult:
+        """Unlike ``read_closed``, reads it through a short-lived runtime manager.
+
+        The read loads nothing, so a Turn a stopped process left unfinished is
+        previewed as saved. It needs nothing of the folder's setup, so a broken
+        config there does not fail it.
+        """
+        session_id = params.session_id
+        cwd = await self.session_cwd(session_id)
+        if cwd is None:
+            raise _not_found(session_id)
+        snapshot = await self._loaded().read_preview(
+            session_id, cwd, params.history_limit
+        )
+        return HarnessSessionReadResult(
+            snapshot=snapshot,
+            cwd=cwd,
+            started_by_session_id=self.started_by(session_id),
+        )
+
+    def started_by(self, session_id: str) -> str | None:
+        """The Session whose attached start started it, from its ``meta.json``."""
+        return self._saved_record(
+            sessions_dir(self._storage_root), session_id
+        ).started_by
+
     async def delete(
         self, session_id: str, *, owner: object | None = None
     ) -> list[str]:
-        return await self._loaded().delete(session_id, owner=owner)
+        deleted = await self._loaded().delete(session_id, owner=owner)
+        for deleted_id in deleted:
+            self._recorded.pop(deleted_id, None)
+        return deleted
 
     async def session_cwd(self, session_id: str) -> str | None:
-        metadata = await asyncio.to_thread(
-            read_session_metadata, sessions_dir(self._storage_root) / session_id
+        return await asyncio.to_thread(
+            self._saved_cwd, sessions_dir(self._storage_root), session_id
         )
-        if metadata is None:
-            return None
-        return metadata.environment.get("working_directory")
+
+    async def list_sessions(self) -> list[HarnessSessionListItem]:
+        sessions = sessions_dir(self._storage_root)
+        if self._store is None and not await asyncio.to_thread(
+            self._folders.any_saved, sessions
+        ):
+            return []
+        store = self._loaded()
+        catalog = await store.catalog()
+        # The catalog has no Turn state: a Turn runs only in an open here.
+        turns = {session.id: store.active_turn_id(session.id) for session in catalog}
+
+        def listed() -> list[HarnessSessionListItem]:
+            return [
+                HarnessSessionListItem(
+                    session=HarnessPublicSession(
+                        id=session.id,
+                        root_session_id=session.root_session_id,
+                        title=session.title,
+                        preview=session.preview,
+                        status=IdleSessionStatus()
+                        if (turn := turns[session.id]) is None
+                        else RunningSessionStatus(active_turn_id=turn),
+                        created_at=session.created_at,
+                        updated_at=session.updated_at,
+                    ),
+                    cwd=(saved := self._saved_record(sessions, session.id)).cwd,
+                    origin_cwd=saved.origin,
+                    started_by_session_id=saved.started_by,
+                )
+                for session in catalog
+            ]
+
+        return await asyncio.to_thread(listed)
+
+    def _saved_cwd(self, sessions: Path, session_id: str) -> str | None:
+        return self._saved_record(sessions, session_id).cwd
+
+    def _saved_record(self, sessions: Path, session_id: str) -> _Recorded:
+        signature = file_signature(sessions / session_id / METADATA_FILENAME)
+        cached = self._recorded.get(session_id)
+        if cached is not None and signature is not None and cached[0] == signature:
+            return cached[1]
+        folders = _read_record(sessions / session_id)
+        self._recorded[session_id] = (signature, folders)
+        return folders
 
     async def reopen_cwd(self, session_id: str) -> str | None:
         """The folder the runtime saved for the Session, else ``meta.json``'s.
@@ -190,6 +316,39 @@ class TargetRuntimeHost:
             )
         return pins
 
+    async def check_summarizable(
+        self, session_id: str, entry_id: str, *, scope: Any
+    ) -> Any:
+        from vibe.app_server._target_summarize import check_summarizable
+
+        async with self._loaded()._using_execution(session_id) as execution:
+            return await check_summarizable(execution, entry_id, scope=scope)
+
+    async def summarize(
+        self,
+        session_id: str,
+        entry_id: str,
+        *,
+        scope: Any,
+        summary: str,
+        message: str,
+        expected_last_entry_id: str | None,
+    ) -> None:
+        from vibe.app_server._target_summarize import summarize
+
+        async with self._loaded()._using_execution(session_id) as execution:
+            await summarize(
+                execution,
+                entry_id,
+                scope=scope,
+                summary=summary,
+                message=message,
+                expected_last_entry_id=expected_last_entry_id,
+            )
+
+    def turn_limit(self, session_id: str) -> int | None:
+        return None if self._store is None else self._store.turn_limit(session_id)
+
     async def close(self) -> None:
         if self._store is not None:
             await self._store.close()
@@ -206,6 +365,55 @@ class TargetRuntimeHost:
                 ),
             )
         return self._store
+
+
+def _not_found(session_id: str) -> SessionBackendError:
+    return SessionBackendError(
+        ProtocolErrorCode.NOT_FOUND, f"Session not found: {session_id}"
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _Recorded:
+    cwd: str | None
+    origin: str | None
+    """Where a moved Session started; a folder filter matches it, as it does a
+    moved local Session. ``None`` while it has not moved."""
+    started_by: str | None = None
+    """The Session whose attached start started this one."""
+
+
+def _read_record(folder: Path) -> _Recorded:
+    metadata = read_session_metadata(folder)
+    if metadata is None:
+        return _Recorded(None, None)
+    cwd = metadata.environment.get("working_directory")
+    origin = metadata.origin_directory
+    return _Recorded(
+        cwd, origin if origin != cwd else None, metadata.started_by_session_id
+    )
+
+
+class _SessionFolders:
+    """The Sessions folder's entries, listed again only once its mtime moves."""
+
+    def __init__(self) -> None:
+        self._listed: tuple[int, tuple[str, ...]] | None = None
+
+    def any_saved(self, sessions: Path) -> bool:
+        """Whether the target runtime saved a Session here, without loading it."""
+        try:
+            # Read before the listing: a change in between lists again next time.
+            changed = sessions.stat().st_mtime_ns
+            if self._listed is None or self._listed[0] != changed:
+                with os.scandir(sessions) as entries:
+                    names = tuple(entry.name for entry in entries)
+                self._listed = (changed, names)
+        except OSError:
+            return False
+        return any(
+            (sessions / name / TARGET_JOURNAL).is_file() for name in self._listed[1]
+        )
 
 
 class TargetRuntimeHosts:

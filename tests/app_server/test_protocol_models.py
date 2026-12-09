@@ -385,6 +385,7 @@ def test_session_start_wraps_vibe_configuration_in_agent_config() -> None:
             "maxPrice": None,
             "maxSessionTokens": None,
             "headless": True,
+            "todoPlan": True,
             "trustWorkspace": False,
             "mcpServers": [],
             "terminalKey": None,
@@ -439,6 +440,61 @@ def test_initialize_takes_the_client_instance_desktop_reports() -> None:
     assert params.client_instance == (
         "/Users/me/Library/Application Support/le-chat-desktop"
     )
+
+
+def test_initialize_takes_the_client_environment_and_folder() -> None:
+    params = validate_wire(
+        InitializeParams,
+        {
+            "clientInfo": {"name": "vibe_cli", "version": "1.2.3"},
+            "environment": {
+                "vars": {"PATH": "/usr/bin", "MISTRAL_API_KEY": "secret"},
+                "cwd": "/work/project",
+            },
+        },
+    )
+
+    assert params.environment is not None
+    assert params.environment.vars == {"PATH": "/usr/bin", "MISTRAL_API_KEY": "secret"}
+    assert params.environment.cwd == "/work/project"
+    assert "secret" not in repr(params)
+
+
+def test_initialize_drops_the_hidden_windows_drive_variables() -> None:
+    params = validate_wire(
+        InitializeParams,
+        {
+            "clientInfo": {"name": "vibe_cli", "version": "1.2.3"},
+            "environment": {"vars": {"=C:": "C:\\work", "PATH": "C:\\bin"}},
+        },
+    )
+
+    assert params.environment is not None
+    assert params.environment.vars == {"PATH": "C:\\bin"}
+
+
+@pytest.mark.parametrize(
+    "environment",
+    [
+        pytest.param({"cwd": "relative/folder"}, id="relative-cwd"),
+        pytest.param({"vars": {"A=B": "x"}}, id="name-with-equals"),
+        pytest.param({"vars": {"": "x"}}, id="empty-name"),
+        pytest.param({"vars": {"A": "x\0y"}}, id="nul-in-value"),
+    ],
+)
+def test_initialize_refuses_an_environment_a_process_cannot_take(
+    environment: dict[str, object],
+) -> None:
+    with pytest.raises(ValidationError) as caught:
+        validate_wire(
+            InitializeParams,
+            {
+                "clientInfo": {"name": "vibe_cli", "version": "1.2.3"},
+                "environment": environment,
+            },
+        )
+
+    assert "x\0y" not in str(caught.value.errors(include_input=False))
 
 
 def test_initialize_ignores_capabilities_this_server_does_not_know() -> None:
@@ -1160,6 +1216,9 @@ def test_subscription_methods_are_advertised_and_hide_the_ledger() -> None:
                 "enabled": True,
                 "state": "paused",
                 "pauseReason": "budget_exhausted",
+                "archiveOnMerge": False,
+                "enabledBy": None,
+                "archiveOnMergeByDefault": False,
             }
         ],
         "autoFixable": [],
@@ -1167,6 +1226,19 @@ def test_subscription_methods_are_advertised_and_hide_the_ledger() -> None:
     assert updated["available"] is False
     assert "ledger" not in str(updated)
     assert set_params.enabled is False
+    assert set_params.archive_on_merge is None
+
+
+def test_subscription_set_needs_something_to_set() -> None:
+    base = {"sessionId": "s1", "externalKey": "github.com/o/r/pull/1"}
+
+    with pytest.raises(ValidationError):
+        validate_wire(SubscriptionsSetParams, base)
+    archive_only = validate_wire(
+        SubscriptionsSetParams, {**base, "archiveOnMerge": True}
+    )
+    assert archive_only.enabled is None
+    assert archive_only.archive_on_merge is True
 
 
 def test_cumulative_budgets_validate_values_in_every_mode() -> None:

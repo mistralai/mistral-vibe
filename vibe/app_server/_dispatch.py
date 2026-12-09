@@ -18,6 +18,7 @@ class DispatchResult:
     session_attached: bool = False
     # The attach checked the client could answer the session's open callbacks.
     callbacks_checked: bool = False
+    events_flushed: bool = False
 
 
 class RequestFailure(Exception):

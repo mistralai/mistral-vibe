@@ -63,6 +63,14 @@ impl EventLoop {
                 state.redraw_pending = true;
                 continue;
             }
+            // A deferred slash command runs once the turn, compaction or queue ahead of it is done.
+            if crate::commands::submission::flush_pending(
+                &mut self.app,
+                &self.client,
+                &self.config_tx,
+            ) {
+                state.redraw_pending = true;
+            }
             if self.app.approval.has_capacity() && crate::question_app::has_capacity(&self.app) {
                 if let Some(notification) = deferred_notification.take() {
                     if !event_handler::apply_notification(
@@ -285,7 +293,9 @@ impl EventLoop {
                     crate::mcp::background_refresh(&mut self.app, &self.client);
                 }
                 Some(command) = sources.commands.recv() => {
-                    apply_command(&mut self.app, &self.client, command);
+                    if apply_command(&mut self.app, &self.client, command) {
+                        return Ok(LoopExit::Quit(QuitReason::User));
+                    }
                     state.redraw_pending = true;
                 }
                 event = next_input(input, &mut state.deferred_input) => match handle_input_batch(

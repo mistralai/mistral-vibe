@@ -8,8 +8,8 @@ pub mod transcripts;
 mod view;
 
 pub use child::{
-    Event, Severity, MAX_CACHED_SUBAGENT_TRANSCRIPTS, READY_MESSAGE, READ_ONLY_MESSAGE,
-    REFRESH_DEBOUNCE,
+    failed_message, Event, Severity, MAX_CACHED_SUBAGENT_TRANSCRIPTS, READY_MESSAGE,
+    READ_ONLY_MESSAGE, REFRESH_DEBOUNCE,
 };
 pub use display::StatusTone;
 pub use display::{display_name, is_active, status_label, status_tone, subagent_loading_status};
@@ -67,6 +67,22 @@ impl Subagents {
         self.sessions = children;
         self.sessions
             .sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        self.prime_active();
+    }
+
+    /// Match the active set to the snapshot: its running and blocked children
+    /// are active, so a later idle or failed update still announces its ready
+    /// or error row; settled or gone children are not.
+    pub fn prime_active(&mut self) {
+        let sessions = &self.sessions;
+        self.transcripts.active_session_ids.retain(|id| {
+            sessions
+                .iter()
+                .any(|child| &child.id == id && is_active(child.status))
+        });
+        for child in sessions.iter().filter(|child| is_active(child.status)) {
+            self.transcripts.announce_transition(child);
+        }
     }
 
     /// The viewed child's session, if still present.

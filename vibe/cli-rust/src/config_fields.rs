@@ -12,6 +12,7 @@ pub struct ConfigField {
     pub path: String,
     pub raw_value: Value,
     pub kind: String,
+    /// False when the admin config sets the value: `/config` shows it read-only.
     pub writable: bool,
     pub overridden: bool,
     pub enum_choices: Vec<String>,

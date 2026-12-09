@@ -1,15 +1,28 @@
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import partial
 import os
+from threading import Lock
 from types import MappingProxyType
+from typing import TYPE_CHECKING, Protocol
 
+from vibe.utils.dotenv_file import DotenvFile
+from vibe.utils.env_names import lookup, names_ignore_case
 from vibe.utils.keyring import get_api_key_from_keyring
 from vibe.utils.secrets import holding_secrets
+from vibe.utils.session_environment import (
+    SessionEnvironment,
+    current_session_environment,
+    using_session_environment,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 class ApiKeySource(StrEnum):
@@ -17,6 +30,8 @@ class ApiKeySource(StrEnum):
 
     SESSION = "session"
     ENVIRONMENT = "environment"
+    HELD = "held"
+    ENV_FILE = "env_file"
     KEYRING = "keyring"
 
 
@@ -24,10 +39,10 @@ class ApiKeySource(StrEnum):
 class ApiKeyOrigin:
     """Where one resolved key came from, and under which name.
 
-    ``env_var`` keys both sources, so it alone cannot say which answered. The
-    pair can, and the difference is what a user acts on: an environment
-    variable may hold a value they never set, while a keyring key is replaced
-    by running setup again.
+    ``env_var`` names the key in every source, so it alone cannot say which
+    answered. The pair can, and the difference is what a user acts on: an
+    environment variable may hold a value they never set, while a ``.env`` or
+    keyring key is replaced by running setup again.
     """
 
     source: ApiKeySource
@@ -39,6 +54,10 @@ class ApiKeyOrigin:
                 return f"the run's credential {self.env_var}"
             case ApiKeySource.ENVIRONMENT:
                 return f"env var {self.env_var}"
+            case ApiKeySource.HELD:
+                return f"the {self.env_var} setup holds in this process"
+            case ApiKeySource.ENV_FILE:
+                return f"{self.env_var} in $VIBE_HOME/.env"
             case ApiKeySource.KEYRING:
                 return "the keyring"
 
@@ -69,18 +88,23 @@ _ambient_mistral_api_key_allowed: ContextVar[bool] = ContextVar(
 
 @contextmanager
 def connection_api_key_policy(
-    *, allow_cli_oidc: bool = True, allow_ambient_mistral_api_key: bool = True
+    *,
+    allow_cli_oidc: bool = True,
+    allow_ambient_mistral_api_key: bool = True,
+    environment: SessionEnvironment | None = None,
 ) -> Iterator[None]:
     """Scope CLI OIDC and ambient ``MISTRAL_API_KEY`` access to one connection.
 
     Inherited by ``asyncio.create_task`` and ``asyncio.to_thread`` workers so
     multiplexed connections in a single ``vibe-app-server`` process stay
-    isolated from one another.
+    isolated from one another. ``environment``, the one the connection sent,
+    replaces the process environment for what runs inside.
     """
     oidc_token = _cli_oidc_allowed.set(allow_cli_oidc)
     mistral_token = _ambient_mistral_api_key_allowed.set(allow_ambient_mistral_api_key)
     try:
-        yield
+        with using_session_environment(environment):
+            yield
     finally:
         _ambient_mistral_api_key_allowed.reset(mistral_token)
         _cli_oidc_allowed.reset(oidc_token)
@@ -103,21 +127,317 @@ def session_credentials(values: Mapping[str, str]) -> Iterator[None]:
             _session_credentials.reset(token)
 
 
-def active_api_key(
-    *, env_value: str | None, keyring_value: str | None
-) -> tuple[ApiKeySource, str] | None:
-    """The winning credential and its source, or ``None`` when neither holds one.
-
-    The precedence rule shared by resolution and ``/status``: a truthy
-    environment value wins, otherwise the keyring decides. Inputs are
-    already-collected values, so callers own when (and whether) the keyring
-    is read — resolution touches it only when the environment holds nothing.
+def has_session_credential(env_key: str) -> bool:
+    """Whether the active ``session_credentials`` scope provides a non-blank
+    value for ``env_key``.
     """
-    if env_value:
-        return ApiKeySource.ENVIRONMENT, env_value
-    if keyring_value:
-        return ApiKeySource.KEYRING, keyring_value
+    if not env_key:
+        return False
+    credentials = _session_credentials.get()
+    if credentials is None:
+        return False
+    value = credentials.get(env_key)
+    return bool(value and value.strip())
+
+
+# Keys setup stored that the stores cannot serve, by environment variable
+# name: one nothing could persist, or one a stale ``$VIBE_HOME/.env`` copy setup
+# could not remove would shadow. They last as long as the process. Setup never
+# writes ``os.environ``, which every connection and command of the process
+# would inherit.
+_held_api_keys: dict[str, str] = {}
+# Names of the keys setup saved to ``$VIBE_HOME/.env`` in this process: a child
+# starts with what the file holds for them now (``child_process_environ``).
+_env_file_api_key_names: set[str] = set()
+# Keys setup saved to the keyring in this process, for children only
+# (``child_process_environ``), as main's ``os.environ`` write gave them:
+# resolution reads the keyring itself, and a spawn never reads the keyring.
+_keyring_api_keys_for_children: dict[str, str] = {}
+_held_api_keys_lock = Lock()
+_vibe_home_dotenv = DotenvFile()
+
+
+def hold_process_api_key(env_key: str, api_key: str) -> None:
+    """Use ``api_key`` for ``env_key`` ahead of ``.env`` and the keyring, but
+    after a key the parent environment exports, until the process ends or setup
+    stores or removes the key again.
+    """
+    with _held_api_keys_lock:
+        _held_api_keys[env_key] = api_key
+
+
+def note_api_key_saved_to_env_file(env_key: str) -> None:
+    """Setup saved ``env_key`` to ``$VIBE_HOME/.env``: children of this process
+    get what the file holds for it from now on, unless the shell exports it.
+    """
+    with _held_api_keys_lock:
+        _env_file_api_key_names.add(env_key)
+
+
+def note_api_key_saved_to_keyring(env_key: str, api_key: str) -> None:
+    """Setup saved ``api_key`` to the keyring for ``env_key``: children of this
+    process get it from now on, after a key the shell exports, the key setup
+    holds and what ``.env`` holds now. Resolution never reads this copy.
+    """
+    with _held_api_keys_lock:
+        _keyring_api_keys_for_children[env_key] = api_key
+
+
+def forget_keyring_api_key_for_children(env_key: str) -> None:
+    """Setup removed ``env_key`` from the keyring, or tried to: children stop
+    getting the copy ``note_api_key_saved_to_keyring`` kept.
+    """
+    with _held_api_keys_lock:
+        _keyring_api_keys_for_children.pop(env_key, None)
+
+
+def _setup_api_key_names() -> set[str]:
+    """The names of the keys setup holds or saved in this process."""
+    with _held_api_keys_lock:
+        return (
+            set(_held_api_keys)
+            | _env_file_api_key_names
+            | set(_keyring_api_keys_for_children)
+        )
+
+
+def release_process_api_key(env_key: str) -> bool:
+    """Forget everything setup keeps in this process for ``env_key``: the key
+    it holds, and what it saved for children. Whether a key was held.
+    """
+    with _held_api_keys_lock:
+        _env_file_api_key_names.discard(env_key)
+        _keyring_api_keys_for_children.pop(env_key, None)
+        return _held_api_keys.pop(env_key, None) is not None
+
+
+def _keyring_api_key_for_children(env_key: str) -> str | None:
+    with _held_api_keys_lock:
+        return _keyring_api_keys_for_children.get(env_key)
+
+
+def held_process_api_key(env_key: str) -> str | None:
+    """The key ``hold_process_api_key`` holds for ``env_key``, if any."""
+    with _held_api_keys_lock:
+        return _held_api_keys.get(env_key)
+
+
+def inherited_api_key(
+    env_key: str, environ: Mapping[str, str] = os.environ
+) -> str | None:
+    """``env_key`` as the parent environment exported it.
+
+    A value Vibe itself loaded from ``$VIBE_HOME/.env`` at start is not one:
+    the file, as it is now, answers for it (``env_file_value``).
+    """
+    value = environ.get(env_key)
+    if not value:
+        return None
+    # Lazy: ``vibe.core.config`` is too heavy for the startup import path.
+    from vibe.core.config import EnvValueOrigin, env_value_origin
+
+    if env_value_origin(env_key) is EnvValueOrigin.VIBE_HOME_ENV_FILE:
+        return None
+    return value
+
+
+def env_file_values(path: Path) -> Mapping[str, str] | None:
+    """``path``'s values through the one ``.env`` reader: ``None`` when they
+    cannot be read (``env_file_value_in`` states what answers then).
+    """
+    return _vibe_home_dotenv.values(path)
+
+
+def env_file_value(name: str, environ: Mapping[str, str] = os.environ) -> str | None:
+    """``name`` in ``$VIBE_HOME/.env`` as the file is now, under
+    ``env_file_value_in``'s rule. Any variable the file sets, not only an API
+    key: proxy settings go through here too.
+    """
+    from vibe.core.paths import GLOBAL_ENV_FILE
+
+    return env_file_value_in(env_file_values(GLOBAL_ENV_FILE.path), name, environ)
+
+
+def env_file_value_in(
+    values: Mapping[str, str] | None, name: str, environ: Mapping[str, str] = os.environ
+) -> str | None:
+    """``name`` from ``$VIBE_HOME/.env``'s ``values`` as just read.
+
+    The one rule for a file whose values cannot be read (``values`` is
+    ``None``): the value loaded from it at start answers. A file that is not a
+    regular file (a FIFO such as a 1Password environment file) is never read
+    again, so nothing blocks on it or drains it; one that cannot be parsed is
+    not parsed again until it changes. A missing file holds nothing.
+    """
+    if values is not None:
+        # Matched as the environment matches names: on Windows a lowercase
+        # ``mistral_api_key=`` line is the ``MISTRAL_API_KEY`` it set.
+        return lookup(values, name) or None
+    from vibe.core.config import EnvValueOrigin, env_value_origin
+
+    if env_value_origin(name) is EnvValueOrigin.VIBE_HOME_ENV_FILE:
+        return environ.get(name) or None
     return None
+
+
+def child_process_environ() -> dict[str, str]:
+    """The process environment to start a command, hook or MCP server with.
+
+    ``os.environ`` with each value the ``.env`` loader put there at start
+    replaced by what the file holds now: a key a sign-out removed, or one a
+    new sign-in moved to the keyring, never reaches a child, and a variable
+    edited in the file (a proxy setting) reaches it as edited. A key setup
+    stored in this process reaches a child at once, in resolution's order: a
+    key the shell exports stays, else the key setup holds, else what
+    ``.env`` holds now, else the key setup saved to the keyring (its copy in
+    memory: a spawn never reads the keyring). Like resolution, a context that
+    may not use the ambient ``MISTRAL_API_KEY`` (a Desktop session) never gets
+    setup's copy of it. Never writes ``os.environ``.
+    """
+    from vibe.core.config import values_loaded_from_env_file
+    from vibe.core.paths import GLOBAL_ENV_FILE
+
+    # One read for every variable: a file another process rewrites meanwhile
+    # never gives a child values from two versions of it.
+    values = env_file_values(GLOBAL_ENV_FILE.path)
+    loaded = values_loaded_from_env_file()
+    env_file: dict[str, tuple[str | None, str | None]] = {
+        name: (value, env_file_value_in(values, name)) for name, value in loaded.items()
+    }
+    ambient_mistral_allowed = _ambient_mistral_api_key_allowed.get()
+    for name in _setup_api_key_names():
+        if inherited_api_key(name) is not None:
+            continue
+        if name == "MISTRAL_API_KEY" and not ambient_mistral_allowed:
+            # As in resolution: a Desktop session never borrows the CLI's key.
+            continue
+        current = (
+            held_process_api_key(name)
+            or env_file_value_in(values, name)
+            or _keyring_api_key_for_children(name)
+        )
+        env_file[name] = (loaded.get(name), current)
+    return environ_with_env_file_now(os.environ, env_file, windows=names_ignore_case())
+
+
+def environ_with_env_file_now(
+    environ: Mapping[str, str],
+    env_file: Mapping[str, tuple[str | None, str | None]],
+    *,
+    windows: bool,
+) -> dict[str, str]:
+    """``environ`` with each ``.env`` variable (name: its value loaded at
+    start, ``None`` if the loader did not set it, and the file's value now,
+    ``None`` once removed) set to the file's value now, or dropped. On Windows a name matches whatever its case, as
+    the environment there treats names: an ``https_proxy`` line still drops or
+    replaces the ``HTTPS_PROXY`` the loader set.
+    """
+    result = dict(environ)
+    for name, (loaded, current) in env_file.items():
+        if current == loaded:
+            continue
+        if windows:
+            folded = name.casefold()
+            result = {
+                key: value for key, value in result.items() if key.casefold() != folded
+            }
+        else:
+            result.pop(name, None)
+        if current is not None:
+            result[name] = current
+    return result
+
+
+def environment_api_key(
+    env_key: str, environ: Mapping[str, str] = os.environ
+) -> str | None:
+    """``env_key`` as the environment of the session running here exports it.
+
+    With a session environment in effect (a client's, on a shared server):
+    its value, which the client's shell set (its launcher leaves ``.env``
+    values out); ``environ``, the process's own, another client's terminal,
+    is never read. Without one: the parent environment's export
+    (``inherited_api_key``).
+    """
+    environment = current_session_environment()
+    if environment is None:
+        return inherited_api_key(env_key, environ)
+    return environment.get(env_key) or None
+
+
+def api_key_sources(
+    env_key: str,
+    *,
+    env_file: Callable[[], str | None],
+    keyring: Callable[[], str | None],
+    environ: Mapping[str, str] = os.environ,
+) -> Iterator[tuple[ApiKeySource, str]]:
+    """Every source outside a session that holds ``env_key``, in precedence
+    order: the environment's export (``environment_api_key``: a client's on a
+    shared server, else the parent's), the key setup holds in this process,
+    ``$VIBE_HOME/.env`` as it is now (``env_file``), then the keyring
+    (``keyring``).
+
+    The one statement of the precedence. Resolution sends the first source;
+    ``/status``, ``setup/status`` and sign-out render the list. Lazy: a source
+    is read only when the caller asks past the ones before it, so resolution
+    touches neither the file nor the keyring while an earlier source answers,
+    and a caller that probed them already passes what it found.
+    """
+    for source, read in _source_readers(
+        env_key, env_file=env_file, keyring=keyring, environ=environ
+    ):
+        if value := read():
+            yield source, value
+
+
+def credential_set(
+    required: tuple[str, ...], optional: tuple[str, ...] = ()
+) -> dict[str, str] | None:
+    """Variables that make one credential together (an AWS key pair and its
+    session token), all from one source: the first, in ``api_key_sources``'
+    order, that holds every ``required`` name. ``optional`` names are read
+    from that source only: mixing sources would send one source's key with
+    another's secret or token. ``None`` when no source holds them all.
+    """
+    names = (*required, *optional)
+    readers = [
+        _source_readers(
+            name,
+            env_file=partial(env_file_value, name),
+            keyring=partial(get_api_key_from_keyring, name),
+        )
+        for name in names
+    ]
+    for position in range(len(readers[0])):
+        found: dict[str, str] = {}
+        for index, name in enumerate(names):
+            value = readers[index][position][1]()
+            if value:
+                found[name] = value
+            elif index < len(required):
+                break
+        else:
+            return found
+    return None
+
+
+def _source_readers(
+    env_key: str,
+    *,
+    env_file: Callable[[], str | None],
+    keyring: Callable[[], str | None],
+    environ: Mapping[str, str] = os.environ,
+) -> tuple[tuple[ApiKeySource, Callable[[], str | None]], ...]:
+    """Each source outside a session that may hold ``env_key``, in precedence
+    order, with how to read it there.
+    """
+    return (
+        (ApiKeySource.ENVIRONMENT, lambda: environment_api_key(env_key, environ)),
+        (ApiKeySource.HELD, lambda: held_process_api_key(env_key)),
+        (ApiKeySource.ENV_FILE, env_file),
+        (ApiKeySource.KEYRING, keyring),
+    )
 
 
 def uses_cli_oidc_credential(env_key: str) -> bool:
@@ -142,11 +462,14 @@ def resolve_api_key_with_origin(
 ) -> tuple[str, ApiKeyOrigin] | None:
     """The key for ``env_key`` and where it was read from, or ``None``.
 
-    The one place the precedence lives, so a key and its reported origin can
-    never disagree: the session's credentials, then ``active_api_key``'s
-    env-wins rule. The keyring read goes through its process-wide cache, so
-    asking again after a failed call costs nothing — and happens only when
-    neither the session nor the environment holds a value.
+    The session's credentials, then ``api_key_sources``' first source, so a
+    key and its reported origin can never disagree. The ``.env`` and keyring
+    reads go through process-wide caches, and each happens only when the
+    sources before it hold nothing: ``.env`` is parsed again only when it
+    changes, but an I/O error reading it is retried on every call, and a
+    failed keyring read is kept until its failure entry expires. A key setup
+    stores or removes is seen at the next call, in every connection of the
+    process.
 
     When ``allow_oidc`` is ``False``, the CLI OIDC session is bypassed and
     API-key sources are resolved directly (used by connections explicitly
@@ -161,12 +484,17 @@ def resolve_api_key_with_origin(
         return token, ApiKeyOrigin(ApiKeySource.SESSION, env_key)
     if env_key == "MISTRAL_API_KEY" and not _ambient_mistral_api_key_allowed.get():
         return None
-    env_value = os.environ.get(env_key)
-    keyring_value = None if env_value else get_api_key_from_keyring(env_key)
-    resolved = active_api_key(env_value=env_value, keyring_value=keyring_value)
-    if resolved is None:
+    first = next(
+        api_key_sources(
+            env_key,
+            env_file=lambda: env_file_value(env_key),
+            keyring=lambda: get_api_key_from_keyring(env_key),
+        ),
+        None,
+    )
+    if first is None:
         return None
-    source, token = resolved
+    source, token = first
     return token, ApiKeyOrigin(source, env_key)
 
 
@@ -186,3 +514,34 @@ def has_resolved_credential(env_key: str) -> bool:
 
         return has_stored_oidc_session()
     return resolve_api_key(env_key) is not None
+
+
+class _CredentialProvider(Protocol):
+    @property
+    def api_key_env_var(self) -> str: ...
+
+    @property
+    def uses_mistral_connection(self) -> bool: ...
+
+
+def provider_uses_cli_oidc(provider: _CredentialProvider) -> bool:
+    """Whether ``provider`` resolves its credential from the CLI OIDC session."""
+    return provider.uses_mistral_connection and uses_cli_oidc_credential(
+        provider.api_key_env_var
+    )
+
+
+def has_provider_credential(provider: _CredentialProvider) -> bool:
+    """Whether ``provider`` has a usable credential.
+
+    An empty ``api_key_env_var`` names no secret to resolve (returns ``True``).
+    CLI OIDC is consulted only for Mistral-connection providers; all other
+    providers (including generic proxies reusing ``MISTRAL_API_KEY``) resolve
+    an API key directly with ``allow_oidc=False``.
+    """
+    env_var = provider.api_key_env_var
+    if not env_var:
+        return True
+    if provider_uses_cli_oidc(provider):
+        return has_resolved_credential(env_var)
+    return resolve_api_key(env_var, allow_oidc=False) is not None

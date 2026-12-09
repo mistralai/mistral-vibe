@@ -312,7 +312,8 @@ async def test_start_opens_a_subagent_that_already_exists(root: _Root) -> None:
 
     # Do
     await root.streams.start(await root.bookmark())
-    reads = root.streams.child_reads()
+    reads = root.streams.take_child_reads()
+    assert root.streams.child_reads() == {}
     root.model.release.set()
     batches = await _next_until(root.streams, _ends_turn_of(child_id))
 
@@ -347,6 +348,7 @@ async def test_a_registered_subagent_is_opened_once_by_add_child(root: _Root) ->
     registered = await _next_until(root.streams, _registers_subagent)
     first = await root.streams.add_child(child_id)
     second = await root.streams.add_child(child_id)
+    assert root.streams.child_reads() == {}
     root.model.release.set()
     batches = await _next_until(root.streams, _ends_turn_of(child_id))
     await asyncio.sleep(0.05)
@@ -363,7 +365,6 @@ async def test_a_registered_subagent_is_opened_once_by_add_child(root: _Root) ->
     assert first is not None
     assert first[0].state.session.id == child_id
     assert second is None
-    assert list(root.streams.child_reads()) == [child_id]
     child_ids = [
         event_id
         for item in batches

@@ -1,4 +1,4 @@
-//! Wiring a `Client` over any line transport: a child's pipes or a multiplexed channel.
+//! Wiring a `Client` over any line transport: a child's pipes, a stream or a multiplexed channel.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8};
 use std::sync::{Arc, Mutex};
@@ -52,11 +52,22 @@ impl Client {
         };
         (client, notif_rx, crash_rx)
     }
+
+    /// A client over a connected stream to a shared app-server, which outlives it.
+    pub fn over_stream<S>(
+        stream: S,
+    ) -> (Client, mpsc::Receiver<Notification>, watch::Receiver<bool>)
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    {
+        let (input, output) = tokio::io::split(stream);
+        let (to_writer, writer_rx) = mpsc::unbounded_channel::<Option<String>>();
+        write_lines(output, writer_rx);
+        Client::wire(input, to_writer)
+    }
 }
 
-/// Write each queued frame as one line, in order; `None` drops `output`, so
-/// the reader sees EOF. The reader holds a sender clone until the transport
-/// ends, so waiting for every sender to drop would deadlock.
+/// Write each queued frame as a line; `None` shuts `output` down: EOF on pipes and sockets, not named pipes.
 pub(crate) fn write_lines<W>(output: W, mut frames: mpsc::UnboundedReceiver<Option<String>>)
 where
     W: AsyncWrite + Unpin + Send + 'static,
@@ -72,5 +83,6 @@ where
             }
             let _ = output.flush().await;
         }
+        let _ = output.shutdown().await;
     });
 }

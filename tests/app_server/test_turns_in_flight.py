@@ -48,8 +48,11 @@ from vibe.app_server import _turns_in_flight
 from vibe.app_server._left_turns import LeftTurn, LeftTurnsRead
 from vibe.app_server._open_sessions import OpenSessions
 from vibe.app_server._process_services import ProcessServices
+from vibe.app_server._session_backend_port import OwnTurnStatus, TurnFacts
 from vibe.app_server._turns_in_flight import (
+    HeldTurnState,
     ProcessView,
+    held_turn_state,
     holding_owners,
     interrupt_turns_in_flight,
     read_turns_in_flight,
@@ -1582,8 +1585,8 @@ async def test_a_subagent_s_turn_is_reported_from_memory_as_a_read_reports_it(
         state = await _reported_alike(adapter)
         holds_its_store = _holds_its_store(adapter)
 
-    # Assert
-    assert state == "subagent_running"
+    # Assert: the subagent's approval is the user's to answer.
+    assert state == "waiting_for_user"
     assert reads.counts == {}
     assert holds_its_store
 
@@ -1659,7 +1662,7 @@ async def test_a_subagent_is_told_running_or_gone_with_or_without_the_root_s_sto
     # Assert
     assert facts is not None
     assert facts == read
-    assert facts.subagent_runs is (child == "live")
+    assert facts.subagent_status == ("waiting_for_user" if child == "live" else "none")
     host_queries = reads.counts.get(
         "UnifiedHarnessSessionBackendHost.child_session_records", 0
     )
@@ -1811,3 +1814,47 @@ async def test_a_holder_that_takes_a_request_then_never_answers_may_have_acted(
 
     # Assert: it was taken, so the outcome is unknown, not "not sent".
     assert took == ["held"]
+
+
+@pytest.mark.parametrize(
+    ("own", "has_turn_work", "subagent", "state"),
+    [
+        ("none", False, "none", None),
+        ("running", False, "none", "running"),
+        ("none", True, "none", "running"),
+        ("none", False, "running", "subagent_running"),
+        ("waiting_for_user", False, "none", "waiting_for_user"),
+        ("waiting_for_user", False, "running", "waiting_for_user"),
+        # The root runs while it calls the subagent as a tool.
+        ("running", False, "waiting_for_user", "waiting_for_user"),
+        ("none", True, "waiting_for_user", "waiting_for_user"),
+        ("none", False, "waiting_for_user", "waiting_for_user"),
+    ],
+)
+def test_a_turn_waits_for_the_user_while_its_session_or_a_subagent_does(
+    own: OwnTurnStatus,
+    has_turn_work: bool,
+    subagent: OwnTurnStatus,
+    state: HeldTurnState | None,
+) -> None:
+    facts = TurnFacts(
+        is_root=True,
+        title=None,
+        status=own,
+        has_turn_work=has_turn_work,
+        subagent_status=subagent,
+    )
+
+    assert held_turn_state(facts) == state
+
+
+def test_a_subagent_session_has_no_turn_of_its_own_to_report() -> None:
+    facts = TurnFacts(
+        is_root=False,
+        title=None,
+        status="running",
+        has_turn_work=True,
+        subagent_status="waiting_for_user",
+    )
+
+    assert held_turn_state(facts) is None

@@ -93,7 +93,7 @@ fn a_submit_after_a_crash_goes_nowhere() {
     // Nothing was sent to the dead server and the draft stays untouched.
     assert_eq!(app.chat_input.input, "hello?");
     assert!(app.queue.is_empty());
-    assert!(app.pending_commands.is_empty());
+    assert!(app.pending_command.is_none());
     assert!(matches!(app.session.status, Status::Failed));
 }
 

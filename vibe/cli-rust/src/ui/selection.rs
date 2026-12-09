@@ -23,11 +23,15 @@ pub(crate) fn frame_region(area: Rect) -> crate::selection::Region {
     }
 }
 
-/// Register the loading row and the rail on it for mouse routing, and paint its selection overlay.
-pub(crate) fn loading_region(app: &mut App, f: &mut Frame, area: Rect) {
+/// Register the loading row and the rail on it for mouse routing, and paint the selection overlay of the row and a working `tip` above it.
+pub(crate) fn loading_region(app: &mut App, f: &mut Frame, area: Rect, tip: Rect) {
     crate::mouse::register_region(app, area, crate::mouse::MouseTarget::Loading);
     crate::mouse::register_region(app, app.rail.area, crate::mouse::MouseTarget::Rail);
-    app.view.loading_selection_region = frame_region(area);
+    let selectable = match tip.is_empty() {
+        true => area,
+        false => area.union(tip),
+    };
+    app.view.loading_selection_region = frame_region(selectable);
     overlay_region(app, f, RegionId::Loading);
 }
 
@@ -45,7 +49,8 @@ pub fn overlay(app: &mut App, f: &mut Frame) {
 
 /// Draw the transcript above a bottom app with its selection highlight and paint-time copy.
 pub(crate) fn draw_transcript(app: &mut App, f: &mut Frame, area: Rect) {
-    super::transcript::draw(app, f, area);
+    super::transcript::draw(app, f, area, 0);
+    super::jump_to_bottom::draw(app, f, area);
     overlay(app, f);
 }
 

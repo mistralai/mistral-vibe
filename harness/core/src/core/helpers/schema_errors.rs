@@ -7,6 +7,10 @@ use serde_json::Value;
 /// Most allowed field names listed back to the model for an unknown field.
 const LISTED_FIELDS: usize = 24;
 
+/// Where a detail's hint starts, after its list of allowed fields: the hint
+/// this module writes, `Use "dry_run" instead of "dryrun".`, begins with it.
+pub(crate) const HINT_START: &str = " Use \"";
+
 /// The validator's message, made actionable for the model: where in the
 /// arguments the problem is and, for an unknown field, which fields the tool
 /// accepts and which one the model most likely meant.

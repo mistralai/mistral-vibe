@@ -102,7 +102,7 @@ fn request_toggle(app: &mut App, client: &Arc<Client>, toggle: Toggle, disabled:
             Ok(value) => Event::Toggled(value),
             Err(error) => Event::ToggleFailed {
                 toggle,
-                message: error.to_string(),
+                message: crate::server::request_error::describe(&error),
             },
         }
     });

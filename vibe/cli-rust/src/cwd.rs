@@ -97,6 +97,7 @@ pub fn follow(app: &mut App, cwd: String) {
         return;
     }
     app.session.previous_cwd = previous;
+    app.terminal_cwd.follow(&cwd);
     // `--trust` was given for the launch folder: resent on a resume or a new
     // session, it would trust this one too. The `--add-dir` roots stay, as the
     // server keeps them for the live session.

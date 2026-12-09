@@ -333,15 +333,19 @@ def build_context_breakdown(
 ) -> ContextBreakdown:
     """Assemble the breakdown from a session snapshot and its newest model input.
 
-    ``measured`` is false until the first model call: with no API reading there
-    is no total to repartition, so the caller shows no estimates. A measured
-    session whose model input this process has not seen (one reopened before its
-    next call) reports the total without a repartition. Neither does a reading
-    compaction zeroed: the newest input describes the context it replaced, so it
-    stays unsplit until the next call measures the summary.
+    ``measured`` is false while no reading reports input tokens, the Session
+    API's input-token rule: before the first call, and after a compaction zeroed
+    the reading until the next call measures the summary. The caller then shows
+    no estimates. A reading the Runtime marks ``context_unmeasured``, or one
+    taken before a rewind, still counts: the footer gauge keeps showing it. A
+    measured session whose model input this process has not seen (one reopened
+    before its next call) reports the total without a repartition. A reading
+    without input tokens drops the newest input too: that input is not the
+    context the reading measured.
     """
     usage = state.session.context_usage
-    if usage is not None and usage.input_tokens + usage.output_tokens == 0:
+    measured = usage is not None and usage.input_tokens > 0
+    if usage is not None and not measured:
         payload = None
     weights = (payload or PayloadSizes()).weights()
     tokens = [0] * len(weights)
@@ -361,7 +365,7 @@ def build_context_breakdown(
         context_window=context_window,
         compaction_threshold=min(compaction_threshold, context_window),
         used_tokens=usage.input_tokens + usage.output_tokens if usage else 0,
-        measured=usage is not None,
+        measured=measured,
         total_characters=sum(weights),
         categories=categories,
     )

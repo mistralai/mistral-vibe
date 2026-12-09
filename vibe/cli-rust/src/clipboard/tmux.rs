@@ -2,8 +2,11 @@
 
 use crate::tmux::run as tmux;
 
-/// Load `text` into a tmux buffer and forward it to the session's most recently active client.
+/// Load `text` into a tmux buffer and forward it to the session's most recently active client; outside a tmux pane, nothing.
 pub(super) fn copy(text: &str) -> bool {
+    if !crate::tmux::inside() {
+        return false;
+    }
     let Ok(pane) = std::env::var("TMUX_PANE") else {
         return false;
     };

@@ -148,11 +148,11 @@ def test_a_top_p_the_target_cannot_send_is_logged(
         pytest.param(
             ProviderConfig(
                 name="reasoning",
-                api_base="https://reasoning.example/v1",
+                api_base="https://reasoning.example/mistral",
                 api_key_env_var="KEY",
                 api_style="reasoning",
             ),
-            id="reasoning",
+            id="reasoning without /v1",
         ),
         pytest.param(
             ProviderConfig(
@@ -162,16 +162,6 @@ def test_a_top_p_the_target_cannot_send_is_logged(
                 extra_headers={"X-Team": "a"},
             ),
             id="extra headers",
-        ),
-        pytest.param(
-            ProviderConfig(
-                name="mistral-proxied",
-                api_base="https://proxy.example/v1",
-                api_key_env_var="KEY",
-                backend=Backend.MISTRAL,
-                extra_headers={"X-Team": "a"},
-            ),
-            id="Mistral with extra headers",
         ),
         pytest.param(
             ProviderConfig(name="llamacpp", api_base="http://127.0.0.1:8080/v1"),

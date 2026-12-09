@@ -1,5 +1,6 @@
 //! A session-busy conflict is recognized by protocol code + harnessCode, and
-//! the resume notice maps it to the desktop app's busy-session wording.
+//! the resume notice maps it to the desktop app's busy-session wording; the
+//! shared app server's refusal names the CLI holding the session.
 
 use vibe_rs::server::{request_error, Incoming, RequestFailure, RpcError};
 
@@ -8,6 +9,8 @@ const OTHER_CONFLICT: &str = r#"{"jsonrpc":"2.0","id":2,"error":{"code":"conflic
 const BUSY_WITH_OTHER_CODE: &str = r#"{"jsonrpc":"2.0","id":3,"error":{"code":"internal_error","message":"Session is already open: abc","data":{"harnessCode":"session_busy"}}}"#;
 const NUMERIC_CODE: &str =
     r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32601,"message":"Method not found"}}"#;
+const HELD: &str = r#"{"jsonrpc":"2.0","id":6,"error":{"code":"conflict","message":"Another connection holds session abc","data":{"reason":"held_by_another_connection","holder":{"clientPid":41234,"executable":"vibe-rs","terminal":"ttys003"}}}}"#;
+const HELD_UNKNOWN: &str = r#"{"jsonrpc":"2.0","id":7,"error":{"code":"conflict","message":"Another connection holds session abc","data":{"reason":"held_by_another_connection","holder":{"clientPid":null,"executable":null,"terminal":null}}}}"#;
 const NEWER_STORE: &str = r#"{"jsonrpc":"2.0","id":5,"error":{"code":"internal_error","message":"This session was written by a newer store format (1.3) and needs a newer reader to open.","data":{"harnessCode":"store_requires_newer_reader"}}}"#;
 
 fn rpc(frame: &str) -> RpcError {
@@ -78,4 +81,19 @@ fn transport_errors_show_the_prefixed_error_chain() {
         message,
         "Failed to resume session: session/resume failed: app-server closed"
     );
+}
+
+#[test]
+fn a_session_another_cli_holds_names_that_cli() {
+    let message = request_error::resume_failure_message(&request_failure(rpc(HELD)));
+    assert_eq!(
+        message,
+        "This session is open in another Vibe (ttys003 · vibe-rs · pid 41234). Close it there to continue here."
+    );
+}
+
+#[test]
+fn a_holder_the_server_could_not_label_gets_the_busy_message() {
+    let message = request_error::resume_failure_message(&request_failure(rpc(HELD_UNKNOWN)));
+    assert_eq!(message, request_error::SESSION_BUSY_MESSAGE);
 }

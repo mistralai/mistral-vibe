@@ -38,7 +38,7 @@ expression: reviewable_snapshot(request)
                   "Use background processes through the programmatic `tools.process` namespace when a command must keep running while you continue other work:",
                   "- `tools.process.start` accepts the same command syntax as `tools.file_system.bash`.",
                   "- `tools.process.start` starts a command and returns a stable process ID immediately.",
-                  "- `tools.process.output` reads incremental output from a raw byte cursor and can wait for new output or termination, or reads the current newest page with `from: \"end\"`. Continue forward reads at `nextCursor`; `hasMore` reports unread retained output and `truncatedBefore` reports discarded history.",
+                  "- `tools.process.output` reads incremental output from a raw byte cursor: pass `cursor` set to the previous result's `nextCursor`, and set `waitMs` (at most 30000) to wait for new output or termination. `from: \"end\"` reads the current newest page without waiting. `hasMore` reports unread retained output and `truncatedBefore` reports discarded history.",
                   "- `tools.process.write` sends text, control keys, or raw bytes to an interactive process.",
                   "- `tools.process.list` reports this session's processes.",
                   "- `tools.process.stop` terminates a process and its children.",

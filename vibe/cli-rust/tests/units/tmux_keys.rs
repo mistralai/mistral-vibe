@@ -7,6 +7,7 @@ fn keys(extended: &str, features: &str) -> Keys {
     Keys {
         extended: extended.to_owned(),
         features: features.to_owned(),
+        ..Keys::default()
     }
 }
 
@@ -60,4 +61,26 @@ fn the_warning_puts_each_missing_line_on_its_own_row_after_a_tmux_restart() {
     );
     let one = keys_text(&["set -s extended-keys on"]).unwrap();
     assert_eq!(one.split("  \n").count(), 4, "{one}");
+}
+
+#[test]
+fn tmux_3_4_and_later_drop_links_without_the_hyperlinks_feature() {
+    let with = |version: &str, features: &str| Keys {
+        version: version.to_owned(),
+        ..keys("on", features)
+    };
+    for version in ["3.4", "3.4-rc", "3.5a", "3.6-rc1", "next-3.6", "4.0"] {
+        assert!(with(version, "title,focus").drops_links(), "{version}");
+    }
+    assert!(!with("3.5a", "title,hyperlinks").drops_links());
+    for version in ["3.3a", "3.2", "openbsd-7.5", ""] {
+        assert!(
+            !with(version, "title").drops_links(),
+            "{version}: no OSC 8 or unknown"
+        );
+    }
+    assert!(
+        !with("3.5a", "").drops_links(),
+        "a detached session has no client"
+    );
 }

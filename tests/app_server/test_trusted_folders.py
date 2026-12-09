@@ -103,7 +103,7 @@ async def test_list_reads_writes_made_after_startup(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_edits_never_reach_a_running_session(
+async def test_edits_reach_the_next_trust_check_of_a_running_session(
     tmp_path: Path, process_services: ProcessServices
 ) -> None:
     project = tmp_path / "project"
@@ -128,8 +128,8 @@ async def test_edits_never_reach_a_running_session(
         "workspace/trust/folders/add", {"path": str(other), "cwd": str(tmp_path)}
     )
 
-    assert session.trust_store.is_trusted(project) is True
-    assert session.trust_store.is_trusted(other) is None
+    assert session.trust_store.is_trusted(project) is False
+    assert session.trust_store.is_trusted(other) is True
     assert TrustedFoldersManager().persisted_decisions() == {
         "trusted": [_resolved(other)],
         "untrusted": [_resolved(project)],

@@ -157,6 +157,71 @@ async def test_an_environment_change_rebuilds(
 
 
 @pytest.mark.asyncio
+async def test_a_key_setup_saves_does_not_rebuild(
+    tmp_path: Path, builds: _CountedBuilds, process: runtime_module.HarnessProcess
+) -> None:
+    """*Prepare*: A private server (no client environment) that built a read.
+    *Do*: Setup saves a key: it holds it in the process and writes ``.env``.
+      Read again.
+    *Assert*: One build: the inputs are the process's variables, not the
+      children's base, which adds the held key and what ``.env`` holds now.
+    """
+    from vibe.core.paths import GLOBAL_ENV_FILE
+    from vibe.utils import api_keys
+
+    # Prepare
+    options = SessionOptions(cwd=str(tmp_path))
+    await process.build_unified_read_context(options)
+
+    # Do
+    api_keys.hold_process_api_key("QA_SAVED_API_KEY", "held")
+    try:
+        GLOBAL_ENV_FILE.path.parent.mkdir(parents=True, exist_ok=True)
+        GLOBAL_ENV_FILE.path.write_text("QA_SAVED_API_KEY=saved\n", encoding="utf-8")
+        await process.build_unified_read_context(options)
+    finally:
+        api_keys.release_process_api_key("QA_SAVED_API_KEY")
+
+    # Assert
+    assert builds.count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_process_wide_setting_change_rebuilds_a_client_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    builds: _CountedBuilds,
+    process: runtime_module.HarnessProcess,
+) -> None:
+    """*Prepare*: A shared server that built a read for a client.
+    *Do*: Change a process-wide setting in the process's environment (the
+      client's own value of it is never read), then read again for the client.
+    *Assert*: Two builds: the inputs hold the setting the build reads.
+    """
+    from vibe.utils.session_environment import (
+        SessionEnvironment,
+        using_session_environment,
+    )
+
+    # Prepare
+    monkeypatch.delenv("VIBE_ENABLE_SYSTEM_TRUST_STORE", raising=False)
+    options = SessionOptions(cwd=str(tmp_path))
+    client = SessionEnvironment.from_client({
+        "PATH": "/bin",
+        "VIBE_ENABLE_SYSTEM_TRUST_STORE": "false",
+    })
+    with using_session_environment(client):
+        await process.build_unified_read_context(options)
+
+        # Do
+        monkeypatch.setenv("VIBE_ENABLE_SYSTEM_TRUST_STORE", "true")
+        await process.build_unified_read_context(options)
+
+    # Assert
+    assert builds.count == 2
+
+
+@pytest.mark.asyncio
 async def test_a_new_org_config_the_process_holds_rebuilds(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1616,3 +1681,35 @@ async def test_post_invalidation_waiter_retries_when_stale_flight_fails(
     result = await second
     assert result.config_orchestrator.config is not None
     assert attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_clients_with_their_own_environments_keep_their_own_entries(
+    tmp_path: Path, process: runtime_module.HarnessProcess, builds: _CountedBuilds
+) -> None:
+    """*Prepare*: Two clients of a shared server, each with its own
+      environment, reading the same folder.
+    *Do*: Read the session config in turn, twice each.
+    *Assert*: One build per client: neither invalidates the other's entry,
+      and each reads its own settings.
+    """
+    from vibe.utils.session_environment import (
+        SessionEnvironment,
+        using_session_environment,
+    )
+
+    # Prepare
+    options = SessionOptions(cwd=str(tmp_path))
+    client_a = SessionEnvironment.from_client({"VIBE_THEME": "theme-a"})
+    client_b = SessionEnvironment.from_client({"VIBE_THEME": "theme-b"})
+
+    # Do
+    themes: list[str] = []
+    for client in (client_a, client_b, client_a, client_b):
+        with using_session_environment(client):
+            context = await process.build_unified_read_context(options)
+        themes.append(context.config.theme)
+
+    # Assert
+    assert builds.count == 2
+    assert themes == ["theme-a", "theme-b", "theme-a", "theme-b"]

@@ -40,6 +40,15 @@ def test_managed_shell_tools_is_inert_on_the_unified_surface() -> None:
     )
 
 
+def test_model_system_prompts_is_only_eligible_on_the_unified_surface() -> None:
+    assert is_exposure_eligible(
+        ExperimentName.MODEL_SYSTEM_PROMPTS, ExperimentSurface.UNIFIED
+    )
+    assert not is_exposure_eligible(
+        ExperimentName.MODEL_SYSTEM_PROMPTS, ExperimentSurface.LEGACY
+    )
+
+
 def test_a_suppressed_exposure_says_which_experiment_and_surface(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

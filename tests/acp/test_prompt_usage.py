@@ -28,6 +28,8 @@ def _agent_with_session(
     before: AgentStatsSnapshot, after: AgentStatsSnapshot
 ) -> tuple[VibeAcpAgent, AcpSession]:
     app_server = MagicMock(spec=AppServerSession)
+    app_server.turn_active = False
+    app_server.unsolicited_events_pending = False
     app_server.resources = MagicMock()
     app_server.resources.runtime.stats = before
     app_server.resources.feedback.should_show = AsyncMock(return_value=False)

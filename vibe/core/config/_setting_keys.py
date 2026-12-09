@@ -83,7 +83,6 @@ TOOL_SETTINGS_WITHOUT_EFFECT: Mapping[str, frozenset[str]] = {
         "max_content_bytes",
         "user_agent",
     }),
-    "web_search": frozenset({"model", "timeout"}),
     **{
         f"{shell}{suffix}": frozenset({"max_inline_bytes"})
         for shell in ("bash", "git_bash", "powershell")

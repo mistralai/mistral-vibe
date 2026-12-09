@@ -633,6 +633,24 @@ class TestDrop:
         assert recorder.restorable_paths(_anchor("t2")) == [str(target.resolve())]
 
 
+class TestTurnKeys:
+    def test_a_turn_is_known_by_its_id_as_well_as_its_user_entry(
+        self, tmp_path: Path
+    ) -> None:
+        """A goal continuation has no user entry: its turn id is the key."""
+        target = tmp_path / "app.py"
+        target.write_text("v0", encoding="utf-8")
+        recorder = _recorder(tmp_path)
+        effect = _write_effect(target, turn="t1", content="v1", replaced="v0")
+        _run(recorder, "t1", [effect], mid_turn=_write(target, "v1"))
+
+        assert recorder.knows("t1")
+        assert recorder.knows(_anchor("t1"))
+        assert not recorder.knows("t-unseen")
+        recorder.restore("t1")
+        assert _text(target) == "v0"
+
+
 class TestFork:
     def test_a_fork_inherits_the_kept_turns_under_its_own_ids(
         self, tmp_path: Path
@@ -653,6 +671,21 @@ class TestFork:
         assert _text(target) == "v0"
         # The source keeps every turn.
         assert recorder.restorable_paths(_anchor("t2")) == [str(target.resolve())]
+
+    def test_a_fork_cut_after_every_recorded_turn_inherits_them_all(
+        self, tmp_path: Path
+    ) -> None:
+        """No recorded turn follows the cut: the fork keeps every snapshot."""
+        target = tmp_path / "app.py"
+        target.write_text("v0", encoding="utf-8")
+        recorder = _recorder(tmp_path)
+        first = _write_effect(target, turn="t1", content="v1", replaced="v0")
+        _run(recorder, "t1", [first], mid_turn=_write(target, "v1"))
+
+        forked = recorder.forked(None, {_anchor("t1"): "child-1"})
+
+        forked.restore("child-1")
+        assert _text(target) == "v0"
 
     def test_a_forks_first_turn_carries_the_inherited_paths(
         self, tmp_path: Path

@@ -7,9 +7,14 @@ import sys
 from typing import Literal, cast
 from urllib.parse import urlsplit
 
+_OIDC_DISABLED_VALUES = frozenset({"0", "false", "no", "off"})
+
 
 def oidc_enabled() -> bool:
-    return os.environ.get("VIBE_CLI_OIDC_ENABLED", "").lower() in {"1", "true"}
+    return (
+        os.environ.get("VIBE_CLI_OIDC_ENABLED", "").strip().lower()
+        not in _OIDC_DISABLED_VALUES
+    )
 
 
 type OidcFlow = Literal["browser", "device"]
@@ -88,7 +93,7 @@ class OidcError(Exception):
 
 def require_oidc_enabled() -> None:
     if not oidc_enabled():
-        raise OidcError("CLI OIDC experiment is disabled")
+        raise OidcError("CLI OIDC authentication is disabled")
 
 
 def _oidc_config_from_env(*, require_flag: bool) -> OidcConfig:
@@ -174,6 +179,7 @@ def is_explicit_oidc_flow(
 def resolve_oidc_flow(
     requested: OidcFlowPreference | None = None,
     *,
+    delegated: bool = False,
     environ: Mapping[str, str] | None = None,
     platform: str | None = None,
 ) -> OidcFlow:
@@ -184,6 +190,12 @@ def resolve_oidc_flow(
     ``device``) decides; ``auto`` picks ``device`` over SSH or on headless
     Linux when no ``DISPLAY``/``WAYLAND_DISPLAY`` is usable (a forwarded
     display still gets the browser flow) and ``browser`` everywhere else.
+
+    When ``delegated`` is True (ACP ``browser-auth-delegated``), the browser
+    opens on the client host rather than the agent host's display, so any
+    remote session (SSH, Dev Containers, Codespaces) picks ``device`` even
+    when ``DISPLAY``/``WAYLAND_DISPLAY`` is set, while still honoring explicit
+    ``VIBE_CLI_OIDC_FLOW`` overrides and keeping automatic browser fallback.
     """
     if requested in {"browser", "device"}:
         return cast(OidcFlow, requested)
@@ -195,7 +207,16 @@ def resolve_oidc_flow(
         raise OidcError("VIBE_CLI_OIDC_FLOW must be 'auto', 'browser', or 'device'")
     plat = sys.platform if platform is None else platform
     has_display = bool(env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"))
-    over_ssh = bool(env.get("SSH_CONNECTION") or env.get("SSH_TTY"))
+    over_ssh = bool(
+        env.get("SSH_CONNECTION") or env.get("SSH_TTY") or env.get("SSH_CLIENT")
+    )
+    if delegated:
+        remote_container = any(
+            env.get(var, "").strip().lower() not in {"", "0", "false"}
+            for var in ("REMOTE_CONTAINERS", "CODESPACES")
+        )
+        if over_ssh or remote_container:
+            return "device"
     # A forwarded display (X11/Wayland over SSH) can still run the loopback
     # browser flow, so only fall back to device when no display is usable.
     headless_linux = plat.startswith("linux") and not has_display

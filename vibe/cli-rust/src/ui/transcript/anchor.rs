@@ -32,21 +32,45 @@ pub(super) fn resolve(anchor: &ScrollAnchor, document: &Document<'_>) -> Option<
         let turn = document.layout.details_of(anchor.index)?;
         (turn.key == key).then_some(turn)
     });
-    // The header follows the gap row, and a group's first member row sits under the group header.
-    let header = match &group {
-        _ if details.is_some() => 1,
-        None if fired_loop => loop_header,
-        None => 1,
-        Some(group) if group.first && key.is_some_and(|key| key != group.key) => 2,
-        Some(group) if group.first => 1,
-        Some(_) => 0,
+    // An entry opening a `Worked for` turn paints the turn's gap and header rows above its own steps; a click toggling
+    // anything but the turn keeps them shown, while Ctrl+O may fold the turn.
+    let opens_turn = |index: usize| {
+        key.is_some()
+            && details.is_none()
+            && (document.layout.details_of(index)).is_some_and(|turn| turn.first == index)
     };
-    // A bulk fold leaves no rows for a cut-off member: its group header lands under the pinned prompt.
-    let (entry, row) = match group.filter(|group| !group.first && entry.height == 0) {
-        Some(group) => (
-            group_start(document, &entries[..position], &group.key)?,
-            None,
-        ),
+    let turn_rows = 2 * u16::from(opens_turn(anchor.index));
+    // The header follows the gap row, and a group's first member row sits under the group header.
+    let header = turn_rows
+        + match &group {
+            _ if details.is_some() => 1,
+            None if fired_loop => loop_header,
+            None => 1,
+            Some(group) if group.first && key.is_some_and(|key| key != group.key) => 2,
+            Some(group) if group.first => 1,
+            Some(_) => 0,
+        };
+    // A fold leaves no rows for a member: the header of its block lands under the pinned prompt after
+    // a bulk fold, and just above the pointer after a click (only an outline click hides the member clicked).
+    let block_start = match (details, &group) {
+        (Some(turn), _) => (anchor.index != turn.first).then(|| {
+            let start = entries.binary_search_by_key(&turn.first, |entry| entry.index);
+            start.ok().map(|start| &entries[start])
+        }),
+        (None, Some(group)) if !group.first && entry.height == 0 => {
+            Some(group_start(document, &entries[..position], &group.key))
+        }
+        _ => None,
+    };
+    let (entry, row) = match block_start {
+        Some(start) => {
+            let start = start?;
+            let header = (i32::from(anchor.landing) - 1).max(i32::from(anchor.inset) - 1);
+            (
+                start,
+                key.map(|_| header - 2 * i32::from(opens_turn(start.index))),
+            )
+        }
         None => (entry, Some(anchored_row(anchor, header, entry.height))),
     };
     let top = document.top.saturating_add(entry.top);

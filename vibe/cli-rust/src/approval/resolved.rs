@@ -114,10 +114,7 @@ pub(super) fn close_active(app: &mut App) -> Option<crate::server::ApprovalCallb
 }
 
 fn clear_action_required_if_idle(app: &mut App) {
-    if app.approval.active.is_none()
-        && !app.approval.has_pending()
-        && !crate::question_app::callback_active(app)
-    {
+    if !app.callback_waiting() {
         app.view.loading.end_action_required();
     }
 }

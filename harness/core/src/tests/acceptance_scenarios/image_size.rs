@@ -113,6 +113,8 @@ fn noisy_png(width: u32, height: u32) -> String {
 
 const OMITTED_NOTE: &str =
     "[Image omitted: it could not be shrunk to 1540 px and 5 MB. Crop or convert it.]";
+const INVALID_NOTE: &str =
+    "[Image omitted: it could not be read as a PNG, JPEG, GIF or WebP image.]";
 
 ///
 /// *Prepare*: A Session is created with a tool result whose image is over
@@ -219,13 +221,62 @@ fn an_image_at_1540_px_is_unchanged() {
 }
 
 ///
+/// *Prepare*: A Session is created with a tool result whose data starts as a
+/// PNG, JPEG, GIF or WebP file, as `read_file` detects one, but whose header is
+/// junk or cut off: a provider refuses every request that carries it.
+/// *Do*: Queue a turn.
+/// *Assert*: The model gets a note that the image could not be read, and the
+/// image never reaches the provider.
+///
+#[rstest]
+#[case::png(b"\x89PNG\r\n\x1a\njunk that no image decoder reads".as_slice())]
+#[case::png_cut_off(b"\x89PNG\r\n\x1a\n".as_slice())]
+#[case::jpeg(b"\xff\xd8\xffjunk that no image decoder reads".as_slice())]
+#[case::gif_cut_off(b"GIF89a\x10\0".as_slice())]
+#[case::webp(b"RIFF\x40\0\0\0WEBPjunk that no image decoder reads".as_slice())]
+fn an_image_whose_data_is_not_valid_is_omitted(#[case] bytes: &[u8]) {
+    // Prepare
+    let image = image_block(&STANDARD.encode(bytes), "image/png");
+
+    // Do
+    let blocks = tool_result_after_import(image);
+
+    // Assert
+    assert_eq!(blocks, [json!({"type": "text", "text": INVALID_NOTE})]);
+}
+
+///
+/// *Prepare*: A Session is created with a tool result that embeds a resource
+/// whose blob starts as a PNG file but whose header is junk.
+/// *Do*: Queue a turn.
+/// *Assert*: The model gets the note followed by the resource, so it can still
+/// open the file with a tool.
+///
+#[test]
+fn an_embedded_image_whose_data_is_not_valid_keeps_its_resource() {
+    // Prepare
+    let blob = STANDARD.encode(b"\x89PNG\r\n\x1a\njunk that no image decoder reads");
+    let resource = json!({
+        "type": "resource",
+        "resource": {"uri": "file:///workspace/bin.png", "mimeType": "image/png", "blob": blob},
+    });
+
+    // Do
+    let blocks = tool_result_after_import(resource);
+
+    // Assert
+    let text = format!("{INVALID_NOTE} [resource: file:///workspace/bin.png]");
+    assert_eq!(blocks, [json!({"type": "text", "text": text})]);
+}
+
+///
 /// *Prepare*: A Session is created with a tool result whose PNG header gives
 /// 1000x9000 px and whose pixel data is cut off, so it cannot be shrunk.
 /// *Do*: Queue a turn.
-/// *Assert*: The model gets a note that asks to crop or convert the image.
+/// *Assert*: The model gets a note that the image could not be read.
 ///
 #[test]
-fn a_large_image_that_cannot_be_decoded_is_omitted() {
+fn a_large_image_whose_data_is_cut_off_is_omitted() {
     // Prepare
     let mut bytes = STANDARD
         .decode(encoded_image(1000, 9000, ImageFormat::Png))
@@ -237,7 +288,7 @@ fn a_large_image_that_cannot_be_decoded_is_omitted() {
     let blocks = tool_result_after_import(image);
 
     // Assert
-    assert_eq!(blocks, [json!({"type": "text", "text": OMITTED_NOTE})]);
+    assert_eq!(blocks, [json!({"type": "text", "text": INVALID_NOTE})]);
 }
 
 fn with_read_file_images() -> HarnessConfig {
@@ -296,7 +347,7 @@ fn an_image_read_during_a_turn_enters_history_normalized() {
             read_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_completed_tool_result(&read, &read_result),
+                .observe_completed_tool_result(&read, &read_result, 1),
         )
         .only_action();
 

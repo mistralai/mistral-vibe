@@ -9,6 +9,8 @@ pub type Hint = (&'static str, &'static str);
 pub mod key {
     pub const NAV: &str = "↑↓/jk";
     pub const ARROWS: &str = "↑↓";
+    /// Any printable key, typed into a field.
+    pub const TYPE: &str = "type";
     /// Moves in both directions, as navigation mode does.
     pub const ALL_ARROWS: &str = "↑↓←→/hjkl";
     pub const UP: &str = "↑";
@@ -43,6 +45,8 @@ pub mod key {
     pub const CTRL_S: &str = "Ctrl+S";
     pub const CTRL_BACKSLASH: &str = "Ctrl+\\";
     pub const PAGE_UP_DOWN: &str = "PgUp/PgDn";
+    pub const END: &str = "End";
+    pub const CTRL_END: &str = "Ctrl+End";
     /// Switches tabs; Shift+Tab, implicit, switches back.
     pub const TAB_LEFT_RIGHT: &str = "Tab/←→";
 }
@@ -58,6 +62,7 @@ pub mod action {
     pub const SESSION_ONLY: &str = "session only";
     pub const CANCEL: &str = "cancel";
     pub const CLOSE: &str = "close";
+    pub const LATER: &str = "later";
     pub const CLOSE_KEEP_RUNNING: &str = "close, keep running";
     pub const BACK: &str = "back";
     pub const EXIT: &str = "exit";
@@ -88,6 +93,7 @@ pub mod action {
     pub const NEWLINE: &str = "newline";
     pub const REJECT: &str = "reject";
     pub const PICK_OPTION: &str = "pick option";
+    pub const ADD_CONTEXT: &str = "add context";
     pub const CONFIRM: &str = "confirm";
     pub const PREVIOUS: &str = "previous";
     pub const NEXT: &str = "next";
@@ -106,6 +112,9 @@ pub mod action {
     pub const KEEP: &str = "keep";
     pub const COLLAPSE: &str = "collapse";
     pub const CANCEL_LAST_QUEUED: &str = "cancel last queued message";
+    /// Follows the queue header's note naming the slash command deferred while starting.
+    pub const CANCEL_WAITING_COMMAND: &str = "cancel it";
+    pub const RUN_WAITING_COMMAND: &str = "run it now";
     pub const REMOVE: &str = "remove";
     pub const DISCARD: &str = "discard";
     pub const SUBMIT_AS_NEW: &str = "submit as new";
@@ -146,6 +155,7 @@ pub mod action {
     pub const SORT_SIZE: &str = "sort: size";
     pub const SORT_DATE: &str = "sort: date";
     pub const COPY: &str = "copy";
+    pub const JUMP: &str = "jump";
     pub const LEAVE: &str = "leave";
     pub const COPY_MARKDOWN: &str = "copy markdown";
     pub const REWIND: &str = "rewind";

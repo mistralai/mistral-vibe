@@ -47,7 +47,7 @@ fn a_refit_removes_an_earlier_exchange_with_a_reused_tool_call_id() {
             tool_result.clone(),
             running(turn_id)
                 .dispatch(compaction_call("automatic", 1, 1))
-                .observe_completed_tool_result(&tool_action, &tool_result),
+                .observe_completed_tool_result(&tool_action, &tool_result, 1),
         )
         .only_action();
     let compaction_text = Value::from(action_messages(&compaction).to_vec()).to_string();
@@ -112,7 +112,7 @@ fn a_separate_compaction_model_sizes_and_measures_the_summary_request() {
             tool_result.clone(),
             running(turn_id)
                 .dispatch(compaction_call("automatic", 1, 1))
-                .observe_completed_tool_result(&tool_action, &tool_result),
+                .observe_completed_tool_result(&tool_action, &tool_result, 1),
         )
         .only_action();
     let refused_estimate = summary_request_estimate(&runtime.checkpoint_value(), config.clone());
@@ -782,7 +782,7 @@ fn a_refit_removing_an_older_call_keeps_the_result_of_a_later_call_with_the_same
             tool_result.clone(),
             running(turn_id)
                 .dispatch(compaction_call("automatic", 1, 1))
-                .observe_completed_tool_result(&tool_action, &tool_result),
+                .observe_completed_tool_result(&tool_action, &tool_result, 1),
         )
         .only_action();
     let compaction_text = Value::from(action_messages(&compaction).to_vec()).to_string();
@@ -847,7 +847,7 @@ fn a_manual_refit_keeps_the_newest_result_when_older_calls_reused_its_id() {
     runtime.apply(
         tool_result.clone(),
         completed(turn_id, vec![])
-            .observe_completed_tool_result(&tool_action, &tool_result)
+            .observe_completed_tool_result(&tool_action, &tool_result, 1)
             .observe(turn_completed_at_iteration_limit(turn_id, vec![])),
     );
     let compaction = runtime

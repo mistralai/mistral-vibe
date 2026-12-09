@@ -15,7 +15,7 @@ use crate::event_loop::{EventLoop, LoopExit, RunOutcome};
 use crate::server::signal::ShutdownSignal;
 use crate::server::Client;
 use crate::startup::{StartupEvent, StartupRecorder};
-use crate::terminal::Tui;
+use crate::terminal::{TerminalGuard, Tui};
 use crate::utils::history_persist::Persister;
 
 use super::exit;
@@ -50,7 +50,8 @@ pub enum RoundsOutcome {
 /// run prints and exits without a handshake, a session, or a trust gate.
 #[allow(clippy::too_many_arguments)]
 pub async fn setup_round(
-    terminal: &mut Tui,
+    mut terminal: Tui,
+    terminal_guard: TerminalGuard,
     app: &mut App,
     input: &mut mpsc::Receiver<crossterm::event::Event>,
     shutdown: &mut ShutdownSignal,
@@ -101,26 +102,38 @@ pub async fn setup_round(
         offers_provider_choice: true,
         ..OnboardingState::default()
     };
-    let round = run_setup_round(
-        terminal,
-        app,
-        input,
-        shutdown,
-        &mut wizard,
-        super::wizard::boot::Boot::Pending(boot_rx),
-    );
-    tokio::pin!(round);
     let mut booted: Option<Option<Arc<Client>>> = None;
-    let round = tokio::select! {
-        round = &mut round => round,
-        client = &mut boot => {
-            booted = Some(client);
-            round.await
+    let round = {
+        let round = run_setup_round(
+            &mut terminal,
+            app,
+            input,
+            shutdown,
+            &mut wizard,
+            super::wizard::boot::Boot::Pending(boot_rx),
+        );
+        tokio::pin!(round);
+        tokio::select! {
+            round = &mut round => round,
+            client = &mut boot => {
+                booted = Some(client);
+                round.await
+            }
         }
     };
-    let code = match round? {
-        SetupVerdict::Exit(code) => code,
-        SetupVerdict::Continue { warnings } => {
+    let verdict = match round {
+        Ok(verdict) => verdict,
+        Err(error) => {
+            exit::restore_and_print(terminal, terminal_guard, None);
+            return Err(error);
+        }
+    };
+    let code = match verdict {
+        SetupVerdict::Exit { code, message } => {
+            exit::restore_and_print(terminal, terminal_guard, message.as_deref());
+            code
+        }
+        SetupVerdict::Continue { outcome } => {
             // The welcome gate holds every wizard choice behind the boot,
             // so a completed wizard implies the booted client and child.
             let client = match booted.take() {
@@ -129,7 +142,7 @@ pub async fn setup_round(
             }
             .expect("the welcome gate holds the wizard behind the boot");
             let child = child_rx.await.expect("the boot sends the child first");
-            return exit::finish_setup(&client, child, warnings).await;
+            return exit::finish_setup(terminal, terminal_guard, &client, child, outcome).await;
         }
     };
     if booted.is_none() && timeout(BOOT_CANCEL_GRACE, &mut boot).await.is_err() {

@@ -142,6 +142,19 @@ def _git_python() -> _GitPython:
     )
 
 
+def import_git_python() -> None:
+    """Import GitPython now, if this machine has a trusted git.
+
+    Its first import sets ``GIT_PYTHON_GIT_EXECUTABLE`` in the process
+    environment for the import's own refresh. A process that serves many
+    connections does it before serving, so that write never races a command
+    another session starts. Without git, the import waits for the first git
+    operation, which then fails as it always did.
+    """
+    with suppress(GitUnavailableError):
+        _git_python()
+
+
 @dataclass(frozen=True)
 class RepoPaths:
     common_git_dir: Path
@@ -314,7 +327,7 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
     those read .git/HEAD and the loose ref files, and a reftable repository
     keeps only the placeholder "ref: refs/heads/.invalid" there. The one
     exception, :meth:`has_commits_on_disk`, is for paths that must not start
-    git, and asks git for a reftable repository.
+    git, and asks git for a reftable or SHA-256 repository.
     """
 
     def __init__(
@@ -496,16 +509,22 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
     def has_commits_on_disk(self) -> bool:
         """:meth:`has_commits` read from the ref files, without starting git.
 
-        A reftable repository keeps its refs where GitPython cannot read them;
-        only there does this ask git. Unlike :meth:`has_commits`, it does not
-        see what git would refuse, such as a repository of another owner.
+        GitPython reads neither a reftable repository's refs nor SHA-256
+        commit ids; only there does this ask git. Unlike :meth:`has_commits`,
+        it does not see what git would refuse, such as a repository of another
+        owner.
         """
         from git.refs.symbolic import SymbolicReference
 
         try:
             SymbolicReference.dereference_recursive(self._repo, "HEAD")
         except ValueError:
-            if (Path(self._repo.common_dir) / "reftable").is_dir():
+            if (Path(self._repo.common_dir) / "reftable").is_dir() or (
+                self._repo.config_reader("repository").get_value(
+                    "extensions", "objectformat", "sha1"
+                )
+                != "sha1"
+            ):
                 return self.has_commits()
             return False
         # GitPython asserts and indexes its way through a malformed ref file.
@@ -658,6 +677,15 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
             return self._repo.git.rev_parse("--verify", "HEAD^{commit}")
         except self._gitpy.git_command_error as e:
             raise GitError(f"Failed to read the HEAD commit: {e}") from e
+
+    def is_linked_worktree(self) -> bool:
+        try:
+            git_dir, common_git_dir = self._repo.git.rev_parse(
+                "--git-dir", "--git-common-dir"
+            ).splitlines()
+        except (self._gitpy.git_command_error, ValueError) as e:
+            raise GitError(f"Failed to read the repository layout: {e}") from e
+        return self.resolve_git_dir(git_dir) != self.resolve_git_dir(common_git_dir)
 
     # Derived on first use, not in __init__: reading the repository layout can
     # fail on a linked worktree with a separate git directory, and a caller that

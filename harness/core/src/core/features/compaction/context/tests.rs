@@ -395,8 +395,9 @@ fn the_exchange_is_reduced_before_the_later_messages() {
         reduction(&rebuilt),
         &Reduction {
             reduced_messages: 3,
-            view: "clipped",
+            view: Some("clipped"),
             turn_message_reduced: true,
+            cut_messages: 0,
         }
     );
     assert!(rebuilt.summary_cut.is_none());
@@ -411,25 +412,177 @@ fn the_exchange_is_reduced_before_the_later_messages() {
 }
 
 #[test]
-fn later_messages_are_reduced_when_the_exchange_alone_is_not_enough() {
+fn a_later_message_is_cut_in_place_when_the_exchange_alone_is_not_enough() {
     let steer = format!("also check the tests {}", "e".repeat(40_000));
     let canonical = history("Fix the parser", &steer);
     let whole = rebuild(&canonical, "summary", None).expect("fits").messages;
+    let threshold = size(&whole) - 25_000;
 
-    let rebuilt =
-        rebuild(&canonical, "summary", Some(size(&whole) - 25_000)).expect("the rebuild fits");
+    let rebuilt = rebuild(&canonical, "summary", Some(threshold)).expect("the rebuild fits");
 
+    assert!(size(&rebuilt.messages) < threshold);
     assert_eq!(
         reduction(&rebuilt),
         &Reduction {
             reduced_messages: 4,
-            view: "clipped",
+            view: Some("clipped"),
             turn_message_reduced: true,
+            cut_messages: 1,
         }
     );
-    let view = text(rebuilt.messages.last().expect("the view"));
-    assert!(view.contains("\nUserMessage: also check the tests"));
-    assert!(view.contains("[CONTENT OMITTED FOR SIZE: "));
+    let [.., view, cut] = rebuilt.messages.as_slice() else {
+        panic!("the rebuild ends with the view and the cut steer");
+    };
+    let view = text(view);
+    assert!(view.contains("\nbash()\ngrep()\n<OK> ccc"));
+    assert!(!view.contains("UserMessage"));
+    let steer_message = canonical.last().expect("a steer");
+    assert_eq!(cut.source, steer_message.source);
+    assert_eq!(cut.turn_index, steer_message.turn_index);
+    let cut = text(cut);
+    assert!(cut.starts_with("also check the tests eee"));
+    assert!(cut.contains(" tokens truncated here for size</system>"));
+    assert!(
+        cut.len() > steer.len() * 2 / 5,
+        "the cut keeps most of the room left: {} of {} bytes",
+        cut.len(),
+        steer.len()
+    );
+    let mut next = rebuilt.messages.clone();
+    next.push(user("a short steer sent after the cut ".repeat(12)));
+    assert!(
+        size(&next) < threshold,
+        "a short steer after the cut still fits: {} of {threshold}",
+        size(&next)
+    );
+}
+
+#[rstest]
+#[case::the_newest_is_large(SHORT_STEER, LARGE_STEER, 1)]
+#[case::only_an_older_one_is_large(LARGE_STEER, SHORT_STEER, 0)]
+#[case::both_are_large(OTHER_LARGE_STEER, LARGE_STEER, 1)]
+fn the_newest_message_a_cut_can_fit_is_cut_and_the_others_stay_whole(
+    #[case] older: &str,
+    #[case] newer: &str,
+    #[case] cut_position: usize,
+) {
+    let older = steer_text(older);
+    let newer = steer_text(newer);
+    let mut canonical = history("Fix the parser", &older);
+    canonical.push(user(newer.as_str()));
+    let whole = rebuild(&canonical, "summary", None).expect("fits").messages;
+    let threshold = size(&whole) - 25_000;
+
+    let rebuilt = rebuild(&canonical, "summary", Some(threshold)).expect("the rebuild fits");
+
+    assert!(size(&rebuilt.messages) < threshold);
+    assert_eq!(
+        reduction(&rebuilt),
+        &Reduction {
+            reduced_messages: 4,
+            view: Some("clipped"),
+            turn_message_reduced: true,
+            cut_messages: 1,
+        }
+    );
+    let [.., view, first, second] = rebuilt.messages.as_slice() else {
+        panic!("the rebuild ends with the view and both messages");
+    };
+    assert!(text(view).starts_with(&prompts().reduced_view_header));
+    let texts = [text(first), text(second)];
+    let sources = [&older, &newer];
+    assert_eq!(texts[1 - cut_position], *sources[1 - cut_position]);
+    let cut = &texts[cut_position];
+    assert!(cut.starts_with(&sources[cut_position][..24]));
+    assert!(cut.contains(" tokens truncated here for size</system>"));
+}
+
+const SHORT_STEER: &str = "short";
+const LARGE_STEER: &str = "large";
+const OTHER_LARGE_STEER: &str = "other large";
+
+/// A short steer, or a steer of about 10k tokens named by `kind`.
+fn steer_text(kind: &str) -> String {
+    match kind {
+        SHORT_STEER => "a short steer".to_string(),
+        _ => format!("the {kind} message {}", "e".repeat(40_000)),
+    }
+}
+
+#[test]
+fn a_context_message_after_the_reply_is_never_the_one_cut_and_kept() {
+    let context = format!("the context message {}", "e".repeat(40_000));
+    let mut canonical = history("Fix the parser", "a short steer");
+    canonical.push(StoredMessage::injected(Message::context(vec![
+        ContentBlock::text(context.as_str()),
+    ])));
+    let whole = rebuild(&canonical, "summary", None).expect("fits").messages;
+    let threshold = size(&whole) - 25_000;
+
+    let rebuilt = rebuild(&canonical, "summary", Some(threshold)).expect("the rebuild fits");
+
+    assert_eq!(reduction(&rebuilt).cut_messages, 0);
+    assert!(
+        rebuilt
+            .messages
+            .iter()
+            .all(|stored| !text_or_empty(stored).starts_with("the context message")),
+        "the context message goes into the view: {:?}",
+        rebuilt.messages.last()
+    );
+}
+
+#[test]
+fn a_cut_keeps_more_than_the_clip_of_the_users_own_text() {
+    let steer = format!("also check the tests {}", "e".repeat(40_000));
+    let canonical = history("Fix the parser", &steer);
+    let whole = rebuild(&canonical, "summary", None).expect("fits").messages;
+    let with_cut = rebuild(&canonical, "summary", Some(size(&whole) - 25_000))
+        .expect("the rebuild fits")
+        .messages;
+    let without_the_steer = size(&with_cut[..with_cut.len() - 1]);
+
+    for extra in 1..=80 {
+        let rebuilt = rebuild(&canonical, "summary", Some(without_the_steer + extra))
+            .expect("the rebuild fits");
+        let kept = rebuilt
+            .messages
+            .iter()
+            .map(text_or_empty)
+            .find(|text| text.starts_with("also check the tests"));
+        if let Some(kept) = kept {
+            let marker = truncation_marker_chars(&kept);
+            assert!(marker > 0, "a kept cut has its marker: {kept:?}");
+            assert!(
+                kept.chars().count() - marker > CLIPPED_CHARS,
+                "{extra} tokens of room keep only {kept:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cut_that_keeps_no_more_than_the_clip_is_not_made() {
+    let steer = format!("also check the tests {}", "e".repeat(40_000));
+    let canonical = history("Fix the parser", &steer);
+    let whole = rebuild(&canonical, "summary", None).expect("fits").messages;
+    let with_cut = rebuild(&canonical, "summary", Some(size(&whole) - 25_000))
+        .expect("the rebuild fits")
+        .messages;
+    let without_the_steer = size(&with_cut[..with_cut.len() - 1]);
+    let room_for_a_prefix = without_the_steer + 20;
+
+    let rebuilt =
+        rebuild(&canonical, "summary", Some(room_for_a_prefix)).expect("the rebuild fits");
+
+    assert!(
+        rebuilt
+            .messages
+            .iter()
+            .all(|stored| !text_or_empty(stored).starts_with("also check the tests")),
+        "no bare prefix of the steer is kept: {:?}",
+        rebuilt.messages.last()
+    );
 }
 
 #[test]
@@ -444,8 +597,9 @@ fn a_summary_too_long_for_the_room_is_cut_to_the_share_at_a_line_end_with_the_no
         reduction(&rebuilt),
         &Reduction {
             reduced_messages: 4,
-            view: OMITTED_LEVEL,
+            view: Some(OMITTED_LEVEL),
             turn_message_reduced: true,
+            cut_messages: 0,
         }
     );
     assert_eq!(
@@ -723,8 +877,9 @@ fn instructions_are_a_fixed_part_when_the_summary_is_cut() {
         reduction(&rebuilt),
         &Reduction {
             reduced_messages: 4,
-            view: OMITTED_LEVEL,
+            view: Some(OMITTED_LEVEL),
             turn_message_reduced: true,
+            cut_messages: 0,
         }
     );
     assert_eq!(
@@ -1365,4 +1520,218 @@ fn fallback_to_all_blocks_on_omitted_only_overflow_stops_carry() {
     );
     let (block, _) = single_cut_text(&carried[0]);
     assert_eq!(block.text, text(&joined));
+}
+
+#[test]
+fn a_context_message_before_a_request_goes_into_the_view_before_the_request_is_cut() {
+    let request = format!("the new request {}", "f".repeat(40_000));
+    let mut canonical = history("Fix the parser", "unused");
+    canonical[7] = StoredMessage::injected(Message::context(vec![ContentBlock::text(
+        "k".repeat(16_000),
+    )]));
+    canonical.push(user(request.as_str()));
+    let whole = rebuild(&canonical, "summary", None).expect("fits").messages;
+
+    let rebuilt =
+        rebuild(&canonical, "summary", Some(size(&whole) - 21_000)).expect("the rebuild fits");
+
+    assert_eq!(
+        reduction(&rebuilt),
+        &Reduction {
+            reduced_messages: 4,
+            view: Some("clipped"),
+            turn_message_reduced: true,
+            cut_messages: 0,
+        }
+    );
+    let [.., view, last] = rebuilt.messages.as_slice() else {
+        panic!("the rebuild ends with the view and the request");
+    };
+    assert!(text(view).contains("kkk"), "the context goes into the view");
+    assert_eq!(text(last), request, "the request stays whole");
+}
+
+/// A text attachment, as an embedded text resource of `chars` filler
+/// characters between its start and its end, with metadata inside and out.
+fn attachment(name: &str, chars: usize) -> ContentBlock {
+    let ContentBlock::Resource(mut embedded) =
+        ContentBlock::resource(ResourceContents::TextResourceContents {
+            uri: format!("file:///tmp/{name}.txt"),
+            mime_type: Some("text/plain".to_string()),
+            text: format!("{name} starts {} {name} ends", "r".repeat(chars)),
+            meta: Some(meta_object(serde_json::json!({ "inner": name }))),
+        })
+    else {
+        unreachable!("a resource block");
+    };
+    embedded.meta = Some(meta_object(serde_json::json!({ "outer": name })));
+    ContentBlock::Resource(embedded)
+}
+
+/// The attachment `block` holds: its URI, its text and its metadata inside and out.
+fn attachment_parts(
+    block: &ContentBlock,
+) -> (&str, &str, Option<&MetaObject>, Option<&MetaObject>) {
+    let ContentBlock::Resource(embedded) = block else {
+        panic!("an attachment stays an attachment: {block:?}");
+    };
+    let ResourceContents::TextResourceContents {
+        uri, text, meta, ..
+    } = &embedded.resource
+    else {
+        panic!("an attachment keeps its text: {embedded:?}");
+    };
+    (uri, text, meta.as_ref(), embedded.meta.as_ref())
+}
+
+#[rstest]
+#[case::one_large(&[("report", 40_000)], &[true])]
+#[case::two_large(&[("report", 40_000), ("log", 40_000)], &[true, true])]
+#[case::a_large_and_a_small(&[("report", 40_000), ("notes", 200)], &[true, false])]
+fn a_new_message_with_text_attachments_keeps_its_text_and_has_the_large_ones_cut(
+    #[case] files: &[(&str, usize)],
+    #[case] cut: &[bool],
+) {
+    let mut content = vec![ContentBlock::text("Summarize the attached files.")];
+    content.extend(files.iter().map(|(name, chars)| attachment(name, *chars)));
+    let mut canonical = history("Fix the parser", "unused");
+    canonical[7] = StoredMessage::visible(Message::user(content.clone()));
+    let whole = rebuild(&canonical, "summary", None).expect("fits").messages;
+    let threshold = size(&whole) - 25_000;
+
+    let rebuilt = rebuild(&canonical, "summary", Some(threshold)).expect("the rebuild fits");
+
+    assert_eq!(reduction(&rebuilt).cut_messages, 1);
+    let Some(Message::User { content: kept, .. }) =
+        rebuilt.messages.last().map(|last| &last.message)
+    else {
+        panic!("the rebuild ends with the cut message");
+    };
+    assert_eq!(kept.len(), content.len());
+    assert_eq!(kept[0], content[0], "the message keeps its own text whole");
+    for (((kept, sent), (name, _)), cut) in kept[1..].iter().zip(&content[1..]).zip(files).zip(cut)
+    {
+        let (uri, text, inner, outer) = attachment_parts(kept);
+        let (_, sent_text, sent_inner, sent_outer) = attachment_parts(sent);
+        assert_eq!(uri, format!("file:///tmp/{name}.txt"));
+        assert_eq!((inner, outer), (sent_inner, sent_outer));
+        assert!(text.starts_with(&format!("{name} starts")));
+        assert!(text.ends_with(&format!("{name} ends")));
+        assert_eq!(text != sent_text, *cut, "{name} is cut: {cut}");
+        assert_eq!(
+            text.contains(" tokens truncated here for size</system>"),
+            *cut
+        );
+    }
+    let mut next = rebuilt.messages.clone();
+    next.push(user("a short steer sent after the cut ".repeat(12)));
+    assert!(
+        size(&next) < threshold,
+        "a short steer after the cut still fits"
+    );
+}
+
+#[test]
+fn a_new_message_with_an_attachment_leaves_out_the_blocks_omitted_from_a_cut() {
+    let hook_context = text_block_with_meta(
+        "h".repeat(40_000),
+        Some(meta_object(serde_json::json!({ "core.omitFromCut": true }))),
+    );
+    let mut canonical = history("Fix the parser", "unused");
+    canonical[7] = StoredMessage::visible(Message::user(vec![
+        ContentBlock::text("Summarize the attached report."),
+        hook_context,
+        attachment("report", 40_000),
+    ]));
+    let whole = rebuild(&canonical, "summary", None).expect("fits").messages;
+
+    let rebuilt =
+        rebuild(&canonical, "summary", Some(size(&whole) - 25_000)).expect("the rebuild fits");
+
+    assert_eq!(reduction(&rebuilt).cut_messages, 1);
+    let Some(Message::User { content, .. }) = rebuilt.messages.last().map(|last| &last.message)
+    else {
+        panic!("the rebuild ends with the cut message");
+    };
+    let [ContentBlock::Text(text), report] = content.as_slice() else {
+        panic!("the hook context is left out: {content:?}");
+    };
+    assert_eq!(text.text, "Summarize the attached report.");
+    assert!(attachment_parts(report).1.starts_with("report starts"));
+}
+
+#[test]
+fn a_new_message_whose_attachments_are_empty_is_not_left_with_them_alone() {
+    let mut canonical = history("Fix the parser", "unused");
+    canonical[7] = StoredMessage::visible(Message::user(vec![
+        text_block_with_meta(
+            "h".repeat(40_000),
+            Some(meta_object(serde_json::json!({ "core.omitFromCut": true }))),
+        ),
+        ContentBlock::resource(ResourceContents::TextResourceContents {
+            uri: "file:///tmp/empty.txt".to_string(),
+            mime_type: Some("text/plain".to_string()),
+            text: String::new(),
+            meta: None,
+        }),
+    ]));
+    let whole = rebuild(&canonical, "summary", None).expect("fits").messages;
+
+    let rebuilt =
+        rebuild(&canonical, "summary", Some(size(&whole) - 25_000)).expect("the rebuild fits");
+
+    assert_eq!(reduction(&rebuilt).cut_messages, 0);
+    assert!(
+        text(rebuilt.messages.last().expect("a view")).starts_with(&prompts().reduced_view_header)
+    );
+}
+
+#[test]
+fn a_new_message_with_an_attachment_and_an_image_goes_into_the_view() {
+    let mut canonical = history("Fix the parser", "unused");
+    canonical[7] = StoredMessage::visible(Message::user(vec![
+        ContentBlock::text("Summarize the attached report."),
+        attachment("report", 40_000),
+        ContentBlock::image("aW1hZ2U=", "image/png"),
+    ]));
+    let whole = rebuild(&canonical, "summary", None).expect("fits").messages;
+
+    let rebuilt =
+        rebuild(&canonical, "summary", Some(size(&whole) - 25_000)).expect("the rebuild fits");
+
+    assert_eq!(reduction(&rebuilt).cut_messages, 0);
+    assert!(
+        text(rebuilt.messages.last().expect("a view")).starts_with(&prompts().reduced_view_header)
+    );
+}
+
+#[rstest]
+#[case::text_only(&[])]
+#[case::with_a_small_attachment(&[("notes", 10)])]
+fn a_short_request_whose_large_block_is_omitted_from_the_cut_is_kept_whole(
+    #[case] files: &[(&str, usize)],
+) {
+    let mut kept = vec![ContentBlock::text("Now fix the lexer")];
+    kept.extend(files.iter().map(|(name, chars)| attachment(name, *chars)));
+    let mut content = kept.clone();
+    content.insert(
+        1,
+        text_block_with_meta(
+            "h".repeat(40_000),
+            Some(meta_object(serde_json::json!({ "core.omitFromCut": true }))),
+        ),
+    );
+    let mut canonical = history("Fix the parser", "unused");
+    canonical[7] = StoredMessage::visible(Message::user(content));
+    let whole = rebuild(&canonical, "summary", None).expect("fits").messages;
+
+    let rebuilt =
+        rebuild(&canonical, "summary", Some(size(&whole) - 25_000)).expect("the rebuild fits");
+
+    assert_eq!(reduction(&rebuilt).cut_messages, 1);
+    let Some(Message::User { content, .. }) = rebuilt.messages.last().map(|last| &last.message)
+    else {
+        panic!("the rebuild ends with the request");
+    };
+    assert_eq!(content, &kept, "only the omitted block is left out");
 }

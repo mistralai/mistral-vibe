@@ -20,7 +20,8 @@ _CONTENT = "def hi(name: str) -> str:\n    return name\n"
 
 
 def _click(row: int) -> str:
-    return f"\x1b[<0;1;{row}M\x1b[<0;1;{row}m"
+    # Column 3: right of the open group's outline, which folds the group itself.
+    return f"\x1b[<0;3;{row}M\x1b[<0;3;{row}m"
 
 
 timeline: Timeline = [

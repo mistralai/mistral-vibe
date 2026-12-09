@@ -11,7 +11,7 @@ expected_clipboard = "Log Level"
 _SENTENCE = "Bright violet machines hum quietly in the northern hall."
 
 # Drag across the assistant row above the box, then across the picker title (1-based SGR coordinates).
-_DRAG_TITLE = "\x1b[<0;3;29M\x1b[<32;60;29M\x1b[<0;60;29m"
+_DRAG_TITLE = "\x1b[<0;3;28M\x1b[<32;60;28M\x1b[<0;60;28m"
 _DRAG_TRANSCRIPT = "\x1b[<0;3;11M\x1b[<32;119;11M\x1b[<0;119;11m"
 
 timeline: Timeline = [

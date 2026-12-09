@@ -3,6 +3,7 @@
     run <variant>                     one scenario run; prints its metrics
     compare <variant-a> <variant-b>   interleaved runs of both; prints a before/after table
     shared run|compare ...            shared-resources benchmark across sessions and runtimes
+    sessions run <variant>            many sessions on one process: idle, busy, isolation, churn
     store <variant>                   generate (or reuse) the synthetic store for a variant
     smoke [<variant>]                 a short run that checks the tool end to end (CI)
     progress add|render               keep a PROGRESS.md table of builds over time
@@ -27,11 +28,14 @@ from scripts.perf import (
     home as home_mod,
     machine,
     metrics,
+    multiplicity,
     probe,
     progress,
     project,
     report,
+    sessions,
     shared,
+    shared_budget,
     store_gen,
 )
 from scripts.perf.launch import DEFAULT_PYTHON, Launcher, Variant, checkout, repo_root
@@ -452,8 +456,64 @@ def _shared_spec(args: argparse.Namespace) -> shared.SharedSpec:
         mcp_counts=shared.parse_counts(args.mcp_counts),
         turns=args.turns,
         mcp_servers=args.mcp_servers,
+        subagent_counts=shared.parse_counts(args.subagent_counts),
+        subagents=args.subagents,
         traced=args.traced,
+        subagent_load=shared.SubagentLoadSpec(
+            memory_counts=shared.parse_counts(args.subagent_memory_counts),
+            histories=tuple(args.subagent_histories.split(",")),
+            large_rounds=args.subagent_large_rounds,
+            large_reply_bytes=args.subagent_large_reply_bytes,
+            idle_unload_s=args.subagent_idle_unload_s,
+            idle_s=args.subagent_idle_s,
+            relief=args.subagent_relief,
+            busy_counts=shared.parse_counts(args.subagent_busy_counts),
+            busy_s=args.subagent_busy_s,
+        ),
+        target_memory=shared.TargetMemorySpec(
+            shapes_turns=shared.parse_counts(args.tm_shapes_turns),
+            repeats=args.tm_repeats,
+            work_repeats=args.tm_work_repeats,
+        ),
     )
+
+
+def _sessions_spec(args: argparse.Namespace) -> sessions.SessionsSpec:
+    return sessions.SessionsSpec(
+        scenarios=tuple(
+            part.strip() for part in args.scenarios.split(",") if part.strip()
+        ),
+        sessions=args.sessions,
+        busy_counts=sessions.parse_counts(args.busy_counts),
+        idle_counts=sessions.parse_counts(args.idle_counts),
+        peer_counts=sessions.parse_counts(args.peer_counts),
+        history=args.history,
+        stream=args.stream,
+        peer_stream=args.peer_stream,
+        rounds=args.rounds,
+        probe_turns=args.probe_turns,
+        churn=args.churn,
+        tools=args.tools,
+        mcp_servers=args.mcp_servers,
+        processes=args.processes,
+        transport=args.transport,
+    )
+
+
+async def cmd_sessions(bench: Bench, args: argparse.Namespace) -> None:
+    spec = _sessions_spec(args)
+    variant = Variant.parse(args.variant)
+    launcher = bench.launcher(variant)
+    with machine.bench_lock(f"sessions-{variant.label}", args.lock):
+        result = await sessions.run_variant(launcher, spec)
+    md = sessions.render_markdown(result)
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(result, indent=2) + "\n")
+    if args.summary:
+        args.summary.parent.mkdir(parents=True, exist_ok=True)
+        args.summary.write_text(md)
+    print(md)
 
 
 async def cmd_shared(bench: Bench, args: argparse.Namespace) -> None:
@@ -471,6 +531,12 @@ async def cmd_shared(bench: Bench, args: argparse.Namespace) -> None:
             args.summary.parent.mkdir(parents=True, exist_ok=True)
             args.summary.write_text(md)
         print(md)
+        if args.check:
+            problems = multiplicity.check_report(result) + shared_budget.check(
+                result, shared_budget.load()
+            )
+            if problems:
+                sys.exit("\n".join(["shared-resources guard failed:", *problems]))
         return
 
     a, b = Variant.parse(args.a), Variant.parse(args.b)
@@ -497,11 +563,39 @@ async def cmd_shared(bench: Bench, args: argparse.Namespace) -> None:
     print(md)
 
 
+def _add_report_and_launch_args(p: argparse.ArgumentParser) -> None:
+    """Where a report goes and how a checkout's server starts, for ``shared`` and ``sessions``."""
+    p.add_argument("--out", type=Path, default=None, help="write JSON report here")
+    p.add_argument(
+        "--summary", type=Path, default=None, help="write Markdown summary here"
+    )
+    p.add_argument(
+        "--root", type=Path, default=DEFAULT_ROOT, help="cache for checkouts"
+    )
+    p.add_argument(
+        "--python",
+        default=DEFAULT_PYTHON,
+        help="interpreter command of a checkout; {vibe} and {tree} are substituted",
+    )
+    p.add_argument(
+        "--pythonpath",
+        default="",
+        help="extra PYTHONPATH for the server; {vibe} and {tree} are substituted",
+    )
+    p.add_argument(
+        "--lock",
+        type=Path,
+        default=machine.DEFAULT_LOCK,
+        help="bench lock shared by every bench on this machine",
+    )
+
+
 def _add_shared_common(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--scenarios",
         default=None,
-        help="comma list from empty,history,stdio_mcp (default: all applicable)",
+        help="comma list from empty,history,stdio_mcp,subagents and the opt-in "
+        "subagent_memory,subagent_busy (default: the first four, as applicable)",
     )
     p.add_argument(
         "--counts",
@@ -526,33 +620,184 @@ def _add_shared_common(p: argparse.ArgumentParser) -> None:
         help="fake stdio MCP servers in stdio_mcp scenario (default: 3)",
     )
     p.add_argument(
+        "--subagent-counts",
+        default=",".join(str(n) for n in shared.DEFAULT_SUBAGENT_COUNTS),
+        help="session counts for subagents (default: 1,5)",
+    )
+    p.add_argument(
+        "--subagents",
+        type=int,
+        default=shared.DEFAULT_SUBAGENTS,
+        help="subagents each session spawns in the subagents scenario (default: 3)",
+    )
+    memory_defaults = shared.TargetMemorySpec()
+    p.add_argument(
+        "--tm-shapes-turns",
+        default=",".join(str(n) for n in memory_defaults.shapes_turns),
+        help="turns of the big session of each shape in target_memory (opt-in scenario; default: 12,96)",
+    )
+    p.add_argument(
+        "--tm-repeats",
+        type=int,
+        default=memory_defaults.repeats,
+        help="fresh app servers per shape in target_memory; the report holds the median "
+        "(default: 3, what CI runs)",
+    )
+    p.add_argument(
+        "--tm-work-repeats",
+        type=int,
+        default=memory_defaults.work_repeats,
+        help="instrumented app servers per shape in target_memory's work pass; the report "
+        "holds the highest count (default: 2, what CI runs)",
+    )
+    defaults = shared.SubagentLoadSpec()
+    p.add_argument(
+        "--subagent-memory-counts",
+        default=",".join(str(n) for n in defaults.memory_counts),
+        help="children per root in subagent_memory (opt-in scenario; default: 1,5,32)",
+    )
+    p.add_argument(
+        "--subagent-histories",
+        default=",".join(defaults.histories),
+        help="histories of subagent_memory: small, large, tools (large plus a run_typescript call "
+        "per child turn); comma list (default: small,large)",
+    )
+    p.add_argument(
+        "--subagent-large-rounds",
+        type=int,
+        default=defaults.large_rounds,
+        help="answers each child gives in the large history (default: 6)",
+    )
+    p.add_argument(
+        "--subagent-large-reply-bytes",
+        type=int,
+        default=defaults.large_reply_bytes,
+        help="bytes of each answer in the large history (default: 100000)",
+    )
+    p.add_argument(
+        "--subagent-idle-unload-s",
+        type=float,
+        default=defaults.idle_unload_s,
+        help="seconds a settled subagent stays loaded, in builds that unload idle subagents "
+        "(default: 20; builds without the limit ignore it)",
+    )
+    p.add_argument(
+        "--subagent-idle-s",
+        type=float,
+        default=defaults.idle_s,
+        help="seconds subagent_memory waits after the children settle (default: 25)",
+    )
+    p.add_argument(
+        "--subagent-relief",
+        action="store_true",
+        help="subagent_memory reports the footprint after the allocator gives memory back",
+    )
+    p.add_argument(
+        "--subagent-busy-counts",
+        default=",".join(str(n) for n in defaults.busy_counts),
+        help="subagents answering at once in subagent_busy (default: 1,5,16)",
+    )
+    p.add_argument(
+        "--subagent-busy-s",
+        type=float,
+        default=defaults.busy_s,
+        help="seconds each subagent streams its answer in subagent_busy (default: 20)",
+    )
+    p.add_argument(
         "--traced",
         action="store_true",
         help="enable tracemalloc after 0_sessions to capture top retainers",
     )
-    p.add_argument("--out", type=Path, default=None, help="write JSON report here")
+    _add_report_and_launch_args(p)
+
+
+def _add_sessions_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
-        "--summary", type=Path, default=None, help="write Markdown summary here"
+        "--scenarios",
+        default=",".join(sessions.SCENARIOS),
+        help="comma list from idle,busy,isolation,churn (default: all)",
     )
     p.add_argument(
-        "--root", type=Path, default=DEFAULT_ROOT, help="cache for checkouts"
+        "--sessions", type=int, default=30, help="open sessions in busy (default: 30)"
     )
     p.add_argument(
-        "--python",
-        default=DEFAULT_PYTHON,
-        help="interpreter command of a checkout; {vibe} and {tree} are substituted",
+        "--busy-counts",
+        default="1,5,10,20,30",
+        help="sessions turning at once in busy (default: 1,5,10,20,30)",
     )
     p.add_argument(
-        "--pythonpath",
-        default="",
-        help="extra PYTHONPATH for the server; {vibe} and {tree} are substituted",
+        "--idle-counts",
+        default="1,10,30,60,100",
+        help="open sessions in idle (default: 1,10,30,60,100)",
     )
     p.add_argument(
-        "--lock",
-        type=Path,
-        default=machine.DEFAULT_LOCK,
-        help="bench lock shared by every bench on this machine",
+        "--peer-counts",
+        default="0,1,5,9",
+        help="busy peers next to the probe in isolation, from 0 up (default: 0,1,5,9)",
     )
+    p.add_argument(
+        "--history",
+        type=int,
+        default=0,
+        help="untimed turns per busy session and isolation peer before measuring (default: 0)",
+    )
+    p.add_argument(
+        "--stream",
+        choices=sessions.STREAMS,
+        default="normal",
+        help="answer stream of measured turns (default: normal)",
+    )
+    p.add_argument(
+        "--peer-stream",
+        choices=sessions.STREAMS,
+        default="saturated",
+        help="answer stream of isolation's peers (default: saturated)",
+    )
+    p.add_argument(
+        "--rounds",
+        type=int,
+        default=3,
+        help=(
+            "rounds of K sessions turning at once per busy step, at least "
+            f"{sessions.N_MIN} turns in all (default: 3)"
+        ),
+    )
+    p.add_argument(
+        "--probe-turns",
+        type=int,
+        default=sessions.N_MIN,
+        help=f"probe turns per idle and isolation step (default: {sessions.N_MIN})",
+    )
+    p.add_argument(
+        "--churn",
+        type=int,
+        default=5,
+        help="rounds of closing and reopening --sessions sessions in churn (default: 5)",
+    )
+    p.add_argument(
+        "--tools",
+        action="store_true",
+        help="every measured turn calls a shell (sleep 0.5) and the MCP servers first",
+    )
+    p.add_argument(
+        "--mcp-servers",
+        type=int,
+        default=0,
+        help="fake stdio MCP servers configured for every session (default: 0)",
+    )
+    p.add_argument(
+        "--processes",
+        type=int,
+        default=1,
+        help="app-server processes the sessions are spread over (default: 1)",
+    )
+    p.add_argument(
+        "--transport",
+        choices=sorted(sessions.TRANSPORTS),
+        default="stdio-multiplex",
+        help="how sessions reach the app server",
+    )
+    _add_report_and_launch_args(p)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -584,11 +829,21 @@ def build_parser() -> argparse.ArgumentParser:
     shared_sub = p_shared.add_subparsers(dest="shared_command", required=True)
     p_srun = shared_sub.add_parser("run")
     p_srun.add_argument("variant")
+    p_srun.add_argument(
+        "--check",
+        action="store_true",
+        help="exit 1 when a live class count or a shared budget is off",
+    )
     _add_shared_common(p_srun)
     p_scmp = shared_sub.add_parser("compare")
     p_scmp.add_argument("a")
     p_scmp.add_argument("b")
     _add_shared_common(p_scmp)
+    p_sessions = sub.add_parser("sessions")
+    sessions_sub = p_sessions.add_subparsers(dest="sessions_command", required=True)
+    p_sesrun = sessions_sub.add_parser("run")
+    p_sesrun.add_argument("variant")
+    _add_sessions_args(p_sesrun)
     p_store = sub.add_parser("store")
     p_store.add_argument("variant")
     add_common(p_store)
@@ -613,7 +868,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "progress":
         cmd_progress(args)
         return
-    if args.command != "shared":
+    if args.command not in {"shared", "sessions"}:
         apply_profile(args)
         if getattr(args, "quiet", None) and not args.after:
             parser.error(
@@ -635,6 +890,7 @@ def main(argv: list[str] | None = None) -> None:
             "run": cmd_run,
             "compare": cmd_compare,
             "shared": cmd_shared,
+            "sessions": cmd_sessions,
             "store": cmd_store,
             "smoke": cmd_smoke,
         }[args.command]

@@ -3,11 +3,16 @@ from __future__ import annotations
 import asyncio
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from tests.stubs.fake_identity_gateway import FakeIdentityGateway
 from tests.stubs.fake_platform_credentials import FakePlatformCredentials
-from vibe.core.identity import IdentityGatewayUnavailable, IdentityResult
+from vibe.core.identity import (
+    HttpIdentityGateway,
+    IdentityGatewayUnavailable,
+    IdentityResult,
+)
 from vibe.core.identity_cache import IdentityCache
 from vibe.core.platform_auth import (
     ApiKeyPlatformCredentialProvider,
@@ -155,6 +160,22 @@ async def test_invalid_configured_platform_base_url_fails_open() -> None:
 
     assert result is None
     assert gateway.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_non_ascii_api_key_fails_open_without_a_request(respx_mock) -> None:
+    route = respx_mock.get("https://api.mistral.ai/v1/users/me").mock(
+        return_value=httpx.Response(200, json={"id": "user-1"})
+    )
+
+    result = await IdentityCache().resolve(
+        base_url="https://api.mistral.ai/v1",
+        credentials=ApiKeyPlatformCredentialProvider.from_api_key("clé-secret"),
+        gateway=HttpIdentityGateway(),
+    )
+
+    assert result is None
+    assert not route.called
 
 
 @pytest.mark.asyncio

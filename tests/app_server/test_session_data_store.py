@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 import json
 from pathlib import Path
 import subprocess
@@ -9,9 +9,11 @@ import sys
 import textwrap
 from typing import Any
 
+from pydantic import JsonValue
 import pytest
 
 from vibe.app_server._session_data_store import (
+    HOST_EFFECTS_FILENAME,
     TOOL_CALLS_FILENAME,
     SessionDataStore,
     read_session_metadata,
@@ -375,6 +377,7 @@ async def test_delete_removes_only_the_app_servers_files(tmp_path: Path) -> None
     store = SessionDataStore(tmp_path)
     await store.write_metadata(_metadata(), base=None)
     await store.append_tool_call("s1", "call_1", {"approval": {"decision": "approve"}})
+    await store.append_host_effects([{"id": "shell-1", "type": "effect"}])
     (tmp_path / "meta.json.unreadable-20261123T100000000000Z").write_text("{")
     (tmp_path / "CURRENT").write_text("generation-1")
 
@@ -640,3 +643,99 @@ async def test_writes_keep_no_lock_file_in_session_folders_and_bound_pool(
         path.name.startswith(".vibe-meta-") and path.name.endswith(".lock")
         for path in lock_files
     )
+
+
+@pytest.mark.asyncio
+async def test_host_effects_read_back_in_order_each_as_last_written(
+    tmp_path: Path,
+) -> None:
+    store = SessionDataStore(tmp_path)
+    await store.append_host_effects([{"id": "shell-1", "title": "first"}])
+    await store.append_host_effects([
+        {"id": "worktree-1", "title": "worktree"},
+        {"id": "shell-1", "title": "first again"},
+    ])
+    with (tmp_path / HOST_EFFECTS_FILENAME).open("a", encoding="utf-8") as handle:
+        handle.write("not json\n")
+        handle.write(json.dumps({"v": 2, "entry": {"id": "from-a-newer-build"}}) + "\n")
+        handle.write(json.dumps({"v": 1, "entry": {"title": "no id"}}) + "\n")
+
+    rows = store.read_host_effects()
+
+    assert rows == [
+        {"id": "shell-1", "title": "first again"},
+        {"id": "worktree-1", "title": "worktree"},
+    ]
+    assert (tmp_path / HOST_EFFECTS_FILENAME).stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.asyncio
+async def test_keeping_host_effects_keeps_the_lines_this_build_cannot_read(
+    tmp_path: Path,
+) -> None:
+    store = SessionDataStore(tmp_path)
+    await store.append_host_effects([{"id": "shell-1"}, {"id": "shell-2"}])
+    newer = {"v": 2, "entry": {"id": "from-a-newer-build", "shape": "unknown"}}
+    with (tmp_path / HOST_EFFECTS_FILENAME).open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(newer) + "\n")
+
+    await store.keep_host_effects(lambda entry: entry.get("id") != "shell-1")
+    lines = (tmp_path / HOST_EFFECTS_FILENAME).read_text(encoding="utf-8")
+    await store.keep_host_effects(lambda entry: False)
+
+    assert [json.loads(line) for line in lines.splitlines()] == [
+        {"v": 1, "entry": {"id": "shell-2"}},
+        {"v": 2, "entry": {"id": "from-a-newer-build", "shape": "unknown"}},
+    ]
+    assert not (tmp_path / HOST_EFFECTS_FILENAME).exists()
+
+
+@pytest.mark.asyncio
+async def test_a_fork_copies_the_host_effects_it_keeps_as_written(
+    tmp_path: Path,
+) -> None:
+    # Prepare
+    source = SessionDataStore(tmp_path / "source")
+    fork = SessionDataStore(tmp_path / "fork")
+    (tmp_path / "fork").mkdir()
+    await source.append_host_effects([{"id": "shell-1"}, {"id": "shell-2"}])
+    newer = {"v": 2, "entry": {"id": "from-a-newer-build", "shape": "unknown"}}
+    with (tmp_path / "source" / HOST_EFFECTS_FILENAME).open(
+        "a", encoding="utf-8"
+    ) as handle:
+        handle.write(json.dumps(newer) + "\n")
+
+    async def keep() -> Callable[[Mapping[str, JsonValue]], bool]:
+        return lambda entry: entry.get("id") != "shell-2"
+
+    # Do
+    await source.copy_host_effects_to(fork, keep=keep)
+
+    # Assert
+    lines = (tmp_path / "fork" / HOST_EFFECTS_FILENAME).read_text(encoding="utf-8")
+    assert [json.loads(line) for line in lines.splitlines()] == [
+        {"v": 1, "entry": {"id": "shell-1"}},
+        newer,
+    ]
+    assert (tmp_path / "fork" / HOST_EFFECTS_FILENAME).stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.asyncio
+async def test_a_fork_of_a_session_without_host_effects_writes_none(
+    tmp_path: Path,
+) -> None:
+    # Prepare
+    asked: list[bool] = []
+
+    async def keep() -> Callable[[Mapping[str, JsonValue]], bool]:
+        asked.append(True)
+        return lambda _: True
+
+    # Do
+    await SessionDataStore(tmp_path / "source").copy_host_effects_to(
+        SessionDataStore(tmp_path / "fork"), keep=keep
+    )
+
+    # Assert
+    assert not asked
+    assert not (tmp_path / "fork" / HOST_EFFECTS_FILENAME).exists()

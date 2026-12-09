@@ -65,10 +65,41 @@ fn resumed() -> CheckpointEntry {
 #[test]
 fn a_resumed_turn_paints_a_settled_row_from_the_server() {
     let mut lines = LinkedLines::default();
-    push_checkpoint(&mut lines, &resumed(), 80, false, false, 0);
+    push_checkpoint(&mut lines, &resumed(), 80, (false, false), false, 0);
     assert_eq!(texts(&lines)[1], "✓ Resumed after a restart");
     assert!(!renders_nothing(
         &HistoryEntry::Checkpoint(resumed()),
+        false
+    ));
+}
+
+fn summary() -> CheckpointEntry {
+    CheckpointEntry {
+        generation_status: Some("completed".to_string()),
+        kind: "summary".to_string(),
+        message: Some("Conversation summarized".to_string()),
+        details: serde_json::json!({"entryId": "user-2", "summary": "Found the bug.\nFixed it."}),
+    }
+}
+
+#[test]
+fn a_summary_paints_a_folded_row_that_unfolds_its_summary() {
+    let mut folded = LinkedLines::default();
+    push_checkpoint(&mut folded, &summary(), 80, (false, false), false, 0);
+    let mut unfolded = LinkedLines::default();
+    push_checkpoint(&mut unfolded, &summary(), 80, (false, true), false, 0);
+
+    assert_eq!(texts(&folded)[1..], ["⏵ Conversation summarized"]);
+    assert_eq!(
+        texts(&unfolded)[1..],
+        [
+            "⏷ Conversation summarized",
+            "  Found the bug.",
+            "  Fixed it."
+        ]
+    );
+    assert!(!renders_nothing(
+        &HistoryEntry::Checkpoint(summary()),
         false
     ));
 }

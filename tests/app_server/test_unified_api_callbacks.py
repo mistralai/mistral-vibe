@@ -860,8 +860,7 @@ async def test_an_approval_the_stream_has_not_brought_is_sent_live_not_on_reconn
 
     async def held(self: SessionApiPath, streams: Any, session_batch: Any) -> Any:
         await release_stream.wait()
-        async for backend_event in batch_events(self, streams, session_batch):
-            yield backend_event
+        return await batch_events(self, streams, session_batch)
 
     async with (
         api_adapter(tmp_path, process_services=process_services) as harness,

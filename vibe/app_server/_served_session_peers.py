@@ -826,6 +826,13 @@ def _stored_status(archived_at: int | None) -> _Status:
     return _Status("archived" if archived_at is not None else "idle")
 
 
+def live_peer_status(state: PublicSessionState) -> PeerSessionStatus:
+    """The status of a session open in the process, as the session tools
+    list it.
+    """
+    return _live_status(state).status
+
+
 def _live_status(state: PublicSessionState) -> _Status:
     queued = len(state.turn_queue.items)
     if state.session.archived_at is not None:
@@ -1008,4 +1015,10 @@ def _decode_cursor(cursor: str) -> tuple[str | None, str] | None:
     return history_cursor, entry_id
 
 
-__all__ = ["PeerAnswerLost", "PeerHeldElsewhere", "PeerRouting", "ServedSessionPeers"]
+__all__ = [
+    "PeerAnswerLost",
+    "PeerHeldElsewhere",
+    "PeerRouting",
+    "ServedSessionPeers",
+    "live_peer_status",
+]

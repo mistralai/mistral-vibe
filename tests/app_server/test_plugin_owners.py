@@ -17,10 +17,10 @@ from mistralai_vibe_local_harness.vibe._mcp_naming import build_route_snapshot
 from vibe.app_server._plugin_owners import (
     PLUGIN_NAME_FIELD,
     SessionPluginOwners,
-    StoredPluginOwners,
     recorded_owners,
 )
 from vibe.app_server._session_data_store import SessionDataStore
+from vibe.app_server._session_projection import StoredToolCalls
 from vibe.app_server.models import (
     EffectCallDisplay,
     GenericEffectDetail,
@@ -596,7 +596,7 @@ async def test_a_session_read_without_opening_names_only_recorded_plugins(
         return read(self, session_id=session_id)
 
     monkeypatch.setattr(SessionDataStore, "read_tool_calls", counting)
-    stored = StoredPluginOwners(session_dir, "session-1")
+    stored = StoredToolCalls(session_dir, "session-1")
 
     # Do
     first = await stored.apply(
@@ -638,7 +638,7 @@ async def test_a_read_of_a_window_with_no_tool_call_reads_no_records(
         return {}
 
     monkeypatch.setattr(SessionDataStore, "read_tool_calls", spy)
-    stored = StoredPluginOwners(session_dir, "session-1")
+    stored = StoredToolCalls(session_dir, "session-1")
     messages = _state(_message("message-1"), _message("message-2"))
     empty = _state()
 

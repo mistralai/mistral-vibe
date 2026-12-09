@@ -338,12 +338,19 @@ def _read(fd: int, failsafe: float) -> bytes:
 def _answer_terminal_queries(
     fd: int, buffered: bytearray, responses: tuple[tuple[bytes, bytes], ...]
 ) -> None:
-    for query, response in responses:
-        if not query:
-            continue
-        while (query_index := buffered.find(query)) != -1:
-            del buffered[query_index : query_index + len(query)]
-            _write_all(fd, response)
+    # A DA1 reply is a barrier: answer any earlier queries in wire order first.
+    while True:
+        matches = (
+            (index, query, response)
+            for query, response in responses
+            if query and (index := buffered.find(query)) >= 0
+        )
+        match = min(matches, default=None)
+        if match is None:
+            return
+        index, query, response = match
+        del buffered[index : index + len(query)]
+        _write_all(fd, response)
 
 
 def _wait_for_exit(

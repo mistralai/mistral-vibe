@@ -10,8 +10,9 @@ batches one at a time. It holds what the adapter needs to show the Session:
   ``contextTokens`` and ``session_usage_updated``;
 - the pending model call retry, from the read's ``retrying`` and
   ``session_retry_updated``;
+- the background processes, from the read and ``background_processes_updated``;
 - the latest value of each state-carrying ``vibe.*`` item, for what the API
-  cannot carry (queue, processes, Turn details);
+  cannot carry (queue, Turn details);
 - the history, through ``ApiHistoryProjection``, one API entry at a time.
 
 ``runtime_state`` gives the Runtime's public state without its history, and
@@ -23,15 +24,18 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 import logging
 from pathlib import Path
 from typing import Any, TypeGuard, cast
 
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     AnsweredCallbackOutcome,
     ApprovalCallback,
+    BackgroundProcess,
+    BackgroundProcessesUpdatedEvent,
     CallbackOpenedEvent,
     CallbackOutcome,
     CallbackResolvedEvent,
@@ -48,6 +52,7 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     HistoryEntryCompletedEvent,
     HistoryEntryPatchedEvent,
     MessageHistoryEntry,
+    NoticeHistoryEntry,
     Page,
     ReasoningHistoryEntry,
     RetryState,
@@ -76,13 +81,16 @@ from mistralai_vibe_local_harness.session_protocol import (
 )
 from mistralai_vibe_local_harness.vibe._session_api_entries import TOOL_CALL_SUFFIX
 from mistralai_vibe_local_harness.vibe._session_api_extensions import (
-    BACKGROUND_PROCESSES_UPDATED,
     CALLBACK_DETAILS,
     TURN_DETAILS,
     TURN_QUEUE_UPDATED,
     StreamBatch,
     VibeExtensionEvent,
     VibeSessionReadResponse,
+)
+from mistralai_vibe_local_harness.vibe._summary_checkpoint import (
+    SUMMARY_CHECKPOINT_KIND,
+    SummaryCheckpointDetails,
 )
 from vibe.app_server._approval_prompts import (
     APPROVAL_SHOWN,
@@ -98,6 +106,7 @@ from vibe.app_server._session_api_projection import (
     ReadProjections,
     question_callback_id,
     question_output,
+    runtime_notice_data,
 )
 from vibe.app_server._session_follower import FollowedSessionState
 from vibe.app_server._unified_history_projection import approval_call_display
@@ -106,7 +115,7 @@ from vibe.app_server.models import ApprovalDecisionType, PublicHistoryEntry
 
 logger = logging.getLogger(__name__)
 
-_STATE_ITEMS = frozenset({TURN_QUEUE_UPDATED, BACKGROUND_PROCESSES_UPDATED})
+_STATE_ITEMS = frozenset({TURN_QUEUE_UPDATED})
 """The ``vibe.*`` items that replace part of the Session's state."""
 
 
@@ -115,6 +124,7 @@ class AppliedBatch:
     """What one stream batch changed, for the adapter to publish."""
 
     history_changes: list[EntryChange] = field(default_factory=list)
+    runtime_notices: list[NoticeHistoryEntry] = field(default_factory=list)
     signals: list[VibeExtensionEvent] = field(default_factory=list)
     """``vibe.*`` items that carry no state: notices, authorizations, Smart
     Approve classifications, subagents."""
@@ -165,10 +175,13 @@ class ApiSessionState:
         approvals: ApprovalPrompts | None = None,
         root: bool = True,
         read_projections: ReadProjections | None = None,
+        inputs_from_history: bool = False,
     ) -> None:
         """``approvals`` is set when the approval gate decides approvals.
         ``root`` says whether the Session is the root, the only one whose
-        questions reach the user.
+        questions reach the user. ``inputs_from_history`` works out the user
+        message each entry, Turn and callback answers from the history, for a
+        Session whose runtime does not name it (the target runtime).
 
         ``context_usage`` is the reading the Session showed before the first
         read, which that read keeps where the Runtime's own state keeps it.
@@ -182,7 +195,11 @@ class ApiSessionState:
         self.session_id = session_id
         self._root = root
         self.history_projection = ApiHistoryProjection(
-            session_id, display_roots, root=root, read_projections=read_projections
+            session_id,
+            display_roots,
+            root=root,
+            read_projections=read_projections,
+            inputs_from_history=inputs_from_history,
         )
         self._session: Session | None = None
         self._turn: TurnState | None = None
@@ -202,6 +219,8 @@ class ApiSessionState:
         self._reading_kept = reading_kept
         self._reading_position = reading_position
         self._retrying: RetryState | None = None
+        self._processes: list[BackgroundProcess] = []
+        self._runtime_notices: list[NoticeHistoryEntry] = []
         self._approvals = approvals
 
     def reset(
@@ -217,6 +236,13 @@ class ApiSessionState:
         self._session = state.session
         self._read_active_turn_id = state.active_turn_id
         self._retrying = state.retrying
+        self._processes = state.background_processes
+        self._runtime_notices = [
+            entry
+            for entry in entries
+            if isinstance(entry, NoticeHistoryEntry)
+            and runtime_notice_data(entry) is not None
+        ]
         turn = state.turns.items[0] if state.turns and state.turns.items else None
         self._turn = None if _rewound_past(turn, entries) else turn
         values = cast(dict[str, dict[str, Any]], extensions.extensions)
@@ -296,6 +322,10 @@ class ApiSessionState:
         return self.history_projection.history
 
     @property
+    def runtime_notices(self) -> tuple[NoticeHistoryEntry, ...]:
+        return tuple(self._runtime_notices)
+
+    @property
     def context_usage(self) -> JsonObject | None:
         """The Runtime's ``contextUsage`` this state shows."""
         return self._context_usage
@@ -363,10 +393,7 @@ class ApiSessionState:
             "latestTurn": self._latest_turn(session),
             "turnQueue": self._value(TURN_QUEUE_UPDATED).get("queue")
             or {"items": [], "paused": False, "maxItems": TURN_QUEUE_MAX_ITEMS},
-            "backgroundProcesses": self._value(BACKGROUND_PROCESSES_UPDATED).get(
-                "processes"
-            )
-            or [],
+            "backgroundProcesses": _harness_processes(self._processes),
             "retrying": _harness_retrying(self._retrying),
         }
         return HarnessPublicSessionState.model_validate(raw)
@@ -418,6 +445,9 @@ class ApiSessionState:
             self.session_id,
             self._turn_details.get(turn.id, {}),
             fallback_started_at=session.created_at,
+            history_input=self.history_projection.turn_input(turn.id),
+            start_is_input=not turn.history_entry_ids
+            or self.history_projection.may_be_input(turn.history_entry_ids[0]),
         )
 
     @property
@@ -499,6 +529,9 @@ class ApiSessionState:
         open_callback = self._callbacks.get(callback_id)
         return open_callback.opened_at if open_callback is not None else None
 
+    def open_callbacks(self) -> tuple[SessionCallback, ...]:
+        return tuple(item.callback for item in self._callbacks.values())
+
     def open_callback_entries(self) -> list[JsonObject]:
         """The Runtime's entries for the callbacks this state holds open."""
         return [
@@ -530,9 +563,8 @@ class ApiSessionState:
             "callbackId": callback.id,
             "sessionId": self.session_id,
             "turnId": callback.turn_id,
-            "inputEntryId": self._turn_details.get(callback.turn_id or "", {}).get(
-                "inputEntryId"
-            ),
+            "inputEntryId": self.history_projection.turn_input(callback.turn_id)
+            or self._turn_details.get(callback.turn_id or "", {}).get("inputEntryId"),
             "createdAt": open_callback.opened_at,
             "updatedAt": open_callback.opened_at,
             "generationStatus": "in_progress",
@@ -692,6 +724,8 @@ class ApiSessionState:
                     self._retrying = None
             case SessionRetryUpdatedEvent():
                 self._apply_retry(payload)
+            case BackgroundProcessesUpdatedEvent(processes=processes):
+                self._processes = processes
             case CallbackOpenedEvent(callback=callback):
                 self._callbacks[callback.id] = _OpenCallback(callback, item.emitted_at)
                 self._note_question(callback)
@@ -781,6 +815,13 @@ class ApiSessionState:
             entry = event.entry
             if isinstance(entry, ToolCallHistoryEntry):
                 self._tool_call_entries[entry.tool_call_id] = entry.id
+            if (
+                isinstance(entry, NoticeHistoryEntry)
+                and runtime_notice_data(entry) is not None
+                and all(existing.id != entry.id for existing in self._runtime_notices)
+            ):
+                self._runtime_notices.append(entry)
+                applied.runtime_notices.append(entry)
             self._reading_kept = _reading_kept_after(entry, self._reading_kept)
             # The Runtime's own state holds zero from then on, so a later
             # entry that keeps the reading keeps that zero, not the reading
@@ -880,7 +921,7 @@ def _reading_kept_after(entry: HistoryEntry, kept: bool) -> bool:
     if isinstance(entry, CheckpointHistoryEntry):
         if entry.checkpoint_kind == "compaction":
             return False if _compaction_resets(entry) else kept
-        if entry.checkpoint_kind == "model_change" or (
+        if entry.checkpoint_kind in {"model_change", "rollback"} or (
             annotation(entry.annotations, CHECKPOINT_KIND) == "rewind"
         ):
             return True
@@ -972,6 +1013,33 @@ def context_reading(size: int) -> JsonObject:
     }
 
 
+def _harness_processes(processes: Sequence[BackgroundProcess]) -> list[JsonObject]:
+    """The Runtime's ``backgroundProcesses`` for the API's list.
+
+    A process whose status a newer runtime added is left out: clients know only
+    the statuses this build lists, and one such process must not fail the whole
+    read or event batch.
+    """
+    return [
+        {
+            "processId": process.process_id,
+            "command": process.command,
+            "status": process.status,
+            "exitCode": process.exit_code,
+            "createdAt": _process_start(process.started_at),
+        }
+        for process in processes
+        if not isinstance(process.status, UnknownValue)
+    ]
+
+
+def _process_start(started_at: int) -> str:
+    """``createdAt`` as the local runtime writes it: UTC milliseconds, with ``Z``."""
+    seconds, ms = divmod(started_at, 1000)
+    moment = datetime.fromtimestamp(seconds, UTC).replace(microsecond=ms * 1000)
+    return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
 def _harness_retrying(retrying: RetryState | None) -> JsonObject | None:
     """The Runtime's ``retrying`` for the API's pending retry.
 
@@ -996,15 +1064,28 @@ def runtime_turn(
     details: Mapping[str, JsonValue],
     *,
     fallback_started_at: int,
+    history_input: str | None = None,
+    start_is_input: bool = True,
 ) -> JsonObject:
     """Vibe's Turn in the Runtime's format, from the API's ``TurnState``.
 
     ``details`` are the Turn's ``vibe.turn_details``, empty when unknown;
     ``fallback_started_at`` stands in for a start time the API does not give.
+    ``history_input`` is the user message the Turn answers now, worked out from
+    the history: its latest steer taken, else its start. It wins over the
+    details, which name a queued Turn's start only. Without either, the Turn's
+    first entry is its input unless ``start_is_input`` says it is no user
+    message Vibe shows (its own hidden prompt, a subagent's result).
     """
     started_at = turn.started_at if turn.started_at is not None else fallback_started_at
-    input_entry_id = details.get("inputEntryId") or (
-        turn.history_entry_ids[0] if turn.history_entry_ids else None
+    input_entry_id = (
+        history_input
+        or details.get("inputEntryId")
+        or (
+            turn.history_entry_ids[0]
+            if turn.history_entry_ids and start_is_input
+            else None
+        )
     )
     base: JsonObject = {
         "id": turn.id,
@@ -1096,6 +1177,28 @@ def _output_texts(output: JsonValue) -> list[str]:
     return [output] if isinstance(output, str) else text_block_texts(output)
 
 
+def _ends_cut_history(entry: HistoryEntry) -> bool:
+    """Whether ``entry`` is the checkpoint an in-place rewind or summary ends the history with.
+
+    A target runtime's rewind ends it with a ``rollback`` checkpoint. A summary
+    up to a message starts the history instead, and keeps the latest Turn.
+    """
+    if not isinstance(entry, CheckpointHistoryEntry):
+        return False
+    if entry.checkpoint_kind == "rollback":
+        return True
+    kind = annotation(entry.annotations, CHECKPOINT_KIND)
+    if kind == "rewind":
+        return True
+    if kind != SUMMARY_CHECKPOINT_KIND:
+        return False
+    try:
+        details = SummaryCheckpointDetails.model_validate(entry.details)
+    except ValidationError:
+        return False
+    return details.scope == "from_here"
+
+
 def _rewound_past(turn: TurnState | None, entries: Sequence[HistoryEntry]) -> bool:
     """Whether an in-place rewind removed every Turn from ``turn`` on.
 
@@ -1109,12 +1212,7 @@ def _rewound_past(turn: TurnState | None, entries: Sequence[HistoryEntry]) -> bo
         return False
     own = set(turn.history_entry_ids)
     last = max((entry.index for entry in entries if entry.id in own), default=-1)
-    return any(
-        isinstance(entry, CheckpointHistoryEntry)
-        and annotation(entry.annotations, CHECKPOINT_KIND) == "rewind"
-        and entry.index > last
-        for entry in entries
-    )
+    return any(_ends_cut_history(entry) and entry.index > last for entry in entries)
 
 
 def _resolved_state(

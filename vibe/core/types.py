@@ -192,6 +192,9 @@ class SessionMetadata(BaseModel):
     # Durable external work products (PRs/MRs) observed during this session.
     # Absent from sessions written before this field existed; defaults to [].
     artifacts: list[SessionArtifact] = Field(default_factory=list)
+    # PRs/MRs the user dismissed from the session: never recorded again. A
+    # fork, a rewind and a /clear replacement carry them over.
+    dismissed_artifacts: list[SessionArtifact] = Field(default_factory=list)
     worktrees: list[WorktreeArtifact] = Field(default_factory=list)
     owed_replies: list[OwedReply] = Field(default_factory=list)
     # Failed or interrupted turns that turn/retry re-ran, so clients drop their
@@ -202,6 +205,10 @@ class SessionMetadata(BaseModel):
     awaiting_answer_from: str | None = None
     # The session whose `start_session` started this one, attached or detached.
     spawned_by_session_id: str | None = None
+    # The session whose attached `start_session` started this one, which
+    # clients nest it under. The local runtime also keeps it in its own store;
+    # the target runtime keeps it only here.
+    started_by_session_id: str | None = None
     # The ids this session had before `/clear` gave it new ones, oldest first.
     earlier_session_ids: list[str] = Field(default_factory=list)
     # The session a `/clear` of this one started: another session's tools

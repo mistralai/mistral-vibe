@@ -94,6 +94,7 @@ def test_app_server_cmd_without_bundled_rust_cli_exits(
 ) -> None:
     missing = tmp_path / "_bin" / "vibe-rs"
     monkeypatch.setattr(launcher, "_BUNDLED_BIN", missing)
+    monkeypatch.setattr(launcher, "_RELEASE_BIN", tmp_path / "release" / "vibe-rs")
     monkeypatch.setattr(launcher, "_MANIFEST", tmp_path / "cli-rust" / "Cargo.toml")
     _forbid_execvpe(monkeypatch)
 
@@ -199,6 +200,7 @@ def test_missing_bundle_and_source_exits(
     missing_manifest = tmp_path / "cli-rust" / "Cargo.toml"
 
     monkeypatch.setattr(launcher, "_BUNDLED_BIN", tmp_path / "_bin" / "missing")
+    monkeypatch.setattr(launcher, "_RELEASE_BIN", tmp_path / "release" / "vibe-rs")
     monkeypatch.setattr(launcher, "_MANIFEST", missing_manifest)
     _forbid_execvpe(monkeypatch)
 
@@ -323,3 +325,23 @@ def test_launcher_uses_bare_name_and_argv0_when_console_script_is_on_path(
     assert call["file"] == str(bundled)
     assert call["argv"] == ["vibe", "--trust"]
     assert call["env"]["VIBE_INVOCATION_BIN"] == "vibe"  # type: ignore[index]
+
+
+def test_the_installed_binary_is_the_one_the_launcher_execs_without_a_build(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    bundled = tmp_path / "_bin" / "vibe-rs"
+    release = tmp_path / "target" / "release" / "vibe-rs"
+    monkeypatch.setattr(launcher, "_BUNDLED_BIN", bundled)
+    monkeypatch.setattr(launcher, "_RELEASE_BIN", release)
+    monkeypatch.setattr(
+        launcher, "_build_release", lambda: pytest.fail("must not build")
+    )
+
+    assert launcher.installed_rust_cli_binary() is None
+    release.parent.mkdir(parents=True)
+    release.write_bytes(b"")
+    assert launcher.installed_rust_cli_binary() == release
+    bundled.parent.mkdir(parents=True)
+    bundled.write_bytes(b"")
+    assert launcher.installed_rust_cli_binary() == bundled

@@ -1,4 +1,4 @@
-"""`/cd` while a turn runs is refused and kept in the composer, like every idle-only command."""
+"""`/cd` while a turn runs waits for it under the queue header, like every idle-only command."""
 
 from __future__ import annotations
 
@@ -12,8 +12,8 @@ handshake = {
 }
 client_args = CLIENT_ARGS
 request_methods = REQUEST_METHODS
-screen_contains = ("Slash commands cannot be queued", "/ cd alpha")
-screen_excludes = ("Moved to",)
+screen_contains = ("» Waiting — /cd runs after this turn",)
+screen_excludes = ("Moved to", "Slash commands cannot be queued")
 
 timeline: Timeline = [
     "long task\r",

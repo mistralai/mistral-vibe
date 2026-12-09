@@ -69,6 +69,10 @@ class ApiKeyPlatformCredentialProvider:
         snapshot = await asyncio.to_thread(self._resolve_snapshot)
         if snapshot is None:
             return PlatformCredentialRequired(reason="missing")
+        if not _sendable(snapshot):
+            return PlatformCredentialRequired(
+                reason="rejected", observed_revision=snapshot.revision
+            )
         async with self._lock:
             if self._rejected.get(target) == snapshot.identity:
                 return PlatformCredentialRequired(
@@ -86,7 +90,11 @@ class ApiKeyPlatformCredentialProvider:
         del reason
         async with self._lock:
             current = await asyncio.to_thread(self._resolve_snapshot)
-            if current is not None and current.identity != observed:
+            if (
+                current is not None
+                and current.identity != observed
+                and _sendable(current)
+            ):
                 return current
             self._rejected[target] = observed
             return PlatformCredentialRequired(
@@ -118,20 +126,17 @@ class ApiKeyPlatformCredentialProvider:
             return None
         _api_key, origin = resolved
         credential_source: TelemetryCredentialSource
-        if origin.source is ApiKeySource.SESSION:
-            credential_source = "session"
-        elif origin.source is ApiKeySource.KEYRING:
-            credential_source = "os_keyring"
-        else:
-            from vibe.core.config import EnvValueOrigin, env_value_origin
-
-            env_origin = env_value_origin(self._env_var)
-            if env_origin is EnvValueOrigin.VIBE_HOME_ENV_FILE:
-                credential_source = "vibe_home_env_file"
-            elif env_origin is EnvValueOrigin.OS_KEYRING:
-                credential_source = "os_keyring"
-            else:
+        match origin.source:
+            case ApiKeySource.SESSION:
+                credential_source = "session"
+            case ApiKeySource.ENVIRONMENT | ApiKeySource.HELD:
+                # A key setup holds in this process reports as the process's
+                # own, as ``/status`` shows it: the wire has no separate kind.
                 credential_source = "process_env"
+            case ApiKeySource.ENV_FILE:
+                credential_source = "vibe_home_env_file"
+            case ApiKeySource.KEYRING:
+                credential_source = "os_keyring"
         return AuthTelemetry(
             auth_mechanism="api_key",
             auth_mechanism_source=self._mechanism_source,
@@ -179,6 +184,11 @@ def _snapshot(
         source=source,
         principal=api_key_principal(api_key),
     )
+
+
+def _sendable(snapshot: PlatformCredentialSnapshot) -> bool:
+    # HTTP header values are ASCII: no server could accept a key that is not.
+    return all(value.isascii() for value in snapshot.headers.values())
 
 
 def api_key_principal(api_key: str) -> str:

@@ -18,6 +18,20 @@ pub fn advertises_truecolor(colorterm: Option<&str>) -> bool {
     colorterm == "truecolor" || colorterm == "24bit"
 }
 
+/// Resolve a named copy-highlight color against one snapshot of the terminal's palette.
+pub(crate) fn palette_rgb(
+    color: Color,
+    palette: crate::terminal_probe::Palette,
+) -> Option<[u8; 3]> {
+    palette.color(match color {
+        Color::Black => 0,
+        Color::Blue => 4,
+        Color::Cyan => 6,
+        Color::LightBlue => 12,
+        _ => return None,
+    })
+}
+
 /// `color` as the host terminal can render it: RGB falls back to the 256-color palette.
 pub fn for_terminal(color: Color) -> Color {
     if truecolor() {

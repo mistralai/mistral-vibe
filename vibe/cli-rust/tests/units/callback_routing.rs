@@ -10,14 +10,14 @@ use vibe_rs::app::{App, Status};
 use vibe_rs::question_app::MAX_PENDING_QUESTIONS;
 use vibe_rs::server::{
     callback, method, server_method, ActiveSession, CallbackAddress, CallbackOutput, Client,
-    Pending, CALLBACK_KINDS,
+    Notification, Pending, PublicSessionState, CALLBACK_KINDS,
 };
 use vibe_rs::ui_event;
-use vibe_rs::{approval, question_app};
+use vibe_rs::{approval, event_handler, question_app};
 
 use crate::feedback_support::errors;
 use crate::support::wired::{generating, Wired};
-use crate::support::{key, with_status};
+use crate::support::{key, stub, with_status};
 
 const ROOT: &str = "session-root";
 const TITLE: &str = "User input required";
@@ -148,6 +148,60 @@ fn the_question_backlog_is_bounded_and_defers_delivery() {
     assert_eq!(app.question_app.pending.len(), MAX_PENDING_QUESTIONS);
     assert!(!ask(&mut app, "overflow", json!("child")));
     assert!(ask(&mut app, "q0", json!("child")));
+}
+
+#[test]
+fn a_question_delivered_during_startup_opens_once_the_session_is_ready() {
+    let mut app = with_status(Status::Starting);
+    let call = Notification {
+        method: server_method::CALLBACK_CALL.into(),
+        params: callback("user_input", "q1", json!(ROOT)),
+    };
+
+    assert!(event_handler::apply_notification(&mut app, &stub(), &call));
+    question_app::show_pending(&mut app);
+    assert!(!app.question_app.open);
+    assert!(!question_app::waiting(&app));
+
+    app.session.status = Status::Ready;
+    question_app::show_pending(&mut app);
+    assert!(app.question_app.open);
+    assert!(app.question_app.pending.is_empty());
+}
+
+#[test]
+fn adopting_a_running_turn_keeps_only_a_delivered_callback_waiting_on_the_user() {
+    let running: PublicSessionState = serde_json::from_value(json!({
+        "eventId": 1,
+        "session": {"id": ROOT, "status": {"type": "running", "activeTurnId": "turn-1"}},
+    }))
+    .unwrap();
+    let mut app = with_status(Status::Starting);
+    ask(&mut app, "q1", json!(ROOT));
+    event_handler::adopt_active_turn(&mut app, &running);
+    assert_eq!(app.view.loading.action_required(), Some(TITLE));
+
+    let mut app = root_app();
+    app.view.loading.begin_action_required(TITLE);
+    event_handler::adopt_active_turn(&mut app, &running);
+    assert_eq!(app.view.loading.action_required(), None);
+}
+
+#[test]
+fn a_question_delivered_while_typing_during_startup_waits_for_the_pause_once_ready() {
+    let mut app = with_status(Status::Starting);
+    app.chat_input.last_keystroke = Some(vibe_rs::clock::now());
+    ask(&mut app, "q1", json!(ROOT));
+    assert!(question_app::typing_pause_deadline(&app).is_none());
+
+    app.session.status = Status::Ready;
+    question_app::show_pending(&mut app);
+    assert!(!app.question_app.open);
+    assert!(question_app::typing_pause_deadline(&app).is_some());
+
+    app.chat_input.last_keystroke = None;
+    question_app::show_pending(&mut app);
+    assert!(app.question_app.open);
 }
 
 #[tokio::test]

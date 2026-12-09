@@ -34,8 +34,9 @@ until its reset time.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
+import contextvars
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 import hashlib
@@ -62,6 +63,7 @@ from vibe.core.git.forge_sync import (
     fetch_gitlab_merge_request,
     read_github_checks,
     read_github_pull_requests,
+    set_github_auto_merge,
 )
 from vibe.core.paths import VIBE_HOME
 from vibe.core.session.artifact_detector import find_cli_binary
@@ -71,6 +73,11 @@ from vibe.core.session.artifacts import (
 )
 from vibe.core.utils.file_lock import acquire_file_lock, release_file_lock
 from vibe.observability.logging import logger
+from vibe.utils.session_environment import (
+    SessionEnvironment,
+    current_session_environment,
+    using_session_environment,
+)
 
 __all__ = [
     "CachedPullRequest",
@@ -152,6 +159,58 @@ class _Owner:
     # Attached sessions announce their own PRs; a subscription leaves those
     # sessions to them.
     attached: bool = False
+    # The environment of the client the owner serves, which its PRs are read
+    # with (``gh``/``glab`` and their tokens); ``None``: the process's.
+    environment: SessionEnvironment | None = None
+
+
+# What a ``gh`` or ``glab`` read depends on in its environment: which program
+# runs, where it keeps its config, the account it reads as and the network
+# path it takes. Two clients that agree on all of these share one read.
+_FORGE_VARIABLES = frozenset({
+    "PATH",
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "USERPROFILE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+})
+_FORGE_PREFIXES = ("GH_", "GITHUB_", "GITLAB_", "GLAB_", "GIT_")
+
+
+def _is_forge_variable(name: str) -> bool:
+    upper = name.upper()
+    return upper in _FORGE_VARIABLES or upper.startswith(_FORGE_PREFIXES)
+
+
+_EnvironmentKey = tuple[tuple[str, str], ...] | None
+
+
+def _forge_environment_key(environment: SessionEnvironment | None) -> _EnvironmentKey:
+    """What separates two environments' PR reads; ``None``: the process's."""
+    if environment is None:
+        return None
+    variables: Mapping[str, str] = environment.vars
+    return tuple(
+        sorted(
+            (name, value)
+            for name, value in variables.items()
+            if _is_forge_variable(name)
+        )
+    )
+
+
+@dataclass(frozen=True)
+class _FailedIn:
+    """The environment a read failed in."""
+
+    key: _EnvironmentKey
 
 
 @dataclass
@@ -206,13 +265,16 @@ class PullRequestCache:
         # How to read each watched PR/MR.
         self._details: dict[str, PullRequestDetails] = {}
         self._owners: dict[object, _Owner] = {}
-        self._hosts: dict[str, _Host] = {}
+        # A forge host's rate limit and quota, per environment: each reads
+        # with its own account.
+        self._hosts: dict[tuple[str, _EnvironmentKey], _Host] = {}
         self._due: dict[str, _Due] = {}
         self._subscribed: frozenset[str] = frozenset()
         # Each PR's head repository as last read: an older process rewrites
         # entries without it.
         self._head_repositories: dict[str, str | None] = {}
         self._wake = asyncio.Event()
+        self._auto_merge_locks: dict[str, asyncio.Lock] = {}
         self._task: asyncio.Task[None] | None = None
         self._watch_task: asyncio.Task[None] | None = None
 
@@ -228,9 +290,24 @@ class PullRequestCache:
             return self._entries.get(external_key)
         return self._with_head_repository(_read_entry(self._directory, external_key))
 
-    def own(self, owner: object, listener: Listener, *, attached: bool) -> None:
-        """Register an owner of watches, told of each read of its PRs."""
-        self._owners[owner] = _Owner(listener=listener, attached=attached)
+    def own(
+        self,
+        owner: object,
+        listener: Listener,
+        *,
+        attached: bool,
+        environment: SessionEnvironment | None = None,
+    ) -> None:
+        """Register an owner of watches, told of each read of its PRs.
+
+        Its PRs are read with ``environment``, by default the one in effect
+        here: on a shared server, the client's that registers it.
+        """
+        self._owners[owner] = _Owner(
+            listener=listener,
+            attached=attached,
+            environment=environment or current_session_environment(),
+        )
 
     def release(self, owner: object) -> None:
         """Drop the owner and the watches no other owner holds."""
@@ -303,14 +380,91 @@ class PullRequestCache:
                 self._due[external_key] = "full" if full else "check"
         self._wake.set()
 
-    async def read_now(self, external_key: str, details: PullRequestDetails) -> None:
-        """Read one PR/MR now (a new artifact): its session waits for it."""
-        if time.time() < self._host(details).paused_until:
-            return
+    async def read_now(
+        self, external_key: str, details: PullRequestDetails
+    ) -> CachedPullRequest | None:
+        """Read one PR/MR now (a new artifact): its session waits for it.
+
+        Returns the read, or ``None`` when it was skipped or failed.
+        """
+        environment = current_session_environment()
+        host = self._host(details, environment)
+        if time.time() < host.paused_until:
+            return None
+        # A failure is the calling client's: other environments' owners keep
+        # their own reads.
+        failed_in = _FailedIn(_forge_environment_key(environment))
+        read: CachedPullRequest | None = None
         for entry in await asyncio.to_thread(
             self._read_and_write, {external_key: details}, {external_key: "full"}, {}
         ):
-            self._store(entry, local=True)
+            if isinstance(entry, CachedPullRequest):
+                self._store(entry, local=True)
+                read = entry
+            else:
+                self._store(entry, local=True, failed_in=failed_in)
+        return read
+
+    def paused(self, details: PullRequestDetails) -> bool:
+        """Whether the calling client's account is paused on the PR's host."""
+        return (
+            time.time()
+            < self._host(details, current_session_environment()).paused_until
+        )
+
+    async def set_auto_merge(
+        self, external_key: str, details: GitHubPullRequestDetails, *, enabled: bool
+    ) -> CachedPullRequest | None:
+        """Turn the PR's auto-merge on or off, then read it back.
+
+        One change per PR at a time, so a later click never answers with a
+        read taken before an earlier write; none while the host is paused
+        after a rate limit. Returns the read, or ``None`` when it was skipped
+        or failed. Raises :class:`ForgeSyncError` when the change was not
+        made: :class:`RateLimitedSyncError` while the host is paused.
+        """
+        # The client's account: its own pause, not another client's.
+        host = self._host(details, current_session_environment())
+        ref = _github_ref(details)
+        if ref is None:
+            raise ForgeSyncError("Pull request without a number")
+        async with self._auto_merge_locks.setdefault(external_key, asyncio.Lock()):
+            if time.time() < host.paused_until:
+                raise RateLimitedSyncError("GitHub rate limit: try again later")
+            await asyncio.to_thread(self._set_auto_merge, details, ref, enabled)
+            return await self.read_now(external_key, details)
+
+    def _set_auto_merge(
+        self,
+        details: GitHubPullRequestDetails,
+        ref: GitHubPullRequestRef,
+        enabled: bool,
+    ) -> None:
+        gh_path = find_cli_binary("gh")
+        if gh_path is None:
+            raise ForgeSyncError("gh CLI not found (system or bundled)")
+        try:
+            set_github_auto_merge(gh_path, details.repo_host, ref, enabled=enabled)
+        except RateLimitedSyncError as exc:
+            self._pause(_host_key(details), exc)
+            raise
+
+    def _pause(self, host_key: str, exc: RateLimitedSyncError) -> None:
+        """Pause the host for the account that hit the rate limit.
+
+        That is the account in effect: the client's, as a thread copies the
+        context.
+        """
+        host = self._host_state(host_key, current_session_environment())
+        host.paused_until = (
+            exc.reset_at + 1.0
+            if exc.reset_at is not None
+            else time.time() + _RATE_LIMIT_PAUSE_SECONDS
+        )
+        logger.warning(
+            "Pull request reads paused after a rate limit",
+            extra={"host": host_key, "paused_until": host.paused_until},
+        )
 
     async def aclose(self) -> None:
         for task in (self._task, self._watch_task):
@@ -339,15 +493,39 @@ class PullRequestCache:
             for session_id in owner.sessions
         }
 
-    def _host(self, details: PullRequestDetails) -> _Host:
-        return self._hosts.setdefault(_host_key(details), _Host())
+    def _host(
+        self, details: PullRequestDetails, environment: SessionEnvironment | None
+    ) -> _Host:
+        return self._host_state(_host_key(details), environment)
+
+    def _host_state(
+        self, host_key: str, environment: SessionEnvironment | None
+    ) -> _Host:
+        key = (host_key, _forge_environment_key(environment))
+        return self._hosts.setdefault(key, _Host())
+
+    def _readable_in(
+        self, external_key: str, details: PullRequestDetails, now: float
+    ) -> list[SessionEnvironment | None]:
+        """The environments of the PR's owners whose host is not paused."""
+        return [
+            environment
+            for environment in self._environments_of(external_key)
+            if now >= self._host(details, environment).paused_until
+        ]
 
     def _ensure_running(self) -> None:
+        # Process-wide tasks: started from one client's request, they must not
+        # inherit its context (its environment, its credentials).
         if self._task is None or self._task.done():
-            self._task = asyncio.create_task(self._run(), name="vibe-pr-refresh")
+            self._task = asyncio.create_task(
+                self._run(), name="vibe-pr-refresh", context=contextvars.Context()
+            )
         if self._watch_task is None or self._watch_task.done():
             self._watch_task = asyncio.create_task(
-                self._watch_files(), name="vibe-pr-cache-watch"
+                self._watch_files(),
+                name="vibe-pr-cache-watch",
+                context=contextvars.Context(),
             )
 
     def _stop_tasks(self) -> None:
@@ -384,7 +562,18 @@ class PullRequestCache:
             }
         )
 
-    def _store(self, entry: CachedPullRequest | ReadFailure, *, local: bool) -> None:
+    def _store(
+        self,
+        entry: CachedPullRequest | ReadFailure,
+        *,
+        local: bool,
+        failed_in: _FailedIn | None = None,
+    ) -> None:
+        """Tell the owners watching the PR of a read.
+
+        A failed read in a client's environment (``failed_in``) is that
+        client's: only the owners of that environment hear it.
+        """
         changed = False
         if isinstance(entry, CachedPullRequest):
             entry = self._with_head_repository(entry)
@@ -399,6 +588,11 @@ class PullRequestCache:
                 if entry.external_key not in keys:
                     continue
                 if not owner.attached and session_id in attached:
+                    continue
+                if (
+                    failed_in is not None
+                    and _forge_environment_key(owner.environment) != failed_in.key
+                ):
                     continue
                 try:
                     owner.listener(Read(session_id, entry, changed, local))
@@ -426,7 +620,8 @@ class PullRequestCache:
         how: dict[str, _Due] = {}
         for external_key, details in self._details.items():
             asked_for = asked.get(external_key)
-            if now < self._host(details).paused_until:
+            readable = self._readable_in(external_key, details, now)
+            if not readable:
                 if asked_for is not None:
                     # Read once the pause ends.
                     self._due[external_key] = asked_for
@@ -439,28 +634,29 @@ class PullRequestCache:
                 # Asked for by the user or a turn end: may use the reserve.
                 due[external_key] = details
                 how[external_key] = asked_for
-            elif state != "closed" and self._quota_allows(details):
+            elif state != "closed" and any(
+                self._quota_allows(details, environment) for environment in readable
+            ):
                 due[external_key] = details
                 how[external_key] = "background"
         if not due:
             return
-        known = {key: self._entries[key] for key in due if key in self._entries}
         try:
-            reads, claimed = await asyncio.to_thread(self._refresh, due, how, known)
+            reads, claimed = await self._read_in_environments(due, how)
         except BaseException:
             # Asked-for reads stay due.
             for external_key, asked_for in asked.items():
                 self._due.setdefault(external_key, asked_for)
             raise
-        for entry in reads:
-            self._store(entry, local=True)
-        # A rate limit in this pass paused the host: the asked-for reads wait
-        # for the end of the pause.
+        for entry, failed_in in reads:
+            self._store(entry, local=True, failed_in=failed_in)
+        # A rate limit in this pass paused the host for every owner: the
+        # asked-for reads wait for the end of the pause.
         now = time.time()
         for external_key, asked_for in how.items():
             if (
                 asked_for != "background"
-                and now < self._host(due[external_key]).paused_until
+                and not self._readable_in(external_key, due[external_key], now)
                 and self._due.get(external_key) != "full"
             ):
                 self._due[external_key] = asked_for
@@ -475,14 +671,108 @@ class PullRequestCache:
                 _CLAIM_RETRY_SECONDS, self._ask_again, retry
             )
 
+    async def _read_in_environments(
+        self, due: dict[str, PullRequestDetails], how: dict[str, _Due]
+    ) -> tuple[
+        list[tuple[CachedPullRequest | ReadFailure, _FailedIn | None]], list[str]
+    ]:
+        """Read the due PRs, each with the environment of an owner watching it
+        (a client's ``gh`` reads as that client), and with the next owner's
+        only when that read fails: a PR's status is the same whoever reads it,
+        and every owner hears it. A failure is dropped when another
+        environment read the PR.
+
+        Returns the reads with the environment each failure is in, and the
+        PRs another process claimed.
+        """
+        reads: list[tuple[CachedPullRequest | ReadFailure, _FailedIn | None]] = []
+        claimed: list[str] = []
+        # The PRs read or claimed in an environment: not read in the next.
+        settled: set[str] = set()
+        for environment, keys in self._by_environment(due):
+            now = time.time()
+            group = {
+                key: due[key]
+                for key in keys
+                if key not in settled
+                and self._may_read(due[key], how[key], environment, now)
+            }
+            if not group:
+                continue
+            known = {key: self._entries[key] for key in group if key in self._entries}
+            with using_session_environment(environment):
+                group_reads, group_claimed = await asyncio.to_thread(
+                    self._refresh, group, how, known
+                )
+            failed_in = _FailedIn(_forge_environment_key(environment))
+            reads.extend(
+                (entry, None if isinstance(entry, CachedPullRequest) else failed_in)
+                for entry in group_reads
+            )
+            claimed.extend(group_claimed)
+            settled.update(group_claimed)
+            settled.update(
+                entry.external_key
+                for entry in group_reads
+                if isinstance(entry, CachedPullRequest)
+            )
+        return [
+            (entry, failed_in)
+            for entry, failed_in in reads
+            if failed_in is None or entry.external_key not in settled
+        ], claimed
+
+    def _by_environment(
+        self, due: Mapping[str, PullRequestDetails]
+    ) -> list[tuple[SessionEnvironment | None, list[str]]]:
+        """The due PRs grouped by the environment they are read with.
+
+        A PR watched by owners of different environments is in each group,
+        in the order the owners registered.
+        """
+        groups: dict[_EnvironmentKey, tuple[SessionEnvironment | None, list[str]]] = {}
+        for external_key in due:
+            for environment in self._environments_of(external_key):
+                key = _forge_environment_key(environment)
+                keys = groups.setdefault(key, (environment, []))[1]
+                if external_key not in keys:
+                    keys.append(external_key)
+        return list(groups.values())
+
     def _ask_again(self, asked: dict[str, _Due]) -> None:
         for external_key, asked_for in asked.items():
             if self._due.get(external_key) != "full":
                 self._due[external_key] = asked_for
         self._wake.set()
 
-    def _quota_allows(self, details: PullRequestDetails) -> bool:
-        quota = self._host(details).quota
+    def _environments_of(self, external_key: str) -> list[SessionEnvironment | None]:
+        """The environments of the PR's owners, in the order they registered."""
+        return [
+            owner.environment
+            for owner in self._owners.values()
+            if any(external_key in keys for keys in owner.sessions.values())
+        ] or [None]
+
+    def _may_read(
+        self,
+        details: PullRequestDetails,
+        due: _Due,
+        environment: SessionEnvironment | None,
+        now: float,
+    ) -> bool:
+        """Whether to read the PR with this environment's account.
+
+        Not while its host is paused for that account, nor in the background
+        below that account's reserve.
+        """
+        if now < self._host(details, environment).paused_until:
+            return False
+        return due != "background" or self._quota_allows(details, environment)
+
+    def _quota_allows(
+        self, details: PullRequestDetails, environment: SessionEnvironment | None
+    ) -> bool:
+        quota = self._host(details, environment).quota
         if quota is None or time.time() >= quota.reset_at:
             return True
         return quota.remaining >= quota.limit * RESERVE_RATIO
@@ -561,22 +851,16 @@ class PullRequestCache:
             by_host.setdefault(_host_key(details), {})[external_key] = details
         read: list[CachedPullRequest | ReadFailure] = []
         for host_key, prs in by_host.items():
-            host = self._hosts.setdefault(host_key, _Host())
+            # Runs in the environment the PRs are read with (a thread copies
+            # the context).
+            host = self._host_state(host_key, current_session_environment())
             try:
                 if host_key.startswith("github:"):
                     read.extend(self._read_github(host, prs, how, known))
                 else:
                     read.extend(self._read_gitlab(prs))
             except RateLimitedSyncError as exc:
-                host.paused_until = (
-                    exc.reset_at + 1.0
-                    if exc.reset_at is not None
-                    else time.time() + _RATE_LIMIT_PAUSE_SECONDS
-                )
-                logger.warning(
-                    "Pull request reads paused after a rate limit",
-                    extra={"host": host_key, "paused_until": host.paused_until},
-                )
+                self._pause(host_key, exc)
                 read.extend(_failures(prs, exc))
             except ForgeSyncError as exc:
                 logger.info(
@@ -616,6 +900,7 @@ class PullRequestCache:
         )
         read: list[CachedPullRequest | ReadFailure] = []
         fingerprints: dict[GitHubPullRequestRef, PullRequestFingerprint | None] = {}
+        checked_at = _now_iso()
         try:
             for batch in _batches(list(refs), GITHUB_CHECK_BATCH):
                 checked, host.quota = read_github_checks(
@@ -644,7 +929,6 @@ class PullRequestCache:
             )
             refs = go_on
         to_read: list[GitHubPullRequestRef] = []
-        now = time.time()
         for ref, external_key in refs.items():
             entry = known.get(external_key)
             fingerprint = fingerprints.get(ref)
@@ -658,11 +942,13 @@ class PullRequestCache:
                 or entry is None
                 or fingerprint is None
                 or _changed(entry, fingerprint, subscribed=ref in subscribed)
-                or _full_read_due(entry, now)
+                or _full_read_due(entry, _iso_seconds(checked_at))
             ):
                 to_read.append(ref)
                 continue
-            read.append(entry.model_copy(update={"read_at": _now_iso()}))
+            # Stamped when GitHub was asked, not when it answered: a read taken
+            # meanwhile (an auto-merge read-back) saw a later state and wins.
+            read.append(entry.model_copy(update={"read_at": checked_at}))
         batches = [
             *_batches(
                 [ref for ref in to_read if ref not in subscribed],

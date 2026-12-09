@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+import os
 from pathlib import Path
+import threading
 
 import keyring
 import pytest
 
 from vibe.core.config import DEFAULT_MISTRAL_API_ENV_KEY, ProviderConfig
+from vibe.core.paths import GLOBAL_ENV_FILE
 from vibe.core.types import Backend
 from vibe.setup.auth import AuthState, AuthStateKind, assess_auth_state
 from vibe.setup.auth.auth_state import supports_cli_oidc_provider
+from vibe.utils.api_keys import hold_process_api_key, release_process_api_key
 
 
 @pytest.fixture(autouse=True)
@@ -41,15 +46,14 @@ def _generic_provider(
 
 
 def _write_env_file(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
 
 
 def test_assess_signed_out_when_provider_requires_key_without_any_source(
     tmp_path: Path,
 ) -> None:
-    state = assess_auth_state(
-        _mistral_provider(), env_path=tmp_path / ".env", environ={}
-    )
+    state = assess_auth_state(_mistral_provider(), environ={})
 
     assert state == AuthState(
         kind=AuthStateKind.SIGNED_OUT,
@@ -63,9 +67,7 @@ def test_assess_auth_not_required_when_provider_has_no_api_key_env_var(
     tmp_path: Path,
 ) -> None:
     state = assess_auth_state(
-        _generic_provider(name="llamacpp", api_key_env_var=""),
-        env_path=tmp_path / ".env",
-        environ={},
+        _generic_provider(name="llamacpp", api_key_env_var=""), environ={}
     )
 
     assert state == AuthState(
@@ -79,10 +81,10 @@ def test_assess_auth_not_required_when_provider_has_no_api_key_env_var(
 def test_assess_vibe_home_env_file_when_default_key_is_in_dotenv(
     tmp_path: Path,
 ) -> None:
-    env_path = tmp_path / ".env"
+    env_path = GLOBAL_ENV_FILE.path
     _write_env_file(env_path, f"{DEFAULT_MISTRAL_API_ENV_KEY}=file-key\n")
 
-    state = assess_auth_state(_mistral_provider(), env_path=env_path, environ={})
+    state = assess_auth_state(_mistral_provider(), environ={})
 
     assert state == AuthState(
         kind=AuthStateKind.VIBE_HOME_ENV_FILE,
@@ -96,9 +98,7 @@ def test_assess_process_env_when_default_key_is_only_in_process_env(
     tmp_path: Path,
 ) -> None:
     state = assess_auth_state(
-        _mistral_provider(),
-        env_path=tmp_path / ".env",
-        environ={DEFAULT_MISTRAL_API_ENV_KEY: "process-key"},
+        _mistral_provider(), environ={DEFAULT_MISTRAL_API_ENV_KEY: "process-key"}
     )
 
     assert state == AuthState(
@@ -112,12 +112,11 @@ def test_assess_process_env_when_default_key_is_only_in_process_env(
 def test_assess_process_env_when_process_env_and_dotenv_both_exist(
     tmp_path: Path,
 ) -> None:
-    env_path = tmp_path / ".env"
+    env_path = GLOBAL_ENV_FILE.path
     _write_env_file(env_path, f"{DEFAULT_MISTRAL_API_ENV_KEY}=file-key\n")
 
     state = assess_auth_state(
         _mistral_provider(),
-        env_path=env_path,
         environ={DEFAULT_MISTRAL_API_ENV_KEY: "file-key"},
         process_env_had_value_before_dotenv_load=True,
     )
@@ -131,17 +130,25 @@ def test_assess_process_env_when_process_env_and_dotenv_both_exist(
 
 
 def test_assess_vibe_home_env_file_when_dotenv_did_not_override_process_env(
-    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    env_path = tmp_path / ".env"
-    _write_env_file(env_path, f"{DEFAULT_MISTRAL_API_ENV_KEY}=file-key\n")
+    """The value ``.env`` loaded into the environment at start is the file's,
+    not the process's: the file answers for it.
+    """
+    from tests.conftest import forget_env_value_origin
+    from vibe.core.config import EnvValueOrigin, record_env_value_origin
 
-    state = assess_auth_state(
-        _mistral_provider(),
-        env_path=env_path,
-        environ={DEFAULT_MISTRAL_API_ENV_KEY: "file-key"},
-        process_env_had_value_before_dotenv_load=False,
+    _write_env_file(GLOBAL_ENV_FILE.path, f"{DEFAULT_MISTRAL_API_ENV_KEY}=file-key\n")
+    monkeypatch.setenv(DEFAULT_MISTRAL_API_ENV_KEY, "file-key")
+    record_env_value_origin(
+        DEFAULT_MISTRAL_API_ENV_KEY, "file-key", EnvValueOrigin.VIBE_HOME_ENV_FILE
     )
+    try:
+        state = assess_auth_state(
+            _mistral_provider(), process_env_had_value_before_dotenv_load=False
+        )
+    finally:
+        forget_env_value_origin(DEFAULT_MISTRAL_API_ENV_KEY)
 
     assert state == AuthState(
         kind=AuthStateKind.VIBE_HOME_ENV_FILE,
@@ -154,7 +161,7 @@ def test_assess_vibe_home_env_file_when_dotenv_did_not_override_process_env(
 def test_assess_vibe_home_env_file_is_sign_out_eligible_even_without_browser_sign_in(
     tmp_path: Path,
 ) -> None:
-    env_path = tmp_path / ".env"
+    env_path = GLOBAL_ENV_FILE.path
     _write_env_file(env_path, f"{DEFAULT_MISTRAL_API_ENV_KEY}=file-key\n")
     provider = ProviderConfig(
         name="mistral",
@@ -164,7 +171,7 @@ def test_assess_vibe_home_env_file_is_sign_out_eligible_even_without_browser_sig
     )
     assert not provider.supports_browser_sign_in
 
-    state = assess_auth_state(provider, env_path=env_path, environ={})
+    state = assess_auth_state(provider, environ={})
 
     assert state == AuthState(
         kind=AuthStateKind.VIBE_HOME_ENV_FILE,
@@ -177,13 +184,11 @@ def test_assess_vibe_home_env_file_is_sign_out_eligible_even_without_browser_sig
 def test_assess_unsupported_provider_when_custom_env_key_is_set_in_dotenv(
     tmp_path: Path,
 ) -> None:
-    env_path = tmp_path / ".env"
+    env_path = GLOBAL_ENV_FILE.path
     _write_env_file(env_path, "CUSTOM_API_KEY=file-key\n")
 
     state = assess_auth_state(
-        _mistral_provider(api_key_env_var="CUSTOM_API_KEY"),
-        env_path=env_path,
-        environ={},
+        _mistral_provider(api_key_env_var="CUSTOM_API_KEY"), environ={}
     )
 
     assert state == AuthState(
@@ -198,9 +203,7 @@ def test_assess_unsupported_provider_when_custom_provider_uses_process_env(
     tmp_path: Path,
 ) -> None:
     state = assess_auth_state(
-        _generic_provider(),
-        env_path=tmp_path / ".env",
-        environ={"CUSTOM_API_KEY": "process-key"},
+        _generic_provider(), environ={"CUSTOM_API_KEY": "process-key"}
     )
 
     assert state == AuthState(
@@ -212,10 +215,10 @@ def test_assess_unsupported_provider_when_custom_provider_uses_process_env(
 
 
 def test_assess_empty_dotenv_value_as_signed_out(tmp_path: Path) -> None:
-    env_path = tmp_path / ".env"
+    env_path = GLOBAL_ENV_FILE.path
     _write_env_file(env_path, f"{DEFAULT_MISTRAL_API_ENV_KEY}=\n")
 
-    state = assess_auth_state(_mistral_provider(), env_path=env_path, environ={})
+    state = assess_auth_state(_mistral_provider(), environ={})
 
     assert state == AuthState(
         kind=AuthStateKind.SIGNED_OUT,
@@ -225,6 +228,43 @@ def test_assess_empty_dotenv_value_as_signed_out(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a FIFO")
+def test_assess_never_opens_a_fifo_dotenv_loaded_at_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A FIFO ``$VIBE_HOME/.env`` (a 1Password environment file) is not
+    opened again, which would block: the value loaded from it at start
+    answers.
+    """
+    from tests.conftest import forget_env_value_origin
+    from vibe.core.config import EnvValueOrigin, record_env_value_origin
+
+    env_file = GLOBAL_ENV_FILE.path
+    os.mkfifo(env_file)
+    monkeypatch.setenv(DEFAULT_MISTRAL_API_ENV_KEY, "fifo-key")
+    record_env_value_origin(
+        DEFAULT_MISTRAL_API_ENV_KEY, "fifo-key", EnvValueOrigin.VIBE_HOME_ENV_FILE
+    )
+    states: list[AuthState] = []
+    check = threading.Thread(
+        target=lambda: states.append(assess_auth_state(_mistral_provider())),
+        daemon=True,
+    )
+    try:
+        check.start()
+        check.join(timeout=5)
+        blocked = check.is_alive()
+    finally:
+        forget_env_value_origin(DEFAULT_MISTRAL_API_ENV_KEY)
+        if check.is_alive():
+            with env_file.open("w"):
+                pass
+            check.join(timeout=5)
+
+    assert not blocked
+    assert [state.kind for state in states] == [AuthStateKind.VIBE_HOME_ENV_FILE]
+
+
 def test_assess_os_keyring_when_default_key_is_in_keyring(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -232,9 +272,7 @@ def test_assess_os_keyring_when_default_key_is_in_keyring(
         keyring, "get_password", lambda service, username: "keyring-key"
     )
 
-    state = assess_auth_state(
-        _mistral_provider(), env_path=tmp_path / ".env", environ={}
-    )
+    state = assess_auth_state(_mistral_provider(), environ={})
 
     assert state == AuthState(
         kind=AuthStateKind.OS_KEYRING,
@@ -255,16 +293,9 @@ def test_assess_os_keyring_reuses_cached_keyring_lookup(
 
     monkeypatch.setattr(keyring, "get_password", _get_password)
     provider = _mistral_provider()
-    env_path = tmp_path / ".env"
 
-    assert (
-        assess_auth_state(provider, env_path=env_path, environ={}).kind
-        == AuthStateKind.OS_KEYRING
-    )
-    assert (
-        assess_auth_state(provider, env_path=env_path, environ={}).kind
-        == AuthStateKind.OS_KEYRING
-    )
+    assert assess_auth_state(provider, environ={}).kind == AuthStateKind.OS_KEYRING
+    assert assess_auth_state(provider, environ={}).kind == AuthStateKind.OS_KEYRING
     assert calls == [("ai.mistral.vibe", DEFAULT_MISTRAL_API_ENV_KEY)]
 
 
@@ -276,10 +307,10 @@ def test_assess_vibe_home_env_file_when_dotenv_and_keyring_both_have_value(
     monkeypatch.setattr(
         keyring, "get_password", lambda service, username: "keyring-key"
     )
-    env_path = tmp_path / ".env"
+    env_path = GLOBAL_ENV_FILE.path
     _write_env_file(env_path, f"{DEFAULT_MISTRAL_API_ENV_KEY}=file-key\n")
 
-    state = assess_auth_state(_mistral_provider(), env_path=env_path, environ={})
+    state = assess_auth_state(_mistral_provider(), environ={})
 
     assert state == AuthState(
         kind=AuthStateKind.VIBE_HOME_ENV_FILE,
@@ -296,9 +327,7 @@ def test_assess_unsupported_provider_when_custom_key_is_in_keyring(
         keyring, "get_password", lambda service, username: "keyring-key"
     )
 
-    state = assess_auth_state(
-        _generic_provider(), env_path=tmp_path / ".env", environ={}
-    )
+    state = assess_auth_state(_generic_provider(), environ={})
 
     assert state == AuthState(
         kind=AuthStateKind.UNSUPPORTED_PROVIDER,
@@ -309,9 +338,7 @@ def test_assess_unsupported_provider_when_custom_key_is_in_keyring(
 
 
 def test_assess_oidc_session_true_recognized_as_os_keyring(tmp_path: Path) -> None:
-    state = assess_auth_state(
-        _mistral_provider(), env_path=tmp_path / ".env", environ={}, oidc_session=True
-    )
+    state = assess_auth_state(_mistral_provider(), environ={}, oidc_session=True)
 
     assert state == AuthState(
         kind=AuthStateKind.OS_KEYRING,
@@ -324,12 +351,10 @@ def test_assess_oidc_session_true_recognized_as_os_keyring(tmp_path: Path) -> No
 def test_assess_oidc_session_false_signed_out_ignores_stale_dotenv_key(
     tmp_path: Path,
 ) -> None:
-    env_path = tmp_path / ".env"
+    env_path = GLOBAL_ENV_FILE.path
     _write_env_file(env_path, f"{DEFAULT_MISTRAL_API_ENV_KEY}=stale-file-key\n")
 
-    state = assess_auth_state(
-        _mistral_provider(), env_path=env_path, environ={}, oidc_session=False
-    )
+    state = assess_auth_state(_mistral_provider(), environ={}, oidc_session=False)
 
     assert state == AuthState(
         kind=AuthStateKind.SIGNED_OUT,
@@ -344,7 +369,6 @@ def test_assess_auth_not_required_takes_precedence_over_oidc_session(
 ) -> None:
     state = assess_auth_state(
         _generic_provider(name="llamacpp", api_key_env_var=""),
-        env_path=tmp_path / ".env",
         environ={},
         oidc_session=False,
     )
@@ -393,4 +417,112 @@ def test_supports_cli_oidc_provider_only_for_default_mistral_platform() -> None:
             browser_auth_api_base_url="https://console.mistral.ai/api",
             backend=Backend.MISTRAL,
         )
+    )
+
+
+@pytest.mark.parametrize(
+    "api_base",
+    [
+        "https://api.eu.mistral.ai/v1",
+        "https://api.us.mistral.ai/v1",
+        "https://api.acme.mistral.ai/v1",
+    ],
+)
+def test_supports_cli_oidc_provider_rejects_regional_and_tenant_mistral_hosts(
+    api_base: str,
+) -> None:
+    """Regional and private-cloud Mistral hosts are not accepted by OIDC
+    ``destination_allowed()``, so ``supports_cli_oidc_provider`` must return
+    ``False`` and keep API-key setup unlocked for them.
+    """
+    assert not supports_cli_oidc_provider(
+        ProviderConfig(
+            name="mistral",
+            api_base=api_base,
+            api_key_env_var=DEFAULT_MISTRAL_API_ENV_KEY,
+            browser_auth_base_url="https://console.mistral.ai",
+            browser_auth_api_base_url="https://console.mistral.ai/api",
+            backend=Backend.MISTRAL,
+        )
+    )
+
+
+def test_supports_cli_oidc_provider_matches_configured_staging_audience_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    staging_provider = ProviderConfig(
+        name="mistral",
+        api_base="https://api.globalaegis.net/v1",
+        api_key_env_var=DEFAULT_MISTRAL_API_ENV_KEY,
+        browser_auth_base_url="https://console.mistral.ai",
+        browser_auth_api_base_url="https://console.mistral.ai/api",
+        backend=Backend.MISTRAL,
+    )
+    # Under default prod issuer, staging host is not allowed.
+    assert not supports_cli_oidc_provider(staging_provider)
+
+    # Under staging issuer, staging host matches the staging audience.
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://auth.globalaegis.net")
+    assert supports_cli_oidc_provider(staging_provider)
+    assert not supports_cli_oidc_provider(_mistral_provider())
+
+    # Invalid OIDC config fails closed rather than raising.
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://unregistered.example")
+    monkeypatch.delenv("VIBE_CLI_OIDC_CLIENT_ID", raising=False)
+    assert not supports_cli_oidc_provider(_mistral_provider())
+
+
+@pytest.fixture
+def held_default_key() -> Iterator[None]:
+    hold_process_api_key(DEFAULT_MISTRAL_API_ENV_KEY, "held-key")
+    try:
+        yield
+    finally:
+        release_process_api_key(DEFAULT_MISTRAL_API_ENV_KEY)
+
+
+@pytest.mark.usefixtures("held_default_key")
+def test_assess_held_key_wins_over_an_older_dotenv_copy(tmp_path: Path) -> None:
+    env_path = GLOBAL_ENV_FILE.path
+    _write_env_file(env_path, f"{DEFAULT_MISTRAL_API_ENV_KEY}=stale-file-key\n")
+
+    state = assess_auth_state(_mistral_provider(), environ={})
+
+    assert state == AuthState(
+        kind=AuthStateKind.PROCESS_ENV,
+        can_use_active_provider=True,
+        sign_out_available=True,
+        env_key=DEFAULT_MISTRAL_API_ENV_KEY,
+    )
+
+
+@pytest.mark.usefixtures("held_default_key")
+def test_assess_held_key_wins_over_an_older_keyring_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        keyring, "get_password", lambda service, username: "old-keyring-key"
+    )
+
+    state = assess_auth_state(_mistral_provider(), environ={})
+
+    assert state == AuthState(
+        kind=AuthStateKind.PROCESS_ENV,
+        can_use_active_provider=True,
+        sign_out_available=True,
+        env_key=DEFAULT_MISTRAL_API_ENV_KEY,
+    )
+
+
+@pytest.mark.usefixtures("held_default_key")
+def test_assess_parent_export_still_beats_a_held_key(tmp_path: Path) -> None:
+    state = assess_auth_state(
+        _mistral_provider(), environ={DEFAULT_MISTRAL_API_ENV_KEY: "exported-key"}
+    )
+
+    assert state == AuthState(
+        kind=AuthStateKind.PROCESS_ENV,
+        can_use_active_provider=True,
+        sign_out_available=False,
+        env_key=DEFAULT_MISTRAL_API_ENV_KEY,
     )

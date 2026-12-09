@@ -22,6 +22,10 @@ from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 from pydantic import JsonValue
 
+from vibe.app_server._mcp_results import (
+    StructuredContentNotObjectError,
+    mcp_app_tool_result,
+)
 from vibe.app_server._session_backend_port import SessionBackendError
 from vibe.app_server.protocol import (
     McpAppCallToolParams,
@@ -30,7 +34,6 @@ from vibe.app_server.protocol import (
     McpAppReadResourceParams,
     McpAppReadResourceResponse,
     McpAppSource,
-    McpAppToolResult,
     ProtocolErrorCode,
 )
 
@@ -238,7 +241,13 @@ class McpAppRequests:
                 admit=admit,
             )
         )
-        return McpAppCallToolResponse(result=_tool_result(result))
+        try:
+            tool_result = mcp_app_tool_result(result)
+        except StructuredContentNotObjectError as exc:
+            raise _refusal(
+                ProtocolErrorCode.INTERNAL_ERROR, SERVER_FAILED, str(exc)
+            ) from exc
+        return McpAppCallToolResponse(result=tool_result)
 
     def _source(self, server: str) -> McpAppSource:
         source = self.app_source(server)
@@ -421,23 +430,6 @@ def _validate_arguments(
         INVALID_ARGUMENTS,
         f"{whose} arguments at {path}: fails {error.validator!r}",
     )
-
-
-def _tool_result(result: MCPNormalizedResult) -> McpAppToolResult:
-    if result.structured_content is not None and not isinstance(
-        result.structured_content, dict
-    ):
-        raise _refusal(
-            ProtocolErrorCode.INTERNAL_ERROR,
-            SERVER_FAILED,
-            "The MCP server returned structuredContent that is not an object",
-        )
-    return McpAppToolResult.model_validate({
-        "content": list(result.content),
-        "structuredContent": result.structured_content,
-        "_meta": result.meta,
-        "isError": result.is_error,
-    })
 
 
 def _loggable(name: str) -> str:

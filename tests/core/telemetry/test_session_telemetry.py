@@ -4,6 +4,7 @@ from typing import Any
 
 from tests.conftest import build_test_vibe_config
 from vibe.core.experiments.active import ExperimentSurface
+from vibe.core.skills.models import SkillSource
 from vibe.core.telemetry.send import TelemetryClient
 from vibe.core.telemetry.session import SessionTelemetry
 
@@ -102,3 +103,37 @@ def test_records_compaction_events(telemetry_events: list[dict[str, Any]]) -> No
     assert triggered[0]["properties"]["nb_context_tokens_before"] == 100
     assert triggered[0]["properties"]["auto_compact_threshold"] == 200
     assert failed[0]["properties"]["reason"] == "empty_summary"
+
+
+def test_only_a_skill_load_carries_the_skill_source_and_registry_id(
+    telemetry_events: list[dict[str, Any]],
+) -> None:
+    service = _service()
+
+    service.record_tool_call_finished(
+        tool_name="skill",
+        status="success",
+        agent_profile_name="default",
+        nb_files_created=0,
+        nb_files_modified=0,
+        file_extension=None,
+        skill_source=SkillSource.REGISTRY,
+        skill_id="cid",
+    )
+    service.record_tool_call_finished(
+        tool_name="bash",
+        status="success",
+        agent_profile_name="default",
+        nb_files_created=0,
+        nb_files_modified=0,
+        file_extension=None,
+    )
+
+    skill, bash = [
+        e["properties"]
+        for e in telemetry_events
+        if e["event_name"] == "vibe.tool_call_finished"
+    ]
+    assert (skill["skill_source"], skill["skill_id"]) == ("registry", "cid")
+    assert "skill_source" not in bash
+    assert "skill_id" not in bash

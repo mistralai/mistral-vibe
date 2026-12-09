@@ -1,26 +1,44 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections import defaultdict
+from collections.abc import AsyncIterator, Callable
 import contextlib
+from dataclasses import dataclass
 import json
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+import pytest_asyncio
 import respx
 
 from tests.app_server.backend_contract.conftest import (
     BackendContractConnection,
     connect_backend_contract_host,
+    read_session,
 )
 from vibe.app_server._process_services import ProcessServices
-from vibe.app_server.events import ServerWarning
-from vibe.app_server.models import PublicCheckpointEntry, PublicMessageEntry
+from vibe.app_server.client import AppServerClient, AppServerConnectionClosed
+from vibe.app_server.events import (
+    AppServerEvent,
+    ClientProjection,
+    HistoryEntryAdded,
+    HistoryEntryUpdated,
+    ServerWarning,
+    SessionSnapshot,
+)
+from vibe.app_server.models import (
+    PublicCheckpointEntry,
+    PublicEntryGenerationStatus,
+    PublicMessageEntry,
+    PublicSessionState,
+)
 from vibe.app_server.protocol import (
     AppServerResponseError,
     ClientCapabilities,
+    Notification,
     PageRequest,
     ProtocolErrorCode,
     SessionCompactParams,
@@ -28,11 +46,14 @@ from vibe.app_server.protocol import (
     SessionHistoryListParams,
     SessionHistoryListResponse,
     SessionOptions,
+    SessionPinParams,
+    SessionPinResponse,
     SessionReadParams,
     SessionReadResponse,
     SessionResumeParams,
     SessionResumeResponse,
 )
+from vibe.app_server.server import AppServer
 from vibe.app_server.session import AppServerSession
 
 pytestmark = pytest.mark.both_paths
@@ -230,77 +251,324 @@ async def test_cut_off_compaction_warns_and_keeps_the_session_usable(
     assert await session.compact() == "Two turns"
 
 
-@pytest.mark.asyncio
-async def test_unified_compaction_responds_before_checkpoint_notifications(
+type _WireMessages = dict[AppServerClient, list[dict[str, Any]]]
+
+
+@pytest.fixture
+def wire_messages(monkeypatch: pytest.MonkeyPatch) -> _WireMessages:
+    """Record from the first frame on each connection, including replacement clients."""
+    messages: _WireMessages = defaultdict(list)
+    dispatch = AppServerClient._dispatch
+
+    async def record(client: AppServerClient, message: dict[str, Any]) -> None:
+        messages[client].append(message)
+        await dispatch(client, message)
+
+    monkeypatch.setattr(AppServerClient, "_dispatch", record)
+    return messages
+
+
+def _compaction_entries(state: PublicSessionState) -> list[PublicCheckpointEntry]:
+    return [
+        entry
+        for entry in state.history or []
+        if isinstance(entry, PublicCheckpointEntry) and entry.kind == "compaction"
+    ]
+
+
+async def _next_compaction_entry(
+    events: AsyncIterator[AppServerEvent], status: PublicEntryGenerationStatus
+) -> PublicCheckpointEntry:
+    async with asyncio.timeout(5):
+        async for event in events:
+            if (
+                isinstance(event, HistoryEntryAdded | HistoryEntryUpdated)
+                and isinstance(event.entry, PublicCheckpointEntry)
+                and event.entry.kind == "compaction"
+                and event.entry.generation_status == status
+            ):
+                return event.entry
+    raise AssertionError(f"No {status} compaction checkpoint")
+
+
+@dataclass(frozen=True)
+class _RunningCompaction:
+    fails: bool
+    release: asyncio.Event
+    reply: asyncio.Task[dict[str, Any]]
+    request_id: str
+    messages: list[dict[str, Any]]
+
+
+@pytest_asyncio.fixture(params=[False, True], ids=["success", "failure"])
+async def running_compaction(
+    request: pytest.FixtureRequest,
     backend_contract_mistral_api: respx.Route,
     backend_contract_mistral_response: Callable[[str], httpx.Response],
+    backend_contract_persistent_session: AppServerSession,
     backend_contract_persistent_connection: BackendContractConnection,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """*Prepare*: A Unified session with one completed turn and recorded client traffic.
-    *Do*: Request manual compaction and wait for its checkpoint update notification.
-    *Assert*: The response precedes notifications whose IDs are covered by its state.
-    """
-    # Prepare
-    backend_contract_mistral_api.mock(
-        side_effect=[
-            backend_contract_mistral_response("Before compaction"),
-            backend_contract_mistral_response("<summary>Ordered summary</summary>"),
-        ]
-    )
-    session = await backend_contract_persistent_connection.host.open_session()
-    _ = [event async for event in session.act("first question")]
+    wire_messages: _WireMessages,
+) -> AsyncIterator[_RunningCompaction]:
+    session = backend_contract_persistent_session
     client = backend_contract_persistent_connection.client
-    messages: list[dict[str, Any]] = []
-    changed = asyncio.Event()
-    dispatch = client._dispatch
+    backend_contract_mistral_api.mock(
+        return_value=backend_contract_mistral_response("Before compaction")
+    )
+    _ = [event async for event in session.act("first question")]
+    started, release = asyncio.Event(), asyncio.Event()
+    fails = request.param
 
-    async def record(message: dict[str, Any]) -> None:
-        messages.append(message.copy())
-        changed.set()
-        await dispatch(message)
+    async def summarize(_request: httpx.Request) -> httpx.Response:
+        started.set()
+        await release.wait()
+        if fails:
+            return httpx.Response(400, json={"message": "provider rejected summary"})
+        return backend_contract_mistral_response("<summary>Ordered summary</summary>")
 
-    monkeypatch.setattr(client, "_dispatch", record)
+    backend_contract_mistral_api.mock(side_effect=summarize)
+    messages = wire_messages[client]
+    messages.clear()
     request_id = f"client-{client._next_request_id}"
-
-    # Do
-    response = SessionCompactResponse.model_validate(
-        await client.request(
+    reply = asyncio.create_task(
+        client.request(
             "session/compact", SessionCompactParams(session_id=session.session_id)
         )
     )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        yield _RunningCompaction(fails, release, reply, request_id, messages)
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(reply, return_exceptions=True), timeout=5)
 
-    async def checkpoint_update_arrived() -> None:
-        while not any(
-            message.get("method") == "history/entryUpdated" for message in messages
+
+def _assert_outcome(entry: PublicCheckpointEntry, fails: bool) -> None:
+    assert entry.generation_status == "completed"
+    assert isinstance(entry.details, dict)
+    if fails:
+        assert entry.details.get("error")
+    else:
+        assert entry.details.get("error") is None
+        assert entry.details["summaryLength"] == len("Ordered summary")
+
+
+@pytest.mark.asyncio
+async def test_manual_compaction_announces_start_then_replies_before_terminal_update(
+    running_compaction: _RunningCompaction,
+    backend_contract_persistent_session: AppServerSession,
+    backend_contract_persistent_connection: BackendContractConnection,
+) -> None:
+    session = backend_contract_persistent_session
+    client = backend_contract_persistent_connection.client
+    compact = running_compaction
+    async with contextlib.aclosing(session.events()) as events:
+        running = await _next_compaction_entry(
+            events, PublicEntryGenerationStatus.IN_PROGRESS
+        )
+        assert not compact.reply.done()
+        before = (await read_session(client, session.session_id)).state
+        assert _compaction_entries(before) == [running]
+        assert before.session.context_usage is not None
+        assert before.session.context_usage.total_tokens > 0
+
+        compact.release.set()
+        response = None
+        if compact.fails:
+            with pytest.raises(AppServerResponseError) as exc_info:
+                await compact.reply
+            assert exc_info.value.error.code is ProtocolErrorCode.COMPACTION_FAILED
+        else:
+            response = SessionCompactResponse.model_validate(await compact.reply)
+            assert response.summary == "Ordered summary"
+        terminal = await _next_compaction_entry(
+            events, PublicEntryGenerationStatus.COMPLETED
+        )
+
+    assert terminal.id == running.id
+    _assert_outcome(terminal, compact.fails)
+    final = (await read_session(client, session.session_id)).state
+    assert _compaction_entries(final) == [terminal]
+    assert final.session.status.type == "idle"
+    if response is not None:
+        assert _compaction_entries(response.state) == [terminal]
+        assert response.state.session.context_usage == final.session.context_usage
+        assert final.session.context_usage is not None
+        assert final.session.context_usage.total_tokens == 0
+    else:
+        assert final.session.context_usage == before.session.context_usage
+
+    # The engine can retry the summary. It still adds only one checkpoint and
+    # sends only one terminal patch. All but the running add follow the reply.
+    phases: list[str] = []
+    for msg in compact.messages:
+        if msg.get("id") == compact.request_id:
+            phases.append("reply")
+            continue
+        method = msg.get("method")
+        if method not in {"history/entryAdded", "history/entryUpdated"}:
+            continue
+        params = msg["params"]
+        if response is not None:
+            assert params["eventId"] <= response.state.event_id
+        if (
+            method == "history/entryAdded"
+            and params["entry"].get("kind") == "compaction"
         ):
-            changed.clear()
-            if any(
-                message.get("method") == "history/entryUpdated" for message in messages
+            assert PublicCheckpointEntry.model_validate(params["entry"]) == running
+            phases.append("start")
+        else:
+            assert "reply" in phases, msg
+            if (
+                method == "history/entryUpdated"
+                and params["entryId"] == running.id
+                and any(
+                    patch["path"] == "/generationStatus"
+                    and patch.get("value") == "completed"
+                    for patch in params["patch"]
+                )
             ):
-                return
-            await changed.wait()
+                phases.append("terminal")
+    assert phases == ["start", "reply", "terminal"]
 
-    await asyncio.wait_for(checkpoint_update_arrived(), timeout=1)
 
-    # Assert
-    response_index = next(
-        index
-        for index, message in enumerate(messages)
-        if message.get("id") == request_id
-    )
-    notifications = [
-        (index, message)
-        for index, message in enumerate(messages)
-        if message.get("method") in {"history/entryAdded", "history/entryUpdated"}
-    ]
-    assert notifications
-    assert all(response_index < index for index, _message in notifications)
-    assert all(
-        message["params"]["eventId"] <= response.state.event_id
-        for _index, message in notifications
-    )
-    await session.close()
+@pytest.mark.asyncio
+@pytest.mark.parametrize("running_compaction", [False], indirect=True, ids=["success"])
+async def test_session_start_cannot_replace_a_compacting_session(
+    running_compaction: _RunningCompaction,
+    backend_contract_persistent_session: AppServerSession,
+    backend_contract_persistent_connection: BackendContractConnection,
+) -> None:
+    client = backend_contract_persistent_connection.client
+    session = backend_contract_persistent_session
+    compact = running_compaction
+    try:
+        with pytest.raises(AppServerResponseError) as refused:
+            await asyncio.wait_for(client.request("session/start"), timeout=5)
+        assert refused.value.error.code is ProtocolErrorCode.CONFLICT
+        compact.release.set()
+        response = SessionCompactResponse.model_validate(
+            await asyncio.wait_for(compact.reply, timeout=5)
+        )
+        assert response.state.session.id == session.session_id
+        assert response.summary == "Ordered summary"
+    finally:
+        # A broken switch can leave the original RPC unanswered on a live client.
+        compact.reply.cancel()
+
+
+async def _disconnect_during_resume(
+    client: AppServerClient, session_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vibe.app_server._dispatch import DispatchResult
+    from vibe.app_server.server import AppServer
+
+    entered = asyncio.Event()
+    dispatch = AppServer._dispatch_request
+
+    async def hold_resume(
+        server: AppServer, method: str, raw_params: dict[str, Any]
+    ) -> DispatchResult:
+        if method == "session/resume":
+            # Attachment has begun, but this connection has not received the reply.
+            entered.set()
+            await asyncio.Future[None]()
+        return await dispatch(server, method, raw_params)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AppServer, "_dispatch_request", hold_resume)
+        resume = asyncio.create_task(
+            client.request("session/resume", SessionResumeParams(session_id=session_id))
+        )
+        try:
+            await entered.wait()
+            await client.close()
+            with pytest.raises(AppServerConnectionClosed):
+                await resume
+        finally:
+            resume.cancel()
+            await asyncio.gather(resume, return_exceptions=True)
+
+
+def _reduce_compaction_wire(
+    projection: ClientProjection, messages: list[dict[str, Any]], checkpoint_id: str
+) -> list[PublicCheckpointEntry]:
+    """Apply the numbered root stream, without the SDK's automatic read on a gap."""
+    updates: list[PublicCheckpointEntry] = []
+    for message in messages:
+        params = message.get("params", {})
+        if "eventId" not in params:
+            continue
+        assert params["eventId"] == projection.last_event_id + 1, message["method"]
+        event = projection.consume(Notification.model_validate(message))
+        if isinstance(event, HistoryEntryUpdated) and event.entry.id == checkpoint_id:
+            assert isinstance(event.entry, PublicCheckpointEntry)
+            updates.append(event.entry)
+    return updates
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "interrupt_resume", [False, True], ids=["attached", "mid-resume"]
+)
+async def test_reconnecting_during_manual_compaction_resumes_the_running_checkpoint(
+    running_compaction: _RunningCompaction,
+    backend_contract_persistent_session: AppServerSession,
+    backend_contract_persistent_connection: BackendContractConnection,
+    interrupt_resume: bool,
+    wire_messages: _WireMessages,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = backend_contract_persistent_session
+    old_client = backend_contract_persistent_connection.client
+    compact = running_compaction
+    async with contextlib.aclosing(session.events()) as events:
+        running = await _next_compaction_entry(
+            events, PublicEntryGenerationStatus.IN_PROGRESS
+        )
+        async with asyncio.timeout(5):
+            if interrupt_resume:
+                await _disconnect_during_resume(
+                    old_client, session.session_id, monkeypatch
+                )
+            else:
+                await old_client.close()
+            with pytest.raises(AppServerConnectionClosed):
+                await compact.reply
+            async for event in events:
+                if isinstance(event, SessionSnapshot):
+                    resumed = event.state
+                    break
+            else:
+                pytest.fail("No snapshot after reconnect")
+            assert resumed.session.id == session.session_id
+            assert _compaction_entries(resumed) == [running]
+            client = session._connection.current
+            assert client is not None and client is not old_client
+            # The reconnecting client has only initialized and resumed so far.
+            # Seed the replica from that wire reply, not mutable SDK state.
+            messages = wire_messages[client]
+            resume_reply = next(
+                msg["result"] for msg in messages if "state" in msg.get("result", {})
+            )
+            projection = ClientProjection(
+                SessionResumeResponse.model_validate(resume_reply).state
+            )
+            assert _compaction_entries(projection.state) == [running]
+            read = await read_session(client, session.session_id)
+            assert _compaction_entries(read.state) == [running]
+        compact.release.set()
+        terminal = await _next_compaction_entry(
+            events, PublicEntryGenerationStatus.COMPLETED
+        )
+
+    assert terminal.id == running.id
+    _assert_outcome(terminal, compact.fails)
+    final = await read_session(client, session.session_id)
+    assert _compaction_entries(final.state) == [terminal]
+    assert _reduce_compaction_wire(projection, messages, running.id) == [terminal]
+    assert projection.last_event_id == final.state.event_id
+    assert projection.history == final.state.history
+    assert projection.state.session.context_usage == final.state.session.context_usage
 
 
 @pytest.mark.asyncio
@@ -442,10 +710,12 @@ async def test_compaction_rejects_an_active_turn(
     backend_contract_mistral_api: respx.Route,
     backend_contract_gated_mistral_response: Callable[..., httpx.Response],
     backend_contract_session: AppServerSession,
+    backend_contract_connection: BackendContractConnection,
+    wire_messages: _WireMessages,
 ) -> None:
     """*Prepare*: A model response that keeps one turn active.
     *Do*: Request manual compaction before the active turn completes.
-    *Assert*: The backend returns the public conflict error and the turn can finish.
+    *Assert*: The conflict produces no compaction checkpoint and the turn can finish.
     """
 
     async def run_turn() -> None:
@@ -462,6 +732,9 @@ async def test_compaction_rejects_an_active_turn(
     turn = asyncio.create_task(run_turn())
     await asyncio.wait_for(started.wait(), timeout=5)
 
+    messages = wire_messages[backend_contract_connection.client]
+    messages.clear()
+
     # Do / Assert
     try:
         with pytest.raises(AppServerResponseError) as exc_info:
@@ -471,32 +744,15 @@ async def test_compaction_rejects_an_active_turn(
         release.set()
         await turn
 
-
-@pytest.mark.asyncio
-async def test_compaction_provider_failure_is_typed(
-    backend_contract_mistral_api: respx.Route,
-    backend_contract_mistral_response: Callable[[str], httpx.Response],
-    backend_contract_session: AppServerSession,
-) -> None:
-    """*Prepare*: A completed turn followed by a provider rejection during compaction.
-    *Do*: Request manual compaction.
-    *Assert*: The backend returns COMPACTION_FAILED and leaves the session idle.
-    """
-    # Prepare
-
-    backend_contract_mistral_api.mock(
-        side_effect=[
-            backend_contract_mistral_response("Before compaction"),
-            httpx.Response(400, json={"message": "provider rejected the request"}),
-        ]
+    final = await read_session(
+        backend_contract_connection.client, backend_contract_session.session_id
     )
-    _ = [event async for event in backend_contract_session.act("first question")]
-
-    # Do / Assert
-    with pytest.raises(AppServerResponseError) as exc_info:
-        await backend_contract_session.compact()
-    assert exc_info.value.error.code is ProtocolErrorCode.COMPACTION_FAILED
-    assert backend_contract_session.state.session.status.type == "idle"
+    assert not _compaction_entries(final.state)
+    assert not any(
+        msg.get("method") == "history/entryAdded"
+        and msg["params"]["entry"].get("kind") == "compaction"
+        for msg in messages
+    )
 
 
 @pytest.mark.asyncio
@@ -886,3 +1142,158 @@ async def test_a_bounded_read_and_resume_count_a_tool_as_one_entry(
     for limit, read in bounded.items():
         assert [entry.id for entry in read.state.history or []] == every[-limit:]
         assert (read.state.history_before_cursor is None) == (limit == len(every))
+
+
+@contextlib.asynccontextmanager
+async def _prepared_reply(
+    compact: _RunningCompaction, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[None]:
+    """Pause only this compact's successful send; other requests remain routable."""
+    prepared, send_reply = asyncio.Event(), asyncio.Event()
+    send = AppServer._send
+
+    async def delay_reply(server: AppServer, message: dict[str, Any]) -> None:
+        if message.get("id") == compact.request_id and "result" in message:
+            prepared.set()
+            await send_reply.wait()
+        await send(server, message)
+
+    monkeypatch.setattr(AppServer, "_send", delay_reply)
+
+    compact.release.set()
+    try:
+        await asyncio.wait_for(prepared.wait(), timeout=5)
+        yield
+    finally:
+        send_reply.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("running_compaction", [False], indirect=True, ids=["success"])
+async def test_history_pages_share_the_checkpoint_visible_before_the_compact_reply(
+    running_compaction: _RunningCompaction,
+    backend_contract_persistent_session: AppServerSession,
+    backend_contract_persistent_connection: BackendContractConnection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even a finished summary remains in progress on both read routes until sent."""
+    compact = running_compaction
+    session = backend_contract_persistent_session
+    client = backend_contract_persistent_connection.client
+
+    async def page(request: PageRequest) -> SessionHistoryListResponse:
+        return SessionHistoryListResponse.model_validate(
+            await client.request(
+                "session/history/list",
+                SessionHistoryListParams(session_id=session.session_id, page=request),
+            )
+        )
+
+    async with _prepared_reply(compact, monkeypatch):
+        read = await read_session(client, session.session_id)
+        history = read.state.history or []
+        (running,) = _compaction_entries(read.state)
+        assert running.generation_status == "in_progress"
+        newest = await page(PageRequest(limit=1))
+        assert newest.items == [running]
+        assert newest.next_cursor == running.id
+        older = await page(PageRequest(limit=1, cursor=newest.next_cursor))
+        assert older.items == history[-2:-1]
+        assert (
+            await page(
+                PageRequest(limit=1, cursor=older.items[0].id, direction="forward")
+            )
+        ).items == [running]
+    terminal = SessionCompactResponse.model_validate(await compact.reply)
+    (completed,) = _compaction_entries(terminal.state)
+    assert completed.id == running.id and completed.generation_status == "completed"
+    assert (await page(PageRequest(limit=1))).items == [completed]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("running_compaction", [False], indirect=True, ids=["success"])
+async def test_acknowledged_pin_is_visible_during_compaction(
+    running_compaction: _RunningCompaction,
+    backend_contract_persistent_session: AppServerSession,
+    backend_contract_persistent_connection: BackendContractConnection,
+) -> None:
+    """A progress snapshot must cover a pin the client already saw and had acknowledged."""
+    session = backend_contract_persistent_session
+    client = backend_contract_persistent_connection.client
+    async with contextlib.aclosing(session.events()) as events:
+        running = await _next_compaction_entry(
+            events, PublicEntryGenerationStatus.IN_PROGRESS
+        )
+    pin = SessionPinResponse.model_validate(
+        await client.request(
+            "session/pin", SessionPinParams(session_id=session.session_id, pinned=True)
+        )
+    )
+    assert pin.pinned_at is not None
+    (cursor,) = [
+        m["params"]["eventId"]
+        for m in running_compaction.messages
+        if m.get("method") == "session/updated"
+        and any(
+            op["path"] == "/pinnedAt" and op["value"] == pin.pinned_at
+            for op in m["params"]["patch"]
+        )
+    ]
+    read = await read_session(client, session.session_id)
+    assert not running_compaction.reply.done()
+    assert read.state.session.pinned_at == pin.pinned_at
+    assert read.last_event_id == read.state.event_id >= cursor
+    assert _compaction_entries(read.state) == [running]
+
+
+def _pin_update(messages: list[dict[str, Any]], pinned_at: int | None) -> int:
+    """The event ID of the one update that set ``pinnedAt`` to ``pinned_at``."""
+    (event_id,) = [
+        m["params"]["eventId"]
+        for m in messages
+        if m.get("method") == "session/updated"
+        and any(
+            op["path"] == "/pinnedAt" and op["value"] == pinned_at
+            for op in m["params"]["patch"]
+        )
+    ]
+    return event_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("running_compaction", [False], indirect=True, ids=["success"])
+async def test_a_pin_crossing_the_prepared_reply_reads_back_its_acknowledged_value(
+    running_compaction: _RunningCompaction,
+    backend_contract_persistent_session: AppServerSession,
+    backend_contract_persistent_connection: BackendContractConnection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = backend_contract_persistent_connection.client
+    sid = backend_contract_persistent_session.session_id
+
+    async def pin(*, pinned: bool) -> SessionPinResponse:
+        return SessionPinResponse.model_validate(
+            await client.request(
+                "session/pin", SessionPinParams(session_id=sid, pinned=pinned)
+            )
+        )
+
+    async def pin_and_read() -> tuple[SessionPinResponse, SessionReadResponse]:
+        pinned = await pin(pinned=True)
+        return pinned, await read_session(client, sid)
+
+    async with _prepared_reply(running_compaction, monkeypatch):
+        task = asyncio.create_task(pin_and_read())
+        # Either the pin or its following read may wait for the terminal prefix.
+        # Do not cancel the outstanding request or replace it with a fresh read.
+        await asyncio.wait({task}, timeout=0.25)
+    pinned, read = await asyncio.wait_for(task, timeout=5)
+    assert pinned.pinned_at is not None
+    assert read.state.session.pinned_at == pinned.pinned_at
+    # The read's cursor covers the update that announced the pin.
+    messages = running_compaction.messages
+    assert read.last_event_id >= _pin_update(messages, pinned.pinned_at)
+    # The live state kept the pin, so unpinning is announced too.
+    await running_compaction.reply
+    assert (await pin(pinned=False)).pinned_at is None
+    assert _pin_update(messages, None) > read.last_event_id

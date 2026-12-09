@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 import tomllib
 
 from acp.schema import (
+    ConfigOptionUpdate,
     SessionConfigOptionBoolean,
     SessionConfigOptionSelect,
     SessionConfigSelectOption,
@@ -12,6 +14,7 @@ import pytest
 import tomli_w
 
 from tests.stubs.fake_client import FakeClient
+from tests.stubs.process_services import FakeOrgConfigServer
 from vibe.acp.agent import VibeAcpAgent
 from vibe.acp.exceptions import InvalidRequestError
 
@@ -122,3 +125,109 @@ async def test_the_thinking_option_uses_the_acp_thought_level_category(
 
     options = {option.id: option for option in response.config_options or []}
     assert options["thinking"].category == "thought_level"
+
+
+@pytest.mark.asyncio
+async def test_a_model_list_the_session_loads_unasked_reaches_the_client(
+    config_dir: Path, tmp_path: Path
+) -> None:
+    """*Prepare*: An ACP session over a real backend with two models.
+    *Do*: The session's config drops one, as an org config or a model catalog
+    it loads while idle does.
+    *Assert*: The client is sent the new model option, without asking.
+    """
+    _add_model(config_dir, "small")
+    agent = _connected_agent()
+    client = agent.client
+    assert isinstance(client, FakeClient)
+    response = await agent.new_session(cwd=str(tmp_path), mcp_servers=[])
+
+    def pushed() -> list[ConfigOptionUpdate]:
+        return [
+            notification.update
+            for notification in client._session_updates
+            if isinstance(notification.update, ConfigOptionUpdate)
+        ]
+
+    try:
+        config = agent.sessions[response.session_id].app_server.resources.config
+        before = len(pushed())
+        previous = config.current
+        config._state.config = previous.model_copy(
+            update={
+                "models": [model for model in previous.models if model.alias != "small"]
+            }
+        )
+        config.publish_change(previous)
+        for _ in range(100):
+            if len(pushed()) > before:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        updates = pushed()[before:]
+    finally:
+        await agent.close()
+
+    assert len(updates) == 1
+    model = _select(updates[0].config_options, "model")
+    assert "small" not in {
+        option.value
+        for option in model.options
+        if isinstance(option, SessionConfigSelectOption)
+    }
+
+
+@pytest.mark.asyncio
+async def test_an_org_config_landing_on_an_idle_session_reaches_the_model_picker(
+    config_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: An ACP session with two models, under an org config that
+    enforces nothing.
+    *Do*: The admin allows only one; the process refreshes its copy while
+    nobody types in the session.
+    *Assert*: The client is sent the model option without the other model,
+    before any message.
+    """
+    _add_model(config_dir, "small")
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+    server = FakeOrgConfigServer()
+    server.serve("")
+    agent = _connected_agent()
+    client = agent.client
+    assert isinstance(client, FakeClient)
+    org_config = agent._harness_host.services.org_config
+    monkeypatch.setattr(org_config, "_fetch_managed_config", server.fetch)
+    response = await agent.new_session(cwd=str(tmp_path), mcp_servers=[])
+
+    def model_options() -> list[set[str]]:
+        return [
+            {
+                str(option.value)
+                for option in _select(
+                    notification.update.config_options, "model"
+                ).options
+                if isinstance(option, SessionConfigSelectOption)
+            }
+            for notification in client._session_updates
+            if isinstance(notification.update, ConfigOptionUpdate)
+        ]
+
+    try:
+        offered = {
+            model.alias
+            for model in agent.sessions[
+                response.session_id
+            ].app_server.resources.config.current.models
+        }
+        assert "small" in offered and len(offered) > 1
+        (key,) = [key for key, _entry in org_config._cache.cached_items()]
+        server.serve('allowed_models = ["mistral-small-latest"]\n')
+        await org_config.refresh(key)
+        for _ in range(200):
+            if any(options == {"small"} for options in model_options()):
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        await agent.close()
+
+    assert {"small"} in model_options()

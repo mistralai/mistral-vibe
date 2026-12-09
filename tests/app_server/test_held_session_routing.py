@@ -36,6 +36,7 @@ from tests.constants import (
 )
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._serving import serve_with
+from vibe.app_server._shared_exit_report import runs_turn_work
 from vibe.app_server._turns_in_flight import answer_for_process
 from vibe.app_server._turns_in_flight_peers import APP_SERVERS, TurnsInFlightPeers
 from vibe.app_server._unified_harness_backend_adapter import (
@@ -521,12 +522,22 @@ async def test_holder_closing_race_while_waiting_for_lifecycle_lock(
             for ch in services.open_sessions.channels()
             if ch.held_root() is not None and ch.held_root().session_id == session_id  # type: ignore[union-attr]
         )
+        # Settled first: a close while the turn still settles parks the
+        # session, and never takes the lifecycle lock.
+        deadline = time.monotonic() + _WAIT_S
+        while runs_turn_work(holder_server.held_root()):
+            if time.monotonic() > deadline:
+                raise AssertionError("The turn did not settle")
+            await asyncio.sleep(0.01)
         await holder_server._lifecycle_lock.acquire()
         closing = asyncio.create_task(_close(client, "1"))
         deadline = time.monotonic() + _WAIT_S
-        while not holder_server._closing_root:
+        # In close(), waiting on the lock.
+        while not (
+            holder_server._closing_root and holder_server._lifecycle_lock._waiters
+        ):
             if time.monotonic() > deadline:
-                raise AssertionError("Holder did not enter close()")
+                raise AssertionError("Holder did not wait on its lock in close()")
             await asyncio.sleep(0.01)
 
         renaming = asyncio.create_task(

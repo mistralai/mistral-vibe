@@ -33,7 +33,7 @@ pub(super) fn status(app: &mut App, client: &Arc<Client>) {
 }
 
 /// The `providerAuth/read` auth view, or `None` when the read fails.
-pub(super) async fn read(client: &Client, session_id: &str) -> Option<Value> {
+pub(crate) async fn read(client: &Client, session_id: &str) -> Option<Value> {
     match client
         .request(method::PROVIDER_AUTH_READ, json!({"sessionId": session_id}))
         .await
@@ -46,9 +46,18 @@ pub(super) async fn read(client: &Client, session_id: &str) -> Option<Value> {
     }
 }
 
-/// The `/whoami` line naming the credential source in use, e.g.
-/// `- **Credential source (MISTRAL_API_KEY)**: Process environment`.
-pub fn active_source_line(view: &Value) -> Option<String> {
+/// The active API-key credential source from `providerAuth/read`.
+pub struct ActiveCredentialSource {
+    pub kind: String,
+    /// A `process_env` key setup holds in memory, not the shell's export.
+    pub held_by_setup: bool,
+    pub env_var: String,
+    /// Markdown-escaped display label (e.g. `Process environment`, `OS keyring`, `~/.vibe/.env`).
+    pub label: String,
+}
+
+/// The `providerAuth/read` source currently in use for an API-key provider.
+pub fn active_credential_source(view: &Value) -> Option<ActiveCredentialSource> {
     if view.pointer("/authKind").and_then(Value::as_str) != Some("api_key") {
         return None;
     }
@@ -58,15 +67,29 @@ pub fn active_source_line(view: &Value) -> Option<String> {
     let env_var = view
         .pointer("/apiKeyEnvVar")
         .and_then(Value::as_str)
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_owned();
     let env_file_path = view
         .pointer("/envFilePath")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let label = source_label(&in_use, env_file_path);
+    Some(ActiveCredentialSource {
+        kind: in_use.kind,
+        held_by_setup: in_use.held_by_setup,
+        env_var,
+        label,
+    })
+}
+
+/// The `/whoami` line naming the credential source in use, e.g.
+/// `- **Credential source (MISTRAL_API_KEY)**: Process environment`.
+pub fn active_source_line(view: &Value) -> Option<String> {
+    let source = active_credential_source(view)?;
     Some(format!(
         "- **Credential source ({})**: {}",
-        literal(env_var),
-        source_label(&in_use, env_file_path)
+        literal(&source.env_var),
+        source.label
     ))
 }
 
@@ -123,6 +146,15 @@ fn render_api_base(view: &Value) -> String {
 struct Source {
     kind: String,
     state: String,
+    /// A `process_env` key setup holds in memory, not the shell's export.
+    held_by_setup: bool,
+    /// A shadowed source holding the same key as the in-use one.
+    same_as_in_use: bool,
+}
+
+/// An optional boolean the server omits when false.
+fn flag(entry: &Value, name: &str) -> bool {
+    entry.get(name).and_then(Value::as_bool).unwrap_or(false)
 }
 
 fn sources(view: &Value) -> Vec<Source> {
@@ -139,6 +171,8 @@ fn sources(view: &Value) -> Vec<Source> {
                             .and_then(Value::as_str)
                             .unwrap_or("available")
                             .to_owned(),
+                        held_by_setup: flag(entry, "heldBySetup"),
+                        same_as_in_use: flag(entry, "sameAsInUse"),
                     })
                 })
                 .collect()
@@ -165,6 +199,7 @@ fn env_file_display(path: &str) -> String {
 fn source_label(source: &Source, env_file_path: &str) -> String {
     let label = match source.kind.as_str() {
         "vibe_home_env_file" => env_file_display(env_file_path),
+        "process_env" if source.held_by_setup => "Kept in memory by setup".to_owned(),
         "process_env" => "Process environment".to_owned(),
         "os_keyring" => "OS keyring".to_owned(),
         "cli_oidc" => "CLI OIDC session".to_owned(),
@@ -218,6 +253,45 @@ fn render_api_key_credential(view: &Value) -> Vec<String> {
     if entries.is_empty() {
         return vec![format!("{label}: no source available")];
     }
+    let mut lines = credential_source_lines(&label, &entries, env_file_path);
+    if let Some(note) = shell_override_note(&entries, &env_var) {
+        lines.push(note);
+    }
+    lines
+}
+
+/// The note under the credential when a key the shell exports is in use and
+/// the source right behind it holds a different key: one setup saved (`.env`,
+/// the keyring) or keeps in memory. Removing the variable takes a restart. A
+/// key kept in memory may or may not serve after one (setup could not save
+/// it, saved it behind a stale `.env` copy, or another process stored it), so
+/// that case says to sign in again if the key is not used. No note when that
+/// source holds the shell's own key or could not be inspected.
+fn shell_override_note(entries: &[Source], env_var: &str) -> Option<String> {
+    let in_use = entries.first().filter(|source| source.state == "in_use")?;
+    if in_use.kind != "process_env" || in_use.held_by_setup {
+        return None;
+    }
+    let next = entries
+        .get(1)
+        .filter(|source| source.state == "available" && !source.same_as_in_use)?;
+    let note = match next.kind.as_str() {
+        "process_env" if next.held_by_setup => {
+            "overrides the key you entered\\. Remove it from your shell and restart \
+             Vibe; sign in again if that key is not used\\."
+        }
+        "vibe_home_env_file" | "os_keyring" => {
+            "overrides the key saved by setup\\. Remove it from your shell and restart \
+             Vibe to use the saved key\\."
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "- **Note**: {env_var} is set in your shell and {note}"
+    ))
+}
+
+fn credential_source_lines(label: &str, entries: &[Source], env_file_path: &str) -> Vec<String> {
     // One in-use source needs no disambiguation: the credential is that
     // source, so the line itself says it and no marker follows.
     if entries.len() == 1 && entries[0].state == "in_use" {

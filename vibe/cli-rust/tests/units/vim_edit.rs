@@ -140,6 +140,25 @@ fn change_operators_delete_then_insert() {
 }
 
 #[test]
+fn substitute_deletes_character_or_line_and_enters_insert() {
+    let mut normal = app(Mode::Normal, "hello", 1);
+    assert_eq!(type_keys(&mut normal, "s").0, "hllo");
+    assert_eq!(normal.vim.mode, Mode::Insert);
+    assert_eq!(run("hello", 1, "sa").0, "hallo");
+    assert_eq!(run("abc", 2, "sZ").0, "abZ");
+    assert_eq!(run("", 0, "sa").0, "a");
+    assert_eq!(run("cafe\u{301}", 3, "sx").0, "cafx");
+    assert_eq!(run("hello", 1, "sXY⎋u").0, "hello");
+
+    let mut line = app(Mode::Normal, "one\ntwo\nthree", 5);
+    assert_eq!(type_keys(&mut line, "S").0, "one\n\nthree");
+    assert_eq!(line.vim.mode, Mode::Insert);
+    assert_eq!(run("one\ntwo\nthree", 5, "SX").0, "one\nX\nthree");
+    assert_eq!(run("", 0, "Sa").0, "a");
+    assert_eq!(run("hello big", 6, "SXY⎋u").0, "hello big");
+}
+
+#[test]
 fn delete_to_first_non_blank_on_a_blank_line_keeps_its_last_blank() {
     assert_eq!(run("   ", 0, "d^").0, " ");
     assert_eq!(run("   ", 0, "c^").0, " ");

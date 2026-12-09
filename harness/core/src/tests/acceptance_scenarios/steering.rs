@@ -175,7 +175,7 @@ fn steering_while_tools_are_running_waits_for_the_complete_tool_batch() {
         first_result.clone(),
         running(turn_id)
             .keep(&second_tool)
-            .observe_completed_tool_result(&first_tool, &first_result),
+            .observe_completed_tool_result(&first_tool, &first_result, 0),
     );
     let second_result = text_tool_success(&second_tool, "b contents");
     let follow_up_completion = runtime
@@ -183,7 +183,7 @@ fn steering_while_tools_are_running_waits_for_the_complete_tool_batch() {
             second_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_completed_tool_result(&second_tool, &second_result)
+                .observe_completed_tool_result(&second_tool, &second_result, 0)
                 .observe(turn_steered(turn_id, "change direction after both results")),
         )
         .only_action();

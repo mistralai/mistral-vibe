@@ -1,4 +1,4 @@
-"""Fake tmuxes on PATH with the default `extended-keys off` and a client without `extkeys`, with `mouse on` or `mouse off`."""
+"""Fake tmuxes on PATH: the default `extended-keys off` and a client without `extkeys`, with `mouse on` or `mouse off`; and tmux 3.5a set up for Shift+Enter but without `hyperlinks`."""
 
 from __future__ import annotations
 
@@ -36,4 +36,18 @@ _mouse_off_tmux.chmod(0o755)
 TMUX_MOUSE_OFF_DEFAULTS_ENV = {
     **TMUX_DEFAULTS_ENV,
     "PATH": f"{_mouse_off_bin}{os.pathsep}{os.environ['PATH']}",
+}
+
+_links_bin = tempfile.mkdtemp(prefix="e2e_fake_tmux_links_")
+atexit.register(shutil.rmtree, _links_bin, True)
+_links_tmux = Path(_links_bin, "tmux")
+# tmux 3.5a with Shift+Enter set up but a client without `hyperlinks`.
+_links_tmux.write_text(
+    '#!/bin/sh\n[ "$1" = display-message ] && printf "1\\t\\ton\\ttitle,extkeys\\t3.5a\\n"\n'
+)
+_links_tmux.chmod(0o755)
+
+TMUX_NO_HYPERLINKS_ENV = {
+    **TMUX_DEFAULTS_ENV,
+    "PATH": f"{_links_bin}{os.pathsep}{os.environ['PATH']}",
 }

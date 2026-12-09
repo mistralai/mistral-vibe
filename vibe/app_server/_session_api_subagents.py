@@ -1,9 +1,10 @@
-"""Wait for and stop a root Session's subagents through the Session API.
+"""Wait for, stop and read a root Session's subagents through the Session API.
 
 ``SessionApiSubagents`` serves ``session/subagents/wait`` and
 ``session/subagents/interrupt``, and the status column of
-``session/subagents/read``, for a Session on the Session API path, from Session
-API procedures only: ``app_server/subagents/list`` names the subagents,
+``session/subagents/read``, for a Session on the Session API path, and that
+read's list, statuses, usage and spawns for a target Session, from Session API
+procedures only: ``app_server/subagents/list`` names the subagents,
 ``app_server/session/read`` gives each one's active Turn with the bookmark of
 that read, ``app_server/session/events/read`` follows a subagent until its Turn
 ends, and ``app_server/session/turn/interrupt`` stops it. None of them needs the
@@ -17,7 +18,7 @@ listed: a subagent reserved but not started yet is not waited for.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass
 import logging
@@ -37,6 +38,8 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     PageRequest,
     SessionModel,
     SessionTerminatedEvent,
+    ToolCallHistoryEntry,
+    ToolResultHistoryEntry,
     TransportStreamEnded,
     TurnTerminatedEvent,
 )
@@ -52,6 +55,7 @@ from mistralai_vibe_local_harness.session_api.app_server.session.procedures impo
 )
 from mistralai_vibe_local_harness.vibe import HarnessStaleTurnError
 from vibe.app_server._session_api_commands import RefusalTranslation
+from vibe.app_server._session_api_projection import SPAWN_TOOL
 from vibe.app_server.protocol import (
     SessionSubagentsInterruptResponse,
     SessionSubagentsWaitResponse,
@@ -59,6 +63,7 @@ from vibe.app_server.protocol import (
     SubagentInterruptResult,
     SubagentRef,
     SubagentRunStatus,
+    SubagentUsage,
 )
 
 logger = logging.getLogger(__name__)
@@ -67,6 +72,7 @@ STREAM_RETRY_SECONDS = 0.1
 """How long a wait pauses before it lists again a subagent it cannot follow."""
 
 _LATEST_TURN = PageRequest(limit=1, direction="backward")
+_ALL_HISTORY = PageRequest(limit=1_000_000, direction="forward")
 
 RELIST_SECONDS = 5.0
 """How long a wait follows the Turns it found before it lists the subagents again.
@@ -119,8 +125,27 @@ class _RunningSubagent:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class SubagentReading:
+    """One listed subagent as the Session API reads it, for ``session/subagents/read``.
+
+    ``status`` is unknown and ``usage`` None when its read failed or ran out of
+    time. ``spawn_entry_id`` and ``spawn_call_id`` name the root's
+    ``agents.spawn`` call that started it, None when the root's history does
+    not hold it or was not read in time.
+    """
+
+    session_id: str
+    name: str
+    agent_type: str | None
+    status: SubagentRunStatus
+    usage: SubagentUsage | None
+    spawn_entry_id: str | None
+    spawn_call_id: str | None
+
+
 class SessionApiSubagents:
-    """The waits and stops of one root Session's subagents."""
+    """The waits, stops and reads of one root Session's subagents."""
 
     def __init__(
         self,
@@ -214,6 +239,79 @@ class SessionApiSubagents:
             if status is not None:
                 statuses[item.session.id] = status
         return statuses
+
+    async def readings(self, deadline: float) -> list[SubagentReading]:
+        """Each listed subagent in spawn order, with its status, usage and spawn.
+
+        The listing must finish by ``deadline``, an event-loop time, or this
+        raises ``TimeoutError``. Each subagent's read, and the root's read for
+        the spawns, are given up at ``deadline``: the subagent is still listed.
+        A subagent's spawn is the root's latest successful ``agents.spawn`` call
+        with its name started before it: a spawn result names no Session.
+        """
+        async with asyncio.timeout_at(deadline):
+            listed = await self._list()
+        listed.sort(key=lambda item: (item.session.created_at, item.session.id))
+        spawns = asyncio.ensure_future(
+            _by(deadline, self._spawns(), f"the spawns of Session {self._root_id}")
+        )
+        reads = await asyncio.gather(
+            *(
+                _by(
+                    deadline,
+                    self._read(item.session.id, turns=_LATEST_TURN),
+                    f"subagent Session {item.session.id}",
+                )
+                for item in listed
+            )
+        )
+        calls = await spawns
+        readings: list[SubagentReading] = []
+        for item, read in zip(listed, reads, strict=True):
+            spawn = next(
+                (
+                    call
+                    for call in reversed(calls or [])
+                    if _spawned_name(call) == item.name
+                    and call.created_at <= item.session.created_at
+                ),
+                None,
+            )
+            readings.append(
+                SubagentReading(
+                    session_id=item.session.id,
+                    name=item.name,
+                    agent_type=item.config_name,
+                    status=_reading_status(
+                        item, read, spawned=None if calls is None else spawn is not None
+                    ),
+                    usage=_usage(read),
+                    spawn_entry_id=spawn.id if spawn is not None else None,
+                    spawn_call_id=spawn.tool_call_id if spawn is not None else None,
+                )
+            )
+        return readings
+
+    async def _spawns(self) -> list[ToolCallHistoryEntry]:
+        """The root's ``agents.spawn`` calls that did not fail, in history order."""
+        read = await self._transport.request(
+            "app_server/session/read",
+            SessionReadParams(session_id=self._root_id, history=_ALL_HISTORY),
+            SessionReadResponse,
+        )
+        entries = read.state.history.items if read.state.history is not None else []
+        failed = {
+            entry.tool_call_id
+            for entry in entries
+            if isinstance(entry, ToolResultHistoryEntry) and entry.error is not None
+        }
+        return [
+            entry
+            for entry in entries
+            if isinstance(entry, ToolCallHistoryEntry)
+            and entry.name == SPAWN_TOOL
+            and entry.tool_call_id not in failed
+        ]
 
     async def _interrupt(
         self, subagent: _RunningSubagent | _UnreadSubagent, reason: str
@@ -490,6 +588,55 @@ def _status(read: SessionReadResponse) -> SubagentRunStatus | None:
             return None
 
 
+def _reading_status(
+    item: SubagentSession, read: SessionReadResponse | None, *, spawned: bool | None
+) -> SubagentRunStatus:
+    """``spawned`` says whether a spawn call that did not fail started it, None
+    when the root's history was not read.
+    """
+    if item.session.status == "terminated":
+        return SubagentRunStatus.CLOSED
+    if read is None:
+        return SubagentRunStatus.UNKNOWN
+    status = _status(read)
+    if status is not None:
+        return status
+    # No Turn yet: its first Turn is about to start, unless its spawn failed
+    # once the Session existed (its first message refused), as a local
+    # subagent whose creation failed.
+    return SubagentRunStatus.FAILED if spawned is False else SubagentRunStatus.RUNNING
+
+
+def _usage(read: SessionReadResponse | None) -> SubagentUsage | None:
+    usage = read.state.usage if read is not None else None
+    if usage is None:
+        return None
+    return SubagentUsage(
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
+        cached_input_tokens=usage.cached_input_tokens,
+        total_tokens=usage.input_tokens + usage.output_tokens,
+    )
+
+
+def _spawned_name(call: ToolCallHistoryEntry) -> str | None:
+    arguments = call.arguments
+    name = arguments.get("name") if isinstance(arguments, dict) else None
+    return name if isinstance(name, str) else None
+
+
+async def _by[T](deadline: float, read: Awaitable[T], what: str) -> T | None:
+    """``read``'s result, or None when it fails or does not finish by ``deadline``."""
+    try:
+        async with asyncio.timeout_at(deadline):
+            return await read
+    except TimeoutError:
+        logger.warning("Gave up reading %s: out of time", what)
+    except Exception:
+        logger.warning("Could not read %s", what, exc_info=True)
+    return None
+
+
 def _result(
     subagent: _RunningSubagent | _UnreadSubagent,
     outcome: SubagentInterruptOutcome,
@@ -510,5 +657,6 @@ __all__ = [
     "RELIST_SECONDS",
     "STREAM_RETRY_SECONDS",
     "SessionApiSubagents",
+    "SubagentReading",
     "SubagentsTransport",
 ]

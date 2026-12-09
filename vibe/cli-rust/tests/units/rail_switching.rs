@@ -296,10 +296,10 @@ fn ctrl_x_reaches_the_rail_from_a_picker_in_the_box() {
 
     app.approval.open = true;
     crate::support::redraw(&mut app);
-    assert!(
-        !rail::enter_from_box(&mut app, &stub(), &ctrl('x')),
-        "an approval waits"
-    );
+    assert_eq!(app.focus(), Focus::Approval);
+    assert!(rail::enter_from_box(&mut app, &stub(), &ctrl('x')));
+    assert!(app.approval.open, "the approval waits under the rail");
+    assert_eq!(app.focus(), Focus::Rail);
 }
 
 #[test]

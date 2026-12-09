@@ -62,10 +62,10 @@ pub fn hover(app: &mut App) {
         return;
     }
     let on_transcript = crate::mouse::target_at(app, at) == Some(MouseTarget::Transcript);
-    let link =
-        app.view.link_hitmap.iter().find(|link| {
-            on_transcript && link.kind() != LinkKind::InlineImage && link.contains(at)
-        });
+    let link = app.view.link_hitmap.iter().find(|link| {
+        let file = matches!(link.kind(), LinkKind::External | LinkKind::Attachment);
+        on_transcript && file && link.contains(at)
+    });
     let Some(link) = link else {
         return clear(app, Close::PointerLeft);
     };
@@ -131,12 +131,19 @@ pub fn press(app: &mut App, at: (u16, u16)) {
     }
 }
 
+/// Whether the preview is on screen, so a key press closes it and Esc does nothing else.
+pub fn open(app: &App) -> bool {
+    !app.code_preview.area.is_empty()
+}
+
 /// A key press closes the preview until the pointer enters another link; true when it was open.
 pub fn dismiss(app: &mut App) -> bool {
+    let open = open(app);
     let preview = &mut app.code_preview;
     preview.show_at = None;
     preview.shown = false;
-    !std::mem::take(&mut preview.area).is_empty()
+    preview.area = Rect::default();
+    open
 }
 
 /// Scroll by a wheel step; at an edge nothing moves, so the selection stays.

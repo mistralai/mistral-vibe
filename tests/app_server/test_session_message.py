@@ -6,6 +6,8 @@ from vibe.app_server._session_message import (
     project_session_message_preview,
     session_message_display,
     session_message_header,
+    session_title_text,
+    strip_session_context_blocks,
 )
 from vibe.app_server.models import (
     PublicEntryGenerationStatus,
@@ -160,3 +162,58 @@ def test_a_question_waiting_for_an_answer_says_so_to_the_model_and_clients() -> 
     ]
     assert isinstance(projected, PublicMessageEntry)
     assert projected.content == [TextContentBlock(text="Which branch?")]
+
+
+def test_a_starting_title_block_is_hidden_from_history_and_preview() -> None:
+    title_block = session_title_text('Fix "flaky" CI')
+    skill = "<skill name='review'>Review it</skill>"
+
+    projected = project_session_message(
+        _user_message(
+            "Fix the test",
+            handed_task_text("parent-1", asks_with_request_answer=True),
+            title_block,
+            skill,
+        )
+    )
+    detached = project_session_message(_user_message("Fix the test", title_block))
+    typed = _user_message(title_block)
+
+    assert title_block.startswith('<session_title title="Fix &quot;flaky&quot; CI">\n')
+    assert title_block.endswith("\n</session_title>")
+    assert isinstance(projected, PublicMessageEntry)
+    assert projected.content == [
+        TextContentBlock(text="Fix the test"),
+        TextContentBlock(text=skill),
+    ]
+    assert isinstance(detached, PublicMessageEntry)
+    assert detached.content == [TextContentBlock(text="Fix the test")]
+    assert project_session_message(typed) == typed
+
+    preview = f"Fix the test {title_block}".replace("\n", " ")
+    assert project_session_message_preview(preview) == "Fix the test"
+    assert project_session_message_preview(preview[:200] + "…") == "Fix the test"
+    assert project_session_message_preview(title_block.replace("\n", " ")) == ""
+    long_prompt = "x" * 190
+    assert project_session_message_preview(f"{long_prompt} <session_ti…") == long_prompt
+    assert project_session_message_preview(f"{long_prompt} <started_by…") == long_prompt
+    assert project_session_message_preview("a <…") == "a <…"
+    assert (
+        project_session_message_preview(
+            f"{session_message_header(_SENDER)} Fix the test {title_block}".replace(
+                "\n", " "
+            )
+        )
+        == "Fix the test"
+    )
+
+
+def test_strip_session_context_blocks_drops_hidden_blocks_only() -> None:
+    title_block = TextContentBlock(text=session_title_text("Fix @README.md /review"))
+    handed_block = TextContentBlock(
+        text=handed_task_text("parent-1", asks_with_request_answer=False)
+    )
+    prompt = TextContentBlock(text="Fix the test")
+
+    assert strip_session_context_blocks([prompt, handed_block, title_block]) == [prompt]
+    assert strip_session_context_blocks([title_block]) == [title_block]

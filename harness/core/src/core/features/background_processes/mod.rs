@@ -25,13 +25,14 @@ pub(crate) fn prompt_section(
 Use background processes through the programmatic `tools.process` namespace when a command must keep running while you continue other work:
 - `tools.process.start` accepts the same command syntax as `tools.file_system.{tool_name}`.
 - `tools.process.start` starts a command and returns a stable process ID immediately.
-- `tools.process.output` reads incremental output from a raw byte cursor and can wait for new output or termination, or reads the current newest page with `from: "end"`. Continue forward reads at `nextCursor`; `hasMore` reports unread retained output and `truncatedBefore` reports discarded history.
+- `tools.process.output` reads incremental output from a raw byte cursor: pass `cursor` set to the previous result's `nextCursor`, and set `waitMs` (at most {max_wait_ms}) to wait for new output or termination. `from: "end"` reads the current newest page without waiting. `hasMore` reports unread retained output and `truncatedBefore` reports discarded history.
 - `tools.process.write` sends text, control keys, or raw bytes to an interactive process.
 - `tools.process.list` reports this session's processes.
 - `tools.process.stop` terminates a process and its children.
 
 Use ordinary `tools.file_system.{tool_name}` for commands whose complete result is needed immediately. Keep each returned process ID and output cursor. The Runtime injects a metadata-only notification when a process reaches a terminal state; call `tools.process.output` to inspect remaining output before drawing conclusions and stop processes that are no longer needed."#,
         tool_name = profile.tool_name,
+        max_wait_ms = tools::MAX_OUTPUT_WAIT_MS,
     );
     match (wait_offered, ends_wake) {
         (true, false) => section.push_str(

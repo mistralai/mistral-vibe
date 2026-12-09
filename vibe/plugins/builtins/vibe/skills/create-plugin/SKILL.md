@@ -265,7 +265,7 @@ agentType = "subagent"
 displayName = "Researcher"
 description = "Searches the knowledge base and summarizes findings."
 safety = "safe"
-activeModel = "mistral-medium-3.5"
+activeModel = "mistral-large-4-0"
 instructions = "You are a research assistant."
 
 enabledTools = ["read_file", "grep"]

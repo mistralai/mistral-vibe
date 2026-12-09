@@ -12,6 +12,11 @@ nothing keeps it running.
 Titles are per process too: one title lock per session, and the open session
 that generates its titles, so a rename from any channel stops that session's
 titler and writes under the same lock.
+
+On the shared app server, only the channel holding a session writes to it
+(``enforce_ownership``, ``_session_ownership``): another channel, or another
+process asking through ``answer_held``, is refused, and so is a second open of
+a session a channel holds, before it reaches the store.
 """
 
 from __future__ import annotations
@@ -24,9 +29,17 @@ from dataclasses import dataclass, field
 import logging
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
+from vibe.app_server._session_ownership import (
+    HolderLabel,
+    SessionHolder,
+    held_by_another_connection,
+    is_write,
+    no_holder,
+)
 from vibe.app_server._stored_session_changes import StoredSessionChanges
 
 if TYPE_CHECKING:
+    from vibe.app_server._dispatch import RequestFailure
     from vibe.app_server._session_backend_port import SessionBackend
     from vibe.app_server._unified_permissions import SavedGrant
 
@@ -144,6 +157,85 @@ class OpenSessions:  # noqa: PLR0904 - the process's one registry of open and pa
         # Whether a channel ever registered: only a multiplexed process's do.
         self.tracks_channels = False
         self.stored_changes = StoredSessionChanges()
+        # The sessions channels opened (started, resumed, forked, attached),
+        # for the shared server's exit report.
+        self.sessions_opened = 0
+        self._opened_listeners: list[Callable[[], None]] = []
+        self._hold_listeners: list[Callable[[str], None]] = []
+        self._ownership = False
+
+    def enforce_ownership(self) -> None:
+        """Only a session's holder channel writes to it from now on: the
+        shared app server's rule (``_session_ownership``).
+        """
+        self._ownership = True
+
+    @property
+    def enforces_ownership(self) -> bool:
+        return self._ownership
+
+    async def ownership_refusal(
+        self, session_id: str, *, asker: object | None = None
+    ) -> RequestFailure | None:
+        """Why ``asker`` may not write to the session, under
+        ``enforce_ownership``; None when it may: it holds the session, or the
+        process does not have it open.
+        """
+        if not self._ownership:
+            return None
+        while (holder := self._holder_other_than(session_id, asker)) is not None:
+            # The first label runs ``ps``, which can take a while: the holder
+            # may have let the session go meanwhile, so look again after it.
+            label = await holder.holder_label()
+            if holder is not self._holder_other_than(session_id, asker):
+                continue
+            if label is None:
+                return no_holder(session_id)
+            return held_by_another_connection(session_id, label)
+        if self._parked_key(session_id) is not None:
+            return no_holder(session_id)
+        return None
+
+    async def holder_label(
+        self, session_id: str, *, asker: object
+    ) -> HolderLabel | None:
+        """The client of the channel other than ``asker`` holding the session,
+        under ``enforce_ownership``; None when no other client holds it.
+        """
+        if not self._ownership:
+            return None
+        while (holder := self._holder_other_than(session_id, asker)) is not None:
+            label = await holder.holder_label()
+            if holder is self._holder_other_than(session_id, asker):
+                return label
+        return None
+
+    def note_hold_changed(self, session_id: str) -> None:
+        """A channel took or let go of the session."""
+        for listener in tuple(self._hold_listeners):
+            listener(session_id)
+
+    def on_hold_changed(self, listener: Callable[[str], None]) -> Callable[[], None]:
+        """Call ``listener`` with each session a channel takes or lets go of,
+        until the returned callable is called.
+        """
+        self._hold_listeners.append(listener)
+
+        def remove() -> None:
+            if listener in self._hold_listeners:
+                self._hold_listeners.remove(listener)
+
+        return remove
+
+    def _holder_other_than(
+        self, session_id: str, asker: object | None
+    ) -> SessionHolder | None:
+        for channel in tuple(self._channels):
+            if channel is asker or not isinstance(channel, SessionHolder):
+                continue
+            if channel.holds_session(session_id):
+                return channel
+        return None
 
     def register(self, host: OpenSessionHost) -> None:
         if host not in self._hosts:
@@ -152,6 +244,15 @@ class OpenSessions:  # noqa: PLR0904 - the process's one registry of open and pa
     def unregister(self, host: OpenSessionHost) -> None:
         if host in self._hosts:
             self._hosts.remove(host)
+
+    def note_opened(self) -> None:
+        """A channel opened a session."""
+        self.sessions_opened += 1
+        for listener in tuple(self._opened_listeners):
+            listener()
+
+    def on_opened(self, listener: Callable[[], None]) -> None:
+        self._opened_listeners.append(listener)
 
     def add_channel(self, channel: OwnedChannel) -> None:
         """A channel's server, so the owner's turns in flight are found on
@@ -183,8 +284,11 @@ class OpenSessions:  # noqa: PLR0904 - the process's one registry of open and pa
         """Answered by the channel that holds the session, a parked one too,
         once an attach, a stop or the process's own open under way has
         settled, except the open whose ``claimed`` asks; None when no channel
-        of the process holds it.
+        of the process holds it. Under ``enforce_ownership``, a write is
+        refused: none comes from its holder this way. It is refused once the
+        waits are over, as the session is held then, not as it was asked.
         """
+        refuses_writes = self._ownership and is_write(method, params)
         while True:
             while True:
                 settling_as = next(
@@ -205,6 +309,10 @@ class OpenSessions:  # noqa: PLR0904 - the process's one registry of open and pa
                     await asyncio.shield(closing)
                 else:
                     break
+            if refuses_writes:
+                refusal = await self.ownership_refusal(session_id)
+                if refusal is not None:
+                    raise refusal
             parked_as = self._parked_key(session_id)
             holders: list[object] = [
                 None if parked_as is None else self._parked.get(parked_as),
@@ -398,12 +506,26 @@ class OpenSessions:  # noqa: PLR0904 - the process's one registry of open and pa
             claim.set_result(None)
 
     @contextlib.asynccontextmanager
-    async def opening(self, session_id: str) -> AsyncIterator[None]:
+    async def opening(
+        self, session_id: str, *, asker: object | None = None
+    ) -> AsyncIterator[None]:
         """A client opens the session from the store once whatever settles it
         is done: the process's own resume of it waits, then finds it held.
+        Under ``enforce_ownership``, a session a channel holds, or one the
+        process runs with no holder, is refused before the store is read, and
+        one its holder is closing is opened once the holder let it go.
         """
-        while session_id in self._settling:
-            await self.wait_stopped(session_id)
+        while True:
+            closing = self._closing.get(session_id) if self._ownership else None
+            if session_id in self._settling:
+                await self.wait_stopped(session_id)
+            elif closing is not None:
+                await asyncio.shield(closing)
+            else:
+                break
+        refusal = await self.ownership_refusal(session_id, asker=asker)
+        if refusal is not None:
+            raise refusal
         mine = asyncio.get_running_loop().create_future()
         self._settling[session_id] = mine
         try:
@@ -440,6 +562,11 @@ class OpenSessions:  # noqa: PLR0904 - the process's one registry of open and pa
 
     def settling(self, session_id: str) -> bool:
         return session_id in self._settling
+
+    async def wait_settled(self, session_id: str) -> None:
+        """Until no open, attach or stop of the session is under way."""
+        while session_id in self._settling:
+            await self.wait_stopped(session_id)
 
     async def wait_stopped(self, session_id: str) -> None:
         """Until a parked session being stopped or attached is settled."""

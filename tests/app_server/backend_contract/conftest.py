@@ -32,6 +32,7 @@ from vibe.app_server.protocol import (
     AppServerResponseError,
     ClientCapabilities,
     ClientInfo,
+    ConnectionEnvironment,
     ProtocolError,
     SessionOptions,
     SessionReadParams,
@@ -98,6 +99,7 @@ async def connect_backend_contract_host(
     process_services: ProcessServices,
     process: HarnessProcess | None = None,
     client_info: ClientInfo | None = None,
+    environment: ConnectionEnvironment | None = None,
 ) -> BackendContractConnection:
     client_transport, server_transport = memory_transport_pair()
     harness = await create_harness_server(
@@ -115,6 +117,7 @@ async def connect_backend_contract_host(
         capabilities=capabilities,
         session_options=session_options,
         client_factory=harness.connect_client,
+        environment=environment,
     )
     return BackendContractConnection(client=client, host=host)
 
@@ -125,6 +128,7 @@ async def connect_backend_contract_client(
     capabilities: ClientCapabilities,
     process_services: ProcessServices,
     client_info: ClientInfo | None = None,
+    environment: ConnectionEnvironment | None = None,
 ) -> AppServerClient:
     client_transport, server_transport = memory_transport_pair()
     harness = await create_harness_server(
@@ -138,6 +142,7 @@ async def connect_backend_contract_client(
         await client.initialize(
             client_info or ClientInfo(name="backend-contract-test", version="0"),
             capabilities,
+            environment=environment,
         )
         await client.notify("initialized")
     except BaseException:
@@ -384,12 +389,16 @@ def backend_contract_mistral_response() -> Callable[..., httpx.Response]:
 @pytest.fixture
 def backend_contract_gated_mistral_response() -> Callable[..., httpx.Response]:
     def build(
-        content: str, *, started: asyncio.Event, release: asyncio.Event
+        content: str,
+        *,
+        started: asyncio.Event,
+        release: asyncio.Event,
+        tool_calls: list[dict[str, Any]] | None = None,
     ) -> httpx.Response:
         return httpx.Response(
             200,
             stream=_GatedSSEStream(
-                mistral_sse_payload(content, tool_calls=None), started, release
+                mistral_sse_payload(content, tool_calls=tool_calls), started, release
             ),
             headers={"Content-Type": "text/event-stream"},
         )

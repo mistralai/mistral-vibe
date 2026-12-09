@@ -80,8 +80,7 @@ pub fn result(app: &mut App, text: &str) {
 }
 
 fn scroll_to_bottom(app: &mut App) {
-    app.view.scroll = 0;
-    app.view.scroll_target = 0;
+    app.view.to_bottom();
     app.view.last_total = 0;
     app.view.scroll_to_entry = None;
     crate::selection::cancel_drag(app);
@@ -91,6 +90,7 @@ fn scroll_to_bottom(app: &mut App) {
 /// Load `state`'s history, keeping this client's own rows around it.
 pub fn load_history(app: &mut App, state: &PublicSessionState) {
     scroll_to_bottom(app);
+    crate::transcript_search::reset(app);
     app.view.transcript.load_snapshot(state);
     app.view
         .transcript_cache

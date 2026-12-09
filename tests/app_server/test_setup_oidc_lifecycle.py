@@ -18,7 +18,7 @@ from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._session_backend_port import SessionBackendHost
 from vibe.app_server._session_hosts import NO_SESSION_HOSTS
 from vibe.app_server.client import AppServerClient
-from vibe.app_server.protocol import ClientInfo
+from vibe.app_server.protocol import ClientInfo, Notification
 from vibe.app_server.server import AppServer
 from vibe.app_server.transport import memory_transport_pair
 from vibe.core.config.harness_files import HarnessFilesManager
@@ -167,6 +167,30 @@ def callback_address(callback: OidcCallback) -> tuple[str, int]:
     return host, port
 
 
+async def complete_login(login: LoginFixture, client: AppServerClient) -> None:
+    """Run a browser sign-in on ``client`` to the end, the callback included."""
+    result = await start_login(client)
+    query = parse_qs(urlsplit(result["authorizationUrl"]).query)
+    login.issuer.nonce = query["nonce"][0]
+    host, port = callback_address(login.callbacks[-1])
+    reader, writer = await asyncio.open_connection(host, port)
+    try:
+        target = "/callback?" + urlencode({
+            "state": query["state"][0],
+            "code": "synthetic-code",
+        })
+        writer.write(f"GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
+        await writer.drain()
+        await asyncio.wait_for(reader.read(), 1)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+    attempt = login.services[-1]._attempt
+    assert attempt is not None and attempt.task is not None
+    task = attempt.task
+    await asyncio.wait_for(task, 2)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("close_on_disconnect", [False, True])
 @pytest.mark.parametrize("explicit_close", [False, True])
@@ -303,26 +327,7 @@ async def test_completed_login_credentials_survive_connection_teardown(
     await client.initialize(ClientInfo(name="lifecycle", version="1"))
     await client.notify("initialized")
     try:
-        result = await start_login(client)
-        query = parse_qs(urlsplit(result["authorizationUrl"]).query)
-        login.issuer.nonce = query["nonce"][0]
-        callback = login.callbacks[-1]
-        host, port = callback_address(callback)
-        reader, writer = await asyncio.open_connection(host, port)
-        try:
-            target = "/callback?" + urlencode({
-                "state": query["state"][0],
-                "code": "synthetic-code",
-            })
-            writer.write(f"GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
-            await writer.drain()
-            await asyncio.wait_for(reader.read(), 1)
-        finally:
-            writer.close()
-            await writer.wait_closed()
-        task = login.services[0]._attempt.task
-        assert task is not None
-        await asyncio.wait_for(task, 2)
+        await complete_login(login, client)
         assert login.stored
         stored = dict(login.stored)
         from vibe.setup.auth._auth_mechanism import (
@@ -339,3 +344,69 @@ async def test_completed_login_credentials_survive_connection_teardown(
     finally:
         await server.close()
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_a_browser_sign_in_on_one_connection_announces_it_to_every_connection(
+    login, process_services: ProcessServices
+):
+    """*Prepare*: Two connections of one process; the second follows the
+        config (``config/subscribe``).
+    *Do*: Complete a browser sign-in on the first.
+    *Assert*: The second receives ``config/changed``.
+    """
+    # Prepare
+    host = HostRequestHandler(
+        HarnessFilesManager(sources=()),
+        org_config=process_services.org_config,
+        worktrees=process_services.worktrees,
+        experiments=process_services.experiments,
+        model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
+    )
+    servers: list[AppServer] = []
+    clients: list[AppServerClient] = []
+    serving: list[asyncio.Task[None]] = []
+    for name in ("signing-in", "other"):
+        client_transport, server_transport = memory_transport_pair()
+        server = AppServer(
+            server_transport,
+            oidc_tenants=process_services.oidc_tenants,
+            platform_credential_lenders=process_services.platform_credential_lenders,
+            host_handler=host,
+            session_backend_host_factory=lambda _: cast(
+                SessionBackendHost, FakeBackendHost()
+            ),
+            session_hosts=NO_SESSION_HOSTS,
+            config_changes=process_services.config_changes,
+        )
+        servers.append(server)
+        serving.append(asyncio.create_task(server.serve()))
+        client = AppServerClient(client_transport)
+        await client.initialize(ClientInfo(name=name, version="1"))
+        await client.notify("initialized")
+        clients.append(client)
+    signing_in, other = clients
+    incoming = other.incoming()
+    try:
+        await other.request("config/subscribe", {})
+
+        # Do
+        await complete_login(login, signing_in)
+
+        # Assert
+        async def config_changed() -> Notification:
+            async for message in incoming:
+                if (
+                    isinstance(message, Notification)
+                    and message.method == "config/changed"
+                ):
+                    return message
+            raise AssertionError("Connection closed before config/changed")
+
+        await asyncio.wait_for(config_changed(), 5)
+    finally:
+        await incoming.aclose()
+        await asyncio.gather(*(server.close() for server in servers))
+        await asyncio.gather(*(client.close() for client in clients))
+        await asyncio.gather(*serving, return_exceptions=True)

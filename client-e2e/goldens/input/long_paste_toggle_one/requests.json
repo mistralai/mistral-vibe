@@ -1,0 +1,50 @@
+[
+ {
+  "method": "session/turn/enqueue",
+  "params": {
+   "entries": [
+    {
+     "annotations": {
+      "vibe.userDisplayContent": {
+       "content": [
+        {
+         "chars": 73,
+         "hash": "c7eb93f8c6c1c46f",
+         "pasted": 73,
+         "start": 8,
+         "type": "vibe.collapsed_paste"
+        },
+        {
+         "chars": 85,
+         "hash": "9e341b8101f7b759",
+         "pasted": 85,
+         "start": 87,
+         "type": "vibe.collapsed_paste"
+        }
+       ],
+       "host": "vibe",
+       "version": "1"
+      }
+     },
+     "content": [
+      {
+       "text": "compare row 0\nrow 1\nrow 2\nrow 3\nrow 4\nrow 5\nrow 6\nrow 7\nrow 8\nrow 9\nrow 10\nrow 11 with line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11",
+       "type": "text"
+      }
+     ],
+     "entryId": "<client-message-id>",
+     "role": "user"
+    }
+   ],
+   "idempotencyKey": "<client-message-id>",
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "feedback/shouldShow",
+  "params": {
+   "pendingUserMessages": 1,
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ }
+]

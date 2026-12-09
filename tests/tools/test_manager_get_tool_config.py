@@ -493,6 +493,13 @@ class TestToolManagerFiltering:
         assert "read_file" not in tools
         assert "write_file" not in tools
 
+    def test_blank_enabled_tools_entry_keeps_every_tool(self):
+        vibe_config = build_test_vibe_config(enabled_tools=[" "])
+        manager = ToolManager(lambda: vibe_config)
+
+        tools = manager.available_tools
+        assert {"bash", "grep", "read_file"} <= tools.keys()
+
     def test_disabled_tools_excludes_disabled(self):
         vibe_config = build_test_vibe_config(disabled_tools=["bash", "write_file"])
         manager = ToolManager(lambda: vibe_config)
@@ -727,7 +734,6 @@ def test_builtin_discovery_lists_every_tool_file() -> None:
         "task",
         "todo",
         "web_fetch",
-        "web_search",
         "write_file",
     }
     assert discovered == expected

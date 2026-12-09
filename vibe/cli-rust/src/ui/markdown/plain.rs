@@ -16,6 +16,16 @@ fn push(out: &mut Vec<String>, block: &Block, indent: usize) {
     let text = match block {
         Block::Heading(_, inline) | Block::Paragraph(inline) => chars(inline),
         Block::Quote(inline) => hang(&chars(inline), "> ", "> "),
+        Block::Quoted(depth, inner) => {
+            let mut rows = Vec::new();
+            push(&mut rows, inner, 0);
+            let bars = "> ".repeat(*depth);
+            let text = rows.join("\n");
+            text.lines()
+                .map(|line| format!("{bars}{line}").trim_end().to_owned())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
         Block::Rule => "---".to_owned(),
         Block::Code(_, lines) => lines
             .iter()
@@ -47,8 +57,29 @@ fn list(start: Option<u64>, items: &[Item], indent: usize) -> String {
             true => lead.trim_end().to_owned(),
             false => hang(&text, &lead, &" ".repeat(width)),
         });
+        let pad = " ".repeat(width);
         for child in &item.children {
-            push(&mut rows, child, width);
+            match child {
+                Block::Heading(_, inline) | Block::Paragraph(inline) => {
+                    let text = chars(inline);
+                    if !text.trim().is_empty() {
+                        rows.push(hang(&text, &pad, &pad));
+                    }
+                }
+                Block::Quote(inline) => {
+                    let text = chars(inline);
+                    if !text.trim().is_empty() {
+                        let bar = format!("{pad}> ");
+                        rows.push(hang(&text, &bar, &bar));
+                    }
+                }
+                Block::Quoted(..) => {
+                    let mut quoted = Vec::new();
+                    push(&mut quoted, child, 0);
+                    rows.extend(quoted.iter().map(|text| hang(text, &pad, &pad)));
+                }
+                _ => push(&mut rows, child, width),
+            }
         }
     }
     rows.join("\n")

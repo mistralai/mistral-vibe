@@ -25,22 +25,30 @@ from mistralai_vibe_local_harness.vibe._session import (
     HarnessSessionSubscription,
     _SessionBackendResult,
 )
+from tests.app_server._session_api_harness import api_adapter, forwarding, until
+from tests.app_server.test_unified_api_ordering import model_gate as model_gate
 from tests.conftest import build_test_vibe_config
 from vibe.app_server._process_services import ProcessServices
-from vibe.app_server._session_backend_port import SessionBackendError
+from vibe.app_server._session_backend_port import (
+    SessionBackendError,
+    SessionBackendEvent,
+)
 from vibe.app_server._unified_scheduled_loops import ScheduledPrompt
 from vibe.app_server.events import (
     ChildSessionUpdated,
+    ClientProjection,
     HistoryEntryAdded,
     HistoryEntryUpdated,
     ServerWarning,
     SessionSnapshot,
+    TurnCompleted,
     TurnRetrying,
 )
 from vibe.app_server.models import (
     CompletedEffectState,
     IdleSessionStatus,
     PublicCallbackEntry,
+    PublicCheckpointEntry,
     PublicChildModel,
     PublicEffectEntry,
     PublicEntryGenerationStatus,
@@ -58,6 +66,7 @@ from vibe.app_server.models import (
 from vibe.app_server.protocol import (
     CallbackResultError,
     MessageAnnotations,
+    Notification,
     PageRequest,
     ProtocolErrorCode,
     SessionCompactParams,
@@ -68,7 +77,9 @@ from vibe.app_server.protocol import (
     TurnContextInputEntry,
     TurnEnqueueParams,
     TurnEnqueueResponse,
+    TurnInterruptParams,
     TurnQueueEditAbandonParams,
+    TurnQueueEditStartParams,
     TurnQueueReadParams,
     TurnQueueReplaceParams,
     TurnQueueReplaceResponse,
@@ -704,7 +715,7 @@ async def test_classification_event_is_forwarded_to_telemetry_not_the_ui(
     adapter._telemetry = telemetry = _RecordingTelemetry()
 
     # Do
-    consumed = await adapter._consumed_classification_event({
+    consumed = adapter._consume_classification_event({
         "type": "tool_classification",
         "eventId": 7,
         "tool_name": "file_system.bash",
@@ -737,9 +748,7 @@ async def test_non_classification_event_is_not_consumed_as_telemetry(
     adapter = _inert_adapter(session, str(tmp_path), str(tmp_path))
     adapter._telemetry = telemetry = _RecordingTelemetry()
 
-    consumed = await adapter._consumed_classification_event({
-        "type": "session_state_updated"
-    })
+    consumed = adapter._consume_classification_event({"type": "session_state_updated"})
 
     assert consumed is False
     assert telemetry.sent == []
@@ -1319,8 +1328,12 @@ class _CompactingSession(_RecordingSession):
         super().__init__()
         self.also_buffered = also_buffered
         self.watermark = 0
+        self.visible_watermark = 0
+        self.history: list[JsonObject] = []
         self.completed: list[tuple[int, str]] = []
         self.events_started = asyncio.Event()
+        self.deliver_events = asyncio.Event()
+        self.deliver_events.set()
         self.events: asyncio.Queue[harness_session_protocol.JsonObject] = (
             asyncio.Queue()
         )
@@ -1335,18 +1348,22 @@ class _CompactingSession(_RecordingSession):
                         created_at=1,
                         updated_at=1,
                     ),
+                    history=harness_session_protocol.LatestPublicHistoryPage(
+                        entries=self.history
+                    ),
                     turn_queue=harness_session_protocol.TurnQueue(
                         items=[], paused=False, max_items=32
                     ),
                 ),
-                history_limit=1,
-                watermark=self.watermark,
+                history_limit=20,
+                watermark=self.visible_watermark,
             )
         )
 
     async def subscribe(self, params: object) -> HarnessSessionSubscription:
         async def events() -> AsyncIterator[harness_session_protocol.JsonObject]:
             self.events_started.set()
+            await self.deliver_events.wait()
             while True:
                 yield await self.events.get()
 
@@ -1374,6 +1391,7 @@ class _CompactingSession(_RecordingSession):
 
         def after_response() -> None:
             self.completed.append((watermark, "sent"))
+            self.visible_watermark = last_event_id
             for buffered_event in buffered:
                 self.events.put_nowait(buffered_event)
 
@@ -1390,6 +1408,453 @@ class _CompactingSession(_RecordingSession):
                 "abandoned",
             )),
         )
+
+
+class _GatedCompactingSession(_CompactingSession):
+    """Publishes the manual start live and holds the rest until the reply."""
+
+    def __init__(self, *, fail: bool = False) -> None:
+        super().__init__()
+        self.fail = fail
+        self.summarizing = asyncio.Event()
+        self.finish_summary = asyncio.Event()
+        self.released = asyncio.Event()
+
+    async def compact(self, params: object) -> _SessionBackendResult:
+        from mistralai_vibe_local_harness.vibe import HarnessContextCompactionError
+
+        # _projection._running_compaction_entry and _terminal_compaction_entry
+        # project the same Core compaction ID, including on summary failure.
+        terminal: JsonObject = {
+            **_compaction_checkpoint("manual-1", "manual", succeeded=not self.fail),
+            "sessionId": self.session_id,
+            "turnId": None,
+        }
+        running: JsonObject = {
+            **terminal,
+            "generationStatus": "in_progress",
+            "updatedAt": 1,
+            "message": "Compacting context",
+            "details": {"attempt": 1, "trigger": "manual"},
+        }
+        unrelated: JsonObject = {
+            **terminal,
+            "id": "checkpoint-model-change-1",
+            "kind": "model_change",
+            "message": "Model changed",
+            "details": {"model": "new-model"},
+        }
+        self.watermark = self.visible_watermark = 1
+        self.history = [running]
+        state = (await self.read(params)).snapshot.state
+        start: JsonObject = {
+            "type": "session_state_updated",
+            "sessionId": self.session_id,
+            "eventId": self.watermark,
+            "state": state.model_dump(mode="json", by_alias=True),
+        }
+        buffered: list[JsonObject] = []
+        self.events.put_nowait(start)
+        self.summarizing.set()
+        await self.finish_summary.wait()
+        self.watermark += 1
+        entries = [terminal, unrelated]
+        final = state.model_copy(
+            update={
+                "history": harness_session_protocol.LatestPublicHistoryPage(
+                    entries=entries
+                )
+            }
+        ).model_dump(mode="json", by_alias=True)
+        buffered.append({**start, "eventId": self.watermark, "state": final})
+
+        def publish(reason: str) -> None:
+            self.released.set()
+            self.completed.append((self.watermark, reason))
+            self.visible_watermark = self.watermark
+            self.history = entries
+            for event in buffered:
+                self.events.put_nowait(event)
+
+        if self.fail:
+            raise HarnessContextCompactionError(
+                "invalid_compaction_summary",
+                "Summary failed",
+                after_response=lambda: publish("sent"),
+                on_response_abandoned=lambda: publish("abandoned"),
+            )
+        return _SessionBackendResult(
+            response={
+                "summary": "summary",
+                "state": final,
+                "last_event_id": self.watermark,
+            },
+            buffered_events=tuple(buffered),
+            after_response=lambda: publish("sent"),
+            on_response_abandoned=lambda: publish("abandoned"),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", [False, True])
+async def test_disconnected_compact_request_releases_work_as_abandoned(
+    tmp_path: Path, fail: bool
+) -> None:
+    session = _GatedCompactingSession(fail=fail)
+    adapter = _stats_adapter(tmp_path, session)
+    request = asyncio.create_task(
+        adapter.compact(SessionCompactParams(session_id=session.session_id))
+    )
+    await session.summarizing.wait()
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    assert adapter.compacting
+    session.finish_summary.set()
+    await session.released.wait()
+    assert not adapter.compacting
+    assert session.completed == [(2, "abandoned")]
+
+
+def _reduce_wire_events(
+    client: ClientProjection, events: list[SessionBackendEvent]
+) -> None:
+    for event in events:
+        if event.event_id is None:
+            continue
+        assert event.method is not None and event.params is not None
+        assert event.event_id == client.last_event_id + 1, event.method
+        assert (
+            client.consume(
+                Notification(
+                    method=event.method,
+                    params=event.params.model_dump(mode="json", by_alias=True),
+                )
+            )
+            is not None
+        )
+
+
+@pytest.mark.asyncio
+async def test_direct_compaction_keeps_a_full_subscription_window(
+    tmp_path: Path, model_gate: asyncio.Event, process_services: ProcessServices
+) -> None:
+    async with api_adapter(
+        tmp_path, process_services=process_services, history_limit=2
+    ) as harness:
+        adapter = harness.adapter
+        assert adapter._api_path is None
+        async with forwarding(harness) as events:
+            turn = await adapter.start_turn(
+                TurnStartParams(
+                    session_id=adapter.session_id, message=[TextContentBlock(text="Hi")]
+                )
+            )
+            assert turn.after_response is not None
+            turn.after_response()
+            await until(lambda: any(isinstance(e.event, TurnCompleted) for e in events))
+            await adapter.flush_events()
+            before = await adapter.read(
+                SessionReadParams(session_id=adapter.session_id)
+            )
+            client = ClientProjection(before.state.model_copy(deep=True))
+            assert [
+                e.role for e in client.history if isinstance(e, PublicMessageEntry)
+            ] == ["user", "assistant"]
+            events.clear()
+
+            model_gate.clear()
+            compact = asyncio.create_task(
+                adapter.compact(SessionCompactParams(session_id=adapter.session_id))
+            )
+            try:
+                await until(
+                    lambda: any(isinstance(e.event, HistoryEntryAdded) for e in events)
+                )
+                # Emit a real queue envelope via _session._publish_turn_queue_updated,
+                # ahead of the terminal snapshot but behind the reply fence.
+                harness.runtime_session._publish_turn_queue_updated()
+            finally:
+                model_gate.set()
+                result = await compact
+            assert result.after_response is not None
+            result.after_response()
+            await adapter.flush_events()
+
+            # Clients retain old rows even when the subscription's tail slides.
+            _reduce_wire_events(client, events)
+            methods = [e.method for e in events]
+            assert methods.count("turn/queueUpdated") == 1
+            assert methods.index("turn/queueUpdated") < methods.index(
+                "history/entryUpdated"
+            )
+            assert client.state.session == result.response.state.session
+            assert client.history == result.response.state.history
+            assert client.last_event_id == result.response.state.event_id
+            assert len({e.id for e in client.history}) == len(client.history) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prepared", [False, True], ids=["summarizing", "prepared-result"]
+)
+async def test_direct_compaction_detach_does_not_replay_acknowledged_events(
+    tmp_path: Path,
+    model_gate: asyncio.Event,
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+    prepared: bool,
+) -> None:
+    async with api_adapter(tmp_path, process_services=process_services) as harness:
+        adapter = harness.adapter
+        assert adapter._api_path is None
+        sid = adapter.session_id
+        async with contextlib.AsyncExitStack() as streams:
+            events = await streams.enter_async_context(forwarding(harness))
+            model_gate.clear()
+            turn = await adapter.start_turn(
+                TurnStartParams(
+                    session_id=sid, message=[TextContentBlock(text="another turn")]
+                )
+            )
+            if turn.after_response:
+                turn.after_response()
+            queued = await adapter.enqueue_turn(
+                TurnEnqueueParams(
+                    session_id=sid,
+                    entries=[
+                        TurnUserInputEntry(
+                            content=[SessionTextContentBlock(text="later")]
+                        )
+                    ],
+                )
+            )
+            assert queued.after_response is not None
+            queued.after_response()
+            interrupted = await adapter.interrupt_turn(
+                TurnInterruptParams(
+                    session_id=sid, expected_turn_id=turn.response.turn.id
+                )
+            )
+            if interrupted.after_response:
+                interrupted.after_response()
+            await until(lambda: any(isinstance(e.event, TurnCompleted) for e in events))
+            await adapter.start_queued_turn_edit(
+                TurnQueueEditStartParams(
+                    session_id=sid,
+                    queue_item_id=queued.response.queue_item_id,
+                    edit_id=UUID("11111111-1111-4111-8111-111111111111"),
+                )
+            )
+            await adapter.flush_events()
+            events.clear()
+
+            # _session._compact returns a tuple of the events still held at that
+            # moment. A detach can drain it before the adapter receives the tuple.
+            ready, return_result = asyncio.Event(), asyncio.Event()
+            if prepared:
+                compact_runtime = harness.runtime_session.compact
+
+                async def pause_at_result(params: object) -> object:
+                    result = await compact_runtime(params)
+                    assert (
+                        isinstance(result, _SessionBackendResult)
+                        and result.buffered_events
+                    )
+                    ready.set()
+                    await return_result.wait()
+                    return result
+
+                monkeypatch.setattr(harness.runtime_session, "compact", pause_at_result)
+            compact = asyncio.create_task(
+                adapter.compact(SessionCompactParams(session_id=sid))
+            )
+            try:
+                await until(
+                    lambda: any(isinstance(e.event, HistoryEntryAdded) for e in events)
+                )
+                if prepared:
+                    model_gate.set()
+                    await asyncio.wait_for(ready.wait(), 2)
+                await streams.aclose()
+                await adapter.abandon_active_queued_turn_edit()
+                await adapter.abandon_compaction_reply()
+                resumed = await adapter.subscribe(SessionReadParams(session_id=sid))
+                client = ClientProjection(resumed.snapshot.state.model_copy(deep=True))
+                queue = client.state.turn_queue
+                assert queue.editing is None and queue.paused
+                assert [item.id for item in queue.items] == [
+                    queued.response.queue_item_id
+                ]
+                (checkpoint,) = [
+                    e
+                    for e in client.history
+                    if isinstance(e, PublicCheckpointEntry) and e.kind == "compaction"
+                ]
+                assert checkpoint.generation_status == (
+                    "completed" if prepared else "in_progress"
+                )
+                events = await streams.enter_async_context(
+                    forwarding(
+                        replace(harness, subscription=resumed, events=resumed.events)
+                    )
+                )
+            finally:
+                model_gate.set()
+                return_result.set()
+                result = await compact
+                assert result.on_response_abandoned is not None
+                result.on_response_abandoned()
+            await adapter.flush_events()
+
+            # The queue transition was covered at attach. A terminal is live
+            # only if the summary was still running; a prepared one is covered too.
+            _reduce_wire_events(client, events)
+            methods = [e.method for e in events]
+            assert "turn/queueUpdated" not in methods
+            assert methods.count("history/entryUpdated") == (0 if prepared else 1)
+            final = await adapter.read(SessionReadParams(session_id=sid))
+            assert client.history == final.state.history
+            assert client.state.turn_queue == final.state.turn_queue == queue
+            assert client.last_event_id == final.last_event_id
+            assert not adapter._pretranslated_events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize("lose_reply", [False, True])
+async def test_direct_compaction_publishes_one_start_and_one_terminal(
+    tmp_path: Path, fail: bool, lose_reply: bool
+) -> None:
+    session = _GatedCompactingSession(fail=fail)
+    adapter = _stats_adapter(tmp_path, session)
+    read = SessionReadParams(session_id=session.session_id)
+    subscription = await adapter.subscribe(read)
+    history: list[HistoryEntryAdded | HistoryEntryUpdated] = []
+
+    async def consume() -> None:
+        async for envelope in subscription.events:
+            if isinstance(envelope.event, HistoryEntryAdded | HistoryEntryUpdated):
+                history.append(envelope.event)
+
+    consumer = asyncio.create_task(consume())
+    await session.events_started.wait()
+    compact = asyncio.create_task(
+        adapter.compact(SessionCompactParams(session_id=session.session_id))
+    )
+    try:
+        await session.summarizing.wait()
+        started = await adapter.read(read)
+        (added,) = history
+        assert isinstance(added, HistoryEntryAdded)
+        assert added.entry.generation_status is PublicEntryGenerationStatus.IN_PROGRESS
+        assert started.state.history == [added.entry]
+        assert not compact.done()
+
+        session.finish_summary.set()
+        if fail:
+            with pytest.raises(SessionBackendError) as raised:
+                await compact
+            result = raised.value
+            assert result.code is ProtocolErrorCode.COMPACTION_FAILED
+        else:
+            result = await compact
+            assert result.response.summary == "summary"
+
+        before_reply = await adapter.read(read)
+        assert before_reply == started
+        assert history == [added]
+        if lose_reply:
+            # Reattach while the terminal IDs are reserved, but the checkpoint
+            # is still publicly running. Its cursor must not swallow the patch.
+            consumer.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await consumer
+            subscription = await adapter.subscribe(read)
+            assert subscription.snapshot == started
+            session.events_started.clear()
+            consumer = asyncio.create_task(consume())
+            await session.events_started.wait()
+        release = result.on_response_abandoned if lose_reply else result.after_response
+        assert release is not None
+        release()
+        await adapter.flush_events()
+
+        _, update, other = history
+        assert isinstance(update, HistoryEntryUpdated)
+        assert update.previous == added.entry
+        assert update.entry.id == added.entry.id
+        assert update.entry.generation_status is PublicEntryGenerationStatus.COMPLETED
+        assert isinstance(other, HistoryEntryAdded)
+        assert other.entry.id == "checkpoint-model-change-1"
+        assert (await adapter.read(read)).state.history == [update.entry, other.entry]
+        if not isinstance(result, SessionBackendError):
+            assert result.response.state.history == [update.entry, other.entry]
+    finally:
+        session.finish_summary.set()
+        consumer.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await consumer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", [False, True])
+async def test_direct_immediate_summary_cannot_overtake_the_start(
+    tmp_path: Path, fail: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = _GatedCompactingSession(fail=fail)
+    adapter = _stats_adapter(tmp_path, session)
+    session.deliver_events.clear()
+    session.finish_summary.set()
+    subscription = await adapter.subscribe(
+        SessionReadParams(session_id=session.session_id)
+    )
+    history = []
+
+    async def consume() -> None:
+        async for envelope in subscription.events:
+            if isinstance(envelope.event, HistoryEntryAdded | HistoryEntryUpdated):
+                history.append(envelope.event)
+
+    consumer = asyncio.create_task(consume())
+    await session.events_started.wait()
+    # Pause the raw reader at the running watermark, after the model returned.
+    read_started = asyncio.Event()
+    read = session.read
+
+    async def read_snapshot(
+        params: object,
+    ) -> harness_session_protocol.SessionReadResult:
+        read_started.set()
+        return await read(params)
+
+    monkeypatch.setattr(session, "read", read_snapshot)
+    compact = asyncio.create_task(
+        adapter.compact(SessionCompactParams(session_id=session.session_id))
+    )
+    try:
+        await read_started.wait()
+        assert not compact.done()
+        session.deliver_events.set()
+        if fail:
+            with pytest.raises(SessionBackendError) as raised:
+                await compact
+            result = raised.value
+        else:
+            result = await compact
+        (start,) = history
+        assert isinstance(start, HistoryEntryAdded)
+        assert start.entry.generation_status is PublicEntryGenerationStatus.IN_PROGRESS
+        assert result.after_response is not None
+        result.after_response()
+        await adapter.flush_events()
+        assert isinstance(history[1], HistoryEntryUpdated)
+        assert history[1].previous == start.entry
+    finally:
+        session.deliver_events.set()
+        consumer.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await consumer
 
 
 @pytest.mark.asyncio
@@ -4165,6 +4630,128 @@ async def test_a_seeded_child_announces_only_what_its_first_event_adds(
         if event.method.startswith("history/") and event.session_id == child_id
     ]
     assert history_events == [("history/entryAdded", "message-3")]
+
+
+@pytest.mark.asyncio
+async def test_a_subagent_pr_is_attached_to_the_root_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from mistralai_vibe_local_harness.session_protocol import (
+        IdleSessionStatus as HarnessIdleSessionStatus,
+        LatestPublicHistoryPage,
+        PublicSession as HarnessPublicSession,
+        PublicSessionState as HarnessPublicSessionState,
+        TurnQueue as HarnessTurnQueue,
+    )
+    from tests.stubs.app_server import FakeSessionBackendServices
+    from vibe.app_server import _pull_request_cache as cache_module
+    from vibe.app_server.protocol import ArtifactCreatedParams
+    from vibe.core.git.forge_sync import ForgeSyncError
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise ForgeSyncError("no provider read in tests")
+
+    monkeypatch.setattr(cache_module, "find_cli_binary", lambda name: name)
+    monkeypatch.setattr(cache_module, "read_github_checks", fail)
+    monkeypatch.setattr(cache_module, "read_github_pull_requests", fail)
+    child_id = "session-child"
+
+    def pr_creation(effect_id: str, number: int) -> JsonObject:
+        url = f"https://github.com/mistralai/vibe/pull/{number}\n"
+        return {
+            "type": "effect",
+            "id": effect_id,
+            "sessionId": child_id,
+            "createdAt": number,
+            "updatedAt": number,
+            "generationStatus": "completed",
+            "relatedEntryId": None,
+            "title": "file_system.bash",
+            "detail": {
+                "kind": "tool",
+                "toolName": "file_system.bash",
+                "input": {"command": "gh pr create --fill"},
+                "display": {"summary": "Run a command", "statusText": "Run"},
+            },
+            "state": {
+                "status": "completed",
+                "outputText": url,
+                "durationMs": 1,
+                "display": {"success": True, "message": "Ran"},
+                "output": {"structured_content": {"stdout": url, "stderr": ""}},
+            },
+        }
+
+    def state(*entries: JsonObject) -> JsonObject:
+        return HarnessPublicSessionState(
+            session=HarnessPublicSession(
+                id=child_id,
+                status=HarnessIdleSessionStatus(),
+                created_at=1,
+                updated_at=1,
+            ),
+            history=LatestPublicHistoryPage(entries=list(entries)),
+            turn_queue=HarnessTurnQueue(items=[], paused=False, max_items=32),
+        ).model_dump(mode="json", by_alias=True)
+
+    services = FakeSessionBackendServices()
+    adapter = _inert_adapter(
+        _session_stub(session_id="session-root", cwd=str(tmp_path)),
+        str(tmp_path),
+        str(tmp_path),
+        services=services,
+    )
+    await adapter._context.config_orchestrator.set_field(
+        "/enable_pr_monitoring", True, target_layer="overrides"
+    )
+    before = pr_creation("effect-before", 1)
+    after = pr_creation("effect-after", 2)
+    root_state = PublicSessionState(
+        event_id=0,
+        session=PublicSession(
+            id="session-root", status=IdleSessionStatus(), created_at=1, updated_at=1
+        ),
+    )
+    _registered, root_state, _watermark = adapter._register_child_event(
+        {
+            "type": "child_session_registered",
+            "sessionId": child_id,
+            "eventId": 1,
+            "snapshot": {"state": state(before), "historyLimit": 50, "watermark": 0},
+        },
+        root_state,
+    )
+
+    for event_id in (2, 3):
+        _translated, root_state, _watermark = await adapter._translate_child_event(
+            {
+                "type": "child_session_event",
+                "sessionId": child_id,
+                "eventId": event_id,
+                "event": {
+                    "type": "session_state_updated",
+                    "sessionId": child_id,
+                    "eventId": event_id,
+                    "state": state(before, after),
+                },
+            },
+            50,
+            root_state,
+        )
+
+    assert [a.external_key for a in adapter._artifact_service.list_artifacts()] == [
+        "github.com/mistralai/vibe/pull/2"
+    ]
+    created = [
+        params
+        for method, params in services.notifications
+        if method == "artifacts/created"
+    ]
+    assert len(created) == 1
+    assert isinstance(created[0], ArtifactCreatedParams)
+    assert created[0].session_id == "session-root"
+    await cache_module.pull_request_cache().aclose()
 
 
 class _SubscribingSession(_RecordingSession):

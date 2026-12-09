@@ -45,10 +45,12 @@ class SessionConfigWriter:
         change: Callable[[AgentConfig], AgentConfig],
         *,
         admission: Callable[[], AbstractAsyncContextManager[None]] = nullcontext,
+        force: bool = False,
     ) -> AgentConfig:
         """Write ``change`` of the current configuration; the written one is returned.
 
-        Nothing is written when ``change`` leaves the configuration as it was.
+        Nothing is written when ``change`` leaves the configuration as it was,
+        unless ``force`` is true (for example, to trigger a capability relist).
         A write runs inside ``admission``, which may refuse it. The runtime's
         refusal, such as ``SessionConfigRejectedError`` or a Turn conflict, is
         raised as it is.
@@ -62,7 +64,7 @@ class SessionConfigWriter:
                 )
             ).config
             changed = change(current)
-            if changed == current:
+            if not force and changed == current:
                 return current
             async with admission():
                 return (

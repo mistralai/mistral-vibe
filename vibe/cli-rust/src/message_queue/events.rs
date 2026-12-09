@@ -112,6 +112,7 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Op
             if app.queue.is_empty() && app.session.active_turn_id.is_none() {
                 app.set_status(Status::Ready);
             }
+            crate::commands::compact_queue::run_queued(app, client);
         }
         QueueEvent::GroupReplaced {
             server_message_id,

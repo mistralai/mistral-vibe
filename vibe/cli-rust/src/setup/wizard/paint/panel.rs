@@ -273,6 +273,10 @@ pub(super) fn render(
                     crate::mouse::MouseTarget::OnboardingInputs,
                 );
                 input::draw_input_card(f, rect, input, *focused, card_title, placeholder, *secure);
+                // A click on an unfocused empty card only focuses it.
+                if !*focused && input.value.is_empty() {
+                    crate::setup::wizard::mouse::click_target(app, f, rect);
+                }
             }
             Row::Feedback(validation) => {
                 input::draw_validation_feedback(app, f, rect, validation);

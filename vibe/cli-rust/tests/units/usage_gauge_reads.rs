@@ -12,6 +12,7 @@ fn reads(budget: Value) -> AccountReads {
     AccountReads {
         identity: Value::Null,
         account: json!({ "status": "ready", "plan": { "kind": "chat" }, "budget": budget }),
+        auth: None,
     }
 }
 
@@ -131,4 +132,113 @@ fn a_failed_read_for_a_new_model_is_asked_again_after_a_short_delay() {
         app.whoami.hit("mistral-medium-3.5").is_some(),
         "the last reads stay"
     );
+}
+
+#[test]
+fn a_re_read_preserves_cached_auth_on_miss_and_refreshes_on_model_switch() {
+    let process_env = json!({
+        "authKind": "api_key",
+        "apiKeyEnvVar": "MISTRAL_API_KEY",
+        "sources": [{"kind": "process_env", "state": "in_use"}],
+    });
+    let keyring = json!({
+        "authKind": "api_key",
+        "apiKeyEnvVar": "MISTRAL_API_KEY",
+        "sources": [{"kind": "os_keyring", "state": "in_use"}],
+    });
+    let switch_account = json!({
+        "status": "ready",
+        "plan": { "kind": "chat" },
+        "planOffer": { "kind": "switch_api_key", "url": "https://example.test/key" },
+        "budget": { "usagePercentage": 40.0 },
+    });
+
+    let mut app = on("mistral-medium-3.5[medium]");
+    assert!(usage_gauge::needs_auth_read(&app, "mistral-medium-3.5"));
+
+    app.whoami.store(
+        "mistral-medium-3.5".into(),
+        AccountReads {
+            identity: Value::Null,
+            account: switch_account.clone(),
+            auth: Some(process_env.clone()),
+        },
+    );
+    assert!(
+        !usage_gauge::needs_auth_read(&app, "mistral-medium-3.5"),
+        "cached auth skips re-reading providerAuth/read on the same model"
+    );
+    assert!(
+        usage_gauge::needs_auth_read(&app, "mistral-large-3"),
+        "a model switch still reads providerAuth/read"
+    );
+
+    // Same-model refresh without auth (skipped or transient failure) keeps cached auth.
+    usage_gauge::apply(
+        &mut app,
+        AccountRead {
+            model: "mistral-medium-3.5".into(),
+            reads: Some(AccountReads {
+                identity: Value::Null,
+                account: switch_account.clone(),
+                auth: None,
+            }),
+        },
+    );
+    assert_eq!(
+        app.whoami
+            .hit("mistral-medium-3.5")
+            .and_then(|r| r.auth.as_ref()),
+        Some(&process_env),
+        "previous auth stays cached when re-read returns None"
+    );
+    assert!(
+        vibe_rs::startup::banners::switch_key_offer(&app)
+            .unwrap()
+            .contains("from your shell environment"),
+        "live banner keeps the shell-override explanation"
+    );
+
+    // Same-model refresh carrying a new auth value replaces the cached auth.
+    usage_gauge::apply(
+        &mut app,
+        AccountRead {
+            model: "mistral-medium-3.5".into(),
+            reads: Some(AccountReads {
+                identity: Value::Null,
+                account: switch_account.clone(),
+                auth: Some(keyring.clone()),
+            }),
+        },
+    );
+    assert_eq!(
+        app.whoami
+            .hit("mistral-medium-3.5")
+            .and_then(|r| r.auth.as_ref()),
+        Some(&keyring)
+    );
+
+    // Model switch does not inherit the previous model's auth when its read has None.
+    app.session.startup_config.active_model = "mistral-large-3[medium]".into();
+    app.whoami
+        .mark_read(Instant::now(), "mistral-large-3".into());
+    usage_gauge::apply(
+        &mut app,
+        AccountRead {
+            model: "mistral-large-3".into(),
+            reads: Some(AccountReads {
+                identity: Value::Null,
+                account: switch_account,
+                auth: None,
+            }),
+        },
+    );
+    assert_eq!(
+        app.whoami
+            .hit("mistral-large-3")
+            .and_then(|r| r.auth.as_ref()),
+        None,
+        "stale auth from another model must not carry over"
+    );
+    assert!(usage_gauge::needs_auth_read(&app, "mistral-large-3"));
 }

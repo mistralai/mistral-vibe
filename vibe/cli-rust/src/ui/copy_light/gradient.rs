@@ -2,6 +2,7 @@
 
 use ratatui::style::Color;
 
+use crate::ui::theme::color_system::truecolor;
 use crate::ui::theme::oklab::{in_gamut, luminance, oklab_of};
 use crate::ui::theme::{ansi_copy_light, blend, channels, primary, selection_bg, selection_fg};
 
@@ -18,7 +19,7 @@ const STEPPED_PEAK: f32 = 0.5;
 pub struct Gradient {
     pub selection: Color,
     pub light: Color,
-    stepped: bool,
+    blend_from: Option<Color>,
 }
 
 impl Gradient {
@@ -41,7 +42,7 @@ impl Gradient {
         Self {
             selection: Color::from(selection),
             light: Color::from(in_gamut([lightness, a + da, b + db])),
-            stepped: false,
+            blend_from: Some(Color::from(selection)),
         }
     }
 
@@ -50,31 +51,43 @@ impl Gradient {
         Self {
             selection,
             light,
-            stepped: true,
+            blend_from: None,
         }
     }
 
     /// The color `k` of the way to the peak, from 0 to 1.
     pub fn at(self, k: f32) -> Color {
-        match self.stepped {
-            true if k >= STEPPED_PEAK => self.light,
-            true => self.selection,
-            false => blend(self.selection, self.light, k),
+        match self.blend_from {
+            Some(base) => {
+                let shade = blend(base, self.light, k);
+                if shade == base {
+                    self.selection
+                } else {
+                    shade
+                }
+            }
+            None if k >= STEPPED_PEAK => self.light,
+            None => self.selection,
         }
     }
 }
 
-/// The active theme's gradient; stepped on ANSI themes, whose named terminal colors cannot blend.
+/// Named colors stay terminal-owned outside the shine, even when their RGB values are known.
 pub fn gradient() -> Gradient {
-    let rgb = || {
-        Some((
-            channels(selection_bg())?,
-            channels(primary())?,
-            channels(selection_fg())?,
-        ))
-    };
-    match rgb() {
-        Some((selection, accent, text)) => Gradient::new(selection, accent, text),
-        None => Gradient::stepped(selection_bg(), ansi_copy_light()),
+    let selection = selection_bg();
+    let colors = [selection, primary(), selection_fg()];
+    if let [Some(bg), Some(accent), Some(text)] = colors.map(channels) {
+        return Gradient::new(bg, accent, text);
     }
+    if truecolor() {
+        let palette = crate::terminal_probe::palette();
+        let rgb = colors.map(|color| crate::ui::theme::color_system::palette_rgb(color, palette));
+        if let [Some(bg), Some(accent), Some(text)] = rgb {
+            return Gradient {
+                selection,
+                ..Gradient::new(bg, accent, text)
+            };
+        }
+    }
+    Gradient::stepped(selection, ansi_copy_light())
 }

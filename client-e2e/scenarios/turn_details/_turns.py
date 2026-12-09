@@ -17,9 +17,13 @@ PROMPT = "fix the flaky auth test"
 HANDSHAKE = {"runtime/read": {"runtime": {"config": {"collapseTurnDetails": True}}}}
 
 
-def at(event: AppServerEvent, created_ms: int) -> AppServerEvent:
-    """Stamp the event's entry with its creation time, in epoch milliseconds."""
+def at(
+    event: AppServerEvent, created_ms: int, updated_ms: int | None = None
+) -> AppServerEvent:
+    """Stamp the event's entry with its creation and last update times, in epoch milliseconds."""
     event["params"]["entry"]["createdAt"] = created_ms
+    if updated_ms is not None:
+        event["params"]["entry"]["updatedAt"] = updated_ms
     return event
 
 

@@ -7,7 +7,7 @@ pub mod pixels;
 mod scrollbar;
 
 pub use option_gesture::option_gesture;
-pub use scrollbar::{drag_scroll, register_scrollbar, scrollbar_tracks};
+pub use scrollbar::{covered_rows, drag_scroll, register_scrollbar, scrollbar_tracks};
 
 pub(crate) use capture::cancel_capture;
 pub use dispatch::{open_link, toggle_effect_at};
@@ -51,6 +51,7 @@ pub enum MouseTarget {
     ThinkingPicker,
     ModePicker,
     TasksPanel,
+    TranscriptSearch,
     RailWindow,
     LogLevelPicker,
     ArtifactsModal,
@@ -76,6 +77,7 @@ pub enum MouseTarget {
     SkillsBody,
     McpOAuth,
     ConnectorAuth,
+    OidcMigration,
     DebugConsole,
     Config,
     ConfigEditor,
@@ -140,12 +142,17 @@ pub fn register_region(app: &mut App, area: Rect, target: MouseTarget) {
 
 /// Return the topmost painted target under a screen cell.
 pub fn target_at(app: &App, at: (u16, u16)) -> Option<MouseTarget> {
+    region_at(app, at).map(|(target, _)| target)
+}
+
+/// The topmost painted target under a screen cell, with its area.
+pub fn region_at(app: &App, at: (u16, u16)) -> Option<(MouseTarget, Rect)> {
     app.view
         .mouse_regions
         .iter()
         .rev()
         .find(|region| contains(region.area, at))
-        .map(|region| region.target)
+        .map(|region| (region.target, region.area))
 }
 
 pub(crate) fn scrollbar_at(app: &App, at: (u16, u16)) -> bool {
@@ -303,6 +310,7 @@ fn handle_wheel(app: &mut App, event: MouseEvent) -> bool {
         | MouseTarget::Config
         | MouseTarget::SubagentList
         | MouseTarget::TasksPanel
+        | MouseTarget::TranscriptSearch
         | MouseTarget::Question => {
             if let Some(list) = option_list(app, target) {
                 list.wheel(!up, MOUSE_SCROLL_STEP as usize);
@@ -339,6 +347,7 @@ fn handle_wheel(app: &mut App, event: MouseEvent) -> bool {
         | MouseTarget::HooksForm
         | MouseTarget::McpOAuth
         | MouseTarget::ConnectorAuth
+        | MouseTarget::OidcMigration
         | MouseTarget::BottomBar
         | MouseTarget::Onboarding
         | MouseTarget::OnboardingThemeList
@@ -366,6 +375,7 @@ pub fn scroll_chat(app: &mut App, up: bool, step: u16) {
         app.view.scroll_target = app.view.scroll_target.saturating_add(step);
     } else {
         app.view.scroll_target = app.view.scroll_target.saturating_sub(step);
+        app.view.top_pin = None;
     }
 }
 

@@ -66,6 +66,48 @@ def test_api_key_format_accepts_format_spec(monkeypatch: pytest.MonkeyPatch) -> 
     assert auth.http_headers() == {"X-API-Key": "  k"}
 
 
+def test_api_key_env_reads_the_session_environment_else_the_process_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A token in the process, another in a session environment,
+      and a keyring that holds one too.
+    *Do*: Build the headers outside, inside the session, and inside a session
+      without the token.
+    *Assert*: The process's, then the session's, then none: never the keyring
+      or ``$VIBE_HOME/.env``, which hold provider keys.
+    """
+    from vibe.utils import api_keys
+    from vibe.utils.session_environment import (
+        SessionEnvironment,
+        using_session_environment,
+    )
+
+    # Prepare
+    monkeypatch.setenv("MCP_TOKEN", "process")
+    keyring_reads: list[str] = []
+    monkeypatch.setattr(
+        api_keys,
+        "get_api_key_from_keyring",
+        lambda name: keyring_reads.append(name) or "keyring",
+    )
+    auth = MCPStaticAuth.model_validate({"api_key_env": "MCP_TOKEN"})
+
+    # Do
+    outside = auth.http_headers()
+    with using_session_environment(
+        SessionEnvironment.from_client({"MCP_TOKEN": "session"})
+    ):
+        in_session = auth.http_headers()
+    with using_session_environment(SessionEnvironment.from_client({"PATH": "/bin"})):
+        without = auth.http_headers()
+
+    # Assert
+    assert outside == {"Authorization": "Bearer process"}
+    assert in_session == {"Authorization": "Bearer session"}
+    assert without == {}
+    assert keyring_reads == []
+
+
 @pytest.mark.parametrize(("cls", "transport"), HTTP_TRANSPORTS)
 def test_legacy_explicit_api_key_header_takes_precedence(
     cls: type[MCPHttp | MCPStreamableHttp],
@@ -266,9 +308,9 @@ def test_oauth_forbids_extra_keys() -> None:
         MCPOAuth.model_validate({"type": "oauth", "scopes": ["read"], "scope": "x"})
 
 
-def test_oauth_scopes_required() -> None:
-    with pytest.raises(ValidationError):
-        MCPOAuth.model_validate({"type": "oauth"})
+def test_oauth_scopes_default_to_empty() -> None:
+    auth = MCPOAuth.model_validate({"type": "oauth"})
+    assert auth.scopes == []
 
 
 def test_oauth_scopes_empty_list_allowed() -> None:

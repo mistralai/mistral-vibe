@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize, Serializer};
+use serde_json::Value;
 
 use crate::core::features::permissions::public_arguments::{
     FilterTexts, PublicArguments, mixes_separator_spellings,
@@ -253,11 +254,34 @@ impl PermissionPolicy {
 
     pub(crate) fn evaluate(&self, call: &ExternalToolCall) -> PermissionDecision {
         let stable_tool_id = call.hook_tool_key().qualified_name;
+        self.decide(&stable_tool_id, || {
+            PublicArguments::from_call(call).to_filter_texts()
+        })
+    }
 
+    /// The decision for a call of a provided tool, by its stable ID and its
+    /// arguments, as `evaluate` reaches it for the same call in a Turn. A
+    /// Runtime asks it for a call it runs outside the Turns, such as an MCP
+    /// App's.
+    pub(crate) fn evaluate_provided_tool(
+        &self,
+        stable_tool_id: &str,
+        arguments: &Value,
+    ) -> PermissionDecision {
+        self.decide(stable_tool_id, || {
+            PublicArguments::from_arguments(arguments).to_filter_texts()
+        })
+    }
+
+    fn decide(
+        &self,
+        stable_tool_id: &str,
+        filter_texts: impl FnOnce() -> FilterTexts,
+    ) -> PermissionDecision {
         let Some(rule) = self.rules.iter().find(|rule| {
             rule.tools
                 .iter()
-                .any(|pattern| pattern.matches(&stable_tool_id))
+                .any(|pattern| pattern.matches(stable_tool_id))
         }) else {
             return self.default;
         };
@@ -266,7 +290,7 @@ impl PermissionPolicy {
             return rule.decision;
         }
 
-        let filter_texts = PublicArguments::from_call(call).to_filter_texts();
+        let filter_texts = filter_texts();
 
         if rule
             .denylist

@@ -55,6 +55,8 @@ def _agent(
         return PreparedPrompt(display_text=text, prompt_text=text)
 
     app_server = MagicMock(spec=AppServerSession)
+    app_server.turn_active = False
+    app_server.unsolicited_events_pending = False
     app_server.resources = MagicMock()
     app_server.resources.workspace.prepare_prompt = prepare_prompt
     app_server.resources.feedback.should_show = AsyncMock(return_value=False)

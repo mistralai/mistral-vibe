@@ -27,7 +27,11 @@ from tests.stubs.local_sandbox import (
     run_turn,
 )
 from vibe.app_server._model import validate_wire
-from vibe.app_server._sandbox_skills import SKILLS_DIRNAME, SandboxSkills
+from vibe.app_server._sandbox_skills import (
+    MAX_SKILL_MARKDOWN_BYTES,
+    SKILLS_DIRNAME,
+    SandboxSkills,
+)
 from vibe.app_server.local import (
     ClientDescriptor,
     LocalHarnessHost,
@@ -505,3 +509,10 @@ async def test_skills_lists_the_sandboxs_project_skills_and_turns_them_off(
     assert {row.path for row in listed} == {None}, "the host cannot reach the files"
     assert summary.skills_count == 1
     assert release(relisted) == ("project", False, False)
+
+
+def test_the_skill_markdown_limit_is_the_target_runtimes() -> None:
+    """The copy kept so that local Sessions need not load the target runtime."""
+    target = pytest.importorskip("mistralai.vibe.harness.runtime.capabilities.skills")
+
+    assert MAX_SKILL_MARKDOWN_BYTES == target.MAX_SKILL_MARKDOWN_BYTES

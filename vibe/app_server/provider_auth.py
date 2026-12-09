@@ -66,6 +66,15 @@ class ProviderCredentialSourceView(ProtocolModel):
     # reports UNAVAILABLE: its credential was loaded at startup and serves
     # regardless of whether its file can be re-read.
     state: ProviderCredentialSourceState = ProviderCredentialSourceState.AVAILABLE
+    # A ``process_env`` source that is not the parent environment's export but
+    # the key setup holds in this process's memory: one it could not store, a
+    # key another process stored (``setup/load-credential``), or a stored key
+    # a stale ``$VIBE_HOME/.env`` copy would shadow. Omitted when false, so a
+    # client that predates it still reads ``process_env``.
+    held_by_setup: bool = Field(default=False, exclude_if=lambda value: not value)
+    # A shadowed source holding the same key as the in-use one, so unsetting
+    # the in-use source changes nothing. Omitted when false.
+    same_as_in_use: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class ProviderAuthView(ProtocolModel):

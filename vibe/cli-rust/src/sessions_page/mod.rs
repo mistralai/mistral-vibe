@@ -43,6 +43,8 @@ pub const MAX_SESSIONS: usize = 5000;
 pub enum Trigger {
     #[default]
     Left,
+    /// The footer's `← sessions` button, which opens the page as Left does.
+    Footer,
     SessionsCommand,
     ResumeCommand,
     Startup,
@@ -52,6 +54,7 @@ impl Trigger {
     pub fn name(self) -> &'static str {
         match self {
             Self::Left => "left",
+            Self::Footer => "footer",
             Self::SessionsCommand => "sessions_command",
             Self::ResumeCommand => "resume_command",
             Self::Startup => "startup",
@@ -97,8 +100,8 @@ pub struct SessionsPage {
     pub header_folds: crate::selection::Folds,
     /// The list request generation; a late page from an older open is dropped.
     pub generation: u64,
-    /// Sessions whose lease another process holds.
-    pub locked: HashSet<String>,
+    /// Sessions whose lease another process holds, or another client of the shared app server, with its label.
+    pub locked: leases::Locks,
     pub lease_notified: HashSet<String>,
     pub lease_ended: bool,
     pub subscribed: bool,
@@ -128,7 +131,7 @@ pub enum Event {
         generation: u64,
         message: String,
     },
-    Leases(HashSet<String>),
+    Leases(leases::Locks),
     Preview(preview::Event),
     Action(actions::Event),
 }

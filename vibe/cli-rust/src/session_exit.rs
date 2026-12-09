@@ -104,6 +104,16 @@ pub fn print_session_resume_message(summary: Option<&SessionExitSummary>) {
     let _ = stdout.flush();
 }
 
+/// Print a post-exit message on the restored terminal (e.g. `/logout`).
+pub fn print_exit_message(message: Option<&str>) {
+    let Some(message) = message.filter(|m| !m.is_empty()) else {
+        return;
+    };
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(stdout, "\n{message}");
+    let _ = stdout.flush();
+}
+
 /// The fatal app-server error line: red `Error:` prefix on stdout.
 pub fn print_error(message: &str) {
     // Under NO_COLOR rich drops the red entirely, unlike the kept-bold orange.

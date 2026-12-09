@@ -20,6 +20,8 @@ use crate::ui::theme;
 pub(super) struct MessageView {
     pub selected: bool,
     pub expanded: bool,
+    /// A prompt's pastes shown in full, bit `i` for its `i`th.
+    pub pastes: u64,
     /// `/raw`: an agent message shows its Markdown source.
     pub raw: bool,
 }
@@ -38,7 +40,7 @@ pub(super) fn render(
             &mut lines,
             message,
             width,
-            UserView::of(entry, view.selected, view.expanded),
+            UserView::of(entry, view.selected, (view.expanded, view.pastes)),
         ),
         "assistant" if view.raw => {
             let build = || super::raw::lines(&message_text(message), width);

@@ -690,6 +690,16 @@ class TestRewindTruncation:
         assert forked.view().restore_plan_to_turn(1) == {"f": _txt("a\n")}
         assert forked.view().restore_plan_to_turn(2) == {}
 
+    def test_sealed_copy_keeps_every_turn(self) -> None:
+        cp = Checkpointer()
+        _turn(cp, 1, "f", "a\n", "A\n")
+        _turn(cp, 2, "f", "A\n", "A2\n")
+
+        copied = cp.sealed_copy()
+
+        assert copied.view().restore_plan_to_turn(1) == {"f": _txt("a\n")}
+        assert copied.view().restore_plan_to_turn(2) == {"f": _txt("A\n")}
+
     def test_prefix_before_of_an_unknown_turn_is_empty(self) -> None:
         cp = Checkpointer()
         _turn(cp, 1, "f", "a\n", "A\n")

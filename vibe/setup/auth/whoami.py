@@ -133,6 +133,8 @@ class HttpAccountGateway:
         # user token. Resolved for the origin, then sent to the chosen path.
         snapshot = await resolve_snapshot(credentials, base_url)
         if isinstance(snapshot, PlatformCredentialRequired):
+            if snapshot.reason == "rejected":
+                raise AccountGatewayUnauthorized()
             raise AccountGatewayUnavailable(f"No credential ({snapshot.reason})")
         api_key = snapshot.kind == "api_key"
         path = _WHOAMI_PATH if api_key else _ACCOUNT_CONTEXT_PATH
@@ -448,6 +450,19 @@ def clear_cached_whoami(principal: str) -> None:
     entries = _read_whoami_entries()
     if entries.pop(principal, None) is not None:
         _write_whoami_entries(entries)
+
+
+def clear_all_cached_whoami() -> bool:
+    """Remove the on-disk /whoami cache file if present (e.g. on sign-out)."""
+    cache_path = WHOAMI_CACHE_FILE.path
+    try:
+        cache_path.unlink()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        logger.debug("Failed to remove whoami cache file %s", cache_path, exc_info=True)
+        return False
+    return True
 
 
 async def credential_principal(

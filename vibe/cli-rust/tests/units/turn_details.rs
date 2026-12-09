@@ -15,6 +15,28 @@ fn at(mut entry: Value, created_ms: u64) -> Value {
     entry
 }
 
+fn stamped(entry: Value, created_ms: u64, updated_ms: u64) -> Value {
+    let mut entry = at(entry, created_ms);
+    entry["updatedAt"] = json!(updated_ms);
+    entry
+}
+
+/// The checkpoint of a turn that carried on after a restart.
+fn resumed(id: &str, created_ms: u64) -> Value {
+    let checkpoint =
+        json!({"id": id, "type": "checkpoint", "kind": "resumed", "generationStatus": "completed"});
+    at(checkpoint, created_ms)
+}
+
+/// An `ask_user_question` call settled with `state`.
+fn question(state: Value) -> Value {
+    json!({
+        "id": "q1", "type": "effect", "generationStatus": "completed",
+        "detail": {"kind": "user_question", "input": {"questions": []}},
+        "state": state,
+    })
+}
+
 fn transcript(history: Vec<Value>) -> Transcript {
     let mut transcript = Transcript::default();
     transcript.load_snapshot(&session_state("s", history));
@@ -191,6 +213,118 @@ fn a_steer_splits_the_turn_into_a_group_before_it_and_one_after_it() {
     let elapsed: Vec<_> = groups.iter().map(|group| group.elapsed_ms).collect();
     assert_eq!(elapsed, [Some(10_000), Some(30_000)]);
     assert!(groups.iter().all(|group| !group.contains(3)));
+}
+
+#[test]
+fn the_duration_leaves_out_a_stopped_session_and_the_wait_for_an_answer() {
+    let answered = question(json!({"status": "completed",
+        "output": {"answers": [{"question": "Which?", "answer": "a"}], "cancelled": false}}));
+    let history = vec![
+        at(message("u1", "user", "fix it"), 1_000),
+        stamped(bash("t1"), 2_000, 600_000),
+        stamped(bash("t2"), 610_000, 50_000_500),
+        resumed("c1", 50_000_000),
+        stamped(answered, 50_060_000, 70_000_000),
+        bash("t3"),
+        at(message("a1", "assistant", "Done."), 70_250_000),
+    ];
+    let groups = transcript(history).turn_details(0, false);
+    let elapsed: Vec<_> = groups.iter().map(|group| group.elapsed_ms).collect();
+    assert_eq!(
+        elapsed,
+        [Some(50_059_000 - (50_000_000 - 610_000)), Some(250_000)]
+    );
+}
+
+#[test]
+fn the_duration_leaves_out_each_wait_once() {
+    let dismissed = |created_ms, updated_ms| {
+        let skipped = question(json!({"status": "skipped", "reason": "user"}));
+        stamped(skipped, created_ms, updated_ms)
+    };
+    let worked = |prompt: Value, steps: Vec<Value>| {
+        let mut history = vec![prompt];
+        history.extend(steps);
+        history.push(at(message("a1", "assistant", "Done."), 21_000));
+        single(&transcript(history), 0, false).and_then(|details| details.elapsed_ms)
+    };
+    let prompt = at(message("u1", "user", "fix it"), 1_000);
+    let cases = [
+        (
+            "an opener updated after the group ends counts from its creation",
+            stamped(message("u1", "user", "fix it"), 1_000, 99_000),
+            vec![bash("t1")],
+            20_000,
+        ),
+        (
+            "two restarts each leave out their own gap",
+            prompt.clone(),
+            vec![
+                stamped(bash("t1"), 2_000, 3_000),
+                resumed("c1", 10_000),
+                stamped(bash("t2"), 11_000, 12_000),
+                resumed("c2", 20_000),
+            ],
+            20_000 - 7_000 - 8_000,
+        ),
+        (
+            "a dismissed question leaves out its wait",
+            prompt.clone(),
+            vec![dismissed(2_000, 18_000)],
+            20_000 - 16_000,
+        ),
+        (
+            "a restart while a question waits counts the overlap once",
+            prompt.clone(),
+            vec![dismissed(2_000, 18_000), resumed("c1", 10_000)],
+            20_000 - 16_000,
+        ),
+        (
+            "an untimed step before a restart leaves the gap from the opener",
+            prompt,
+            vec![bash("t1"), resumed("c1", 10_000)],
+            20_000 - 9_000,
+        ),
+    ];
+    for (case, prompt, steps, expected) in cases {
+        assert_eq!(worked(prompt, steps), Some(expected), "{case}");
+    }
+}
+
+#[test]
+fn a_question_answered_after_the_next_row_leaves_its_wait_out_of_every_group() {
+    let answered = question(json!({"status": "completed",
+        "output": {"answers": [{"question": "Which?", "answer": "a"}], "cancelled": false}}));
+    let history = vec![
+        at(message("u1", "user", "fix it"), 1_000),
+        bash("t1"),
+        stamped(answered, 2_000, 30_000),
+        // A step run while the question waits counts as waiting.
+        at(bash("t2"), 2_500),
+        at(steer(), 3_000),
+        bash("t3"),
+        at(message("a1", "assistant", "Done."), 40_000),
+    ];
+    let groups = transcript(history).turn_details(0, false);
+    let elapsed: Vec<_> = groups.iter().map(|group| group.elapsed_ms).collect();
+    assert_eq!(elapsed, [Some(1_000), Some(0), Some(10_000)]);
+}
+
+#[test]
+fn a_question_updated_after_the_final_answer_counts_its_wait_and_spares_the_other_groups() {
+    let answered = question(json!({"status": "completed",
+        "output": {"answers": [{"question": "Which?", "answer": "a"}], "cancelled": false}}));
+    let history = vec![
+        at(message("u1", "user", "fix it"), 1_000),
+        bash("t1"),
+        stamped(answered, 2_000, 99_000),
+        bash("t2"),
+        at(message("a1", "assistant", "Done."), 40_000),
+    ];
+    let groups = transcript(history).turn_details(0, false);
+    let elapsed: Vec<_> = groups.iter().map(|group| group.elapsed_ms).collect();
+    // The late update hides the answer time, so the second group counts the wait from asking.
+    assert_eq!(elapsed, [Some(1_000), Some(38_000)]);
 }
 
 #[test]
@@ -427,4 +561,85 @@ fn answered_questions_split_the_steps_like_a_steer_and_unanswered_ones_do_not() 
         let spans: Vec<_> = with(unanswered).iter().map(span).collect();
         assert_eq!(spans, [(1, 4, 1, 3)]);
     }
+}
+
+fn spawn() -> Value {
+    json!({
+        "id": "spawn", "type": "effect", "generationStatus": "completed",
+        "detail": {"kind": "subagent", "toolName": "agents.spawn",
+            "input": {"agentName": "explore-1"}, "childSessionId": "child",
+            "display": {"verb": "Exploring"}},
+        "state": {"status": "completed"},
+    })
+}
+
+fn wait(id: &str) -> Value {
+    json!({
+        "id": id, "type": "effect", "generationStatus": "completed",
+        "detail": {"kind": "tool", "toolName": "self.wait"},
+        "state": {"status": "completed"},
+    })
+}
+
+fn subagent_result() -> Value {
+    subagent_turn().remove(3)
+}
+
+#[test]
+fn a_reply_to_a_steer_stays_shown_when_a_subagent_result_wakes_the_model() {
+    let history = vec![
+        message("u1", "user", "explore"),
+        spawn(),
+        wait("w1"),
+        steer(),
+        message("a1", "assistant", "Here is the answer to your question."),
+        wait("w2"),
+        subagent_result(),
+        message("a2", "assistant", "The explorer found it."),
+    ];
+    let transcript = transcript(history);
+    let groups = transcript.turn_details(0, false);
+    let spans: Vec<_> = groups.iter().map(span).collect();
+    assert_eq!(spans, [(1, 2, 0, 2), (5, 5, 0, 1)]);
+    let keys: Vec<_> = groups.iter().map(|group| group.key.as_str()).collect();
+    assert_eq!(keys, ["turn-details:u1", "turn-details:a1"]);
+    assert!(groups.iter().all(|group| !group.contains(4)));
+    assert_eq!(
+        transcript.details_keys(),
+        ["turn-details:u1", "turn-details:s1", "turn-details:a1"]
+    );
+    let woken = transcript.details_key("notification");
+    assert_eq!(woken.as_deref(), Some("turn-details:a1"));
+}
+
+#[test]
+fn a_reply_to_a_new_prompt_stays_shown_when_an_earlier_subagent_wakes_the_model() {
+    let history = vec![
+        message("u1", "user", "explore"),
+        spawn(),
+        message("a1", "assistant", "Started an explorer."),
+        message("u2", "user", "what does main do?"),
+        message("a2", "assistant", "It starts the server."),
+        subagent_result(),
+        bash("t1"),
+        message("a3", "assistant", "The explorer found it."),
+    ];
+    let groups = transcript(history).turn_details(3, false);
+    let spans: Vec<_> = groups.iter().map(span).collect();
+    assert_eq!(spans, [(6, 6, 0, 1)]);
+    assert_eq!(groups[0].key, "turn-details:a2");
+}
+
+#[test]
+fn a_reply_after_its_own_spawn_folds_when_the_subagent_wakes_the_model() {
+    let history = vec![
+        message("u1", "user", "explore"),
+        spawn(),
+        message("a1", "assistant", "I'll wait for the explorer."),
+        wait("w1"),
+        subagent_result(),
+        message("a2", "assistant", "The explorer found it."),
+    ];
+    let details = single(&transcript(history), 0, false);
+    assert_eq!(details.map(|details| span(&details)), Some((1, 3, 1, 2)));
 }

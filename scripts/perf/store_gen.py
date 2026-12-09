@@ -12,10 +12,11 @@ plays the sessions' turns:
   every ``loop_interval``), created last so none fires during generation;
 - one ``big`` session: ``bulk`` turns, each writing a distinct ``workload.BULK_BYTES`` file under
   ``DIR/project/data/`` (ignored by git), until its directory, journal left out, reaches
-  ``big_mb``. The content travels in the tool calls' arguments, so it lands in the session's
-  history (``chunks/``), as in a long-lived real session. A large tool *output* would not: it is
-  capped (about 512 KB for ``bash``), kept beside the history in ``tool-results/`` and only an
-  excerpt reaches the history. The ``journal/`` holds the latest turn's records and shrinks once
+  ``big_mb``, or exactly ``big_turns`` turns when that is set (the same turns always give the same
+  size at rest, the same bytes grown to ``big_mb`` do not). The content travels in the tool calls'
+  arguments, so it lands in the session's history (``chunks/``), as in a long-lived real
+  session. A large tool *output* would not: it is capped (about 512 KB for ``bash``), kept
+  beside the history in ``tool-results/`` and only an excerpt reaches the history. The ``journal/`` holds the latest turn's records and shrinks once
   the server stops, so it is not counted while growing.
 
 A loop's next run is stored as an absolute time (``loops/create`` sets it to now + interval). For a
@@ -76,6 +77,7 @@ class StoreSpec:
     idle: int = 26
     loops: int = 4
     big_mb: float = 90.0
+    big_turns: int | None = None
     loop_interval: str = "10m"
     project_files: int = 200
     model_speed: float = 20.0
@@ -213,6 +215,13 @@ class _Builder:
         t_big = time.time()
         channel, session_id = await self.driver.start_session()
         self.manifest["big"] = session_id
+        if self.spec.big_turns is not None:
+            for turn in range(1, self.spec.big_turns + 1):
+                await self.driver.turn(channel, session_id, "bulk", turn)
+            self.manifest["big_sized_by"] = "turns"
+            self.manifest["turns"][session_id] = self.spec.big_turns
+            self.manifest["big_s"] = round(time.time() - t_big, 1)
+            return
         target = int(self.spec.big_mb * 1024 * 1024)
         session_dir = sessions_root(self.home) / session_id
         # About 280 KB a turn at rest on the local runtime; a store whose layout the generator does
@@ -246,7 +255,11 @@ class _Builder:
         ]
         loop_turns = [rng.randint(1, 2) for _ in range(self.spec.loops)]
         await self.server.initialize("1")
-        big = asyncio.create_task(self.grow_big()) if self.spec.big_mb > 0 else None
+        big = (
+            asyncio.create_task(self.grow_big())
+            if self.spec.big_mb > 0 or self.spec.big_turns
+            else None
+        )
         try:
             idle = await asyncio.gather(*(self.play(r, n) for r, n in idle_turns))
             loops = await asyncio.gather(

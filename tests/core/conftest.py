@@ -10,7 +10,8 @@ import pytest
 
 @pytest.fixture
 def git_cli_repo(tmp_path: Path, request: pytest.FixtureRequest) -> Repo:
-    """An empty repository at tmp_path, in the ref format given as the param.
+    """An empty repository at tmp_path, in the ref format given as the param,
+    or in the SHA-256 object format for "sha256".
 
     Write to it with the git CLI only: GitPython's own ref writes do not
     support reftable. Reftable needs git 2.45 or later, so it skips on older
@@ -18,7 +19,9 @@ def git_cli_repo(tmp_path: Path, request: pytest.FixtureRequest) -> Repo:
     """
     ref_format: str = getattr(request, "param", "files")
     # Older git rejects --ref-format even for files, its only format.
-    options = () if ref_format == "files" else (f"--ref-format={ref_format}",)
+    options = {"files": (), "sha256": ("--object-format=sha256",)}.get(
+        ref_format, (f"--ref-format={ref_format}",)
+    )
     try:
         Git(tmp_path).init("--initial-branch=main", *options)
     except GitCommandError:

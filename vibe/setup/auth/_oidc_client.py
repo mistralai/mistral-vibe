@@ -12,6 +12,7 @@ from authlib.integrations.httpx_client import AsyncOAuth2Client
 from authlib.oidc.core import CodeIDToken
 import httpx2
 from joserfc import jwt
+from joserfc.errors import ExpiredTokenError, InvalidClaimError
 from joserfc.jwk import KeySet
 from pydantic import BaseModel, ConfigDict, SecretStr, ValidationError, field_validator
 
@@ -29,6 +30,29 @@ _DEFAULT_DEVICE_POLL_INTERVAL = 5.0
 _MIN_DEVICE_POLL_INTERVAL = 1.0
 _MAX_RETRY_AFTER_SECONDS = 60.0
 _MAX_USER_CODE_LENGTH = 64
+_ID_TOKEN_CLOCK_SKEW_LEEWAY_SECONDS = 300
+_CLOCK_SKEW_ERROR_MESSAGE = (
+    "OIDC token rejected due to system clock skew; sync your system clock and retry."
+)
+
+
+def _is_numeric_claim(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def _validate_id_token_claims(claims: CodeIDToken) -> None:
+    try:
+        claims.validate(leeway=_ID_TOKEN_CLOCK_SKEW_LEEWAY_SECONDS)
+    except ExpiredTokenError:
+        raise OidcError(_CLOCK_SKEW_ERROR_MESSAGE) from None
+    except InvalidClaimError as exc:
+        if exc.claim in {"iat", "nbf"} and _is_numeric_claim(claims.get(exc.claim)):
+            raise OidcError(_CLOCK_SKEW_ERROR_MESSAGE) from None
+        raise
 
 
 class DeviceFlowUnsupportedError(OidcError):
@@ -398,7 +422,7 @@ class OidcClient:
                     "access_token": token.access_token.get_secret_value(),
                 },
             )
-            claims.validate(leeway=30)
+            _validate_id_token_claims(claims)
             id_token_expires_at = float(claims["exp"])
             new_subject = claims["sub"]
             if not isinstance(new_subject, str) or not new_subject:

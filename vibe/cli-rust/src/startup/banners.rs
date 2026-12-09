@@ -51,13 +51,13 @@ pub fn mount(app: &mut App, runtime: &Value, client: &Arc<Client>) {
 }
 
 /// A prompt or command sent before ready skips `submit`'s dismiss, so what's new would stay pinned below it.
-fn submission_waiting(app: &App) -> bool {
+pub(crate) fn submission_waiting(app: &App) -> bool {
     app.session
         .initial_prompt
         .as_deref()
         .is_some_and(|prompt| !prompt.is_empty())
         || !app.queue.is_empty()
-        || !app.pending_commands.is_empty()
+        || app.pending_command.is_some()
         || app.session.pending_shell.is_some()
 }
 
@@ -125,10 +125,14 @@ pub fn sync_plan_offer(app: &mut App) {
     }
 }
 
+mod plan_offer;
+
+pub use plan_offer::{plan_offer, PlanOffer, PLAN_OFFER_TITLE};
+
 /// The plan offer of the active model's account read, if it was read.
 fn active_offer(app: &App) -> Option<PlanOffer> {
     let reads = app.whoami.hit(crate::usage_gauge::account_model(app))?;
-    plan_offer(&reads.account)
+    plan_offer(&reads.account, reads.auth.as_ref())
 }
 
 /// The switch offer of the active model's account read, shown under the banner.
@@ -136,33 +140,6 @@ pub fn switch_key_offer(app: &App) -> Option<String> {
     active_offer(app)
         .filter(|offer| offer.switch_key)
         .map(|offer| offer.text)
-}
-
-/// The title of the boxes the plan offers show in.
-pub const PLAN_OFFER_TITLE: &str = "Vibe Pro plan";
-
-/// `AccountView.planOffer` as a call to action.
-pub struct PlanOffer {
-    pub switch_key: bool,
-    pub text: String,
-}
-
-/// The call to action for `AccountView.planOffer`, if any.
-pub fn plan_offer(account: &Value) -> Option<PlanOffer> {
-    let offer = account.get("planOffer")?;
-    let url = offer.get("url")?.as_str()?;
-    let switch_key = offer.get("kind").and_then(Value::as_str) == Some("switch_api_key");
-    let text = if switch_key {
-        format!(
-            "You have Vibe Pro, but this API key does not use it.\n\n\
-             To use your plan, quit and run `vibe --setup`, then choose **Launch browser** \
-             and sign in. Or copy your [Vibe Pro API key]({url}), choose **Use an API key** \
-             and paste it."
-        )
-    } else {
-        format!("Unlock more with Vibe - [Upgrade to Vibe Pro]({url})")
-    };
-    Some(PlanOffer { switch_key, text })
 }
 
 /// The first submit drops the what's-new body and its offer box, so neither stays pinned below the conversation.

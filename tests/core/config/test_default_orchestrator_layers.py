@@ -524,3 +524,86 @@ class TestAgentProfileTelemetryCanOnlyTurnOff:
 
         assert orch.config.enable_telemetry is False
         assert orch.config.origin_of("enable_telemetry") == "agent-profile"
+
+
+class TestSharedAppServerFollowsOnlyTheUsersConfig:
+    @pytest.mark.asyncio
+    async def test_it_is_off_by_default(self, config_dir: Path) -> None:
+        orch = await build_default_orchestrator()
+
+        assert orch.config.experimental_shared_app_server is False
+
+    @pytest.mark.asyncio
+    async def test_the_user_config_turns_it_on(self, config_dir: Path) -> None:
+        _write_user_config(config_dir, {"experimental_shared_app_server": True})
+
+        orch = await build_default_orchestrator()
+
+        assert orch.config.experimental_shared_app_server is True
+        assert orch.config.origin_of("experimental_shared_app_server") == "user-toml"
+
+    @pytest.mark.asyncio
+    async def test_a_project_config_cannot_turn_it_on_and_is_told_so(
+        self, config_dir: Path, tmp_working_directory: Path
+    ) -> None:
+        _write_project_config(
+            tmp_working_directory, {"experimental_shared_app_server": True}
+        )
+        trusted_folders_manager.add_trusted(_project_vibe_dir(tmp_working_directory))
+
+        orch = await build_default_orchestrator()
+
+        assert orch.config.experimental_shared_app_server is False
+        assert any(
+            "project's .vibe/config.toml sets experimental_shared_app_server" in warning
+            for warning in orch.config.validation_warnings
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_project_config_cannot_turn_it_off(
+        self, config_dir: Path, tmp_working_directory: Path
+    ) -> None:
+        _write_user_config(config_dir, {"experimental_shared_app_server": True})
+        _write_project_config(
+            tmp_working_directory, {"experimental_shared_app_server": False}
+        )
+        trusted_folders_manager.add_trusted(_project_vibe_dir(tmp_working_directory))
+
+        orch = await build_default_orchestrator()
+
+        assert orch.config.experimental_shared_app_server is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("user", "env"), [(False, "1"), (True, "0")])
+    async def test_the_variable_stays_the_clis_and_never_reaches_the_config(
+        self, config_dir: Path, monkeypatch: pytest.MonkeyPatch, user: bool, env: str
+    ) -> None:
+        """The CLI reads VIBE_EXPERIMENTAL_SHARED_APP_SERVER for one launch; the
+        config it caches for the next launches must not keep it.
+        """
+        monkeypatch.setenv("VIBE_EXPERIMENTAL_SHARED_APP_SERVER", env)
+        _write_user_config(config_dir, {"experimental_shared_app_server": user})
+
+        orch = await build_default_orchestrator()
+
+        assert orch.config.experimental_shared_app_server is user
+        assert orch.config.origin_of("experimental_shared_app_server") == "user-toml"
+
+    @pytest.mark.asyncio
+    async def test_an_agent_profile_cannot_turn_it_on(self, config_dir: Path) -> None:
+        from vibe.core.config.layers.agent_profile import AgentProfileLayer
+
+        orch = await build_default_orchestrator()
+        orch.replace_or_append_layer(
+            AgentProfileLayer.NAME,
+            AgentProfileLayer(
+                data={"experimental_shared_app_server": True}, profile_name="x"
+            ),
+        )
+        await orch.reload()
+
+        assert orch.config.experimental_shared_app_server is False
+        assert any(
+            "agent profile sets experimental_shared_app_server" in warning
+            for warning in orch.config.validation_warnings
+        )

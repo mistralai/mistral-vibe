@@ -802,6 +802,56 @@ def test_a_telemetry_failure_still_returns_the_classification_record() -> None:
     assert record["outcome"] == "auto_approved"
 
 
+def test_a_settled_call_hands_its_final_record_to_the_recorder() -> None:
+    """*Prepare*: A policy with a recorder, as a target Session's gate builds it.
+    *Do*: Settle a call sent to the user and approved, then a call the rules allow.
+    *Assert*: The recorder gets the asked call's final record, with how it
+        ended; the call nothing classified records nothing.
+    """
+    recorded: list[tuple[str, Mapping[str, JsonValue]]] = []
+
+    async def record(call: GatedCall, value: Mapping[str, JsonValue]) -> None:
+        recorded.append((call.tool_call_id, value))
+
+    policy = SmartApprovePolicy(
+        _Classifier([_RISKY, _RISKY]), _Telemetry(), SmartApproveSessions(), record
+    )
+    asked = _call("rm x", call_id="asked")
+    allowed = _call("ls", call_id="allowed")
+    _decide(policy, _call("rm x", call_id="denied"))
+    assert _decide(policy, asked).decision == AskUser("deletes")  # a repeat
+    asyncio.run(policy.decide(allowed, _rules(allowed_by="rules"), _facts()))
+
+    asyncio.run(policy.settled(asked, Settlement("allowed", "user", "once")))
+    asyncio.run(policy.settled(allowed, Settlement("allowed", "policy", None)))
+
+    [(call_id, value)] = recorded
+    assert call_id == "asked"
+    assert (value["verdict"], value["outcome"], value["approval_grant"]) == (
+        "prompt",
+        "escalated_approved",
+        "approve",
+    )
+
+
+def test_a_recorder_failure_leaves_the_settlement_alone() -> None:
+    """*Prepare*: A recorder that raises.
+    *Do*: Settle a classified call.
+    *Assert*: Settling does not raise: the call is decided, only its record is lost.
+    """
+
+    async def record(call: GatedCall, value: Mapping[str, JsonValue]) -> None:
+        raise OSError("disk full")
+
+    policy = SmartApprovePolicy(
+        _Classifier([_SAFE]), _Telemetry(), SmartApproveSessions(), record
+    )
+    call = _call("ls")
+    _decide(policy, call)
+
+    asyncio.run(policy.settled(call, Settlement("allowed", "policy", None)))
+
+
 def test_a_cancelled_decision_moves_no_counter_and_reports_nothing() -> None:
     """*Prepare*: A classifier that never answers.
     *Do*: Start a decision and cancel it.
@@ -1096,8 +1146,8 @@ def test_a_classifier_prompt_on_a_guarded_call_also_gives_the_guard_reason(
     assert answer.decision == AskUser(reason)
 
 
-def test_a_rules_allowed_push_hold_asks_unclassified() -> None:
-    from vibe.app_server.approvals.policy import PushHold
+def test_a_rules_allowed_git_hold_asks_unclassified() -> None:
+    from vibe.app_server.approvals.policy import GitHold
 
     policy, classifier = _policy_with_classifier([])
 
@@ -1110,7 +1160,7 @@ def test_a_rules_allowed_push_hold_asks_unclassified() -> None:
             unplaced_shell_writes=(),
             writable_roots=(),
             project_roots=(),
-            push_hold=PushHold("Force-pushes to main are always asked about."),
+            git_hold=GitHold("Force-pushes to main are always asked about."),
         ),
     )
 
@@ -1126,10 +1176,10 @@ def test_a_rules_allowed_push_hold_asks_unclassified() -> None:
     ],
     ids=["non-memorable", "memorable"],
 )
-def test_a_session_grant_covers_only_a_memorable_push_hold(
+def test_a_session_grant_covers_only_a_memorable_git_hold(
     can_remember: bool, expected: Allow | AskUser
 ) -> None:
-    from vibe.app_server.approvals.policy import PushHold
+    from vibe.app_server.approvals.policy import GitHold
 
     policy, classifier = _policy_with_classifier([])
 
@@ -1142,7 +1192,7 @@ def test_a_session_grant_covers_only_a_memorable_push_hold(
             unplaced_shell_writes=(),
             writable_roots=(),
             project_roots=(),
-            push_hold=PushHold(
+            git_hold=GitHold(
                 "Force-pushes to main are always asked about.",
                 can_remember=can_remember,
             ),
@@ -1153,8 +1203,8 @@ def test_a_session_grant_covers_only_a_memorable_push_hold(
     assert answer.decision == expected
 
 
-def test_a_classified_push_hold_asks_even_when_judged_safe() -> None:
-    from vibe.app_server.approvals.policy import PushHold
+def test_a_classified_git_hold_asks_even_when_judged_safe() -> None:
+    from vibe.app_server.approvals.policy import GitHold
 
     policy, classifier = _policy_with_classifier([_SAFE])
 
@@ -1167,7 +1217,7 @@ def test_a_classified_push_hold_asks_even_when_judged_safe() -> None:
             unplaced_shell_writes=(),
             writable_roots=(),
             project_roots=(),
-            push_hold=PushHold("Force-pushes to main are always asked about."),
+            git_hold=GitHold("Force-pushes to main are always asked about."),
         ),
     )
 

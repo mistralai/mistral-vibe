@@ -1,0 +1,413 @@
+"""Who may use the shared app server (ADR 0023, "Access checks"), and how the
+server keeps its endpoint away from the processes it starts.
+
+Every accepted connection is checked before it is served:
+
+1. the peer runs as the server's user, or the connection is closed
+   unanswered (``_shared_serving``);
+2. the peer is not a process the server started, nor one those started: a
+   command, hook, MCP server or background process of a session. Reason
+   ``started_by_a_session``. Its parent chain must not reach the server, and
+   a double fork that keeps its session does not help: the peer must not be
+   in the server's session (the server leads one, which what it starts stays
+   in unless it makes its own), in a session one of the server's processes
+   made and still leads, nor in a session whose first process has exited, as
+   one a command started in a session of its own leaves. On Linux, when the server could give
+   itself a cgroup (``_peer_process.move_to_own_cgroup``), a peer in that
+   cgroup is refused too, even one that daemonized out of the parent chain;
+3. once the hello says what it wants: for ``connect``, the peer runs this
+   build's ``vibe-rs``; for ``status`` and ``stop``, which cross builds, a
+   ``vibe-rs`` of any build. Reason ``not_vibe_cli``.
+
+A peer the OS cannot tell about is refused, as is one whose process exited
+while it was checked, since its pid may name another process by then
+(:func:`_peer_process.connected_peer`). The checks read the OS on threads of
+their own (:class:`CheckThreads`), a few at most: a read that hangs holds one
+until it ends, never the event loop or the threads the server's other work
+uses, and while all are held new peers are refused.
+
+These checks stop the simple cases, not a process of the user set on getting
+around them. Not covered (security review VIBE-6440, before the shared server
+is on by default):
+
+- leaving the server's process tree on purpose, outside a cgroup: the daemon
+  pattern (fork, ``setsid`` in the child, the parent exits), whose new
+  session's first process runs on outside the tree; writing its pid to the
+  parent cgroup's ``cgroup.procs``, which the user may write; ``launchctl
+  submit``, ``systemd-run --user``; a ``tmux`` server, one the agent starts
+  or the user's own, which a command reaches through ``TMUX`` in the
+  environment it gets;
+- the executable check proves which file the peer runs, not who drives it: a
+  process forks, and its child execs this build's ``vibe-rs``, which passes
+  and then does what its parent tells it. On macOS the file is the one at
+  the path the process was started from (``proc_pidpath``), read when the
+  peer connects: a hard link or a symlink put at that path after the exec
+  passes too. Comparing the code signature the kernel holds (``csops`` with
+  ``CS_OPS_CDHASH``) with this build's ``vibe-rs`` would close the latter.
+  A process that connects and then execs this build's ``vibe-rs`` passes too,
+  on both OSes: each check reads the process the connection names as it is
+  then. On macOS an exec during a check is caught (it changes the
+  pidversion), one before the check is not; on Linux neither is (a pidfd,
+  and the start time, stay the same across an exec);
+- the server's private variables leave its own environment only: they stay
+  readable in its initial environment (``/proc/<pid>/environ``, ``ps -E``,
+  ``KERN_PROCARGS2``), and its run directory in its command line
+  (``--run-dir``);
+- any file named ``vibe-rs`` may ask for ``status`` and ``stop``: a renamed
+  copy of any program too;
+- the loopback registry's token is read from a file, so a command a session
+  runs can send through it what session ownership (``_session_ownership``)
+  routes through a session's holder: ``session/rename``, ``session/pin``,
+  ``session/markAsSeen``, ``session/markAsUnseen``, and ``session/archive``
+  with ``requireIdle``. The agent's session tools can do the same. Reaching
+  the shared server through its socket, where these checks apply, rather than
+  with the token, would close it (VIBE-6440).
+
+Session ownership (``_session_ownership``) refuses a write to what another
+client holds, not a change it routes through the session's holder (listed
+above).
+
+The endpoint stays out of the processes the server starts:
+
+- the server's private variables (``VIBE_APP_SERVER_*``, ``VIBE_SHARED_*``)
+  leave its environment once it has read them, before it starts any other
+  process, so no command, hook, MCP server or background process inherits
+  them (``_shared_server``);
+- the processes' loopback registry (``_turns_in_flight_peers``), whose token
+  any process of the user can read, is a way around these checks: the shared
+  server answers only its peers' reads through it
+  (``TurnsInFlightPeers.refuse_writes``), and session ownership refuses a
+  held write to a session another connection holds, though not a change it
+  routes through the session's holder (listed above).
+
+On Windows, with the named pipe (``_shared_pipe``), the peer is the pipe
+client's process (``GetNamedPipeClientProcessId``), which the server opens
+when it accepts the client (``PROCESS_QUERY_LIMITED_INFORMATION``) and holds
+until the connection ends, so its pid names it all along
+(``_peer_process.held_process_peer``).
+
+- Check 1 compares the user SID of its token with the server's.
+- Check 2 refuses a peer in the server's own job object (``IsProcessInJob``,
+  ``_peer_process.windows_in_job``). At start, the server creates an unnamed
+  job and puts itself in it (``_shared_pipe``), so every process it starts,
+  and every process those start, is in it, even once the process between
+  them exited. A job the server was already in (a launcher's) gets this one
+  nested in it. The job allows breakaway on request
+  (``JOB_OBJECT_LIMIT_BREAKAWAY_OK``, not the silent kind): without it,
+  ``CREATE_BREAKAWAY_FROM_JOB`` fails with access denied, which breaks the
+  commands, MCP servers, hooks and tools that ask for it. A peer the server cannot ask
+  about is refused. The parent chain is not read: Windows keeps a parent pid
+  after that parent exits and gives it to another process, and a CLI in a
+  terminal opened after the server must pass. Windows has no POSIX session
+  to check.
+- Check 3 reads the image path (``QueryFullProcessImageNameW``) and compares
+  the file, by volume serial number and file index, with this build's
+  ``vibe-rs.exe``; for ``status`` and ``stop``, its name, in any case.
+
+Not covered on Windows either (VIBE-6440):
+
+- a process the server started that leaves its job on purpose: started with
+  ``CREATE_BREAKAWAY_FROM_JOB``, or by a process outside the job through a
+  service, a scheduled task or ``WMI`` (``Win32_Process.Create``);
+- a client's pid reused before the server handled its connection: the
+  creation time check (``_shared_pipe.open_client``) compares with the time
+  the event loop handled the connection, not the client's connect, so a
+  process started in between under the pid of a client that already exited
+  passes it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+import contextlib
+from dataclasses import dataclass
+import functools
+import os
+from pathlib import Path
+import sys
+import threading
+from typing import Final
+
+from vibe.app_server._peer_process import (
+    FileId,
+    cgroup,
+    connected_peer,
+    executable,
+    executable_id,
+    in_cgroup,
+    is_descendant,
+    session_id,
+    windows_in_job,
+)
+from vibe.app_server._shared_hello import HelloIntent, HelloPeer, NotAllowedReason
+from vibe.app_server._shared_server import TEST_CLI_ENV
+from vibe.observability.logging import logger
+
+# A ``vibe-rs`` of any build.
+_CLI_NAMES = frozenset({"vibe-rs", "vibe-rs.exe"})
+# How many checks may read the OS at once. Each read is short; a thread is
+# held longer only by a read that hangs.
+CHECK_THREADS: Final = 4
+
+
+@dataclass(frozen=True, slots=True)
+class AccessChecks:
+    """The checks of one shared server process.
+
+    ``cli`` is this build's ``vibe-rs``; None refuses every ``connect``.
+    ``cgroup`` is the server's own cgroup, None where it has none.
+    ``windows``: check as on Windows, which has no POSIX session.
+    ``job``: on Windows, the job the server put itself in; None refuses every
+    peer.
+    """
+
+    server_pid: int
+    cli: FileId | None
+    cgroup: str | None = None
+    windows: bool = sys.platform == "win32"
+    job: int | None = None
+
+    @classmethod
+    def for_this_server(
+        cls,
+        *,
+        build: str,
+        test_cli: str | None,
+        cgroup: str | None,
+        job: int | None = None,
+    ) -> AccessChecks:
+        """The checks of this process, of build ``build``: ``test_cli`` is
+        the test knob's program, taken in a source checkout only; ``cgroup``
+        is the one the process moved into (``move_to_own_cgroup``); ``job``
+        the one it put itself in on Windows.
+        """
+        cli_path = _test_cli(build, test_cli) or this_builds_cli()
+        cli = None if cli_path is None else FileId.of(cli_path)
+        if cli is None:
+            logger.warning(
+                "This install has no vibe-rs: the shared app server refuses "
+                "every connect"
+            )
+        return cls(server_pid=os.getpid(), cli=cli, cgroup=cgroup, job=job)
+
+    def before_hello(self, pid: int) -> NotAllowedReason | None:
+        """Check 2, on the connecting process ``pid``; None when it passes."""
+        if self.windows:
+            # Unknown is refused, as on POSIX.
+            if self.job is None or windows_in_job(pid, self.job) is not False:
+                return "started_by_a_session"
+            return None
+        if self.cgroup is not None:
+            peer_cgroup = cgroup(pid)
+            if peer_cgroup is None or in_cgroup(peer_cgroup, self.cgroup):
+                return "started_by_a_session"
+        if self._may_descend_from_server(pid):
+            return "started_by_a_session"
+        if self._in_a_servers_session(pid):
+            return "started_by_a_session"
+        return None
+
+    def _in_a_servers_session(self, pid: int) -> bool:
+        """Whether the peer is in a session the server's processes made or
+        are in, as a process a command left behind with a double fork is.
+        """
+        peer_session = session_id(pid)
+        if peer_session == 0:
+            logger.warning(
+                "The shared app server cannot see the session of pid %s: it "
+                "began in another PID namespace",
+                pid,
+            )
+        if peer_session is None or peer_session <= 0:
+            return True
+        # The shared server leads its own session, which every process it
+        # starts stays in unless it makes its own.
+        if peer_session == self.server_pid:
+            return True
+        # The peer leads its session, and descends not from the server.
+        if peer_session == pid:
+            return False
+        # A session whose first process exited: what a command started in a
+        # session of its own leaves behind. A CLI in a terminal is in its
+        # shell's session.
+        if session_id(peer_session) != peer_session:
+            logger.warning(
+                "The first process of pid %s's session %s has exited: refused, "
+                "as a command a session ran in a session of its own leaves",
+                pid,
+                peer_session,
+            )
+            return True
+        # A session one of the server's processes made, and still leads.
+        return self._may_descend_from_server(peer_session)
+
+    def _may_descend_from_server(self, pid: int) -> bool:
+        """Whether ``pid`` descends from the server, or its parent chain
+        cannot be read (fail closed).
+        """
+        return is_descendant(pid, self.server_pid) is not False
+
+    def for_intent(self, pid: int, intent: HelloIntent) -> NotAllowedReason | None:
+        """Check 3, on the connecting process ``pid`` once its hello says
+        ``intent``; None when it passes.
+        """
+        peer = executable_id(pid)
+        if peer is None:
+            return "not_vibe_cli"
+        if peer == self.cli:
+            return None
+        if intent == "connect":
+            return "not_vibe_cli"
+        path = executable(pid)
+        if path is None:
+            return "not_vibe_cli"
+        # Windows file names match in any case.
+        name = path.name.lower() if self.windows else path.name
+        if name not in _CLI_NAMES:
+            return "not_vibe_cli"
+        return None
+
+
+class CheckThreadsBusy(Exception):
+    """Every check thread is held: the peer is refused, not queued."""
+
+
+class CheckThreads:
+    """Runs the checks' blocking reads, at most ``limit`` at once, each on a
+    daemon thread of its own.
+
+    A check the hello timeout gave up on keeps its thread until its read
+    ends: it holds one of these, not a thread of the default executor, which
+    the server's other work shares, and not the process at exit.
+    """
+
+    def __init__(self, limit: int = CHECK_THREADS) -> None:
+        self._slots = threading.BoundedSemaphore(limit)
+
+    async def run[T](self, read: Callable[[], T]) -> T:
+        """``read``'s result, read on a check thread. Raises
+        :class:`CheckThreadsBusy` at once when every thread is held.
+        """
+        if not self._slots.acquire(blocking=False):
+            raise CheckThreadsBusy
+        loop = asyncio.get_running_loop()
+        done: asyncio.Future[T] = loop.create_future()
+
+        def settle(outcome: Callable[[], None]) -> None:
+            if not done.done():  # Given up on otherwise.
+                outcome()
+
+        def work() -> None:
+            try:
+                result = read()
+            except BaseException as e:
+                self._slots.release()
+                outcome = functools.partial(done.set_exception, e)
+            else:
+                self._slots.release()
+                outcome = functools.partial(done.set_result, result)
+            # The loop may be closed by then: no one waits any more.
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(settle, outcome)
+
+        try:
+            threading.Thread(target=work, name="shared-peer-check", daemon=True).start()
+        except BaseException:
+            self._slots.release()
+            raise
+        return await done
+
+
+class SharedPeerChecks:
+    """The shared server's checks of each connection (``PeerChecks`` of
+    ``_shared_hello``): checks 2 and 3 of :class:`AccessChecks`, on the
+    process the kernel says connected, read on :class:`CheckThreads`.
+    """
+
+    def __init__(
+        self, access: AccessChecks, threads: CheckThreads | None = None
+    ) -> None:
+        self._access = access
+        self._threads = threads or CheckThreads()
+
+    async def before_hello(self, peer: HelloPeer) -> NotAllowedReason | None:
+        return await self._threads.run(
+            lambda: _check_connected(
+                peer, self._access.before_hello, "started_by_a_session"
+            )
+        )
+
+    async def for_intent(
+        self, peer: HelloPeer, intent: HelloIntent
+    ) -> NotAllowedReason | None:
+        return await self._threads.run(
+            lambda: _check_connected(
+                peer, lambda pid: self._access.for_intent(pid, intent), "not_vibe_cli"
+            )
+        )
+
+
+def _check_connected(
+    connection: HelloPeer,
+    check: Callable[[int], NotAllowedReason | None],
+    refused: NotAllowedReason,
+) -> NotAllowedReason | None:
+    """``check`` of the process that connected (to the socket, or to the named
+    pipe); ``refused`` when the OS cannot tell which it is, or when it exits
+    before ``check`` ends.
+    """
+    if connection.sock is not None:
+        opened = connected_peer(connection.sock)
+    elif connection.connected is not None:
+        opened = connection.connected()
+    else:
+        return refused
+    with opened as peer:
+        if peer is None:
+            logger.warning("The shared app server cannot tell who connected")
+            return refused
+        reason = check(peer.pid)
+        if not peer.is_same():
+            logger.warning(
+                "Pid %s exited while the shared app server checked it", peer.pid
+            )
+            return refused
+        return reason
+
+
+def _test_cli(build: str, path: str | None) -> str | None:
+    """The test knob's program, in a source checkout only: a release never
+    takes another program for its CLI.
+    """
+    if not path:
+        return None
+    if not is_source_checkout_build(build):
+        logger.warning("%s is ignored outside a source checkout", TEST_CLI_ENV)
+        return None
+    return path
+
+
+def is_source_checkout_build(build: str) -> bool:
+    """Whether ``build`` names a source checkout's build, not a release's
+    (``vibe.core.build_id``).
+    """
+    return "+dev." in build
+
+
+def this_builds_cli() -> Path | None:
+    """The ``vibe-rs`` the ``vibe`` launcher of this install execs."""
+    from vibe.cli.launcher import installed_rust_cli_binary
+
+    return installed_rust_cli_binary()
+
+
+__all__ = [
+    "CHECK_THREADS",
+    "AccessChecks",
+    "CheckThreads",
+    "CheckThreadsBusy",
+    "SharedPeerChecks",
+    "is_source_checkout_build",
+    "this_builds_cli",
+]

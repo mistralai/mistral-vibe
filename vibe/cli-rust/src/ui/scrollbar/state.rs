@@ -23,6 +23,11 @@ pub enum Side {
     Below,
 }
 
+/// Rows one page moves through a `window` of rows, less the `covered` rows an overlay hides.
+pub fn page_step(window: usize, covered: usize) -> usize {
+    window.saturating_sub(covered).max(1)
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct State {
     geometry: Option<Geometry>,
@@ -117,7 +122,7 @@ impl State {
     pub fn page(&mut self, side: Side, covered: usize) -> Option<usize> {
         let geometry = self.geometry.as_mut()?;
         let max = geometry.virtual_size.saturating_sub(geometry.window_size);
-        let step = geometry.window_size.saturating_sub(covered).max(1);
+        let step = page_step(geometry.window_size, covered);
         let position = match side {
             Side::Above => geometry.position.saturating_sub(step),
             Side::Below => geometry.position.saturating_add(step),

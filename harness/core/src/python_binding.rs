@@ -192,6 +192,14 @@ impl Drop for PyHarnessSession {
     }
 }
 
+/// The `checkpoint_version` of the saved checkpoint `checkpoint` when a newer
+/// build saved it, in a version this build does not restore; `None` otherwise.
+/// Stateless, so a Runtime can refuse such a checkpoint before it restores it.
+#[pyfunction]
+fn checkpoint_requires_newer_reader(py: Python<'_>, checkpoint: &str) -> Option<u64> {
+    py.detach(|| crate::core::checkpoint_requires_newer_reader(checkpoint))
+}
+
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyHarnessSession>()?;
     module.add(
@@ -209,18 +217,21 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(process_tools_timeout_advice, module)?)?;
     module.add_function(wrap_pyfunction!(process_tools_shell_guidance, module)?)?;
     module.add_function(wrap_pyfunction!(restored_bash_call, module)?)?;
+    module.add_function(wrap_pyfunction!(checkpoint_requires_newer_reader, module)?)?;
     module.add_function(wrap_pyfunction!(
         unmatched_permission_tool_patterns,
         module
     )?)?;
     module.add_function(wrap_pyfunction!(validate_permission_pattern, module)?)?;
+    module.add_function(wrap_pyfunction!(provided_tool_permission_decision, module)?)?;
     module.add_function(wrap_pyfunction!(normalize_image, module)?)
 }
 
 /// The image `data` of media type `mime_type` within the limits Core keeps for
 /// an inline image in history, as bytes and their media type: `data` and
 /// `mime_type` themselves when the image already fits, a shrunk copy when it
-/// does not, or `None` when it cannot be brought within them. See
+/// does not, or `None` when it cannot be brought within them or is not a
+/// valid image. See
 /// `normalize_image_bytes` in Core.
 #[pyfunction]
 fn normalize_image<'py>(
@@ -236,7 +247,7 @@ fn normalize_image<'py>(
         NormalizedImage::Replaced { data, mime_type } => {
             Some((PyBytes::new(py, &data), mime_type.to_owned()))
         }
-        NormalizedImage::Omitted => None,
+        NormalizedImage::Omitted | NormalizedImage::Invalid => None,
     }
 }
 
@@ -264,6 +275,27 @@ fn unmatched_permission_tool_patterns(
         &open_namespaces,
     ))
     .map_err(PyValueError::new_err)
+}
+
+/// The decision, `"allow"`, `"deny"` or `"ask"`, of a Core permission policy
+/// for one call of the provided tool `tool_id`; see
+/// `provided_tool_permission_decision`. `policy_json` holds the policy and
+/// `arguments_json` the call's arguments.
+#[pyfunction]
+#[pyo3(signature = (policy_json, *, tool_id, arguments_json))]
+fn provided_tool_permission_decision(
+    policy_json: &str,
+    tool_id: &str,
+    arguments_json: &str,
+) -> PyResult<String> {
+    let policy: crate::core::PermissionPolicy =
+        decode_json(policy_json, "permission policy").map_err(PyValueError::new_err)?;
+    let arguments: serde_json::Value =
+        decode_json(arguments_json, "tool arguments").map_err(PyValueError::new_err)?;
+    let decision = crate::core::provided_tool_permission_decision(&policy, tool_id, &arguments);
+    let encoded: serde_json::Value =
+        serde_json::to_value(decision).map_err(|error| PyValueError::new_err(error.to_string()))?;
+    Ok(encoded.as_str().unwrap_or_default().to_owned())
 }
 
 /// A bash call a restored Session saved, held to the Host's current timeouts

@@ -120,6 +120,60 @@ def test_before_send_drops_a_write_to_a_read_only_file_system():
     assert _before_send_cli(cast(Event, {}), hint) is None
 
 
+def test_before_send_drops_a_denied_registry_lock_inside_a_shutdown_group():
+    denied = PermissionError(errno.EACCES, "Permission denied", "/s/active/.registry")
+    group = BaseExceptionGroup("Failed to shut down session adapters", [denied])
+    hint = cast(Hint, {"exc_info": (type(group), group, None)})
+
+    assert _before_send_cli(cast(Event, {}), hint) is None
+
+
+def test_before_send_drops_nested_groups_of_environmental_errors():
+    denied = PermissionError(errno.EACCES, "Permission denied", "/s/active/.registry")
+    inner = BaseExceptionGroup("Failed to shut down session adapters", [denied])
+    outer = BaseExceptionGroup("", [inner, ConnectionResetError(errno.ECONNRESET, "")])
+    hint = cast(Hint, {"exc_info": (type(outer), outer, None)})
+
+    assert _before_send_cli(cast(Event, {}), hint) is None
+
+
+def test_before_send_keeps_a_bug_unwrapped_from_its_own_group():
+    try:
+        try:
+            raise BaseExceptionGroup("", [RuntimeError("bug")])
+        except BaseExceptionGroup as group:
+            raise group.exceptions[0]
+    except RuntimeError as unwrapped:
+        hint = cast(Hint, {"exc_info": (type(unwrapped), unwrapped, None)})
+
+    assert _before_send_cli(cast(Event, {}), hint) is not None
+
+
+def test_before_send_keeps_a_shutdown_group_with_a_real_bug():
+    denied = PermissionError(errno.EACCES, "Permission denied", "/s/active/.registry")
+    group = BaseExceptionGroup("Failed to shut down", [denied, RuntimeError("bug")])
+    hint = cast(Hint, {"exc_info": (type(group), group, None)})
+
+    assert _before_send_cli(cast(Event, {}), hint) is not None
+
+
+def test_before_send_drops_a_file_the_os_does_not_permit():
+    error = PermissionError(
+        errno.EPERM, "Operation not permitted", "/s/active/.registry"
+    )
+    hint = cast(Hint, {"exc_info": (type(error), error, None)})
+
+    assert _before_send(cast(Event, {}), hint) is None
+    assert _before_send_cli(cast(Event, {}), hint) is None
+
+
+def test_before_send_keeps_a_not_permitted_error_without_a_file():
+    error = PermissionError(errno.EPERM, "Operation not permitted")
+    hint = cast(Hint, {"exc_info": (type(error), error, None)})
+
+    assert _before_send_cli(cast(Event, {}), hint) is not None
+
+
 @pytest.mark.parametrize(
     "network_error",
     [

@@ -40,6 +40,7 @@ from vibe.core.hooks.models import (
     RuntimeHookDefinition,
 )
 from vibe.observability.logging import logger
+from vibe.utils.session_environment import fallback_cwd
 
 HOOKS_METHODS = frozenset({"hooks/delete", "hooks/list", "hooks/save"})
 
@@ -162,7 +163,7 @@ def _written(hook: HookEntry) -> dict[str, Any]:
 
 
 def _cwd(value: str | None) -> Path:
-    return Path(value or Path.cwd()).expanduser().resolve()
+    return Path(value or fallback_cwd()).expanduser().resolve()
 
 
 def _same(path: Path, other: Path) -> bool:

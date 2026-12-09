@@ -1,7 +1,5 @@
 //! Paint prepared transcript entries without cloning owned text.
 
-use std::borrow::Cow;
-
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
@@ -9,6 +7,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 
 use super::entry::{RenderedEntry, RenderedParts};
+use crate::selection::Fold;
 use crate::ui::markdown::{self, Link, PreparedMarkdown};
 
 pub(super) fn entry(
@@ -18,7 +17,7 @@ pub(super) fn entry(
     height: u16,
     rendered: RenderedEntry,
     prewrapped: bool,
-    decorate: impl FnOnce(&mut Buffer, Vec<Link>),
+    decorate: impl FnOnce(&mut Buffer, Rect, u16, &[Line<'static>], &[Option<Fold>], Vec<Link>),
 ) -> i32 {
     let bottom = y + height as i32;
     let viewport_top = area.y as i32;
@@ -39,20 +38,24 @@ pub(super) fn entry(
     let RenderedParts { lines, prepared } = rendered.into_parts();
     let linked = prepared.as_deref().map_or(&lines, PreparedMarkdown::linked);
     let screen_links = markdown::screen_links(linked, prewrapped, rect, offset);
-    let lines: Cow<[Line<'static>]> = match &prepared {
-        Some(prepared) => Cow::Borrowed(prepared.lines()),
-        None => Cow::Owned(lines.into_lines()),
-    };
-    report_overflow(&lines, area.width);
+    let (painted_lines, folds) = (linked.lines(), linked.folds());
+    report_overflow(painted_lines, area.width);
     if prewrapped {
-        paint_prewrapped(frame.buffer_mut(), rect, offset, &lines);
+        paint_prewrapped(frame.buffer_mut(), rect, offset, painted_lines);
     } else {
-        let paragraph = Paragraph::new(lines.into_owned())
+        let paragraph = Paragraph::new(painted_lines.to_vec())
             .wrap(Wrap { trim: false })
             .scroll((offset, 0));
         frame.render_widget(paragraph, rect);
     }
-    decorate(frame.buffer_mut(), screen_links);
+    decorate(
+        frame.buffer_mut(),
+        rect,
+        offset,
+        painted_lines,
+        folds,
+        screen_links,
+    );
     bottom
 }
 

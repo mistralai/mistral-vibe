@@ -90,7 +90,11 @@ fn rows(app: &App) -> Vec<Vec<Spot>> {
         painted.map(|c| Spot::Chrome(*c)).collect()
     };
     let chips = painted(app).into_iter().map(Spot::Item).collect();
-    let title = chrome(&[Chrome::Model, Chrome::Thinking, Chrome::Mode]);
+    // An approval or question box replaces the input box, title included.
+    let title = match app.approval.open || app.question_app.open {
+        true => Vec::new(),
+        false => chrome(&[Chrome::Model, Chrome::Thinking, Chrome::Mode]),
+    };
     let footer = chrome(&[Chrome::Cwd, Chrome::Context]);
     let mut rows = vec![chips, title, footer];
     rows.retain(|row| !row.is_empty());
@@ -258,7 +262,9 @@ pub fn hints(app: &App) -> Option<Vec<Hint>> {
         return None;
     }
     if crate::session_nav::active(app) {
-        return crate::session_nav::hints(app);
+        // An approval or question box lays out before the frame lists the conversation's items.
+        let unlisted = vec![(key::NAV, action::NAVIGATE), (key::ESC, action::LEAVE)];
+        return crate::session_nav::hints(app).or(Some(unlisted));
     }
     let verb = match current(app)? {
         Spot::Item(_) | Spot::Chrome(Chrome::Context) => action::OPEN,
