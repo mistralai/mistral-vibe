@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import aclosing, suppress
+from contextlib import aclosing
 from dataclasses import dataclass
 import logging
 from typing import TYPE_CHECKING, cast
@@ -24,6 +24,7 @@ from mistralai_vibe_local_harness.session_api.app_server.session.procedures impo
     EventsReadParams,
     SessionReadParams,
     SessionReadResponse,
+    SubagentSession,
     SubagentsListParams,
     SubagentsListResponse,
 )
@@ -74,35 +75,61 @@ class SessionApiStreams:
         transport: LocalSessionApiTransport | TargetSessionApiTransport,
         *,
         strict: bool = False,
+        follow_children: bool = True,
+        include_child_history: bool = True,
+        on_child_error: Callable[[], None] | None = None,
+        on_listed: Callable[[Sequence[SubagentSession]], None] | None = None,
     ) -> None:
         self._transport = transport
         self._strict = strict
+        self._follow_children = follow_children
+        self._include_child_history = include_child_history
+        self._on_child_error = on_child_error
+        self._on_listed = on_listed
         self._root_id = transport.session_id
         self._queue: asyncio.Queue[SessionBatch | _StreamEnded | None] = asyncio.Queue()
         self._followers: dict[str, asyncio.Task[None]] = {}
         self._child_reads: dict[str, SessionRead] = {}
         self._opened_children: set[str] = set()
+        self._pending_children: set[str] = set()
         self._observed: dict[str, dict[str, None]] = {}
         self._ended: set[str] = set()
         self._stopped = False
         self._changed = asyncio.Event()
 
+    @property
+    def follow_children(self) -> bool:
+        return self._follow_children
+
+    @property
+    def include_child_history(self) -> bool:
+        return self._include_child_history
+
+    def configure_children(self, *, follow: bool, include_history: bool) -> None:
+        self._follow_children = follow
+        self._include_child_history = include_history
+
     async def start(self, after_event_id: str) -> None:
         """Open the root's stream after the bookmark of the root's read.
 
-        Also lists the root's subagents (``app_server/subagents/list``), reads
-        each one with ``transport.read_with_extensions`` and opens its stream
-        after that read's bookmark. The reads are kept: see ``child_reads``. A
-        subagent that cannot be read is logged and skipped, and so is the whole
-        list when it cannot be read: the root still opens without its subagents.
-        With ``strict``, either failure is raised instead.
+        When ``follow_children`` is true, also lists the root's subagents
+        (``app_server/subagents/list``), reads each one with
+        ``transport.read_with_extensions`` and opens its stream after that
+        read's bookmark. Callers consume those reads with ``take_child_reads``
+        so they are not retained. A subagent that cannot be read is logged and
+        skipped, and so is the whole list when it cannot be read: the root
+        still opens without its subagents. With ``strict``, either failure is
+        raised instead.
         """
         self._follow(self._root_id, after_event_id)
+        if not self._follow_children:
+            return
         try:
             child_ids = await self._list_subagents()
         except Exception:
             if self._strict:
                 raise
+            self._record_child_error()
             logger.warning(
                 "Could not list the subagents of Session %s",
                 self._root_id,
@@ -111,13 +138,17 @@ class SessionApiStreams:
             return
         for child_id in child_ids:
             try:
-                await self.add_child(child_id)
+                read = await self.add_child(child_id)
             except Exception:
                 if self._strict:
                     raise
+                self._record_child_error()
                 logger.warning(
                     "Could not open subagent Session %s", child_id, exc_info=True
                 )
+            else:
+                if read is not None:
+                    self._child_reads[child_id] = read
 
     async def unfollowed_children(self) -> list[str]:
         """The root's subagents (``app_server/subagents/list``) not followed yet."""
@@ -128,37 +159,71 @@ class SessionApiStreams:
         ]
 
     def child_reads(self) -> dict[str, SessionRead]:
-        """The read of each subagent opened so far, taken just before its stream opened."""
+        """The unread initial reads of subagents opened by ``start``."""
         return dict(self._child_reads)
+
+    def take_child_reads(self) -> dict[str, SessionRead]:
+        reads = self._child_reads
+        self._child_reads = {}
+        return reads
+
+    async def list_subagents(self) -> list[str]:
+        return await self._list_subagents()
 
     async def add_child(
         self,
         session_id: str,
         adopt: Callable[[SessionRead], Awaitable[None]] | None = None,
+        *,
+        follow: bool = True,
     ) -> SessionRead | None:
-        """Read and open one subagent's stream, once; None when it was already open.
+        """Read one subagent, once (and optionally open its stream); None when already open.
 
         ``adopt`` takes the read before the stream opens. When the read or
         ``adopt`` raises, the subagent is neither followed nor open, so a later
         call reads it again.
         """
-        if session_id in self._opened_children:
+        if self._stopped or session_id in self._opened_children:
             return None
         self._opened_children.add(session_id)
+        params = (
+            SessionReadParams(session_id=session_id, history=_ALL, turns=_LATEST_TURN)
+            if self._include_child_history
+            else SessionReadParams(session_id=session_id)
+        )
         try:
-            read = await self._transport.read_with_extensions(
-                SessionReadParams(
-                    session_id=session_id, history=_ALL, turns=_LATEST_TURN
-                )
-            )
+            read = await self._transport.read_with_extensions(params)
+            if self._stopped:
+                self._opened_children.discard(session_id)
+                return None
             if adopt is not None:
                 await adopt(read)
         except BaseException:
             self._opened_children.discard(session_id)
             raise
-        self._child_reads[session_id] = read
-        self._follow(session_id, read[0].last_event_id)
+        if self._stopped:
+            self._opened_children.discard(session_id)
+            return None
+        self._ended.discard(session_id)
+        if follow:
+            self._follow(session_id, read[0].last_event_id)
+        else:
+            self._pending_children.add(session_id)
         return read
+
+    def start_child(self, session_id: str, after_event_id: str) -> None:
+        self._pending_children.discard(session_id)
+        if self._stopped or session_id in self._followers:
+            return
+        self._ended.discard(session_id)
+        self._follow(session_id, after_event_id)
+
+    def release_child(self, session_id: str) -> bool:
+        if session_id not in self._pending_children:
+            return False
+        self._pending_children.discard(session_id)
+        self._opened_children.discard(session_id)
+        return True
 
     async def __aiter__(self) -> AsyncIterator[SessionBatch]:
         """Every batch of every followed Session, in the order each arrives.
@@ -216,14 +281,29 @@ class SessionApiStreams:
             await self._changed.wait()
 
     async def close(self) -> None:
-        followers, self._followers = self._followers, {}
-        for task in followers.values():
-            task.cancel()
-        for task in followers.values():
-            with suppress(asyncio.CancelledError):
-                await task
         self._stop()
-        self._queue.put_nowait(None)
+        self._child_reads.clear()
+        self._pending_children.clear()
+        followers = list(self._followers.items())
+        for _, task in followers:
+            if not task.cancelling():
+                task.cancel()
+        current = asyncio.current_task()
+        cancels_before = current.cancelling() if current is not None else 0
+        try:
+            for session_id, task in followers:
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    if not task.done() or (
+                        current is not None and current.cancelling() > cancels_before
+                    ):
+                        raise
+                finally:
+                    if task.done():
+                        self._followers.pop(session_id, None)
+        finally:
+            self._queue.put_nowait(None)
 
     def _follow(self, session_id: str, after_event_id: str) -> None:
         self._followers[session_id] = asyncio.create_task(
@@ -248,7 +328,7 @@ class SessionApiStreams:
         self._queue.put_nowait(_StreamEnded(session_id, error))
 
     async def _list_subagents(self) -> list[str]:
-        child_ids: list[str] = []
+        items: list[SubagentSession] = []
         cursor: str | None = None
         while True:
             response = await self._transport.request(
@@ -258,15 +338,20 @@ class SessionApiStreams:
                 ),
                 SubagentsListResponse,
             )
-            child_ids.extend(item.session.id for item in response.items)
+            items.extend(response.items)
             cursor = response.next_cursor
             if cursor is None:
-                return child_ids
+                if self._on_listed is not None:
+                    self._on_listed(items)
+                return [item.session.id for item in items]
 
     def _end(self, ended: _StreamEnded) -> None:
         """Drop a Session whose stream ended; its waiters stop waiting."""
         self._followers.pop(ended.session_id, None)
         if ended.session_id != self._root_id:
+            if ended.error is not None:
+                self._opened_children.discard(ended.session_id)
+                self._record_child_error()
             logger.warning(
                 "Stopped following subagent Session %s",
                 ended.session_id,
@@ -274,6 +359,10 @@ class SessionApiStreams:
             )
         self._ended.add(ended.session_id)
         self._notify()
+
+    def _record_child_error(self) -> None:
+        if self._on_child_error is not None:
+            self._on_child_error()
 
     def _stop(self) -> None:
         self._stopped = True
@@ -284,4 +373,4 @@ class SessionApiStreams:
         self._changed = asyncio.Event()
 
 
-__all__ = ["REMEMBERED_EVENT_IDS", "SessionApiStreams", "SessionBatch"]
+__all__ = ["REMEMBERED_EVENT_IDS", "SessionApiStreams", "SessionBatch", "SessionRead"]

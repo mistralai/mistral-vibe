@@ -106,7 +106,9 @@ fn rows(app: &mut App, width: u16, max_rows: u16) -> ApprovalRows {
         )
     };
     let title_style = theme::text(theme::warning()).add_modifier(Modifier::BOLD);
-    let help = super::hint_line::lines(HELP, width);
+    // Navigation mode over the box shows its own keys instead.
+    let nav = crate::rail::nav::hints(app);
+    let help = super::hint_line::lines(nav.as_deref().unwrap_or(HELP), width);
     let reserved = options.len() + 2 + help.len();
     let title_limit = (max_rows as usize).saturating_sub(reserved);
     let title =

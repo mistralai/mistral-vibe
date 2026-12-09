@@ -220,7 +220,9 @@ fn handle_browser_sign_in(state: &mut OnboardingState, key: KeyEvent) -> Option<
 fn handle_api_key(state: &mut OnboardingState, key: KeyEvent) -> Option<Action> {
     match key.code {
         KeyCode::Esc => {
-            state.screen = if state.context.supports_browser_sign_in || state.context.oidc_enabled {
+            state.screen = if state.context.supports_browser_sign_in
+                || (state.context.oidc_enabled && state.provider_choice.is_none())
+            {
                 Screen::AuthMethod
             } else {
                 state.before_auth()

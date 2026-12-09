@@ -18,6 +18,8 @@ from pydantic import JsonValue
 from vibe.app_server.smart_approve._classifier import ClassifierRoute, ModelClassifier
 from vibe.app_server.smart_approve._local import LocalToolPolicy
 from vibe.app_server.smart_approve._policy import (
+    ClassificationRecorder,
+    ClassificationTelemetry,
     SmartApprovePolicy,
     SmartApproveSessions,
 )
@@ -156,6 +158,47 @@ class _SessionReports:
         return self._budget()
 
 
+class _ClassificationSinkTelemetry:
+    __slots__ = ("_sink",)
+
+    def __init__(self, sink: ClassificationSink) -> None:
+        self._sink = sink
+
+    def tool_classification(self, properties: Mapping[str, JsonValue]) -> None:
+        self._sink(properties)
+
+
+def smart_approve_policy(
+    *,
+    routes: ClassifierRoutes,
+    sessions: SmartApproveSessions,
+    telemetry: ClassificationTelemetry | ClassificationSink,
+    session_id: Callable[[], str],
+    fallback_route: Callable[[], ClassifierRoute],
+    metadata: Callable[[], Mapping[str, str]],
+    affinity_id: Callable[[], str | None],
+    request_sent: Callable[[RequestSentTelemetry], None],
+    budget: Callable[[], SharedCompletionBudget | None],
+    record: ClassificationRecorder | None = None,
+) -> SmartApprovePolicy:
+    """Build one Session's ``SmartApprovePolicy``, reading its adopted route.
+
+    ``record`` persists each settled call's classification, where the caller
+    keeps it; the local runtime's records ride on its tool results instead.
+    """
+    reports = _SessionReports(
+        metadata=metadata,
+        affinity_id=affinity_id,
+        request_sent=request_sent,
+        budget=budget,
+    )
+    classifier = ModelClassifier(
+        lambda: routes.current(session_id(), fallback_route), reports
+    )
+    sink = _ClassificationSinkTelemetry(telemetry) if callable(telemetry) else telemetry
+    return SmartApprovePolicy(classifier, sink, sessions, record)
+
+
 def local_tool_policy(
     *,
     routes: ClassifierRoutes,
@@ -174,16 +217,17 @@ def local_tool_policy(
     own = slot.route
     if own is None:
         raise ValueError("the slot carries no classifier route")
-    reports = _SessionReports(
+    policy = smart_approve_policy(
+        routes=routes,
+        sessions=sessions,
+        telemetry=slot,
+        session_id=slot.session_id,
+        fallback_route=own,
         metadata=metadata,
         affinity_id=affinity_id,
         request_sent=request_sent,
         budget=budget,
     )
-    classifier = ModelClassifier(
-        lambda: routes.current(slot.session_id(), own), reports
-    )
-    policy = SmartApprovePolicy(classifier, slot, sessions)
     return LocalToolPolicy(policy, slot.root_session_id)
 
 
@@ -192,4 +236,5 @@ __all__ = [
     "ClassifierRoutes",
     "SmartApproveSlot",
     "local_tool_policy",
+    "smart_approve_policy",
 ]

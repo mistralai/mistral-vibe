@@ -130,4 +130,27 @@ class SubagentPermissions:
         return self._session.under(self._tools_for(lambda: live.config), config, live)
 
 
-__all__ = ["SubagentPermissions", "narrower"]
+def within_ceiling(
+    agent_type: str, ceiling: Mapping[Any, str], resolver: PermissionResolver
+) -> PermissionResolver:
+    """``resolver``, refusing first a builtin the profile's tool ceiling denies:
+    one its ``enabled_tools`` or ``disabled_tools`` leave out, or one it sets
+    to ``never``.
+
+    A local child's tool modes are narrowed to the ceiling. A target
+    subagent's calls reach the app server's approval gate instead, which asks
+    this resolver.
+    """
+
+    async def resolve(builtin: str, arguments: Mapping[str, Any]) -> PermissionOutcome:
+        if ceiling.get(builtin) == "deny":
+            return PermissionOutcome(
+                decision="deny",
+                reason=f"Tool '{builtin}' is not available to agent '{agent_type}'",
+            )
+        return await resolver(builtin, dict(arguments))
+
+    return resolve
+
+
+__all__ = ["SubagentPermissions", "narrower", "within_ceiling"]

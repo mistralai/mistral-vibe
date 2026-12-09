@@ -83,20 +83,33 @@ pub fn follow_model(app: &mut App, client: &Arc<Client>) {
     read(app, client);
 }
 
+/// Whether a refresh for `model` still needs `providerAuth/read` when a
+/// `switch_api_key` offer is present (skipped once `auth` is cached for that model).
+pub fn needs_auth_read(app: &App, model: &str) -> bool {
+    app.whoami
+        .hit(model)
+        .is_none_or(|cached| cached.auth.is_none())
+}
+
 fn read(app: &mut App, client: &Arc<Client>) {
     let Some(session_id) = app.session.session_id.clone() else {
         return;
     };
     let model = account_model(app).to_owned();
+    let read_auth = needs_auth_read(app, &model);
     app.whoami.mark_read(clock::real_now(), model.clone());
     let client = client.clone();
     crate::ui_event::spawn(app, async move {
-        let reads = post_ready::read(&client, &session_id).await;
+        let reads = if read_auth {
+            post_ready::read(&client, &session_id).await
+        } else {
+            post_ready::read_identity_account(&client, &session_id).await
+        };
         AccountRead { model, reads }
     });
 }
 
-/// Keep a successful re-read and sync the plan offer to it; a failed one, or one whose billing call failed, leaves the last known usage.
+/// Keep a successful re-read and sync the plan offer to it; a failed one, or one whose billing or auth call failed, leaves the last known usage and auth.
 /// A failed read for a model not read yet is asked again shortly by `follow_model`.
 pub fn apply(app: &mut App, read: AccountRead) {
     let Some(mut reads) = read.reads else {
@@ -104,16 +117,24 @@ pub fn apply(app: &mut App, read: AccountRead) {
         crate::startup::banners::sync_plan_offer(app);
         return;
     };
-    let previous = app
-        .whoami
-        .hit(&read.model)
-        .and_then(|cached| cached.account.get("budget"))
-        .filter(|budget| !budget.is_null())
-        .cloned();
-    if let (Some(budget), Some(account)) = (previous, reads.account.as_object_mut()) {
+    let (previous_budget, previous_auth) = match app.whoami.hit(&read.model) {
+        Some(cached) => (
+            cached
+                .account
+                .get("budget")
+                .filter(|budget| !budget.is_null())
+                .cloned(),
+            cached.auth.clone(),
+        ),
+        None => (None, None),
+    };
+    if let (Some(budget), Some(account)) = (previous_budget, reads.account.as_object_mut()) {
         if account.get("budget").is_none_or(Value::is_null) {
             account.insert("budget".into(), budget);
         }
+    }
+    if reads.auth.is_none() {
+        reads.auth = previous_auth;
     }
     app.whoami.store(read.model, reads);
     crate::startup::banners::sync_plan_offer(app);

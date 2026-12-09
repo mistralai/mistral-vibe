@@ -47,6 +47,7 @@ __all__ = [
 ]
 
 _LOCK_TIMEOUT_SECONDS = 10.0
+_DEFAULTS_SETTLED_KEPT = 1000
 _FORMAT = "vibe.subscription-index/v1"
 
 
@@ -76,6 +77,11 @@ class _StoredIndexV1(BaseModel):
     claims: dict[str, str] = Field(default_factory=dict)
     # The claims of archived owners, given back when they are unarchived.
     archived_claims: dict[str, str] = Field(default_factory=dict)
+    # Not claimed: any number of sessions may wait for the same PR to merge.
+    # An older Vibe that writes the index drops it until the next rebuild.
+    archive_on_merge: dict[str, list[_IndexEntry]] = Field(default_factory=dict)
+    # An older Vibe that writes the index drops it.
+    defaults_settled: list[str] = Field(default_factory=list)
 
 
 def _entries(subscriptions: Iterable[Subscription]) -> list[_IndexEntry]:
@@ -90,6 +96,28 @@ def _entries(subscriptions: Iterable[Subscription]) -> list[_IndexEntry]:
             if subscription.is_evaluated
         )
     )
+
+
+def _archive_entries(subscriptions: Iterable[Subscription]) -> list[_IndexEntry]:
+    return list(
+        dict.fromkeys(
+            _IndexEntry(
+                routing_key=subscription.routing_key,
+                external_key=subscription.external_key,
+            )
+            for subscription in subscriptions
+            if subscription.archive_on_merge is not None
+        )
+    )
+
+
+def _set_archive_entries(
+    stored: _StoredIndexV1, session_id: str, entries: list[_IndexEntry]
+) -> None:
+    if entries:
+        stored.archive_on_merge[session_id] = entries
+    else:
+        stored.archive_on_merge.pop(session_id, None)
 
 
 def _set_entries(
@@ -119,7 +147,13 @@ class SubscriptionIndex:
         self, session_id: str, subscriptions: Sequence[Subscription]
     ) -> None:
         entries = _entries(subscriptions)
-        await self._mutate(lambda stored: _set_entries(stored, session_id, entries))
+        archive_entries = _archive_entries(subscriptions)
+
+        def apply(stored: _StoredIndexV1) -> None:
+            _set_entries(stored, session_id, entries)
+            _set_archive_entries(stored, session_id, archive_entries)
+
+        await self._mutate(apply)
 
     async def claim(self, session_id: str, external_key: str) -> ClaimedFrom:
         """Make ``session_id`` the owner of ``external_key``; the other
@@ -196,20 +230,30 @@ class SubscriptionIndex:
                 else:
                     del stored.claims[key]
             stored.sessions.pop(source_id, None)
+            stored.archive_on_merge.pop(source_id, None)
 
         await self._mutate(apply)
         return frozenset(moved)
 
-    async def claim_unowned(self, session_id: str, external_key: str) -> None:
+    async def claim_unowned(
+        self, session_id: str, external_key: str, *, archived_owner_counts: bool = False
+    ) -> bool:
         """Claim ``external_key`` unless another session owns it: one that
         turned auto-fix on since was the user's last choice.
         """
+        claimed = False
 
         def apply(stored: _StoredIndexV1) -> None:
-            if stored.claims.get(external_key, session_id) == session_id:
+            nonlocal claimed
+            owners = [stored.claims.get(external_key, session_id)]
+            if archived_owner_counts:
+                owners.append(stored.archived_claims.get(external_key, session_id))
+            if all(owner == session_id for owner in owners):
                 _claim(stored, session_id, external_key)
+                claimed = True
 
         await self._mutate(apply)
+        return claimed
 
     async def release(self, session_id: str, external_key: str) -> Released:
         """Returns what it released, for ``undo_release``."""
@@ -244,8 +288,27 @@ class SubscriptionIndex:
 
         await self._mutate(apply)
 
+    async def settle_default(self, external_key: str) -> None:
+        def apply(stored: _StoredIndexV1) -> None:
+            if external_key not in stored.defaults_settled:
+                stored.defaults_settled = [*stored.defaults_settled, external_key][
+                    -_DEFAULTS_SETTLED_KEPT:
+                ]
+
+        await self._mutate(apply)
+
+    async def default_settled(self, external_key: str) -> bool:
+        stored = await asyncio.to_thread(self._read)
+        return external_key in stored.defaults_settled
+
     async def owner(self, external_key: str) -> str | None:
         return (await self.owners()).get(external_key)
+
+    async def holder(self, external_key: str) -> str | None:
+        stored = await asyncio.to_thread(self._read)
+        return stored.claims.get(external_key) or stored.archived_claims.get(
+            external_key
+        )
 
     async def owners(self) -> dict[str, str]:
         stored = await asyncio.to_thread(self._read)
@@ -254,6 +317,7 @@ class SubscriptionIndex:
     async def archive(self, session_id: str) -> None:
         def apply(stored: _StoredIndexV1) -> None:
             _set_entries(stored, session_id, [])
+            _set_archive_entries(stored, session_id, [])
             for key in _owned_by(stored.claims, session_id):
                 stored.archived_claims[key] = stored.claims.pop(key)
 
@@ -263,12 +327,14 @@ class SubscriptionIndex:
         self, session_id: str, subscriptions: Sequence[Subscription]
     ) -> None:
         entries = _entries(subscriptions)
+        archive_entries = _archive_entries(subscriptions)
 
         def apply(stored: _StoredIndexV1) -> None:
             for key in _owned_by(stored.archived_claims, session_id):
                 del stored.archived_claims[key]
                 stored.claims.setdefault(key, session_id)
             _set_entries(stored, session_id, entries)
+            _set_archive_entries(stored, session_id, archive_entries)
 
         await self._mutate(apply)
 
@@ -279,6 +345,7 @@ class SubscriptionIndex:
         def apply(stored: _StoredIndexV1) -> None:
             for session_id in gone:
                 stored.sessions.pop(session_id, None)
+                stored.archive_on_merge.pop(session_id, None)
             stored.claims = {
                 key: owner for key, owner in stored.claims.items() if owner not in gone
             }
@@ -320,11 +387,16 @@ class SubscriptionIndex:
             for key, owner in list(stored.claims.items()):
                 if owner in archived:
                     stored.archived_claims[key] = stored.claims.pop(key)
+            waiting = {
+                session_id
+                for session_id in stored.archive_on_merge
+                if session_id in folders and session_id not in subscribing
+            }
             # The scan ran before the lock: a session that subscribed and
             # claimed a PR since then is read again rather than dropped.
             late = {
                 session_id: folders[session_id]
-                for session_id in unlisted - archived
+                for session_id in (unlisted - archived) | waiting
                 if (folders[session_id] / SUBSCRIPTIONS_FILE).exists()
             }
             found = {
@@ -346,8 +418,16 @@ class SubscriptionIndex:
                 for session_id, entries in stored.sessions.items()
                 if session_id not in folders
             }
+            stored.archive_on_merge = {
+                session_id: entries
+                for session_id, entries in stored.archive_on_merge.items()
+                if session_id not in folders
+            }
             for session_id, subscriptions in found.items():
                 _set_entries(stored, session_id, _entries(subscriptions))
+                _set_archive_entries(
+                    stored, session_id, _archive_entries(subscriptions)
+                )
 
         await self._mutate(apply)
 
@@ -361,10 +441,13 @@ class SubscriptionIndex:
 
     async def subscribed_sessions(self) -> dict[str, frozenset[str]]:
         stored = await asyncio.to_thread(self._read)
-        return {
-            session_id: frozenset(entry.external_key for entry in entries)
-            for session_id, entries in stored.sessions.items()
-        }
+        sessions: dict[str, frozenset[str]] = {}
+        for watched in (stored.sessions, stored.archive_on_merge):
+            for session_id, entries in watched.items():
+                sessions[session_id] = sessions.get(session_id, frozenset()) | {
+                    entry.external_key for entry in entries
+                }
+        return sessions
 
     def _read(self) -> _StoredIndexV1:
         try:
@@ -425,7 +508,15 @@ class SubscriptionIndex:
 
     async def _write(self, stored: _StoredIndexV1) -> None:
         self._path.touch(mode=0o600, exist_ok=True)
-        await atomic_replace(self._path, stored.model_dump_json(indent=2) + "\n")
+        # Left out while empty, so a build without them still reads the index.
+        exclude = {
+            name
+            for name in ("archive_on_merge", "defaults_settled")
+            if not getattr(stored, name)
+        }
+        await atomic_replace(
+            self._path, stored.model_dump_json(indent=2, exclude=exclude or None) + "\n"
+        )
 
 
 @dataclass(frozen=True, slots=True)

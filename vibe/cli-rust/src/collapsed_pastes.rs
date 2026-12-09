@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 
 /// Bound on remembered collapsed pastes; an older one is sent without a marker.
 pub const MAX_COLLAPSED_PASTES: usize = 64;
+/// Pastes past this many in one message never show in full: their open state is one bit each.
+pub const MAX_OPENABLE: usize = 64;
 const MARKER: &str = "vibe.collapsed_paste";
 
 /// Texts collapsed in the composer, remembered so the prompts sending them
@@ -89,14 +91,24 @@ pub fn label(chars: usize) -> String {
     format!("[Pasted {chars} characters]")
 }
 
-/// A sent message's text with its marked pastes collapsed, and the spans a
-/// renderer colors: each placeholder, plus each plugin mention once
-/// `display_content::render` adds them.
+/// A sent message's text with its marked pastes collapsed or in full, the spans a
+/// renderer colors (each placeholder, plus each plugin mention once
+/// `display_content::render` adds them), and where each paste sits.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Collapsed {
     pub text: String,
     /// Byte ranges of the colored spans in `text`, in order.
     pub marks: Vec<Range<usize>>,
+    /// Byte ranges of the pastes in `text`, placeholders or full text, in order.
+    pub pastes: Vec<Range<usize>>,
+}
+
+/// A run of one line: colored when `marked`, part of the paste at index `pasted` when set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Run<'t> {
+    pub text: &'t str,
+    pub marked: bool,
+    pub pasted: Option<usize>,
 }
 
 impl From<String> for Collapsed {
@@ -104,6 +116,7 @@ impl From<String> for Collapsed {
         Self {
             text,
             marks: Vec::new(),
+            pastes: Vec::new(),
         }
     }
 }
@@ -115,56 +128,59 @@ impl From<&str> for Collapsed {
 }
 
 impl Collapsed {
-    /// `prefix` then the first `max_chars` characters, with the marks
-    /// shifted after the prefix and clipped to what is kept.
+    /// `prefix` then the first `max_chars` characters, with the marks and
+    /// pastes shifted after the prefix and clipped to what is kept.
     pub fn truncated(&self, prefix: &str, max_chars: usize) -> Self {
         let kept = self
             .text
             .char_indices()
             .nth(max_chars)
             .map_or(self.text.len(), |(at, _)| at);
-        let marks = self
-            .marks
-            .iter()
-            .filter(|range| range.start < kept)
-            .map(|range| prefix.len() + range.start..prefix.len() + range.end.min(kept))
-            .collect();
+        let clip = |ranges: &[Range<usize>]| {
+            ranges
+                .iter()
+                .filter(|range| range.start < kept)
+                .map(|range| prefix.len() + range.start..prefix.len() + range.end.min(kept))
+                .collect()
+        };
         Self {
             text: format!("{prefix}{}", &self.text[..kept]),
-            marks,
+            marks: clip(&self.marks),
+            pastes: clip(&self.pastes),
         }
     }
 
-    /// Each line of the text, cut into `(segment, is_marked)` runs.
-    pub fn lines(&self) -> impl Iterator<Item = Vec<(&str, bool)>> {
+    /// Each line of the text, cut into runs wherever a mark or a paste starts or ends.
+    pub fn lines(&self) -> impl Iterator<Item = Vec<Run<'_>>> {
         self.text.lines().map(|line| {
             let line_start = line.as_ptr() as usize - self.text.as_ptr() as usize;
-            segments(line, line_start, &self.marks)
+            self.runs(line, line_start)
         })
     }
-}
 
-/// `line`, starting at byte `line_start` of the text, cut into plain and
-/// marked segments; a mark never spans lines.
-fn segments<'t>(line: &'t str, line_start: usize, marks: &[Range<usize>]) -> Vec<(&'t str, bool)> {
-    let line_end = line_start + line.len();
-    let mut out = Vec::new();
-    let mut at = 0;
-    for range in marks
-        .iter()
-        .filter(|range| range.start >= line_start && range.end <= line_end)
-    {
-        let (start, end) = (range.start - line_start, range.end - line_start);
-        if start > at {
-            out.push((&line[at..start], false));
-        }
-        out.push((&line[start..end], true));
-        at = end;
+    /// `line`, starting at byte `line_start` of the text, cut at each mark and paste edge inside it.
+    fn runs<'t>(&self, line: &'t str, line_start: usize) -> Vec<Run<'t>> {
+        let line_end = line_start + line.len();
+        let mut cuts: Vec<usize> = (self.marks.iter().chain(&self.pastes))
+            .flat_map(|range| [range.start, range.end])
+            .filter(|&at| at > line_start && at < line_end)
+            .collect();
+        cuts.push(line_end);
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut from = line_start;
+        cuts.into_iter()
+            .map(|to| {
+                let run = Run {
+                    text: &line[from - line_start..to - line_start],
+                    marked: self.marks.iter().any(|range| range.contains(&from)),
+                    pasted: self.pastes.iter().position(|range| range.contains(&from)),
+                };
+                from = to;
+                run
+            })
+            .collect()
     }
-    if at < line.len() || out.is_empty() {
-        out.push((&line[at..], false));
-    }
-    out
 }
 
 /// `text` with each marked paste shown as its `[Pasted n characters]` placeholder.
@@ -174,21 +190,49 @@ pub fn collapse(text: &str, display: Option<&Value>) -> String {
 
 /// `collapse`, keeping where each placeholder lands in the collapsed text.
 pub fn collapse_marked(text: &str, display: Option<&Value>) -> Collapsed {
+    mark(text, display, 0)
+}
+
+/// `text` with each marked paste as its placeholder, or in full when `open` sets its bit, keeping where each lands.
+pub fn mark(text: &str, display: Option<&Value>, open: u64) -> Collapsed {
     let mut out = String::with_capacity(text.len());
-    let mut placeholders = Vec::new();
+    let (mut marks, mut pastes) = (Vec::new(), Vec::new());
     let mut at = 0;
-    for (start, end, chars) in ranges(text, display) {
+    for (index, (start, end, chars)) in ranges(text, display).into_iter().enumerate() {
         out.push_str(&text[at..start]);
         let from = out.len();
-        out.push_str(&label(chars));
-        placeholders.push(from..out.len());
+        if is_open(open, index) {
+            out.push_str(&text[start..end]);
+        } else {
+            out.push_str(&label(chars));
+            marks.push(from..out.len());
+        }
+        pastes.push(from..out.len());
         at = end;
     }
     out.push_str(&text[at..]);
     Collapsed {
         text: out,
-        marks: placeholders,
+        marks,
+        pastes,
     }
+}
+
+/// Whether the paste at `index` shows in full under the `open` bits; past the 64th, none does.
+pub fn is_open(open: u64, index: usize) -> bool {
+    index < MAX_OPENABLE && open & (1 << index) != 0
+}
+
+/// How many pastes `display` marks at most, without reading the text they sit in.
+pub fn marker_count(display: Option<&Value>) -> usize {
+    display
+        .and_then(|display| display.get("content"))
+        .and_then(Value::as_array)
+        .map_or(0, |blocks| {
+            (blocks.iter())
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some(MARKER))
+                .count()
+        })
 }
 
 /// The byte ranges of `text` its display content marks as collapsed pastes,

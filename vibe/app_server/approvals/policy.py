@@ -57,9 +57,10 @@ class GatedCall:
 
 
 @dataclass(frozen=True, slots=True)
-class PushHold:
+class GitHold:
     reason: str
     can_remember: bool = False
+    kind: Literal["risky_push", "skipped_hooks"] = "risky_push"
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,7 +84,7 @@ class RuleOutcome:
     ``"reads all of ..."``); ``None`` when nothing."""
     powershell: bool = False
     """The shell line is PowerShell, which main's whole-line scan cannot read."""
-    push_hold: PushHold | None = None
+    git_hold: GitHold | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,9 +153,9 @@ __all__ = [
     "ConversationFacts",
     "Deny",
     "GatedCall",
+    "GitHold",
     "PolicyAnswer",
     "PolicyDecision",
-    "PushHold",
     "RuleOutcome",
     "Settlement",
     "ToolCallPolicy",

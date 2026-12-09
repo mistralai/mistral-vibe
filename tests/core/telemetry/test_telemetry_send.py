@@ -17,6 +17,7 @@ from vibe.core.telemetry.build_metadata import (
     build_request_metadata,
 )
 from vibe.core.telemetry.send import (
+    SkillCounts,
     TelemetryClient,
     config_snapshot,
     send_unified_subagent_tool_call_finished,
@@ -412,7 +413,7 @@ class TestTelemetryClient:
 
         client.send_new_session(
             has_agents_md=True,
-            nb_skills=2,
+            skills=SkillCounts(loaded=2, load_failures=0, by_source={}),
             nb_mcp_servers=1,
             nb_models=3,
             has_outside_workdir_deny=False,
@@ -444,6 +445,29 @@ class TestTelemetryClient:
         assert type(properties["terminal_emulator"]) is str
         _assert_system_metadata(properties, TerminalEmulator.VSCODE)
 
+    def test_send_new_session_counts_skills_by_source_and_those_that_failed(
+        self, telemetry_events: list[dict[str, Any]]
+    ) -> None:
+        config = build_test_vibe_config(enable_telemetry=True)
+        client = TelemetryClient(config_getter=lambda: config)
+
+        client.send_new_session(
+            has_agents_md=False,
+            skills=SkillCounts(
+                loaded=3, load_failures=1, by_source={"local": 2, "registry": 1}
+            ),
+            nb_mcp_servers=0,
+            nb_models=1,
+            has_outside_workdir_deny=False,
+            nb_post_agent_scoped_hooks=0,
+            nb_post_agent_main_hooks=0,
+        )
+
+        properties = telemetry_events[0]["properties"]
+        assert properties["nb_skill_load_failures"] == 1
+        assert properties["nb_skills_local"] == 2
+        assert properties["nb_skills_registry"] == 1
+
     def test_send_new_session_reports_config_without_free_text(
         self, telemetry_events: list[dict[str, Any]]
     ) -> None:
@@ -457,7 +481,7 @@ class TestTelemetryClient:
 
         client.send_new_session(
             has_agents_md=False,
-            nb_skills=0,
+            skills=SkillCounts(loaded=0, load_failures=0, by_source={}),
             nb_mcp_servers=0,
             nb_models=1,
             has_outside_workdir_deny=False,
@@ -507,7 +531,7 @@ class TestTelemetryClient:
 
         client.send_new_session(
             has_agents_md=False,
-            nb_skills=0,
+            skills=SkillCounts(loaded=0, load_failures=0, by_source={}),
             nb_mcp_servers=0,
             nb_models=1,
             has_outside_workdir_deny=True,
@@ -1062,13 +1086,10 @@ class TestTelemetryClient:
     async def test_cli_connection_selection_attaches_auth_mechanism_and_source(
         self, monkeypatch: pytest.MonkeyPatch, mechanism: str, source: str
     ) -> None:
+        from tests.conftest import forget_env_value_origin
         from vibe.app_server._connection_protocol import ClientInfo
         from vibe.app_server._credential_selection import ConnectionCredentialSelection
-        from vibe.core.config import (
-            EnvValueOrigin,
-            forget_env_value_origin,
-            record_env_value_origin,
-        )
+        from vibe.core.config import EnvValueOrigin, record_env_value_origin
         from vibe.setup.auth._auth_mechanism import AuthMechanism, AuthMechanismSource
         from vibe.setup.auth._oidc_tenant import OidcTenantResolver
 
@@ -1078,6 +1099,13 @@ class TestTelemetryClient:
         config = build_test_vibe_config(enable_telemetry=True)
         env_key = config.get_active_provider().api_key_env_var
         if mechanism == "api_key":
+            # Loaded from $VIBE_HOME/.env at start, which still holds it.
+            from vibe.core.paths import GLOBAL_ENV_FILE
+
+            GLOBAL_ENV_FILE.path.parent.mkdir(parents=True, exist_ok=True)
+            GLOBAL_ENV_FILE.path.write_text(
+                f"{env_key}=sk-cli-secret\n", encoding="utf-8"
+            )
             monkeypatch.setenv(env_key, "sk-cli-secret")
             record_env_value_origin(
                 env_key, "sk-cli-secret", EnvValueOrigin.VIBE_HOME_ENV_FILE
@@ -1131,7 +1159,7 @@ class TestTelemetryClient:
         try:
             client.send_new_session(
                 has_agents_md=False,
-                nb_skills=0,
+                skills=SkillCounts(loaded=0, load_failures=0, by_source={}),
                 nb_mcp_servers=0,
                 nb_models=1,
                 has_outside_workdir_deny=False,

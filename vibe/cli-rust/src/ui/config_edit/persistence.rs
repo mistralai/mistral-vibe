@@ -8,8 +8,40 @@ use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
 use super::super::{list_cursor, theme};
+use super::layout::{height, paragraph};
 use crate::config::{origin_label, ConfigField};
 use crate::utils::text::ellipsize;
+
+/// Why a field the admin config sets cannot be changed here.
+pub(super) fn lock_notice(field: &ConfigField) -> Option<String> {
+    (!field.writable).then(|| {
+        format!(
+            "Set by {}: you can't change it here.",
+            origin_label("admin")
+        )
+    })
+}
+
+/// Rows under the separator: the lock notice, or the save targets.
+pub(super) fn controls_height(field: &ConfigField, width: u16) -> u16 {
+    lock_notice(field).map_or(2, |text| height(&text, width))
+}
+
+pub(super) fn controls(
+    f: &mut Frame,
+    area: Rect,
+    field: &ConfigField,
+    names: &[String],
+    selected: usize,
+) {
+    match lock_notice(field) {
+        Some(text) => f.render_widget(
+            paragraph(&text).style(Style::default().fg(theme::warning())),
+            area,
+        ),
+        None => targets(f, area, names, selected),
+    }
+}
 
 pub(super) fn inspector(f: &mut Frame, area: Rect, field: &ConfigField) {
     if area.is_empty() {
@@ -59,7 +91,7 @@ pub(super) fn inspector(f: &mut Frame, area: Rect, field: &ConfigField) {
     f.render_widget(Paragraph::new(lines), content);
 }
 
-pub(super) fn targets(f: &mut Frame, area: Rect, names: &[String], selected: usize) {
+fn targets(f: &mut Frame, area: Rect, names: &[String], selected: usize) {
     let strong = Style::default()
         .fg(theme::foreground())
         .add_modifier(Modifier::BOLD);

@@ -28,12 +28,16 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     Event,
     EventBatch,
     FailedTermination,
+    HistoryEntry,
     Page,
     ProtocolError,
     Session,
     SessionModel,
     SessionState,
+    SessionTokenUsage,
     Termination,
+    ToolCallHistoryEntry,
+    ToolResultHistoryEntry,
     TransportStreamEnded,
     TurnState,
     TurnTerminatedEvent,
@@ -50,7 +54,11 @@ from mistralai_vibe_local_harness.session_api.app_server.session.procedures impo
 )
 from mistralai_vibe_local_harness.vibe import HarnessStaleTurnError
 from vibe.app_server._session_api_subagents import SessionApiSubagents
-from vibe.app_server.protocol import SubagentInterruptOutcome, SubagentRunStatus
+from vibe.app_server.protocol import (
+    SubagentInterruptOutcome,
+    SubagentRunStatus,
+    SubagentUsage,
+)
 
 _ROOT = "root"
 
@@ -61,6 +69,9 @@ class _Subagent:
     turn_id: str | None = None
     last: Termination | None = None
     terminated: bool = False
+    created_at: int = 1
+    unreadable: bool = False
+    usage: SessionTokenUsage | None = None
     events: asyncio.Queue[ClientTransportStreamItem] = field(
         default_factory=asyncio.Queue
     )
@@ -75,6 +86,8 @@ class _Runtime:
 
     def __init__(self) -> None:
         self.subagents: dict[str, _Subagent] = {}
+        self.root_history: list[HistoryEntry] = []
+        self.root_unreadable = False
         self.interrupts: list[TurnInterruptParams] = []
         self.on_interrupt: Callable[[TurnInterruptParams], Awaitable[None]] | None = (
             None
@@ -160,12 +173,30 @@ class _Runtime:
                 else "waiting"
             ),
             termination=CancelledTermination() if subagent.terminated else None,
-            created_at=1,
+            created_at=subagent.created_at,
             updated_at=1,
         )
 
     def _read(self, params: SessionReadParams) -> SessionReadResponse:
+        if params.session_id == _ROOT:
+            if self.root_unreadable:
+                raise RuntimeError("history unavailable")
+            return SessionReadResponse(
+                state=SessionState(
+                    session=Session(
+                        id=_ROOT,
+                        root_session_id=_ROOT,
+                        status="waiting",
+                        created_at=0,
+                        updated_at=1,
+                    ),
+                    history=Page(items=self.root_history),
+                ),
+                last_event_id="read-root",
+            )
         subagent = self.subagents[params.session_id]
+        if subagent.unreadable:
+            raise RuntimeError("store unavailable")
         last = (
             [TurnState(id="last", status="terminated", termination=subagent.last)]
             if subagent.last is not None
@@ -176,6 +207,7 @@ class _Runtime:
                 session=self._session(params.session_id),
                 active_turn_id=subagent.turn_id,
                 turns=Page(items=last) if params.turns is not None else None,
+                usage=subagent.usage,
             ),
             last_event_id=f"read-{params.session_id}",
         )
@@ -800,3 +832,112 @@ async def test_statuses_come_from_each_subagents_session() -> None:
         "fail": SubagentRunStatus.FAILED,
         "gone": SubagentRunStatus.CLOSED,
     }
+
+
+def _spawn(index: int, name: str, *, at: int) -> ToolCallHistoryEntry:
+    return ToolCallHistoryEntry(
+        id=f"spawn-{index}",
+        index=index,
+        generation_status="complete",
+        created_at=at,
+        updated_at=at,
+        tool_call_id=f"typescript:{index}",
+        tool_kind="builtin",
+        name="agents.spawn",
+        arguments={"name": name, "message": "go"},
+    )
+
+
+def _failed(call: ToolCallHistoryEntry, *, at: int) -> ToolResultHistoryEntry:
+    return ToolResultHistoryEntry(
+        id=f"{call.id}-result",
+        index=call.index + 1,
+        generation_status="complete",
+        created_at=at,
+        updated_at=at,
+        tool_call_id=call.tool_call_id,
+        name="agents.spawn",
+        error=ProtocolError(message="refused"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_readings_list_each_subagent_in_spawn_order_with_its_spawn() -> None:
+    """*Prepare*: Four subagents, listed newest first. The root's history holds
+        the spawn that started the first, then a failed spawn of its name
+        before it started, then a later one; the second's spawn; the third's,
+        whose Session ended; and only a failed spawn of the fourth, which ran
+        no Turn. The second cannot be read.
+    *Do*: Read them.
+    *Assert*: Spawn order; each one's spawn is the latest call of its name
+        that did not fail before it started; the second is listed with an
+        unknown status and no usage, the third closed, the fourth failed.
+    """
+    # Prepare
+    runtime = _Runtime()
+    for session_id, name, created_at in (
+        ("fourth", "late", 60),
+        ("third", "critic", 50),
+        ("second", "builder", 30),
+        ("first", "analyst", 20),
+    ):
+        runtime.spawn(session_id, name, f"{session_id}:turn:1")
+        runtime.subagents[session_id].created_at = created_at
+    runtime.subagents["second"].unreadable = True
+    runtime.subagents["first"].usage = SessionTokenUsage(
+        input_tokens=10, output_tokens=5, cached_input_tokens=2
+    )
+    runtime.end_turn("first", CompletedTermination())
+    runtime.end_turn("third", CompletedTermination())
+    runtime.subagents["third"].terminated = True
+    runtime.subagents["fourth"].turn_id = None
+    refused, late = _spawn(1, "analyst", at=15), _spawn(6, "late", at=55)
+    runtime.root_history = [
+        _spawn(0, "analyst", at=10),
+        refused,
+        _failed(refused, at=16),
+        _spawn(3, "builder", at=25),
+        _spawn(4, "analyst", at=40),
+        _spawn(5, "critic", at=45),
+        late,
+        _failed(late, at=56),
+    ]
+
+    # Do
+    readings = await _subagents(runtime).readings(asyncio.get_running_loop().time() + 5)
+
+    # Assert
+    assert [
+        (r.session_id, r.name, r.status, r.spawn_entry_id, r.spawn_call_id)
+        for r in readings
+    ] == [
+        ("first", "analyst", SubagentRunStatus.IDLE, "spawn-0", "typescript:0"),
+        ("second", "builder", SubagentRunStatus.UNKNOWN, "spawn-3", "typescript:3"),
+        ("third", "critic", SubagentRunStatus.CLOSED, "spawn-5", "typescript:5"),
+        ("fourth", "late", SubagentRunStatus.FAILED, None, None),
+    ]
+    assert readings[0].usage == SubagentUsage(
+        input_tokens=10, output_tokens=5, cached_input_tokens=2, total_tokens=15
+    )
+    assert readings[0].agent_type == "researcher"
+    assert readings[1].usage is None
+
+
+@pytest.mark.asyncio
+async def test_readings_without_the_roots_history_keep_a_new_subagent_running() -> None:
+    """*Prepare*: A subagent with no Turn yet; the root cannot be read.
+    *Do*: Read the subagents.
+    *Assert*: It is listed running, with no spawn: nothing says its spawn failed.
+    """
+    # Prepare
+    runtime = _Runtime()
+    runtime.spawn("new", "analyst", None)
+    runtime.root_unreadable = True
+
+    # Do
+    [reading] = await _subagents(runtime).readings(
+        asyncio.get_running_loop().time() + 5
+    )
+
+    # Assert
+    assert (reading.status, reading.spawn_entry_id) == (SubagentRunStatus.RUNNING, None)

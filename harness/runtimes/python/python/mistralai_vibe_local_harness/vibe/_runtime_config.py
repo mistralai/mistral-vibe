@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, fields, replace
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol
 
@@ -466,9 +467,17 @@ class LocalRuntimeAdapterConfig:
     # Presented to a provider that asks for a client certificate (mTLS).
     client_certificate: ClientCertificate | None = None
     workspace: SessionWorkspace = field(default_factory=SessionWorkspace)
-    # The environment of commands run on the host. Commands in a Sandbox
+    # What commands run on the host add to ``base_env``. Commands in a Sandbox
     # Environment run with the sandbox's own environment and never see it.
     env: dict[str, str] = field(default_factory=dict)
+    # The environment commands run on the host start from: the bash tool, the
+    # login shell it reads, background processes and hooks. It is called at
+    # each start, so a Host that changes what children see (a credential
+    # removed, a session's own variables) reaches the next command of a
+    # running Session. ``None`` starts the bash tool, its login shell and hooks
+    # from this process's environment, and background processes from ``env``
+    # alone. See ``host_base_environment``.
+    base_env: Callable[[], Mapping[str, str]] | None = None
     command_environment: CommandEnvironment = "unix"
     shell: str | None = None
     process_authority: ProcessAuthority = "disabled"
@@ -654,6 +663,10 @@ class LocalRuntimeAdapterConfig:
             return None
         return route.max_output_tokens or REQUIRED_MAX_TOKENS_FALLBACK
 
+    def host_base_environment(self) -> Mapping[str, str]:
+        """The environment a command on the host starts from, before ``env``."""
+        return os.environ if self.base_env is None else self.base_env()
+
     def with_workspace(self, workspace: SessionWorkspace) -> LocalRuntimeAdapterConfig:
         """Return this config projected onto the Session's canonical workspace."""
         if self.workspace == workspace:
@@ -734,6 +747,7 @@ _LOCAL_RUNTIME_ADAPTER_BEHAVIOR_FIELDS = frozenset({
     "enable_system_trust_store",
     "client_certificate",
     "env",
+    "base_env",
     "command_environment",
     "shell",
     "process_authority",

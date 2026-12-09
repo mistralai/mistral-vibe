@@ -10,8 +10,8 @@ request_methods = {"providerAuth/read"}
 screen_contains = (
     "Plan: Free",
     "Key scope: workspace",
-    "You have Vibe Pro, but this API key does not use it.",
-    "quit and run vibe --setup, then choose Launch browser and sign in",
+    "You have Vibe Pro, but this API key (MISTRAL_API_KEY from your shell environment) does not use it.",
+    "MISTRAL_API_KEY in your shell environment overrides any saved sign-in or key.",
 )
 
 handshake = {

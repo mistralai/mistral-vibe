@@ -526,6 +526,22 @@ fn ctrl_x_over_the_loop_list_keeps_it_drawn_and_o_keeps_its_highlight() {
 }
 
 #[test]
+fn a_second_ctrl_x_over_the_loop_list_hands_it_the_keyboard_back() {
+    let mut app = with_loops(json!([scheduled("a", "First\nx", 290.0)]));
+    let client = Arc::new(Client::stub());
+    vibe_rs::rail::open(&mut app, &client, vibe_rs::rail::Item::Loops);
+    screen(&mut app, 120);
+    crate::support::send_key(&mut app, ctrl('x'));
+    assert_eq!(app.focus(), vibe_rs::focus::Focus::Rail);
+    screen(&mut app, 120);
+
+    crate::support::send_key(&mut app, ctrl('x'));
+
+    assert_eq!(app.focus(), vibe_rs::focus::Focus::Loops);
+    assert!(app.loops.open);
+}
+
+#[test]
 fn ctrl_x_closes_a_manager_without_its_chip_like_any_picker() {
     let mut app = with_loops(json!([]));
     app.todo_tracker
@@ -793,4 +809,30 @@ fn a_deleted_loop_hands_its_row_to_the_next_however_the_news_arrives() {
             "update first: {update_first}"
         );
     }
+}
+
+#[test]
+fn ctrl_c_closes_the_loop_list_navigation_mode_opened_over_a_question() {
+    let mut app = with_loops(json!([scheduled("l", "Build watch\nCheck it.", 290.0)]));
+    let client = Arc::new(Client::stub());
+    app.set_status(Status::Generating {
+        since: vibe_rs::clock::now(),
+    });
+    let params = json!({"callback": {
+        "callbackId": "q",
+        "detail": {"kind": "user_input", "request": {"questions": [
+            {"question": "Proceed?", "options": [{"label": "Yes"}, {"label": "No"}]},
+        ]}},
+    }});
+    assert!(vibe_rs::question_app::on_callback_call(&mut app, &params));
+    app.question_app.mount_time = None;
+    screen(&mut app, 120);
+    crate::support::send_key(&mut app, ctrl('x'));
+    vibe_rs::rail::open(&mut app, &client, vibe_rs::rail::Item::Loops);
+    assert_eq!(app.focus(), vibe_rs::focus::Focus::Loops);
+
+    crate::support::send_key(&mut app, ctrl('c'));
+
+    assert!(!app.loops.open, "Ctrl+C left the loop list open");
+    assert!(app.question_app.open);
 }

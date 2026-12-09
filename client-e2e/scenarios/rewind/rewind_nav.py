@@ -18,6 +18,8 @@ timeline: Timeline = [
     "\x1b[D",
     "\x1b[C",
     "\x1b[B",
+    # Back to "Edit message from here": on a summarize option, `q` would be typed into its field.
+    "\x1b[A",
     "q",
     take_snapshot(),
 ]

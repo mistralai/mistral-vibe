@@ -166,13 +166,19 @@ fn live_track(app: &App) -> Option<Track> {
     Some(track)
 }
 
-fn page(app: &mut App, track: &mut Track) {
-    let covered = match track.target {
+/// Rows the prompt pinned over `target`'s top covers, which a page leaves out.
+pub fn covered_rows(app: &App, target: MouseTarget) -> usize {
+    match target {
         MouseTarget::Transcript => app.view.sticky_prompt.map_or(0, |(_, rows)| rows.into()),
         _ => 0,
-    };
+    }
+}
+
+fn page(app: &mut App, track: &mut Track) {
     let (Some(position), Some(max)) = (
-        track.state.page(track.side, covered),
+        track
+            .state
+            .page(track.side, covered_rows(app, track.target)),
         track.state.max_scroll_large(),
     ) else {
         return;

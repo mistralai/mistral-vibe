@@ -1,4 +1,4 @@
-"""Bash mode owns its prefix, resets on Backspace, dispatches shell input, and folds its result."""
+"""Bash mode owns its prefix, resets on Backspace, dispatches shell input, and shows its result open."""
 
 from __future__ import annotations
 
@@ -18,17 +18,17 @@ on_request = {
 }
 
 
-# Expand the folded result to reveal its output, then collapse it again from the same
-# header row, one column over so the second press does not chain into a double click.
-_EXPAND = "\x1b[<0;1;8M\x1b[<0;1;8m"
-_COLLAPSE = "\x1b[<0;2;8M\x1b[<0;2;8m"
+# Fold the open result, then unfold it again from the same header row, one column
+# over so the second press does not chain into a double click.
+_COLLAPSE = "\x1b[<0;1;8M\x1b[<0;1;8m"
+_EXPAND = "\x1b[<0;2;8M\x1b[<0;2;8m"
 
 timeline: Timeline = [
     "!",
     "\x7f",
     "!   \r",
     "!printf hello\r",
-    _EXPAND,
     _COLLAPSE,
+    _EXPAND,
     take_snapshot(),
 ]

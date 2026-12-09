@@ -22,8 +22,9 @@ from vibe.app_server._subscription_index import (
     subscription_index,
 )
 from vibe.app_server._unified_subscriptions import (
-    apply_enabled,
+    apply_set,
     archived_session_error,
+    clear_archive_on_merge_at,
     project_subscription,
     publish_subscribed_keys,
     pull_request_routing_keys,
@@ -35,6 +36,13 @@ from vibe.app_server.protocol import (
     SubscriptionsSetResponse,
 )
 from vibe.observability.logging import logger
+
+
+async def clear_stored_archive_on_merge(session_dir: Path) -> None:
+    try:
+        await clear_archive_on_merge_at(session_dir / SUBSCRIPTIONS_FILE)
+    except SubscriptionStoreError:
+        logger.warning("Could not clear archive-on-merge", exc_info=True)
 
 
 async def set_stored_session_archived(session_dir: Path, *, archived: bool) -> None:
@@ -97,10 +105,10 @@ async def set_stored_subscription(
     auto_fixable: list[str],
     archived: bool,
 ) -> SubscriptionsSetResponse:
-    """Turn auto-fix on or off for a session no process holds (the caller
-    holds its lease): it delivers once it is loaded.
+    """Set auto-fix or archive-on-merge for a session no process holds (the
+    caller holds its lease): it acts once it is loaded.
     """
-    if params.enabled and archived:
+    if (params.enabled or params.archive_on_merge) and archived:
         raise archived_session_error()
     routing_key = pull_request_routing_keys(watched).get(params.external_key)
     if routing_key is None or (
@@ -115,13 +123,13 @@ async def set_stored_subscription(
     )
     try:
         await store.restore()
-        subscription = await apply_enabled(
+        subscription = await apply_set(
             store,
+            params,
             session_id=session_dir.name,
-            external_key=params.external_key,
             routing_key=routing_key,
-            enabled=params.enabled,
             indexed=not archived,
+            by="user",
         )
     except (SubscriptionStoreError, SubscriptionIndexError) as exc:
         raise SessionBackendError(ProtocolErrorCode.INTERNAL_ERROR, str(exc)) from exc
@@ -129,6 +137,7 @@ async def set_stored_subscription(
 
 
 __all__ = [
+    "clear_stored_archive_on_merge",
     "list_stored_subscriptions",
     "set_stored_session_archived",
     "set_stored_subscription",

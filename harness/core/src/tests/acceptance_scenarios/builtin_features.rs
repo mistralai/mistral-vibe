@@ -731,7 +731,7 @@ fn frozen_retired_search_replace_direct_call_settles_with_its_saved_result() {
             response.clone(),
             running("old-edit")
                 .dispatch(llm_call(1))
-                .observe_completed_tool_result(&action, &response),
+                .observe_untimed_completed_tool_result(&action, &response),
         )
         .only_action();
 
@@ -756,7 +756,7 @@ fn frozen_retired_search_replace_direct_call_fails_without_running() {
             response.clone(),
             running("old-edit")
                 .dispatch(llm_call(1))
-                .observe_completed_tool_result(&action, &response),
+                .observe_untimed_completed_tool_result(&action, &response),
         )
         .only_action();
 
@@ -808,7 +808,7 @@ fn frozen_retired_search_replace_approval_keeps_its_key_and_the_new_edit_asks_ag
             response.clone(),
             running("old-edit")
                 .dispatch(llm_call(1))
-                .observe_completed_tool_result(&retired, &response),
+                .observe_completed_tool_result(&retired, &response, 1),
         )
         .only_action();
     let edit_arguments =
@@ -858,7 +858,7 @@ fn frozen_retired_search_replace_program_call_settles_with_its_saved_result() {
             response.clone(),
             running("old-edit")
                 .dispatch(llm_call(1))
-                .observe_tool_result(&action, &response)
+                .observe_untimed_tool_result(&action, &response)
                 .observe_tool_execution_finished("call-program", run_typescript_success(json!(1))),
         )
         .only_action();

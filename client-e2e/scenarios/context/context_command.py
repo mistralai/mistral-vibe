@@ -35,4 +35,4 @@ screen_contains = (
     " 1% (2.5k tokens)",
     "11% (22.8k tokens)",
 )
-screen_excludes = ("usage appears after the first response",)
+screen_excludes = ("usage appears after the next response",)

@@ -1,4 +1,4 @@
-//! The copy icon after a shortened footer cwd copies the whole path; a cwd shown in full has none.
+//! The footer cwd is one button that copies the whole path; once shortened, a copy icon ends it.
 
 use crossterm::event::{MouseButton, MouseEventKind};
 use tokio::sync::mpsc;
@@ -89,20 +89,28 @@ fn a_double_click_on_the_icon_copies_the_path_twice_and_selects_nothing() {
 }
 
 #[test]
-fn the_icon_and_the_cell_its_glyph_overflows_are_the_hit_area_and_carry_the_whole_path() {
+fn a_click_on_the_path_text_copies_the_whole_cwd() {
+    let (mut app, _) = footer();
+    let (tx, mut rx) = mpsc::channel(telemetry::TELEMETRY_CHANNEL_CAP);
+    app.telemetry_tx = Some(tx);
+
+    click(&mut app, 2, 0);
+
+    assert_eq!(copied_lengths(&mut rx), [CWD.chars().count() as u64]);
+    assert!(app.selection.bottom_bar.is_none(), "no selection is armed");
+}
+
+#[test]
+fn the_path_its_icon_and_the_cell_the_glyph_overflows_are_one_hit_area_carrying_the_whole_path() {
     let (app, icon) = footer();
 
-    let link = bottom_bar::link_at(&app, (icon, 0)).expect("icon link");
+    let link = bottom_bar::link_at(&app, (0, 0)).expect("path link");
     assert!(matches!(&link.action, BarLinkAction::CopyPath(path) if path == CWD));
-    assert_eq!(link.area.width, 2);
-    assert!(
-        bottom_bar::link_at(&app, (icon - 2, 0)).is_none(),
-        "the cwd"
-    );
-    assert!(
-        bottom_bar::link_at(&app, (icon + 1, 0)).is_some(),
-        "the icon's right half"
-    );
+    assert_eq!((link.area.x, link.area.width), (0, icon + 2));
+    for x in [icon - 2, icon, icon + 1] {
+        let same = bottom_bar::link_at(&app, (x, 0)).map(|other| other.area);
+        assert_eq!(same, Some(link.area), "column {x}");
+    }
     assert!(bottom_bar::link_at(&app, (icon + 2, 0)).is_none());
 }
 
@@ -119,35 +127,35 @@ fn a_click_on_the_right_half_of_the_icon_copies_the_whole_cwd() {
 }
 
 #[test]
-fn hovering_the_icon_shows_the_hand_but_keeps_its_look() {
+fn hovering_the_path_or_its_icon_shows_the_hand_and_hovers_the_whole_button() {
     let (mut app, icon) = footer();
-    let plain = bottom_bar(&mut app, WIDTH)[(icon, 0)].style();
+    bottom_bar(&mut app, WIDTH);
 
-    send_mouse(&mut app, mouse(MouseEventKind::Moved, icon, 0));
-    let buffer = bottom_bar(&mut app, WIDTH);
+    for x in [2, icon] {
+        send_mouse(&mut app, mouse(MouseEventKind::Moved, x, 0));
 
-    assert_eq!(pointer::shape(&app), Shape::Pointer);
-    assert_eq!(buffer[(icon, 0)].style(), plain);
+        assert_eq!(pointer::shape(&mut app), Shape::Pointer, "column {x}");
+        let hovered = vibe_rs::hover::at(&mut app, (x, 0)).expect("hover");
+        assert_eq!(hovered.look, vibe_rs::hover::Look::Button);
+        assert_eq!(hovered.rows[0].width, icon + 2, "column {x}");
+    }
 }
 
 #[test]
-fn a_drag_over_the_icon_selects_instead_of_copying_the_path() {
+fn a_drag_from_beside_the_button_onto_the_path_selects_instead_of_copying_it() {
     let (mut app, icon) = footer();
     let (tx, mut rx) = mpsc::channel(telemetry::TELEMETRY_CHANNEL_CAP);
     app.telemetry_tx = Some(tx);
 
     send_mouse(
         &mut app,
-        mouse(MouseEventKind::Down(MouseButton::Left), 2, 0),
+        mouse(MouseEventKind::Down(MouseButton::Left), icon + 2, 0),
     );
     send_mouse(
         &mut app,
-        mouse(MouseEventKind::Drag(MouseButton::Left), icon, 0),
+        mouse(MouseEventKind::Drag(MouseButton::Left), 2, 0),
     );
-    send_mouse(
-        &mut app,
-        mouse(MouseEventKind::Up(MouseButton::Left), icon, 0),
-    );
+    send_mouse(&mut app, mouse(MouseEventKind::Up(MouseButton::Left), 2, 0));
 
     assert!(copied_lengths(&mut rx).is_empty());
     assert!(
@@ -165,7 +173,7 @@ fn the_icon_is_inert_under_an_overlay_drawn_over_the_footer() {
 }
 
 #[test]
-fn a_cwd_shown_in_full_has_no_icon() {
+fn a_cwd_shown_in_full_has_no_icon_and_its_text_is_the_button() {
     let mut app = App::default();
     app.session.cwd = Some(CWD.into());
     app.session.tokens = (0, 600_000);
@@ -174,7 +182,13 @@ fn a_cwd_shown_in_full_has_no_icon() {
 
     assert!(row.starts_with(&format!("← sessions · {CWD} ")), "{row:?}");
     assert!(!row.contains('⧉'));
-    assert!(app.view.bottom_bar_links.is_empty());
+    let start = column(&row, CWD);
+    let link = bottom_bar::link_at(&app, (start, 0)).expect("path link");
+    assert!(matches!(&link.action, BarLinkAction::CopyPath(path) if path == CWD));
+    assert_eq!(
+        (link.area.x, link.area.width),
+        (start, CWD.chars().count() as u16)
+    );
 }
 
 #[test]
@@ -204,4 +218,57 @@ fn without_a_cwd_there_is_no_icon() {
     assert!(row.starts_with("- "), "{row:?}");
     assert!(!row.contains('⧉'));
     assert!(app.view.bottom_bar_links.is_empty());
+}
+
+#[test]
+fn in_navigation_mode_a_focused_cwd_shown_in_full_keeps_its_focus_paint_under_the_mouse() {
+    use crossterm::event::KeyCode;
+    use vibe_rs::rail::nav::{self, Chrome};
+
+    let mut app = crate::navigation_mode::ready(App::default());
+    crate::support::send_key(&mut app, crate::support::ctrl('x'));
+    crate::support::press(&mut app, KeyCode::Down);
+    crate::support::press(&mut app, KeyCode::Tab);
+    assert_eq!(nav::focused(&app), Some(Chrome::Cwd));
+    let buffer = crate::support::redraw(&mut app);
+    let y = buffer.area.height - 1;
+    let row = crate::support::row(&buffer, y);
+    assert!(!row.contains('⧉'), "{row:?}");
+    let x = column(&row, "/tmp/project");
+
+    let hovered = vibe_rs::hover::at(&mut app, (x + 1, y)).expect("hover");
+    assert_eq!(hovered.look, vibe_rs::hover::Look::Own);
+    assert!(hovered.rows.is_empty());
+    app.view.mouse_position = Some((x + 1, y));
+    assert_eq!(pointer::shape(&mut app), Shape::Pointer);
+}
+
+#[test]
+fn in_navigation_mode_the_focused_cwd_keeps_its_focus_paint_and_only_its_icon_takes_the_hover() {
+    use crossterm::event::KeyCode;
+    use vibe_rs::rail::nav::{self, Chrome};
+
+    let mut app = crate::navigation_mode::ready(App::default());
+    let long = format!("/tmp/{}", "deep/".repeat(20));
+    app.session.cwd = Some(long.trim_end_matches('/').into());
+    crate::support::send_key(&mut app, crate::support::ctrl('x'));
+    crate::support::press(&mut app, KeyCode::Down);
+    crate::support::press(&mut app, KeyCode::Tab);
+    assert_eq!(nav::focused(&app), Some(Chrome::Cwd));
+    let buffer = crate::support::redraw(&mut app);
+    let y = buffer.area.height - 1;
+    let row = crate::support::row(&buffer, y);
+    let icon = column(&row, "⧉");
+    let text = app.view.footer_cwd_area;
+
+    for x in [text.right() - 1, icon] {
+        let hovered = vibe_rs::hover::at(&mut app, (x, y)).expect("hover");
+        assert_eq!(hovered.look, vibe_rs::hover::Look::Button, "column {x}");
+        assert_eq!(hovered.rows.len(), 1, "column {x}");
+        let rows = hovered.rows[0];
+        assert_eq!(rows.x, text.right(), "the focus paint keeps the text");
+        assert!(rows.contains((icon, y).into()), "the icon takes the hover");
+        app.view.mouse_position = Some((x, y));
+        assert_eq!(pointer::shape(&mut app), Shape::Pointer);
+    }
 }

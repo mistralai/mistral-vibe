@@ -13,7 +13,7 @@ notified.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 import dataclasses
 from datetime import UTC, datetime
@@ -24,15 +24,20 @@ from uuid import NAMESPACE_URL, uuid5
 from giturlparse import parse as parse_git_url
 from uuid_utils import uuid7
 
-from vibe.app_server._dispatch import DispatchResult, method_not_found
+from vibe.app_server._dispatch import DispatchResult, RequestFailure, method_not_found
 from vibe.app_server._model import ProtocolModel, validate_wire
-from vibe.app_server._pull_request_cache import PullRequestDetails, pull_request_cache
+from vibe.app_server._pull_request_cache import (
+    CachedPullRequest,
+    PullRequestDetails,
+    pull_request_cache,
+)
 from vibe.app_server._session_data_store import SessionDataStore
 from vibe.app_server.protocol import (
     ArtifactsListParams,
     ArtifactsListResponse,
     ArtifactsMarkViewedParams,
     EmptyResponse,
+    ProtocolErrorCode,
     PublicChecksSummary,
     PublicCheckStatus,
     PublicGitHubPullRequestDetails,
@@ -41,27 +46,30 @@ from vibe.app_server.protocol import (
     PublicSessionArtifact,
     PublicWorktreeArtifact,
 )
-from vibe.core.git.forge import (
-    DiscoveredPullRequest,
-    ForgeError,
-    PullRequestHead,
-    discover_pull_requests,
-)
 from vibe.core.git.forge_sync import (
     ChecksWireStatus,
+    ForgeSyncError,
+    GitHubPullRequestRef,
+    GitHubRefusedError,
     ReviewWireDecision,
     derive_pr_status,
 )
 from vibe.core.git.remote import parse_github_url
 from vibe.core.git.worktree.repository import WorktreeRepository
 from vibe.core.session.artifact_detector import (
+    CheckedOutPullRequest,
     DetectedPullRequest,
     cli_binary_source,
+    extract_checked_out_prs,
     extract_draft_from_command,
+    extract_pr_from_tool_result,
     extract_prs_from_output,
+    find_cli_binary,
     is_pr_creation_command,
     pr_creation_limit,
     pr_creation_output_first,
+    pr_creation_tool_provider,
+    resolve_checked_out_pr,
     resolve_gitlab_repo_id,
 )
 from vibe.core.session.artifacts import (
@@ -80,6 +88,9 @@ from vibe.observability.logging import logger
 
 __all__ = [
     "ArtifactRequestHandler",
+    "AutoMergeError",
+    "OpenedBySession",
+    "PullRequestAttachError",
     "SessionArtifactService",
     "to_public_artifact",
     "with_cached_status",
@@ -99,6 +110,14 @@ _DetectionStage = Literal[
     "persist",
 ]
 _DetectionProvider = Literal["github", "gitlab", "unknown"]
+_ArtifactSource = Literal["detected", "checked_out", "continued", "attached"]
+OpenedBySession = Literal["created", "continued"]
+
+
+@dataclasses.dataclass(slots=True)
+class _DetectionAttempt:
+    stage: _DetectionStage
+    provider: _DetectionProvider = "unknown"
 
 
 def _utcnow_iso() -> str:
@@ -130,9 +149,13 @@ def with_cached_status(artifact: SessionArtifact) -> SessionArtifact:
     (the CLI's label) is derived from the same raw statuses as the clients'
     status. Without a cached read, the artifact stands as stored.
     """
-    details = artifact.details
     cached = pull_request_cache().get(artifact.external_key)
-    if details is None or cached is None:
+    return artifact if cached is None else _with_read(artifact, cached)
+
+
+def _with_read(artifact: SessionArtifact, cached: CachedPullRequest) -> SessionArtifact:
+    details = artifact.details
+    if details is None:
         return artifact
     snapshot = cached.snapshot
     checks_status = (
@@ -149,6 +172,7 @@ def with_cached_status(artifact: SessionArtifact) -> SessionArtifact:
                 update={
                     "state": snapshot.state,
                     "is_in_merge_queue": snapshot.is_in_merge_queue,
+                    "is_auto_merge_enabled": snapshot.is_auto_merge_enabled,
                     "source_branch": snapshot.source_branch or details.source_branch,
                     "target_branch": snapshot.target_branch or details.target_branch,
                     "author": snapshot.author or details.author,
@@ -172,6 +196,109 @@ def with_cached_status(artifact: SessionArtifact) -> SessionArtifact:
             ),
         }
     )
+
+
+async def set_auto_merge(
+    artifact: SessionArtifact, *, enabled: bool
+) -> PublicSessionArtifact:
+    """Turn the pull request's auto-merge on or off on GitHub, then read it
+    back: the answer is GitHub's state, not the request's.
+    """
+    details = with_cached_status(artifact).details
+    if (
+        not isinstance(details, GitHubPullRequestDetails)
+        or details.state not in {"open", "draft"}
+        or details.pull_request_number is None
+    ):
+        raise AutoMergeError(
+            "Auto-merge applies only to an open GitHub pull request", refused=True
+        )
+    cache = pull_request_cache()
+    try:
+        read = await cache.set_auto_merge(
+            artifact.external_key, details, enabled=enabled
+        )
+    except GitHubRefusedError as exc:
+        logger.info(
+            "GitHub refused to change auto-merge",
+            extra={"external_key": artifact.external_key, "reason": str(exc)},
+        )
+        raise AutoMergeError(str(exc), refused=True) from exc
+    except ForgeSyncError as exc:
+        logger.info(
+            "Changing auto-merge failed",
+            extra={"external_key": artifact.external_key, "reason": str(exc)},
+        )
+        raise AutoMergeError(str(exc), refused=False) from exc
+    if read is not None:
+        return _to_public(_with_read(artifact, read))
+    # GitHub took the change but the read back was skipped or failed: read it
+    # again as soon as the host allows, and answer with the change meanwhile.
+    cache.refresh([artifact.external_key], full=True)
+    public = to_public_artifact(artifact)
+    assert public.details is not None
+    return public.model_copy(
+        update={
+            "details": public.details.model_copy(
+                update={"is_auto_merge_enabled": enabled}
+            )
+        }
+    )
+
+
+async def read_auto_merge(artifact: SessionArtifact) -> bool:
+    """Whether GitHub has the pull request's auto-merge on, read now: the
+    cache can predate a change made on github.com.
+
+    Raises :class:`RequestFailure` only when GitHub cannot be read and
+    auto-merge may be on.
+    """
+    details = artifact.details
+    if (
+        not isinstance(details, GitHubPullRequestDetails)
+        or details.pull_request_number is None
+    ):
+        return False
+    try:
+        read = await pull_request_cache().read_now(artifact.external_key, details)
+    except Exception:
+        logger.info(
+            "Reading auto-merge failed",
+            extra={"external_key": artifact.external_key},
+            exc_info=True,
+        )
+        read = None
+    if read is not None:
+        return (
+            read.snapshot.state in {"open", "draft"}
+            and read.snapshot.is_auto_merge_enabled is True
+        )
+    # A PR GitHub can no longer serve (deleted, access revoked, gh logged
+    # out) must still be dismissable: block only when auto-merge may be on.
+    # An open PR not read since this process started stays blocked: its
+    # stored details hold no auto-merge state.
+    cached = with_cached_status(artifact).details
+    assert isinstance(cached, GitHubPullRequestDetails)
+    may_be_on = cached.is_auto_merge_enabled is True or (
+        cached.state in {"open", "draft"} and cached.is_auto_merge_enabled is None
+    )
+    if may_be_on:
+        raise RequestFailure(
+            ProtocolErrorCode.INVALID_REQUEST,
+            "Couldn't check the pull request's auto-merge on GitHub, and it may "
+            "be on. Check that you can open it on GitHub, then try again.",
+        )
+    logger.info(
+        "Dismissing a pull request GitHub could not be read for",
+        extra={"external_key": artifact.external_key, "state": cached.state},
+    )
+    return False
+
+
+class AutoMergeError(Exception):
+    def __init__(self, message: str, *, refused: bool) -> None:
+        super().__init__(message)
+        self.refused = refused
 
 
 def _artifact_id(session_id: str, external_key: str) -> str:
@@ -212,22 +339,6 @@ def _artifact_gitlab_identity(artifact: SessionArtifact) -> tuple[str, str, int]
     )
 
 
-def _external_key_from_discovered(
-    pr: DiscoveredPullRequest, repo_id: int | None = None
-) -> str:
-    """Compute the external key for a discovered PR/MR (Phase 2).
-
-    Same format as Phase 1 so dedup works across both sources: a GitLab MR
-    prefers the numeric ``repo_id`` (resolved best-effort) and falls back to
-    the project path, exactly like ``_compute_external_key``.
-    """
-    if pr.provider == "github":
-        return _github_external_key(
-            pr.repo_host, pr.repo_owner, pr.repo_name, pr.number
-        )
-    return _gitlab_external_key(pr.repo_host, repo_id, pr.repo_owner, pr.number)
-
-
 class SessionArtifactService:
     """Manages the artifact lifecycle for a single session."""
 
@@ -239,7 +350,7 @@ class SessionArtifactService:
         telemetry: SessionTelemetry | None = None,
         metadata_lock: asyncio.Lock | None = None,
         on_artifacts_changed: Callable[
-            [list[SessionArtifact], list[WorktreeArtifact]], None
+            [list[SessionArtifact], list[SessionArtifact], list[WorktreeArtifact]], None
         ]
         | None = None,
     ) -> None:
@@ -247,7 +358,9 @@ class SessionArtifactService:
         self._session_dir = session_dir
         # Keyed by external_key — the stable dedupe key from the contract.
         self._artifacts: dict[str, SessionArtifact] = {}
+        self._dismissed: dict[str, SessionArtifact] = {}
         self._worktrees: dict[str, WorktreeArtifact] = {}
+        self._opened: dict[str, OpenedBySession] = {}
         self._dirty = False
         # Emission surface for the vibe.artifact_* events; None when the
         # session telemetry is unavailable (unit tests, non-adapter callers).
@@ -265,6 +378,8 @@ class SessionArtifactService:
         """
         for artifact in metadata.artifacts:
             self._artifacts[artifact.external_key] = artifact
+        for artifact in metadata.dismissed_artifacts:
+            self._dismissed[artifact.external_key] = artifact
         for worktree in metadata.worktrees:
             self._worktrees[worktree.path] = worktree
         self._dirty = False
@@ -272,6 +387,12 @@ class SessionArtifactService:
     def list_artifacts(self) -> list[SessionArtifact]:
         """All artifacts, ordered by observation time then id."""
         return sorted(self._artifacts.values(), key=lambda a: (a.discovered_at, a.id))
+
+    def list_dismissed(self) -> list[SessionArtifact]:
+        return sorted(self._dismissed.values(), key=lambda a: (a.discovered_at, a.id))
+
+    def find_dismissed(self, artifact_id: str) -> SessionArtifact | None:
+        return next((a for a in self._dismissed.values() if a.id == artifact_id), None)
 
     def list_worktrees(self) -> list[WorktreeArtifact]:
         return sorted(self._worktrees.values(), key=lambda w: (w.discovered_at, w.id))
@@ -357,158 +478,79 @@ class SessionArtifactService:
         )
         return marked
 
-    async def discover_and_create(self, repo_path: Path) -> list[SessionArtifact]:
-        """Discover open PRs/MRs linked to *repo_path*'s current branch.
+    async def dismiss(
+        self,
+        artifact_id: str,
+        *,
+        had_auto_fix: bool,
+        had_archive_on_merge: bool,
+        had_auto_merge: bool,
+    ) -> SessionArtifact | None:
+        # Looked up under the lock: a second dismiss of the same PR waiting
+        # on it finds it gone and answers like a repeat.
+        async with self._acquire_metadata_lock():
+            artifact = next(
+                (a for a in self._artifacts.values() if a.id == artifact_id), None
+            )
+            if artifact is None:
+                return None
+            key = artifact.external_key
+            del self._artifacts[key]
+            self._dismissed[key] = artifact
+            self._dirty = True
+            try:
+                await self._persist_unlocked()
+            except Exception:
+                # A stored session's service is built per call: an unsaved
+                # dismissal would be lost, so the client is told it failed.
+                # Only this PR goes back: others recorded meanwhile stay.
+                del self._dismissed[key]
+                self._artifacts[key] = artifact
+                if self._on_artifacts_changed is not None:
+                    self._on_artifacts_changed(
+                        self.list_artifacts(),
+                        self.list_dismissed(),
+                        self.list_worktrees(),
+                    )
+                raise
+        if self._telemetry is not None:
+            details = with_cached_status(artifact).details
+            self._telemetry.record_artifact_dismissed(
+                provider=artifact.provider,
+                state=None if details is None else details.state,
+                had_auto_fix=had_auto_fix,
+                had_archive_on_merge=had_archive_on_merge,
+                had_auto_merge=had_auto_merge,
+            )
+        return artifact
 
-        Phase 2: called at session load (start + resume) and whenever the
-        session moves to another checkout. Runs ``gh pr list --head <branch>``
-        / ``glab mr list --source-branch <branch>`` in a thread, then creates
-        a ``SessionArtifact`` per discovered PR/MR. Existing artifacts are
-        kept, and a head (host, repository, branch) one of them already
-        covers is not queried again while that PR/MR is open: a merged or
-        closed one's branch can get a new PR/MR.
-
-        Returns the list of artifacts created (empty when skipped, no PRs
-        found, or discovery failed). Persists all created artifacts in one
-        ``meta.json`` write. Never raises — discovery is best-effort.
-        """
-        # The state as last read, not the stored one (the state at creation):
-        # from memory for a watched PR, else a small file read, off the loop.
-        cache = pull_request_cache()
-        artifacts = list(self._artifacts.values())
-        reads = await asyncio.to_thread(
-            lambda: [cache.get(artifact.external_key) for artifact in artifacts]
-        )
-        known_heads = {
-            head
-            for artifact, read in zip(artifacts, reads, strict=True)
-            if artifact.details is not None
-            and (read.snapshot.state if read else artifact.details.state)
-            in {"draft", "open"}
-            and (head := _artifact_head(artifact)) is not None
-        }
+    async def carry_dismissed(self, dismissed: list[SessionArtifact]) -> None:
+        for artifact in dismissed:
+            key = artifact.external_key
+            self._artifacts.pop(key, None)
+            self._dismissed[key] = artifact.model_copy(
+                update={
+                    "id": _artifact_id(self._session_id, key),
+                    "session_id": self._session_id,
+                }
+            )
+        if not dismissed:
+            return
+        self._dirty = True
         try:
-            discovered = await asyncio.to_thread(
-                discover_pull_requests, repo_path, skip_heads=known_heads
-            )
-        except ForgeError as exc:
-            logger.info(
-                "PR discovery skipped",
-                extra={"session_id": self._session_id, "reason": str(exc)},
-            )
-            return []
+            await self._persist()
         except Exception:
             logger.warning(
-                "PR discovery failed unexpectedly",
+                "Failed to persist carried dismissed artifacts; keeping in-memory copy",
                 extra={"session_id": self._session_id},
                 exc_info=True,
             )
-            return []
 
-        # GitLab: resolve the numeric repo_id once, best-effort (every
-        # discovered MR shares the repo), so discovered MRs use the same
-        # external key as Phase 1 detection — the keys must match for
-        # cross-phase dedup when a creation races discovery.
-        repo_id: int | None = None
-        gitlab_mr = next((pr for pr in discovered if pr.provider == "gitlab"), None)
-        if gitlab_mr is not None:
-            repo_id = await resolve_gitlab_repo_id(
-                gitlab_mr.repo_host, gitlab_mr.repo_owner
-            )
+    def _recorded(self) -> dict[str, SessionArtifact]:
+        return {**self._dismissed, **self._artifacts}
 
-        created: list[SessionArtifact] = []
-        for pr in discovered:
-            external_key = _external_key_from_discovered(pr, repo_id)
-            if self._holds(external_key, pr.url):
-                continue
-            artifact = self._build_artifact_from_discovered(pr, external_key, repo_id)
-            self._artifacts[external_key] = artifact
-            created.append(artifact)
-
-        if created:
-            self._dirty = True
-            try:
-                await self._persist()
-            except Exception:
-                logger.warning(
-                    "Failed to persist discovered artifacts; keeping in-memory copy",
-                    extra={"session_id": self._session_id},
-                    exc_info=True,
-                )
-            for artifact in created:
-                self._record_created(artifact, message_id=None, source="discovered")
-        return [await self._read_new_artifact(artifact) for artifact in created]
-
-    def _holds(self, external_key: str, url: str) -> bool:
-        """Whether this PR/MR is already recorded.
-
-        The URL catches the same MR stored under the other key form: one
-        phase resolved a GitLab ``repo_id`` that the other could not.
-        """
-        return external_key in self._artifacts or any(
-            a.external_url == url for a in self._artifacts.values()
-        )
-
-    def _build_artifact_from_discovered(
-        self, pr: DiscoveredPullRequest, external_key: str, repo_id: int | None = None
-    ) -> SessionArtifact:
-        """Build a SessionArtifact from a discovered PR/MR (Phase 2).
-
-        Richer than Phase 1: title, author, state, and branches come from the
-        forge API response.
-        """
-        discovered_at = _utcnow_iso()
-        if pr.provider == "github":
-            return GitHubPullRequestArtifact(
-                id=_artifact_id(self._session_id, external_key),
-                session_id=self._session_id,
-                external_key=external_key,
-                external_url=pr.url,
-                display_title=pr.title,
-                discovered_at=discovered_at,
-                details=GitHubPullRequestDetails(
-                    repo_host=pr.repo_host,
-                    repo_owner=pr.repo_owner,
-                    repo_name=pr.repo_name,
-                    pull_request_number=pr.number,
-                    state=pr.state,
-                    source_branch=pr.source_branch,
-                    target_branch=pr.target_branch,
-                    author=pr.author,
-                    provider_created_at=None,
-                    provider_updated_at=None,
-                    provider_closed_at=None,
-                    provider_merged_at=None,
-                    merge_commit_sha=None,
-                    pr_status=None,
-                    checks=None,
-                ),
-            )
-        return GitLabMergeRequestArtifact(
-            id=_artifact_id(self._session_id, external_key),
-            session_id=self._session_id,
-            external_key=external_key,
-            external_url=pr.url,
-            display_title=pr.title,
-            discovered_at=discovered_at,
-            details=GitLabMergeRequestDetails(
-                repo_host=pr.repo_host,
-                repo_id=repo_id,
-                project_path=pr.repo_owner,
-                merge_request_iid=pr.number,
-                state=pr.state,
-                source_branch=pr.source_branch,
-                target_branch=pr.target_branch,
-                author=pr.author,
-                provider_created_at=None,
-                provider_updated_at=None,
-                provider_closed_at=None,
-                provider_merged_at=None,
-                merge_commit_sha=None,
-                pr_status=None,
-                checks=None,
-            ),
-        )
+    def opened_by_session(self, external_key: str) -> OpenedBySession | None:
+        return self._opened.get(external_key)
 
     def watched(self) -> list[tuple[str, PullRequestDetails]]:
         """The PRs/MRs to keep fresh, for :meth:`PullRequestCache.watch`."""
@@ -521,7 +563,7 @@ class SessionArtifactService:
     async def _read_new_artifact(self, artifact: SessionArtifact) -> SessionArtifact:
         """Read a freshly built artifact's PR/MR before it is announced.
 
-        Creation and discovery each read the PR/MR once, so the announced
+        Each new artifact reads its PR/MR once, so the announced
         artifact carries its status (``to_public_artifact`` reads it from the
         cache). A failure is not fatal: the artifact stands with the partial
         data it was built with, and the next refresh fills the rest.
@@ -539,6 +581,57 @@ class SessionArtifactService:
             )
         return artifact
 
+    async def attach_github_pull_request(
+        self, ref: GitHubPullRequestRef, *, attach_missing: bool = True
+    ) -> tuple[SessionArtifact, bool]:
+        """The session's artifact for a github.com pull request, and whether it
+        was attached by this call. One GitHub cannot read is not attached, and
+        neither is one the session does not show when *attach_missing* is off.
+        """
+        detected = DetectedPullRequest(
+            provider="github",
+            url=f"https://github.com/{ref.owner}/{ref.repo}/pull/{ref.number}",
+            host="github.com",
+            owner=ref.owner,
+            repo=ref.repo,
+            number=ref.number,
+        )
+        held = self._find_duplicate_key(detected)
+        if held is not None:
+            return self._held_for_attach(held, detected.url), False
+        if not attach_missing:
+            raise PullRequestAttachError(f"This session does not show {detected.url}")
+        if find_cli_binary("gh") is None:
+            raise PullRequestAttachError("The GitHub CLI (gh) is not installed")
+        external_key = _compute_external_key(detected)
+        details = self._build_artifact(detected, external_key).details
+        assert details is not None
+        cache = pull_request_cache()
+        if await cache.read_now(external_key, details) is None:
+            reason = (
+                ": GitHub is rate limiting reads, try again in a few minutes"
+                if cache.paused(details)
+                else ""
+            )
+            raise PullRequestAttachError(f"Could not read {detected.url}{reason}")
+        # The read above is in the cache, so recording does not read again.
+        artifact = await self._record_new_artifact(
+            detected, message_id=None, source="attached", read=False
+        )
+        if artifact is not None:
+            return artifact, True
+        # Recorded by a shell effect or discovery while GitHub was read.
+        held = self._find_duplicate_key(detected)
+        if held is None:
+            raise PullRequestAttachError(f"Could not attach {detected.url}")
+        return self._held_for_attach(held, detected.url), False
+
+    def _held_for_attach(self, key: str, url: str) -> SessionArtifact:
+        artifact = self._artifacts.get(key)
+        if artifact is None:
+            raise PullRequestAttachError(f"{url} was dismissed from this session")
+        return artifact
+
     async def on_shell_effect(
         self,
         command: str,
@@ -548,13 +641,16 @@ class SessionArtifactService:
         *,
         message_id: str | None = None,
         cwd: str | None = None,
+        returncode: int | None = None,
     ) -> list[SessionArtifact]:
         """Inspect a finished shell effect. Returns the created artifacts.
 
         Called by the adapter when a ``bash``/``shell`` tool effect reaches a
         terminal state. One effect may create several PRs/MRs (a loop over
-        ``gh pr create``). Returns an empty list when the effect is not a
-        PR/MR creation or reopen, carries no provider URL, or every artifact
+        ``gh pr create``). A ``gh pr checkout`` / ``glab mr checkout`` that
+        exits 0 makes the PR/MR it checks out the session's too, as ``gh pr
+        view`` / ``glab mr view`` resolve it in *cwd*. Returns an empty list
+        when the effect is none of these, names no PR/MR, or every artifact
         already exists (dedup).
 
         *cwd* is the session's checkout: a reopen confirmation carries no
@@ -570,65 +666,185 @@ class SessionArtifactService:
         """
         if status not in _PROCESSABLE_STATUSES:
             return []
-        stage: _DetectionStage = "command_parse"
-        provider: _DetectionProvider = "unknown"
+        attempt = _DetectionAttempt("command_parse")
         try:
-            detected_provider = is_pr_creation_command(command)
-            if detected_provider is None:
-                return []
-            provider = detected_provider
-            self._record_detected(detected_provider, message_id=message_id)
-            stage = "output_extract"
-            created: list[SessionArtifact] = []
-            for detected in extract_prs_from_output(
-                stdout,
-                stderr,
-                provider=detected_provider,
-                limit=pr_creation_limit(command),
-                from_start=pr_creation_output_first(command),
-            ):
-                # GitLab: resolve the numeric repo_id best-effort via glab api
-                # so the external key survives group/project renames.
-                if (
-                    detected.provider == "gitlab"
-                    and detected.repo_id is None
-                    and detected.project_path is not None
-                ):
-                    stage = "repo_id_resolve"
-                    repo_id = await resolve_gitlab_repo_id(
-                        detected.host, detected.project_path
-                    )
-                    if repo_id is not None:
-                        detected = dataclasses.replace(detected, repo_id=repo_id)
-
-                # A reopen confirmation carries no URL: resolve the missing
-                # coordinates (host, owner/repo, project path) from the
-                # session's checkout remote.
-                if detected.url == "" or not _has_complete_coordinates(detected):
-                    stage = "coordinates_resolve"
-                    resolved = await self._resolve_remote_coordinates(detected, cwd)
-                    if resolved is None:
-                        logger.info(
-                            "PR coordinates could not be resolved from the checkout",
-                            extra={"session_id": self._session_id},
-                        )
-                        continue
-                    detected = resolved
-
-                # The URL regexes guarantee these; the guard keeps the builder type-safe.
-                if not _has_complete_coordinates(detected):
-                    continue
-
-                stage = "persist"
-                artifact = await self._record_new_artifact(
-                    detected, command, message_id=message_id
+            created_by = is_pr_creation_command(command)
+            candidates: list[tuple[DetectedPullRequest, _ArtifactSource]] = []
+            if created_by is not None:
+                attempt.provider = created_by
+                self._record_detected(
+                    created_by,
+                    cli_source=cli_binary_source(
+                        "gh" if created_by == "github" else "glab"
+                    ),
+                    message_id=message_id,
                 )
-                if artifact is not None:
-                    created.append(artifact)
-            return created
+                attempt.stage = "output_extract"
+                candidates.extend(
+                    (
+                        dataclasses.replace(
+                            detected,
+                            draft=extract_draft_from_command(
+                                command, detected.provider
+                            ),
+                        ),
+                        "detected",
+                    )
+                    for detected in extract_prs_from_output(
+                        stdout,
+                        stderr,
+                        provider=created_by,
+                        limit=pr_creation_limit(command),
+                        from_start=pr_creation_output_first(command),
+                    )
+                )
+            attempt.stage = "coordinates_resolve"
+            checked_out = await self._checked_out(command, status, returncode, cwd)
+            if created_by is None:
+                if not checked_out:
+                    return []
+                attempt.provider = checked_out[0].provider
+            candidates.extend((detected, "checked_out") for detected in checked_out)
+            return await self._record_candidates(
+                candidates, attempt, message_id=message_id, cwd=cwd
+            )
         except Exception as exc:
-            self._record_detection_failed(exc, provider=provider, stage=stage)
+            self._record_detection_failed(
+                exc, provider=attempt.provider, stage=attempt.stage
+            )
             raise
+
+    async def on_tool_effect(
+        self,
+        tool_name: str,
+        tool_input: Mapping[str, object],
+        output_text: str,
+        *,
+        message_id: str | None = None,
+    ) -> list[SessionArtifact]:
+        provider = pr_creation_tool_provider(tool_name)
+        if provider is None:
+            return []
+        attempt = _DetectionAttempt("output_extract", provider)
+        try:
+            self._record_detected(provider, cli_source="tool", message_id=message_id)
+            detected = extract_pr_from_tool_result(provider, tool_input, output_text)
+            if detected is None:
+                logger.info(
+                    "PR creation tool output names no PR",
+                    extra={"session_id": self._session_id, "tool_name": tool_name},
+                )
+                return []
+            return await self._record_candidates(
+                [(detected, "detected")], attempt, message_id=message_id, cwd=None
+            )
+        except Exception as exc:
+            self._record_detection_failed(
+                exc, provider=attempt.provider, stage=attempt.stage
+            )
+            raise
+
+    async def _record_candidates(
+        self,
+        candidates: list[tuple[DetectedPullRequest, _ArtifactSource]],
+        attempt: _DetectionAttempt,
+        *,
+        message_id: str | None,
+        cwd: str | None,
+    ) -> list[SessionArtifact]:
+        created: list[SessionArtifact] = []
+        for detected, source in candidates:
+            # GitLab: resolve the numeric repo_id best-effort via glab api
+            # so the external key survives group/project renames.
+            if (
+                detected.provider == "gitlab"
+                and detected.repo_id is None
+                and detected.project_path is not None
+            ):
+                attempt.stage = "repo_id_resolve"
+                repo_id = await resolve_gitlab_repo_id(
+                    detected.host, detected.project_path
+                )
+                if repo_id is not None:
+                    detected = dataclasses.replace(detected, repo_id=repo_id)
+
+            # A reopen confirmation carries no URL: resolve the missing
+            # coordinates (host, owner/repo, project path) from the
+            # session's checkout remote.
+            if detected.url == "" or not _has_complete_coordinates(detected):
+                attempt.stage = "coordinates_resolve"
+                resolved = await self._resolve_remote_coordinates(detected, cwd)
+                if resolved is None:
+                    logger.info(
+                        "PR coordinates could not be resolved from the checkout",
+                        extra={"session_id": self._session_id},
+                    )
+                    continue
+                detected = resolved
+
+            # The URL regexes guarantee these; the guard keeps the builder type-safe.
+            if not _has_complete_coordinates(detected):
+                continue
+
+            attempt.stage = "persist"
+            artifact = await self._record_new_artifact(
+                detected, message_id=message_id, source=source
+            )
+            if artifact is not None:
+                created.append(artifact)
+        return created
+
+    @staticmethod
+    async def _checked_out(
+        command: str, status: str, returncode: int | None, cwd: str | None
+    ) -> list[DetectedPullRequest]:
+        if status != "completed" or returncode not in {0, None}:
+            return []
+        resolved = [
+            await resolve_checked_out_pr(checkout, cwd)
+            for checkout in extract_checked_out_prs(command)
+        ]
+        return [detected for detected in resolved if detected is not None]
+
+    async def on_branch_continued(self, branch: str, cwd: str) -> list[SessionArtifact]:
+        """Record the PR/MR of *branch*, which the session continues in *cwd*.
+
+        *cwd* is a worktree the session created for that branch and holds
+        alone, so no other session can claim the branch: its PR/MR is the
+        session's, as if it had checked it out.
+        """
+        remote_url = await self._remote_url(cwd)
+        provider = _remote_provider(remote_url) if remote_url else None
+        if provider is None:
+            return []
+        detected = await resolve_checked_out_pr(
+            CheckedOutPullRequest(provider=provider, ref=branch), cwd
+        )
+        if detected is None:
+            return []
+        if detected.provider == "gitlab" and detected.project_path is not None:
+            repo_id = await resolve_gitlab_repo_id(detected.host, detected.project_path)
+            if repo_id is not None:
+                detected = dataclasses.replace(detected, repo_id=repo_id)
+        artifact = await self._record_new_artifact(
+            detected, message_id=None, source="continued"
+        )
+        return [] if artifact is None else [artifact]
+
+    async def _remote_url(self, cwd: str) -> str | None:
+        def read() -> str | None:
+            try:
+                with WorktreeRepository.open(Path(cwd)) as repo:
+                    return repo.status().repo_url
+            except Exception:
+                logger.debug(
+                    "Could not read the checkout remote for artifact detection",
+                    extra={"session_id": self._session_id},
+                    exc_info=True,
+                )
+                return None
+
+        return await asyncio.to_thread(read)
 
     async def _resolve_remote_coordinates(
         self, detected: DetectedPullRequest, cwd: str | None
@@ -643,20 +859,7 @@ class SessionArtifactService:
         """
         if cwd is None:
             return None
-
-        def _read_remote_url() -> str | None:
-            try:
-                with WorktreeRepository.open(Path(cwd)) as repo:
-                    return repo.status().repo_url
-            except Exception:
-                logger.debug(
-                    "Could not read the checkout remote for artifact detection",
-                    extra={"session_id": self._session_id},
-                    exc_info=True,
-                )
-                return None
-
-        remote_url = await asyncio.to_thread(_read_remote_url)
+        remote_url = await self._remote_url(cwd)
         if not remote_url:
             return None
 
@@ -704,13 +907,14 @@ class SessionArtifactService:
         GitLab ``external_key`` may use either ``repo_id`` or ``project_path``
         depending on whether ``glab api`` resolved; dedup by MR identity so the
         same merge request is never stored twice under both forms. The URL
-        catches any other key form, as discovery's ``_holds`` does.
+        catches any other key form.
         """
+        recorded = self._recorded()
         preferred = _compute_external_key(detected)
-        if preferred in self._artifacts:
+        if preferred in recorded:
             return preferred
         if detected.url:
-            for key, artifact in self._artifacts.items():
+            for key, artifact in recorded.items():
                 if artifact.external_url == detected.url:
                     return key
         if detected.provider != "gitlab":
@@ -720,17 +924,22 @@ class SessionArtifactService:
         identity = _gitlab_mr_identity(
             detected.host, detected.project_path, detected.iid
         )
-        for key, artifact in self._artifacts.items():
+        for key, artifact in recorded.items():
             if _artifact_gitlab_identity(artifact) == identity:
                 return key
         return None
 
     async def _record_new_artifact(
-        self, detected: DetectedPullRequest, command: str, *, message_id: str | None
+        self,
+        detected: DetectedPullRequest,
+        *,
+        message_id: str | None,
+        source: _ArtifactSource,
+        read: bool = True,
     ) -> SessionArtifact | None:
         """Enrich, insert, persist, and notify under the optional metadata lock."""
         external_key = _compute_external_key(detected)
-        artifact = self._build_artifact(detected, command, external_key)
+        artifact = self._build_artifact(detected, external_key)
 
         async with self._acquire_metadata_lock():
             duplicate_key = self._find_duplicate_key(detected)
@@ -761,18 +970,28 @@ class SessionArtifactService:
             self._record_detection_failed(
                 persist_error, provider=detected.provider, stage="persist"
             )
-        self._record_created(artifact, message_id=message_id)
-        return await self._read_new_artifact(artifact)
+        match source:
+            case "detected":
+                self._opened[external_key] = "created"
+            case "continued":
+                self._opened[external_key] = "continued"
+            case _:
+                pass
+        self._record_created(artifact, message_id=message_id, source=source)
+        return await self._read_new_artifact(artifact) if read else artifact
 
     def _record_detected(
-        self, provider: Literal["github", "gitlab"], *, message_id: str | None
+        self,
+        provider: Literal["github", "gitlab"],
+        *,
+        cli_source: Literal["system", "bundled", "none", "tool"],
+        message_id: str | None,
     ) -> None:
         if self._telemetry is None:
             return
-        cli_name = "gh" if provider == "github" else "glab"
         self._telemetry.record_artifact_detected(
             provider=provider,
-            cli_source=cli_binary_source(cli_name),
+            cli_source=cli_source,
             command_matched=True,
             message_id=message_id,
         )
@@ -782,7 +1001,7 @@ class SessionArtifactService:
         artifact: SessionArtifact,
         *,
         message_id: str | None,
-        source: Literal["detected", "discovered"] = "detected",
+        source: _ArtifactSource,
     ) -> None:
         if self._telemetry is None:
             return
@@ -793,7 +1012,7 @@ class SessionArtifactService:
             repo_id_resolved=_artifact_repo_id_resolved(artifact),
             has_title=artifact.display_title is not None,
             message_id=message_id,
-            source=source,
+            source="checked_out" if source == "continued" else source,
         )
 
     def _record_mark_viewed(self, *, nb_artifacts: int, nb_already_viewed: int) -> None:
@@ -818,13 +1037,12 @@ class SessionArtifactService:
         )
 
     def _build_artifact(
-        self, detected: DetectedPullRequest, command: str, external_key: str
+        self, detected: DetectedPullRequest, external_key: str
     ) -> SessionArtifact:
         # The title comes from the provider read that enriches the artifact
         # (enrich-from-birth): the command text cannot be read reliably (a
         # heredoc, a variable, shell quoting).
-        draft = extract_draft_from_command(command, detected.provider)
-        state: PullRequestLifecycleState = "draft" if draft else "open"
+        state: PullRequestLifecycleState = "draft" if detected.draft else "open"
         discovered_at = _utcnow_iso()
 
         if detected.provider == "github":
@@ -910,16 +1128,25 @@ class SessionArtifactService:
         if not self._dirty:
             return
         if self._on_artifacts_changed is not None:
-            self._on_artifacts_changed(self.list_artifacts(), self.list_worktrees())
+            self._on_artifacts_changed(
+                self.list_artifacts(), self.list_dismissed(), self.list_worktrees()
+            )
         await SessionDataStore(self._session_dir).patch_metadata_fields({
             "artifacts": [
                 artifact.model_dump(mode="json") for artifact in self.list_artifacts()
+            ],
+            "dismissed_artifacts": [
+                artifact.model_dump(mode="json") for artifact in self.list_dismissed()
             ],
             "worktrees": [
                 worktree.model_dump(mode="json") for worktree in self.list_worktrees()
             ],
         })
         self._dirty = False
+
+
+class PullRequestAttachError(Exception):
+    pass
 
 
 def _has_complete_coordinates(detected: DetectedPullRequest) -> bool:
@@ -933,15 +1160,13 @@ def _has_complete_coordinates(detected: DetectedPullRequest) -> bool:
     return detected.project_path is not None and detected.iid is not None
 
 
-def _artifact_head(artifact: SessionArtifact) -> PullRequestHead | None:
-    details = artifact.details
-    if details is None or not details.source_branch:
-        return None
-    if isinstance(details, GitHubPullRequestDetails):
-        repo_path = f"{details.repo_owner}/{details.repo_name}"
-    else:
-        repo_path = details.project_path
-    return (details.repo_host, repo_path, details.source_branch)
+def _remote_provider(remote_url: str) -> Literal["github", "gitlab"] | None:
+    if parse_github_url(remote_url) is not None:
+        return "github"
+    parsed = parse_git_url(remote_url)
+    if parsed.valid and "gitlab" in (parsed.host or "").lower():
+        return "gitlab"
+    return None
 
 
 def _artifact_is_draft(artifact: SessionArtifact) -> bool:
@@ -1011,6 +1236,7 @@ def _enrichment_fields(
         "author": details.author,
         "state": details.state,
         "is_in_merge_queue": details.is_in_merge_queue,
+        "is_auto_merge_enabled": details.is_auto_merge_enabled,
         "provider_created_at": details.provider_created_at,
         "provider_updated_at": details.provider_updated_at,
         "provider_closed_at": details.provider_closed_at,
@@ -1055,7 +1281,10 @@ def to_public_artifact(artifact: SessionArtifact) -> PublicSessionArtifact:
     """Project a stored artifact onto its wire (camelCase) form, with its
     status as last read from its provider (:func:`with_cached_status`).
     """
-    artifact = with_cached_status(artifact)
+    return _to_public(with_cached_status(artifact))
+
+
+def _to_public(artifact: SessionArtifact) -> PublicSessionArtifact:
     return PublicSessionArtifact(
         id=artifact.id,
         session_id=artifact.session_id,

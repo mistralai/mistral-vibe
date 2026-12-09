@@ -316,9 +316,10 @@ async def test_a_budget_shows_only_when_vibe_has_an_allowance(
     ("whoami", "title"),
     [
         (
-            WhoAmIResult(plan_type=AccountPlanKind.API, plan_name="SCALE"),
-            "[API] Scale plan",
+            WhoAmIResult(plan_type=AccountPlanKind.API, plan_name="PAY_AS_YOU_GO"),
+            "Pay-as-you-go",
         ),
+        (WhoAmIResult(plan_type=AccountPlanKind.API, plan_name=""), None),
         (
             WhoAmIResult(plan_type=AccountPlanKind.MISTRAL_CODE, plan_name="E"),
             "Mistral Code Enterprise",
@@ -326,7 +327,7 @@ async def test_a_budget_shows_only_when_vibe_has_an_allowance(
     ],
 )
 async def test_other_keys_keep_their_whoami_plan_and_show_no_budget(
-    whoami: WhoAmIResult, title: str
+    whoami: WhoAmIResult, title: str | None
 ) -> None:
     """Billing describes the organization's chat plan, not a workspace or Codestral key."""
     controller, _ = _controller(
@@ -367,7 +368,7 @@ class _HangingBillingGateway:
 @pytest.mark.parametrize(
     "whoami",
     [
-        WhoAmIResult(plan_type=AccountPlanKind.API, plan_name="SCALE"),
+        WhoAmIResult(plan_type=AccountPlanKind.API, plan_name="PAY_AS_YOU_GO"),
         WhoAmIResult(plan_type=AccountPlanKind.MISTRAL_CODE, plan_name="E"),
     ],
 )

@@ -1,4 +1,4 @@
-"""A working tip appears above `Generating…` once a turn has run for 30 seconds."""
+"""A working tip appears under the transcript, marked with `?`, once a turn has run for 30 seconds."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ env = {"VIBE_REPLAY_USER_HINT": _TIP}
 
 screen_contains = (
     "Generating…",
-    "Tip: Run /branch to fork this conversation into a new session without changing this one.",
+    "? Tip: Run /branch to fork this conversation into a new session without changing this one.",
 )
 
 timeline: Timeline = [

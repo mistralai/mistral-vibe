@@ -42,16 +42,8 @@ pub(super) fn render_block(b: &Block, width: u16, frame: Frame, out: &mut Out) {
             super::table::render_table(headers, rows, frame.body(width), frame.pad, out);
             out.table += 1;
         }
-        Block::Quote(inline) => {
-            let inner = frame.body(width).saturating_sub(2);
-            let bar = match frame.profile {
-                Profile::Assistant => theme::md_keyline(),
-                Profile::Widget => Style::default().fg(theme::md_widget_quote_bar()),
-            };
-            push_wrapped(out, inline, inner, |_, _| {
-                vec![pad(frame.pad), Span::styled("▌", bar), Span::raw(" ")]
-            });
-        }
+        Block::Quote(inline) => render_quote(inline, 0, width, frame, out),
+        Block::Quoted(depth, inner) => render_quoted(*depth, inner, 0, width, frame, out),
     }
 }
 
@@ -229,10 +221,83 @@ fn render_list(
                 Block::List { start, items } => {
                     render_list(*start, items, (depth + 1, child_indent), width, frame, out)
                 }
+                Block::Paragraph(inline) | Block::Heading(_, inline) => {
+                    let avail = frame.body(width).saturating_sub(child_indent);
+                    push_wrapped(out, inline, avail, |_, _| {
+                        vec![pad(frame.pad), pad(child_indent)]
+                    });
+                }
+                Block::Quote(inline) => render_quote(inline, child_indent, width, frame, out),
+                Block::Quoted(depth, inner) => {
+                    render_quoted(*depth, inner, child_indent, width, frame, out)
+                }
                 other => render_block(other, width, frame, out),
             }
         }
     }
+}
+
+/// A blank row inside a quote, `depth` levels deep: its padding and bars only.
+pub(super) fn quote_gap(depth: usize, frame: Frame) -> Line<'static> {
+    let bars = "▌ ".repeat(depth);
+    let lead = format!("{}{}", " ".repeat(frame.pad), bars.trim_end());
+    Line::from(Span::styled(lead, quote_bar(frame)))
+}
+
+/// The style of a quote's `▌` bar.
+fn quote_bar(frame: Frame) -> Style {
+    match frame.profile {
+        Profile::Assistant => theme::md_keyline(),
+        Profile::Widget => Style::default().fg(theme::md_widget_quote_bar()),
+    }
+}
+
+/// A block a quote holds, `indent` columns in: rendered unpadded and narrower, then each row led by the padding and `depth` bars.
+fn render_quoted(
+    depth: usize,
+    inner: &Block,
+    indent: usize,
+    width: u16,
+    frame: Frame,
+    out: &mut Out,
+) {
+    let start = out.lines.len();
+    let first_cell = out.cells.len();
+    let bars = "▌ ".repeat(depth);
+    let lead = format!("{}{bars}", " ".repeat(frame.pad + indent));
+    let narrow = usize::from(width).saturating_sub(frame.pad + indent + 2 * depth);
+    let unpadded = Frame {
+        pad: 0,
+        center_h1: false,
+        ..frame
+    };
+    render_block(inner, narrow as u16, unpadded, out);
+    let bar = quote_bar(frame);
+    let shift = lead.width() as u16;
+    out.lines
+        .prefix_from(start, |_| Span::styled(lead.clone(), bar));
+    // A table the quoted block holds (inside a list) moves right with its rows.
+    for cell in &mut out.cells[first_cell..] {
+        cell.area.x += shift;
+        for span in &mut cell.spans {
+            span.x0 += shift;
+            span.x1 += shift;
+        }
+    }
+}
+
+/// A quote's rows behind its `▌` bar, `indent` columns in (under a list item's text).
+fn render_quote(inline: &[Sc], indent: usize, width: u16, frame: Frame, out: &mut Out) {
+    let inner = frame.body(width).saturating_sub(indent + 2);
+    let bar = quote_bar(frame);
+    push_wrapped(out, inline, inner, |_, _| {
+        vec![
+            pad(frame.pad),
+            pad(indent),
+            Span::styled("▌", bar),
+            Span::raw(" "),
+        ]
+    });
 }
 
 /// The per-item marker column: bullets cycle by depth, ordered items are `n. `.

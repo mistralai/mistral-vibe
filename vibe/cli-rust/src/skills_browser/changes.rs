@@ -7,30 +7,38 @@ use super::list::{self, Row};
 use super::model::{Choice, Install, Subject};
 use super::pins::{listed, registry_pin, registry_pins};
 use super::request::{self, Outcome};
-use super::{loading, page, Event, State};
+use super::tracking::{self, Origin, Tracked};
+use super::{page, Event, State};
 use crate::app::{App, Severity};
 use crate::commands::spawn_session;
+use crate::event_handler;
 use crate::server::{Client, InstalledSkill, InstalledSkills, SkillChange, SkillScope};
-use crate::{config_write, event_handler};
 
-/// Send `changes` as one change, in order; false when it was refused or could not start.
+/// Send `changes` as one change, in order, which `tracked` records once answered; false when it was refused or could not start.
 pub(super) fn change(
     app: &mut App,
     client: &Arc<Client>,
     label: &str,
+    tracked: impl Into<Option<Tracked>>,
     changes: Vec<SkillChange>,
 ) -> bool {
     if app.skills_browser.busy.is_some() {
         crate::notices::inline(app, Severity::Warning, labels::BUSY);
         return false;
     }
+    let origin = Origin::of(&app.skills_browser);
+    let tracked = tracked.into().map(|tracked| tracked.sent(&changes, origin));
     let started = spawn_session(app, client, move |client, session_id| async move {
         let (outcome, installed) = request::change(&client, &session_id, &changes).await;
-        Event::Changed { outcome, installed }
+        Event::Changed {
+            tracked,
+            outcome,
+            installed,
+        }
     });
     if started {
         app.skills_browser.busy = Some(label.to_owned());
-        loading(app, label);
+        app.begin_command_loading(label);
     }
     started
 }
@@ -43,10 +51,12 @@ pub(super) fn toggle(app: &mut App, client: &Arc<Client>, pin: &InstalledSkill) 
     let label = labels::switching(pin.enabled, &pin.name);
     let enabled = !pin.enabled;
     let name = pin.name.clone();
+    let tracked = Tracked::toggled(pin, enabled);
     change(
         app,
         client,
         &label,
+        tracked,
         vec![SkillChange::SetEnabled { name, enabled }],
     );
 }
@@ -67,7 +77,8 @@ pub(super) fn remove_everywhere(
             scope,
         })
         .collect();
-    !changes.is_empty() && change(app, client, &labels::removing(name), changes)
+    let tracked = Tracked::removed(skill_id);
+    !changes.is_empty() && change(app, client, &labels::removing(name), tracked, changes)
 }
 
 /// Import into every scope chosen for the install.
@@ -83,7 +94,9 @@ pub(super) fn install(app: &mut App, client: &Arc<Client>) {
         .map(|(scope, choice)| import(skill_id, *scope, choice))
         .collect();
     let label = labels::importing(page.subject.name());
-    change(app, client, &label, changes);
+    let sharing_scope = tracking::sharing_scope(&app.skills_browser, skill_id);
+    let tracked = Tracked::imported(skill_id, sharing_scope);
+    change(app, client, &label, tracked, changes);
 }
 
 /// Pin `choice` in `scope`, replacing any pin already there.
@@ -101,10 +114,18 @@ pub(super) fn import(skill_id: &str, scope: SkillScope, choice: &Choice) -> Skil
 }
 
 /// A change answered: apply the last runtime it got back and report its failure, named by the label its spinner showed; an open browser also shows the re-read pins, or why they could not be read.
-pub(super) fn changed(app: &mut App, outcome: Outcome, installed: Result<InstalledSkills, String>) {
+pub(super) fn changed(
+    app: &mut App,
+    tracked: Option<Tracked>,
+    outcome: Outcome,
+    installed: Result<InstalledSkills, String>,
+) {
     let label = app.skills_browser.busy.take().unwrap_or_default();
+    if let Some(tracked) = tracked {
+        tracking::record(app, tracked, &outcome);
+    }
     let done = app.skills_browser.done.take();
-    let parked = outcome.answer.as_ref().is_some_and(config_write::is_parked);
+    let parked = outcome.parked();
     if let Some(answer) = &outcome.answer {
         event_handler::apply_response_runtime(app, answer);
     }
@@ -117,8 +138,9 @@ pub(super) fn changed(app: &mut App, outcome: Outcome, installed: Result<Install
         }
         follow(state);
     }
-    if let Some(error) = outcome.error {
-        crate::notices::inline(app, Severity::Error, &labels::action_failed(&label, &error));
+    if let Some(failure) = outcome.error {
+        let text = labels::action_failed(&label, &failure.text);
+        crate::notices::inline(app, Severity::Error, &text);
     } else if let Some(error) = reread {
         crate::notices::inline(app, Severity::Error, &labels::read_failed(&error));
     } else if parked {

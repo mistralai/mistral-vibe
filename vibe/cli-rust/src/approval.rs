@@ -15,7 +15,7 @@ use crate::clock::UiInstant;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::app::{App, Status};
+use crate::app::App;
 use crate::server::{ApprovalCallback, ApprovalDecisionType, Client};
 
 pub use input::{handle_key, handle_mouse, key_action, wheel, KeyAction};
@@ -199,12 +199,7 @@ pub fn typing_pause_deadline(app: &App) -> Option<UiInstant> {
 }
 
 pub fn can_wake(app: &App) -> bool {
-    app.approval.active.is_none()
-        && app.approval.has_pending()
-        && matches!(
-            app.session.status,
-            Status::Ready | Status::Generating { .. }
-        )
+    app.approval.active.is_none() && app.approval.has_pending() && app.session.status.is_started()
 }
 
 pub fn show_pending(app: &mut App) {
@@ -228,6 +223,7 @@ pub fn show_pending(app: &mut App) {
     let Some(callback) = app.approval.pending.pop_front() else {
         return;
     };
+    app.rail.above_answer = false;
     app.approval.open = true;
     app.approval.active = Some(callback);
     crate::terminal_notifier::action_required(app);

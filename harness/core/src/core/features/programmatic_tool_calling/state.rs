@@ -369,11 +369,11 @@ impl ProgramExecution {
         self.pending_hook(action_id).is_some()
     }
 
-    pub(super) fn pending_operation(&self, action_id: &str) -> Option<&ExternalToolCall> {
+    pub(super) fn pending_operation(&self, action_id: &str) -> Option<&PendingExternalCall> {
         self.pending_operations
             .iter()
             .find(|operation| operation.external.awaits_tool(action_id))
-            .map(|operation| &operation.external.call)
+            .map(|operation| &operation.external)
     }
 
     /// The warning for the result that the post-tool-call hook `action_id`

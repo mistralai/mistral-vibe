@@ -100,11 +100,11 @@ if TYPE_CHECKING:
         VibeConfigSchema,
         create_default_config,
         env_value_origin,
-        forget_env_value_origin,
         get_persisted_config,
         load_dotenv_values,
         record_env_value_origin,
         resolve_api_key,
+        values_loaded_from_env_file,
     )
     from vibe.core.prompts import MissingPromptFileError
 
@@ -195,11 +195,11 @@ __all__ = [
     "build_user_config_orchestrator",
     "create_default_config",
     "env_value_origin",
-    "forget_env_value_origin",
     "get_persisted_config",
     "load_dotenv_values",
     "record_env_value_origin",
     "resolve_api_key",
+    "values_loaded_from_env_file",
 ]
 
 _MAPPING: dict[str, tuple[str, str]] = {
@@ -330,16 +330,16 @@ _MAPPING: dict[str, tuple[str, str]] = {
     "create_default_config": ("vibe.core.config.vibe_schema", "create_default_config"),
     "EnvValueOrigin": ("vibe.core.config.vibe_schema", "EnvValueOrigin"),
     "env_value_origin": ("vibe.core.config.vibe_schema", "env_value_origin"),
-    "forget_env_value_origin": (
-        "vibe.core.config.vibe_schema",
-        "forget_env_value_origin",
-    ),
     "record_env_value_origin": (
         "vibe.core.config.vibe_schema",
         "record_env_value_origin",
     ),
     "get_persisted_config": ("vibe.core.config.vibe_schema", "get_persisted_config"),
     "load_dotenv_values": ("vibe.core.config.vibe_schema", "load_dotenv_values"),
+    "values_loaded_from_env_file": (
+        "vibe.core.config.vibe_schema",
+        "values_loaded_from_env_file",
+    ),
     "resolve_api_key": ("vibe.core.config.vibe_schema", "resolve_api_key"),
     "MissingPromptFileError": ("vibe.core.prompts", "MissingPromptFileError"),
 }

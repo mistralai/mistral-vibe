@@ -212,8 +212,9 @@ class HttpTransportPool:
             with_client=True,
         )
         assert entry.client is not None
+        scoped: ScopedAsyncClient | None = None
         try:
-            yield ScopedAsyncClient(
+            scoped = ScopedAsyncClient(
                 entry.client,
                 http_module=httpx2,
                 timeout=timeout,
@@ -222,7 +223,10 @@ class HttpTransportPool:
                 response_hooks=response_hooks,
                 pool_acquire_timeout_seconds=self._policy.pool_acquire_timeout_seconds,
             )
+            yield scoped
         finally:
+            if scoped is not None:
+                await scoped.aclose()
             await self._core.release(entry, owned=owned)
 
     async def aclose(self) -> None:

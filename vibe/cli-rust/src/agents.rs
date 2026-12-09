@@ -13,6 +13,11 @@ use crate::server::{
 };
 use crate::utils::startup_cache::StartupConfig;
 
+/// The server's built-in approval policy names: an `--agent` carrying one names a policy,
+/// whether or not this session's folder offers it.
+pub const BUILTIN_POLICY_NAMES: [&str; 4] =
+    ["ask", "accept-edits", "smart-approve", "auto-approve"];
+
 /// Delay before the switch spinner replaces the prompt marker.
 pub const MODE_SWITCH_SPINNER_DELAY: Duration = Duration::from_millis(500);
 

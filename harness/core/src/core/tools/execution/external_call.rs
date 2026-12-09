@@ -7,6 +7,7 @@ use crate::core::hooks::{
 };
 use crate::core::step_protocol::{Action, Observation};
 use crate::core::tools::external::ExternalToolCall;
+use crate::core::tools::result::hook_keeps_error_in_front;
 use crate::core::wire::tool::ToolResult;
 
 /// An external tool call that Core has not committed yet: a direct call from
@@ -40,7 +41,9 @@ pub(crate) enum ExternalCallStage {
         hook_action_id: String,
         hook_binding_ids: Vec<String>,
         result: ToolResult,
-        duration_ms: u64,
+        /// How long the tool ran. None when the call was restored without the
+        /// time it was sent.
+        duration_ms: Option<u64>,
     },
 }
 
@@ -146,7 +149,8 @@ impl PendingExternalCall {
                 call: HookCall::PostToolCall {
                     tool_call: (&self.call).into(),
                     tool_result: result.clone(),
-                    duration_ms: *duration_ms,
+                    // The hook input always carries a duration: an unknown one is 0.
+                    duration_ms: duration_ms.unwrap_or(0),
                 },
             },
         }
@@ -214,6 +218,28 @@ impl PendingExternalCall {
         post_tool_call_warning(turn_id, &self.call, hook_binding_ids, result, hooked)
     }
 
+    /// How long the tool ran once its result arrives at `now_unix_ms`. None
+    /// when the tool has not run, or when its pending call has no dispatch time.
+    pub(crate) fn run_duration_ms(&self, now_unix_ms: u64) -> Option<u64> {
+        match self.stage {
+            ExternalCallStage::Pending {
+                dispatched_at_unix_ms: Some(dispatched_at_unix_ms),
+            } => Some(now_unix_ms.saturating_sub(dispatched_at_unix_ms)),
+            ExternalCallStage::AwaitingPostHook { duration_ms, .. } => duration_ms,
+            _ => None,
+        }
+    }
+
+    /// Whether the model reads the error of `hooked`, the result the awaited
+    /// post-tool-call hook returned, in front of its blocks: see
+    /// [`hook_keeps_error_in_front`].
+    pub(crate) fn post_hook_keeps_error_in_front(&self, hooked: &ToolResult) -> bool {
+        let ExternalCallStage::AwaitingPostHook { result, .. } = &self.stage else {
+            return false;
+        };
+        hook_keeps_error_in_front(result, hooked)
+    }
+
     pub(crate) fn awaits_tool(&self, action_id: &str) -> bool {
         matches!(self.stage, ExternalCallStage::Pending { .. }) && self.action_id() == action_id
     }
@@ -251,13 +277,7 @@ impl PendingExternalCall {
         now_unix_ms: u64,
         turn_id: &str,
     ) -> Action {
-        // A call restored without its dispatch time reports no duration.
-        let duration_ms = match self.stage {
-            ExternalCallStage::Pending {
-                dispatched_at_unix_ms: Some(dispatched_at_unix_ms),
-            } => now_unix_ms.saturating_sub(dispatched_at_unix_ms),
-            _ => 0,
-        };
+        let duration_ms = self.run_duration_ms(now_unix_ms);
         self.stage = ExternalCallStage::AwaitingPostHook {
             hook_action_id: hook_action_id(&self.call.action_id, HookPoint::PostToolCall),
             hook_binding_ids,

@@ -170,8 +170,10 @@ async fn a_submission_waiting_at_startup_defers_what_s_new_to_a_fresh_session() 
         revision: 0,
         replacing: false,
     });
-    let mut with_command = App::default();
-    with_command.pending_commands.push("/model".to_owned());
+    let with_command = App {
+        pending_command: Some("/model".to_owned()),
+        ..App::default()
+    };
     let mut with_shell = App::default();
     shell::run(
         &mut with_shell,

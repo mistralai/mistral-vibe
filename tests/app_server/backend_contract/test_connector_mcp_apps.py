@@ -16,6 +16,7 @@ from tests.app_server.backend_contract.conftest import (
     wait_for_background_integrations,
 )
 from tests.constants import CONNECTORS_BOOTSTRAP_PATH, MISTRAL_BASE_URL
+from vibe.app_server._mcp_apps import McpApp
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server.events import CallbackRequested
 from vibe.app_server.models import (
@@ -27,6 +28,7 @@ from vibe.app_server.models import (
     GenericEffectDetail,
     McpAppReference,
     PublicEffectEntry,
+    PublicHistoryEntry,
 )
 from vibe.app_server.protocol import ClientCapabilities, SessionOptions
 from vibe.utils.tool_presentation import EffectCallDisplay
@@ -250,6 +252,85 @@ async def test_a_resumed_session_shows_the_mcp_apps_of_its_past_calls(
     finally:
         await resumed.close()
         await resumed_connection.host.close()
+
+
+@pytest.mark.asyncio
+async def test_a_session_read_without_opening_shows_the_mcp_apps_of_its_calls(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    config_dir: Path,
+    tmp_path: Path,
+    respx_mock: respx.MockRouter,
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A stored session with a call to a connector tool that has an
+      app, and no connector catalog any more.
+    *Do*: From a new host, without opening it, read the session and list its
+      history, as Vibe Desktop reads a session the app server resumed on its
+      own after a restart.
+    *Assert*: The call names its app in both, from the session's own records:
+      a read with no routes used to show it as a plain step, so a restored app
+      panel closed.
+    """
+    # Prepare
+    bootstrap = respx_mock.get(f"{MISTRAL_BASE_URL}{CONNECTORS_BOOTSTRAP_PATH}")
+    bootstrap.mock(return_value=httpx.Response(200, json=_bootstrap()))
+    respx_mock.route(url=_GATEWAY_URL).mock(side_effect=_gateway)
+    backend_contract_mistral_api.mock(
+        side_effect=_script(backend_contract_mistral_response)
+    )
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    config["session_logging"] = {"enabled": True, "save_dir": str(tmp_path)}
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(auto_approve=True),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    session = await connection.host.open_session()
+    try:
+        await session.resources.runtime.wait_until_ready()
+        await wait_for_background_integrations()
+        _ = [event async for event in session.act("Show the chart")]
+        session_id = session.session_id
+    finally:
+        await session.close()
+        await connection.host.close()
+    bootstrap.mock(return_value=httpx.Response(200, json={"connectors": []}))
+
+    # Do
+    passive_connection = await connect_backend_contract_host(
+        session_options=SessionOptions(),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    try:
+        histories = [
+            (await passive_connection.host.read_session(session_id)).history or [],
+            (await passive_connection.host.list_history(session_id)).items,
+        ]
+    finally:
+        await passive_connection.host.close()
+
+    # Assert
+    app = McpAppReference(
+        resource_uri="ui://charts/chart",
+        connector_id=_CONNECTOR_ID,
+        connector_name="charts",
+        connector_display_name="Charts",
+    )
+    assert [_chart_apps(history) for history in histories] == [[app]] * 2
+
+
+def _chart_apps(history: list[PublicHistoryEntry]) -> list[McpApp | None]:
+    return [
+        entry.detail.mcp_app
+        for entry in history
+        if isinstance(entry, PublicEffectEntry)
+        and isinstance(entry.detail, GenericEffectDetail)
+        and entry.detail.tool_name == "connector_charts.show_chart"
+    ]
 
 
 @pytest.mark.asyncio

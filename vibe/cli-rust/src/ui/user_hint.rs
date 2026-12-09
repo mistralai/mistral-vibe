@@ -1,4 +1,4 @@
-//! User tip rendering in the loading area: muted `Tip:` line with highlighted inline code spans.
+//! User tip rendering: muted `Tip:` lines with highlighted inline code spans.
 
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -11,12 +11,12 @@ use crate::app::{App, Status};
 use crate::focus::Focus;
 use crate::user_hints::{ActiveTip, Kind};
 
-/// Minimum terminal columns needed to render a tip cleanly.
+/// Minimum columns a tip row needs; a narrower row hides it.
 pub const MIN_TIP_WIDTH: u16 = 32;
 /// Minimum screen height needed before reserving rows for a tip.
 pub const MIN_SCREEN_HEIGHT: u16 = 12;
-/// Maximum wrapped rows a tip may take; wider tips on cramped terminals are omitted.
-const MAX_TIP_ROWS: usize = 2;
+/// Leads every tip so it reads as injected by Vibe, not part of the reply.
+const MARKER: &str = "? ";
 
 /// Whether the UI is calm enough to introduce a new working or completion tip.
 pub fn can_show_initial(app: &App) -> bool {
@@ -34,8 +34,8 @@ pub fn can_show_initial(app: &App) -> bool {
 }
 
 /// The tip currently eligible to paint at `(width, screen_height)`, if any.
-pub fn visible(app: &App, width: u16, screen_height: u16) -> Option<ActiveTip> {
-    if !app.user_hints.enabled() || width < MIN_TIP_WIDTH || screen_height < MIN_SCREEN_HEIGHT {
+fn visible(app: &App, width: u16, screen_height: u16) -> Option<ActiveTip> {
+    if !app.user_hints.enabled() || screen_height < MIN_SCREEN_HEIGHT {
         return None;
     }
     let tip = app.user_hints.active()?;
@@ -59,7 +59,10 @@ pub fn visible(app: &App, width: u16, screen_height: u16) -> Option<ActiveTip> {
     }
     match tip.kind {
         Kind::Working => {
-            if !matches!(app.session.status, Status::Generating { .. }) {
+            if !matches!(
+                app.session.status,
+                Status::Generating { .. } | Status::Ready
+            ) {
                 return None;
             }
             if !tip.rendered && app.view.scroll > 0 {
@@ -79,80 +82,67 @@ pub fn visible(app: &App, width: u16, screen_height: u16) -> Option<ActiveTip> {
     Some(tip)
 }
 
-/// Wrapped lines for the visible tip, or empty when hidden or too wide for `MAX_TIP_ROWS`.
-pub fn lines(app: &App, width: u16, screen_height: u16) -> Vec<Line<'static>> {
-    let Some(tip) = visible(app, width, screen_height) else {
-        return Vec::new();
-    };
-    wrap_tip(tip.text, width)
+/// The visible tip of `kind` on one row of `width`, or `None` when hidden.
+pub fn line(app: &App, kind: Kind, width: u16, screen_height: u16) -> Option<Line<'static>> {
+    let tip = visible(app, width, screen_height).filter(|tip| tip.kind == kind)?;
+    tip_line(tip.text, width)
 }
 
-/// Rows the visible tip takes (0, 1, or 2).
-pub fn rows(app: &App, width: u16, screen_height: u16) -> u16 {
-    lines(app, width, screen_height).len() as u16
+/// Rows the visible tip of `kind` takes (0 or 1).
+pub fn rows(app: &App, kind: Kind, width: u16, screen_height: u16) -> u16 {
+    u16::from(line(app, kind, width, screen_height).is_some())
 }
 
-/// Paint `lines` into `area` and count tip exposure.
-pub fn draw(app: &mut App, f: &mut Frame, area: Rect, lines: Vec<Line<'static>>) {
-    if lines.is_empty() || area.height == 0 || area.width == 0 {
+/// Paint the tip `line` on the top row of `area` and count tip exposure.
+pub fn draw(app: &mut App, f: &mut Frame, area: Rect, line: Line<'static>) {
+    if area.height == 0 || area.width == 0 {
         return;
     }
-    for (y, line) in (area.y..area.bottom()).zip(lines) {
-        f.render_widget(
-            line,
-            Rect {
-                y,
-                height: 1,
-                ..area
-            },
-        );
-    }
+    f.render_widget(line, Rect { height: 1, ..area });
     app.user_hints.mark_rendered();
 }
 
-/// Styled word-wrapped `Tip:` lines; empty when `text` cannot fit in `MAX_TIP_ROWS` at `width`.
-pub fn wrap_tip(text: &str, width: u16) -> Vec<Line<'static>> {
+/// The styled `? Tip:` row, cut after the last whole word with `…` when wider than `width`; `None` under `MIN_TIP_WIDTH`.
+pub fn tip_line(text: &str, width: u16) -> Option<Line<'static>> {
     const PREFIX: &str = "Tip: ";
-    let limit = usize::from(width);
-    let prefix_w = PREFIX.width();
-    let cont_indent = " ".repeat(prefix_w);
-    if prefix_w >= limit {
-        return Vec::new();
+    const ELLIPSIS: &str = "…";
+    if width < MIN_TIP_WIDTH {
+        return None;
     }
     let body_style = theme::muted_style();
-    let label_style = body_style.add_modifier(Modifier::BOLD);
     let code_style = theme::text(theme::secondary());
     let words = tokenize_words(text, body_style, code_style);
-
-    let mut out: Vec<Vec<Span<'static>>> = vec![vec![Span::styled(PREFIX, label_style)]];
+    let word_width =
+        |word: &[(String, Style)]| -> usize { word.iter().map(|(part, _)| part.width()).sum() };
+    let prefix_w = MARKER.width() + PREFIX.width();
+    let full = prefix_w
+        + words.iter().map(|word| word_width(word)).sum::<usize>()
+        + words.len().saturating_sub(1);
+    let limit = usize::from(width);
+    let room = match full > limit {
+        true => limit - ELLIPSIS.width(),
+        false => limit,
+    };
+    let mut spans = vec![
+        Span::styled(MARKER, code_style),
+        Span::styled(PREFIX, body_style.add_modifier(Modifier::BOLD)),
+    ];
     let mut used = prefix_w;
-    for word in words {
-        let word_w: usize = word.iter().map(|(part, _)| part.width()).sum();
-        let leading_space = used > prefix_w;
-        let need = word_w + usize::from(leading_space);
-        if used + need <= limit {
-            let line = out.last_mut().expect("non-empty");
-            if leading_space {
-                push_span(line, " ", body_style);
-                used += 1;
-            }
-            for (part, style) in word {
-                push_span(line, &part, style);
-            }
-            used += word_w;
-            continue;
+    for (i, word) in words.into_iter().enumerate() {
+        let need = word_width(&word) + usize::from(i > 0);
+        if used + need > room {
+            push_span(&mut spans, ELLIPSIS, body_style);
+            break;
         }
-        if out.len() >= MAX_TIP_ROWS || prefix_w + word_w > limit {
-            return Vec::new();
+        if i > 0 {
+            push_span(&mut spans, " ", body_style);
         }
-        let mut next = vec![Span::raw(cont_indent.clone())];
         for (part, style) in word {
-            push_span(&mut next, &part, style);
+            push_span(&mut spans, &part, style);
         }
-        out.push(next);
-        used = prefix_w + word_w;
+        used += need;
     }
-    out.into_iter().map(Line::from).collect()
+    Some(Line::from(spans))
 }
 
 /// Split `text` into space-separated words, keeping backticked spans atomic and adjacent punctuation glued.

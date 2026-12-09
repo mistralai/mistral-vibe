@@ -5,10 +5,12 @@ import errno
 import os
 import platform
 import re
+import signal
 from typing import TYPE_CHECKING, Any, cast
 import uuid
 
 from vibe import __version__
+from vibe.core.utils.exceptions import leaf_exceptions
 from vibe.utils.secrets import redact
 
 if TYPE_CHECKING:
@@ -63,6 +65,12 @@ _FILTERED_LOG_PREFIXES: tuple[str, ...] = (
     "Error in post_writer",
     # MCP streamable-http client logging a non-SSE response from a misbehaving server.
     "Unexpected content type",
+    # MCP stdio client logging a non-JSON stdout line from a server; the line is skipped.
+    "Failed to parse JSONRPC message from server",
+    # MCP streamable-http client forwarding an SSE message to a stream torn down mid-read.
+    "Error parsing SSE message",
+    # ACP SDK logging a request handler failure, already reported by the handler.
+    "Unhandled error while handling request",
 )
 
 # Benign exception messages to drop; substring match against str(exc).
@@ -103,6 +111,9 @@ def _is_benign_oserror(exc: OSError) -> bool:
     # Environmental filesystem faults: disk full, permission denied, read-only mount.
     if exc.errno in {errno.ENOSPC, errno.EACCES, errno.EROFS}:
         return True
+    # The OS refused a file, e.g. macOS privacy controls; os.kill's EPERM has no file.
+    if exc.errno == errno.EPERM and exc.filename is not None:
+        return True
     # The user deleted the directory Vibe runs in, so every cwd lookup fails.
     return (
         isinstance(exc, FileNotFoundError) and exc.filename is None and _cwd_is_gone()
@@ -131,13 +142,56 @@ def _is_environmental(exc: BaseException) -> bool:
     )
 
 
+def _is_environmental_failure(exc: BaseException) -> bool:
+    """The chain has an environmental link, or every leaf of a group's chain has one."""
+    return any(_is_environmental(link) for link in _exception_chain(exc)) or all(
+        any(_is_environmental(link) for link in _exception_chain(leaf))
+        for leaf in leaf_exceptions(exc)
+    )
+
+
+# Exit codes of a worker stopped from outside; crash signals (SIGSEGV, SIGABRT) stay reported.
+_TERMINATED_EXIT_CODES: frozenset[int] = frozenset(
+    -sig
+    for name in ("SIGTERM", "SIGINT", "SIGKILL", "SIGHUP")
+    if (sig := getattr(signal, name, None)) is not None
+)
+
+
+def _is_signal_killed_worker(exc: BaseException) -> bool:
+    """A background worker stopped by a signal, e.g. SIGTERM when the editor quits."""
+    if type(exc).__name__ != "BackgroundWorkerDiedError" or not exc.args:
+        return False
+    return exc.args[0] in _TERMINATED_EXIT_CODES
+
+
+def _is_acp_request_error(exc: BaseException) -> bool:
+    """An answer to the editor, not a crash; matched by name to skip importing acp."""
+    return any(
+        cls.__name__ == "RequestError" and cls.__module__.partition(".")[0] == "acp"
+        for cls in type(exc).__mro__
+    )
+
+
+def _is_invalid_acp_notification(message: str, exc: BaseException) -> bool:
+    """The ACP SDK rejecting an editor notification that fails schema validation."""
+    if not message.startswith("Unhandled error while handling notification"):
+        return False
+    return any(
+        cls.__name__ == "ValidationError"
+        and cls.__module__.partition(".")[0] in {"pydantic", "pydantic_core"}
+        for cls in type(exc).__mro__
+    )
+
+
 def _is_benign_exception(exc: BaseException) -> bool:
     if isinstance(exc, _FILTERED_EXCEPTIONS):
         return True
     # Walk the cause/context chain: filtered types are often wrapped in a
     # generic RuntimeError.
     if any(
-        type(e).__name__ in _FILTERED_EXCEPTION_NAMES for e in _exception_chain(exc)
+        type(e).__name__ in _FILTERED_EXCEPTION_NAMES or _is_signal_killed_worker(e)
+        for e in _exception_chain(exc)
     ):
         return True
     # Clean exits (sys.exit(0) / sys.exit(None)) propagating through asyncio tasks.
@@ -151,7 +205,10 @@ def _is_benign_exception(exc: BaseException) -> bool:
         for msg in _FILTERED_EXCEPTION_MESSAGES
     ):
         return True
-    return False
+    # A group is benign when every failure in it is, e.g. several full-disk writes.
+    return isinstance(exc, BaseExceptionGroup) and all(
+        _is_benign_exception(leaf) for leaf in leaf_exceptions(exc)
+    )
 
 
 def _scrub_pii(event: Event) -> None:
@@ -185,10 +242,17 @@ def _before_send(event: Event, hint: Hint) -> Event | None:
         return None
 
     log_record = hint.get("log_record")
-    if log_record is not None and log_record.getMessage().startswith(
-        _FILTERED_LOG_PREFIXES
-    ):
-        return None
+    if log_record is not None:
+        message = log_record.getMessage()
+        if message.startswith(_FILTERED_LOG_PREFIXES):
+            return None
+        if exc_info is not None and (
+            _is_acp_request_error(exc_info[1])
+            or _is_invalid_acp_notification(message, exc_info[1])
+            # A remote config fetch (e.g. GrowthBook) failed; the cache keeps its last value.
+            or type(exc_info[1]).__name__ == "RemoteFetchFailedError"
+        ):
+            return None
 
     _scrub_pii(event)
     return event
@@ -196,9 +260,7 @@ def _before_send(event: Event, hint: Hint) -> Event | None:
 
 def _before_send_cli(event: Event, hint: Hint) -> Event | None:
     exc_info = hint.get("exc_info")
-    if exc_info is not None and any(
-        _is_environmental(e) for e in _exception_chain(exc_info[1])
-    ):
+    if exc_info is not None and _is_environmental_failure(exc_info[1]):
         return None
     if _before_send(event, hint) is None:
         return None
@@ -263,6 +325,9 @@ def _init(*, enabled: bool, headless: bool, tags: Mapping[str, str], cli: bool) 
     scope = sentry_sdk.get_global_scope()
     for key, value in global_tags.items():
         scope.set_tag(key, value)
+    if not cli:
+        # Release health: the SDK never starts a session itself; atexit ends it.
+        sentry_sdk.start_session()
     _started = True
     _cli = cli
     return True
@@ -290,6 +355,7 @@ def _close_sentry() -> None:
 
     _started = False
     if sentry_sdk.is_initialized():
+        sentry_sdk.get_isolation_scope().end_session()
         sentry_sdk.get_client().close()
         sentry_sdk.get_global_scope().set_client(None)
 

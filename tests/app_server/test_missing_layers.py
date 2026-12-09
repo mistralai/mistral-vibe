@@ -32,7 +32,10 @@ from vibe.app_server._admin_config import OrgConfigSource
 from vibe.app_server._connection_protocol import ClientInfo
 from vibe.app_server._dispatch import DispatchResult, RequestFailure
 from vibe.app_server._host import HostRequestHandler
-from vibe.app_server._org_config_service import ORG_CONFIG_POLICY
+from vibe.app_server._org_config_service import (
+    ORG_CONFIG_OPEN_REFRESH_AFTER_S,
+    ORG_CONFIG_POLICY,
+)
 from vibe.app_server._process_services import ProcessServices
 import vibe.app_server._runtime as runtime_module
 from vibe.app_server._session_backend_port import SessionBackendHost
@@ -635,6 +638,47 @@ async def test_concurrent_reads_share_one_fetch(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("remote_config_enabled")
+async def test_a_read_refreshes_an_org_config_held_over_a_minute(
+    monkeypatch: pytest.MonkeyPatch,
+    org_server: FakeOrgConfigServer,
+    model_catalog_server: FakeModelCatalogServer,
+) -> None:
+    # A draft session's picker: the admin drops a setting, and a read a minute
+    # later starts the refresh; the client's next read, which `config/changed`
+    # asks for, answers without it.
+    now = [time.time()]
+    services = fake_process_services(
+        org_server,
+        policy=replace(ORG_CONFIG_POLICY, fetch_timeout_s=_ORG_LIMIT),
+        first_wait_s=_ORG_LIMIT,
+        model_catalog_server=model_catalog_server,
+        clock=lambda: now[0],
+    )
+    remote = _Remote(monkeypatch, org_server)
+    handler = _handler(process_services=services)
+    changed = asyncio.Event()
+    services.config_changes.subscribe(changed.set)
+    assert (await _read_config(handler)).config.default_approval_policy == "ask"
+    changed.clear()
+
+    remote.org_toml = ""
+    now[0] += ORG_CONFIG_OPEN_REFRESH_AFTER_S - 1
+    await _read_config(handler)
+    assert remote.calls["org"] == 1
+
+    now[0] += 2
+    stale = (await _read_config(handler)).config
+    await asyncio.wait_for(changed.wait(), timeout=_ORG_LIMIT)
+    fresh = (await _read_config(handler)).config
+
+    assert stale.default_approval_policy == "ask"
+    assert fresh.default_approval_policy != "ask"
+    assert remote.calls["org"] == 2
+    await services.close()
+
+
+@pytest.mark.asyncio
 async def test_a_session_start_after_a_failed_org_config_read_waits_for_the_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, org_server: FakeOrgConfigServer
 ) -> None:
@@ -869,8 +913,9 @@ class _RecordingHost(HostRequestHandler):
         client_info: ClientInfo | None = None,
         supported_plugin_parts: Any = frozenset(),
         on_auth_mechanism_selected: Any = None,
+        desktop_credentials: bool = False,
     ) -> DispatchResult:
-        del supported_plugin_parts, on_auth_mechanism_selected
+        del supported_plugin_parts, on_auth_mechanism_selected, desktop_credentials
         self.dispatched.append((method, session_id, client_info))
         return DispatchResult(EmptyResponse())
 

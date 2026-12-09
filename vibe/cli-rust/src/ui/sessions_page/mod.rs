@@ -132,6 +132,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let view = &mut app.sessions_page.preview.view;
     view.area = Rect::default();
     view.entries.clear();
+    view.outlines.clear();
     view.selection = crate::selection::Region::default();
     if let Some(preview) = columns.preview {
         rule(f, Rect::new(preview.x - 1, body.y, 1, body.height));

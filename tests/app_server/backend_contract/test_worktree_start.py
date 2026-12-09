@@ -1922,6 +1922,117 @@ async def test_the_agent_continues_an_existing_branch_in_a_worktree(
 
 @pytest.mark.both_paths
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "checked_out_here", "claims"),
+    [
+        ({"name": "login", "branch": "feat/login"}, False, True),
+        ({"name": "fresh"}, False, False),
+        ({"name": "new", "branch": "feat/new"}, False, False),
+        ({"name": "login", "branch": "feat/login"}, True, False),
+    ],
+)
+async def test_a_continued_branch_claims_its_pull_request(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    arguments: dict[str, object],
+    checked_out_here: bool,
+    claims: bool,
+) -> None:
+    repo = _init_repo(tmp_path)
+    repo.git.branch("feat/login")
+    if checked_out_here:
+        repo.git.checkout("feat/login")
+    continued: list[tuple[str, Path]] = []
+
+    async def record(
+        self: SessionArtifactService, branch: str, cwd: str
+    ) -> list[object]:
+        continued.append((branch, Path(cwd)))
+        return []
+
+    monkeypatch.setattr(SessionArtifactService, "on_branch_continued", record)
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            backend_contract_mistral_response(
+                "", tool_calls=[_tool_call("enter-1", "enter_worktree", arguments)]
+            ),
+            backend_contract_mistral_response("done"),
+        ]
+    )
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(
+            cwd=str(tmp_path),
+            workspace_roots=[str(tmp_path)],
+            enabled_tools=["enter_worktree"],
+            auto_approve=True,
+        ),
+        capabilities=ClientCapabilities(agent_worktrees=True),
+        process_services=process_services,
+    )
+    try:
+        session = await connection.host.open_session()
+        _ = [event async for event in session.act("work on it")]
+        for _attempt in range(50):
+            if continued:
+                break
+            await asyncio.sleep(0.01)
+
+        worktree = _cwd(session)
+        assert worktree != tmp_path
+        assert continued == ([("feat/login", worktree)] if claims else [])
+    finally:
+        await connection.host.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("branch", "claims"), [("feat/login", True), ("feat/new", False)]
+)
+async def test_a_session_started_on_an_existing_branch_claims_its_pull_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    branch: str,
+    claims: bool,
+) -> None:
+    repo = _init_repo(tmp_path)
+    repo.git.branch("feat/login")
+    continued: list[tuple[str, Path]] = []
+
+    async def record(
+        self: SessionArtifactService, branch: str, cwd: str
+    ) -> list[object]:
+        continued.append((branch, Path(cwd)))
+        return []
+
+    monkeypatch.setattr(SessionArtifactService, "on_branch_continued", record)
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(
+            cwd=str(tmp_path),
+            workspace_roots=[str(tmp_path)],
+            worktree=NewWorktreeInput(branch=branch, name="login"),
+        ),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    try:
+        session = await connection.host.start_session()
+        cwd = await _settled_cwd(session, tmp_path)
+        for _attempt in range(50):
+            if continued:
+                break
+            await asyncio.sleep(0.01)
+
+        assert continued == ([("feat/login", cwd)] if claims else [])
+    finally:
+        await connection.host.close()
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
 async def test_a_second_worktree_in_the_same_step_is_refused(
     backend_contract_mistral_api: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
@@ -1984,55 +2095,6 @@ async def test_a_second_worktree_in_the_same_step_is_refused(
         assert _cwd(session) == entered[0]
         assert not approvals
         assert (entered[0] / "a.md").read_text() == "a\n"
-    finally:
-        await connection.host.close()
-
-
-@pytest.mark.both_paths
-@pytest.mark.asyncio
-async def test_a_landed_move_looks_for_pull_requests_again(
-    backend_contract_mistral_api: respx.Route,
-    backend_contract_mistral_response: Callable[..., httpx.Response],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    process_services: ProcessServices,
-) -> None:
-    _init_repo(tmp_path)
-    full_passes: list[Path] = []
-
-    def record(
-        self: UnifiedHarnessBackendAdapter, *, every_worktree: bool = True
-    ) -> None:
-        if every_worktree and self.cwd is not None:
-            full_passes.append(Path(self.cwd))
-
-    monkeypatch.setattr(UnifiedHarnessBackendAdapter, "schedule_pr_discovery", record)
-    backend_contract_mistral_api.mock(
-        side_effect=[
-            backend_contract_mistral_response(
-                "",
-                tool_calls=[_tool_call("enter-1", "enter_worktree", {"name": "fix"})],
-            ),
-            backend_contract_mistral_response("done"),
-        ]
-    )
-    connection = await connect_backend_contract_host(
-        session_options=SessionOptions(
-            cwd=str(tmp_path),
-            workspace_roots=[str(tmp_path)],
-            enabled_tools=["enter_worktree"],
-        ),
-        capabilities=ClientCapabilities(agent_worktrees=True),
-        process_services=process_services,
-    )
-    try:
-        session = await connection.host.open_session()
-        async for _event in session.act("fix it"):
-            pass
-
-        worktree = _cwd(session)
-        assert worktree != tmp_path
-        assert worktree in full_passes
     finally:
         await connection.host.close()
 

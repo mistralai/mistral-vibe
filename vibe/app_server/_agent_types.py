@@ -26,7 +26,7 @@ from vibe.core.prompts import MissingPromptFileError, load_system_prompt
 from vibe.core.tools.models import ToolPermission
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Collection, Iterable, Mapping
     from pathlib import Path
 
     from mistralai_vibe_local_harness.protocol import (
@@ -49,6 +49,12 @@ def _session_route(_overrides: Mapping[str, Any]) -> DeclaredCompletionRoute | N
     return None
 
 
+def _no_inherited_instructions(
+    _overrides: Mapping[str, Any], _loadable_skills: Collection[str] = ()
+) -> str | None:
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class AgentToolCatalogue:
     """The tools a profile is measured against, how its calls are decided, and
@@ -66,6 +72,10 @@ class AgentToolCatalogue:
     ``completion_route`` turns a profile's overrides into the model its children
     run on, ``None`` for the session's, and raises ``ValueError`` when the
     profile selects a model the session cannot run.
+
+    ``inherited_instructions`` returns the instructions a declared subagent
+    without its own ``instructions`` or ``system_prompt_id`` runs instead of the
+    parent's, or ``None`` to inherit the parent's instructions as-is.
     """
 
     available: frozenset[str]
@@ -74,6 +84,10 @@ class AgentToolCatalogue:
     completion_route: Callable[[Mapping[str, Any]], DeclaredCompletionRoute | None] = (
         _session_route
     )
+    inherited_instructions: Callable[
+        [Mapping[str, Any], Collection[str]], str | None
+    ] = _no_inherited_instructions
+    loadable_skills: frozenset[str] = frozenset()
 
 
 WORKSPACE_OWNER = "workspace"
@@ -285,12 +299,12 @@ def _accepted_instructions(
     """
     from mistralai_vibe_local_harness.vibe.plugins import MAX_DECLARED_INSTRUCTION_CHARS
 
-    if not source.name.strip() or not source.profile.description.strip():
-        report.reject(source, "a name and a description are required")
-        return False, None
     if source.profile.config_error is not None:
         # Discovery already reports it, with the file, among the agent files
         # that do not load; a second report here would show it twice.
+        return False, None
+    if not source.name.strip() or not source.profile.description.strip():
+        report.reject(source, "a name and a description are required")
         return False, None
     if "model" in source.profile.overrides:
         logger.warning(
@@ -341,7 +355,10 @@ def _profile(
     # Everything the Runtime needs to spawn a child and nothing it would have to be
     # Vibe to read. ``active_model`` travels as the route it resolves to, so the
     # child runs on it; ``safety`` is not carried, since it gates nothing today.
-    from mistralai_vibe_local_harness.vibe.plugins import DeclaredAgentTypeProfile
+    from mistralai_vibe_local_harness.vibe.plugins import (
+        MAX_DECLARED_INSTRUCTION_CHARS,
+        DeclaredAgentTypeProfile,
+    )
     from vibe.app_server._runtime import rust_agent_tool_ceiling
 
     overrides = source.profile.overrides
@@ -355,20 +372,33 @@ def _profile(
         # made, so a model it cannot have takes the agent out instead.
         report.reject(source, str(error))
         return None
+    resolved_instructions = instructions
+    if resolved_instructions is None:
+        inherited = tools.inherited_instructions(overrides, tools.loadable_skills)
+        if inherited is not None:
+            if len(inherited) <= MAX_DECLARED_INSTRUCTION_CHARS:
+                resolved_instructions = inherited
+            else:
+                logger.debug(
+                    "Agent type %r inherited instructions exceed %d "
+                    "characters; falling back to parent instructions",
+                    source.name,
+                    MAX_DECLARED_INSTRUCTION_CHARS,
+                )
     path = str(source.path)
     try:
         return DeclaredAgentTypeProfile(
             agent_type=source.name,
             description=source.profile.description,
             profile_path=path,
-            instructions=instructions,
+            instructions=resolved_instructions,
             tool_ceiling=ceiling,
             # Discovery already validated these against the config schema.
             enabled_skills=overrides.get("enabled_skills", []),
             disabled_skills=overrides.get("disabled_skills", []),
             completion=completion,
             authority_digest=_authority_digest(
-                source, path, ceiling, instructions, completion
+                source, path, ceiling, resolved_instructions, completion
             ),
         )
     except ValidationError as error:

@@ -6,12 +6,12 @@ from e2e.app_server.events import turn_started, user_msg
 from e2e.app_server.scenario import Timeline, advance
 
 _TIP = "Run `/branch` to fork this conversation into a new session without changing this one."
-_DRAG_BRANCH = "\x1b[<0;10;33M\x1b[<32;16;33M\x1b[<0;16;33m"
+_DRAG_BRANCH = "\x1b[<0;12;11M\x1b[<32;18;11M\x1b[<0;18;11m"
 
 env = {"VIBE_REPLAY_USER_HINT": _TIP, "SSH_TTY": "/dev/pts/0"}
 
 expected_clipboard = "/branch"
-screen_contains = ("Tip: Run /branch", "Copied")
+screen_contains = ("? Tip: Run /branch", "Copied")
 
 timeline: Timeline = [
     "hi\r",

@@ -15,6 +15,7 @@ pub(crate) fn default_status() -> SetupStatus {
             browser_auth_base_url: Some("https://console.mistral.ai".into()),
             browser_auth_api_base_url: Some("https://console.mistral.ai/api".into()),
             browser_auth_allow_origin_rewrite: false,
+            allow_mistral_api_key_setup: None,
         },
         console_base_url: "https://console.mistral.ai".into(),
         vibe_base_url: "https://chat.mistral.ai".into(),

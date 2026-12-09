@@ -75,6 +75,43 @@ async def test_context_read_splits_the_last_model_input(
 
 @pytest.mark.asyncio
 @pytest.mark.both_paths
+async def test_a_compaction_leaves_the_context_unmeasured_until_the_next_call(
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[[str], httpx.Response],
+    backend_contract_session: AppServerSession,
+) -> None:
+    """Prepare a session that made one model call, then compact it.
+
+    Do read the breakdown, run one more turn, read it again.
+
+    Assert the compacted context reads unmeasured, not 0 tokens, and the next
+    call measures it again.
+    """
+    backend_contract_mistral_api.mock(
+        return_value=backend_contract_mistral_response("hello")
+    )
+    async for _ in backend_contract_session.act("hi", client_message_id="u1"):
+        pass
+    await backend_contract_session.compact()
+
+    compacted = (
+        await _read(backend_contract_connection, backend_contract_session)
+    ).breakdown
+    async for _ in backend_contract_session.act("again", client_message_id="u2"):
+        pass
+    after = (
+        await _read(backend_contract_connection, backend_contract_session)
+    ).breakdown
+
+    assert compacted.measured is False
+    assert compacted.categories == []
+    assert after.measured is True
+    assert after.used_tokens > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.both_paths
 async def test_a_resumed_session_keeps_the_split_of_its_last_call(
     backend_contract_mistral_api: respx.Route,
     backend_contract_mistral_response: Callable[[str], httpx.Response],

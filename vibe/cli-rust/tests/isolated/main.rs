@@ -31,6 +31,7 @@ mod app_server_process_group;
 mod app_server_stderr_drain;
 mod app_server_stderr_level;
 mod argument_errors;
+mod cached_terminal_palette;
 mod child_env;
 mod clipboard;
 mod clipboard_copies;
@@ -62,6 +63,7 @@ mod mcp_cli;
 mod observability_file_logging;
 mod observability_sentry;
 mod oidc_endpoints;
+mod oidc_migration_cache;
 mod onboarding_boot;
 mod onboarding_custom_domain_inputs;
 mod onboarding_dual_domain;
@@ -74,12 +76,23 @@ mod onboarding_round;
 mod onboarding_setup_scenarios;
 mod pending_commands_ready;
 mod piped_stdin;
+mod preloop_exit_teardown;
 mod program_resume;
 mod rail_last_use;
 mod replay_clock;
 mod runtime_config_refresh;
 mod server_multiplex;
 mod session_exit;
+mod setup_exit_teardown;
+#[cfg(unix)]
+mod shared_server;
+#[cfg(unix)]
+mod shared_server_fake;
+mod shared_server_force;
+#[cfg(unix)]
+mod shared_server_private_paths;
+#[cfg(unix)]
+mod shared_server_waits;
 mod shutdown_signal;
 mod startup_banners;
 mod startup_cache_disk;

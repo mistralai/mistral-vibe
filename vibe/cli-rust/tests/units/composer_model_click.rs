@@ -166,7 +166,7 @@ fn the_model_shows_the_link_style_and_pointer_hand_once_ready() {
     hover(&mut app, (x + 2, y));
     let buffer = redraw(&mut app);
 
-    assert_eq!(pointer::shape(&app), Shape::Pointer);
+    assert_eq!(pointer::shape(&mut app), Shape::Pointer);
     assert_ne!(buffer[(x + 2, y)].style(), plain);
 }
 

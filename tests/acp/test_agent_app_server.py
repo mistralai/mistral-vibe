@@ -56,7 +56,7 @@ async def test_new_session_without_a_key_is_unauthenticated(
         await harness_host.close()
 
     # Assert
-    assert "mistral" in str(exc_info.value)
+    assert str(exc_info.value) == "Sign in to Mistral to continue."
 
 
 @pytest.mark.asyncio

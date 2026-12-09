@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable, Sequence
+from collections.abc import Awaitable, Iterable, Sequence
+import contextlib
 
 from vibe.observability.logging import logger
 
@@ -69,3 +70,38 @@ async def cancel_tasks[ResultT](
             TimeoutError(f"Timed out cancelling {len(pending)} {label} task(s)")
         )
     return errors
+
+
+async def run_to_the_end(
+    work: Awaitable[None], *, reraise_cancelled: bool = True
+) -> None:
+    """Await ``work`` to its end, even through repeated cancellations.
+
+    A cancellation is re-raised once ``work`` ends, unless ``reraise_cancelled``
+    is false; an error of ``work`` it then hides is logged.
+    """
+    task = asyncio.ensure_future(work)
+    try:
+        await asyncio.shield(task)
+        return
+    except asyncio.CancelledError:
+        while not task.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({task})
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.warning("Work a cancelled caller waited for failed", exc_info=error)
+        if reraise_cancelled:
+            raise
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+
+
+async def log_failure(work: Awaitable[object], what: str) -> None:
+    """Await ``work``; log its failure as ``what`` instead of raising it."""
+    try:
+        await work
+    except Exception:
+        logger.warning("Could not %s", what, exc_info=True)

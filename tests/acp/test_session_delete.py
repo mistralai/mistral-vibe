@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import socket
 import tomllib
-from typing import cast
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 from acp import PROTOCOL_VERSION
@@ -18,7 +18,14 @@ from tests.acp.conftest import _create_acp_agent
 from tests.stubs.historical_session import write_historical_session
 from vibe.acp.agent import VibeAcpAgent
 from vibe.acp.commands.registry import AcpCommandRegistry
+from vibe.acp.exceptions import SESSION_OPEN_ELSEWHERE, SessionOpenElsewhereError
 from vibe.acp.session import AcpSession
+from vibe.app_server.host import AppServerHost
+from vibe.app_server.protocol import (
+    AppServerResponseError,
+    ProtocolError,
+    ProtocolErrorCode,
+)
 from vibe.app_server.session import AppServerSession
 from vibe.core.config import VibeConfigSchema
 from vibe.core.types import LLMMessage, Role
@@ -123,6 +130,56 @@ async def test_delete_session_of_an_unknown_session_succeeds_silently(
 
     assert isinstance(response, DeleteSessionResponse)
     assert saved_session.exists()
+
+
+def _agent_whose_delete_fails(error: ProtocolError) -> VibeAcpAgent:
+    agent = _create_acp_agent()
+    host = MagicMock(spec=AppServerHost)
+    host.delete_session = AsyncMock(side_effect=AppServerResponseError(error))
+    host.close = AsyncMock()
+    cast(Any, agent)._passive_host = host
+    return agent
+
+
+@pytest.mark.asyncio
+async def test_delete_session_open_in_another_process_answers_open_elsewhere(
+    sentry_events: list[dict[str, Any]],
+) -> None:
+    agent = _agent_whose_delete_fails(
+        ProtocolError(
+            code=ProtocolErrorCode.CONFLICT,
+            message=f"Session is already open: {_SAVED_ID}",
+            data={"harnessCode": "session_busy"},
+        )
+    )
+    try:
+        with pytest.raises(SessionOpenElsewhereError) as raised:
+            await agent.delete_session(_SAVED_ID)
+    finally:
+        await agent.close()
+
+    assert raised.value.code == SESSION_OPEN_ELSEWHERE
+    assert sentry_events == []
+
+
+@pytest.mark.asyncio
+async def test_delete_session_failing_on_a_full_disk_is_not_reported(
+    sentry_events: list[dict[str, Any]],
+) -> None:
+    agent = _agent_whose_delete_fails(
+        ProtocolError(
+            code=ProtocolErrorCode.INTERNAL_ERROR,
+            message="[Errno 28] No space left on device",
+            data={"exceptionType": "OSError"},
+        )
+    )
+    try:
+        with pytest.raises(AppServerResponseError):
+            await agent.delete_session(_SAVED_ID)
+    finally:
+        await agent.close()
+
+    assert sentry_events == []
 
 
 @pytest.mark.asyncio

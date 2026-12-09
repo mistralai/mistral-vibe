@@ -767,7 +767,7 @@ expression: reviewable(snapshot)
         "namespace": "process",
         "name": "output"
       },
-      "description": "Read terminal output from a background process. Cursors and byte limits refer to raw stored terminal bytes. Use from=start with nextCursor for incremental reads; waitMs then returns when output arrives, the process exits, or the deadline expires. Use from=end for the current newest page.",
+      "description": "Read terminal output from a background process. Cursors and byte limits refer to raw stored terminal bytes. To read on, pass `cursor` set to the previous result's `nextCursor`. To wait, set `waitMs` (at most 30000); it returns when output arrives, the process exits, or the time runs out. `from: \"end\"` reads the current newest page without waiting.",
       "input_schema": {
         "type": "object",
         "additionalProperties": false,

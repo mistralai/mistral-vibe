@@ -21,6 +21,8 @@ pub fn enqueue_prompt(app: &mut App, client: &Arc<Client>, prompt: impl Into<Pro
     } = prompt.into();
     let images = app.chat_input.pasted_images.attach(&text, images);
     let message_id = new_message_id();
+    // A queued `/compact` holds the prompt until its compaction ends.
+    let held = crate::commands::compact_queue::holds_prompts(app);
     // Idle with nothing queued: the server promotes this prompt straight away.
     let optimistic =
         app.queue.is_empty() && matches!(app.session.status, Status::Ready) && !app.compacting;
@@ -45,7 +47,10 @@ pub fn enqueue_prompt(app: &mut App, client: &Arc<Client>, prompt: impl Into<Pro
         });
     }
     let merge_target = (!optimistic)
-        .then(|| app.queue.items.first())
+        .then(|| match held {
+            true => app.queue.items.iter().find(|item| !item.ever_sent),
+            false => app.queue.items.first(),
+        })
         .flatten()
         .filter(|item| {
             !app.queue.is_consumed(&item.server_message_id)
@@ -77,17 +82,18 @@ pub fn enqueue_prompt(app: &mut App, client: &Arc<Client>, prompt: impl Into<Pro
     match merge_target {
         Some((_, Some(_))) => replacement::replace_group(app, client, &server_message_id),
         Some((_, None)) => {}
+        None if held => {}
         None => send(app, client, message_id, text),
     }
 }
 
-/// Send prompts held until the session is ready.
+/// Send prompts held until the session is ready or a queued `/compact` settled.
 pub fn flush_pending(app: &mut App, client: &Arc<Client>) {
     let unsent: Vec<(String, String)> = app
         .queue
         .items
         .iter()
-        .filter(|item| !item.sent && item.message_id == item.server_message_id)
+        .filter(|item| !item.ever_sent && item.message_id == item.server_message_id)
         .map(|item| (item.message_id.clone(), item.prompt.text.clone()))
         .collect();
     for (message_id, text) in unsent {
@@ -140,10 +146,12 @@ pub fn remove_selected(app: &mut App, client: &Arc<Client>) {
 
 /// Whether Ctrl+C removes a prompt shown as queued; the loading hint shares it.
 pub fn has_removable(app: &App) -> bool {
-    app.queue
-        .items
-        .last()
-        .is_some_and(|item| app.view.transcript.is_pending(&item.message_id))
+    crate::commands::compact_queue::is_queued(app)
+        || app
+            .queue
+            .items
+            .last()
+            .is_some_and(|item| app.view.transcript.is_pending(&item.message_id))
 }
 
 /// Remove the newest queued prompt, the Ctrl+C step of the quit ladder.
@@ -151,7 +159,7 @@ pub fn pop_last(app: &mut App, client: &Arc<Client>) -> bool {
     if !has_removable(app) {
         return false;
     }
-    if super::mutation_in_flight(app) {
+    if super::mutation_in_flight(app) || crate::commands::compact_queue::cancel_queued(app) {
         return true;
     }
     remove_at(app, client, app.queue.len() - 1);

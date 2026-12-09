@@ -12,11 +12,12 @@ pub mod nav;
 mod used;
 mod window;
 
-pub use focus::{back, enter, leave};
+pub use focus::{back, enter, leave, over_answer, picker_over_answer};
 pub use keys::{direction, handle_key, is_toggle_key, nav_key};
 pub use used::{hint_hidden, load_use, save_use};
 pub use window::{
-    close_window, enter_from_box, handle_window_key, leave_box, scroll, scroll_by, scroll_to,
+    close_window, closes_window, enter_from_box, handle_window_key, leave_box, picker_leaves_box,
+    scroll, scroll_by, scroll_to, switch, Scroll,
 };
 
 /// One rail item, in the order it is painted.
@@ -28,6 +29,7 @@ pub enum Item {
     Prs,
     Goal,
     Plan,
+    Search,
 }
 
 impl Item {
@@ -40,6 +42,7 @@ impl Item {
             Item::Plan => 't',
             Item::Tasks => 'b',
             Item::Prs => 'p',
+            Item::Search => '/',
         }
     }
 }
@@ -57,6 +60,8 @@ pub struct Rail {
     pub letters: bool,
     /// Where the last letter jumped from, to return to once what it opened closes.
     pub back: Option<nav::Back>,
+    /// Entered from an approval or question box: the rail and what it opens rank above the box until the next one opens; left stale, it only ranks the box below surfaces the box's keys cannot open.
+    pub above_answer: bool,
     /// Whether the last frame led the rail with its `Ctrl+X to navigate` hint.
     pub hint_painted: bool,
     /// Painted items as `(item, x, width)` inside `area`, for mouse routing.
@@ -78,20 +83,6 @@ pub struct Rail {
     /// Unix seconds of the last Ctrl+X or chip click, and the one the cache holds.
     pub used_at: Option<i64>,
     pub saved_at: Option<i64>,
-}
-
-/// The text window's first row: a row, the in-progress todo's, or the last page's, following new output.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Scroll {
-    Row(usize),
-    Current,
-    End,
-}
-
-impl Default for Scroll {
-    fn default() -> Self {
-        Scroll::Row(0)
-    }
 }
 
 /// Whether windows take the terminal's height; a child view keeps the transcript it shows.
@@ -131,12 +122,13 @@ pub fn agent_counts(app: &App) -> (usize, usize) {
     (running, listed)
 }
 
-/// The items the rail paints now, left to right: loops first, so a narrow row drops them first; the todo list is always last.
+/// The items the rail paints now, left to right: loops first, todo list last among status chips, and search anchored at the far right.
 pub fn items(app: &App) -> Vec<Item> {
     let agents = app.subagents.status_list_enabled
         && app.subagents.list.shown
         && app.subagents.viewed_subagent_id.is_none()
         && agent_counts(app).1 > 0;
+    let search = !app.view.transcript.is_empty() && app.subagents.viewed_subagent_id.is_none();
     [
         (!app.session.loops.is_empty(), Item::Loops),
         (agents, Item::Agents),
@@ -145,16 +137,21 @@ pub fn items(app: &App) -> Vec<Item> {
             app.artifacts_modal.enabled && !app.session.artifacts.is_empty(),
             Item::Prs,
         ),
-        // The resume prompt's row already shows the goal.
         (
             crate::ui::goal_row::height(app) == 0 && app.goal.goal.is_some(),
             Item::Goal,
         ),
         (!app.todo_tracker.todos().is_empty(), Item::Plan),
+        (search, Item::Search),
     ]
     .into_iter()
     .filter_map(|(shown, item)| shown.then_some(item))
     .collect()
+}
+
+/// Whether the rail currently shows any status item besides the always-available search chip.
+pub fn has_status_items(app: &App) -> bool {
+    items(app).iter().any(|&item| item != Item::Search)
 }
 
 /// The loop list with its chip on the rail: one of the rail's windows, not the add form.
@@ -196,17 +193,19 @@ pub fn open(app: &mut App, client: &Arc<Client>, item: Item) {
     } else if app.subagents.list.focused && app.subagents.viewed_subagent_id.is_none() {
         crate::subagents::leave_list(app);
     }
+    if app.rail.window == Some(Item::Search) && item != Item::Search {
+        crate::transcript_search::restore_snapshot(app);
+    }
     app.rail.window = None;
     app.tasks_panel.close_output();
     if item != Item::Loops {
         crate::loops::close(app);
     }
     match item {
-        // Opening the open manager again keeps its highlight and scroll.
         Item::Loops if app.loops.open => {}
         Item::Loops => crate::loops::open(app),
         Item::Agents => {
-            crate::subagents::focus_first(app);
+            _ = crate::subagents::focus_first(app);
         }
         Item::Tasks => {
             app.tasks_panel.list.reset();
@@ -215,14 +214,13 @@ pub fn open(app: &mut App, client: &Arc<Client>, item: Item) {
         Item::Prs => crate::artifacts_modal::open(app, client),
         Item::Goal => window::show_text(app, item, Scroll::Row(0)),
         Item::Plan => window::show_text(app, item, Scroll::Current),
+        Item::Search => crate::transcript_search::open(app),
     }
 }
 
 /// The openable item painted at `(column, row)` in the latest frame.
 pub fn item_at(app: &App, column: u16, row: u16) -> Option<Item> {
-    // A tool approval or a question waits for its answer, so the rail under it is inert.
-    let answering = matches!(app.focus(), Focus::Approval | Focus::Question);
-    if row != app.rail.area.y || answering {
+    if row != app.rail.area.y {
         return None;
     }
     app.rail
@@ -265,6 +263,7 @@ pub(crate) fn open_recorded(app: &mut App, client: &Arc<Client>, item: Item, ent
     match item {
         Item::Prs => crate::telemetry::slash_command_clicked(app, "/pr", entry_point),
         Item::Loops => crate::telemetry::slash_command_clicked(app, "/loop", entry_point),
+        Item::Search => crate::telemetry::slash_command_clicked(app, "/find", entry_point),
         _ => {}
     }
 }
@@ -281,20 +280,4 @@ pub fn open_item(app: &App) -> Option<Item> {
     loops
         .or_else(|| window(app))
         .or_else(|| list.then_some(Item::Agents))
-}
-
-/// ←→ in an open window: open the previous or next item's window, wrapping at both ends.
-pub fn switch(app: &mut App, client: &Arc<Client>, right: bool) {
-    let items = painted(app);
-    if items.is_empty() {
-        return;
-    }
-    // A window whose item the rail had no room for steps onto the painted ends.
-    let next = match open_item(app).and_then(|item| items.iter().position(|i| *i == item)) {
-        Some(current) if right => (current + 1) % items.len(),
-        Some(current) => (current + items.len() - 1) % items.len(),
-        None if right => 0,
-        None => items.len() - 1,
-    };
-    open_recorded(app, client, items[next], "navigation");
 }

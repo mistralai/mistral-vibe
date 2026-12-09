@@ -32,6 +32,7 @@ from vibe.utils.paths import (
     normalize_windows_path,
     target_pure_path,
 )
+from vibe.utils.session_environment import fallback_cwd
 
 # A model-supplied path argument, normalized once when the tool call is validated.
 ToolPath = Annotated[str, AfterValidator(normalize_windows_input_path)]
@@ -80,12 +81,12 @@ def shell_path_scope_root(path_str: str) -> str | None:
 
 
 def ambient_workspace() -> Workspace:
-    """Fallback workspace for a caller with no session, rooted at the process cwd."""
+    """Fallback workspace for a caller with no session, rooted at ``fallback_cwd``."""
     try:
         project_roots = get_harness_files_manager().project_roots
     except RuntimeError:
         project_roots = []
-    return Workspace.for_session(Path.cwd(), project_roots)
+    return Workspace.for_session(fallback_cwd(), project_roots)
 
 
 def resolve_path_permission(

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import importlib.util
 import os
 from pathlib import Path
+import shlex
 import struct
 import subprocess
 import sys
@@ -11,15 +12,30 @@ import tarfile
 from types import ModuleType
 import zipfile
 
+import maturin as real_maturin
+from maturin import get_maturin_pep517_args
 import pytest
 
 BACKEND_PATH = Path(__file__).parents[1] / "build_backend/maturin_backend.py"
 
 
-def _load_backend(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+def _load_backend(
+    monkeypatch: pytest.MonkeyPatch, *, mock_native: bool = True
+) -> ModuleType:
     # The Vibe CI lanes run with it set; each test opts in explicitly instead.
     monkeypatch.delenv("VIBE_EXTERNAL_HARNESS", raising=False)
     maturin = ModuleType("maturin")
+
+    monkeypatch.setattr(
+        maturin, "get_maturin_pep517_args", get_maturin_pep517_args, raising=False
+    )
+    monkeypatch.setattr(
+        maturin,
+        "_additional_pep517_args",
+        real_maturin._additional_pep517_args,
+        raising=False,
+    )
+    monkeypatch.setattr(maturin, "_get_env", lambda: None, raising=False)
     monkeypatch.setitem(sys.modules, "maturin", maturin)
     spec = importlib.util.spec_from_file_location(
         "vibe_combined_maturin_backend", BACKEND_PATH
@@ -27,6 +43,14 @@ def _load_backend(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     assert spec is not None and spec.loader is not None
     backend = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(backend)
+    if mock_native:
+        monkeypatch.setattr(
+            backend,
+            "_native_target",
+            lambda: (
+                "x86_64-unknown-linux-gnu" if backend.sys.platform == "linux" else None
+            ),
+        )
     return backend
 
 
@@ -82,7 +106,7 @@ def test_native_linux_intermediate_wheel_uses_the_image_toolchain(
 
         # Assert
         assert "--zig" not in resolved
-        assert arguments in resolved
+        assert arguments.replace("=", " ") in resolved
         assert "--locked" in resolved
     assert os.environ["MATURIN_PEP517_ARGS"] == arguments
 
@@ -531,6 +555,13 @@ def _stage_rust_cli_commands(
     [
         ("linux", None, None),
         ("linux", "--locked --compatibility manylinux_2_28 --zig", None),
+        (
+            "linux",
+            "--target x86_64-unknown-linux-musl --compatibility musllinux_1_2",
+            None,
+        ),
+        ("linux", "--target powerpc64le-unknown-linux-gnu", None),
+        ("linux", "--target aarch64-unknown-linux-gnu", None),
         ("linux", None, "aarch64-unknown-linux-gnu"),
         ("darwin", None, None),
         ("win32", None, None),
@@ -571,15 +602,30 @@ def test_rust_cli_build_keeps_voice(
 @pytest.mark.parametrize(
     "flags", ["--features voice", "-Fvoice", "--all-features", "--no-default-features"]
 )
+@pytest.mark.parametrize(
+    "maturin_args",
+    [
+        None,
+        "--target x86_64-unknown-linux-musl --compatibility musllinux_1_2",
+        "--target powerpc64le-unknown-linux-gnu",
+        "--target aarch64-unknown-linux-gnu",
+    ],
+)
 def test_rust_cli_build_passes_explicit_cargo_features_through(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flags: str
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    flags: str,
+    maturin_args: str | None,
 ) -> None:
     commands = _stage_rust_cli_commands(
-        monkeypatch, tmp_path, platform="linux", flags=flags
+        monkeypatch, tmp_path, platform="linux", flags=flags, maturin_args=maturin_args
     )
 
     [cargo] = commands
-    assert cargo[-len(flags.split()) :] == flags.split()
+    feature_args = flags.split()
+    start = cargo.index(feature_args[0])
+    assert cargo[start : start + len(feature_args)] == feature_args
+    assert cargo.count(feature_args[0]) == 1
 
 
 def test_stage_rust_cli_skip_preserves_existing_binary(
@@ -761,7 +807,7 @@ def test_build_wheel_stages_both_native_inputs(
     monkeypatch.setattr(backend.sys, "platform", "linux")
     monkeypatch.setattr(backend, "_wheel_harness", wheel_harness)
     monkeypatch.setattr(backend, "_stage_rust_cli", lambda: calls.append("tui"))
-    monkeypatch.setattr(backend, "_require_cargo", lambda: None)
+    monkeypatch.setattr(backend, "_require_cargo", nullcontext)
 
     def build_wheel(*args: object) -> str:
         calls.append("wheel")
@@ -1098,7 +1144,8 @@ def test_require_cargo_fails_clearly_when_rust_install_disabled(
     monkeypatch.setenv("MATURIN_NO_INSTALL_RUST", "1")
 
     with pytest.raises(backend.NativeBuildError, match="rustup"):
-        backend._require_cargo()
+        with backend._require_cargo():
+            pytest.fail("disabled Rust installation must not enter build")
 
 
 def test_require_cargo_lets_maturin_install_rust(
@@ -1108,7 +1155,172 @@ def test_require_cargo_lets_maturin_install_rust(
     monkeypatch.setattr(backend.shutil, "which", lambda _name: None)
     monkeypatch.delenv("MATURIN_NO_INSTALL_RUST", raising=False)
 
-    backend._require_cargo()
+    bootstrap = {**os.environ, "PATH": "/mock/rust/bin"}
+    monkeypatch.setattr(backend.maturin, "_get_env", lambda: bootstrap)
+    before = os.environ.copy()
+    with backend._require_cargo():
+        assert os.environ["PATH"] == "/mock/rust/bin"
+    assert dict(os.environ) == before
+
+
+@pytest.mark.parametrize("hook", ["wheel", "editable"])
+@pytest.mark.parametrize(
+    "machine", ["ppc64le", "s390x", "riscv64", "i686", "armv7l", "x86_64"]
+)
+@pytest.mark.parametrize("disabled", [False, True])
+@pytest.mark.parametrize(
+    ("arguments", "zig"),
+    [
+        ([], True),
+        (["--target", "x86_64-unknown-linux-musl"], False),
+        (["--zig"], True),
+        (["--compatibility", "linux"], False),
+    ],
+)
+def test_missing_rust_requirements_use_maturin_before_target_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    hook: str,
+    machine: str,
+    disabled: bool,
+    arguments: list[str],
+    zig: bool,
+) -> None:
+    # Maturin 1.14.1 __init__.py:169-183 returns puccinialin; _get_env:81-91
+    # installs it later. Dependency discovery must never bootstrap/query rustc.
+    backend = _load_backend(monkeypatch, mock_native=False)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "pyproject.toml").write_text("[tool.maturin]\n")
+    monkeypatch.setattr(backend.sys, "platform", "linux")
+    monkeypatch.setattr(backend.platform, "machine", lambda: machine)
+    monkeypatch.setattr(backend.shutil, "which", lambda _: None)
+    monkeypatch.setattr(
+        backend, "_native_target", lambda: pytest.fail("requirements queried rustc")
+    )
+    monkeypatch.setattr(
+        backend.maturin, "_get_env", lambda: pytest.fail("requirements installed Rust")
+    )
+    monkeypatch.setattr(
+        backend.maturin,
+        f"get_requires_for_build_{hook}",
+        getattr(real_maturin, f"get_requires_for_build_{hook}"),
+        raising=False,
+    )
+    monkeypatch.delenv("CARGO_BUILD_TARGET", raising=False)
+    monkeypatch.setenv("MATURIN_PEP517_ARGS", "--jobs 2")
+    if disabled:
+        monkeypatch.setenv("MATURIN_NO_INSTALL_RUST", "1")
+    else:
+        monkeypatch.delenv("MATURIN_NO_INSTALL_RUST", raising=False)
+    settings = {"maturin.build-args": arguments}
+    before = os.environ.copy()
+    expected = [] if disabled else ["puccinialin"]
+    if zig and (hook == "wheel" or "--zig" in arguments):
+        expected.append("ziglang==0.16.0")
+    assert getattr(backend, f"get_requires_for_build_{hook}")(settings) == expected
+    assert dict(os.environ) == before
+    assert settings["maturin.build-args"] == arguments
+
+
+@pytest.mark.parametrize(
+    "hook",
+    [
+        "build_wheel",
+        "build_editable",
+        "prepare_metadata_for_build_wheel",
+        "prepare_metadata_for_build_editable",
+    ],
+)
+@pytest.mark.parametrize("failed", [False, True])
+@pytest.mark.parametrize("disabled", [False, True])
+def test_build_hooks_bootstrap_before_resolving_shared_target(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    hook: str,
+    failed: bool,
+    disabled: bool,
+) -> None:
+    backend = _load_backend(monkeypatch, mock_native=False)
+    monkeypatch.setattr(backend.sys, "platform", "linux")
+    monkeypatch.setattr(backend.platform, "machine", lambda: "ppc64le")
+    monkeypatch.setattr(backend, "_PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(backend, "_TUI_TARGET", tmp_path / "cli-target")
+    monkeypatch.setattr(backend, "_BUNDLED_TUI", tmp_path / "bundle/vibe-rs")
+    if disabled:
+        monkeypatch.setenv("MATURIN_NO_INSTALL_RUST", "1")
+    else:
+        monkeypatch.delenv("MATURIN_NO_INSTALL_RUST", raising=False)
+    monkeypatch.delenv("CARGO_BUILD_TARGET", raising=False)
+    monkeypatch.delenv("MATURIN_PEP517_ARGS", raising=False)
+    monkeypatch.setenv("CARGO_BUILD_FLAGS", "--no-default-features")
+    monkeypatch.setattr(backend.shutil, "which", lambda _: None)
+    triple = "powerpc64le-unknown-linux-gnu"
+    events = []
+    before = os.environ.copy()
+    bootstrap = {**before, "PATH": "/mock/rust/bin", "RUSTUP_HOME": "/mock/rustup"}
+
+    def bootstrap_rust():
+        events.append("bootstrap")
+        return bootstrap
+
+    # Exercise Maturin 1.14.1 _get_env itself; only its network installer is
+    # replaced. The returned mapping must wrap target probing and both builds.
+    installer = ModuleType("puccinialin")
+    monkeypatch.setattr(installer, "setup_rust", bootstrap_rust, raising=False)
+    monkeypatch.setitem(sys.modules, "puccinialin", installer)
+    monkeypatch.setattr(backend.maturin, "_get_env", real_maturin._get_env)
+
+    def run(command, **kwargs):
+        assert os.environ["PATH"] == "/mock/rust/bin"
+        if command == ["rustc", "-vV"]:
+            events.append("resolve")
+            return subprocess.CompletedProcess(command, 0, stdout=f"host: {triple}\n")
+        events.append("cli")
+        assert backend._cargo_target_triple(command) == triple
+        built = backend._TUI_TARGET / triple / "release/vibe-rs"
+        built.parent.mkdir(parents=True)
+        built.write_bytes(b"cli")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(backend.subprocess, "run", run)
+
+    @contextmanager
+    def staging():
+        assert os.environ["PATH"] == "/mock/rust/bin"
+        yield
+
+    monkeypatch.setattr(backend, "_wheel_harness", staging)
+    monkeypatch.setattr(backend, "_exclusive_build_lock", staging)
+    monkeypatch.setattr(backend, "_stage_harness", lambda: None)
+    monkeypatch.setattr(backend, "_validate_wheel_contents", lambda _: None)
+
+    def compile_hook(directory, settings, *args):
+        events.append("maturin")
+        assert backend._cargo_target_triple(get_maturin_pep517_args(settings)) == triple
+        assert os.environ["RUSTUP_HOME"] == "/mock/rustup"
+        if failed:
+            raise RuntimeError("compiler failed")
+        return "result.whl"
+
+    monkeypatch.setattr(backend.maturin, hook, compile_hook, raising=False)
+    if disabled:
+        with pytest.raises(backend.NativeBuildError, match="rustup"):
+            getattr(backend, hook)(str(tmp_path))
+        assert not events
+        assert dict(os.environ) == before
+        return
+    if failed:
+        with pytest.raises(RuntimeError, match="compiler failed"):
+            getattr(backend, hook)(str(tmp_path))
+    else:
+        assert getattr(backend, hook)(str(tmp_path)) == "result.whl"
+    assert events == [
+        "bootstrap",
+        "resolve",
+        *(["cli"] if hook == "build_wheel" else []),
+        "maturin",
+    ]
+    assert dict(os.environ) == before
 
 
 def test_build_editable_requires_cargo_before_staging(
@@ -1320,3 +1532,756 @@ def test_prebuilt_harness_needs_a_prebuilt_rust_tui(
 
     with pytest.raises(backend.NativeBuildError, match="VIBE_PREBUILT_RUST_TUI"):
         backend.build_wheel("dist")
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected"),
+    [
+        (None, ["--target", "x86_64-unknown-linux-musl", "--jobs", "2"]),
+        (
+            {"build-args": "--target=x86_64-unknown-linux-musl --jobs 3"},
+            ["--target=x86_64-unknown-linux-musl", "--jobs", "3"],
+        ),
+        (
+            {
+                "maturin.build-args": [
+                    "--target",
+                    "x86_64-unknown-linux-musl",
+                    "--jobs",
+                    "4",
+                ]
+            },
+            ["--target", "x86_64-unknown-linux-musl", "--jobs", "4"],
+        ),
+        (
+            {
+                "maturin.build-args": '--target x86_64-unknown-linux-musl --config "env.VALUE=hello world"',
+                "build-args": "--target x86_64-unknown-linux-gnu",
+            },
+            [
+                "--target",
+                "x86_64-unknown-linux-musl",
+                "--config",
+                "env.VALUE=hello world",
+            ],
+        ),
+        (
+            {"build-args": ["--target", "x86_64-unknown-linux-musl"]},
+            ["--target", "x86_64-unknown-linux-musl"],
+        ),
+    ],
+)
+def test_maturin_args_are_normalized_once_with_actual_helper(
+    monkeypatch: pytest.MonkeyPatch, settings, expected: list[str]
+) -> None:
+    # Producer: Maturin 1.14.1 maturin/__init__.py:35-49. Lists are argv, not
+    # repeated strings to split; config replaces env instead of appending.
+    backend = _load_backend(monkeypatch)
+    monkeypatch.setattr(backend.sys, "platform", "linux")
+    monkeypatch.setenv(
+        "MATURIN_PEP517_ARGS", "--target x86_64-unknown-linux-musl --jobs 2"
+    )
+    monkeypatch.setenv("CARGO_BUILD_TARGET", "x86_64-unknown-linux-gnu")
+    original = dict(settings or {})
+    calls = []
+
+    def resolve(settings):
+        calls.append(settings)
+        return get_maturin_pep517_args(settings)
+
+    monkeypatch.setattr(backend.maturin, "get_maturin_pep517_args", resolve)
+    with backend._maturin_environment(
+        settings, portable_linux_wheel=True
+    ) as normalized:
+        args = get_maturin_pep517_args(normalized)
+        assert args == [*expected, "--locked", "--compatibility", "musllinux_1_2"]
+        assert not any("zig" in arg or "manylinux" in arg for arg in args)
+        assert backend._cargo_target_triple(args) == "x86_64-unknown-linux-musl"
+        assert "maturin.build-args" not in normalized
+        assert "build-args" not in normalized
+    assert calls == [settings]
+    assert dict(settings or {}) == original
+    assert os.environ["CARGO_BUILD_TARGET"] == "x86_64-unknown-linux-gnu"
+    assert os.environ["MATURIN_PEP517_ARGS"].endswith("--jobs 2")
+
+
+@pytest.mark.parametrize("args", ["", []])
+def test_empty_config_replaces_environment_args(
+    monkeypatch: pytest.MonkeyPatch, args
+) -> None:
+    backend = _load_backend(monkeypatch)
+    monkeypatch.setattr(backend.sys, "platform", "linux")
+    monkeypatch.setenv(
+        "MATURIN_PEP517_ARGS", "--target x86_64-unknown-linux-musl --zig"
+    )
+    monkeypatch.delenv("CARGO_BUILD_TARGET", raising=False)
+    with backend._maturin_environment({"maturin.build-args": args}) as normalized:
+        assert get_maturin_pep517_args(normalized) == [
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--locked",
+        ]
+
+
+def _elf_with_loader(loader: str, *, bits: int = 64, endian: str = "<") -> bytes:
+    # ELF PT_INTERP, as found in an Alpine CPython executable. Include a glibc
+    # symbol string to ensure symbol heuristics cannot override the loader.
+    header = bytearray(64 if bits == 64 else 52)
+    header[:6] = b"\x7fELF" + bytes([2 if bits == 64 else 1, 1 if endian == "<" else 2])
+    path = loader.encode() + b"\0"
+    size = 56 if bits == 64 else 32
+    offset = len(header) + size
+    if bits == 64:
+        struct.pack_into(endian + "Q", header, 32, len(header))
+        struct.pack_into(endian + "HH", header, 54, size, 1)
+        program = struct.pack(
+            endian + "IIQQQQQQ", 3, 4, offset, 0, 0, len(path), len(path), 1
+        )
+    else:
+        struct.pack_into(endian + "I", header, 28, len(header))
+        struct.pack_into(endian + "HH", header, 42, size, 1)
+        program = struct.pack(
+            endian + "IIIIIIII", 3, offset, 0, 0, len(path), len(path), 4, 1
+        )
+    return bytes(header) + program + path + b"GLIBC_2.2.5\0"
+
+
+@pytest.mark.parametrize(
+    ("loader", "musl"),
+    [("/lib/ld-musl-x86_64.so.1", True), ("/lib64/ld-linux-x86-64.so.2", False)],
+)
+@pytest.mark.parametrize(("bits", "endian"), [(64, "<"), (32, ">")])
+def test_interpreter_libc_fallback_reads_the_real_elf_loader(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    loader: str,
+    musl: bool,
+    bits: int,
+    endian: str,
+) -> None:
+    backend = _load_backend(monkeypatch, mock_native=False)
+    interpreter = tmp_path / "python"
+    interpreter.write_bytes(_elf_with_loader(loader, bits=bits, endian=endian))
+    monkeypatch.setattr(backend.sys, "executable", str(interpreter))
+    monkeypatch.setattr(backend.sys, "platform", "linux")
+    monkeypatch.setattr(backend.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(backend.platform, "libc_ver", lambda: ("glibc", "2.2.5"))
+    monkeypatch.delenv("MATURIN_PEP517_ARGS", raising=False)
+    monkeypatch.delenv("CARGO_BUILD_TARGET", raising=False)
+
+    def missing_rust(*args, **kwargs):
+        raise FileNotFoundError("rustc")
+
+    monkeypatch.setattr(backend.subprocess, "run", missing_rust)
+    assert backend._interpreter_uses_musl() == musl
+    with backend._maturin_environment(portable_linux_wheel=True):
+        args = shlex.split(os.environ["MATURIN_PEP517_ARGS"])
+        assert (
+            backend._cargo_target_triple(args)
+            == f"x86_64-unknown-linux-{'musl' if musl else 'gnu'}"
+        )
+        assert args[-2:] == (
+            ["--compatibility", "musllinux_1_2"]
+            if musl
+            else ["manylinux_2_28", "--zig"]
+        )
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"],
+)
+def test_native_target_uses_rustc_host_before_interpreter_guess(
+    monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    backend = _load_backend(monkeypatch, mock_native=False)
+
+    def rustc(command, **kwargs):
+        assert command == ["rustc", "-vV"]
+        return subprocess.CompletedProcess(
+            command, 0, stdout=f"rustc 1.97.1\nhost: {host}\nrelease: 1.97.1\n"
+        )
+
+    monkeypatch.setattr(backend.subprocess, "run", rustc)
+    monkeypatch.setattr(
+        backend,
+        "_interpreter_uses_musl",
+        lambda: pytest.fail("loader must not override rustc"),
+    )
+    assert backend._native_target() == host
+
+
+@pytest.mark.parametrize("source", ["native", "env", "config"])
+def test_musl_wheel_requires_no_zig_build_dependency(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    backend = _load_backend(monkeypatch)
+    monkeypatch.setattr(backend.sys, "platform", "linux")
+    # This tests installed-compiler target resolution, not bootstrap discovery.
+    # The Vibe unit CI lane intentionally has no rustc on PATH.
+    monkeypatch.setattr(backend.shutil, "which", lambda _: "/mock/rust/bin/rustc")
+    monkeypatch.delenv("MATURIN_PEP517_ARGS", raising=False)
+    monkeypatch.delenv("CARGO_BUILD_TARGET", raising=False)
+    settings = None
+    if source == "native":
+        monkeypatch.setattr(
+            backend, "_native_target", lambda: "x86_64-unknown-linux-musl"
+        )
+    elif source == "env":
+        monkeypatch.setenv("CARGO_BUILD_TARGET", "x86_64-unknown-linux-musl")
+        monkeypatch.setattr(
+            backend, "_native_target", lambda: pytest.fail("env overrides host")
+        )
+    else:
+        settings = {"maturin.build-args": "--target x86_64-unknown-linux-musl"}
+    monkeypatch.setattr(
+        backend.maturin, "get_requires_for_build_wheel", lambda _: [], raising=False
+    )
+    assert backend.get_requires_for_build_wheel(settings) == []
+
+
+@pytest.mark.parametrize("hook", ["wheel", "editable"])
+def test_missing_rust_native_musl_requirements_use_interpreter_loader(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, hook: str
+) -> None:
+    # Maturin 1.14.1 declares puccinialin without Rust; native-musl detection
+    # before bootstrap comes from the real ELF PT_INTERP contract, not rustc.
+    backend = _load_backend(monkeypatch, mock_native=False)
+    (tmp_path / "pyproject.toml").write_text("[tool.maturin]\n")
+    interpreter = tmp_path / "python"
+    interpreter.write_bytes(_elf_with_loader("/lib/ld-musl-x86_64.so.1"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(backend.sys, "platform", "linux")
+    monkeypatch.setattr(backend.sys, "executable", str(interpreter))
+    monkeypatch.setattr(backend.shutil, "which", lambda _: None)
+    monkeypatch.setattr(
+        backend, "_native_target", lambda: pytest.fail("missing Rust must use loader")
+    )
+    monkeypatch.setattr(
+        backend.maturin,
+        f"get_requires_for_build_{hook}",
+        getattr(real_maturin, f"get_requires_for_build_{hook}"),
+        raising=False,
+    )
+    monkeypatch.delenv("MATURIN_PEP517_ARGS", raising=False)
+    monkeypatch.delenv("CARGO_BUILD_TARGET", raising=False)
+    monkeypatch.delenv("MATURIN_NO_INSTALL_RUST", raising=False)
+    assert getattr(backend, f"get_requires_for_build_{hook}")() == ["puccinialin"]
+
+
+@pytest.mark.parametrize(
+    "flags", ["-- --cfg review_flag", "-- --target other", "-- --target=other"]
+)
+def test_cli_flags_reject_unsupported_cargo_build_trailing_arguments(
+    monkeypatch: pytest.MonkeyPatch, flags: str
+) -> None:
+    backend = _load_backend(monkeypatch)
+    monkeypatch.setenv("CARGO_BUILD_FLAGS", flags)
+    before = os.environ.copy()
+    # Cargo 1.97.1 `build` accepts options only, unlike `rustc` or `run`.
+    # Real _stage_rust_cli probes reject all three forms with exit 1.
+    with pytest.raises(backend.NativeBuildError, match="cargo build.*trailing"):
+        backend._rust_cli_build_flags()
+    assert dict(os.environ) == before
+
+
+@pytest.mark.parametrize(
+    "flags", ["--target=x86_64-unknown-linux-gnu", "--target x86_64-unknown-linux-gnu"]
+)
+def test_contradictory_cli_target_fails_before_any_staging(
+    monkeypatch: pytest.MonkeyPatch, flags: str
+) -> None:
+    backend = _load_backend(monkeypatch)
+    monkeypatch.setenv("CARGO_BUILD_FLAGS", flags)
+    monkeypatch.setenv("MATURIN_PEP517_ARGS", "--target x86_64-unknown-linux-musl")
+    monkeypatch.setattr(
+        backend, "_wheel_harness", lambda: pytest.fail("must fail before staging")
+    )
+    before = os.environ.copy()
+    with pytest.raises(backend.NativeBuildError, match="contradicts.*Harness"):
+        backend.build_wheel("dist")
+    assert dict(os.environ) == before
+
+
+@pytest.mark.parametrize(
+    "args",
+    ["--target", "--target=", "--target custom.json", "--target one --target two"],
+)
+def test_unresolved_target_reports_actionable_error(
+    monkeypatch: pytest.MonkeyPatch, args: str
+) -> None:
+    backend = _load_backend(monkeypatch)
+    monkeypatch.setenv("MATURIN_PEP517_ARGS", args)
+    with pytest.raises(backend.NativeBuildError, match="target"):
+        with backend._maturin_environment():
+            pytest.fail("invalid target must not start build")
+
+
+@pytest.mark.parametrize("failed", [False, True])
+@pytest.mark.parametrize("equals_target", [False, True])
+@pytest.mark.parametrize(
+    "target", ["x86_64-unknown-linux-musl", "universal2-apple-darwin"]
+)
+def test_combined_wheel_uses_one_target_and_restores_environment(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    failed: bool,
+    target: str,
+    equals_target: bool,
+) -> None:
+    backend = _load_backend(monkeypatch)
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setattr(backend, "_PROJECT_ROOT", project)
+    monkeypatch.setattr(backend, "_TUI_TARGET", project / "cli-target")
+    monkeypatch.setattr(backend, "_BUNDLED_TUI", project / "vibe/_bin/vibe-rs")
+    monkeypatch.setattr(backend, "_HARNESS_TARGET", project / "harness-target")
+    monkeypatch.setattr(
+        backend.sys, "platform", "linux" if "musl" in target else "darwin"
+    )
+    monkeypatch.setenv("MATURIN_PEP517_ARGS", "--target x86_64-unknown-linux-gnu --zig")
+    monkeypatch.setenv("CARGO_BUILD_TARGET", "x86_64-unknown-linux-gnu")
+    cli_target = f"--target={target}" if equals_target else f"--target {target}"
+    monkeypatch.setenv("CARGO_BUILD_FLAGS", f"--no-default-features {cli_target}")
+    monkeypatch.setenv("RUSTFLAGS", "-C debuginfo=0")
+    monkeypatch.setenv("CARGO_ENCODED_RUSTFLAGS", "-C\x1fopt-level=2")
+    name = f"CARGO_TARGET_{target.upper().replace('-', '_')}_RUSTFLAGS"
+    monkeypatch.setenv(name, "-C target-feature=+crt-static")
+    before = os.environ.copy()
+    settings = {"maturin.build-args": ["--target", target], "other": "retained"}
+    commands = []
+
+    @contextmanager
+    def wheel_harness():
+        yield
+
+    monkeypatch.setattr(backend, "_wheel_harness", wheel_harness)
+
+    def run(command, *, env, **kwargs):
+        commands.append(command)
+        assert env["RUSTFLAGS"] == before["RUSTFLAGS"]
+        assert env["CARGO_ENCODED_RUSTFLAGS"] == before["CARGO_ENCODED_RUSTFLAGS"]
+        assert env[name] == before[name]
+        assert "-crt-static" not in " ".join(command)
+        assert "--zig" not in os.environ["MATURIN_PEP517_ARGS"]
+        if command[0] == "cargo":
+            triple = backend._cargo_target_triple(command)
+            built = backend._TUI_TARGET / triple / "release" / backend._TUI_NAME
+        else:
+            assert command[:2] == ["lipo", "-create"]
+            assert command[2:4] == [
+                str(backend._TUI_TARGET / architecture / "release" / backend._TUI_NAME)
+                for architecture in ("aarch64-apple-darwin", "x86_64-apple-darwin")
+            ]
+            built = Path(command[-1])
+        built.parent.mkdir(parents=True, exist_ok=True)
+        built.write_bytes(b"cli")
+
+    monkeypatch.setattr(backend.subprocess, "run", run)
+
+    def build_wheel(directory, normalized, metadata):
+        assert normalized == {"other": "retained"}
+        args = get_maturin_pep517_args(normalized)
+        assert backend._cargo_target_triple(args) == target
+        assert args.count("--locked") == 1
+        assert os.environ["CARGO_TARGET_DIR"] == str(backend._HARNESS_TARGET)
+        assert backend._BUNDLED_TUI.read_bytes() == b"cli"
+        if failed:
+            raise RuntimeError("extension failed")
+        _write_wheel(
+            Path(directory) / "combined.whl",
+            [*backend._RUNTIME_WHEEL_MARKERS, backend._TUI_WHEEL_ENTRY],
+        )
+        return "combined.whl"
+
+    monkeypatch.setattr(backend.maturin, "build_wheel", build_wheel, raising=False)
+    if failed:
+        with pytest.raises(RuntimeError, match="extension failed"):
+            backend.build_wheel(str(tmp_path), settings)
+    else:
+        assert backend.build_wheel(str(tmp_path), settings) == "combined.whl"
+    expected = (
+        [target]
+        if "musl" in target
+        else ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+    )
+    assert [
+        backend._cargo_target_triple(c) for c in commands if c[0] == "cargo"
+    ] == expected
+    assert dict(os.environ) == before
+    assert settings["maturin.build-args"] == ["--target", target]
+
+
+@pytest.mark.parametrize(
+    "hook",
+    [
+        "prepare_metadata_for_build_wheel",
+        "prepare_metadata_for_build_editable",
+        "build_editable",
+    ],
+)
+def test_metadata_and_editable_hooks_keep_normalized_config_args(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, hook: str
+) -> None:
+    backend = _load_backend(monkeypatch)
+    monkeypatch.setenv("MATURIN_PEP517_ARGS", "--zig --compatibility manylinux_2_28")
+    monkeypatch.setenv("CARGO_TARGET_DIR", "original-target")
+    settings = {
+        "maturin.build-args": ["--target", "x86_64-unknown-linux-musl", "--frozen"]
+    }
+    before = os.environ.copy()
+
+    @contextmanager
+    def staging():
+        yield
+
+    monkeypatch.setattr(backend, "_wheel_harness", staging)
+    monkeypatch.setattr(backend, "_exclusive_build_lock", staging)
+    monkeypatch.setattr(backend, "_stage_harness", lambda: None)
+
+    def build(directory, normalized, *args):
+        assert get_maturin_pep517_args(normalized) == [
+            "--target",
+            "x86_64-unknown-linux-musl",
+            "--frozen",
+        ]
+        assert os.environ["CARGO_TARGET_DIR"] == str(backend._HARNESS_TARGET)
+        return "result"
+
+    monkeypatch.setattr(backend.maturin, hook, build, raising=False)
+    assert getattr(backend, hook)(str(tmp_path), settings) == "result"
+    assert dict(os.environ) == before
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+def test_malformed_interpreter_is_not_treated_as_musl(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bits: int
+) -> None:
+    backend = _load_backend(monkeypatch)
+    interpreter = tmp_path / "python"
+    interpreter.write_bytes(b"\x7fELF" + bytes([2 if bits == 64 else 1]))
+    monkeypatch.setattr(backend.sys, "executable", str(interpreter))
+    assert not backend._interpreter_uses_musl()
+
+
+@pytest.mark.parametrize(
+    "flags",
+    ["--target=x86_64-unknown-linux-musl", "--target x86_64-unknown-linux-musl"],
+)
+def test_matching_cli_and_extension_targets_are_allowed(
+    monkeypatch: pytest.MonkeyPatch, flags: str
+) -> None:
+    backend = _load_backend(monkeypatch)
+    monkeypatch.setenv("CARGO_BUILD_FLAGS", flags)
+    monkeypatch.setenv("MATURIN_PEP517_ARGS", "--target x86_64-unknown-linux-musl")
+    with backend._maturin_environment():
+        assert (
+            backend._cargo_target_triple(shlex.split(os.environ["MATURIN_PEP517_ARGS"]))
+            == "x86_64-unknown-linux-musl"
+        )
+
+
+@pytest.mark.parametrize("compatibility", ["musllinux_1_2", "linux"])
+@pytest.mark.parametrize("flag", ["--compatibility", "--manylinux"])
+@pytest.mark.parametrize("separator", [" ", "="])
+def test_musl_explicit_compatibility_is_retained_without_adding_zig(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    compatibility: str,
+    flag: str,
+    separator: str,
+) -> None:
+    (tmp_path / "pyproject.toml").write_text("[tool.maturin]\n")
+    monkeypatch.chdir(tmp_path)
+    backend = _load_backend(monkeypatch)
+    args = f"--target x86_64-unknown-linux-musl {flag}{separator}{compatibility}"
+    monkeypatch.setenv("MATURIN_PEP517_ARGS", args)
+    monkeypatch.setenv("MATURIN_NO_INSTALL_RUST", "1")
+    with backend._maturin_environment(portable_linux_wheel=True) as settings:
+        normalized = os.environ["MATURIN_PEP517_ARGS"]
+        assert normalized == args.replace(f"{flag}=", f"{flag} ") + " --locked"
+        commands = []
+
+        def run(command, **kwargs):
+            commands.append(command)
+            return subprocess.CompletedProcess(command, 0, stdout=b"/mock/result.whl\n")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(real_maturin.subprocess, "run", run)
+            patch.setattr(real_maturin.shutil, "copy2", lambda *args: None)
+            assert real_maturin.build_wheel("dist", settings) == "result.whl"
+        [command] = commands
+        assert "off" not in command
+        assert "--zig" not in command
+        assert command[command.index(flag) + 1] == compatibility
+
+
+@pytest.mark.parametrize(
+    ("arguments", "target", "valid"),
+    [
+        (["--compatibility", "musllinux_1_2", "manylinux_2_28"], "musl", False),
+        (["--manylinux=musllinux_1_2", "manylinux_2_28"], "musl", False),
+        (
+            ["--compatibility", "musllinux_1_2", "--manylinux=manylinux_2_28"],
+            "musl",
+            False,
+        ),
+        (["--compatibility", "manylinux_2_28", "musllinux_1_2"], "gnu", False),
+        (["--compatibility", "linux", "--out", "/tmp/manylinux-wheels"], "musl", True),
+        (["--compatibility", "linux", "--out", "/tmp/musllinux-wheels"], "gnu", True),
+        (
+            ["--compatibility", "linux", "--config", "env.VALUE=musllinux_1_2"],
+            "gnu",
+            True,
+        ),
+    ],
+)
+def test_wheel_libc_validation_reads_only_compatibility_values(
+    monkeypatch: pytest.MonkeyPatch, arguments: list[str], target: str, valid: bool
+) -> None:
+    # Maturin 1.14.1 src/build_options.rs:51-58 accepts multiple tag values.
+    backend = _load_backend(monkeypatch)
+    triple = f"x86_64-unknown-linux-{target}"
+    if valid:
+        assert backend._wheel_arguments(arguments, triple, True) == arguments + [
+            "--locked"
+        ]
+    else:
+        with pytest.raises(backend.NativeBuildError, match="compatibility contradicts"):
+            backend._wheel_arguments(arguments, triple, True)
+
+
+@pytest.mark.parametrize("target_source", ["env", "cargo-config", "explicit", "equals"])
+@pytest.mark.parametrize("failed", [False, True])
+@pytest.mark.parametrize(
+    "trailing",
+    [
+        ["--", "--cfg", "review_flag"],
+        ["--", "--target", "x86_64-unknown-linux-gnu"],
+        ["--", "--target=x86_64-unknown-linux-gnu"],
+    ],
+)
+def test_maturin_environment_keeps_target_before_trailing_rustc_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    target_source: str,
+    failed: bool,
+    trailing: list[str],
+) -> None:
+    # Maturin 1.14.1 __init__.py:99-117 passes our normalized argv to its CLI;
+    # src/cargo_options.rs:123-125 treats everything after -- as rustc args.
+    backend = _load_backend(monkeypatch)
+    (tmp_path / "pyproject.toml").write_text("[tool.maturin]\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(backend, "_PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(backend, "_native_target", lambda: "x86_64-unknown-linux-gnu")
+    monkeypatch.setattr(backend, "_TUI_TARGET", tmp_path / "cli-target")
+    monkeypatch.setattr(
+        backend, "_BUNDLED_TUI", tmp_path / "bundle" / backend._TUI_NAME
+    )
+    monkeypatch.delenv("CARGO_BUILD_TARGET", raising=False)
+    monkeypatch.setenv("CARGO_BUILD_FLAGS", "--no-default-features")
+    monkeypatch.setenv("MATURIN_PEP517_ARGS", "--jobs 2")
+    target = "x86_64-unknown-linux-musl"
+    arguments = []
+    if target_source == "env":
+        monkeypatch.setenv("CARGO_BUILD_TARGET", target)
+    elif target_source == "cargo-config":
+        config = tmp_path / ".cargo/config.toml"
+        config.parent.mkdir()
+        config.write_text('[build]\ntarget = "aarch64-unknown-linux-musl"\n')
+        target = "x86_64-unknown-linux-gnu"
+    elif target_source == "explicit":
+        arguments = ["--target", target]
+    else:
+        arguments = [f"--target={target}"]
+    settings = {"maturin.build-args": arguments + trailing, "other": "retained"}
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        if command[0] == "cargo":
+            assert backend._cargo_target_triple(command) == target
+            built = backend._TUI_TARGET / target / "release" / backend._TUI_NAME
+            built.parent.mkdir(parents=True)
+            built.write_bytes(b"cli")
+            return subprocess.CompletedProcess(command, 0)
+        assert command[:3] == ["maturin", "pep517", "build-wheel"]
+        boundary = command.index("--")
+        assert backend._cargo_target_triple(command[:boundary]) == target
+        assert command[boundary:] == trailing
+        if failed:
+            raise RuntimeError("compiler failed")
+        return subprocess.CompletedProcess(command, 0, stdout=b"/mock/result.whl\n")
+
+    monkeypatch.setattr(backend.subprocess, "run", run)
+    monkeypatch.setattr(real_maturin, "_get_env", lambda: None)
+    before = os.environ.copy()
+
+    def build() -> None:
+        with backend._maturin_environment(settings) as normalized:
+            assert normalized == {"other": "retained"}
+            assert get_maturin_pep517_args(normalized)[-len(trailing) :] == trailing
+            backend._stage_rust_cli()
+            with monkeypatch.context() as patch:
+                patch.setattr(real_maturin.shutil, "copy2", lambda *args: None)
+                assert (
+                    real_maturin.build_wheel(str(tmp_path), normalized) == "result.whl"
+                )
+
+    if failed:
+        with pytest.raises(RuntimeError, match="compiler failed"):
+            build()
+    else:
+        build()
+    assert len(commands) == 2
+    assert dict(os.environ) == before
+    assert settings["maturin.build-args"] == arguments + trailing
+
+
+def test_cli_build_failure_restores_invocation_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _load_backend(monkeypatch)
+    monkeypatch.setenv("MATURIN_PEP517_ARGS", "--target x86_64-unknown-linux-musl")
+    before = os.environ.copy()
+
+    @contextmanager
+    def staging():
+        yield
+
+    def fail_cli():
+        raise RuntimeError("CLI build failed")
+
+    monkeypatch.setattr(backend, "_wheel_harness", staging)
+    monkeypatch.setattr(backend, "_stage_rust_cli", fail_cli)
+    with pytest.raises(RuntimeError, match="CLI build failed"):
+        backend.build_wheel("dist")
+    assert dict(os.environ) == before
+
+
+@pytest.mark.parametrize("target_source", ["native", "env", "config", "config-list"])
+def test_windows_32bit_interpreter_target_is_shared_without_duplicates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, target_source: str
+) -> None:
+    (tmp_path / "pyproject.toml").write_text("[tool.maturin]\n")
+    monkeypatch.chdir(tmp_path)
+    backend = _load_backend(monkeypatch)
+    # Producer: Maturin 1.14.1 maturin/__init__.py:65-72 adds i686 for
+    # 32-bit Python on AMD64 Windows, before user argv in _build_wheel:99-105.
+    monkeypatch.setattr(real_maturin.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(real_maturin.platform, "machine", lambda: "AMD64")
+    monkeypatch.setattr(real_maturin.struct, "calcsize", lambda _: 4)
+    assert real_maturin._additional_pep517_args() == [
+        "--target",
+        "i686-pc-windows-msvc",
+    ]
+    monkeypatch.setattr(backend, "_native_target", lambda: "x86_64-pc-windows-msvc")
+    monkeypatch.delenv("MATURIN_PEP517_ARGS", raising=False)
+    monkeypatch.delenv("CARGO_BUILD_TARGET", raising=False)
+    monkeypatch.setenv("CARGO_BUILD_FLAGS", "--no-default-features")
+    settings = None
+    if target_source == "env":
+        monkeypatch.setenv("CARGO_BUILD_TARGET", "i686-pc-windows-msvc")
+    elif target_source == "config":
+        settings = {"maturin.build-args": "--target=i686-pc-windows-msvc"}
+    elif target_source == "config-list":
+        settings = {"maturin.build-args": ["--target", "i686-pc-windows-msvc"]}
+    monkeypatch.setattr(backend, "_TUI_TARGET", tmp_path / "cli-target")
+    monkeypatch.setattr(
+        backend, "_BUNDLED_TUI", tmp_path / "bundle" / backend._TUI_NAME
+    )
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        if command[0] == "cargo":
+            assert backend._cargo_target_triple(command) == "i686-pc-windows-msvc"
+            assert kwargs["env"]["CARGO_TARGET_I686_PC_WINDOWS_MSVC_RUSTFLAGS"] == (
+                backend._STATIC_CRT_FLAG
+            )
+            built = (
+                backend._TUI_TARGET / "i686-pc-windows-msvc/release" / backend._TUI_NAME
+            )
+            built.parent.mkdir(parents=True)
+            built.write_bytes(b"cli")
+            return subprocess.CompletedProcess(command, 0)
+        assert command[:3] == ["maturin", "pep517", "build-wheel"]
+        assert backend._cargo_target_triple(command) == "i686-pc-windows-msvc"
+        return subprocess.CompletedProcess(command, 0, stdout=b"/mock/result.whl\n")
+
+    monkeypatch.setattr(backend.subprocess, "run", run)
+    monkeypatch.setattr(real_maturin, "_get_env", lambda: None)
+    before = os.environ.copy()
+    with backend._maturin_environment(settings) as normalized:
+        backend._stage_rust_cli()
+        # Call the real Maturin producer; only its compiler invocation/copy is mocked.
+        with monkeypatch.context() as patch:
+            patch.setattr(real_maturin.shutil, "copy2", lambda *args: None)
+            assert real_maturin.build_wheel(str(tmp_path), normalized) == "result.whl"
+    assert len(commands) == 2
+    assert dict(os.environ) == before
+
+
+@pytest.mark.parametrize("source", ["env", "config"])
+def test_windows_interpreter_conflicting_target_is_actionable(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    backend = _load_backend(monkeypatch)
+    # Same private producer shape as Maturin 1.14.1 __init__.py:65-72.
+    monkeypatch.setattr(
+        backend.maturin,
+        "_additional_pep517_args",
+        lambda: ["--target", "i686-pc-windows-msvc"],
+    )
+    monkeypatch.delenv("MATURIN_PEP517_ARGS", raising=False)
+    monkeypatch.delenv("CARGO_BUILD_TARGET", raising=False)
+    settings = None
+    if source == "env":
+        monkeypatch.setenv("CARGO_BUILD_TARGET", "x86_64-pc-windows-msvc")
+    else:
+        settings = {"maturin.build-args": "--target x86_64-pc-windows-msvc"}
+    before = os.environ.copy()
+    with pytest.raises(backend.NativeBuildError, match="interpreter.*i686"):
+        with backend._maturin_environment(settings):
+            pytest.fail("conflicting target must fail before building")
+    assert dict(os.environ) == before
+
+
+@pytest.mark.parametrize(
+    "configured_target", ["aarch64-unknown-linux-musl", "custom.json"]
+)
+def test_native_target_explicitly_overrides_cargo_config_without_parsing_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, configured_target: str
+) -> None:
+    backend = _load_backend(monkeypatch)
+    project = tmp_path / "project"
+    config = project / ".cargo/config.toml"
+    config.parent.mkdir(parents=True)
+    contents = f'[build]\ntarget = "{configured_target}"\n'
+    config.write_text(contents)
+    monkeypatch.setattr(backend, "_PROJECT_ROOT", project)
+    monkeypatch.setattr(backend, "_native_target", lambda: "x86_64-unknown-linux-gnu")
+    monkeypatch.delenv("MATURIN_PEP517_ARGS", raising=False)
+    monkeypatch.delenv("CARGO_BUILD_TARGET", raising=False)
+    monkeypatch.setenv("CARGO_BUILD_FLAGS", "--no-default-features")
+    monkeypatch.setattr(backend, "_TUI_TARGET", project / "cli-target")
+    monkeypatch.setattr(backend, "_BUNDLED_TUI", project / "bundle" / backend._TUI_NAME)
+
+    def run(command, **kwargs):
+        # Cargo CLI --target overrides [build].target. No Cargo process is run.
+        assert backend._cargo_target_triple(command) == "x86_64-unknown-linux-gnu"
+        built = (
+            backend._TUI_TARGET / "x86_64-unknown-linux-gnu/release" / backend._TUI_NAME
+        )
+        built.parent.mkdir(parents=True)
+        built.write_bytes(b"cli")
+
+    monkeypatch.setattr(backend.subprocess, "run", run)
+    with backend._maturin_environment() as normalized:
+        assert (
+            backend._cargo_target_triple(get_maturin_pep517_args(normalized))
+            == "x86_64-unknown-linux-gnu"
+        )
+        backend._stage_rust_cli()
+    assert config.read_text() == contents

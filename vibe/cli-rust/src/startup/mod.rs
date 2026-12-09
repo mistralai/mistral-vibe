@@ -3,6 +3,7 @@
 mod attach;
 pub mod banners;
 pub mod failure;
+mod initialize;
 mod launch;
 mod reads;
 mod trust;
@@ -14,15 +15,13 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::cli::{StartModel, StartupResume};
-use crate::server::{
-    method, AgentConfig, ClientCapabilities, ClientInfo, InitializeParams, WorkspaceTrustDetails,
-    CALLBACK_KINDS,
-};
+use crate::server::{method, AgentConfig, WorkspaceTrustDetails};
 use crate::server::{Client, Notification};
 use crate::utils::startup_cache::StartupConfig;
 use crate::worktree::WorktreeInfo;
 
 use attach::{attach_session, settle_worktree_session};
+pub use initialize::{initialize_connection, initialize_connection_with};
 use reads::{read_config, read_runtime};
 use trust::resolve_workspace_trust;
 
@@ -144,56 +143,6 @@ pub struct HandshakeParams {
     /// wizard skips the gate. Never derive from `pre_initialized` — the
     /// pre-loop round's first handshake also sets it and must be gated.
     pub trust_already_resolved: bool,
-}
-
-/// Initialize the connection and return the server's version. Shared by the
-/// handshake and the setup round, which runs it before its `setup/*` calls
-/// (those are valid on an initialized connection, before any session).
-pub async fn initialize_connection(client: &Client) -> Result<String> {
-    let init = InitializeParams {
-        client_info: ClientInfo {
-            name: CLIENT_NAME.into(),
-            entrypoint: Some(entrypoint().into()),
-            version: env!("CARGO_PKG_VERSION").into(),
-            title: Some("Vibe Rust".into()),
-            terminal_emulator: crate::terminal_detect::detect().into(),
-        },
-        capabilities: ClientCapabilities {
-            callback_kinds: CALLBACK_KINDS.iter().map(|k| (*k).into()).collect(),
-            child_session_events: true,
-            ..Default::default()
-        },
-    };
-    let value = serde_json::to_value(&init)?;
-    let initialized = client
-        .request(method::INITIALIZE, value)
-        .await
-        .context("initialize")?;
-    client
-        .notify(method::INITIALIZED, json!({}))
-        .await
-        .context("initialized")?;
-    // The server names its own pid so the client can tell its leases from
-    // another process's; absent on an older server, and then nothing exempts.
-    if let Some(pid) = initialized
-        .pointer("/processId")
-        .and_then(Value::as_u64)
-        .and_then(|pid| u32::try_from(pid).ok())
-    {
-        client.set_server_pid(pid);
-    }
-    if let Some(mechanism) = initialized
-        .pointer("/cliAuthMechanism")
-        .and_then(Value::as_str)
-        .and_then(crate::server::CliAuthMechanism::from_wire)
-    {
-        client.set_cli_auth_mechanism(mechanism);
-    }
-    Ok(initialized
-        .pointer("/serverInfo/version")
-        .and_then(Value::as_str)
-        .unwrap_or(env!("CARGO_PKG_VERSION"))
-        .to_owned())
 }
 
 /// Initialize the connection and keep the UI degraded until the runtime is ready.

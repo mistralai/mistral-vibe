@@ -60,6 +60,45 @@ async def test_a_command_sees_it_runs_under_vibe(
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shells only")
 @pytest.mark.asyncio
+async def test_a_command_does_not_see_ci_vibe_did_not_inherit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CI", raising=False)
+
+    process = await shell.spawn_shell_command('echo "${CI-unset}"', cwd=tmp_path)
+    stdout, _ = await asyncio.wait_for(process.communicate(), timeout=10)
+
+    assert stdout == b"unset\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shells only")
+@pytest.mark.asyncio
+async def test_a_command_keeps_the_users_own_ci(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CI", "1")
+
+    process = await shell.spawn_shell_command('echo "$CI"', cwd=tmp_path)
+    stdout, _ = await asyncio.wait_for(process.communicate(), timeout=10)
+
+    assert stdout == b"1\n"
+
+
+def test_windows_shell_environment_does_not_set_ci(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(shell, "is_windows", lambda: True)
+    monkeypatch.delenv("CI", raising=False)
+
+    environment = shell._shell_environment()
+
+    assert "CI" not in environment
+    assert environment["NONINTERACTIVE"] == "1"
+    assert environment["NO_TTY"] == "1"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shells only")
+@pytest.mark.asyncio
 async def test_a_command_runs_without_the_null_device(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

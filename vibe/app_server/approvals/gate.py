@@ -52,8 +52,8 @@ from vibe.app_server.approvals.policy import (
     ConversationFacts,
     Deny,
     GatedCall,
+    GitHold,
     PolicyAnswer,
-    PushHold,
     RuleOutcome,
     Settlement,
     ToolCallPolicy,
@@ -68,7 +68,8 @@ logger = logging.getLogger(__name__)
 
 USER_DENIAL_REASON = "Tool execution denied by approval callback"
 """What the model reads for a user's deny, as on the local runtime
-(``_local_actions.py``); the headless CLI recognizes it (``headless_output.rs``)."""
+(``_local_actions.py``); the headless CLI recognizes it (``headless_output.rs``),
+and so does a target Session's projection, to tell a user's denial from a refusal."""
 POLICY_FAILURE_REASON = "Smart approve could not confirm this call is safe."
 UNKNOWN_TOOL_REASON = "Vibe does not know this tool, so it asks before running it."
 UNLISTED_SUBAGENT_REASON = (
@@ -83,11 +84,20 @@ class AnswerRejectedError(Exception):
     """The runtime refused an approval answer; the approval stays open."""
 
 
+class ApprovalClosedError(Exception):
+    """The runtime had already closed the approval (a Turn interrupt, its
+    deadline), so the answer changed nothing.
+    """
+
+
 class TurnEndedError(Exception):
     """The runtime refused an interrupt: the Turn already ended, or another one runs."""
 
 
 type RuleDecision = Literal["allow", "ask", "deny"]
+type ApprovalReason = Literal[
+    "plain_ask", "allowlist", "session_grant_matched", "policy_deny"
+]
 type UserChoice = Literal[
     "approve", "approve_for_session", "approve_permanently", "deny", "cancel_turn"
 ]
@@ -137,7 +147,7 @@ class RuleAnswer:
     shell_read_allowlisted: bool = False
     secret_dump: str | None = None
     powershell: bool = False
-    push_hold: PushHold | None = None
+    git_hold: GitHold | None = None
     grantable: bool = True
     """False when nothing the rules said can scope a grant: the rules failed, or
     the tool is unknown. A "for this Session" or "always" answer then releases
@@ -145,6 +155,10 @@ class RuleAnswer:
     remembered_by: frozenset[str] = frozenset()
     """The sessions whose user approved this exact call earlier, as the
     Session's permission store keeps them, where a revoke reaches them."""
+    allow_source: Literal["rule", "session_grant"] | None = None
+    """What made an ``allow``: a permission rule, or a "for this Session" grant."""
+    grant_scope_kind: str | None = None
+    """The kinds of the session grants that made an ``allow``."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +183,12 @@ class ApprovalLine:
     note: str | None = None
     grant: Literal["once", "session", "always", "cancel_turn"] | None = None
     path_scope: str | None = None
+    reason: ApprovalReason | None = None
+    """Why the gate decided, in the local runtime's ``approval_reason``
+    vocabulary, for telemetry only: None where the local runtime's gate reports
+    none (a tool mode's allow, a bypass)."""
+    grant_scope_kind: str | None = None
+    """The kinds of the session grants a ``session_grant_matched`` matched."""
 
 
 class ApprovalTransport(Protocol):
@@ -287,6 +307,9 @@ class _Decided:
     settlement: Settlement | None = None
     interrupt_turn: bool = False
     grant: _PendingGrant | None = None
+    headless_prompt: bool | None = None
+    """For a prompt denied because nobody can answer it: whether it would have
+    offered an answer that outlives the call. None for any other decision."""
 
 
 @dataclass(slots=True)
@@ -303,6 +326,10 @@ class ApprovalGate:
     policy: ToolCallPolicy | None = None
     timeouts: ApprovalTimeoutState | None = None
     on_timeout: Callable[[OpenApproval, bool], None] | None = None
+    on_headless_deny: Callable[[OpenApproval, bool], None] | None = None
+    """Told of a prompt denied because nobody can answer it, once the runtime
+    took the denial, with whether it would have offered an answer that
+    outlives the call: the local runtime reports it as the user's denial."""
     opened_at_lookup: Callable[[str, str], int | None] | None = None
     timeout_retry_delay_s: float = 5.0
     _prompt_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -312,10 +339,11 @@ class ApprovalGate:
     """Approvals whose answer or interrupt is on its way: the runtime closes
     them as a result, and their record and settlement must still follow."""
     _sessions: set[str] = field(default_factory=set)
+    _closed: bool = False
 
     def opened(self, approval: OpenApproval) -> None:
         """Take one approval the runtime opened; decide it in the background."""
-        if approval.callback_id in self._tasks:
+        if self._closed or approval.callback_id in self._tasks:
             return
         self._sessions.add(approval.session_id)
         task = asyncio.create_task(self._settle(approval))
@@ -340,6 +368,8 @@ class ApprovalGate:
 
     async def attach(self) -> None:
         """Pick up the approvals still open when the gate starts, after a restart."""
+        if self._closed:
+            return
         for approval in await self.transport.open_approvals(self.root_session_id):
             if approval.opened_at_ms is None and self.opened_at_lookup is not None:
                 opened_at = self.opened_at_lookup(
@@ -349,11 +379,30 @@ class ApprovalGate:
                     approval = replace(approval, opened_at_ms=opened_at)
             self.opened(approval)
 
-    async def close(self) -> None:
+    def _cancel_tasks(self) -> list[asyncio.Task[None]]:
         tasks = list(self._tasks.values())
         for task in tasks:
             task.cancel()
+        return tasks
+
+    def detach(self) -> None:
+        """Cancel the deciding tasks and close the policy sessions, without waiting.
+
+        Safe in a ``finally`` that runs under cancellation, where ``close`` cannot
+        be awaited. The gate takes no approval after it.
+        """
+        self._closed = True
+        self._cancel_tasks()
+        self._tasks.clear()
+        self._close_policy_sessions()
+
+    async def close(self) -> None:
+        self._closed = True
+        tasks = self._cancel_tasks()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self._close_policy_sessions()
+
+    def _close_policy_sessions(self) -> None:
         if self.policy is not None:
             for session_id in {self.root_session_id, *self._sessions}:
                 self.policy.close_session(session_id)
@@ -373,10 +422,24 @@ class ApprovalGate:
             await self._deliver(approval, decided)
         except asyncio.CancelledError:
             raise
+        except ApprovalClosedError:
+            # The runtime closed it (a Turn interrupt, its deadline): nothing
+            # to record or grant.
+            logger.info("Approval %s was already closed", approval.callback_id)
+            return
         except Exception:
             # The approval stays open: the runtime never runs a call nobody allowed.
             logger.exception("Approval %s could not be settled", approval.callback_id)
             return
+        if decided.headless_prompt is not None and self.on_headless_deny is not None:
+            try:
+                self.on_headless_deny(approval, decided.headless_prompt)
+            except Exception:
+                logger.warning(
+                    "Headless denial of %s not reported",
+                    approval.tool_call_id,
+                    exc_info=True,
+                )
         await self._finish(approval, decided)
 
     async def _deliver(self, approval: OpenApproval, decided: _Decided) -> None:
@@ -468,7 +531,11 @@ class ApprovalGate:
     async def _decide(self, approval: OpenApproval) -> _Decided | None:  # noqa: PLR0911 - one return per outcome
         tool = gated_tool(approval.tool_id, builtin=approval.builtin)
         line = _LineFor(approval)
-        if tool.gate is ToolGate.NEVER:
+        if tool.gate is ToolGate.NEVER and not (
+            # A process read or stop follows its family's live mode, as on the
+            # local runtime: tool flags that leave no shell refuse it.
+            approval.builtin and self.rules.builtin_mode(tool.route) == "deny"
+        ):
             return _Decided(_ALLOW_ONCE, None)
         if tool.gate is ToolGate.UNKNOWN:
             return await self._ask_user(
@@ -478,7 +545,7 @@ class ApprovalGate:
         if mode == "deny":
             return _Decided(
                 _deny(f"Tool '{tool.route}' is disabled"),
-                line.make("skip", "never", "never"),
+                line.make("skip", "never", "never", reason="policy_deny"),
             )
         subagent = await self._profile(approval.session_id)
         if isinstance(subagent, UnlistedSubagent):
@@ -498,13 +565,20 @@ class ApprovalGate:
         if rules.decision == "deny":
             return _Decided(
                 _deny(rules.reason or "Tool execution denied by approval policy"),
-                line.make("skip", "never", "never"),
+                line.make("skip", "never", "never", reason="policy_deny"),
             )
         if self.mode.bypass():
             return _Decided(_ALLOW_ONCE, line.make("execute", "always", "bypass"))
         if not self._uses_policy():
             if rules.decision == "allow":
-                return _Decided(_ALLOW_ONCE, line.make("execute", "always", "config"))
+                # The local runtime asks its rules only in the ``ask`` mode:
+                # an ``allow`` mode's call reports no reason there.
+                return _Decided(
+                    _ALLOW_ONCE,
+                    line.make("execute", "always", "config")
+                    if mode == "allow"
+                    else line.allowed(rules),
+                )
             return await self._ask_user(approval, tool, rules, None)
         return await self._decide_with_policy(approval, tool, rules, profile)
 
@@ -517,7 +591,7 @@ class ApprovalGate:
     ) -> _Decided | None:
         assert self.policy is not None
         call = self._gated_call(approval)
-        memorable = rules.push_hold is None or rules.push_hold.can_remember
+        memorable = rules.git_hold is None or rules.git_hold.can_remember
         allowed_by: Literal["rules", "session_grant"] | None = None
         if memorable and approval.session_id in rules.remembered_by:
             allowed_by = "session_grant"
@@ -533,7 +607,7 @@ class ApprovalGate:
             shell_read_allowlisted=rules.shell_read_allowlisted,
             secret_dump=rules.secret_dump,
             powershell=rules.powershell,
-            push_hold=rules.push_hold,
+            git_hold=rules.git_hold,
         )
         try:
             answer = await self.policy.decide(
@@ -576,13 +650,26 @@ class ApprovalGate:
         rules: RuleAnswer,
         reason: str | None,
     ) -> _Decided | None:
-        line = _LineFor(approval)
+        # A tool call policy's prompt has reasons of its own (a classifier's,
+        # a guard's), which the gate does not report yet.
+        policy_asks = self._uses_policy()
+        line = _LineFor(approval, None if policy_asks else "plain_ask")
         if not self.mode.can_ask_user():
             # Nobody can answer a headless prompt; deny as the headless CLI does.
+            # The local runtime asks the headless client, which denies, so its
+            # line keeps the prompt's reason.
             return _Decided(
                 _deny(USER_DENIAL_REASON),
                 line.make("skip", "ask", "user"),
                 Settlement("denied", "headless", None),
+                # The prompt's answers, as ``ApprovalPrompts.ask`` would offer
+                # them: a git hold limits them only when a policy asks, as the
+                # gate drops it before any other prompt.
+                headless_prompt=(
+                    not policy_asks
+                    or rules.git_hold is None
+                    or rules.git_hold.can_remember
+                ),
             )
         # Rules an earlier answer turned to "allow" while this call waited.
         allowed: tuple[RuleAnswer, str | None] | None = None
@@ -602,8 +689,8 @@ class ApprovalGate:
             if early is not None:
                 return early
             if allowed is None:
-                if not uses_policy and rules.push_hold is not None:
-                    rules = replace(rules, push_hold=None)
+                if not uses_policy and rules.git_hold is not None:
+                    rules = replace(rules, git_hold=None)
                 effective_opened_at_ms = (
                     approval.opened_at_ms + waited_ms
                     if approval.opened_at_ms is not None
@@ -683,7 +770,7 @@ class ApprovalGate:
                 )
                 try:
                     await self._deliver(approval, decided)
-                except AnswerRejectedError:
+                except (AnswerRejectedError, ApprovalClosedError):
                     raise
                 except Exception:
                     logger.warning(
@@ -714,8 +801,8 @@ class ApprovalGate:
         recheck_memorable_allow = (
             uses_policy
             and rules.decision == "allow"
-            and rules.push_hold is not None
-            and rules.push_hold.can_remember
+            and rules.git_hold is not None
+            and rules.git_hold.can_remember
         )
         if tool.gate is ToolGate.UNKNOWN or not (
             (rules.decision == "ask" and rules.grantable) or recheck_memorable_allow
@@ -729,7 +816,7 @@ class ApprovalGate:
         if again.decision == "deny":
             early = _Decided(
                 _deny(again.reason or "Tool execution denied by approval policy"),
-                line.make("skip", "never", "never"),
+                line.make("skip", "never", "never", reason="policy_deny"),
                 Settlement("denied", "policy", None),
             )
             return early, None, rules
@@ -737,7 +824,7 @@ class ApprovalGate:
             early = (
                 _Decided(
                     _ALLOW_ONCE,
-                    line.make("execute", "always", "config"),
+                    line.allowed(again),
                     Settlement("allowed", "user", None),
                 )
                 if again.decision == "allow"
@@ -745,7 +832,7 @@ class ApprovalGate:
             )
             return early, None, again
         remembered = approval.session_id in again.remembered_by and (
-            again.push_hold is None or again.push_hold.can_remember
+            again.git_hold is None or again.git_hold.can_remember
         )
         allowed = (
             (again, profile)
@@ -766,8 +853,8 @@ class ApprovalGate:
         grant = None if decided.settlement is None else decided.settlement.grant
         remembers = (
             grant in {"session", "always"}
-            if rules.push_hold is None
-            else rules.push_hold.can_remember and grant == "session"
+            if rules.git_hold is None
+            else rules.git_hold.can_remember and grant == "session"
         )
         if remembers:
             await self._remember_call(
@@ -850,7 +937,7 @@ class ApprovalGate:
                 scoped_permissions(rules.required_permissions, answer.path_scope),
                 permanent=grant == "always",
             )
-            if grant != "once" and rules.grantable and rules.push_hold is None
+            if grant != "once" and rules.grantable and rules.git_hold is None
             else None
         )
         return _Decided(
@@ -874,7 +961,7 @@ class ApprovalGate:
             return RuleAnswer("ask", grantable=False)
 
     def _mode_of(self, tool: GatedTool) -> ToolMode:
-        if tool.gate is ToolGate.BUILTIN:
+        if tool.gate in {ToolGate.BUILTIN, ToolGate.NEVER}:
             return self.rules.builtin_mode(tool.route)
         return provided_tool_mode(
             tool.route, self.rules.provided_modes, self.rules.provided_default
@@ -961,6 +1048,8 @@ def _deny(reason: str) -> Mapping[str, JsonValue]:
 @dataclass(frozen=True, slots=True)
 class _LineFor:
     approval: OpenApproval
+    reason: ApprovalReason | None = None
+    """The reason of every line made without one: a prompt's, once asked."""
 
     def make(
         self,
@@ -971,6 +1060,8 @@ class _LineFor:
         note: str | None = None,
         grant: Literal["once", "session", "always", "cancel_turn"] | None = None,
         path_scope: str | None = None,
+        reason: ApprovalReason | None = None,
+        grant_scope_kind: str | None = None,
     ) -> ApprovalLine:
         return ApprovalLine(
             session_id=self.approval.session_id,
@@ -981,16 +1072,32 @@ class _LineFor:
             note=note,
             grant=grant,
             path_scope=path_scope,
+            reason=reason or self.reason,
+            grant_scope_kind=grant_scope_kind,
         )
+
+    def allowed(self, rules: RuleAnswer) -> ApprovalLine:
+        """The line of a call the rules allow, with the local runtime's reason."""
+        if rules.allow_source == "session_grant":
+            return self.make(
+                "execute",
+                "always",
+                "config",
+                reason="session_grant_matched",
+                grant_scope_kind=rules.grant_scope_kind,
+            )
+        return self.make("execute", "always", "config", reason="allowlist")
 
 
 __all__ = [
     "TARGET_PERMISSION_POLICY",
     "USER_DENIAL_REASON",
     "AnswerRejectedError",
+    "ApprovalClosedError",
     "ApprovalGate",
     "ApprovalLine",
     "ApprovalPrompts",
+    "ApprovalReason",
     "ApprovalRecorder",
     "ApprovalRules",
     "ApprovalTransport",

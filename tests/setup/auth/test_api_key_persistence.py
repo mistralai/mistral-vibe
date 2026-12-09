@@ -3,6 +3,9 @@ from __future__ import annotations
 from collections.abc import Iterator
 import os
 from pathlib import Path
+import stat
+import subprocess
+import sys
 import tomllib
 
 from dotenv import dotenv_values, set_key
@@ -10,24 +13,28 @@ import keyring
 from keyring.errors import KeyringError, NoKeyringError, PasswordDeleteError
 import pytest
 
-from vibe.core.config import (
-    EnvValueOrigin,
-    ProviderConfig,
-    env_value_origin,
-    record_env_value_origin,
-)
+from vibe.core.config import EnvValueOrigin, ProviderConfig, record_env_value_origin
 import vibe.core.config.vibe_schema as vibe_schema
 from vibe.core.paths import GLOBAL_ENV_FILE
 from vibe.core.types import Backend
 from vibe.setup.auth import api_key_persistence
 from vibe.setup.auth.api_key_persistence import (
     ProviderCredentialsPersistRequest,
+    load_api_key,
     persist_api_key,
     persist_provider_credentials,
     persist_provider_to_config,
     remove_api_key,
+    remove_stored_api_key,
 )
-from vibe.utils.api_keys import resolve_api_key
+from vibe.utils import api_keys as api_keys_module
+from vibe.utils.api_keys import (
+    ApiKeySource,
+    child_process_environ,
+    connection_api_key_policy,
+    resolve_api_key,
+    resolve_api_key_with_origin,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -349,7 +356,7 @@ def test_persist_stores_in_keyring_and_clears_stale_env(
 
     assert result == "completed"
     assert stored == {"CUSTOM_API_KEY": "new-key"}
-    assert os.environ["CUSTOM_API_KEY"] == "new-key"
+    assert "CUSTOM_API_KEY" not in os.environ
     assert "CUSTOM_API_KEY" not in dotenv_values(GLOBAL_ENV_FILE.path)
 
 
@@ -382,11 +389,15 @@ def test_persist_falls_back_to_env_when_keyring_unavailable(
     result = persist_api_key(_provider(), "new-key")
 
     assert result == "completed"
-    assert os.environ["CUSTOM_API_KEY"] == "new-key"
+    assert "CUSTOM_API_KEY" not in os.environ
     assert dotenv_values(GLOBAL_ENV_FILE.path)["CUSTOM_API_KEY"] == "new-key"
+    resolved = resolve_api_key_with_origin("CUSTOM_API_KEY")
+    assert resolved is not None
+    assert resolved[0] == "new-key"
+    assert resolved[1].source is ApiKeySource.ENV_FILE
 
 
-def test_persist_fallback_clears_stale_cached_keyring_value(
+def test_persist_fallback_replaces_a_stale_cached_keyring_value(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("CUSTOM_API_KEY", raising=False)
@@ -401,10 +412,10 @@ def test_persist_fallback_clears_stale_cached_keyring_value(
     monkeypatch.setattr(keyring, "get_password", lambda service, username: None)
 
     result = persist_api_key(_provider(), "new-key")
-    monkeypatch.delenv("CUSTOM_API_KEY", raising=False)
 
     assert result == "completed"
-    assert resolve_api_key("CUSTOM_API_KEY") is None
+    # The new key comes from the .env fallback, never from the stale cache.
+    assert resolve_api_key("CUSTOM_API_KEY") == "new-key"
 
 
 def test_persist_returns_env_var_error_for_empty_env_var(
@@ -465,6 +476,7 @@ def test_persist_telemetry_config_getter_honors_env_enable(
 ) -> None:
     captured = _capture_telemetry(monkeypatch)
     monkeypatch.setenv("VIBE_ENABLE_TELEMETRY", "true")
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
 
     persist_api_key(_mistral_provider(), "new-key")
 
@@ -479,7 +491,7 @@ def test_persist_telemetry_config_getter_honors_env_enable(
     assert auth.credential_source == "os_keyring"
 
 
-def test_remove_deletes_keyring_env_and_process_env(
+def test_remove_deletes_keyring_and_env_file_but_never_the_process_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     deleted: list[tuple[str, str]] = []
@@ -499,7 +511,41 @@ def test_remove_deletes_keyring_env_and_process_env(
         ("vibe", "CUSTOM_API_KEY"),
     ]
     assert "CUSTOM_API_KEY" not in dotenv_values(GLOBAL_ENV_FILE.path)
-    assert "CUSTOM_API_KEY" not in os.environ
+    # Sign-out is not offered for a key the parent environment holds.
+    assert os.environ["CUSTOM_API_KEY"] == "live-key"
+
+
+@pytest.mark.parametrize("from_shell", [False, True])
+def test_removing_the_stored_key_drops_one_env_file_loaded_never_a_shell_export(
+    monkeypatch: pytest.MonkeyPatch, from_shell: bool
+) -> None:
+    """*Prepare*: ``CUSTOM_API_KEY`` is in the process environment, loaded
+        from ``.env`` at start or exported by the shell; no keyring entry.
+    *Do*: ``remove_stored_api_key``, as the OIDC migration calls it.
+    *Assert*: A key ``.env`` loaded neither resolves nor reaches a child,
+        as main's ``pop_process_env`` ensured by writing the environment; a
+        shell export still does, as ``pop_process_env=False`` kept it. The
+        process environment is never written.
+    """
+    # Prepare
+    monkeypatch.setenv("CUSTOM_API_KEY", "live-key")
+    if not from_shell:
+        record_env_value_origin(
+            "CUSTOM_API_KEY", "live-key", EnvValueOrigin.VIBE_HOME_ENV_FILE
+        )
+        GLOBAL_ENV_FILE.path.parent.mkdir(parents=True, exist_ok=True)
+        set_key(GLOBAL_ENV_FILE.path, "CUSTOM_API_KEY", "live-key")
+    monkeypatch.setattr(keyring, "get_password", lambda service, username: None)
+    monkeypatch.setattr(keyring, "delete_password", lambda service, username: None)
+
+    # Do
+    remove_stored_api_key("CUSTOM_API_KEY")
+
+    # Assert
+    expected = "live-key" if from_shell else None
+    assert resolve_api_key("CUSTOM_API_KEY") == expected
+    assert child_process_environ().get("CUSTOM_API_KEY") == expected
+    assert os.environ["CUSTOM_API_KEY"] == "live-key"
 
 
 def test_remove_clears_cached_keyring_value(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -518,8 +564,6 @@ def test_remove_clears_cached_keyring_value(monkeypatch: pytest.MonkeyPatch) -> 
 def test_remove_ignores_keyring_unavailable_and_still_clears_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("CUSTOM_API_KEY", "live-key")
-
     def _unavailable(service: str, username: str) -> None:
         raise NoKeyringError("no keyring")
 
@@ -530,14 +574,11 @@ def test_remove_ignores_keyring_unavailable_and_still_clears_env(
     remove_api_key(_provider())
 
     assert "CUSTOM_API_KEY" not in dotenv_values(GLOBAL_ENV_FILE.path)
-    assert "CUSTOM_API_KEY" not in os.environ
 
 
 def test_remove_ignores_missing_keyring_entry_and_still_clears_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("CUSTOM_API_KEY", "live-key")
-
     def _missing(service: str, username: str) -> None:
         raise PasswordDeleteError()
 
@@ -548,14 +589,11 @@ def test_remove_ignores_missing_keyring_entry_and_still_clears_env(
     remove_api_key(_provider())
 
     assert "CUSTOM_API_KEY" not in dotenv_values(GLOBAL_ENV_FILE.path)
-    assert "CUSTOM_API_KEY" not in os.environ
 
 
 def test_remove_surfaces_keyring_operation_error_but_still_clears_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("CUSTOM_API_KEY", "live-key")
-
     def _failed(service: str, username: str) -> None:
         raise KeyringError("delete failed")
 
@@ -567,45 +605,550 @@ def test_remove_surfaces_keyring_operation_error_but_still_clears_env(
         remove_api_key(_provider())
 
     assert "CUSTOM_API_KEY" not in dotenv_values(GLOBAL_ENV_FILE.path)
-    assert "CUSTOM_API_KEY" not in os.environ
 
 
-class TestEnvValueOriginRecord:
-    """``/status`` attributes an environment value to its real source, so
-    persistence must record where the value it mirrored came from.
+class TestNoProcessEnvironmentWrites:
+    """Sign-in and sign-out change the stores, never ``os.environ``: every
+    connection of a shared app server and every command it starts would
+    inherit it.
     """
 
-    def test_keyring_persist_records_keyring_origin(
+    def test_a_stored_key_leaves_a_key_the_parent_environment_holds(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("CUSTOM_API_KEY", "old-key")
+        monkeypatch.setenv("CUSTOM_API_KEY", "shell-key")
         monkeypatch.setattr(keyring, "set_password", lambda s, u, p: None)
         monkeypatch.setattr(keyring, "delete_password", lambda s, u: None)
-        assert persist_api_key(_provider(), "new-key") == "completed"
-        assert env_value_origin("CUSTOM_API_KEY") is EnvValueOrigin.OS_KEYRING
 
-    def test_env_file_fallback_records_env_file_origin(
+        assert persist_api_key(_provider(), "new-key") == "completed"
+
+        assert os.environ["CUSTOM_API_KEY"] == "shell-key"
+        assert resolve_api_key("CUSTOM_API_KEY") == "shell-key"
+
+    def test_a_stored_key_replaces_one_loaded_from_the_env_file_at_start(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("CUSTOM_API_KEY", "loaded-key")
+        record_env_value_origin(
+            "CUSTOM_API_KEY", "loaded-key", EnvValueOrigin.VIBE_HOME_ENV_FILE
+        )
+        GLOBAL_ENV_FILE.path.parent.mkdir(parents=True, exist_ok=True)
+        set_key(GLOBAL_ENV_FILE.path, "CUSTOM_API_KEY", "loaded-key")
+        monkeypatch.setattr(keyring, "set_password", lambda s, u, p: None)
+
+        assert persist_api_key(_provider(), "new-key") == "completed"
+
+        assert os.environ["CUSTOM_API_KEY"] == "loaded-key"
+        assert resolve_api_key("CUSTOM_API_KEY") == "new-key"
+
+    def test_a_key_nothing_could_save_lasts_until_it_is_removed(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        env_file = tmp_path / ".env"
-        env_file.write_text("", encoding="utf-8")
-        monkeypatch.setenv("CUSTOM_API_KEY", "old-key")
-        monkeypatch.setattr(
-            api_key_persistence, "GLOBAL_ENV_FILE", type("G", (), {"path": env_file})()
-        )
+        monkeypatch.delenv("CUSTOM_API_KEY", raising=False)
         monkeypatch.setattr(keyring, "set_password", _keyring_unavailable)
-        assert persist_api_key(_provider(), "new-key") == "completed"
-        assert env_value_origin("CUSTOM_API_KEY") is EnvValueOrigin.VIBE_HOME_ENV_FILE
-
-    def test_remove_forgets_the_origin(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(keyring, "delete_password", lambda s, u: None)
-        monkeypatch.setenv("CUSTOM_API_KEY", "old-key")
-        record_env_value_origin("CUSTOM_API_KEY", "old-key", EnvValueOrigin.OS_KEYRING)
+        monkeypatch.setattr(
+            api_key_persistence,
+            "_save_api_key_to_env_file",
+            lambda env_key, api_key: (_ for _ in ()).throw(OSError("read-only")),
+        )
+
+        assert persist_api_key(_provider(), "new-key") == "save_error:read-only"
+        assert "CUSTOM_API_KEY" not in os.environ
+        assert resolve_api_key("CUSTOM_API_KEY") == "new-key"
 
         remove_api_key(_provider())
 
-        assert env_value_origin("CUSTOM_API_KEY") is None
+        assert resolve_api_key("CUSTOM_API_KEY") is None
+
+    def test_a_key_another_process_stored_is_held_not_exported(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("CUSTOM_API_KEY", raising=False)
+
+        assert load_api_key(_provider(), "loaded-key") == "completed"
+
+        assert "CUSTOM_API_KEY" not in os.environ
+        assert resolve_api_key("CUSTOM_API_KEY") == "loaded-key"
+
+    def test_a_loaded_key_ranks_after_one_the_parent_environment_holds(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("CUSTOM_API_KEY", "shell-key")
+
+        assert load_api_key(_provider(), "loaded-key") == "completed"
+
+        assert resolve_api_key("CUSTOM_API_KEY") == "shell-key"
+
+    def test_a_stale_env_file_copy_it_cannot_remove_never_shadows_the_new_key(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("CUSTOM_API_KEY", raising=False)
+        GLOBAL_ENV_FILE.path.parent.mkdir(parents=True, exist_ok=True)
+        set_key(GLOBAL_ENV_FILE.path, "CUSTOM_API_KEY", "stale-key")
+        monkeypatch.setattr(keyring, "set_password", lambda s, u, p: None)
+        monkeypatch.setattr(
+            api_key_persistence,
+            "_remove_api_key_from_env_file",
+            lambda env_key: (_ for _ in ()).throw(OSError("read-only")),
+        )
+
+        assert persist_api_key(_provider(), "new-key") == "completed"
+
+        assert dotenv_values(GLOBAL_ENV_FILE.path)["CUSTOM_API_KEY"] == "stale-key"
+        assert resolve_api_key("CUSTOM_API_KEY") == "new-key"
+
+    def test_a_held_key_ranks_after_a_key_the_parent_environment_exports(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("CUSTOM_API_KEY", "shell-key")
+        monkeypatch.setattr(keyring, "set_password", _keyring_unavailable)
+        monkeypatch.setattr(
+            api_key_persistence,
+            "_save_api_key_to_env_file",
+            lambda env_key, api_key: (_ for _ in ()).throw(OSError("read-only")),
+        )
+
+        assert persist_api_key(_provider(), "new-key") == "save_error:read-only"
+
+        assert resolve_api_key("CUSTOM_API_KEY") == "shell-key"
+
+    def test_an_invalid_variable_name_saves_nothing(self) -> None:
+        assert (
+            persist_api_key(_provider(api_key_env_var="BAD=NAME"), "new-key")
+            == "env_var_error:BAD=NAME"
+        )
+
+
+def _child_sees(env_key: str) -> str | None:
+    """``env_key`` as a child process started now reads it."""
+    child = subprocess.run(
+        [sys.executable, "-c", f"import os; print(os.environ.get({env_key!r}, ''))"],
+        env=child_process_environ(),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return child.stdout.strip() or None
+
+
+def _env_file_unwritable(env_key: str, api_key: str) -> None:
+    raise OSError("read-only")
+
+
+class TestChildrenSeeANewKeyAtOnce:
+    """A key setup stores reaches commands, hooks and background processes
+    started after it, without a restart and without writing ``os.environ``,
+    in resolution's order. A key the shell exports stays.
+    """
+
+    def test_a_first_sign_in_saved_to_env_file_reaches_a_child(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """*Prepare*: No key anywhere; the keyring is unavailable.
+        *Do*: Sign in (the key falls back to ``.env``), then start a child.
+        *Assert*: The child sees the new key; ``os.environ`` is unchanged.
+        """
+        # Prepare
+        monkeypatch.delenv("CUSTOM_API_KEY", raising=False)
+        monkeypatch.setattr(keyring, "set_password", _keyring_unavailable)
+        monkeypatch.setattr(keyring, "delete_password", lambda s, u: None)
+
+        # Do
+        stored = persist_api_key(_provider(), "new-key")
+
+        # Assert
+        assert stored == "completed"
+        assert dotenv_values(GLOBAL_ENV_FILE.path)["CUSTOM_API_KEY"] == "new-key"
+        assert _child_sees("CUSTOM_API_KEY") == "new-key"
+        assert "CUSTOM_API_KEY" not in os.environ
+
+    def test_a_sign_out_takes_the_key_from_children_again(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("CUSTOM_API_KEY", raising=False)
+        monkeypatch.setattr(keyring, "set_password", _keyring_unavailable)
+        monkeypatch.setattr(keyring, "delete_password", lambda s, u: None)
+        assert persist_api_key(_provider(), "new-key") == "completed"
+
+        remove_api_key(_provider())
+
+        assert _child_sees("CUSTOM_API_KEY") is None
+
+    def test_a_shell_export_stays_what_children_see(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """*Prepare*: The shell exports the variable; the keyring is
+            unavailable.
+        *Do*: Sign in with another key, saved to ``.env``.
+        *Assert*: A child still sees the shell's key, as resolution sends it.
+        """
+        # Prepare
+        monkeypatch.setenv("CUSTOM_API_KEY", "shell-key")
+        monkeypatch.setattr(keyring, "set_password", _keyring_unavailable)
+
+        # Do
+        stored = persist_api_key(_provider(), "new-key")
+
+        # Assert
+        assert stored == "completed"
+        assert _child_sees("CUSTOM_API_KEY") == "shell-key"
+        assert resolve_api_key("CUSTOM_API_KEY") == "shell-key"
+
+    def test_a_key_nothing_could_save_reaches_a_child(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("CUSTOM_API_KEY", raising=False)
+        monkeypatch.setattr(keyring, "set_password", _keyring_unavailable)
+        monkeypatch.setattr(
+            api_key_persistence, "_save_api_key_to_env_file", _env_file_unwritable
+        )
+
+        assert persist_api_key(_provider(), "new-key") == "save_error:read-only"
+
+        assert _child_sees("CUSTOM_API_KEY") == "new-key"
+
+    def test_a_held_key_wins_over_a_stale_env_file_copy_loaded_at_start(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """*Prepare*: ``.env`` supplied an old key at start; the keyring saves,
+            but the old ``.env`` line cannot be removed.
+        *Do*: Sign in with a new key, then start a child.
+        *Assert*: The child gets the new key, the one resolution sends, never
+            the old one.
+        """
+        # Prepare
+        monkeypatch.setenv("CUSTOM_API_KEY", "old-key")
+        record_env_value_origin(
+            "CUSTOM_API_KEY", "old-key", EnvValueOrigin.VIBE_HOME_ENV_FILE
+        )
+        GLOBAL_ENV_FILE.path.parent.mkdir(parents=True, exist_ok=True)
+        set_key(GLOBAL_ENV_FILE.path, "CUSTOM_API_KEY", "old-key")
+        monkeypatch.setattr(keyring, "set_password", lambda s, u, p: None)
+        monkeypatch.setattr(
+            api_key_persistence,
+            "_remove_api_key_from_env_file",
+            lambda env_key: (_ for _ in ()).throw(OSError("read-only")),
+        )
+
+        # Do
+        stored = persist_api_key(_provider(), "new-key")
+
+        # Assert
+        assert stored == "completed"
+        assert _child_sees("CUSTOM_API_KEY") == "new-key"
+        assert resolve_api_key("CUSTOM_API_KEY") == "new-key"
+
+    def test_a_first_sign_in_saved_to_the_keyring_reaches_a_child(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """*Prepare*: No key anywhere; the keyring works.
+        *Do*: Sign in (the key goes to the keyring), then start a child.
+        *Assert*: The child sees the new key, as when setup wrote
+            ``os.environ``; ``os.environ`` is unchanged.
+        """
+        # Prepare
+        monkeypatch.delenv("CUSTOM_API_KEY", raising=False)
+        monkeypatch.setattr(keyring, "set_password", lambda s, u, p: None)
+
+        # Do
+        stored = persist_api_key(_provider(), "new-key")
+
+        # Assert
+        assert stored == "completed"
+        assert _child_sees("CUSTOM_API_KEY") == "new-key"
+        assert "CUSTOM_API_KEY" not in os.environ
+
+    def test_a_sign_out_takes_a_keyring_key_from_children(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("CUSTOM_API_KEY", raising=False)
+        monkeypatch.setattr(keyring, "set_password", lambda s, u, p: None)
+        monkeypatch.setattr(keyring, "delete_password", lambda s, u: None)
+        assert persist_api_key(_provider(), "new-key") == "completed"
+
+        remove_api_key(_provider())
+
+        assert _child_sees("CUSTOM_API_KEY") is None
+
+    def test_a_sign_out_that_cannot_read_env_file_still_takes_a_keyring_key(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """*Prepare*: A key saved to the keyring; ``.env`` then cannot be read.
+        *Do*: Remove the stored key (sign-out, OIDC migration).
+        *Assert*: The removal reports the failure, the keyring copy is gone,
+            and children no longer get the copy setup kept for them.
+        """
+        # Prepare
+        monkeypatch.delenv("CUSTOM_API_KEY", raising=False)
+        monkeypatch.setattr(keyring, "set_password", lambda s, u, p: None)
+        assert persist_api_key(_provider(), "new-key") == "completed"
+        monkeypatch.setattr(keyring, "delete_password", lambda s, u: None)
+        monkeypatch.setattr(
+            api_key_persistence,
+            "_remove_api_key_from_env_file",
+            lambda env_key: (_ for _ in ()).throw(OSError("unreadable")),
+        )
+
+        # Do
+        with pytest.raises(OSError, match="unreadable"):
+            remove_stored_api_key("CUSTOM_API_KEY")
+
+        # Assert
+        assert _child_sees("CUSTOM_API_KEY") is None
+
+    def test_a_shell_export_stays_over_a_keyring_key(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("CUSTOM_API_KEY", "shell-key")
+        monkeypatch.setattr(keyring, "set_password", lambda s, u, p: None)
+
+        assert persist_api_key(_provider(), "new-key") == "completed"
+
+        assert _child_sees("CUSTOM_API_KEY") == "shell-key"
+
+    def test_a_desktop_session_never_gets_the_cli_mistral_key(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """*Prepare*: The CLI saved a ``MISTRAL_API_KEY`` to the keyring in this
+            (shared) process.
+        *Do*: Start a child from a Desktop session's context, then from a CLI
+            one.
+        *Assert*: Only the CLI session's child gets the key, as resolution
+            sends it only there.
+        """
+        # Prepare
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        monkeypatch.setattr(keyring, "set_password", lambda s, u, p: None)
+        provider = _provider(api_key_env_var="MISTRAL_API_KEY")
+        assert persist_api_key(provider, "cli-key") == "completed"
+
+        # Do
+        with connection_api_key_policy(
+            allow_cli_oidc=False, allow_ambient_mistral_api_key=False
+        ):
+            desktop_child = _child_sees("MISTRAL_API_KEY")
+        cli_child = _child_sees("MISTRAL_API_KEY")
+
+        # Assert
+        assert desktop_child is None
+        assert cli_child == "cli-key"
+
+    def test_resolution_never_reads_the_copy_kept_for_children(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """*Prepare*: A key saved to the keyring, which then no longer holds it
+            (another process signed out).
+        *Do*: Resolve the key.
+        *Assert*: Nothing resolves: the copy kept for children is not a
+            credential source.
+        """
+        # Prepare
+        monkeypatch.delenv("CUSTOM_API_KEY", raising=False)
+        monkeypatch.setattr(keyring, "set_password", lambda s, u, p: None)
+        assert persist_api_key(_provider(), "new-key") == "completed"
+        monkeypatch.setattr(
+            api_keys_module, "get_api_key_from_keyring", lambda env_key, **_: None
+        )
+
+        # Do
+        resolved = resolve_api_key("CUSTOM_API_KEY")
+
+        # Assert
+        assert resolved is None
 
 
 def _keyring_unavailable(service: str, username: str, password: str) -> None:
     raise KeyringError("no backend")
+
+
+class TestEnvFileSafetyGuards:
+    """``unset_key`` rewrites ``.env`` via temp file + ``shutil.move``, which
+    would destroy symlinked dotfiles and hang or replace FIFOs.
+    """
+
+    def test_remove_preserves_symlinked_env_file_and_target(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        target = tmp_path / "dotfiles.env"
+        original_content = "CUSTOM_API_KEY=dotfiles-key\nOTHER_VAR=keep\n"
+        target.write_text(original_content, encoding="utf-8")
+
+        env_path = GLOBAL_ENV_FILE.path
+        env_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            env_path.symlink_to(target)
+        except OSError as err:
+            pytest.skip(f"symlinks not supported in this environment: {err}")
+
+        def _no_keyring(service: str, username: str) -> None:
+            raise NoKeyringError("no keyring")
+
+        monkeypatch.setattr(keyring, "delete_password", _no_keyring)
+
+        assert (
+            api_key_persistence._remove_api_key_from_env_file("CUSTOM_API_KEY") is False
+        )
+        assert remove_stored_api_key("CUSTOM_API_KEY") is False
+        assert env_path.is_symlink()
+        assert env_path.resolve() == target.resolve()
+        assert target.read_text(encoding="utf-8") == original_content
+
+    @pytest.mark.skipif(
+        not hasattr(os, "mkfifo"), reason="os.mkfifo is not available on this platform"
+    )
+    def test_remove_skips_fifo_env_file_without_hanging(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env_path = GLOBAL_ENV_FILE.path
+        env_path.parent.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(env_path)
+
+        def _no_keyring(service: str, username: str) -> None:
+            raise NoKeyringError("no keyring")
+
+        monkeypatch.setattr(keyring, "delete_password", _no_keyring)
+
+        assert (
+            api_key_persistence._remove_api_key_from_env_file("CUSTOM_API_KEY") is False
+        )
+        assert remove_stored_api_key("CUSTOM_API_KEY") is False
+        assert stat.S_ISFIFO(os.lstat(env_path).st_mode)
+
+    def test_remove_unsets_key_from_regular_env_file(self) -> None:
+        env_path = GLOBAL_ENV_FILE.path
+        env_path.parent.mkdir(parents=True, exist_ok=True)
+        env_path.write_text(
+            "CUSTOM_API_KEY=regular-key\nOTHER_VAR=keep\n", encoding="utf-8"
+        )
+
+        assert (
+            api_key_persistence._remove_api_key_from_env_file("CUSTOM_API_KEY") is True
+        )
+        assert stat.S_ISREG(os.lstat(env_path).st_mode)
+        values = dotenv_values(env_path)
+        assert "CUSTOM_API_KEY" not in values
+        assert values["OTHER_VAR"] == "keep"
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file permissions")
+    def test_restrict_env_file_permissions_skips_symlink_and_tightens_regular_file(
+        self, tmp_path: Path
+    ) -> None:
+        target = tmp_path / "dotfiles.env"
+        target.write_text("CUSTOM_API_KEY=dotfiles-key\n", encoding="utf-8")
+        os.chmod(target, 0o644)
+
+        env_path = GLOBAL_ENV_FILE.path
+        env_path.parent.mkdir(parents=True, exist_ok=True)
+        env_path.symlink_to(target)
+
+        api_key_persistence._restrict_env_file_permissions()
+
+        assert env_path.is_symlink()
+        assert stat.S_IMODE(os.lstat(target).st_mode) == 0o644
+
+        env_path.unlink()
+        env_path.write_text("CUSTOM_API_KEY=regular-key\n", encoding="utf-8")
+        os.chmod(env_path, 0o644)
+
+        api_key_persistence._restrict_env_file_permissions()
+
+        assert stat.S_IMODE(os.lstat(env_path).st_mode) == 0o600
+
+    def test_persist_to_keyring_preserves_symlink_and_avoids_stale_shadowing(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        target = tmp_path / "dotfiles.env"
+        original_content = "CUSTOM_API_KEY=stale-dotfiles-key\nOTHER_VAR=keep\n"
+        target.write_text(original_content, encoding="utf-8")
+
+        env_path = GLOBAL_ENV_FILE.path
+        env_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            env_path.symlink_to(target)
+        except OSError as err:
+            pytest.skip(f"symlinks not supported in this environment: {err}")
+
+        monkeypatch.delenv("CUSTOM_API_KEY", raising=False)
+        stored: dict[str, str] = {}
+        monkeypatch.setattr(
+            keyring,
+            "set_password",
+            lambda service, username, password: stored.__setitem__(username, password),
+        )
+
+        result = persist_api_key(_provider(), "brand-new-key")
+
+        assert result == "completed"
+        assert stored == {"CUSTOM_API_KEY": "brand-new-key"}
+        assert env_path.is_symlink()
+        assert target.read_text(encoding="utf-8") == original_content
+        assert resolve_api_key("CUSTOM_API_KEY") == "brand-new-key"
+        assert _child_sees("CUSTOM_API_KEY") == "brand-new-key"
+
+    def test_save_fallback_refuses_symlinked_env_file_and_holds_key(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        target = tmp_path / "dotfiles.env"
+        original_content = "CUSTOM_API_KEY=stale-dotfiles-key\n"
+        target.write_text(original_content, encoding="utf-8")
+
+        env_path = GLOBAL_ENV_FILE.path
+        env_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            env_path.symlink_to(target)
+        except OSError as err:
+            pytest.skip(f"symlinks not supported in this environment: {err}")
+
+        monkeypatch.delenv("CUSTOM_API_KEY", raising=False)
+        monkeypatch.setattr(keyring, "set_password", _keyring_unavailable)
+
+        result = persist_api_key(_provider(), "brand-new-key")
+
+        assert result.startswith("save_error:")
+        assert env_path.is_symlink()
+        assert target.read_text(encoding="utf-8") == original_content
+        assert resolve_api_key("CUSTOM_API_KEY") == "brand-new-key"
+
+    @pytest.mark.skipif(
+        not hasattr(os, "mkfifo"), reason="os.mkfifo is not available on this platform"
+    )
+    def test_save_fallback_refuses_fifo_without_hanging(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env_path = GLOBAL_ENV_FILE.path
+        env_path.parent.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(env_path)
+
+        monkeypatch.delenv("CUSTOM_API_KEY", raising=False)
+        monkeypatch.setattr(keyring, "set_password", _keyring_unavailable)
+
+        result = persist_api_key(_provider(), "brand-new-key")
+
+        assert result.startswith("save_error:")
+        assert stat.S_ISFIFO(os.lstat(env_path).st_mode)
+        assert resolve_api_key("CUSTOM_API_KEY") == "brand-new-key"
+
+    def test_has_unremovable_env_file_api_key_fails_closed_on_non_utf8_and_false_on_dangling_symlink(
+        self, tmp_path: Path
+    ) -> None:
+        target = tmp_path / "binary.env"
+        target.write_bytes(b"\xff\xfeCUSTOM_API_KEY=bad-encoding\n")
+
+        env_path = GLOBAL_ENV_FILE.path
+        env_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            env_path.symlink_to(target)
+        except OSError as err:
+            pytest.skip(f"symlinks not supported in this environment: {err}")
+
+        assert (
+            api_key_persistence.has_unremovable_env_file_api_key("CUSTOM_API_KEY")
+            is True
+        )
+
+        target.unlink()
+        assert (
+            api_key_persistence.has_unremovable_env_file_api_key("CUSTOM_API_KEY")
+            is False
+        )

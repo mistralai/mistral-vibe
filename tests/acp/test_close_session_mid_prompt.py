@@ -16,6 +16,7 @@ import respx
 from tests.constants import CHAT_COMPLETIONS_PATH, MISTRAL_BASE_URL
 from tests.stubs.mistral_responses import mistral_sse_payload
 from vibe.acp.agent import VibeAcpAgent
+from vibe.acp.exceptions import TURN_ALREADY_RUNNING
 from vibe.app_server.local import LocalHarnessHost, LocalHarnessOptions
 from vibe.app_server.session import AppServerSession
 
@@ -260,3 +261,22 @@ async def test_a_prompt_on_an_open_session_ends_its_turn(
     response = await asyncio.wait_for(await peer.prompt(session_id), timeout=10)
 
     assert response["result"]["stopReason"] == "end_turn"
+
+
+@pytest.mark.asyncio
+async def test_a_prompt_sent_while_a_turn_runs_is_refused_without_reporting(
+    peer: _Peer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sentry_events: list[dict[str, Any]],
+) -> None:
+    model_called = _hold_model_calls(monkeypatch)
+    session_id = await _new_session(peer, tmp_path)
+    await peer.prompt(session_id)
+    await asyncio.wait_for(model_called.wait(), timeout=10)
+
+    response = await asyncio.wait_for(await peer.prompt(session_id), timeout=10)
+
+    assert response["error"]["code"] == TURN_ALREADY_RUNNING
+    assert "already running" in response["error"]["message"]
+    assert sentry_events == []

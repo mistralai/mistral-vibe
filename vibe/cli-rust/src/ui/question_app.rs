@@ -9,7 +9,7 @@ use ratatui::Frame;
 use super::bottom_app::Kind;
 use super::question_layout::{chrome_gaps, draw_box, visible_folds, Row};
 use super::question_other::{self, other_rows};
-use super::question_rows::{help_rows, option_prefix, style_marker, submit_row};
+use super::question_rows::{help_rows, option_prefix, push_option, style_marker, submit_row};
 use super::question_tabs::{self, TabRow};
 use super::theme;
 use crate::app::App;
@@ -96,28 +96,34 @@ fn rows(app: &App, tabs: &[TabRow], width: usize) -> (Vec<Row>, OptionRows, Chro
     }
     let title = theme::text(theme::primary()).add_modifier(Modifier::BOLD);
     push_wrapped(&mut rows, &mut folds, &question.question, title, width);
+    let context = question.context.trim();
+    if !context.is_empty() {
+        push_wrapped(&mut rows, &mut folds, context, theme::muted_style(), width);
+    }
     rows.push(Vec::new());
 
     let answered = answered_option(app, state.current_question_idx);
     for (index, option) in question.options.iter().enumerate() {
         let focused = index == state.list.selected();
         let current = answered == Some(index);
-        let mut text = option_prefix(
+        let prefix = option_prefix(
             index,
             question.multi_select,
             multi_selected.is_some_and(|selections| selections.contains(&index)),
             current,
         );
-        let prefix_width = text.chars().count() as u16;
-        text.push_str(&option.label);
-        if !option.description.is_empty() {
-            text.push_str(" - ");
-            text.push_str(&option.description);
-        }
+        let prefix_width = prefix.chars().count() as u16;
         let start = rows.len() as u16;
         option_rows.resize(rows.len(), None);
         chrome.push((start, 0, prefix_width));
-        push_wrapped(&mut rows, &mut folds, &text, option_style(focused), width);
+        push_option(
+            &mut rows,
+            &mut folds,
+            prefix,
+            option,
+            option_style(focused),
+            width,
+        );
         if current {
             style_marker(&mut rows[usize::from(start)]);
         }

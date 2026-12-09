@@ -50,7 +50,9 @@ if TYPE_CHECKING:
     from mistralai_vibe_local_harness.protocol import RustPluginContextDefinition
     from mistralai_vibe_local_harness.vibe import SandboxAdapter
 
-MAX_SKILL_MARKDOWN_BYTES = 2 * 1024 * 1024
+MAX_SKILL_MARKDOWN_BYTES = 512 * 1024
+"""The target runtime's ``MAX_SKILL_MARKDOWN_BYTES``: importing it would load that
+runtime in local Sessions, so a test pins the copy."""
 MAX_SKILL_ASSET_COUNT = 200
 MAX_SKILL_ASSET_BYTES = 256 * 1024
 MAX_TOTAL_SKILL_ASSET_BYTES = 1024 * 1024

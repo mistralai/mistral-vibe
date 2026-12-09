@@ -9,6 +9,7 @@ from threading import Lock
 import time
 
 import keyring
+import keyring.backends.null
 from keyring.errors import (
     KeyringError,
     KeyringLocked,
@@ -51,8 +52,12 @@ _keychain_timeout: _ReadFailure | None = None
 _SECURITY_NOT_FOUND = "could not be found"
 
 
-def _is_keyring_disabled() -> bool:
+def is_keyring_disabled() -> bool:
     return os.environ.get(_DISABLE_KEYRING_ENV_VAR) == "1"
+
+
+def _is_keyring_disabled() -> bool:
+    return is_keyring_disabled()
 
 
 def _should_use_macos_security() -> bool:
@@ -197,6 +202,8 @@ def _delete_password(service: str, username: str) -> None:
         return
 
     try:
+        if isinstance(keyring.get_keyring(), keyring.backends.null.Keyring):
+            raise NoKeyringError("No usable keyring backend")
         keyring.delete_password(service, username)
     except ImportError as exc:
         raise NoKeyringError("Can't load keyring backend") from exc

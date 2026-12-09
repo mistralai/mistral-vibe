@@ -267,6 +267,36 @@ async def test_add_oauth_mcp_server_persists_loadable_oauth_config(
 
 
 @pytest.mark.asyncio
+async def test_config_writes_succeed_beside_an_oauth_server_without_scopes(
+    config_dir: Path,
+) -> None:
+    orchestrator = await build_default_orchestrator()
+    with (config_dir / "config.toml").open("wb") as file:
+        tomli_w.dump(
+            {
+                "mcp_servers": [
+                    {
+                        "name": "docs",
+                        "transport": "streamable-http",
+                        "url": "https://mcp.example.com/mcp",
+                        "auth": {"type": "oauth"},
+                    }
+                ]
+            },
+            file,
+        )
+
+    errors = await orchestrator.set_field("/theme", "dracula")
+
+    assert errors == []
+    assert orchestrator.config.theme == "dracula"
+    server = orchestrator.config.mcp_servers[0]
+    assert isinstance(server, MCPStreamableHttp)
+    assert isinstance(server.auth, MCPOAuth)
+    assert server.auth.scopes == []
+
+
+@pytest.mark.asyncio
 async def test_add_oauth_mcp_server_persists_http_transport(
     build_config: ConfigBuilder, load_orchestrator: OrchestratorLoader[VibeConfigSchema]
 ) -> None:

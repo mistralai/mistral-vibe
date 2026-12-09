@@ -577,6 +577,169 @@ async def test_sessionless_mcp_mutations_do_not_build_a_session_runtime_and_boot
         await connection.close(session_id)
 
 
+@pytest.fixture
+def global_tool_filter(
+    request: pytest.FixtureRequest,
+    config_dir: Path,
+    backend_contract_mcp_configuration: None,
+) -> None:
+    config_path = config_dir / "config.toml"
+    config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    config.update(request.param)
+    config_path.write_text(tomli_w.dumps(config), encoding="utf-8")
+
+
+@pytest.fixture
+def echo_disabled_on_server(
+    config_dir: Path, backend_contract_mcp_configuration: None
+) -> None:
+    config_path = config_dir / "config.toml"
+    config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    config["mcp_servers"][0]["disabled_tools"] = ["echo"]
+    config_path.write_text(tomli_w.dumps(config), encoding="utf-8")
+
+
+async def _enable_echo(
+    connection: BackendContractConnection, session_id: str
+) -> MCPReadResponse:
+    await connection.client.request(
+        "mcp_catalog/toggle",
+        MCPToggleParams(
+            session_id=session_id,
+            name=_HEALTHY_SERVER,
+            source="server",
+            disabled=False,
+            tool_name="echo",
+        ),
+    )
+    return MCPReadResponse.model_validate(
+        await connection.client.request(
+            "mcp_catalog/read", MCPReadParams(session_id=session_id)
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("global_tool_filter", "reason", "summarize_enabled"),
+    [
+        (
+            {"disabled_tools": [f"{_HEALTHY_SERVER}_echo"]},
+            "your disabled_tools setting matches",
+            True,
+        ),
+        (
+            {"disabled_tools": ["re:broken("]},
+            "your disabled_tools setting has an invalid re: pattern, which hides",
+            False,
+        ),
+        (
+            {"enabled_tools": [f"{_HEALTHY_SERVER}_summarize"]},
+            "your enabled_tools setting does not match",
+            True,
+        ),
+    ],
+    indirect=["global_tool_filter"],
+)
+@pytest.mark.asyncio
+async def test_enabling_a_tool_hidden_by_the_global_filter_names_the_filter(
+    global_tool_filter: None,
+    reason: str,
+    summarize_enabled: bool,
+    config_dir: Path,
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_session: AppServerSession,
+) -> None:
+    """*Prepare*: The global enabled_tools or disabled_tools hides one tool of a connected server.
+    *Do*: Enable that tool from the MCP catalog.
+    *Assert*: The toggle is rejected with the setting to change, and nothing is written.
+    """
+    await backend_contract_session.resources.runtime.wait_until_ready()
+    await wait_for_background_integrations()
+    session_id = backend_contract_session.session_id
+    config_path = config_dir / "config.toml"
+    before = config_path.read_text(encoding="utf-8")
+
+    with pytest.raises(AppServerResponseError) as exc_info:
+        await _enable_echo(backend_contract_connection, session_id)
+
+    assert exc_info.value.error.code is ProtocolErrorCode.INVALID_PARAMS
+    assert exc_info.value.error.message == (
+        f"'echo' stays off: {reason} healthy_echo. "
+        "Change enabled_tools/disabled_tools to turn it on."
+    )
+    assert config_path.read_text(encoding="utf-8") == before
+    read = MCPReadResponse.model_validate(
+        await backend_contract_connection.client.request(
+            "mcp_catalog/read", MCPReadParams(session_id=session_id)
+        )
+    )
+    assert sorted(
+        (tool.name, tool.enabled) for tool in _source(read, _HEALTHY_SERVER).tools
+    ) == [("echo", False), ("summarize", summarize_enabled)]
+
+
+@pytest.mark.parametrize(
+    "global_tool_filter",
+    [{"disabled_tools": [f"{_HEALTHY_SERVER}_echo"]}],
+    indirect=True,
+)
+@pytest.mark.asyncio
+async def test_enabling_a_tool_hidden_on_its_server_and_globally_clears_the_server_entry(
+    echo_disabled_on_server: None,
+    global_tool_filter: None,
+    config_dir: Path,
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_session: AppServerSession,
+) -> None:
+    """*Prepare*: Both the server's disabled_tools and the global disabled_tools hide one tool.
+    *Do*: Enable that tool from the MCP catalog.
+    *Assert*: The server entry is cleared without a refusal; the global filter still hides the tool.
+    """
+    await backend_contract_session.resources.runtime.wait_until_ready()
+    await wait_for_background_integrations()
+
+    read = await _enable_echo(
+        backend_contract_connection, backend_contract_session.session_id
+    )
+
+    config = tomllib.loads((config_dir / "config.toml").read_text(encoding="utf-8"))
+    assert config["mcp_servers"][0]["disabled_tools"] == []
+    assert config["disabled_tools"] == [f"{_HEALTHY_SERVER}_echo"]
+    assert sorted(
+        (tool.name, tool.enabled) for tool in _source(read, _HEALTHY_SERVER).tools
+    ) == [("echo", False), ("summarize", True)]
+
+
+@pytest.mark.parametrize(
+    "global_tool_filter",
+    [{"enabled_tools": [""], "disabled_tools": [" "]}],
+    indirect=True,
+)
+@pytest.mark.asyncio
+async def test_blank_tool_filter_entries_hide_no_tools(
+    global_tool_filter: None,
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_session: AppServerSession,
+) -> None:
+    """*Prepare*: config.toml holds `enabled_tools = [""]` and `disabled_tools = [" "]`.
+    *Do*: Read the MCP catalog of a session.
+    *Assert*: Every tool stays enabled, as with no filter at all.
+    """
+    await backend_contract_session.resources.runtime.wait_until_ready()
+    await wait_for_background_integrations()
+
+    read = MCPReadResponse.model_validate(
+        await backend_contract_connection.client.request(
+            "mcp_catalog/read",
+            MCPReadParams(session_id=backend_contract_session.session_id),
+        )
+    )
+
+    assert sorted(
+        (tool.name, tool.enabled) for tool in _source(read, _HEALTHY_SERVER).tools
+    ) == [("echo", True), ("summarize", True)]
+
+
 @pytest.mark.asyncio
 async def test_sessionless_mcp_mutation_conflicts_with_an_active_session(
     backend_contract_connection: BackendContractConnection,

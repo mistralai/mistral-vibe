@@ -18,6 +18,7 @@ from typing import Literal
 from uuid import uuid4
 
 from vibe.app_server._prompt_queue import _errors
+from vibe.app_server._skill_invocation import is_invoked_skill_context_entry
 from vibe.app_server.models import (
     TURN_QUEUE_MAX_ITEMS,
     PublicQueuedTurn,
@@ -484,7 +485,10 @@ class QueueState:  # noqa: PLR0904 - one cohesive set of queue rules
     def require_steerable(self, queue_item_id: str) -> QueuedItem:
         self._reject_edit_conflict(queue_item_id)
         item = self.require(queue_item_id)
-        if any(entry.role == "context" for entry in item.entries):
+        if any(
+            entry.role == "context" and not is_invoked_skill_context_entry(entry)
+            for entry in item.entries
+        ):
             raise _errors.not_steerable(
                 "Queued steering does not support context entries"
             )

@@ -403,14 +403,27 @@ fn inputs_reduced_warning(turn_id: Option<String>, reduction: &Reduction) -> Obs
     Observation::Warning {
         turn_id,
         code: WarningCode::CompactionInputsReduced,
-        message: "The history rebuilt after compaction did not fit the context and was \
-                  reduced."
-            .to_string(),
-        details: serde_json::json!({
-            "reduced_messages": reduction.reduced_messages,
-            "view": reduction.view,
-        }),
+        message: if reduction.cut_messages > 0 {
+            "The history rebuilt after compaction did not fit the context and was \
+             reduced; a new message was cut to fit."
+        } else {
+            "The history rebuilt after compaction did not fit the context and was reduced."
+        }
+        .to_string(),
+        details: inputs_reduced_details(reduction),
     }
+}
+
+/// The warning's details: `view` only when a view message is shown.
+fn inputs_reduced_details(reduction: &Reduction) -> serde_json::Value {
+    let mut details = serde_json::json!({
+        "reduced_messages": reduction.reduced_messages,
+        "cut_messages": reduction.cut_messages,
+    });
+    if let Some(view) = reduction.view {
+        details["view"] = serde_json::json!(view);
+    }
+    details
 }
 
 /// `details.reason` names the rejection, so a Runtime does not read the message.

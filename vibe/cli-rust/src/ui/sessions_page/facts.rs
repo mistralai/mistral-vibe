@@ -1,4 +1,4 @@
-//! What the preview says about the highlighted session above its conversation: how it began, where it works, what runs it, what it spent, who started it, its short ID.
+//! What the preview says about the highlighted session above its conversation: which other CLI has it open, how it began, where it works, what runs it, what it spent, who started it, its short ID.
 
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -51,7 +51,15 @@ pub(super) fn of(app: &App, session: &Session) -> Vec<(&'static str, String)> {
         true => String::new(),
         false => first,
     };
+    // The client the shared app server says holds it, when another does.
+    let holder = page
+        .locked
+        .get(&session.id)
+        .and_then(Option::as_ref)
+        .map(|holder| holder.describe())
+        .unwrap_or_default();
     [
+        ("Open in", holder),
         ("First", first),
         ("Folder", folder),
         ("Branch", session.branch().unwrap_or_default().to_owned()),
@@ -65,11 +73,28 @@ pub(super) fn of(app: &App, session: &Session) -> Vec<(&'static str, String)> {
     .collect()
 }
 
-/// The model the session runs, by its display name, then its reasoning; a
-/// session that pins none follows the default model.
+/// The model the session runs, by its display name, then its reasoning: the current session's is the live one the composer shows.
 fn model(app: &App, session: &Session) -> String {
+    let live = &app.session.startup_config;
+    let current = app.session.session_id.as_deref() == Some(session.id.as_str());
+    let (name, effort) = match current && !live.active_model_display_name.is_empty() {
+        true => (
+            live.active_model_display_name.clone(),
+            live.active_thinking(),
+        ),
+        false => (pinned(app, session), session.reasoning_effort.as_deref()),
+    };
+    match (name.is_empty(), effort) {
+        (false, Some(effort)) => format!("{name} · {effort} reasoning"),
+        (true, Some(effort)) => format!("{effort} reasoning"),
+        _ => name,
+    }
+}
+
+/// The model a listed session pins, by its display name; one that pins none follows the default model.
+fn pinned(app: &App, session: &Session) -> String {
     let picker = &app.model_picker;
-    let name = match session.model.as_deref() {
+    match session.model.as_deref() {
         Some(alias) => picker
             .models
             .iter()
@@ -78,11 +103,6 @@ fn model(app: &App, session: &Session) -> String {
             .to_owned(),
         None if picker.default_display_name.is_empty() => String::new(),
         None => format!("{} (default)", picker.default_display_name),
-    };
-    match (name.is_empty(), session.reasoning_effort.as_deref()) {
-        (false, Some(effort)) => format!("{name} · {effort} reasoning"),
-        (true, Some(effort)) => format!("{effort} reasoning"),
-        _ => name,
     }
 }
 

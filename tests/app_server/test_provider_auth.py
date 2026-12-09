@@ -7,7 +7,7 @@ the async wrapper's deadline and the API-base redaction get their own tests.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 import os
 from pathlib import Path
 import socket
@@ -19,7 +19,7 @@ from keyring.errors import KeyringError
 from pydantic import SecretStr
 import pytest
 
-from tests.conftest import build_test_vibe_config
+from tests.conftest import build_test_vibe_config, forget_env_value_origin
 from tests.stubs.fake_keyring import FakeKeyring
 import vibe.app_server._provider_auth as provider_auth_module
 from vibe.app_server._provider_auth import (
@@ -45,12 +45,17 @@ from vibe.core.config import (
     env_value_origin,
     record_env_value_origin,
 )
+from vibe.core.paths import GLOBAL_ENV_FILE
 from vibe.core.types import Backend
 from vibe.setup.auth._oidc_config import OidcConfig
 from vibe.setup.auth._oidc_credentials import OidcTokens
 import vibe.setup.auth.api_key_persistence as api_key_persistence
 from vibe.setup.auth.api_key_persistence import persist_api_key
-from vibe.utils.api_keys import ApiKeySource, resolve_api_key_with_origin
+from vibe.utils.api_keys import (
+    ApiKeySource,
+    hold_process_api_key,
+    resolve_api_key_with_origin,
+)
 
 _API_KEY_ENV_VAR = "ANTHROPIC_API_KEY"
 
@@ -142,7 +147,6 @@ def _view(
     config: VibeConfigSchema,
     *,
     environ: dict[str, str] | None = None,
-    origin_of: Callable[[str], EnvValueOrigin | None] | None = None,
     env_file: SourceProbe | None = None,
     keyring: SourceProbe | None = None,
 ) -> ProviderAuthView:
@@ -152,10 +156,18 @@ def _view(
         model,
         provider,
         environ=environ or {},
-        origin_of=origin_of,
         env_file_probe=env_file or SourceProbe(),
         keyring_probe=keyring or SourceProbe(),
     )
+
+
+def _loaded_from_env_file(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> dict[str, str]:
+    """The environment once the ``.env`` loader put ``value`` there at start."""
+    monkeypatch.setenv(_API_KEY_ENV_VAR, value)
+    record_env_value_origin(_API_KEY_ENV_VAR, value, EnvValueOrigin.VIBE_HOME_ENV_FILE)
+    return {_API_KEY_ENV_VAR: value}
 
 
 def _kinds(view: ProviderAuthView) -> list[tuple[ProviderCredentialSourceKind, str]]:
@@ -238,6 +250,13 @@ class TestSanitizeApiBase:
             == "https://api.example.com/v1/[redacted]/x"
         )
 
+    def test_redacts_a_secret_that_is_not_utf8_by_its_bytes(self) -> None:
+        # os.environ carries the byte 0xff as the surrogate escape U+DCFF.
+        assert (
+            sanitize_api_base("https://api.example.com/v1/k%FF/x", ["k\udcff"])
+            == "https://api.example.com/v1/[redacted]/x"
+        )
+
     def test_redacts_form_style_plus_for_a_space(self) -> None:
         assert (
             sanitize_api_base("https://api.example.com/v1/a+b/x", ["a b"])
@@ -291,11 +310,43 @@ class TestBuildProviderAuthView:
             (ProviderCredentialSourceKind.OS_KEYRING, "present"),
         ]
 
-    def test_injected_dotenv_value_reports_env_file_as_active(self) -> None:
+    def test_a_store_holding_the_in_use_key_is_marked_same_as_in_use(self) -> None:
         view = _view(
             _api_key_config(),
-            environ={_API_KEY_ENV_VAR: "file-key"},
-            origin_of=lambda _key: EnvValueOrigin.VIBE_HOME_ENV_FILE,
+            environ={_API_KEY_ENV_VAR: "env-key"},
+            env_file=SourceProbe(value="env-key"),
+            keyring=SourceProbe(value="keyring-key"),
+        )
+
+        assert view.model_dump(mode="json")["sources"] == [
+            {"kind": "process_env", "state": "in_use"},
+            {"kind": "vibe_home_env_file", "state": "available", "sameAsInUse": True},
+            {"kind": "os_keyring", "state": "available"},
+        ]
+
+    @pytest.mark.parametrize(
+        ("file_key", "expected_same"), [("key-\udcff", True), ("key-other", False)]
+    )
+    def test_a_shell_key_that_is_not_utf8_is_compared_by_its_bytes(
+        self, file_key: str, expected_same: bool
+    ) -> None:
+        # os.environ carries non-UTF-8 bytes as surrogate escapes.
+        view = _view(
+            _api_key_config(),
+            environ={_API_KEY_ENV_VAR: "key-\udcff"},
+            env_file=SourceProbe(value=file_key),
+            keyring=SourceProbe(value=None),
+        )
+
+        assert view.sources[1].kind is ProviderCredentialSourceKind.VIBE_HOME_ENV_FILE
+        assert view.sources[1].same_as_in_use is expected_same
+
+    def test_injected_dotenv_value_reports_env_file_as_active(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        view = _view(
+            _api_key_config(),
+            environ=_loaded_from_env_file(monkeypatch, "file-key"),
             env_file=SourceProbe(value="file-key"),
             keyring=SourceProbe(value="keyring-key"),
         )
@@ -305,7 +356,9 @@ class TestBuildProviderAuthView:
             (ProviderCredentialSourceKind.OS_KEYRING, "present"),
         ]
 
-    def test_active_env_file_source_never_carries_unavailable(self) -> None:
+    def test_active_env_file_source_never_carries_unavailable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """The credential was loaded at startup and serves regardless, so the
         in-use entry reports no `unavailable` flag even when its file cannot
         be re-read. A future edit that starts propagating the flag onto the
@@ -313,9 +366,10 @@ class TestBuildProviderAuthView:
         """
         view = _view(
             _api_key_config(),
-            environ={_API_KEY_ENV_VAR: "file-key"},
-            origin_of=lambda _key: EnvValueOrigin.VIBE_HOME_ENV_FILE,
-            env_file=SourceProbe(unavailable=True),
+            environ=_loaded_from_env_file(monkeypatch, "file-key"),
+            # The probe of a file that cannot be read again carries the value
+            # loaded from it at start (``probe_env_file``).
+            env_file=SourceProbe(value="file-key", unavailable=True),
         )
 
         assert _kinds(view) == [
@@ -338,9 +392,9 @@ class TestBuildProviderAuthView:
             (ProviderCredentialSourceKind.OS_KEYRING, "present"),
         ]
 
-    def test_keyring_active_with_post_startup_env_file_value(self) -> None:
-        """A ``.env`` entry added after startup was never injected, so it
-        holds no credential the session would send: it lists unmarked.
+    def test_a_post_startup_env_file_value_is_in_use_over_the_keyring(self) -> None:
+        """Resolution reads ``.env`` as it is now, so an entry setup added
+        after startup is the key the next model call sends.
         """
         view = _view(
             _api_key_config(),
@@ -349,9 +403,21 @@ class TestBuildProviderAuthView:
         )
 
         assert _kinds(view) == [
-            (ProviderCredentialSourceKind.OS_KEYRING, "in_use"),
-            (ProviderCredentialSourceKind.VIBE_HOME_ENV_FILE, "present"),
+            (ProviderCredentialSourceKind.VIBE_HOME_ENV_FILE, "in_use"),
+            (ProviderCredentialSourceKind.OS_KEYRING, "present"),
         ]
+
+    def test_a_value_loaded_from_env_file_and_since_removed_is_not_listed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        view = _view(
+            _api_key_config(),
+            environ=_loaded_from_env_file(monkeypatch, "removed-key"),
+            env_file=SourceProbe(value=None),
+            keyring=SourceProbe(value="keyring-key"),
+        )
+
+        assert _kinds(view) == [(ProviderCredentialSourceKind.OS_KEYRING, "in_use")]
 
     def test_unreadable_keyring_without_environment_key_lists_it_unavailable(
         self,
@@ -366,7 +432,7 @@ class TestBuildProviderAuthView:
             (ProviderCredentialSourceKind.OS_KEYRING, "unavailable")
         ]
 
-    def test_unreadable_keyring_keeps_a_post_startup_env_file_value_listed(
+    def test_unreadable_keyring_keeps_a_post_startup_env_file_value_in_use(
         self,
     ) -> None:
         view = _view(
@@ -376,7 +442,7 @@ class TestBuildProviderAuthView:
         )
 
         assert _kinds(view) == [
-            (ProviderCredentialSourceKind.VIBE_HOME_ENV_FILE, "present"),
+            (ProviderCredentialSourceKind.VIBE_HOME_ENV_FILE, "in_use"),
             (ProviderCredentialSourceKind.OS_KEYRING, "unavailable"),
         ]
 
@@ -476,7 +542,7 @@ class TestBuildProviderAuthView:
 class TestPrecedenceContract:
     """The view's in-use marker must agree with what resolution would send.
 
-    ``active_api_key`` states the precedence once and both sides consume it;
+    ``api_key_sources`` states the precedence once and both sides consume it;
     this matrix is the enforcement. A change to resolution that reordered or
     widened the precedence fails here instead of leaving ``/status`` marking
     the wrong source with every other test green.
@@ -531,30 +597,17 @@ class TestPrecedenceContract:
 
 
 class TestStoredCredentialProvenance:
-    """Vibe itself writes credentials into ``os.environ`` — onboarding mirrors
-    a stored key there so the running process can use it at once. The view
-    must attribute such values to their real source, not to the parent shell.
+    """Vibe loads ``$VIBE_HOME/.env`` into ``os.environ`` at start. The view
+    must attribute such values to the file, not to the parent shell.
     """
 
-    def test_stored_keyring_credential_is_not_reported_as_process_env(self) -> None:
-        # setup/storeCredential persisted to the keyring and mirrored the
-        # key into os.environ: the user exported nothing.
+    def test_a_value_loaded_from_the_env_file_reports_the_env_file(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         view = _view(
             _api_key_config(),
-            environ={_API_KEY_ENV_VAR: "new-key"},
-            keyring=SourceProbe(value="new-key"),
-            origin_of=lambda _key: EnvValueOrigin.OS_KEYRING,
-        )
-
-        assert _kinds(view) == [(ProviderCredentialSourceKind.OS_KEYRING, "in_use")]
-
-    def test_stored_env_file_fallback_credential_reports_the_env_file(self) -> None:
-        # The keyring was unavailable, so persistence fell back to $VIBE_HOME/.env.
-        view = _view(
-            _api_key_config(),
-            environ={_API_KEY_ENV_VAR: "new-key"},
+            environ=_loaded_from_env_file(monkeypatch, "new-key"),
             env_file=SourceProbe(value="new-key"),
-            origin_of=lambda _key: EnvValueOrigin.VIBE_HOME_ENV_FILE,
         )
 
         assert _kinds(view) == [
@@ -568,32 +621,74 @@ class TestStoredCredentialProvenance:
         that replaced it is the parent shell's credential.
         """
         record_env_value_origin(
-            _API_KEY_ENV_VAR, "stored-key", EnvValueOrigin.OS_KEYRING
+            _API_KEY_ENV_VAR, "stored-key", EnvValueOrigin.VIBE_HOME_ENV_FILE
         )
         monkeypatch.setenv(_API_KEY_ENV_VAR, "shell-key")
 
         assert env_value_origin(_API_KEY_ENV_VAR) is None
 
-        view = _view(
-            _api_key_config(),
-            environ={_API_KEY_ENV_VAR: "shell-key"},
-            origin_of=env_value_origin,
-        )
+        view = _view(_api_key_config(), environ={_API_KEY_ENV_VAR: "shell-key"})
 
         assert _kinds(view) == [(ProviderCredentialSourceKind.PROCESS_ENV, "in_use")]
 
 
 class TestStoredCredentialThenStatus:
-    """The P0 regression, end to end: onboarding stores a credential
-    (mirroring it into ``os.environ``), then ``/status`` must name the real
-    source — not the parent shell.
+    """The P0 regression, end to end: onboarding stores a credential (never
+    into ``os.environ``), then ``/status`` must name the store it went to.
     """
+
+    @pytest.mark.asyncio
+    async def test_a_keyring_save_whose_old_env_file_copy_stays_is_no_shell_key(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """*Prepare*: Nothing exported; ``.env`` holds an old key; the keyring
+            saves, but removing the old ``.env`` line fails.
+        *Do*: Store a new key, then read ``setup/status``'s source and
+            ``/status``.
+        *Assert*: ``setup/status`` names the keyring, as before setup held
+            keys, so the wizard never says a shell variable overrides it;
+            ``/status`` names the held key in use, as ``process_env``.
+        """
+        # Prepare
+        monkeypatch.delenv(_API_KEY_ENV_VAR, raising=False)
+        monkeypatch.setattr(keyring, "set_password", lambda s, u, p: None)
+        monkeypatch.setattr(
+            provider_auth_module, "probe_keyring", lambda _var: SourceProbe("new-key")
+        )
+        monkeypatch.setattr(
+            provider_auth_module,
+            "probe_env_file",
+            lambda _path, _var: SourceProbe(value="old-key"),
+        )
+
+        def read_only(env_key: str) -> bool:
+            raise OSError("read-only")
+
+        monkeypatch.setattr(
+            api_key_persistence, "_remove_api_key_from_env_file", read_only
+        )
+        config = _api_key_config()
+        provider = config.get_provider_for_model(config.get_active_model())
+
+        # Do
+        stored = persist_api_key(provider, "new-key")
+        setup_source = await active_credential_source(provider)
+        view = await read_provider_auth(config)
+
+        # Assert
+        assert stored == "completed"
+        assert setup_source is ProviderCredentialSourceKind.OS_KEYRING
+        assert _kinds(view)[0] == (ProviderCredentialSourceKind.PROCESS_ENV, "in_use")
+        assert view.sources[0].held_by_setup
+        resolved = resolve_api_key_with_origin(_API_KEY_ENV_VAR, allow_oidc=False)
+        assert resolved is not None
+        assert resolved[0] == "new-key"
 
     @pytest.mark.asyncio
     async def test_keyring_store_then_status_reports_the_keyring(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv(_API_KEY_ENV_VAR, "old-key")
+        monkeypatch.delenv(_API_KEY_ENV_VAR, raising=False)
         monkeypatch.setattr(keyring, "set_password", lambda s, u, p: None)
         monkeypatch.setattr(keyring, "delete_password", lambda s, u: None)
         monkeypatch.setattr(
@@ -620,7 +715,7 @@ class TestStoredCredentialThenStatus:
     ) -> None:
         env_file = tmp_path / ".env"
         env_file.write_text("", encoding="utf-8")
-        monkeypatch.setenv(_API_KEY_ENV_VAR, "old-key")
+        monkeypatch.delenv(_API_KEY_ENV_VAR, raising=False)
         monkeypatch.setattr(
             api_key_persistence, "GLOBAL_ENV_FILE", type("G", (), {"path": env_file})()
         )
@@ -649,12 +744,44 @@ class TestStoredCredentialThenStatus:
 
 
 class TestReadProviderAuth:
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are POSIX")
+    @pytest.mark.asyncio
+    async def test_a_fifo_env_file_reports_the_key_a_model_call_sends(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A FIFO ``.env`` is never read again after start, by resolution or by
+        ``/status``: both answer with the value loaded from it at start, and
+        neither blocks on the pipe (nothing writes to it here).
+        """
+        env_file = GLOBAL_ENV_FILE.path
+        env_file.parent.mkdir(parents=True, exist_ok=True)
+        env_file.unlink(missing_ok=True)
+        os.mkfifo(env_file)
+        monkeypatch.setenv(_API_KEY_ENV_VAR, "start-key")
+        record_env_value_origin(
+            _API_KEY_ENV_VAR, "start-key", EnvValueOrigin.VIBE_HOME_ENV_FILE
+        )
+        monkeypatch.setattr(keyring, "get_password", lambda service, username: None)
+        monkeypatch.setattr(
+            provider_auth_module, "probe_keyring", lambda _var: SourceProbe(value=None)
+        )
+        try:
+            resolved = resolve_api_key_with_origin(_API_KEY_ENV_VAR)
+            view = await read_provider_auth(_api_key_config())
+        finally:
+            env_file.unlink()
+
+        assert resolved is not None
+        assert (resolved[0], resolved[1].source) == ("start-key", ApiKeySource.ENV_FILE)
+        assert _kinds(view) == [
+            (ProviderCredentialSourceKind.VIBE_HOME_ENV_FILE, "in_use")
+        ]
+
     @pytest.mark.asyncio
     async def test_reads_process_environment_and_reports_sources(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv(_API_KEY_ENV_VAR, "env-key")
-        monkeypatch.setattr(provider_auth_module, "env_value_origin", lambda _key: None)
         monkeypatch.setattr(
             provider_auth_module, "probe_keyring", lambda _var: SourceProbe(value=None)
         )
@@ -667,6 +794,99 @@ class TestReadProviderAuth:
         view = await read_provider_auth(_api_key_config())
 
         assert _kinds(view) == [(ProviderCredentialSourceKind.PROCESS_ENV, "in_use")]
+
+    @pytest.mark.asyncio
+    async def test_a_key_held_in_the_process_is_in_use_over_one_loaded_from_env_file(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Resolution sends the held key first, so ``/status`` must not credit
+        ``.env`` for it even though the environment holds a value loaded from
+        the file at start.
+        """
+        monkeypatch.setenv(_API_KEY_ENV_VAR, "loaded-key")
+        record_env_value_origin(
+            _API_KEY_ENV_VAR, "loaded-key", EnvValueOrigin.VIBE_HOME_ENV_FILE
+        )
+        monkeypatch.setattr(
+            provider_auth_module, "probe_keyring", lambda _var: SourceProbe(value=None)
+        )
+        monkeypatch.setattr(
+            provider_auth_module,
+            "probe_env_file",
+            lambda _path, _var: SourceProbe(value="loaded-key"),
+        )
+        hold_process_api_key(_API_KEY_ENV_VAR, "held-key")
+        try:
+            view = await read_provider_auth(_api_key_config())
+        finally:
+            forget_env_value_origin(_API_KEY_ENV_VAR)
+
+        assert _kinds(view) == [
+            (ProviderCredentialSourceKind.PROCESS_ENV, "in_use"),
+            (ProviderCredentialSourceKind.VIBE_HOME_ENV_FILE, "present"),
+        ]
+        assert view.model_dump(mode="json")["sources"][0] == {
+            "kind": "process_env",
+            "state": "in_use",
+            "heldBySetup": True,
+        }
+        assert resolve_api_key_with_origin(_API_KEY_ENV_VAR) is not None
+
+    @pytest.mark.asyncio
+    async def test_a_parent_exported_key_stays_in_use_over_a_held_key(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(_API_KEY_ENV_VAR, "shell-key")
+        monkeypatch.setattr(
+            provider_auth_module, "probe_keyring", lambda _var: SourceProbe(value=None)
+        )
+        monkeypatch.setattr(
+            provider_auth_module,
+            "probe_env_file",
+            lambda _path, _var: SourceProbe(value=None),
+        )
+        hold_process_api_key(_API_KEY_ENV_VAR, "held-key")
+
+        view = await read_provider_auth(_api_key_config())
+
+        # The held key follows the export: unsetting the export sends it.
+        assert view.model_dump(mode="json")["sources"] == [
+            {"kind": "process_env", "state": "in_use"},
+            {"kind": "process_env", "state": "available", "heldBySetup": True},
+        ]
+        resolved = resolve_api_key_with_origin(_API_KEY_ENV_VAR, allow_oidc=False)
+        assert resolved is not None
+        assert resolved[0] == "shell-key"
+
+    @pytest.mark.asyncio
+    async def test_a_held_copy_of_the_exported_key_is_marked_same_as_in_use(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(_API_KEY_ENV_VAR, "shell-key")
+        monkeypatch.setattr(
+            provider_auth_module,
+            "probe_keyring",
+            lambda _var: SourceProbe(value="keyring-key"),
+        )
+        monkeypatch.setattr(
+            provider_auth_module,
+            "probe_env_file",
+            lambda _path, _var: SourceProbe(value=None),
+        )
+        hold_process_api_key(_API_KEY_ENV_VAR, "shell-key")
+
+        view = await read_provider_auth(_api_key_config())
+
+        assert view.model_dump(mode="json")["sources"] == [
+            {"kind": "process_env", "state": "in_use"},
+            {
+                "kind": "process_env",
+                "state": "available",
+                "heldBySetup": True,
+                "sameAsInUse": True,
+            },
+            {"kind": "os_keyring", "state": "available"},
+        ]
 
     @pytest.mark.asyncio
     async def test_adc_provider_skips_source_inspection(
@@ -710,7 +930,6 @@ class TestReadProviderAuth:
         which resolves to an absolute path rather than a cwd-dependent label.
         """
         monkeypatch.setenv("VIBE_HOME", str(tmp_path / "vibe-home"))
-        monkeypatch.setattr(provider_auth_module, "env_value_origin", lambda _key: None)
         monkeypatch.setattr(
             provider_auth_module, "probe_keyring", lambda _var: SourceProbe(value=None)
         )
@@ -761,7 +980,6 @@ class TestReadProviderAuth:
             lambda service, username: deletes.append((service, username)),
         )
         monkeypatch.delenv(_API_KEY_ENV_VAR, raising=False)
-        monkeypatch.setattr(provider_auth_module, "env_value_origin", lambda _key: None)
         monkeypatch.setattr(
             provider_auth_module,
             "probe_env_file",
@@ -787,7 +1005,6 @@ class TestReadProviderAuth:
 
         monkeypatch.setattr(socket, "socket", _no_sockets)
         monkeypatch.setenv(_API_KEY_ENV_VAR, "env-key")
-        monkeypatch.setattr(provider_auth_module, "env_value_origin", lambda _key: None)
         monkeypatch.setattr(keyring, "get_password", lambda service, username: None)
         monkeypatch.setattr(
             provider_auth_module,
@@ -924,7 +1141,6 @@ class TestCliOidcSource:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv(_API_KEY_ENV_VAR, "env-key")
-        monkeypatch.setattr(provider_auth_module, "env_value_origin", lambda _key: None)
         monkeypatch.setattr(
             provider_auth_module,
             "probe_keyring",
@@ -951,7 +1167,6 @@ class TestCliOidcSource:
         rather than global state.
         """
         monkeypatch.setenv("MISTRAL_API_KEY", "env-key")
-        monkeypatch.setattr(provider_auth_module, "env_value_origin", lambda _key: None)
         monkeypatch.setattr(
             provider_auth_module, "probe_keyring", lambda _var: SourceProbe(value=None)
         )
@@ -1003,7 +1218,6 @@ class TestCliOidcSource:
         persisted OIDC, ``/status`` transparently reports ``PROCESS_ENV``.
         """
         monkeypatch.setenv("MISTRAL_API_KEY", "editor-api-key")
-        monkeypatch.setattr(provider_auth_module, "env_value_origin", lambda _key: None)
         monkeypatch.setattr(
             provider_auth_module, "probe_keyring", lambda _var: SourceProbe(value=None)
         )

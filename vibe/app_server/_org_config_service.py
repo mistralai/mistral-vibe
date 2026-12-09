@@ -3,8 +3,10 @@
 A session is built from the copy the service holds and never waits for the
 network, except with nothing held yet (first run, a new API key), and then for
 at most ``MANAGED_CONFIG_FETCH_BUDGET``. The copy is refreshed in the
-background once older than ``ORG_CONFIG_REFRESH_AFTER_S``; each open session
-follows it (``followed``) and loads a change at its next turn boundary.
+background once older than ``ORG_CONFIG_REFRESH_AFTER_S``, or
+``ORG_CONFIG_OPEN_REFRESH_AFTER_S`` when a session opens or a client reads a
+session's config. Each open session follows it (``followed``) and loads a
+change as soon as no turn runs.
 """
 
 from __future__ import annotations
@@ -46,6 +48,10 @@ from vibe.core.utils.remote_cache import (
 )
 
 ORG_CONFIG_REFRESH_AFTER_S: Final = 10 * 60
+# A session opening or a model picker read follows a user's action, the moment
+# an admin's change is most likely to be looked for. Not shorter: sessions can
+# open in bursts (a session starting others, scheduled loops).
+ORG_CONFIG_OPEN_REFRESH_AFTER_S: Final = 60
 
 ORG_CONFIG_POLICY: Final = RefreshPolicy(
     refresh_after_s=ORG_CONFIG_REFRESH_AFTER_S,
@@ -155,7 +161,8 @@ class OrgConfigService(RemoteValueService[OrgConfigKey, ManagedConfigResult, str
     async def ensure(self, key: OrgConfigKey | None) -> AdminConfigApplyResult | None:
         """Make sure a copy is held before a session is built from it.
 
-        Never waits when one is held. With none, waits for the first answer
+        Never waits when one is held, and refreshes it in the background once
+        older than ``ORG_CONFIG_OPEN_REFRESH_AFTER_S``. With none, waits for the first answer
         within ``first_wait_s``, unless a fetch failed recently and is not
         retried yet. Returns why there is still none.
         """
@@ -169,7 +176,19 @@ class OrgConfigService(RemoteValueService[OrgConfigKey, ManagedConfigResult, str
             return AdminConfigApplyResult(
                 AdminConfigOutcome.FETCH_FAILED, error="timed out"
             )
+        self._cache.check(key, refresh_after_s=ORG_CONFIG_OPEN_REFRESH_AFTER_S)
         return None
+
+    async def check_on_open(self, key: OrgConfigKey | None) -> None:
+        """Start a background fetch when no copy is held or the held one is
+        older than ``ORG_CONFIG_OPEN_REFRESH_AFTER_S``, unless a failed fetch
+        is still waiting for its retry; never waits. For a client reading the
+        config (a model picker).
+        """
+        if key is None:
+            return
+        await self.load(key)
+        self._cache.check(key, refresh_after_s=ORG_CONFIG_OPEN_REFRESH_AFTER_S)
 
     def failed_recently(self, key: OrgConfigKey) -> bool:
         return self._cache.failure(key) is not None
@@ -220,6 +239,7 @@ def _fetch_failure(exc: RemoteFetchFailedError) -> AdminConfigApplyResult:
 
 
 __all__ = [
+    "ORG_CONFIG_OPEN_REFRESH_AFTER_S",
     "ORG_CONFIG_POLICY",
     "ORG_CONFIG_REFRESH_AFTER_S",
     "DiskOrgConfigStore",

@@ -162,8 +162,9 @@ Runs are only comparable when the machine behaves the same:
 
 ## CI
 
-`tests/scripts/perf/` checks the reports offline, and its smoke test runs `perf smoke` (about two
-minutes) when `VIBE_PERF_SMOKE=1` is set. No CI job sets it yet.
+`tests/scripts/perf/` checks the reports offline. With `VIBE_PERF_SMOKE=1` it also runs `perf smoke`
+and the shared-resources guard (below) on real app servers, about four minutes. The
+`vibe-perf-bench-smoke` lane (`vibe_ci.py`) sets it on every PR that touches `vibe/**` or the Harness.
 
 ## Shared-resources benchmark (`scripts.perf shared`)
 
@@ -181,8 +182,381 @@ Scenarios (`--scenarios`):
 - `empty`: `0 -> 1 -> 10 -> 20` sessions (1 turn each) + close-all post-close retention.
 - `history`: `0 -> 1 -> 10 -> 20` resumed sessions with `--turns` turns (default `200`) + close-all retention.
 - `stdio_mcp`: `0 -> 1 -> 10` sessions calling `--mcp-servers` (default `3`) local fake stdio MCP servers via `run_typescript` + post-close orphan check (skipped on `target` until stdio MCPs are wired there).
+- `first_send` (local runtime only): `history`, with a turn sent to each session as it is resumed, so each store publishes after its load. Its `steady_bytes_per_session` (the `bytes` objects a held session keeps, 1 MiB at most) catches an encoded copy of the history kept beside the decoded one. Its `post_close_chunk_body_bytes` (the process-wide chunk-body pool, which the probe reads itself because the app server's `gc.freeze()` hides it from the object walk, 0 once every session closed) catches a store that does not give its bodies back.
+- `subagents`: `0 -> 1 -> 5` sessions (`--subagent-counts`), each spawning `--subagents` (default `3`) subagents in one turn through `tools.agents.spawn`, on both runtimes. It shows what a subagent costs on top of its session: one more history projection, no more feeds or contexts.
+
+Two more scenarios are opt-in (`--scenarios subagent_memory,subagent_busy`): they take minutes and have their own knobs. Both run on
+either runtime, but on `target` the loaded-children columns are not measured and the unload delay does not apply (the target runtime
+releases idle Sessions on its own after 60 s: use `--subagent-idle-s 80`). Only `subagent_memory` has budget rows, local only: CPU, lag and GIL
+wait have no guard, and `shared run --check` leaves both scenarios out of the multiplicity guard (their reports have no per-session snapshots).
+
+- `subagent_memory`: for each history (`--subagent-histories small,large,tools`; large is `--subagent-large-rounds` answers of
+  `--subagent-large-reply-bytes` each, tools is large with a `run_typescript` call in every child turn, which starts the child's script runtime) and child count (`--subagent-memory-counts`, default `1,5,32`), a fresh app server
+  runs one root that spawns the children and keeps them talking, waits `--subagent-idle-s`, then reads one child and sends
+  every child a follow-up. It reports footprint, gc objects, open fds and loaded child Sessions with every child loaded, after the
+  idle phase and after the follow-up (`--subagent-relief` reports the footprint after the allocator gives memory back,
+  `--traced` adds the traced heap per child), the follow-up's latency to the first and the last child request, and
+  checks: each child still saw all its earlier answers, the client saw every child's turn complete, the app server's
+  warnings. At 32 children it also spawns past the limit: a 33rd subagent closes the one that has waited longest, and the spawn is expected to succeed (`over_limit_spawn_ok`). `--subagent-idle-unload-s` sets how long a settled subagent
+  stays loaded in builds that unload idle subagents (through the probe: the app server has no setting for it); keep it longer
+  than the children take to settle, or early children unload before the loaded snapshot.
+- `subagent_busy`: `--subagent-busy-counts` (default `1,5,16`) subagents each streaming an answer for 0.8–1.0 × `--subagent-busy-s`
+  seconds, measured while all of them stream. It reports the server's CPU per active subagent, event-loop lag and GIL wait (the perf probe), and footprint.
+  It raises `max_concurrent_subagents` to the child count, so all children run at once.
 
 Primary runs keep `tracemalloc` off so OS physical footprint and CPU are undistorted; pass `--traced` to start `tracemalloc(1)` after `0_sessions` and list the top 20 incremental retainer lines.
+
+### Multiplicity guard and shared budgets
+
+`shared run --check` (and the `tests/scripts/perf/test_multiplicity_guard.py` lane) fails when a
+shared resource regresses. Both read the report of the scenarios above.
+
+| guard | protects | fails with |
+| --- | --- | --- |
+| [`multiplicity.py`](multiplicity.py) live class counts at every session count | one `SessionConfigCache`, `MCPAuthenticationService`, `MCPStdioPoolService`, shared HTTP transport pool, `WorkspaceAssetsCache`, `PluginPackageStore` and `SharedReadStores` (the read-only session reads) per root per process; one `TargetRuntimeHost` on `target` and none on `local`; `ApiHistoryProjection` per agent and `UnifiedSessionContext`/`SessionApiFeed` per session; none of the per-session classes left after close | `[local/empty/3_sessions]: SessionConfigCache has 5 live instance(s), expected 1 (every channel or session builds its own config cache)` |
+| stdio MCP process count (`stdio_mcp`) | sessions with the same MCP config share one process per distinct server config | `fake_mcp_1 runs 3 stdio process(es), expected 1` |
+| [`shared_budgets.toml`](shared_budgets.toml) | HTTP clients created, children and file descriptors left after close, file descriptors and gc objects per extra session, and the bytes the read-store cache keeps once every viewed session of `history` was opened and closed again (`post_close_read_store_bytes`, local runtime only), per runtime and scenario | `[target/subagents] total_http_clients: 30, budget 24` |
+
+The lane's test runs the app server of the venv it runs in; outside CI set
+`VIBE_PERF_SERVER_PYTHONPATH` (for example the checkout and a Harness copy with its native build)
+to run another tree's.
+
+The class counts come from `gc.get_objects()` after `gc.collect()` inside the app server
+(`shared_probe.TRACKED_CLASSES`). To guard a new shared resource, track its class there and add it to
+`SINGLETONS` (or `LAZY_SINGLETONS`, `LOCAL_ONLY`, `TARGET_ONLY`) in `multiplicity.py`. The target
+runtime's HTTP pools share their class names with the local runtime's, so they are counted as
+`target:HttpTransportPool` and `target:CoreHttpTransportPool` (`TARGET_LAZY_SINGLETONS`): one of
+each on `target`, none on `local`.
+
+### Ratcheting budgets
+
+`shared_budgets.toml` pins the session and subagent counts it was measured with, and `--check` refuses
+a report run with other counts. Reproduce the lane with
+`shared run .@local --scenarios empty,history,first_send,stdio_mcp,subagents --counts 1,3 --turns 20
+--mcp-counts 1,3 --mcp-servers 2 --subagent-counts 1,3 --subagents 2 --check` (same with `.@target`,
+which skips `stdio_mcp`).
+
+Limits only go down on purpose: when a PR removes work, lower the limit in the same PR so the next
+regression cannot hide in the slack.
+
+1. Download `perf-budget/local.json` (budgets lane) and `perf-budget/shared-local.json`,
+   `shared-target.json` (bench smoke lane) from at least 3 runs of at least 2 builds of the
+   Linux CI lanes. macOS counts differ: do not calibrate on a laptop.
+2. `uv run python -m scripts.perf.budget check <local.json>... --update` and
+   `uv run python -m scripts.perf.shared_budget update <shared-*.json>...`, from `vibe/`.
+3. Keep every limit that went down; keep the old value where `--update` would raise one unless the PR
+   added that work on purpose. Review the diff: each line is a count a future PR may not exceed.
+
+The target runtime's budgets (`budgets.toml`) are not gated in CI, so only its guard and
+`shared_budgets.toml` run there. Its HTTP client count follows the released
+`mistralai-vibe-harness`, which predates `runtime.http_pool`: lower `[runtimes.target.*]
+total_http_clients` when the pin moves to a release that takes the shared pool.
+
+Thread counts are reported by `shared run` but not budgeted: pools start threads lazily, so the count
+moves by a few from run to run.
+
+### Target-runtime memory guard (`target_memory`)
+
+What it protects: the memory the app server holds for one session on the target runtime, at each
+phase of the session's life, for a small and a big session. A change that makes attach, the first
+turn or a closed session cost more memory fails CI with the phase, the number and the limit. The
+plan behind it is a marginal footprint of at most 20 MiB per session at any time; the limits start
+at today's numbers and every memory PR lowers its own rows (below). Beside memory it guards CPU
+and the work behind the memory (see "CPU and work rows").
+
+It is opt-in (`--scenarios target_memory`, target runtime only) and runs in its own CI lane,
+`vibe-perf-target-memory`, on a target Harness built from the PR's tree (the Unified Harness wheel
+replaces the locked release, so a change to that runtime's Python or Core is measured, not only
+one to the app server). The lane runs when `vibe/**`, `agents/harness/runtimes/python/**` or the
+Core change (the Harness Core's and Python runtime's own tests do not count: they are not compiled
+into the wheel). It adds about 10 minutes to a build, in parallel with the
+other Vibe lanes (the job took 9 min 41 s: the scenario takes 468 s on CI, of which the work pass is 150 s; the install and checkout come on top).
+
+What it does, per shape. A shape is a session of 12 or of 96 turns; each turn writes a 250 KB file
+through a tool call (`store_gen`, role `bulk`), and a real app server generates it once. At rest
+they weigh 9.8 and 38.2 MB, 3.9x apart, and the same turns weigh the same from one CI build to the
+next (within 0.2 %). The shape is a number of turns, not of bytes: growing a session to a size on
+disk gave 8.9 and 13.6 MB for 11 and 10 turns, and the memory of a phase with it. The run fails
+when a generated session is under 70 % of those sizes, so a tool that stops persisting history
+cannot make the guard pass by measuring half-empty sessions.
+
+1. a fresh multiplexed app server, driven over stdio like Desktop, with a fake model;
+2. a warm-up session (start, a turn, close, resume, close), so imports and first-session costs are
+   in the baseline;
+3. the phases `attach` (`session/resume`), `turn` (one turn with big tool outputs, role `bigout`),
+   `idle` (5 s), `close`, `reopen` and `reopen_close`.
+
+It repeats this on 3 fresh app servers per shape (`--tm-repeats`, 3 by default, as CI) and reports
+the median; a report of fewer repeats is refused by `check` and cannot seed limits. Per phase and
+shape:
+
+- `peak`: the process's peak memory during the phase and the second after it, over its level just
+  before the phase. It is read from the kernel's high-water mark, reset before the phase (and
+  checked to have dropped), so a transient that the allocator hands back right after still
+  counts. macOS uses `proc_reset_footprint_interval` (physical footprint); Linux writes `5` to
+  `/proc/<pid>/clear_refs` and reads `VmHWM` (peak resident set).
+- `held`: the steady level after the phase over the level before the session was touched.
+
+`memory_probe.calibrate` runs at the start of every run: a child allocates, touches and frees
+24 MiB between two samples and the meter must read 24 +/- 3 MiB (23.0 to 23.1 on CI), or the run
+fails instead of passing with low numbers.
+
+The summary names are `t<turns>_<phase>_<peak|held>_mib` (`t96_attach_peak_mib`). Every phase and
+both kinds are budgeted (`[runtimes.target.target_memory]`), so a regression that only costs
+memory while idle or on close fails too. The run also reports `flat_<phase>_<peak|held>_ratio`,
+the 96-turn session's value over the 12-turn one's (the 12-turn value counts as at least 20 MiB,
+the per-session target); the peak of `idle`, `close` and `reopen_close` is about 0 whatever the
+size and has no ratio. See "The size-flatness line".
+
+Reproduce one run (macOS or Linux), from `vibe/`:
+
+```bash
+uv run python -m scripts.perf shared run .@target --scenarios target_memory --check
+# the guard's own test, as CI runs it
+VIBE_PERF_SMOKE=1 VIBE_PERF_SHARED_REPORT_DIR=/tmp/guard uv run pytest tests/scripts/perf/test_target_memory_guard.py -n 0 --timeout 1200
+```
+
+To measure another tree's server (a harness checkout, a PR), set `--pythonpath
+'<tree>/vibe:<tree>/agents/harness/runtimes/python/src'` (the second entry needs a
+`core/_native.abi3.so` built from the same Core copied in). The limits are Linux CI numbers: a
+Mac measures the physical footprint, CI the resident set, so a Mac run shows the direction of a
+change (compare two trees on the same machine), not whether CI passes. Calibrate and ratchet on
+the lane's artifacts only.
+
+#### What the limits resolve
+
+Four of the rows as first set, before #95722 and #95724 (the limits column is what they were then; the next section has today's), from Linux CI: build 439333 ran 9 repeats, build 439374 is a lane run (3
+repeats). "Worst median" is the worst median of 3 over every choice of 3 of the 9 repeats; the
+limit is that plus 10 % and 8 MiB.
+
+| row (MiB) | 9 repeats: median [min-max] | worst median of 3 | lane run | limit then |
+|---|---:|---:|---:|---:|
+| `t12_attach_peak` | 250.6 [242-258] | 254 | 183 | 290 |
+| `t96_attach_peak` | 455 [394-485] | 478 | 436 | 534 |
+| `t96_turn_peak` | 348 [312-392] | 369 | 345 | 473 |
+| `t96_close_held` | 474 [382-507] | 503 | 435 | 562 |
+
+Within one build the repeats agree to about +/-15 % (+/-20 % on held memory, which keeps what
+the allocator keeps). From one build to the next the 12-turn attach moved from 250 to 183 MiB
+(27 %) on the same code: the limits sit above the highest build seen, so a lower build passes
+and a higher one than has been seen could fail once (the lane retries once, and a limit raised
+after seeing one is a ratchet-up that says so). A change is therefore caught when it adds more
+than the headroom over the worst build seen: about 13 % of a row, and up to 57 % for the 12-turn
+attach on a build that sits at 183. The memory PRs this guards move the numbers by factors of 2
+to 4 (on CI, #95722 takes the 12-turn attach from 183 to 115 MiB, #95722 + #95724 to 100). Two
+builds of the same commit are the minimum to set a limit from: a limit set from one is a guess.
+
+Five memory rows were raised once the lane had run on more builds: on the 96-turn session the
+turn's peak is 380-424 MiB across the repeats of three builds (medians of 3 of 392, 402, 410, 415
+and 420, the build that failed twice against a limit of 414), where the first 9-repeat report had
+348. Recomputed from the two 9-repeat reports of the later code (builds 439634 and 440649, worst
+median of 3 plus 10 % and 8 MiB): `t96_turn_peak` 414 -> 473, `t96_reopen_peak` 306 -> 323,
+`t12_reopen_peak` 195 -> 224, `t12_attach_peak` and `t12_attach_held` 288 -> 290. The others stay
+as they were.
+
+**Lowered after #95722 and #95724.** Both are in `main`, and the rows came down in a PR that
+only edits `shared_budgets.toml`:
+
+```bash
+cd vibe && uv run python -m scripts.perf.shared_budget lower lane-1.json lane-2.json lane-3.json ...
+```
+
+The reports are the lane's `perf-budget/shared-*.json` artifacts: three attempts of one head
+(build 443228) and five earlier attempts on `main` after #95722 (builds 441556 and later), 24
+repeats from builds that differ by 25 % on one row. `lower` pools the repeats of all the reports,
+takes the worst median of 3 of them and adds the headroom, and keeps every limit the reports do
+not bring down. Medians of the three reports of the head, then all 24 repeats; the first is what
+a lane run shows, the second what a limit has to hold for (MiB, CPU in seconds):
+
+| row | head 443228: median [min-max] | all 24: median [min-max] | worst median of 3 | before | after |
+|---|---:|---:|---:|---:|---:|
+| `t12_attach_peak` | 110.7 [86.9-147.7] | 112.6 [86.9-147.7] | 143.4 | 290 | 166 |
+| `t12_turn_peak` | 46.1 [38.9-57.1] | 52.8 [38.9-64.5] | 61.5 | 204 | 76 |
+| `t12_turn_held` | 156.6 [117.4-190.9] | 154.9 [117.4-205.0] | 190.9 | 463 | 218 |
+| `t12_reopen_held` | 258.5 [226.0-288.6] | 257.3 [215.9-288.6] | 286.9 | 640 | 324 |
+| `t96_attach_peak` | 408.2 [338.0-442.8] | 416.3 [338.0-495.1] | 492.5 | 534 | 534 |
+| `t96_turn_peak` | 263.1 [252.0-289.3] | 278.8 [246.4-309.1] | 302.1 | 473 | 341 |
+| `t96_turn_held` | 430.0 [364.3-494.9] | 470.6 [364.3-540.3] | 531.5 | 562 | 562 |
+| `t96_reopen_peak` | 90.1 [11.3-171.6] | 122.7 [11.3-249.1] | 221.8 | 323 | 252 |
+| `t12_turn_cpu_s` | 0.99 [0.91-1.22] | 1.10 [0.91-1.43] | 1.38 | 3.1 | 2.3 |
+| `t96_turn_cpu_s` | 3.60 [3.41-4.85] | 4.12 [3.41-4.93] | 4.86 | 13.3 | 7.5 |
+
+The 96-turn attach and held rows barely moved: #95722 saves the 12-turn session's copies and the
+96-turn turn's, not the 96-turn attach (412 MiB with and without it), which stays the target of
+the next memory PR. The 96-turn reopen peak is bimodal (11 MiB when the saved session is already
+cached, 250 when it is not), so its limit holds for the high mode. Limits 10 to 12 % above a seen value (`t12_attach_peak` 166 against 147.7, `t96_turn_peak` 341
+against 309) are what the 10 % and 8 MiB headroom leave over the worst of eight lane attempts;
+builds differ by 25 % on one row, so a lane that fails just above one is worth a look first and
+one retry of the lane job, and a raise only if it keeps failing with a cause.
+
+#### CPU and work rows
+
+The same run also guards what the memory is made of. Memory moves with the allocator; the work
+that fills it does not, so the work rows are the ones that catch a regression exactly.
+
+**Work rows** (`t<turns>_<phase>_<metric>`, tight). A second app server per shape
+(`--tm-work-repeats`, 2 on CI) goes through the same phases with `counters.py` and `work_probe.py`
+installed; the probes slow it down, so this pass never feeds a memory or CPU row. Per phase it
+counts:
+
+| metric | what it counts | limit |
+|---|---|---|
+| `store_read_mib` | bytes opened for reading of `target/session.json` and `target/session.record.json` (the saved session) | highest seen + 1 % |
+| `store_written_mib` | bytes of those two files replaced (`os.replace`, counted by the size of the new file) | highest seen + 1 % |
+| `store_writes` | times either file was replaced | highest seen + 2 % |
+| `fsyncs` | `fsync` calls on files under the Vibe home or the project | highest seen + 2 % |
+| `json_dump_kib` | KiB of text `json.dumps` produced in Python (to the nearest KiB) | highest seen + 5 % + 2 KiB |
+| `core_restores` | `HarnessSession.restore` calls (the Core rebuilt from a saved record) | exact |
+| `worker_restores` | `LocalSessionExecution.restore` calls (a Session re-bound to its Runtime) | exact |
+
+The generated sessions are not byte-identical from one build to the next (0.1 to 0.3 % in
+size), which the 1 % covers; the counts are identical between runs of a build, except `fsyncs` of
+the 96-turn turn (86 and 87 in two builds), which the 2 % covers; the restore counts have no headroom. The saved-session MiB are rounded up to a tenth,
+so a zero row (the `idle`, `close` and `reopen_close` phases must not touch the saved session,
+`turn` must not restore the Core) fails on any byte. The report also shows `store_reads`,
+`spawns`, `json_dumps` and `json_loads`, not budgeted: the number of `json.dumps` calls in a turn
+varies with the model stream (4,072 to 4,484 in three runs of one build), its volume does not.
+
+What it does not see: writes by the native Rust Core itself (the counters watch Python's file
+operations), writes that are not a replace (an in-place write or an append to the saved session
+shows only as `store_writes` 0 and `store_written_mib` 0), and `fdatasync`. The phase windows end
+when two snapshots 0.2 s apart agree on the counts the rows are made of (the `idle` window is cut
+by one snapshot), so work that runs on after the request returned is counted in its phase; counts
+that still move after 6 snapshots fail the run. A probe that is blind fails the run instead of
+counting zero: a patched name that is gone (`work_probe_missing:<name>`), or an attach of a saved
+session that counted no read or no restore (a write or fsync is not required: removing them from
+an attach is the goal of the memory PRs).
+
+**CPU rows** (`t<turns>_<phase>_cpu_s`, loose). The process's CPU seconds, user + system, all
+threads, over the phase and the second after it (macOS `proc_pid_rusage` ticks converted with
+`mach_timebase_info`; Linux `/proc/<pid>/stat` over `SC_CLK_TCK`); the app server's child
+processes (a tool's shell) are not counted. It is the median of the 3 memory repeats.
+`cpu_probe.calibrate` checks the meter at the start of every run: a child that burns 0.4 s must
+read 0.4 s +/- 15 %, or the run fails instead of passing with a wrong unit. A limit is the worst
+median of 3 plus 50 % and 0.2 s. They are loose on purpose: CPU time moves with the runner's load
+and its CPU model, so they catch a phase that costs 2x or 3x what it did, not a 10 % one, and
+throughput or latency is never gated.
+
+Measured on Linux CI (build 440649: 9 repeats and 3 work runs; build 440634: a lane run, 3 repeats
+and 2 work runs; the limits then came from the 9-repeat report; the table's last column is what
+they were before #95722 and #95724, the section above has today's), CPU seconds, 12-turn /
+96-turn session:
+
+| phase | 9 repeats: median [min-max] | worst median of 3 | lane run | limit then |
+|---|---:|---:|---:|---:|
+| attach | 0.39 [0.34-0.42] / 0.99 [0.94-1.06] | 0.41 / 1.05 | 0.38 / 0.95 | 0.9 / 1.8 |
+| turn | 1.71 [1.62-2.04] / 8.36 [7.45-8.79] | 1.93 / 8.68 | 1.65 / 8.10 | 3.1 / 13.3 |
+| idle | 0.00 [0.00-0.01] | 0.01 | 0.01 / 0.00 | 0.3 |
+| close, reopen_close | 0.01 [0.00-0.02] | 0.01 / 0.02 | 0.01 / 0.02 | 0.3 |
+| reopen | 0.38 [0.32-0.41] / 0.64 [0.57-0.74] | 0.41 / 0.68 | 0.35 / 0.61 | 0.9 / 1.3 |
+
+Within a build the repeats agree to about +/-10 % (+/-15 % on the 96-turn turn); from one build to
+the next the 96-turn turn moved from 7.5 to 9.5 s over four builds (a 27 % spread), so a limit
+set from one build would have been a guess. With the limits of the time, a phase had to cost about 2x on the small attach,
+1.6x on the 12-turn turn and 1.5x on the 96-turn turn before CPU failed (today's lower limits are
+about 2x the lane's medians: 2.3 s against 1.0 s and 7.5 s against 3.6 s on the turns); an idle phase fails above
+0.3 s of CPU in 5 s (6 % of a core). The work rows catch the smaller changes: a deliberate
+regression (every session file replaced twice, scratch build 440678) failed 18 work rows, on the
+attempt and on the retry, and no CPU row.
+
+Work rows across the same two builds: within a build every budgeted row is identical in all 3 (or
+2) work runs, except `fsyncs` of the 96-turn turn (87, 86, 86) and `json_dump_kib` of a turn
+(12,982 to 13,307 KiB across builds: the model stream changes what is serialized), which the 5 % covers; from one build to the next the saved
+session differs by 0.1 to 0.3 % in size. On macOS the same counts come out (the 12-turn attach
+reads 30.9 MiB and writes 15.6 on both), so a Mac run shows the counts of CI, not its memory.
+For the 96-turn session one turn rewrites the saved session 83 times and writes 1,517 MiB, and
+an attach reads 97 MiB and rewrites 49 MiB: the numbers the memory PRs lower. The #95722 bytes
+I/O change copies less but does not change them (same counts with and without it).
+
+Main moved while this was written, and the guard saw it. Between builds 440634 and 442515
+the lane's work rows of a saved session's first attach changed three times, while memory and CPU fell
+(builds 441556 and 441933, after #95722 landed: 12-turn attach peak 250 -> 99-132 MiB, 96-turn
+turn peak 402 -> 274-302 MiB, 96-turn turn CPU 8.1 -> 4.2-4.9 s, reopen held 539 -> 234-282 MiB):
+
+| 12-turn / 96-turn attach | 440634 | 441556 | 441933 | 442515 |
+|---|---:|---:|---:|---:|
+| saved session read (MiB) | 31.0 / 97.1 | 40.2 / 133.6 | 46.3 / 145.7 | 49.5 / 169.9 |
+| `fsyncs` | 4 / 4 | 5 / 5 | 5 / 5 | 5 / 5 |
+
+Each step is one more full read of `session.json` (+9 and +6 MiB of a 12-turn session, +36 and +12
+of a 96-turn one) and, once, one more `fsync`. The code that changed in between parses the whole
+file again to check the saved versions: #95551 (HAR-1626, `check_saved_versions` on every journal
+load) and #96222 (the same refusal before the unlocked subagent check); the `fsync` was not traced
+to a commit. These rows were set from the numbers of current `main` (50.0 / 171.6 MiB, 5
+`fsyncs`); a PR that reads only the version header, or drops the read, lowers them with
+`shared_budget lower` (#96265 is that fix).
+
+The turn's `fsyncs` rose too, in build 443228: 53 -> 56 on the 12-turn session and 87 -> 91 on the
+96-turn one, with `store_writes` unchanged (50 and 83), so they are not saved-session rewrites.
+The cause is #96104's approval-record fsyncs (HAR-1757); `main` already carries the rows it
+needs, 57 and 93 (#96649: the measured 56 and 91 plus the 2 % headroom), which are the only limits
+raised next to the lowered ones. They are the first to look at if the count grows with the
+session again.
+
+#### The size-flatness line
+
+The target is that a phase costs at most 1.25x as much on a 4x bigger session. Every run reports
+it (`flat_*_ratio`, the last two columns of the table). The request was to budget it as a ceiling at
+the current ratio until the memory PRs land; it is **reported, not budgeted yet**, because that
+ceiling fails the PR that makes the memory cheaper: with #95722 (bytes I/O) applied, the 12-turn
+attach goes from 250 to 112 MiB and the 96-turn one stays at 412 MiB, so the attach ratio goes from
+1.7 to 3.7 while every absolute row goes down or stays. The absolute rows `t12_*` and `t96_*`
+already stop a regression of either size; the ratio only says something once the numbers are
+close to constant. The PR that brings a phase to 1.25 adds its
+`flat_<phase>_<peak|held>_ratio = 1.25` row by hand, with a `[why]` entry (`peak_ratio` or
+`held_ratio`; `lower` never adds a row, and a `[why]` entry without a row fails a test), and from
+then on it is a gate.
+
+#### Ratcheting a row in the PR that ships the gain
+
+Limits only go down in a PR that removes memory, and only up in a PR that adds it on purpose
+(say why in its description).
+
+1. Push the PR. The lane uploads `perf-budget/target-memory.json` and `target-memory.md` (the
+   table of measured values against limits).
+2. Download the JSON of at least 2 builds of the PR head (Buildkite artifacts of
+   `vibe-perf-target-memory`; a retry counts as a build). One build is not enough to set a limit
+   (see above).
+3. `uv run python -m scripts.perf.shared_budget lower target-memory-*.json` from `vibe/`. For each
+   metric it pools the repeats of the reports (a report that is not `ok`, has other shapes or
+   repeats another one counts for nothing), takes the worst median of 3 repeats over every choice
+   of 3 of them, plus the headroom (10 % and 8 MiB): three lane reports give the limit of one
+   report of 9 repeats. Add the lane reports of earlier builds of `main` that already have the
+   change: a limit that holds for several builds is the one the unrelated PRs after it pass. It keeps the old limit when that would raise it,
+   adds the limits that are new, and prints one line per change (and one `... rows not set` line when the pooled reports are too
+   thin, or one has no `cpu_s` or work figures, for the CPU or work rows). It refuses a report of fewer
+   than 3 repeats. `update` writes the same table but can raise a limit: do not use it for this.
+   The work rows ratchet in the same command, from a lane report (2 work runs, the minimum a
+   work row is set from): a PR that stops rewriting the saved session on every event lowers its
+   `store_written_mib`, `store_writes` and `fsyncs` rows. The CPU rows only come from reports that
+   hold at least 9 repeats in all: one report of `--tm-repeats 9`, or three lane reports of the
+   same head (retry the lane job of one commit, or rebuild it, and wait for each to finish before
+   the next: a push cancels the running builds of the branch). A single 3-repeat report leaves the
+   CPU rows alone, because the median of 3 of a quiet pod is 20 % under the typical one and a limit
+   set from it would fail the unrelated PRs that follow; `update` keeps the CPU and work rows it
+   cannot set.
+4. Commit `shared_budgets.toml` and put the printed lines in the PR description.
+
+A new phase or shape is a new row: add the phase to `PHASES` in `shared_target_memory.py`, or the
+shape to `shapes_turns` (its default, `EXPECTED_MIB`, the guard test and `shared_budgets.toml`),
+and run step 3.
+
+## Sessions benchmark (`scripts.perf sessions`)
+
+How one app-server process behaves with many sessions: open sessions, sessions working at once,
+history length, isolation between sessions and the process count. The `sessions.py` docstring
+describes each scenario; the report gives p50 and p95 latencies, CPU, memory and processes by
+kind for every step.
+
+```bash
+uv run python -m scripts.perf sessions run .                       # idle, busy, isolation, churn (~6 min)
+uv run python -m scripts.perf sessions run . --scenarios busy --history 200 --tools --mcp-servers 3
+uv run python -m scripts.perf sessions run . --scenarios busy --processes 3   # Desktop's pool shape
+```
+
+Its fake model (`sessions_model.py`) runs on its own thread and stamps every streamed chunk, so
+the report includes event latency, and flags steps where the client or the model could not keep
+up; transports live in `sessions.TRANSPORTS`.
 
 ## Other app-server benchmarks
 

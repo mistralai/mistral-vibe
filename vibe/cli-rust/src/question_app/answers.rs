@@ -8,9 +8,8 @@ use crate::server::{
 use crate::server::{Client, RequestFailure};
 
 use super::{
-    callback_active, current_question, delivered, is_other_selected, is_submit_selected,
-    is_within_grace_period, other_option_idx, other_text, show_pending, switch_question,
-    QuestionSource,
+    current_question, delivered, is_other_selected, is_submit_selected, is_within_grace_period,
+    other_option_idx, other_text, show_pending, switch_question, QuestionSource,
 };
 use crate::app::App;
 
@@ -208,7 +207,7 @@ fn close(app: &mut App) {
 
 /// Resume the loading line once no callback waits on the user or on its answer.
 fn settle_loading(app: &mut App) {
-    if !callback_active(app) && app.approval.active.is_none() && !app.approval.has_pending() {
+    if !app.callback_waiting() {
         app.view.loading.end_action_required();
     }
 }

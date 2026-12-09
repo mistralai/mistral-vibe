@@ -120,6 +120,7 @@ pub(crate) fn selection_slice(app: &App) -> Option<SelectionSlice> {
             paused: app.queue.header_shortcuts(),
             // The header's keys are chrome: a copy across it takes only its label.
             hints: &[],
+            note: None,
         };
         let rendered = entry::render(
             &value,

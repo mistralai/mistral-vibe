@@ -7,7 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use super::list::Row;
 use super::page;
 use super::picker::PickerRow;
-use super::{bodies, close, files, list, picker, Screen, State};
+use super::{close, files, list, picker, settle, Screen, State};
 use crate::app::App;
 use crate::mouse::option_gesture;
 use crate::option_list::{Click, ClickRule, OptionList, SingleAction};
@@ -27,7 +27,7 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
         Screen::Page(_) => page_key(app, client, key),
         Screen::Picker(..) => picker_key(app, client, key),
     }
-    bodies::sync(app, client);
+    settle(app, client);
 }
 
 /// The deletion confirmation: ←→ or Tab move between Delete and Cancel, Enter does the focused one, Esc cancels.
@@ -205,7 +205,7 @@ pub fn mouse(app: &mut App, client: &Arc<Client>, event: MouseEvent) {
         let cell = (event.column, event.row);
         app.skills_browser.screen_click = Some((cell, crate::clock::now()));
     }
-    bodies::sync(app, client);
+    settle(app, client);
 }
 
 /// Whether `event` belongs to the second press of a double-click whose first click opened a screen: that press and its release are dropped.
@@ -262,5 +262,5 @@ pub fn paste(app: &mut App, client: &Arc<Client>, text: &str) {
         return;
     }
     list::reset(state);
-    bodies::sync(app, client);
+    settle(app, client);
 }

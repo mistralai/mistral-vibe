@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 from pydantic import JsonValue
 
+from mistralai_vibe_local_harness.vibe._mcp_before_call import BeforeCallStep
 from mistralai_vibe_local_harness.vibe._ssl import ClientCertificate
 from mistralai_vibe_local_harness.vibe._tool_schemas import ToolsLeftOutSignal
 
@@ -355,6 +356,9 @@ class MCPRuntimeFailure(Exception):
     def __init__(self, code: str, message: str, *, retryable: bool = False) -> None:
         self.code = code
         self.retryable = retryable
+        # Set only when the failure is known to come before `tools/call` was sent;
+        # None says nothing about whether the tool ran.
+        self.before_call_step: BeforeCallStep | None = None
         super().__init__(message)
 
 

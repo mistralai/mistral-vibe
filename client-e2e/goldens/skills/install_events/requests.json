@@ -1,0 +1,114 @@
+[
+ {
+  "method": "skills/updates",
+  "params": {
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "skills/installed",
+  "params": {
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "telemetry/record",
+  "params": {
+   "correlateLastRequest": false,
+   "name": "vibe.slash_command_used",
+   "properties": {
+    "command": "skills",
+    "command_type": "builtin"
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "skills/catalog",
+  "params": {
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "telemetry/record",
+  "params": {
+   "correlateLastRequest": false,
+   "name": "vibe.skill_catalog.viewed",
+   "properties": {
+    "nb_imported": 0,
+    "nb_skills": 1,
+    "status": "success"
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "skills/versions",
+  "params": {
+   "sessionId": "00000000-0000-4000-8000-000000000001",
+   "skillId": "skill-translate"
+  }
+ },
+ {
+  "method": "skills/detail",
+  "params": {
+   "sessionId": "00000000-0000-4000-8000-000000000001",
+   "skillId": "skill-translate",
+   "version": 4
+  }
+ },
+ {
+  "method": "telemetry/record",
+  "params": {
+   "correlateLastRequest": false,
+   "name": "vibe.skill.viewed",
+   "properties": {
+    "has_search_query": false,
+    "is_imported": false,
+    "sharing_scope": "workspace",
+    "skill_id": "skill-translate",
+    "skill_source": "registry",
+    "tab": "shared"
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "skills/import",
+  "params": {
+   "alias": "latest",
+   "scope": "global",
+   "sessionId": "00000000-0000-4000-8000-000000000001",
+   "skillId": "skill-translate",
+   "version": null
+  }
+ },
+ {
+  "method": "skills/installed",
+  "params": {
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "telemetry/record",
+  "params": {
+   "correlateLastRequest": false,
+   "name": "vibe.skill.imported",
+   "properties": {
+    "from": "page",
+    "is_pending": false,
+    "pins": {
+     "global": "alias"
+    },
+    "scopes": [
+     "global"
+    ],
+    "sharing_scope": "workspace",
+    "skill_id": "skill-translate",
+    "skill_source": "registry",
+    "status": "success"
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ }
+]

@@ -23,6 +23,8 @@ from pydantic import JsonValue
 
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     AnsweredCallbackOutcome,
+    BackgroundProcess,
+    BackgroundProcessesUpdatedEvent,
     CallbackOpenedEvent,
     CallbackResolvedEvent,
     CancelledCallbackOutcome,
@@ -70,6 +72,7 @@ from mistralai_vibe_local_harness.vibe._session_api_state import (
     active_turn_id,
     blocked_turn_id,
     context_from_public,
+    processes_from_public,
     retrying_from_public,
     session_callback,
     session_from_public,
@@ -119,6 +122,7 @@ class SessionApiEventProducer:
     _usage: SessionTokenUsage | None = None
     _context_tokens: int | None = None
     _retrying: RetryState | None = None
+    _processes: list[BackgroundProcess] = field(default_factory=list)
 
     def seed(self, state: PublicSessionState) -> None:
         """Remember ``state`` as already published, without emitting events."""
@@ -134,6 +138,7 @@ class SessionApiEventProducer:
         self._usage = usage_from_public(state)
         self._context_tokens = context_from_public(state)
         self._retrying = retrying_from_public(state)
+        self._processes = processes_from_public(state)
         self._callbacks = {
             callback.id: callback
             for callback in active_callbacks(state, self.view.tool_calls)
@@ -189,6 +194,10 @@ class SessionApiEventProducer:
         if session != self._session:
             self._session = session
             events.append(SessionUpdatedEvent(session=session))
+        processes = processes_from_public(state)
+        if processes != self._processes:
+            self._processes = processes
+            events.append(BackgroundProcessesUpdatedEvent(processes=processes))
         return events
 
     def _retry_events(

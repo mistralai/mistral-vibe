@@ -10,7 +10,7 @@ use vibe_rs::skills_browser::list::Row;
 use vibe_rs::skills_browser::model::Body;
 use vibe_rs::skills_browser::page::Property;
 use vibe_rs::skills_browser::picker::PickerRow;
-use vibe_rs::skills_browser::{self, help, Event, Outcome};
+use vibe_rs::skills_browser::{self, help, Event, Failure, Outcome};
 
 use crate::skills_browser_support::{
     catalog_row, highlight_pick, highlight_row, highlighted, installed_row, notice, open_page,
@@ -34,9 +34,10 @@ fn scopes(app: &App) -> Vec<(String, Option<&'static str>)> {
 
 fn changed(installed: Vec<serde_json::Value>, error: Option<&str>) -> Event {
     Event::Changed {
+        tracked: None,
         outcome: Outcome {
             answer: Some(json!({})),
-            error: error.map(str::to_owned),
+            error: error.map(|text| Failure::new("invalid_params", text)),
         },
         installed: Ok(pins(installed).into()),
     }
@@ -215,9 +216,10 @@ fn a_change_that_fails_midway_still_applies_what_landed_and_says_what_failed() {
     let runtime = json!({"runtime": {"skills": [{"name": "deploy", "prompt": "# deploy"}]}});
     app.skills_browser.busy = Some("Adding deploy".to_owned());
     let event = Event::Changed {
+        tracked: None,
         outcome: Outcome {
             answer: Some(runtime.clone()),
-            error: Some("network down".to_owned()),
+            error: Some(Failure::new("app_server_closed", "network down")),
         },
         installed: Ok(Vec::new().into()),
     };

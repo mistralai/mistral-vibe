@@ -4,7 +4,8 @@ use crate::core::config::HarnessConfig;
 use crate::core::error::CoreError;
 use crate::core::features::file_system;
 use crate::core::tools::arguments::{
-    ArgumentsRejection, SCHEMA_REJECTION_PREFIX, validate_arguments, validate_json_schema,
+    ArgumentsRejection, SCHEMA_REJECTION_PREFIX, hook_arguments_schema, validate_arguments,
+    validate_json_schema,
 };
 use crate::core::tools::external::{
     ExternalTool, ExternalToolCall, RuntimeBuiltinToolName, ToolTarget,
@@ -137,10 +138,14 @@ impl ToolContracts {
             ExternalTool::RuntimeBuiltin { name, .. } => Some(*name),
             ExternalTool::Provided { .. } => None,
         };
-        let schema = self.input_schema(&original.call)?;
+        let declared = self.input_schema(&original.call)?;
+        let closed = hook_arguments_schema(declared, original.call.arguments());
+        let schema = closed.as_ref().unwrap_or(declared);
         if let Err(rejection) = validate_arguments(tool, schema, &arguments, &self.agent_types) {
+            // Worded from the tool's own schema, so the allowed fields and the
+            // suggested one are those it declares, not the model's extra ones.
             return Ok(EffectiveCall::Invalid {
-                detail: rejection.detail_without_values(schema),
+                detail: rejection.detail_without_values(declared),
             });
         }
         let arguments = match &original.call {
@@ -280,7 +285,7 @@ mod tests {
 
     fn spawn_schema() -> Value {
         crate::core::features::subagents::tools(
-            true,
+            &crate::core::features::subagents::Mode::enabled().with_conversation_forking(true),
             &crate::core::prompt::PromptSettings::default().agent_tools,
         )
         .into_iter()

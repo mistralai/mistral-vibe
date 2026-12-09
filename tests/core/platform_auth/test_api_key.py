@@ -82,6 +82,35 @@ async def test_fixed_empty_key_does_not_fall_back_to_the_environment(
 
 
 @pytest.mark.asyncio
+async def test_a_non_ascii_key_is_rejected_without_being_sent() -> None:
+    provider = ApiKeyPlatformCredentialProvider.from_api_key("clé-secret")
+
+    resolved = await provider.resolve(_target())
+
+    assert isinstance(resolved, PlatformCredentialRequired)
+    assert resolved.reason == "rejected"
+
+
+@pytest.mark.asyncio
+async def test_a_rejection_does_not_offer_a_non_ascii_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = ApiKeyPlatformCredentialProvider("MISTRAL_API_KEY")
+    monkeypatch.setenv("MISTRAL_API_KEY", "old-secret")
+    old = await provider.resolve(_target())
+    assert isinstance(old, PlatformCredentialSnapshot)
+    monkeypatch.setenv("MISTRAL_API_KEY", "clé-secret")
+
+    result = await provider.reject(
+        _target(), observed=old.identity, reason="http_unauthorized"
+    )
+
+    assert result == PlatformCredentialRequired(
+        reason="rejected", observed_revision=old.revision
+    )
+
+
+@pytest.mark.asyncio
 async def test_rejected_revision_stays_rejected_until_the_key_changes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -169,11 +198,8 @@ async def test_api_key_provider_never_borrows_cli_oidc_or_falls_back_in_oidc_mod
     """In CLI OIDC mode, ``ApiKeyPlatformCredentialProvider`` returns missing
     rather than borrowing OIDC or falling back to an ambient ``MISTRAL_API_KEY``.
     """
-    from vibe.core.config import (
-        EnvValueOrigin,
-        forget_env_value_origin,
-        record_env_value_origin,
-    )
+    from tests.conftest import forget_env_value_origin
+    from vibe.core.config import EnvValueOrigin, record_env_value_origin
     from vibe.setup.auth._auth_mechanism import (
         AuthMechanism,
         write_persisted_auth_mechanism,

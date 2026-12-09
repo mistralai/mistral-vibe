@@ -65,9 +65,12 @@ class AgentProfile:
         migrate_agent_profile_config(data)
         data.pop(LEGACY_BASE_DISABLED_KEY, None)
         name = path.stem
-        display_name = data.pop("display_name", name.replace("-", " ").title())
-        description = data.pop("description", "")
-        instructions = data.pop("instructions", None)
+        errors: list[str] = []
+        display_name = _text_field(
+            data, "display_name", name.replace("-", " ").title(), errors
+        )
+        description = _text_field(data, "description", "", errors)
+        instructions = _text_field(data, "instructions", None, errors)
         agent_type = _enum_field(data, "agent_type", AgentType, AgentType.AGENT)
         ignored: tuple[str, ...] = ()
         if agent_type is AgentType.AGENT and name not in BUILTIN_APPROVAL_POLICIES:
@@ -86,7 +89,32 @@ class AgentProfile:
             overrides=data,
             source_path=path,
             ignored_settings=ignored,
+            config_error=" ".join(errors) or None,
         )
+
+
+def _text_field[T: str | None](
+    data: dict[str, Any], key: str, default: T, errors: list[str]
+) -> str | T:
+    if key not in data:
+        return default
+    value = data.pop(key)
+    if isinstance(value, str):
+        return value
+    errors.append(f"{key} must be a string, not {_toml_kind(value)}.")
+    return default
+
+
+def _toml_kind(value: object) -> str:
+    if isinstance(value, dict):
+        return "a table"
+    if isinstance(value, list):
+        return "an array"
+    if isinstance(value, bool):
+        return "a boolean"
+    if isinstance(value, int | float):
+        return "a number"
+    return "a date or time"
 
 
 # What an agent may set: what it is, never what runs without asking, which

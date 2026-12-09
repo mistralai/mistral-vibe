@@ -27,10 +27,11 @@ steps run in parallel on every PR that touches `vibe/**` or `agents/harness/harn
 | step | runs | on failure |
 |---|---|---|
 | `vibe-app-server-budgets` | `run --runtime local --out perf-budget/local.json --summary perf-budget/local.md` (workload ~30 s, lane ~1.5 min on 2 CPU / 8 GB) | retried once on exit 1 (a budget violation or a run that stopped early; a malformed `budgets.toml` or report, exit 2, is not retried), then blocks the PR; the summary becomes an error annotation, which a passing retry removes |
-| `vibe-perf-bench-smoke` | `VIBE_PERF_SMOKE=1 uv run pytest tests/scripts/perf/test_perf_smoke.py -n 0 --timeout 900` | blocks the PR |
+| `vibe-perf-bench-smoke` | `VIBE_PERF_SMOKE=1 uv run pytest tests/scripts/perf/test_perf_smoke.py tests/scripts/perf/test_multiplicity_guard.py -n 0 --timeout 900` (the bench's end-to-end check, then the [shared-resources guard](../README.md#multiplicity-guard-and-shared-budgets); uploads `perf-budget/shared-*.json`) | blocks the PR |
 
-CI does not run the target runtime: no session uses it yet, and its counts move whenever
-it gains I/O. Its limits stay in `budgets.toml` as last calibrated, and `run --runtime
+CI does not run the target runtime's budgets: no session uses it yet, and its counts move whenever
+it gains I/O (the [shared-resources guard](../README.md#multiplicity-guard-and-shared-budgets) does
+run it). Its limits stay in `budgets.toml` as last calibrated, and `run --runtime
 target` still measures it by hand, but nothing exercises that path any more, so expect to
 fix the workload or its `[runtimes.target]` entries before trusting it again. To gate it,
 add its lane back to `vibe_ci.py` and recalibrate its limits from that lane's CI runs (see

@@ -130,7 +130,7 @@ async def test_the_rules_carry_the_allowlist_match_and_the_secret_print(
 
 
 @pytest.mark.asyncio
-async def test_the_rules_carry_the_push_hold(tmp_path: Path) -> None:
+async def test_the_rules_carry_the_git_hold(tmp_path: Path) -> None:
     rules = _rules(tmp_path)
 
     forced = await rules.decide(
@@ -141,12 +141,20 @@ async def test_the_rules_carry_the_push_hold(tmp_path: Path) -> None:
         {"command": "git push --force-with-lease origin feat:feat"},
         profile=None,
     )
+    hooks = await rules.decide(
+        "file_system.bash", {"command": "git commit --no-verify -m wip"}, profile=None
+    )
     plain = await rules.decide(
         "file_system.bash", {"command": "git push origin feat"}, profile=None
     )
 
-    assert forced.push_hold is not None
-    assert forced.push_hold.can_remember is False
-    assert lease.push_hold is not None
-    assert lease.push_hold.can_remember is True
-    assert plain.push_hold is None
+    assert forced.git_hold is not None
+    assert forced.git_hold.can_remember is False
+    assert forced.git_hold.kind == "risky_push"
+    assert lease.git_hold is not None
+    assert lease.git_hold.can_remember is True
+    assert lease.git_hold.kind == "risky_push"
+    assert hooks.git_hold is not None
+    assert hooks.git_hold.can_remember is True
+    assert hooks.git_hold.kind == "skipped_hooks"
+    assert plain.git_hold is None

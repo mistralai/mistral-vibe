@@ -20,9 +20,7 @@ _failed["params"]["entry"]["state"] = {
 handshake = {"session/shellCommand": {"accepted": True, "lastEventId": 0}}
 on_request = {"session/shellCommand": [_failed]}
 
-# The lone manual result stays ungrouped, so its own header row unfolds the error.
-_EXPAND = "\x1b[<0;1;7M\x1b[<0;1;7m"
-
-timeline: Timeline = [f"!{_COMMAND}\r", _EXPAND]
+# The lone manual result shows its error open, with no click to unfold it.
+timeline: Timeline = [f"!{_COMMAND}\r"]
 
 screen_contains = (_COMMAND, f"Error: {_MESSAGE}")

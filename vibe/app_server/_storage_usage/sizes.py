@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import platform
+import threading
 import time
 
 _BLOCK_BYTES = 512
@@ -55,17 +56,23 @@ class Budget:
 
 
 class SeenFiles:
-    """Files with several hard links already counted in this scan."""
+    """Files with several hard links already counted in this scan.
+
+    Safe across threads: the macOS walk reads folders in parallel, and two
+    links to one file must still count it once.
+    """
 
     def __init__(self) -> None:
         self._seen: set[tuple[int, int]] = set()
+        self._lock = threading.Lock()
 
     def first(self, device: int, inode: int) -> bool:
         key = (device, inode)
-        if key in self._seen:
-            return False
-        self._seen.add(key)
-        return True
+        with self._lock:
+            if key in self._seen:
+                return False
+            self._seen.add(key)
+            return True
 
 
 def measure(

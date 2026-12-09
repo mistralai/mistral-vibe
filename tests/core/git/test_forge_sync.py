@@ -139,6 +139,55 @@ class TestParseGithubPullRequest:
         assert unqueued.is_in_merge_queue is False
 
     @pytest.mark.parametrize(
+        ("fields", "enabled"),
+        [
+            ({}, None),
+            (
+                {
+                    "autoMergeRequest": None,
+                    "baseRepository": {"autoMergeAllowed": True},
+                },
+                False,
+            ),
+            (
+                {
+                    "autoMergeRequest": {"enabledAt": "2026-11-30T10:00:00Z"},
+                    "baseRepository": {"autoMergeAllowed": True},
+                },
+                True,
+            ),
+            (
+                {
+                    "autoMergeRequest": None,
+                    "baseRepository": {"autoMergeAllowed": False},
+                },
+                None,
+            ),
+            (
+                {
+                    "isDraft": True,
+                    "autoMergeRequest": None,
+                    "baseRepository": {"autoMergeAllowed": True},
+                },
+                None,
+            ),
+            (
+                {
+                    "state": "MERGED",
+                    "autoMergeRequest": None,
+                    "baseRepository": {"autoMergeAllowed": True},
+                },
+                None,
+            ),
+        ],
+    )
+    def test_auto_merge_is_known_only_where_it_applies(
+        self, fields, enabled: bool | None
+    ):
+        snapshot = parse_github_pull_request([_github_page(**fields)], "")
+        assert snapshot.is_auto_merge_enabled is enabled
+
+    @pytest.mark.parametrize(
         ("merge_state", "expected"),
         [
             ("CLEAN", "mergeable"),
@@ -609,7 +658,7 @@ class TestBatchedGitHubReads:
     def test_a_host_without_merge_queue_can_still_sync(self, monkeypatch, checks_first):
         import vibe.core.git.forge_sync as fs
 
-        monkeypatch.setattr(fs, "_HOSTS_WITHOUT_MERGE_QUEUE", set())
+        monkeypatch.setattr(fs, "_HOSTS_WITHOUT_FIELDS", {})
         page = _pull_request(_github_page())
         queries: list[str] = []
 
@@ -656,6 +705,67 @@ class TestBatchedGitHubReads:
 
         fs.read_github_checks("gh", "github.com", refs)
         assert "isInMergeQueue" in queries[-1]
+
+    def test_a_host_without_auto_merge_can_still_sync(self, monkeypatch):
+        import vibe.core.git.forge_sync as fs
+
+        monkeypatch.setattr(fs, "_HOSTS_WITHOUT_FIELDS", {})
+        page = _pull_request(_github_page())
+        queries: list[str] = []
+
+        def run(cmd, env_name, host, label):
+            query = cmd[-1]
+            queries.append(query)
+            unknown = [field for field in ("autoMergeAllowed",) if field in query]
+            if unknown:
+                return _gh_process(
+                    json.dumps({
+                        "errors": [
+                            {"extensions": {"code": "undefinedField", "fieldName": f}}
+                            for f in unknown
+                        ]
+                    }),
+                    returncode=1,
+                )
+            return _gh_process(_batch_answer(page))
+
+        monkeypatch.setattr(fs, "_run_process", run)
+        refs = [fs.GitHubPullRequestRef("o", "r", 1)]
+
+        snapshot = fs.read_github_pull_requests("gh", "ghe.corp", refs, "T")[0][refs[0]]
+        fs.read_github_checks("gh", "ghe.corp", refs)
+
+        assert isinstance(snapshot, fs.PullRequestSnapshot)
+        assert snapshot.is_auto_merge_enabled is None
+        assert len(queries) == 3
+        assert "autoMergeAllowed" not in queries[1]
+        assert "autoMergeRequest" in queries[1]
+
+    def test_the_check_fingerprint_follows_auto_merge(self, monkeypatch):
+        import vibe.core.git.forge_sync as fs
+
+        queries: list[str] = []
+        answers = iter([
+            _batch_answer({"headRefOid": "a", "autoMergeRequest": None}),
+            _batch_answer({
+                "headRefOid": "a",
+                "autoMergeRequest": {"enabledAt": "2026-11-30T10:00:00Z"},
+            }),
+        ])
+
+        def run(cmd, env_name, host, label):
+            queries.append(cmd[-1])
+            return _gh_process(next(answers))
+
+        monkeypatch.setattr(fs, "_run_process", run)
+        ref = fs.GitHubPullRequestRef("o", "r", 1)
+
+        def fingerprint() -> str | None:
+            checked = fs.read_github_checks("gh", "github.com", [ref])[0][ref]
+            return None if checked is None else checked.status
+
+        assert fingerprint() != fingerprint()
+        assert "autoMergeRequest { enabledAt }" in queries[0]
 
     def test_the_check_fingerprint_follows_the_checks(self, monkeypatch):
         import vibe.core.git.forge_sync as fs
@@ -705,14 +815,193 @@ class TestBatchedGitHubReads:
         assert raised.value.reset_at == reset_at
 
 
+class TestSetGitHubAutoMerge:
+    @staticmethod
+    def _repository(
+        *,
+        auto_merge: bool = False,
+        squash: bool = True,
+        merge: bool = True,
+        default: str | None = None,
+    ) -> str:
+        return json.dumps({
+            "data": {
+                "repository": {
+                    "squashMergeAllowed": squash,
+                    "mergeCommitAllowed": merge,
+                    "rebaseMergeAllowed": True,
+                    "viewerDefaultMergeMethod": default,
+                    "pullRequest": {
+                        "id": "PR_node",
+                        "autoMergeRequest": (
+                            {"enabledAt": "2026-11-30T10:00:00Z"}
+                            if auto_merge
+                            else None
+                        ),
+                    },
+                }
+            }
+        })
+
+    def _run(self, monkeypatch, answers: list[str]) -> list[str]:
+        import vibe.core.git.forge_sync as fs
+
+        queries: list[str] = []
+        pending = iter(answers)
+
+        def run(cmd, env_name, host, label):
+            queries.append(cmd[-1])
+            return _gh_process(next(pending))
+
+        monkeypatch.setattr(fs, "_run_process", run)
+        return queries
+
+    @pytest.mark.parametrize(
+        ("squash", "merge", "method"),
+        [(True, True, "SQUASH"), (False, True, "MERGE"), (False, False, "REBASE")],
+    )
+    def test_enables_with_the_first_allowed_method(
+        self, monkeypatch, squash: bool, merge: bool, method: str
+    ):
+        import vibe.core.git.forge_sync as fs
+
+        queries = self._run(
+            monkeypatch,
+            [
+                self._repository(squash=squash, merge=merge),
+                json.dumps({"data": {"enablePullRequestAutoMerge": {}}}),
+            ],
+        )
+
+        fs.set_github_auto_merge(
+            "gh", "github.com", fs.GitHubPullRequestRef("o", "r", 1), enabled=True
+        )
+
+        assert len(queries) == 2
+        assert "enablePullRequestAutoMerge" in queries[1]
+        assert '"PR_node"' in queries[1]
+        assert f"mergeMethod: {method}" in queries[1]
+
+    @pytest.mark.parametrize(
+        ("merge", "default", "method"),
+        [(True, "MERGE", "MERGE"), (False, "MERGE", "SQUASH")],
+    )
+    def test_prefers_the_viewers_default_method_when_allowed(
+        self, monkeypatch, merge: bool, default: str, method: str
+    ):
+        import vibe.core.git.forge_sync as fs
+
+        queries = self._run(
+            monkeypatch,
+            [
+                self._repository(merge=merge, default=default),
+                json.dumps({"data": {"enablePullRequestAutoMerge": {}}}),
+            ],
+        )
+
+        fs.set_github_auto_merge(
+            "gh", "github.com", fs.GitHubPullRequestRef("o", "r", 1), enabled=True
+        )
+
+        assert f"mergeMethod: {method}" in queries[1]
+
+    def test_enables_on_a_host_without_the_viewers_default_method(self, monkeypatch):
+        import vibe.core.git.forge_sync as fs
+
+        monkeypatch.setattr(fs, "_HOSTS_WITHOUT_FIELDS", {})
+        unknown = json.dumps({
+            "errors": [
+                {
+                    "extensions": {
+                        "code": "undefinedField",
+                        "fieldName": "viewerDefaultMergeMethod",
+                    }
+                }
+            ]
+        })
+        queries = self._run(
+            monkeypatch,
+            [
+                unknown,
+                self._repository(),
+                json.dumps({"data": {"enablePullRequestAutoMerge": {}}}),
+            ],
+        )
+
+        fs.set_github_auto_merge(
+            "gh", "ghe.corp", fs.GitHubPullRequestRef("o", "r", 1), enabled=True
+        )
+
+        assert "viewerDefaultMergeMethod" not in queries[1]
+        assert "mergeMethod: SQUASH" in queries[2]
+
+    def test_disables(self, monkeypatch):
+        import vibe.core.git.forge_sync as fs
+
+        queries = self._run(
+            monkeypatch,
+            [
+                self._repository(auto_merge=True),
+                json.dumps({"data": {"disablePullRequestAutoMerge": {}}}),
+            ],
+        )
+
+        fs.set_github_auto_merge(
+            "gh", "github.com", fs.GitHubPullRequestRef("o", "r", 1), enabled=False
+        )
+
+        assert "disablePullRequestAutoMerge" in queries[1]
+
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_does_nothing_when_github_already_matches(self, monkeypatch, enabled):
+        import vibe.core.git.forge_sync as fs
+
+        queries = self._run(monkeypatch, [self._repository(auto_merge=enabled)])
+
+        fs.set_github_auto_merge(
+            "gh", "github.com", fs.GitHubPullRequestRef("o", "r", 1), enabled=enabled
+        )
+
+        assert len(queries) == 1
+
+    def test_github_refusal_carries_its_words(self, monkeypatch):
+        import vibe.core.git.forge_sync as fs
+
+        self._run(
+            monkeypatch,
+            [
+                self._repository(),
+                json.dumps({
+                    "data": {"enablePullRequestAutoMerge": None},
+                    "errors": [{"message": "Pull request is in clean status"}],
+                }),
+            ],
+        )
+
+        with pytest.raises(fs.GitHubRefusedError, match="clean status"):
+            fs.set_github_auto_merge(
+                "gh", "github.com", fs.GitHubPullRequestRef("o", "r", 1), enabled=True
+            )
+
+    def test_a_missing_pull_request_fails(self, monkeypatch):
+        import vibe.core.git.forge_sync as fs
+
+        self._run(monkeypatch, [json.dumps({"data": {"repository": None}})])
+
+        with pytest.raises(fs.ForgeSyncError, match="no pull request 1"):
+            fs.set_github_auto_merge(
+                "gh", "github.com", fs.GitHubPullRequestRef("o", "r", 1), enabled=True
+            )
+
+
 class TestSubscribedGitHubReads:
     # sha256 of the queries sent for MistralAI/Dashboard#40557 before
     # subscriptions existed: an unsubscribed PR must cost exactly the same.
     _CHECK_QUERY_SHA256 = (
-        "d9fdd634da9bd67eebf3e3678cf8dac8f27581e5d207acc3ee0bd76fb352746e"
+        "952af52ba55a40e090737e082ffbab85e28594154e4f08f044bcd5afe9604f45"
     )
     _FULL_QUERY_SHA256 = (
-        "0cda97820356b915e298b0b6f89a188961e3c1e6646539b715a8d26936f7f7e0"
+        "312f1c87b5fc2c7275fc0750a8367f2c27cd0f75aa12763f9e105de19cee6c14"
     )
     _REF = GitHubPullRequestRef("MistralAI", "Dashboard", 40557)
 
@@ -923,3 +1212,110 @@ class TestFetchGitLabMergeRequest:
         )
         with pytest.raises(ForgeSyncError):
             fs.fetch_gitlab_merge_request(details, checked_at="")
+
+
+class TestReadGitHubPullRequestAuthor:
+    @pytest.mark.parametrize(
+        ("author", "expected"),
+        [
+            pytest.param({"login": "pierre"}, "pierre", id="an-account"),
+            pytest.param(None, None, id="a-deleted-account"),
+        ],
+    )
+    def test_it_reads_the_signed_in_login_and_the_author(
+        self, monkeypatch, author: dict[str, str] | None, expected: str | None
+    ):
+        import vibe.core.git.forge_sync as fs
+
+        commands: list[list[str]] = []
+
+        def run(cmd, env_name, host, label):
+            commands.append(cmd)
+            return _gh_process(
+                json.dumps({
+                    "data": {
+                        "viewer": {"login": "me"},
+                        "repository": {"pullRequest": {"author": author}},
+                    }
+                })
+            )
+
+        monkeypatch.setattr(fs, "_run_process", run)
+
+        result = fs.read_github_pull_request_author(
+            "gh", "github.com", fs.GitHubPullRequestRef("@o", "r", 7)
+        )
+
+        assert result == ("me", expected)
+        assert ["-f", "owner=@o"] == commands[0][5:7]
+        assert ["-F", "number=7"] == commands[0][-2:]
+
+    def test_a_missing_pull_request_fails(self, monkeypatch):
+        import vibe.core.git.forge_sync as fs
+
+        monkeypatch.setattr(
+            fs,
+            "_run_process",
+            lambda cmd, env_name, host, label: _gh_process(
+                json.dumps({
+                    "data": {"viewer": {"login": "me"}, "repository": None},
+                    "errors": [{"type": "NOT_FOUND"}],
+                }),
+                returncode=1,
+            ),
+        )
+
+        with pytest.raises(ForgeSyncError):
+            fs.read_github_pull_request_author(
+                "gh", "github.com", fs.GitHubPullRequestRef("o", "r", 7)
+            )
+
+
+class TestResolveGitHubPullRequestNumber:
+    def test_gh_resolves_the_number_in_the_checkout(self, monkeypatch):
+        import vibe.core.git.forge_sync as fs
+
+        calls: list[tuple[list[str], str, str | None]] = []
+
+        def run(cmd, env_name, host, label, cwd=None):
+            calls.append((cmd, f"{env_name}={host}", cwd))
+            return _gh_process(json.dumps({"url": "https://github.com/o/r/pull/7"}))
+
+        monkeypatch.setattr(fs, "_run_process", run)
+
+        url = fs.resolve_github_pull_request_number("gh", "/repo", 7)
+
+        assert url == "https://github.com/o/r/pull/7"
+        assert calls == [
+            (["gh", "pr", "view", "7", "--json", "url"], "GH_HOST=github.com", "/repo")
+        ]
+
+    def test_without_a_number_gh_resolves_the_checkout_s_branch(self, monkeypatch):
+        import vibe.core.git.forge_sync as fs
+
+        calls: list[list[str]] = []
+
+        def run(cmd, env_name, host, label, cwd=None):
+            calls.append(cmd)
+            return _gh_process(json.dumps({"url": "https://github.com/o/r/pull/5"}))
+
+        monkeypatch.setattr(fs, "_run_process", run)
+
+        url = fs.resolve_github_pull_request_number("gh", "/repo", None)
+
+        assert url == "https://github.com/o/r/pull/5"
+        assert calls == [["gh", "pr", "view", "--json", "url"]]
+
+    def test_a_number_gh_cannot_resolve_fails(self, monkeypatch):
+        import vibe.core.git.forge_sync as fs
+
+        monkeypatch.setattr(
+            fs,
+            "_run_process",
+            lambda cmd, env_name, host, label, cwd=None: _gh_process(
+                stderr="no pull requests found", returncode=1
+            ),
+        )
+
+        with pytest.raises(ForgeSyncError, match="no pull requests found"):
+            fs.resolve_github_pull_request_number("gh", "/repo", 7)

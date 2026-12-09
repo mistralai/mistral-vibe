@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 import tomli_w
 
+from vibe.app_server import _auth_context as auth_context
 from vibe.app_server._auth_context import OnboardingContextReader
 from vibe.app_server._session_config_cache import SessionConfigCache
 from vibe.core.config.harness_files import (
+    HarnessFilesManager,
     init_harness_files_manager,
     reset_harness_files_manager,
 )
@@ -97,6 +100,70 @@ async def test_reader_reports_a_reason_when_the_config_is_invalid(
 
     assert context.provider.name == "mistral"
     assert context.config_error == CONFIG_ERROR_MODEL_INVALID
+
+
+@pytest.mark.asyncio
+async def test_reader_answers_with_the_default_config_when_the_folder_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A private server (no client folder) whose process folder
+      was deleted.
+    *Do*: Load the auth context.
+    *Assert*: It answers over the default provider instead of raising.
+    """
+    # Prepare
+    monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+    reset_harness_files_manager()
+    init_harness_files_manager("user")
+
+    def gone() -> Path:
+        raise FileNotFoundError
+
+    monkeypatch.setattr(auth_context, "fallback_cwd", gone)
+
+    # Do
+    context = await _reader().load()
+
+    # Assert
+    assert context.provider.name == "mistral"
+    assert context.config_error == CONFIG_ERROR_MODEL_INVALID
+
+
+@pytest.mark.asyncio
+async def test_reader_reads_the_clients_folder_under_its_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A fallback folder of "~/proj" (initialize refuses a client
+      folder that is not absolute; the reader still expands and resolves it
+      like _host and _missing_layers).
+    *Do*: Load the auth context.
+    *Assert*: The config is read for the folder under the home directory,
+      not for a "~" folder under the process folder.
+    """
+    # Prepare
+    home = tmp_path / "home"
+    (home / "proj").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    # Windows expands ``~`` from USERPROFILE, never HOME.
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("VIBE_HOME", str(tmp_path / "vibe-home"))
+    reset_harness_files_manager()
+    init_harness_files_manager("user")
+    monkeypatch.setattr(auth_context, "fallback_cwd", lambda: Path("~/proj"))
+    read_for: list[Path] = []
+    for_session = HarnessFilesManager.for_session
+
+    def spy(self: HarnessFilesManager, cwd: Path, **kwargs: Any) -> HarnessFilesManager:
+        read_for.append(cwd)
+        return for_session(self, cwd, **kwargs)
+
+    monkeypatch.setattr(HarnessFilesManager, "for_session", spy)
+
+    # Do
+    await _reader().load()
+
+    # Assert
+    assert read_for == [(home / "proj").resolve()]
 
 
 @pytest.mark.asyncio

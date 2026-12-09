@@ -99,12 +99,14 @@ pub fn choice(label: &str) -> QuestionChoice {
     QuestionChoice {
         label: label.into(),
         description: String::new(),
+        recommended: false,
     }
 }
 
 pub fn question(text: &str, labels: &[&str], multi_select: bool) -> UserQuestion {
     UserQuestion {
         question: text.into(),
+        context: String::new(),
         header: String::new(),
         options: labels.iter().map(|label| choice(label)).collect(),
         multi_select,

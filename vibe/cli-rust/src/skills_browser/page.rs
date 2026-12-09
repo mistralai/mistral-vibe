@@ -9,7 +9,8 @@ use super::list::{self, navigate, Row};
 use super::model::{Choice, Install, Subject, LATEST};
 use super::picker::{self, Picker};
 use super::pins::{self, listed, of_skill, scope_choice, start_scope};
-use super::{loading, request, Event, Opening, State};
+use super::tracking;
+use super::{request, Event, Opening, State};
 use crate::app::{App, Severity};
 use crate::commands::spawn_session;
 use crate::hints::{action, key, Hint};
@@ -59,8 +60,9 @@ pub(super) fn open(app: &mut App, client: &Arc<Client>, row: &Row) {
     let Some(opened) = opened(&app.skills_browser, row) else {
         return;
     };
+    let searched = !app.skills_browser.search.query.trim().is_empty();
     let Some(skill_id) = opened.subject.skill_id().map(str::to_owned) else {
-        return show(&mut app.skills_browser, opened, Vec::new());
+        return shown(app, opened, Vec::new(), searched);
     };
     let label = labels::opening(opened.subject.name());
     let asked = row.clone();
@@ -76,8 +78,9 @@ pub(super) fn open(app: &mut App, client: &Arc<Client>, row: &Row) {
         app.skills_browser.opening = Some(Opening::Page {
             row,
             label: label.clone(),
+            searched,
         });
-        loading(app, &label);
+        app.begin_command_loading(&label);
     }
 }
 
@@ -126,21 +129,31 @@ pub fn opened(state: &State, row: &Row) -> Option<Opened> {
 /// The versions arrived: open the page asked for last, as the pins are now, unless the browser moved on meanwhile.
 pub(super) fn loaded(app: &mut App, row: Row, versions: Result<Vec<SkillVersion>, String>) {
     let state = &mut app.skills_browser;
-    let asked = matches!(&state.opening, Some(Opening::Page { row: asked, .. }) if *asked == row);
-    if !asked {
-        return;
-    }
+    let searched = match &state.opening {
+        Some(Opening::Page {
+            row: asked,
+            searched,
+            ..
+        }) if *asked == row => *searched,
+        _ => return,
+    };
     state.opening = None;
     let Some(opened) = opened(state, &row) else {
         return;
     };
     match versions {
-        Ok(versions) => show(state, opened, versions),
+        Ok(versions) => shown(app, opened, versions, searched),
         Err(error) => {
             let text = labels::versions_failed(opened.subject.name(), &error);
             crate::notices::inline(app, Severity::Error, &text);
         }
     }
+}
+
+/// Show `opened` and record that it was seen; `searched` when a search narrowed the list as it was asked for.
+fn shown(app: &mut App, opened: Opened, versions: Vec<SkillVersion>, searched: bool) {
+    tracking::viewed(app, &opened, searched);
+    show(&mut app.skills_browser, opened, versions);
 }
 
 fn show(state: &mut State, opened: Opened, versions: Vec<SkillVersion>) {

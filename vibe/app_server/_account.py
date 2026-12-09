@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from vibe.app_server._billing import (
     BillingGateway,
@@ -53,6 +54,11 @@ from vibe.setup.auth.whoami import (
     fetch_whoami,
     store_cached_whoami,
 )
+from vibe.utils.session_environment import current_session_environment
+
+if TYPE_CHECKING:
+    from vibe.core.config import ProviderConfig
+    from vibe.setup.auth._oidc_migration import OidcMigrationEligibility
 
 # Re-exports for existing callers (server.py, _resources.py, tests) that used to
 # import these names from ``vibe.app_server._account``. Keeping the alias avoids
@@ -69,6 +75,16 @@ __all__ = [
     "fetch_whoami",
     "reconcile_tenant_domains",
 ]
+
+
+def _client_environ() -> Mapping[str, str] | None:
+    """Where the OIDC migration reads its override and CI variables: the
+    calling client's environment on a shared server, else the process's
+    (``None``).
+    """
+    environment = current_session_environment()
+    return None if environment is None else environment.vars
+
 
 # How long an account read waits for billing once /whoami has answered.
 _BILLING_GRACE_SECONDS = 2.0
@@ -187,7 +203,7 @@ class _Plan:
             case AccountPlanKind.CHAT:
                 return _chat_title(name, subscription)
             case AccountPlanKind.API:
-                return "Free" if "FREE" in name else "[API] Scale plan"
+                return ("Free" if "FREE" in name else "Pay-as-you-go") if name else None
             case AccountPlanKind.MISTRAL_CODE:
                 return {"F": "Mistral Code Free", "E": "Mistral Code Enterprise"}.get(
                     name
@@ -251,11 +267,13 @@ class AccountController:
         *,
         billing_gateway: BillingGateway | None = None,
         credentials: PlatformCredentialFactory | None = None,
+        client_entrypoint: Callable[[], str | None] | None = None,
     ) -> None:
         self._agent_loop = agent_loop
         self._gateway = gateway or HttpAccountGateway()
         self._billing_gateway = billing_gateway or default_billing_gateway()
         self._credentials = credentials
+        self._client_entrypoint = client_entrypoint
         self._lock = asyncio.Lock()
 
     async def read(self) -> AccountView:
@@ -407,9 +425,25 @@ class AccountController:
             else _TenantDomainUpdate(provider_name=mistral.provider.name, whoami=result)
         )
 
+        # Evaluate OIDC soft-migration eligibility against the configured public
+        # Mistral SaaS provider even when active_model is on another provider
+        # (e.g. a gateway or third-party provider), so dual-configured users
+        # holding a stored Vibe API key can still migrate it without disturbing
+        # their active non-Mistral provider.
+        offer_oidc_migration = (
+            await self._is_oidc_migration_eligible(
+                config=self._agent_loop.config, provider=mistral.provider, whoami=result
+            )
+            if api_key is not None
+            else False
+        )
+
         if not self._agent_loop.config.is_active_model_mistral():
             return tenant_update, AccountView(
-                status=AccountStatus.UNAVAILABLE, plan=plan_view, api_key=api_key_view
+                status=AccountStatus.UNAVAILABLE,
+                plan=plan_view,
+                api_key=api_key_view,
+                offer_oidc_migration=offer_oidc_migration,
             )
 
         switch_key = _account_action(AccountActionKind.SWITCH_API_KEY, vibe_base_url)
@@ -426,7 +460,104 @@ class AccountController:
             rate_limit_action=(upgrade if plan.rate_limit_upgrade_available else None),
             api_key=api_key_view,
             budget=_budget_view(reads),
+            offer_oidc_migration=offer_oidc_migration,
         )
+
+    async def _resolve_verified_whoami(
+        self, console_base_url: str, credentials: PlatformCredentialProvider
+    ) -> WhoAmIResult | None:
+        from vibe.setup.auth.whoami import SharedAccountGateway
+
+        if isinstance(self._gateway, SharedAccountGateway):
+            return await self._gateway.resolve_cached(
+                base_url=console_base_url, credentials=credentials, timeout=5.0
+            )
+        try:
+            return await self._gateway.read(
+                base_url=console_base_url, credentials=credentials, timeout=5.0
+            )
+        except (
+            AccountGatewayForbidden,
+            AccountGatewayUnauthorized,
+            AccountGatewayUnavailable,
+        ):
+            return None
+
+    async def _is_oidc_migration_eligible(
+        self,
+        *,
+        config: VibeConfigSchema,
+        provider: ProviderConfig,
+        whoami: WhoAmIResult,
+    ) -> bool:
+        if self._client_entrypoint is None or self._client_entrypoint() != "cli":
+            return False
+        from vibe.core.config._defaults import DEFAULT_MISTRAL_API_ENV_KEY
+
+        if any(
+            other is not provider
+            and other.name != provider.name
+            and other.api_key_env_var == DEFAULT_MISTRAL_API_ENV_KEY
+            and not other.uses_mistral_connection
+            for other in config.providers
+        ):
+            return False
+        from vibe.setup.auth._auth_mechanism import AuthMechanism
+        from vibe.setup.auth._oidc_config import oidc_enabled
+
+        if not oidc_enabled():
+            return False
+        from vibe.setup.auth._oidc_migration import evaluate_oidc_migration_eligibility
+
+        return await evaluate_oidc_migration_eligibility(
+            client_entrypoint="cli",
+            config=config,
+            provider=provider,
+            whoami=whoami,
+            auth_mechanism=AuthMechanism.API_KEY,
+            orchestrator=self._agent_loop.config_orchestrator,
+            environ=_client_environ(),
+        )
+
+    async def check_oidc_migration_eligibility(self) -> OidcMigrationEligibility:
+        """Re-evaluate OIDC soft-migration eligibility against current session state."""
+        from vibe.setup.auth._oidc_config import oidc_enabled
+        from vibe.setup.auth._oidc_migration import (
+            OidcMigrationEligibility,
+            oidc_migration_rollout_enabled,
+        )
+
+        ineligible = OidcMigrationEligibility(eligible=False)
+        runtime_config = self._agent_loop.config
+        if (
+            self._client_entrypoint is None
+            or self._client_entrypoint() != "cli"
+            or not oidc_enabled()
+            or not oidc_migration_rollout_enabled(
+                self._agent_loop.config_orchestrator, environ=_client_environ()
+            )
+        ):
+            return ineligible
+        mistral = await asyncio.to_thread(
+            mistral_credentials, runtime_config, self._credentials
+        )
+        console_base_url = runtime_config.console_base_url
+        if (
+            mistral is None
+            or await _api_key(mistral.credentials, console_base_url) is None
+        ):
+            return ineligible
+        whoami = await self._resolve_verified_whoami(
+            console_base_url, mistral.credentials
+        )
+        if whoami is None:
+            return ineligible
+        if not await self._is_oidc_migration_eligible(
+            config=runtime_config, provider=mistral.provider, whoami=whoami
+        ):
+            return ineligible
+        customer_id = (whoami.customer_id or "").strip() or None
+        return OidcMigrationEligibility(eligible=True, expected_customer_id=customer_id)
 
     async def _read_billing(
         self,

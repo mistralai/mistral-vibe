@@ -66,6 +66,9 @@ __all__ = ["multiplex", "persistent_sessions"]
 
 _VIEWED_GRACE_S = 0.2
 _IDLE_GRACE_S = 0.35
+# Post-turn work still in flight at the first probe makes the session busy; on a
+# loaded CI runner the production 30 s recheck then outlasts the 5 s wait.
+_BUSY_RECHECK_S = 0.05
 
 
 @pytest.fixture(autouse=True)
@@ -74,6 +77,7 @@ def short_grace(monkeypatch: pytest.MonkeyPatch) -> None:
         _idle_release, "VIEWED_SESSION_RELEASE_GRACE_S", _VIEWED_GRACE_S
     )
     monkeypatch.setattr(_idle_release, "IDLE_SESSION_RELEASE_GRACE_S", _IDLE_GRACE_S)
+    monkeypatch.setattr(_idle_release, "BUSY_RECHECK_S", _BUSY_RECHECK_S)
 
 
 def _model(respx_mock: respx.MockRouter, *answers: httpx.Response) -> respx.Route:
@@ -1513,3 +1517,65 @@ async def test_internal_left_turn_channel_does_not_arm_idle_release(
         assert not server._idle_release_enabled()
     finally:
         await server.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["session/stored/subscribe", "events/read"])
+async def test_session_stored_subscribe_keeps_a_viewed_session_view_only(
+    monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    monkeypatch.setattr(_idle_release, "VIEWED_SESSION_RELEASE_GRACE_S", 0.02)
+    monkeypatch.setattr(_idle_release, "IDLE_SESSION_RELEASE_GRACE_S", 0.5)
+    reasons: list[_idle_release.ReleaseReason] = []
+    released = asyncio.Event()
+
+    async def idle() -> bool:
+        return True
+
+    async def release(reason: _idle_release.ReleaseReason) -> None:
+        reasons.append(reason)
+        released.set()
+
+    tracker = _idle_release.IdleSessionRelease(
+        idle=idle, release=release, received=lambda: None
+    )
+    tracker.opened(viewing=True, idle_enabled=True)
+    tracker.requested(method)
+    assert tracker._view_only is True
+    tracker.viewing(False)
+
+    await asyncio.wait_for(released.wait(), 1.0)
+    assert reasons == ["not_viewed"]
+    tracker.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["config/subscribe", "session/stored/subscribe"])
+async def test_process_subscribe_requests_do_not_reset_idle_grace(
+    monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    monkeypatch.setattr(_idle_release, "IDLE_SESSION_RELEASE_GRACE_S", 0.05)
+    reasons: list[_idle_release.ReleaseReason] = []
+    released = asyncio.Event()
+
+    async def idle() -> bool:
+        return True
+
+    async def release(reason: _idle_release.ReleaseReason) -> None:
+        reasons.append(reason)
+        released.set()
+
+    tracker = _idle_release.IdleSessionRelease(
+        idle=idle, release=release, received=lambda: None
+    )
+    tracker.opened(viewing=False, idle_enabled=True)
+    timer_before = tracker._timer
+    assert timer_before is not None
+
+    tracker.requested(method)
+    assert tracker._timer is timer_before
+    assert not timer_before.cancelled()
+
+    await asyncio.wait_for(released.wait(), 1.0)
+    assert reasons == ["idle"]
+    tracker.stop()

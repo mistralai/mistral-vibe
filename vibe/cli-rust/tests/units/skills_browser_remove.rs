@@ -3,7 +3,7 @@
 use crossterm::event::KeyCode;
 use serde_json::json;
 use vibe_rs::hints::action;
-use vibe_rs::skills_browser::{self, help, labels, Event, Outcome};
+use vibe_rs::skills_browser::{self, help, labels, Event, Failure, Outcome};
 
 use crate::skills_browser_support::{
     catalog_row, highlight, installed_row, notice, open_page, opened, pin, pins, press, registry,
@@ -21,9 +21,10 @@ fn local() -> serde_json::Value {
 
 fn answered(error: Option<&str>) -> Event {
     Event::Changed {
+        tracked: None,
         outcome: Outcome {
             answer: error.is_none().then(|| json!({})),
-            error: error.map(str::to_owned),
+            error: error.map(|text| Failure::new("internal_error", text)),
         },
         installed: Ok(pins(Vec::new()).into()),
     }

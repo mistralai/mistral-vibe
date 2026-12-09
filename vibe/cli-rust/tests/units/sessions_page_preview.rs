@@ -302,12 +302,17 @@ async fn a_click_clearing_a_selection_folds_only_on_a_header() {
     let state = session_state("s0", vec![skill("skill-1"), skill("skill-2")]);
     preview::store(&mut app, "s0".into(), 100, Some(&state));
     render_at(&mut app, 120);
+    // Clicks land right of the group's outline, on the entries' own rows.
+    let x = app.sessions_page.preview.view.area.x + 10;
     let opened = app.sessions_page.preview.view.entries[0].0;
-    assert!(sessions_page::preview_view::toggle_at(&mut app, opened));
+    assert!(sessions_page::preview_view::toggle_at(
+        &mut app,
+        (x, opened)
+    ));
     render_at(&mut app, 120);
     // Then the first call in it, whose body shows under its header.
     let call = app.sessions_page.preview.view.entries[1].0;
-    assert!(sessions_page::preview_view::toggle_at(&mut app, call));
+    assert!(sessions_page::preview_view::toggle_at(&mut app, (x, call)));
     render_at(&mut app, 120);
     let entries = app.sessions_page.preview.view.entries.clone();
     let (body, header_row) = entries
@@ -320,8 +325,48 @@ async fn a_click_clearing_a_selection_folds_only_on_a_header() {
         })
         .unwrap_or_else(|| panic!("{entries:?}"));
     app.selection.had_selection_at_press = true;
-    assert!(!sessions_page::preview_view::toggle_at(&mut app, body));
-    assert!(sessions_page::preview_view::toggle_at(&mut app, header_row));
+    assert!(!sessions_page::preview_view::toggle_at(&mut app, (x, body)));
+    assert!(sessions_page::preview_view::toggle_at(
+        &mut app,
+        (x, header_row)
+    ));
+}
+
+/// A click on an open group's outline folds the group, not the call painted beside it.
+#[tokio::test]
+async fn a_click_on_an_open_groups_outline_folds_the_group() {
+    let (mut app, _rx) = page(1);
+    let skill = |id: &str| {
+        json!({
+            "id": id,
+            "type": "effect",
+            "detail": { "kind": "skill", "toolName": "skill" },
+            "state": { "status": "completed", "outputText": "private body" },
+        })
+    };
+    let state = session_state("s0", vec![skill("skill-1"), skill("skill-2")]);
+    preview::store(&mut app, "s0".into(), 100, Some(&state));
+    render_at(&mut app, 120);
+    let x = app.sessions_page.preview.view.area.x + 10;
+    let opened = app.sessions_page.preview.view.entries[0].0;
+    assert!(sessions_page::preview_view::toggle_at(
+        &mut app,
+        (x, opened)
+    ));
+    render_at(&mut app, 120);
+    let outline = app.sessions_page.preview.view.outlines[0].clone();
+    let at = (outline.columns.start, outline.rows.end - 1);
+    // With a selection showing, the outline counts as the body: the click only clears it.
+    app.selection.had_selection_at_press = true;
+    assert!(!sessions_page::preview_view::toggle_at(&mut app, at));
+    app.selection.had_selection_at_press = false;
+    assert!(sessions_page::preview_view::toggle_at(&mut app, at));
+    assert!(!app
+        .sessions_page
+        .preview
+        .view
+        .expanded
+        .contains(&outline.key));
 }
 
 /// The preview's selection is anchored to the screen: the wheel scrolling the

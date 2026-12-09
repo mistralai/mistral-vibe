@@ -34,6 +34,15 @@ pub use steering::{
 use crate::app::App;
 use crate::clock::UiInstant;
 
+/// A `/compact` typed while busy, which holds the prompts typed after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompactBarrier {
+    /// Waits for the turn and the prompts queued before it; holds the typed command.
+    Queued(String),
+    /// Its compaction started and has not answered yet.
+    Running,
+}
+
 /// A prompt the server accepted and has not promoted to a turn yet.
 pub struct QueueItem {
     /// Server queue id, `None` until the enqueue answer lands.
@@ -91,6 +100,8 @@ pub struct QueueController {
     pub(crate) deferred_prompt: Option<DeferredPrompt>,
     /// Whether the server holds the queue until the user resumes it.
     pub paused: bool,
+    /// A `/compact` typed while busy, until its compaction ends; later prompts wait for it.
+    pub compact: Option<CompactBarrier>,
     /// When the user interrupted a turn the server had not started yet.
     pub interrupt_on_start: Option<UiInstant>,
     /// Highlighted prompt in queue mode, by message id, or `None` when closed.
@@ -179,6 +190,7 @@ impl QueueController {
         self.draft.clear();
         self.draft_snapshot = None;
         self.paused = false;
+        self.compact = None;
         self.interrupt_on_start = None;
     }
 }

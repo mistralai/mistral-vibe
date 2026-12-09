@@ -1,6 +1,6 @@
 use rmcp::model::{MetaObject, TextContent};
 
-use super::transcript::{Item, OMITTED_LEVEL, ViewTexts, message_items, reduce};
+use super::transcript::{CLIPPED_CHARS, Item, OMITTED_LEVEL, ViewTexts, message_items, reduce};
 use super::{CompactionBudget, Prompts};
 use crate::core::config::{ImageCostRule, ImageDeliveryMode};
 use crate::core::error::CoreError;
@@ -9,7 +9,7 @@ use crate::core::model_input_budget::{APPROX_BYTES_PER_TOKEN, estimate_model_inp
 use crate::core::model_input_projection::is_image_content;
 use crate::core::step_protocol::ToolDefinition;
 use crate::core::wire::completion::{CompletionCandidate, CompletionFinishReason};
-use crate::core::wire::content::{ContentBlock, content_blocks_to_text};
+use crate::core::wire::content::{ContentBlock, ResourceContents, content_blocks_to_text};
 use crate::core::wire::message::{Message, StoredMessage};
 
 /// The tokens the carried user messages take at most, newest first.
@@ -17,7 +17,9 @@ const USER_CARRY_TOKENS: usize = 20_000;
 /// The carry takes at most the room the system prompt, the tools, the
 /// preamble and the live instructions leave, divided by this.
 const USER_CARRY_ROOM_SHARE: u64 = 4;
-/// The share of the room, in percent, a cut summary keeps.
+/// The share of the room, in percent, a cut summary or a new message cut in
+/// place keeps, so that what comes next, such as a steer or a short tool
+/// result, still fits under the threshold.
 const TRUNCATED_SUMMARY_SHARE: u64 = 95;
 const EXTRA_INSTRUCTIONS_OPEN: &str = "<extra_compaction_instructions>";
 const EXTRA_INSTRUCTIONS_CLOSE: &str = "</extra_compaction_instructions>";
@@ -319,23 +321,38 @@ pub(in crate::core) struct Rebuilt {
 /// threshold: the `compaction_inputs_reduced` warning's facts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::core) struct Reduction {
-    /// Messages after the summary shown in the reduced view instead of whole.
+    /// Messages after the summary shown in the reduced view, cut in the
+    /// middle, or left out, instead of whole.
     pub reduced_messages: usize,
-    /// The reduced view's level.
-    pub view: &'static str,
+    /// The reduced view's level; none when no view message is shown, such as
+    /// when only a reply with text only and a message cut in place were
+    /// reduced.
+    pub view: Option<&'static str>,
+    /// Of the reduced messages, those cut in the middle and kept as messages
+    /// of their own rather than shown in the view.
+    pub cut_messages: usize,
     /// A message of the current Turn, such as its input, its steering, or its own replies
     /// and tool results, is shown only in the reduced view, not as a message of its own.
+    /// Injected context of the Turn, such as a notification that came before its input, is
+    /// never its input, so the view showing it leaves the input a message of its own.
     pub turn_message_reduced: bool,
 }
 
-/// Whether the reduced messages among `kept` include one of the current Turn's: a message
-/// with the newest Turn index among them. Earlier Turns' messages carry older indexes.
+/// Whether the reduced messages among `kept` include one of the current Turn's that is not
+/// injected context: a message with the newest Turn index among them. Earlier Turns'
+/// messages carry older indexes.
 fn reduces_turn_message(kept: &[StoredMessage], is_reduced: impl Fn(usize) -> bool) -> bool {
     let current = kept.iter().filter_map(|stored| stored.turn_index).max();
     kept.iter().enumerate().any(|(index, stored)| {
-        is_reduced(index) && (current.is_none() || stored.turn_index == current)
+        is_reduced(index)
+            && !stored.is_injected()
+            && (current.is_none() || stored.turn_index == current)
     })
 }
+
+/// Messages after the summary with what was reduced among them, and the
+/// reduced view's level, none when no view message is shown.
+type Viewed = (Vec<StoredMessage>, Option<&'static str>);
 
 /// Why and how far the summary was cut: the `compaction_summary_cut_off`
 /// warning's facts.
@@ -378,7 +395,9 @@ impl SummaryCutCause {
 /// 1. the messages after the summary: the whole exchange first (the reply
 ///    with its tool results), then the later messages, oldest first. They
 ///    come back as one reduced view in their place, at the first level of
-///    detail that fits the room left;
+///    detail that fits the room left. Before a later user message goes into
+///    the view, the newest that can be is cut in the middle to the room left
+///    and stays a message of its own;
 /// 2. the summary, cut at a line end to [`TRUNCATED_SUMMARY_SHARE`] of the
 ///    room the fixed parts leave, with the note after it and everything
 ///    after it omitted.
@@ -465,7 +484,8 @@ fn fitted_replacement(
         summary: text.to_string(),
         reduction: (!parts.kept.is_empty()).then_some(Reduction {
             reduced_messages: parts.kept.len(),
-            view: OMITTED_LEVEL,
+            view: Some(OMITTED_LEVEL),
+            cut_messages: 0,
             turn_message_reduced: reduces_turn_message(&parts.kept, |_| true),
         }),
         summary_cut,
@@ -580,7 +600,9 @@ impl<'a> KeptFitter<'a> {
     }
 
     /// The rebuilt history with `summary` whole: the fewest dropped units
-    /// after the summary whose reduced view fits, and what was reduced.
+    /// after the summary whose reduced view fits, with one later user message
+    /// cut in place when the view alone does not fit and the next unit to drop
+    /// is a message the user sent, and what was reduced.
     /// `None` when even the omitted line does not fit beside the summary.
     fn fit(&self, summary: &str, token_threshold: u64) -> Result<Option<Fitted>, CoreError> {
         let kept = self.kept;
@@ -610,39 +632,153 @@ impl<'a> KeptFitter<'a> {
                 }
                 continue;
             }
-            let base = self.estimate(&messages)?;
-            let Some(room) = token_threshold.checked_sub(base.saturating_add(1)) else {
-                continue;
-            };
             let items = reduced
                 .iter()
                 .flat_map(|index| message_items(&kept[*index].message))
                 .filter(|item| !matches!(item, Item::AssistantText { .. }))
                 .collect::<Vec<_>>();
-            let view = reduce(
-                &items,
-                room,
-                |text| {
-                    let mut candidate = messages.clone();
-                    candidate.insert(view_index, view_message(text));
-                    self.estimate(&candidate)
-                        .unwrap_or(u64::MAX)
-                        .saturating_sub(base)
-                },
-                &self.texts.view,
-            );
-            messages.insert(view_index, view_message(view.text()));
-            if self.fits(&messages, token_threshold)? {
+            let turn_message_reduced =
+                reduces_turn_message(kept, |index| reduced.binary_search(&index).is_ok());
+            if let Some((viewed, view)) =
+                self.with_view(&messages, view_index, &items, token_threshold)?
+                && self.fits(&viewed, token_threshold)?
+            {
                 return Ok(Some((
-                    messages,
+                    viewed,
                     Some(Reduction {
                         reduced_messages: reduced.len(),
-                        view: view.level(),
-                        turn_message_reduced: reduces_turn_message(kept, |index| {
-                            reduced.binary_search(&index).is_ok()
-                        }),
+                        view,
+                        cut_messages: 0,
+                        turn_message_reduced,
                     }),
                 )));
+            }
+            // Injected messages, such as a notification, go into the view
+            // before a message the user sent is cut to make room for them.
+            let sent_is_next = units
+                .get(dropped)
+                .is_some_and(|unit| unit.iter().any(|&index| kept[index].is_sent_user_message()));
+            if sent_is_next
+                && let Some((fitted, view)) =
+                    self.cut_user_message(&messages, view_index, &items, token_threshold)?
+            {
+                return Ok(Some((
+                    fitted,
+                    Some(Reduction {
+                        reduced_messages: reduced.len() + 1,
+                        view,
+                        cut_messages: 1,
+                        turn_message_reduced,
+                    }),
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `messages` with the reduced view of `items` at `view_index`, at the
+    /// first level that fits the room `messages` leave, and the view's level.
+    /// No view, and no level, when `items` is empty, such as for a reply with
+    /// text only. `None` when they leave no room.
+    fn with_view(
+        &self,
+        messages: &[StoredMessage],
+        view_index: usize,
+        items: &[Item],
+        token_threshold: u64,
+    ) -> Result<Option<Viewed>, CoreError> {
+        if items.is_empty() {
+            return Ok(Some((messages.to_vec(), None)));
+        }
+        let base = self.estimate(messages)?;
+        let Some(room) = token_threshold.checked_sub(base.saturating_add(1)) else {
+            return Ok(None);
+        };
+        let view = reduce(
+            items,
+            room,
+            |text| {
+                let mut candidate = messages.to_vec();
+                candidate.insert(view_index, view_message(text));
+                self.estimate(&candidate)
+                    .unwrap_or(u64::MAX)
+                    .saturating_sub(base)
+            },
+            &self.texts.view,
+        );
+        let mut viewed = messages.to_vec();
+        viewed.insert(view_index, view_message(view.text()));
+        Ok(Some((viewed, Some(view.level()))))
+    }
+
+    /// `messages` with one message the user sent after the summary cut in the
+    /// middle to the room the rest leaves, the newest that can be, after the
+    /// reduced view of `items`, and the view's level. An injected message,
+    /// such as a context message, is never the one cut. A message the model has not
+    /// answered yet stays a message of its own, with its start and its end,
+    /// rather than a line of the view clipped to [`CLIPPED_CHARS`]: the view
+    /// reads as what came before, and the model would answer an older
+    /// request. The view is as detailed as it would be without the message,
+    /// and the message gets [`TRUNCATED_SUMMARY_SHARE`] of the room left, so
+    /// a steer or a short tool result after it does not start another
+    /// compaction. A message with text attachments keeps its own text whole
+    /// and has the attachments' text cut instead. A message whose own size is
+    /// within the excess cannot make room by being cut and is skipped, so
+    /// only large messages are searched. `None` when no message fits cut to
+    /// more than [`CLIPPED_CHARS`] characters of its text, or whole once the
+    /// blocks marked to be omitted from a cut are left out.
+    fn cut_user_message(
+        &self,
+        messages: &[StoredMessage],
+        view_index: usize,
+        items: &[Item],
+        token_threshold: u64,
+    ) -> Result<Option<Viewed>, CoreError> {
+        let excess = self.estimate(messages)?.saturating_sub(token_threshold);
+        for index in (view_index..messages.len()).rev() {
+            if !messages[index].is_sent_user_message()
+                || estimate(&messages[index..=index], &[], self.budget)? <= excess
+            {
+                continue;
+            }
+            let mut others = messages.to_vec();
+            let message = others.remove(index);
+            let Some((mut candidate, view)) =
+                self.with_view(&others, view_index, items, token_threshold)?
+            else {
+                continue;
+            };
+            let position = index + usize::from(!items.is_empty());
+            let rest = self.estimate(&candidate)?;
+            let budget = rest.saturating_add(
+                token_threshold
+                    .saturating_sub(rest)
+                    .saturating_mul(TRUNCATED_SUMMARY_SHARE)
+                    / 100,
+            );
+            candidate.insert(position, message);
+            let fitted = match fit_user_message_to_budget(
+                &candidate,
+                position,
+                self.tools,
+                budget,
+                self.budget.image_delivery,
+                self.budget.image_cost,
+            )? {
+                Some(fitted) => Some(fitted),
+                None => fit_attachments_to_budget(
+                    &candidate,
+                    position,
+                    self.tools,
+                    budget,
+                    self.budget.image_delivery,
+                    self.budget.image_cost,
+                )?,
+            };
+            if let Some((fitted, truncated)) = fitted
+                && (!truncated || kept_chars(&fitted[position].message) > CLIPPED_CHARS)
+            {
+                return Ok(Some((fitted, view)));
             }
         }
         Ok(None)
@@ -871,8 +1007,7 @@ fn collect_user_messages(
 ) -> Result<Vec<StoredMessage>, CoreError> {
     let candidates = messages
         .iter()
-        .filter(|stored| !stored.is_injected() && !stored.is_generated_system())
-        .filter(|stored| matches!(&stored.message, Message::User { .. }))
+        .filter(|stored| stored.is_sent_user_message())
         .collect::<Vec<_>>();
 
     let mut selected = Vec::new();
@@ -947,11 +1082,16 @@ const OMIT_FROM_CUT_META_KEY: &str = "core.omitFromCut";
 struct CutUserMessage {
     message: Message,
     omitted_only: bool,
+    /// Whether any of its text was cut in the middle, rather than kept whole.
+    truncated: bool,
 }
 
 fn approx_token_count(text: &str) -> usize {
     text.len().div_ceil(APPROX_BYTES_PER_TOKEN)
 }
+
+const TRUNCATION_MARKER_START: &str = "<system>";
+const TRUNCATION_MARKER_END: &str = " tokens truncated here for size</system>";
 
 pub(super) fn truncate_middle_to_tokens(text: &str, max_tokens: usize) -> String {
     if text.is_empty() {
@@ -975,7 +1115,7 @@ pub(super) fn truncate_middle_to_tokens(text: &str, max_tokens: usize) -> String
             .len()
             .div_ceil(APPROX_BYTES_PER_TOKEN);
         let next_marker =
-            format!("<system>{removed_tokens} tokens truncated here for size</system>");
+            format!("{TRUNCATION_MARKER_START}{removed_tokens}{TRUNCATION_MARKER_END}");
         if next_marker == marker {
             return format!("{}{}{}", &text[..prefix_end], marker, &text[suffix_start..]);
         }
@@ -996,28 +1136,22 @@ pub(super) fn truncate_middle_to_tokens(text: &str, max_tokens: usize) -> String
     )
 }
 
+/// The end of the longest prefix of `text` within `byte_budget`, at a char
+/// boundary.
 fn prefix_end(text: &str, byte_budget: usize) -> usize {
-    text.char_indices()
-        .map(|(index, character)| index + character.len_utf8())
-        .take_while(|end| *end <= byte_budget)
-        .last()
-        .unwrap_or(0)
+    text.floor_char_boundary(byte_budget)
 }
 
+/// The start of the longest suffix of `text` within `byte_budget`, at a char
+/// boundary.
 fn suffix_start(text: &str, byte_budget: usize) -> usize {
-    let target = text.len().saturating_sub(byte_budget);
-    text.char_indices()
-        .map(|(index, _)| index)
-        .find(|index| *index >= target)
-        .unwrap_or(text.len())
+    text.ceil_char_boundary(text.len().saturating_sub(byte_budget))
 }
 
 pub(in crate::core) fn latest_preserved_user_index(messages: &[StoredMessage]) -> Option<usize> {
-    messages.iter().rposition(|stored| {
-        !stored.is_injected()
-            && !stored.is_generated_system()
-            && matches!(stored.message, Message::User { .. })
-    })
+    messages
+        .iter()
+        .rposition(StoredMessage::is_sent_user_message)
 }
 
 pub(in crate::core) fn fit_latest_user_message_to_budget(
@@ -1030,18 +1164,20 @@ pub(in crate::core) fn fit_latest_user_message_to_budget(
     let Some(index) = latest_preserved_user_index(messages) else {
         return Ok(None);
     };
-    fit_user_message_to_budget(
+    Ok(fit_user_message_to_budget(
         messages,
         index,
         tools,
         token_threshold,
         image_delivery,
         image_cost,
-    )
+    )?
+    .map(|(fitted, _)| fitted))
 }
 
 /// Truncates the text user message at `index` to the longest that brings
-/// the messages under the threshold. `None` when the message has non-text
+/// the messages under the threshold, with whether its text was cut in the
+/// middle rather than kept whole. `None` when the message has non-text
 /// content or no truncation fits.
 fn fit_user_message_to_budget(
     messages: &[StoredMessage],
@@ -1050,7 +1186,7 @@ fn fit_user_message_to_budget(
     token_threshold: u64,
     image_delivery: ImageDeliveryMode,
     image_cost: ImageCostRule,
-) -> Result<Option<Vec<StoredMessage>>, CoreError> {
+) -> Result<Option<(Vec<StoredMessage>, bool)>, CoreError> {
     let mut candidate = messages.to_vec();
     let cut = longest_fitting_cut(
         &messages[index].message,
@@ -1065,8 +1201,114 @@ fn fit_user_message_to_budget(
     )?;
     Ok(cut.map(|cut| {
         candidate[index].message = cut.message;
-        candidate
+        (candidate, cut.truncated)
     }))
+}
+
+/// The user message at `index` with the text of each of its text attachments
+/// (embedded text resources) cut in the middle to the same longest length
+/// that brings the messages under `token_threshold`, and its text blocks
+/// marked to be omitted from a cut left out, as a text cut leaves them; its
+/// own text stays whole, and each attachment keeps its URI, type and
+/// metadata. With it, whether an attachment was cut rather than every one
+/// kept whole. `None` when the message holds no text attachment, holds content
+/// other than text and text attachments, such as an image, or no cut fits.
+fn fit_attachments_to_budget(
+    messages: &[StoredMessage],
+    index: usize,
+    tools: &[ToolDefinition],
+    token_threshold: u64,
+    image_delivery: ImageDeliveryMode,
+    image_cost: ImageCostRule,
+) -> Result<Option<(Vec<StoredMessage>, bool)>, CoreError> {
+    let Message::User { content, context } = &messages[index].message else {
+        return Ok(None);
+    };
+    let Some(attachment_tokens) = content
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Text(_) => Some(None),
+            ContentBlock::Resource(embedded) => match &embedded.resource {
+                ResourceContents::TextResourceContents { text, .. } => {
+                    Some(Some(approx_token_count(text)))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    let Some(largest) = attachment_tokens
+        .into_iter()
+        .flatten()
+        .max()
+        .filter(|&tokens| tokens > 0)
+    else {
+        return Ok(None);
+    };
+    let cut_to = |max_tokens: usize| Message::User {
+        content: content
+            .iter()
+            .filter(|block| !is_omitted_from_cut(block))
+            .map(|block| match block {
+                ContentBlock::Resource(embedded) => match &embedded.resource {
+                    ResourceContents::TextResourceContents {
+                        uri,
+                        mime_type,
+                        text,
+                        meta,
+                    } if approx_token_count(text) > max_tokens => {
+                        let mut cut = embedded.clone();
+                        cut.resource = ResourceContents::TextResourceContents {
+                            uri: uri.clone(),
+                            mime_type: mime_type.clone(),
+                            text: truncate_middle_to_tokens(text, max_tokens),
+                            meta: meta.clone(),
+                        };
+                        ContentBlock::Resource(cut)
+                    }
+                    _ => block.clone(),
+                },
+                _ => block.clone(),
+            })
+            .collect(),
+        context: *context,
+    };
+    let mut candidate = messages.to_vec();
+    let mut fits = |max_tokens: usize| {
+        candidate[index].message = cut_to(max_tokens);
+        Ok::<_, CoreError>(
+            estimate_model_input_tokens(&candidate, tools, image_delivery, image_cost)?
+                < token_threshold,
+        )
+    };
+    if fits(largest)? {
+        let mut fitted = messages.to_vec();
+        fitted[index].message = cut_to(largest);
+        return Ok(Some((fitted, false)));
+    }
+    // When the message's own text leaves no room, no length fits: one probe
+    // spares the search its estimates of the whole history.
+    if !fits(1)? {
+        return Ok(None);
+    }
+    let mut lower = 2;
+    let mut upper = largest.saturating_sub(1);
+    let mut fitted_tokens = 1;
+    while lower <= upper {
+        let tokens = lower + (upper - lower) / 2;
+        if fits(tokens)? {
+            fitted_tokens = tokens;
+            lower = tokens + 1;
+        } else {
+            upper = tokens - 1;
+        }
+    }
+    let mut fitted = messages.to_vec();
+    fitted[index].message = cut_to(fitted_tokens);
+    Ok(Some((fitted, true)))
 }
 
 /// The longest middle cut of a text user message, in text tokens up to
@@ -1098,13 +1340,7 @@ fn longest_fitting_cut(
     let retained = all_blocks
         .iter()
         .copied()
-        .filter(|block| {
-            block
-                .meta
-                .as_ref()
-                .and_then(|meta| meta.get(OMIT_FROM_CUT_META_KEY))
-                != Some(&serde_json::Value::Bool(true))
-        })
+        .filter(|block| !is_marked_omitted_from_cut(block))
         .collect::<Vec<_>>();
     let omitted_any = retained.len() < all_blocks.len()
         && retained.iter().any(|block| !block.text.trim().is_empty());
@@ -1171,7 +1407,55 @@ fn longest_fitting_cut(
             context: *context,
         },
         omitted_only: omitted_any && !truncated,
+        truncated,
     }))
+}
+
+/// The characters of a user message's text and text attachments that a cut
+/// kept, without the markers it put in their middle.
+fn kept_chars(message: &Message) -> usize {
+    let kept = |text: &str| text.chars().count() - truncation_marker_chars(text);
+    match message {
+        Message::User { content, .. } => content
+            .iter()
+            .map(|block| match block {
+                ContentBlock::Text(text) => kept(&text.text),
+                ContentBlock::Resource(embedded) => match &embedded.resource {
+                    ResourceContents::TextResourceContents { text, .. } => kept(text),
+                    _ => 0,
+                },
+                _ => 0,
+            })
+            .sum(),
+        _ => 0,
+    }
+}
+
+/// Whether `block` is a text block marked to be left out of a cut, such as
+/// context a hook added to the user's message.
+fn is_omitted_from_cut(block: &ContentBlock) -> bool {
+    matches!(block, ContentBlock::Text(text) if is_marked_omitted_from_cut(text))
+}
+
+fn is_marked_omitted_from_cut(text: &TextContent) -> bool {
+    text.meta
+        .as_ref()
+        .and_then(|meta| meta.get(OMIT_FROM_CUT_META_KEY))
+        == Some(&serde_json::Value::Bool(true))
+}
+
+/// The characters of the marker [`truncate_middle_to_tokens`] puts in the
+/// middle of `text`, 0 when it holds none.
+fn truncation_marker_chars(text: &str) -> usize {
+    let Some(end) = text
+        .find(TRUNCATION_MARKER_END)
+        .map(|at| at + TRUNCATION_MARKER_END.len())
+    else {
+        return 0;
+    };
+    text[..end]
+        .rfind(TRUNCATION_MARKER_START)
+        .map_or(0, |start| text[start..end].chars().count())
 }
 
 fn holds_image(message: &Message) -> bool {

@@ -14,6 +14,7 @@ import httpx2
 import pytest
 
 from tests.stubs.fake_platform_credentials import FakePlatformCredentials
+from vibe.app_server import _session_reply
 from vibe.app_server._connection_protocol import ClientCapabilities
 from vibe.app_server._host import HostRequestHandler
 from vibe.app_server._open_sessions import OpenSessions
@@ -21,7 +22,7 @@ from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._session_backend_port import SessionBackendHost
 from vibe.app_server._session_hosts import NO_SESSION_HOSTS, HostedSendParams
 from vibe.app_server._session_peers import SessionPeerError
-from vibe.app_server._session_reply import ReplyRoute, send_reply
+from vibe.app_server._session_reply import ReplyDropped, ReplyRoute, send_reply
 from vibe.app_server._unified_history_projection import project_history_entry
 from vibe.app_server._vibe_bot import (
     VibeBotCallRefused,
@@ -29,6 +30,8 @@ from vibe.app_server._vibe_bot import (
     VibeBotController,
     VibeBotLocalSessionGone,
     VibeBotLocalSessions,
+    VibeBotNotServed,
+    VibeBotReportResponse,
     _bot_thread_of_sender,
     answer_option,
     bot_sender_id,
@@ -1345,6 +1348,10 @@ async def test_a_start_delivery_starts_one_local_session_under_its_key_and_repor
         assert 'relation="peer"' in started["prompt"]
         assert "can't read files on this computer" in started["prompt"]
         assert "`send_to_session` with `session_id`" in started["prompt"]
+        # The bot's threads are not project sessions, so what the session tools
+        # say about the session that started the turn does not apply to them.
+        assert "not sessions of this project" in started["prompt"]
+        assert "`request_answer` is refused for them" in started["prompt"]
         assert client.reports == [
             {
                 "kind": "accepted",
@@ -2358,7 +2365,9 @@ def test_a_local_sessions_starter_reads_back_as_its_bot_and_thread(
 async def test_a_call_of_a_retired_local_session_tool_is_answered_with_what_replaced_it(
     sessions: VibeBotLocalSessions, tool: str
 ) -> None:
-    """A bot session from before `spawn_thread(kind: "code_local")` may still call one: it must not hang."""
+    """A bot session from before `start_session(kind: "code_local")` (then
+    `spawn_thread`) may still call one: it must not hang.
+    """
     api = _FakeSessionApi([
         _call("cb-old", tool, {"handle": "run-tests", "brief": "x"})
     ])
@@ -2370,7 +2379,10 @@ async def test_a_call_of_a_retired_local_session_tool_is_answered_with_what_repl
 
         [answer] = api.answers
         assert answer["callbackId"] == "cb-old"
-        assert 'spawn_thread(kind: "code_local")' in answer["error"]["message"]
+        # The tool's current name, and its name before the rename.
+        assert 'start_session(kind: "code_local")' in answer["error"]["message"]
+        assert "spawn_thread" in answer["error"]["message"]
+        assert "send_message" in answer["error"]["message"]
         assert client.started == [] and client.sent == [] and client.reports == []
     finally:
         await asyncio.gather(*controller.close(), return_exceptions=True)
@@ -2584,6 +2596,189 @@ async def test_a_session_the_client_no_longer_has_is_gone_and_any_other_failure_
         await client.stop_local(bot=BOT, local_session_id="ls-9", idempotency_key="k")
 
 
+class _ClientAnswering:
+    """The client's `vibebot/report` answers, one per call, then served."""
+
+    def __init__(self, answers: list[dict[str, Any]]) -> None:
+        self.answers = answers
+        self.calls = 0
+
+    async def _request_client(self, *_args: Any, **_kwargs: Any) -> Any:
+        self.calls += 1
+        answer = self.answers.pop(0) if self.answers else {"duplicate": False}
+        return VibeBotReportResponse.model_validate(answer)
+
+
+async def _send_a_turn_end_through_the_client(
+    sessions: VibeBotLocalSessions, server: _ClientAnswering
+) -> Any:
+    """What the app server does with an owed reply, through the real client
+    request and the real retrying send.
+    """
+    sessions.reporter = _VibeBotClientRequests(cast(Any, server)).report
+
+    class _ThroughTheHost:
+        def client_capabilities(self) -> ClientCapabilities:
+            return ClientCapabilities(session_peers=True)
+
+        async def send_to_peer_session(
+            self, params: SessionPeerSendParams
+        ) -> SessionPeerSendResponse:
+            return await sessions.deliver_reply(cast(HostedSendParams, params))
+
+    async def sender() -> SessionMessageSender:
+        return SessionMessageSender(session_id="ls-1")
+
+    async def final(_turn: str) -> str | None:
+        return None
+
+    route = ReplyRoute(
+        peers=cast(Any, _ThroughTheHost()),
+        hosts=vibe_bot_session_hosts(sessions),
+        session_id="ls-1",
+        sender=sender,
+        busy=lambda: False,
+        final_message=final,
+    )
+    owed = OwedReply(
+        to_session_id=bot_sender_id("vibe-bot--qa--default", "local_qa"),
+        turn_id="turn-1",
+    )
+    async with asyncio.timeout(5):
+        return await send_reply(route, owed, "The user stopped its turn.")
+
+
+@pytest.mark.asyncio
+async def test_a_reply_to_a_bot_its_desktop_says_the_user_does_not_have_is_dropped_not_retried(
+    sessions: VibeBotLocalSessions,
+) -> None:
+    server = _ClientAnswering([
+        {"duplicate": False, "notServed": "unknown_bot"},
+        {"duplicate": False, "notServed": "unknown_bot"},
+    ])
+
+    sent = await _send_a_turn_end_through_the_client(sessions, server)
+
+    assert isinstance(sent, ReplyDropped)
+    assert sent.reason == "refused"
+    assert server.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_a_reply_to_a_bot_its_desktop_holds_is_kept_owed_and_not_retried(
+    sessions: VibeBotLocalSessions,
+) -> None:
+    server = _ClientAnswering([
+        {"duplicate": False, "notServed": "held"},
+        {"duplicate": False, "notServed": "held"},
+    ])
+
+    sent = await _send_a_turn_end_through_the_client(sessions, server)
+
+    assert sent == "kept"
+    assert server.calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["unknown_bot", "starting", "held"])
+async def test_a_bot_its_desktop_does_not_serve_fails_every_other_report_as_it_did_before(
+    sessions: VibeBotLocalSessions, reason: str
+) -> None:
+    """Only a turn's end acts on the reason: a tool claim or a start's refusal
+    never reads it as the bot refusing them.
+    """
+    sessions.reporter = _VibeBotClientRequests(
+        cast(Any, _ClientAnswering([{"duplicate": False, "notServed": reason}]))
+    ).report
+
+    with pytest.raises(RuntimeError) as raised:
+        await sessions.reporter(BOT, {"kind": "tool_claimed"})
+
+    assert not isinstance(raised.value, VibeBotCallRefused)
+
+
+@pytest.mark.asyncio
+async def test_a_bot_stuck_starting_is_warned_about_once_and_forgotten_once_served(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = [100.0]
+    server = _ClientAnswering([
+        {"duplicate": False, "notServed": "starting"} for _ in range(5)
+    ])
+    client = _VibeBotClientRequests(cast(Any, server), clock=lambda: now[0])
+
+    async def report() -> None:
+        with pytest.raises(VibeBotNotServed):
+            await client.report(BOT, {"kind": "turn_ended"})
+
+    caplog.set_level("WARNING", logger="vibe")
+    await report()
+    now[0] += 100
+    await report()
+    now[0] += 100
+    await report()
+    assert "stuck" not in caplog.text
+    now[0] += 101
+    await report()
+    await report()
+
+    assert caplog.text.count("stuck") == 1
+    assert getattr(caplog.records[-1], "bot", None) == BOT
+    assert BOT not in caplog.text
+
+    assert await client.report(BOT, {"kind": "turn_ended"}) is False
+    server.answers.extend([{"duplicate": False, "notServed": "starting"}] * 4)
+    caplog.clear()
+    now[0] += 1000
+    await report()
+    now[0] += 100
+    await report()
+    now[0] += 100
+    await report()
+    assert "stuck" not in caplog.text
+    now[0] += 101
+    await report()
+    assert caplog.text.count("stuck") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_bot_that_stops_reporting_starting_for_a_while_is_not_stuck_when_it_returns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = [100.0]
+    server = _ClientAnswering([
+        {"duplicate": False, "notServed": "starting"} for _ in range(3)
+    ])
+    client = _VibeBotClientRequests(cast(Any, server), clock=lambda: now[0])
+    caplog.set_level("WARNING", logger="vibe")
+
+    for gap in (0, 10_000, 10):
+        now[0] += gap
+        with pytest.raises(VibeBotNotServed):
+            await client.report(BOT, {"kind": "turn_ended"})
+
+    assert "stuck" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_reply_to_a_bot_its_desktop_has_not_loaded_yet_is_sent_again_until_it_lands(
+    sessions: VibeBotLocalSessions, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The startup race: a real byte's reply sent before the byte list is read
+    must not be lost.
+    """
+    monkeypatch.setattr(_session_reply, "SEND_RETRY_SECONDS", 0.01)
+    server = _ClientAnswering([
+        {"duplicate": False, "notServed": "starting"},
+        {"duplicate": False, "notServed": "starting"},
+    ])
+
+    sent = await _send_a_turn_end_through_the_client(sessions, server)
+
+    assert sent == "delivered"
+    assert server.calls == 3
+
+
 class _HostWithArtifacts:
     def __init__(self, artifacts: list[PublicSessionArtifact]) -> None:
         self._artifacts = artifacts
@@ -2599,6 +2794,9 @@ class _HostWithArtifacts:
         raise NotImplementedError
 
     async def sync_artifacts(self, params: Any) -> Any:
+        raise NotImplementedError
+
+    async def run_artifact_action(self, params: Any) -> Any:
         raise NotImplementedError
 
     def subscribe_artifacts(self, notify: Any) -> Callable[[], None]:

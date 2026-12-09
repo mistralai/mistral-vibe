@@ -46,7 +46,7 @@ fn tmux_mouse_off_overrides_the_capture_setting() {
         assert_eq!(tmux::client_termtype().as_deref(), termtype, "{answer}");
         let calls = std::fs::read_to_string(&log).unwrap();
         assert!(
-            calls.ends_with("display-message -p -t %3 #{mouse}\t#{client_termtype}\t#{extended-keys}\t#{client_termfeatures}\n"),
+            calls.ends_with("display-message -p -t %3 #{mouse}\t#{client_termtype}\t#{extended-keys}\t#{client_termfeatures}\t#{version}\n"),
             "{calls}"
         );
         assert_eq!(tmux::keys(), tmux::Keys::default(), "{answer}");

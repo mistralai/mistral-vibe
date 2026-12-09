@@ -155,6 +155,14 @@ class ConfigView(ProtocolModel):
     enable_pr_monitoring: bool = True
     # Hides or shows the storage UI only: storage/usage/* answer either way.
     experimental_enable_storage_usage: bool = False
+    # The user's or the organization's choice, which the Rust client caches
+    # for its next launches; VIBE_EXPERIMENTAL_SHARED_APP_SERVER is the
+    # client's own and never reaches it. Absent from an older server: off.
+    experimental_shared_app_server: bool = False
+    # Whether the organization's config set it: the client then ignores
+    # VIBE_EXPERIMENTAL_SHARED_APP_SERVER, as the admin layer wins over the
+    # environment for every other setting.
+    experimental_shared_app_server_enforced: bool = False
     models: list[ModelConfigView]
     transcribe_models: list[str]
     tts_models: list[str]

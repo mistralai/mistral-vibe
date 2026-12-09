@@ -95,7 +95,7 @@ fn mixed_waits_fail_without_blocking_valid_sibling_tools() {
             result.clone(),
             running("mixed-wait")
                 .dispatch(llm_call(1))
-                .observe_completed_tool_result(&read, &result),
+                .observe_completed_tool_result(&read, &result, 1),
         )
         .only_action();
     runtime.assert_last_model_message_update(
@@ -146,7 +146,7 @@ fn direct_wait_retains_its_deadline_and_returns_to_the_model() {
         1_700_000_030_000,
         running("waiting")
             .dispatch(llm_call(1))
-            .observe_tool_result(&wait, &result)
+            .observe_tool_result(&wait, &result, 30000)
             .observe_tool_execution_finished("wait-1", json!({
                 "type": "success", "content": [], "structured_content": {"reason": "timeout"}
             })),

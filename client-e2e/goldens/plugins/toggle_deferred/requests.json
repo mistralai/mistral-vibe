@@ -1,0 +1,36 @@
+[
+ {
+  "method": "plugin_catalog/read",
+  "params": {
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "plugins/local/list",
+  "params": {
+   "projectRoot": "<cwd>",
+   "trustWorkspace": false
+  }
+ },
+ {
+  "method": "plugins/local/setEnabled",
+  "params": {
+   "enabled": true,
+   "name": "herdr",
+   "projectRoot": "<cwd>",
+   "trustWorkspace": false
+  }
+ },
+ {
+  "method": "plugin_catalog/read",
+  "params": {
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "plugin/reload",
+  "params": {
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ }
+]

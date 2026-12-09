@@ -13,13 +13,21 @@ import respx
 
 from tests.app_server.backend_contract._background_processes import (
     act,
+    last_text,
     open_auto_approved_session,
     process_ids,
     process_starting_model,
 )
 from tests.app_server.backend_contract.conftest import connect_backend_contract_host
 from vibe.app_server._process_services import ProcessServices
-from vibe.app_server.models import PublicMessageEntry
+from vibe.app_server.events import TurnCompleted
+from vibe.app_server.models import (
+    GoalNoticeDetail,
+    PublicCheckpointEntry,
+    PublicMessageEntry,
+    PublicNoticeEntry,
+    PublicTurnStatus,
+)
 from vibe.app_server.protocol import (
     AppServerResponseError,
     ClientCapabilities,
@@ -750,6 +758,361 @@ async def test_a_turn_after_rewinding_past_a_compaction_is_answered_below_its_me
     ]
 
 
+def _checkpoint(session: AppServerSession) -> PublicCheckpointEntry:
+    checkpoints = [
+        entry for entry in session.history if isinstance(entry, PublicCheckpointEntry)
+    ]
+    assert checkpoints, f"No checkpoint in {session.history}"
+    return checkpoints[-1]
+
+
+@pytest.mark.asyncio
+async def test_summarizing_from_a_message_keeps_the_turns_before_it_and_a_summary(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[[str], httpx.Response],
+    backend_contract_persistent_session: AppServerSession,
+) -> None:
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            backend_contract_mistral_response("First answer"),
+            backend_contract_mistral_response("Second answer"),
+            backend_contract_mistral_response(
+                "<summary>Second was explored.</summary>"
+            ),
+            backend_contract_mistral_response("Third answer"),
+        ]
+    )
+    session = backend_contract_persistent_session
+    await act(session, "First", "user-1")
+    await act(session, "Second", "user-2")
+    session_id = session.session_id
+    entry_id = _user_entry_id(session, "Second")
+
+    result = await session.resources.sessions.summarize(entry_id, scope="from_here")
+
+    assert result.summary == "Second was explored."
+    assert session.session_id == session_id
+    assert _texts(session) == ["First", "First answer"]
+    checkpoint = _checkpoint(session)
+    assert checkpoint.kind == "summary"
+    assert checkpoint.message == "Conversation summarized"
+    assert checkpoint.details == {
+        "entryId": entry_id,
+        "summary": "Second was explored.",
+        "scope": "from_here",
+    }
+    assert session.state.latest_turn is None
+
+    await act(session, "Third", "user-3")
+
+    prompt = _last_prompt(backend_contract_mistral_api)
+    assert "First answer" in prompt
+    assert "Second answer" not in prompt
+    assert any("Second was explored." in text for text in prompt)
+    assert not any("previous_user_messages" in text for text in prompt)
+    assert _texts(session) == ["First", "First answer", "Third", "Third answer"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_summary_leaves_the_conversation_whole(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[[str], httpx.Response],
+    backend_contract_persistent_session: AppServerSession,
+) -> None:
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            backend_contract_mistral_response("First answer"),
+            backend_contract_mistral_response("Second answer"),
+            httpx.Response(400, json={"message": "provider rejected the request"}),
+        ]
+    )
+    session = backend_contract_persistent_session
+    await act(session, "First", "user-1")
+    await act(session, "Second", "user-2")
+
+    with pytest.raises(AppServerResponseError) as exc_info:
+        await session.resources.sessions.summarize(
+            _user_entry_id(session, "Second"), scope="from_here"
+        )
+
+    assert "Could not summarize the conversation" in exc_info.value.error.message
+    assert _texts(session) == ["First", "First answer", "Second", "Second answer"]
+
+
+@pytest.mark.asyncio
+async def test_summarizing_up_to_a_message_keeps_it_after_a_summary_of_what_came_before(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[[str], httpx.Response],
+    backend_contract_persistent_session: AppServerSession,
+) -> None:
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            backend_contract_mistral_response("First answer"),
+            backend_contract_mistral_response("Second answer"),
+            backend_contract_mistral_response("<summary>First was explored.</summary>"),
+            backend_contract_mistral_response("Third answer"),
+        ]
+    )
+    session = backend_contract_persistent_session
+    await act(session, "First", "user-1")
+    await act(session, "Second", "user-2")
+
+    result = await session.resources.sessions.summarize(
+        _user_entry_id(session, "Second"),
+        scope="up_to_here",
+        extra_instructions="Mention the parser.",
+    )
+
+    summary_request = _last_prompt(backend_contract_mistral_api)
+    assert any("Mention the parser." in text for text in summary_request)
+    assert result.summary == "First was explored."
+    assert _texts(session) == ["Second", "Second answer"]
+    checkpoint = _checkpoint(session)
+    assert session.history[0] == checkpoint
+    assert checkpoint.details == {
+        "entryId": _user_entry_id(session, "Second"),
+        "summary": "First was explored.",
+        "scope": "up_to_here",
+    }
+
+    await act(session, "Third", "user-3")
+
+    prompt = _last_prompt(backend_contract_mistral_api)
+    assert "First answer" not in prompt
+    summary_index = next(
+        index for index, text in enumerate(prompt) if "First was explored." in text
+    )
+    assert summary_index < prompt.index("Second answer")
+    assert _texts(session) == ["Second", "Second answer", "Third", "Third answer"]
+
+
+@pytest.mark.asyncio
+async def test_a_summary_up_to_a_message_after_a_compaction_carries_the_compacted_context(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[[str], httpx.Response],
+    backend_contract_persistent_session: AppServerSession,
+) -> None:
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            backend_contract_mistral_response("First answer"),
+            backend_contract_mistral_response("Second answer"),
+            backend_contract_mistral_response(
+                "<summary>The tokenizer drops a trailing comma.</summary>"
+            ),
+            backend_contract_mistral_response("Third answer"),
+            backend_contract_mistral_response("<summary>Parser work.</summary>"),
+        ]
+    )
+    session = backend_contract_persistent_session
+    await act(session, "First", "user-1")
+    await act(session, "Second", "user-2")
+    await session.compact()
+    await act(session, "Third", "user-3")
+
+    await session.resources.sessions.summarize(
+        _user_entry_id(session, "Third"), scope="up_to_here"
+    )
+
+    summary_request = _last_prompt(backend_contract_mistral_api)
+    assert any(
+        "The tokenizer drops a trailing comma." in text for text in summary_request
+    )
+
+
+@pytest.mark.asyncio
+async def test_rewind_read_says_whether_conversation_precedes_the_message(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[[str], httpx.Response],
+    backend_contract_persistent_session: AppServerSession,
+) -> None:
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            backend_contract_mistral_response("First answer"),
+            backend_contract_mistral_response("Second answer"),
+        ]
+    )
+    session = backend_contract_persistent_session
+    await act(session, "First", "user-1")
+    await act(session, "Second", "user-2")
+
+    first = await session.resources.sessions.rewind_read(
+        _user_entry_id(session, "First")
+    )
+    second = await session.resources.sessions.rewind_read(
+        _user_entry_id(session, "Second")
+    )
+
+    assert first.has_earlier is False
+    assert second.has_earlier is True
+
+
+@pytest.mark.asyncio
+async def test_a_turn_sent_while_summarizing_is_refused_and_the_summary_lands(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[[str], httpx.Response],
+    backend_contract_persistent_session: AppServerSession,
+) -> None:
+    session = backend_contract_persistent_session
+    summary_started = asyncio.Event()
+    release_summary = asyncio.Event()
+    answers = iter(["First answer", "Second answer"])
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if b"conversation_transcript" in request.content:
+            summary_started.set()
+            await release_summary.wait()
+            return backend_contract_mistral_response(
+                "<summary>Second was explored.</summary>"
+            )
+        return backend_contract_mistral_response(next(answers))
+
+    backend_contract_mistral_api.mock(side_effect=respond)
+    await act(session, "First", "user-1")
+    await act(session, "Second", "user-2")
+
+    summarizing = asyncio.create_task(
+        session.resources.sessions.summarize(
+            _user_entry_id(session, "Second"), scope="from_here"
+        )
+    )
+    await summary_started.wait()
+    with pytest.raises(AppServerResponseError) as exc_info:
+        await act(session, "Third", "user-3")
+    release_summary.set()
+    result = await summarizing
+
+    assert exc_info.value.error.code is ProtocolErrorCode.CONFLICT
+    assert result.summary == "Second was explored."
+    assert _texts(session) == ["First", "First answer"]
+
+
+@pytest.mark.asyncio
+async def test_a_compaction_asked_while_summarizing_is_refused_and_the_summary_lands(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[[str], httpx.Response],
+    backend_contract_persistent_session: AppServerSession,
+) -> None:
+    session = backend_contract_persistent_session
+    summary_started = asyncio.Event()
+    release_summary = asyncio.Event()
+    answers = iter(["First answer", "Second answer"])
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if b"conversation_transcript" in request.content:
+            summary_started.set()
+            await release_summary.wait()
+            return backend_contract_mistral_response(
+                "<summary>Second was explored.</summary>"
+            )
+        return backend_contract_mistral_response(next(answers))
+
+    backend_contract_mistral_api.mock(side_effect=respond)
+    await act(session, "First", "user-1")
+    await act(session, "Second", "user-2")
+
+    summarizing = asyncio.create_task(
+        session.resources.sessions.summarize(
+            _user_entry_id(session, "Second"), scope="from_here"
+        )
+    )
+    await summary_started.wait()
+    with pytest.raises(AppServerResponseError) as exc_info:
+        await session.resources.sessions.compact()
+    release_summary.set()
+    result = await summarizing
+
+    assert exc_info.value.error.code is ProtocolErrorCode.CONFLICT
+    assert result.summary == "Second was explored."
+    assert _texts(session) == ["First", "First answer"]
+
+
+@pytest.mark.asyncio
+async def test_a_prompt_queued_while_summarizing_runs_after_the_summary(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[[str], httpx.Response],
+    backend_contract_persistent_session: AppServerSession,
+    session_api_path: bool,
+) -> None:
+    """*Prepare*: A Session summarizing from its second message, the summary's
+        model call held.
+    *Do*: Queue a prompt, then let the summary finish.
+    *Assert*: On the Session API path, where the app server owns the queue, the
+        prompt is accepted and its Turn runs after the summary, on the
+        summarized history. On the direct path, it is refused as a conflict.
+    """
+    # Prepare
+    session = backend_contract_persistent_session
+    summary_started = asyncio.Event()
+    release_summary = asyncio.Event()
+    answers = iter(["First answer", "Second answer", "Queued answer"])
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if b"conversation_transcript" in request.content:
+            summary_started.set()
+            await release_summary.wait()
+            return backend_contract_mistral_response(
+                "<summary>Second was explored.</summary>"
+            )
+        return backend_contract_mistral_response(next(answers))
+
+    backend_contract_mistral_api.mock(side_effect=respond)
+    await act(session, "First", "user-1")
+    await act(session, "Second", "user-2")
+    queued_done = asyncio.Event()
+    queued_id: list[str] = []
+
+    async def follow() -> None:
+        async for event in session.events():
+            if (
+                isinstance(event, TurnCompleted)
+                and event.turn.queue_item_id is not None
+                and event.turn.queue_item_id in queued_id
+            ):
+                queued_done.set()
+                return
+
+    following = asyncio.create_task(follow())
+    summarizing = asyncio.create_task(
+        session.resources.sessions.summarize(
+            _user_entry_id(session, "Second"), scope="from_here"
+        )
+    )
+    refused: AppServerResponseError | None = None
+    try:
+        await asyncio.wait_for(summary_started.wait(), timeout=10)
+
+        # Do
+        try:
+            queued = await session.enqueue("Then this")
+            queued_id.append(queued.id)
+        except AppServerResponseError as exc:
+            refused = exc
+        release_summary.set()
+        await asyncio.wait_for(summarizing, timeout=10)
+        if refused is None:
+            await asyncio.wait_for(queued_done.wait(), timeout=10)
+    finally:
+        release_summary.set()
+        following.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await following
+        await asyncio.gather(summarizing, return_exceptions=True)
+
+    # Assert
+    if not session_api_path:
+        assert refused is not None
+        assert refused.error.code is ProtocolErrorCode.CONFLICT
+        assert "summary" in refused.error.message
+        return
+    assert refused is None
+    prompt = _last_prompt(backend_contract_mistral_api)
+    assert "Second answer" not in prompt
+    summary_index = next(
+        index for index, text in enumerate(prompt) if "Second was explored." in text
+    )
+    assert summary_index < prompt.index("Then this")
+
+
 _REWIND_STOP = "was stopped when the conversation was rewound"
 
 
@@ -853,3 +1216,196 @@ async def test_a_rewind_that_stops_background_processes_tells_the_model_about_ke
     )
     assert f"Background process {processes['sleep 30']} {_REWIND_STOP}" in prompt
     assert processes["sleep 31"] not in prompt
+
+
+def _process_starting_goal_model(
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> Callable[[httpx.Request], httpx.Response]:
+    """``First`` starts ``sleep 30``; a goal continuation starts ``sleep 31``,
+    then pauses the goal.
+    """
+    start_first = process_starting_model(
+        backend_contract_mistral_response, {"First": "sleep 30"}
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        last = json.loads(request.content)["messages"][-1]
+        if last["role"] == "tool":
+            return backend_contract_mistral_response("Done.")
+        if not last_text(last).startswith("Continue working toward the session goal"):
+            return start_first(request)
+        code = "async function main() { return tools.process.start({command: 'sleep 31'}); }"
+        return backend_contract_mistral_response(
+            "",
+            tool_calls=[
+                {
+                    "id": "call_goal_process",
+                    "index": 0,
+                    "function": {
+                        "name": "run_typescript",
+                        "arguments": json.dumps({"code": code}),
+                    },
+                },
+                {
+                    "id": "call_goal_pause",
+                    "index": 1,
+                    "function": {
+                        "name": "update_goal",
+                        "arguments": json.dumps({"status": "paused"}),
+                    },
+                },
+            ],
+        )
+
+    return respond
+
+
+@pytest.mark.parametrize("inplace", [True, False], ids=["in-place", "fork"])
+@pytest.mark.asyncio
+async def test_a_rewind_to_a_goal_start_handles_background_processes(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_persistent_config: None,
+    process_services: ProcessServices,
+    tmp_path: Path,
+    inplace: bool,
+) -> None:
+    """*Prepare*: A turn that left ``sleep 30`` running, then a goal whose
+        continuation started ``sleep 31`` and paused the goal.
+    *Do*: Rewind to the goal's "Goal set" notice, then again stopping processes,
+        then send a message.
+    *Assert*: The first rewind is refused for the running processes, not for an
+        unknown entry. The second lands: the next model call hears that
+        ``sleep 30`` was stopped, and nothing of ``sleep 31``, which the goal's
+        dropped turn started.
+    """
+    # Prepare
+    backend_contract_mistral_api.mock(
+        side_effect=_process_starting_goal_model(backend_contract_mistral_response)
+    )
+    connection, session = await open_auto_approved_session(process_services, tmp_path)
+    try:
+        await act(session, "First", "user-1")
+        await session.resources.goal.set(objective="Watch the logs")
+        async with asyncio.timeout(10):
+            while len(process_ids(session)) < 2 or (
+                session.state.latest_turn is not None
+                and session.state.latest_turn.status is PublicTurnStatus.IN_PROGRESS
+            ):
+                await asyncio.sleep(0.02)
+        goal_set = next(
+            entry.id
+            for entry in session.history
+            if isinstance(entry, PublicNoticeEntry)
+            and isinstance(entry.detail, GoalNoticeDetail)
+            and entry.detail.event == "set"
+        )
+        processes = process_ids(session)
+
+        # Do
+        with pytest.raises(AppServerResponseError) as refused:
+            await session.resources.sessions.rewind(
+                goal_set, restore_files=False, inplace=inplace
+            )
+        await session.resources.sessions.rewind(
+            goal_set,
+            restore_files=False,
+            inplace=inplace,
+            stop_background_processes=True,
+        )
+        await act(session, "Third", "user-3")
+        prompt = "\n".join(_last_prompt(backend_contract_mistral_api))
+    finally:
+        await session.close()
+        await connection.host.close()
+
+    # Assert
+    assert refused.value.error.code is ProtocolErrorCode.CONFLICT
+    refusal = refused.value.error.data
+    assert isinstance(refusal, dict)
+    assert refusal["reason"] == "background_processes_running"
+    details = refusal["details"]
+    assert isinstance(details, dict)
+    assert isinstance(details["processes"], list)
+    assert sorted(details["processes"], key=str) == sorted(
+        (
+            {"process_id": process_id, "command": command}
+            for command, process_id in processes.items()
+        ),
+        key=str,
+    )
+    assert f"Background process {processes['sleep 30']} {_REWIND_STOP}" in prompt
+    assert processes["sleep 31"] not in prompt
+
+
+@pytest.mark.asyncio
+async def test_a_summary_anchored_on_a_goal_start_is_refused(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_persistent_config: None,
+    process_services: ProcessServices,
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A turn, then a goal whose continuation ran and paused it.
+    *Do*: Summarize from the goal's "Goal set" notice, which a rewind accepts.
+    *Assert*: The summary is refused as not found: a summary anchors on a user
+        message only. The history is unchanged.
+    """
+
+    # Prepare
+    def respond(request: httpx.Request) -> httpx.Response:
+        last = json.loads(request.content)["messages"][-1]
+        if last["role"] == "tool":
+            return backend_contract_mistral_response("Done.")
+        if not last_text(last).startswith("Continue working toward the session goal"):
+            return backend_contract_mistral_response("First answer")
+        return backend_contract_mistral_response(
+            "",
+            tool_calls=[
+                {
+                    "id": "call_goal_pause",
+                    "index": 0,
+                    "function": {
+                        "name": "update_goal",
+                        "arguments": json.dumps({"status": "paused"}),
+                    },
+                }
+            ],
+        )
+
+    backend_contract_mistral_api.mock(side_effect=respond)
+    connection, session = await open_auto_approved_session(process_services, tmp_path)
+    try:
+        await act(session, "First", "user-1")
+        await session.resources.goal.set(objective="Watch the logs")
+        async with asyncio.timeout(10):
+            while not any(
+                isinstance(entry, PublicNoticeEntry)
+                and isinstance(entry.detail, GoalNoticeDetail)
+                and entry.detail.event == "paused"
+                for entry in session.history
+            ) or (
+                session.state.latest_turn is not None
+                and session.state.latest_turn.status is PublicTurnStatus.IN_PROGRESS
+            ):
+                await asyncio.sleep(0.02)
+        goal_set = next(
+            entry.id
+            for entry in session.history
+            if isinstance(entry, PublicNoticeEntry)
+            and isinstance(entry.detail, GoalNoticeDetail)
+            and entry.detail.event == "set"
+        )
+        before = [entry.id for entry in session.history]
+
+        # Do
+        with pytest.raises(AppServerResponseError) as refused:
+            await session.resources.sessions.summarize(goal_set, scope="from_here")
+        after = [entry.id for entry in session.history]
+    finally:
+        await session.close()
+        await connection.host.close()
+
+    # Assert
+    assert refused.value.error.code is ProtocolErrorCode.NOT_FOUND
+    assert after == before

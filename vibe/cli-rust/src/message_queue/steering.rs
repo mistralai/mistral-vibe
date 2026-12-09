@@ -54,7 +54,11 @@ pub fn steer_pending(app: &mut App, client: &Arc<Client>) -> bool {
     };
     let server_message_id = item.server_message_id.clone();
     if app.queue.replacement_in_flight(&server_message_id)
-        || app.queue.items.iter().any(|item| !item.sent)
+        || app
+            .queue
+            .items
+            .iter()
+            .any(|item| !item.sent && !crate::commands::compact_queue::is_held(app, item))
     {
         app.queue.steer_after_replace = true;
         if !app.queue.replacement_in_flight(&server_message_id) {

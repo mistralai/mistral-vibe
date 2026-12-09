@@ -10,7 +10,7 @@ use super::super::super::{pulse, theme};
 use crate::selection::{fold, Fold};
 use crate::server::CheckpointEntry;
 use crate::transcript::grouping::{
-    compaction_failed, paints_compaction, paints_resumed, RELOCATION,
+    compaction_failed, paints_compaction, paints_resumed, RELOCATION, SUMMARY,
 };
 use crate::utils::clean;
 
@@ -84,17 +84,24 @@ pub(super) fn push_command_error(lines: &mut LinkedLines, text: &str, width: u16
 
 /// A client checkpoint and a resumed turn settle as a status message; a server
 /// compaction paints as a compact status row; a move to another folder paints
-/// as a status naming both folders; other server checkpoints paint nothing.
+/// as a status naming both folders; a summary paints as a row that unfolds its
+/// summary; other server checkpoints paint nothing.
 pub(super) fn push_checkpoint(
     lines: &mut LinkedLines,
     checkpoint: &CheckpointEntry,
     width: u16,
-    local: bool,
+    (local, expanded): (bool, bool),
     in_progress: bool,
     pulse_frame: usize,
 ) {
     let message = checkpoint.message.as_deref().unwrap_or(&checkpoint.kind);
-    if local || paints_resumed(checkpoint) {
+    if !local && checkpoint.kind == SUMMARY {
+        let summary = checkpoint
+            .details
+            .get("summary")
+            .and_then(|value| value.as_str());
+        push_summary(lines, message, summary.unwrap_or_default(), expanded, width);
+    } else if local || paints_resumed(checkpoint) {
         push_settled(lines, message);
     } else if checkpoint.kind == RELOCATION {
         // Markdown like a command's status row: the folders show as code.
@@ -103,6 +110,26 @@ pub(super) fn push_checkpoint(
     } else if paints_compaction(checkpoint) {
         let failed = compaction_failed(checkpoint);
         push_compact_status(lines, message, in_progress, failed, pulse_frame);
+    }
+}
+
+/// The `⏵ Conversation summarized` row; unfolded, the summary below it.
+fn push_summary(lines: &mut LinkedLines, message: &str, summary: &str, expanded: bool, width: u16) {
+    let style = theme::muted_style();
+    lines.push_gap();
+    lines.push(Line::from(vec![
+        Span::styled(format!("{} ", super::expand_marker(expanded)), style),
+        Span::styled(message.to_owned(), style),
+    ]));
+    if !expanded {
+        return;
+    }
+    let body_width = width.saturating_sub(4) as usize;
+    for line in summary.lines() {
+        for (row, gap) in fold::wrap_hard(line, body_width) {
+            let row = Line::from(Span::styled(format!("  {row}"), style));
+            lines.push_folded(row, Fold::hung(gap, 2));
+        }
     }
 }
 

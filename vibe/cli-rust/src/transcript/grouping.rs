@@ -121,6 +121,23 @@ pub fn is_question(entry: &HistoryEntry) -> bool {
     matches!(entry, HistoryEntry::Effect(effect) if effect.is_question())
 }
 
+/// Entries that show open until the user folds them: a question, and the user's
+/// own `!` command, whose output is what they asked to see.
+pub fn opens_unfolded(entry: &HistoryEntry) -> bool {
+    is_question(entry) || is_manual_shell(entry)
+}
+
+/// A user's `!` command: the standalone `shell` tool, not an agent's bash call.
+fn is_manual_shell(entry: &HistoryEntry) -> bool {
+    let HistoryEntry::Effect(effect) = entry else {
+        return false;
+    };
+    effect
+        .detail
+        .as_ref()
+        .is_some_and(|detail| detail.tool_name.as_deref() == Some("shell"))
+}
+
 /// Answered questions: the user's input, which sits outside `Worked for` groups like a steer.
 pub fn is_answered_question(entry: &HistoryEntry) -> bool {
     matches!(entry, HistoryEntry::Effect(effect) if effect.is_answered())
@@ -136,7 +153,7 @@ pub fn effect_kind(entry: &HistoryEntry) -> Option<&str> {
 /// Whether the entry paints no transcript row: a callback (the approval panel
 /// is transient), a server notice that only drives side effects (`push_notice`
 /// in `ui/transcript/entry/notice.rs` is the dispatch this must mirror), a
-/// server checkpoint other than a painted compaction, resume or model change, or an
+/// server checkpoint other than a painted compaction, resume, summary or model change, or an
 /// unrecognized type. Such rows must not break a run of tool calls into
 /// consecutive blocks: all calls between them collapse into one block.
 pub fn renders_nothing(entry: &HistoryEntry, local: bool) -> bool {
@@ -149,6 +166,7 @@ pub fn renders_nothing(entry: &HistoryEntry, local: bool) -> bool {
             !local
                 && !(checkpoint.kind == "model_change"
                     || checkpoint.kind == RELOCATION
+                    || checkpoint.kind == SUMMARY
                     || paints_compaction(checkpoint)
                     || paints_resumed(checkpoint))
         }
@@ -162,6 +180,9 @@ pub fn renders_nothing(entry: &HistoryEntry, local: bool) -> bool {
 
 /// The checkpoint a session's move to another folder (`/cd`) leaves in its history.
 pub const RELOCATION: &str = "relocation";
+
+/// The checkpoint standing for a summarized part of the history; its details hold the summary.
+pub const SUMMARY: &str = "summary";
 
 /// Whether a server checkpoint paints as a compaction row. `/compact` paints its
 /// own local row, so a manual compaction paints none, live or resumed.

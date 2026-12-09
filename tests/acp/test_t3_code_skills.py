@@ -21,6 +21,8 @@ _T3_CODE = "t3-code-provider-test"
 
 def _agent(client_name: str) -> tuple[VibeAcpAgent, AcpSession, FakeClient]:
     app_server = MagicMock(spec=AppServerSession)
+    app_server.turn_active = False
+    app_server.unsolicited_events_pending = False
     app_server.resources = MagicMock()
     app_server.resources.runtime.stats = AgentStatsSnapshot()
     app_server.resources.runtime.skills = [

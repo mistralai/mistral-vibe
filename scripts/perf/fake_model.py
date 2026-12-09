@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from dataclasses import dataclass
+import errno
 import hashlib
 import json
 from pathlib import Path
@@ -392,6 +393,37 @@ async def serve(
     bound = server.sockets[0].getsockname()[1]
     model.log(kind="listening", port=bound, seed=seed)
     return server
+
+
+async def serve_on(
+    host: str,
+    port: int,
+    log_path: Path,
+    seed: int,
+    *,
+    speed: float = 1.0,
+    attempts: int = 5,
+    delay_s: float = 1.0,
+) -> asyncio.Server:
+    """``serve`` on a port that must be this one, retried while another process holds it.
+
+    A saved session keeps the port of the model it was generated against, so a resumed one calls
+    it again: the port cannot be swapped for a free one. It was free a moment ago and is ours
+    between runs, so a short wait outlasts anything else's use of it.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            return await serve(host, port, log_path, seed, speed=speed)
+        except OSError as error:
+            if error.errno != errno.EADDRINUSE:
+                raise
+            if attempt == attempts:
+                raise RuntimeError(
+                    f"port {port} is held by another process after {attempts} tries: "
+                    "the fake model must listen where the sessions were generated"
+                ) from error
+            await asyncio.sleep(delay_s)
+    raise AssertionError("unreachable")
 
 
 def bound_port(server: asyncio.Server) -> int:

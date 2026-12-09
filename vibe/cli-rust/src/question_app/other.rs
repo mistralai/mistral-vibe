@@ -137,6 +137,11 @@ pub fn paste_other(app: &mut App, text: &str) {
     app.question_app.list.follow();
 }
 
+/// Whether `at` is on the free-text option's row.
+pub fn on_other_row(app: &App, at: (u16, u16)) -> bool {
+    other_option_idx(app).is_some_and(|idx| app.question_app.list.index_at(at) == Some(idx))
+}
+
 /// The answer offset under a screen cell of the field, or `None` above it or on
 /// its option prefix.
 pub fn other_caret_at(app: &App, column: u16, row: u16) -> Option<usize> {

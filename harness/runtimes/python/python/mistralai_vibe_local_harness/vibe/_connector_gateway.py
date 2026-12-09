@@ -112,6 +112,11 @@ class ConnectorGatewayClient:
                     "mistral_ai.vibe_harness.connector.outcome", "failure"
                 )
                 span.set_attribute("error.type", exc.code)
+                if exc.before_call_step is not None:
+                    span.set_attribute(
+                        "mistral_ai.vibe_harness.connector.before_call_step",
+                        exc.before_call_step,
+                    )
                 record_connector_operation(
                     time.perf_counter() - started_at,
                     operation="gateway_call",
@@ -124,6 +129,7 @@ class ConnectorGatewayClient:
                         "connector_operation": "gateway_call",
                         "connector_outcome": "failure",
                         "error_type": exc.code,
+                        "before_call_step": exc.before_call_step,
                     },
                 )
                 raise
@@ -209,7 +215,9 @@ class ConnectorGatewayClient:
                 raise connector_authorization_required() from exc
             if exc.status_code == HTTPStatus.NOT_FOUND:
                 raise ConnectorRuntimeFailure(
-                    "connector_not_found", "Connector gateway route was not found"
+                    "connector_not_found",
+                    "Connector gateway route was not found",
+                    before_call_step=exc.before_call_step,
                 ) from exc
             if exc.status_code == HTTPStatus.TOO_MANY_REQUESTS:
                 # The same call succeeds once the gateway's window resets.
@@ -218,28 +226,38 @@ class ConnectorGatewayClient:
                     "Connector gateway rate limit reached",
                     retryable=True,
                     retry_after_s=exc.retry_after_s,
+                    before_call_step=exc.before_call_step,
                 ) from exc
             raise ConnectorRuntimeFailure(
-                "connector_gateway_failed", "Connector gateway returned an HTTP error"
+                "connector_gateway_failed",
+                "Connector gateway returned an HTTP error",
+                before_call_step=exc.before_call_step,
             ) from exc
         except MCPTransportDisconnected as exc:
             raise ConnectorRuntimeFailure(
                 "connector_transport_failed",
                 "Connector gateway transport disconnected",
                 retryable=True,
+                before_call_step=exc.before_call_step,
             ) from exc
         except MCPRuntimeFailure as exc:
             if exc.code == "mcp_timeout":
                 raise ConnectorRuntimeFailure(
-                    "connector_timeout", "Connector gateway timed out", retryable=True
+                    "connector_timeout",
+                    "Connector gateway timed out",
+                    retryable=True,
+                    before_call_step=exc.before_call_step,
                 ) from exc
             if exc.code in {"mcp_invalid_payload", "mcp_invalid_result"}:
                 raise ConnectorRuntimeFailure(
                     "connector_invalid_result",
                     "Connector gateway returned an invalid result",
+                    before_call_step=exc.before_call_step,
                 ) from exc
             raise ConnectorRuntimeFailure(
-                "connector_gateway_failed", "Connector gateway call failed"
+                "connector_gateway_failed",
+                "Connector gateway call failed",
+                before_call_step=exc.before_call_step,
             ) from exc
         return ConnectorNormalizedResult(
             content=result.content,

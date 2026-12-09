@@ -7,25 +7,20 @@ Session API path (``test_client_tool_plugins.py``, ``backend_contract``).
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Sequence
-from typing import Any, cast
+from collections.abc import Sequence
 
-from pydantic import BaseModel, JsonValue
+from pydantic import JsonValue
 import pytest
 
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     CallbackResult,
     ClientToolCallback,
-    SessionCallback,
     ToolDefinition,
-)
-from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
-    SessionReadResponse,
-    SubagentsListResponse,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.transport import (
     SessionCallbackRejectedError,
     SessionCallbackSettledError,
+    SessionConfigRejectedError,
     SessionTurnConflictError,
 )
 from vibe.app_server._provided_tools import USER_QUESTION
@@ -35,7 +30,6 @@ from vibe.app_server._tool_bridge import (
     UNAVAILABLE,
     SessionToolBridge,
     callback_result,
-    follow_tool_calls,
 )
 from vibe.app_server._tool_calls import (
     AppServerTools,
@@ -63,10 +57,11 @@ class Ports:
         self.release.set()
         self.answered = asyncio.Event()
 
-    async def write_tools(self, tools: Sequence[ToolDefinition]) -> None:
+    async def write_tools(self, tools: Sequence[ToolDefinition]) -> bool:
         if self.write_error is not None:
             raise self.write_error
         self.written.append(list(tools))
+        return True
 
     async def answer(self, session_id: str, result: CallbackResult) -> None:
         if self.answer_error is not None:
@@ -454,100 +449,30 @@ def test_an_outcome_without_metadata_answers_none() -> None:
     assert metas == [None, None, {"trace": "t1"}]
 
 
-class _State:
-    def __init__(self, active_callbacks: list[SessionCallback]) -> None:
-        self.active_callbacks = active_callbacks
-
-
-class _LosingTransport:
-    """A root Session whose first stream fails, then ends once read again.
-
-    Each read finds the callbacks of ``reads`` open, in order.
-    """
-
-    session_id = ROOT
-
-    def __init__(self, reads: list[list[SessionCallback]]) -> None:
-        self._reads = reads
-        self.streams = 0
-
-    children: list[list[str] | None] | None = None
-    """The subagents each list finds, in order; a None entry fails the list."""
-    child_callbacks: dict[str, list[SessionCallback]] | None = None
-    fail_first_stream = True
-
-    async def request(
-        self, method: str, params: BaseModel, response: type[BaseModel]
-    ) -> BaseModel:
-        if response is SubagentsListResponse:
-            listed = self.children.pop(0) if self.children else []
-            if listed is None:
-                raise ConnectionError("could not list the subagents")
-            return SubagentsListResponse.model_construct(
-                items=[_Item(session=_Item(id=child_id)) for child_id in listed],
-                next_cursor=None,
-            )
-        assert method == "app_server/session/read"
-        state = _State(active_callbacks=self._reads.pop(0))
-        return SessionReadResponse.model_construct(
-            state=state, last_event_id=f"event-{len(self._reads)}"
-        )
-
-    async def read_with_extensions(self, params: Any) -> tuple[Any, Any]:
-        callbacks = (self.child_callbacks or {}).get(params.session_id, [])
-        read = SessionReadResponse.model_construct(
-            state=_State(active_callbacks=callbacks), last_event_id="child-event"
-        )
-        return read, None
-
-    async def read_stream(self, params: Any) -> AsyncIterator[Any]:
-        if params.session_id != ROOT:
-            return
-        self.streams += 1
-        if self.streams == 1 and self.fail_first_stream:
-            raise ConnectionError("lost the stream")
-        return
-        yield
-
-
-class _Item:
-    def __init__(self, **fields: Any) -> None:
-        self.__dict__.update(fields)
-
-
 @pytest.mark.asyncio
-async def test_a_lost_stream_is_read_again_and_runs_the_calls_opened_since() -> None:
+async def test_a_second_read_after_a_lost_stream_runs_only_the_calls_opened_since() -> (
+    None
+):
     """*Prepare*: A Session that a stopped process left with an open
-    ``vibe.todo`` call, whose stream fails once the bridge follows it.
-    *Do*: Follow its tool calls; the read after the failure finds the old call
-    and a new one open.
+    ``vibe.todo`` call, read once at attach.
+    *Do*: Read it again with the old call and a new one open.
     *Assert*: The old call is answered ``interrupted`` once and never runs; the
-    new one runs, then the follow ends with the Session's stream.
+    new one runs.
     """
     # Prepare
     ports = Ports()
     bridge = _bridge(ports)
     left = _callback("callback-left")
     new = _callback("callback-new")
-    transport = _LosingTransport([[left], [left, new]])
-    prepared: list[None] = []
-
-    async def prepare() -> None:
-        prepared.append(None)
 
     # Do
-    await asyncio.wait_for(
-        follow_tool_calls(
-            bridge, cast(Any, transport), prepare=prepare, retry_seconds=0
-        ),
-        5,
-    )
+    bridge.found_open(ROOT, [left])
+    bridge.found_open(ROOT, [left, new])
     while len(ports.answers) < 2:
         await asyncio.wait_for(ports.answered.wait(), 5)
         ports.answered.clear()
 
     # Assert
-    assert len(prepared) == 2
     assert [call.invocation_id for _, call in ports.calls] == ["callback-new"]
     answers = {result.callback_id: result for _, result in ports.answers}
     assert set(answers) == {"callback-left", "callback-new"}
@@ -601,10 +526,9 @@ async def test_a_refused_answer_is_sent_again_not_run_again() -> None:
 async def test_a_subagent_first_read_after_a_lost_stream_never_runs_its_open_calls() -> (
     None
 ):
-    """*Prepare*: A Session whose subagents cannot be listed at the first read,
-    which fails that read; the read after the failure lists a subagent with an
-    open ``vibe.todo`` call.
-    *Do*: Follow the tool calls.
+    """*Prepare*: A subagent the bridge never saw start, first discovered on a
+    later read with an open ``vibe.todo`` call.
+    *Do*: Report the subagent's open callbacks via ``found_open``.
     *Assert*: The subagent's call is answered ``interrupted`` and never runs:
     the bridge never saw that subagent start, so a stopped process may have run
     it.
@@ -613,21 +537,10 @@ async def test_a_subagent_first_read_after_a_lost_stream_never_runs_its_open_cal
     ports = Ports()
     bridge = _bridge(ports)
     left = _callback("callback-child")
-    transport = _LosingTransport([[], []])
-    transport.children = [None, [CHILD]]
-    transport.fail_first_stream = False
-    transport.child_callbacks = {CHILD: [left]}
-
-    async def prepare() -> None:
-        pass
 
     # Do
-    await asyncio.wait_for(
-        follow_tool_calls(
-            bridge, cast(Any, transport), prepare=prepare, retry_seconds=0
-        ),
-        5,
-    )
+    bridge.found_open(ROOT, [])
+    bridge.found_open(CHILD, [left])
     await asyncio.wait_for(ports.answered.wait(), 5)
 
     # Assert
@@ -635,48 +548,6 @@ async def test_a_subagent_first_read_after_a_lost_stream_never_runs_its_open_cal
     [(session_id, result)] = ports.answers
     assert session_id == CHILD
     assert result.error is not None and result.error.code == INTERRUPTED
-    await bridge.close()
-
-
-@pytest.mark.asyncio
-async def test_a_failed_start_still_runs_the_roots_later_calls() -> None:
-    """*Prepare*: A Session whose subagents cannot be listed at the first read,
-    which a stopped process left with an open ``vibe.todo`` call; the read after
-    that failure finds it and a new root call open.
-    *Do*: Follow the tool calls.
-    *Assert*: The old call is answered ``interrupted`` once; the new one runs,
-    since the root was read before the failure.
-    """
-    # Prepare
-    ports = Ports()
-    bridge = _bridge(ports)
-    left = _callback("callback-left")
-    new = _callback("callback-new")
-    transport = _LosingTransport([[left], [left, new]])
-    transport.children = [None, []]
-    transport.fail_first_stream = False
-
-    async def prepare() -> None:
-        pass
-
-    # Do
-    await asyncio.wait_for(
-        follow_tool_calls(
-            bridge, cast(Any, transport), prepare=prepare, retry_seconds=0
-        ),
-        5,
-    )
-    while len(ports.answers) < 2:
-        await asyncio.wait_for(ports.answered.wait(), 5)
-        ports.answered.clear()
-
-    # Assert
-    assert [call.invocation_id for _, call in ports.calls] == ["callback-new"]
-    answers = {result.callback_id: result for _, result in ports.answers}
-    left_error = answers["callback-left"].error
-    assert left_error is not None and left_error.code == INTERRUPTED
-    assert answers["callback-new"].error is None
-    assert len(ports.answers) == 2
     await bridge.close()
 
 
@@ -775,4 +646,286 @@ async def test_an_answer_refused_every_time_is_given_up_after_its_attempts() -> 
 
     # Assert
     assert attempts == 10
+    await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_replayed_callback_after_resolution_does_not_run_twice() -> None:
+    """*Prepare*: A bridge that runs and resolves a client_tool callback.
+    *Do*: Replay ``opened`` for the same callback ID (e.g. across a stream handoff).
+    *Assert*: The tool runs only once.
+    """
+    ports = Ports()
+    bridge = _bridge(ports)
+    callback = _callback(callback_id="callback-replay")
+
+    bridge.opened(ROOT, callback)
+    await asyncio.wait_for(ports.answered.wait(), 5)
+    bridge.resolved(callback.id)
+
+    bridge.opened(ROOT, callback)
+    await asyncio.sleep(0.05)
+
+    assert len(ports.calls) == 1
+    assert len(ports.answers) == 1
+    await bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("client_groups", "refused_groups", "expected_kept", "expected_refused"),
+    [
+        (["bad"], {"bad"}, ["vibe"], ("bad",)),
+        (["good1", "bad", "good2"], {"bad"}, ["vibe", "good1", "good2"], ("bad",)),
+        (["bad1", "bad2"], {"bad1", "bad2"}, ["vibe"], ("bad1", "bad2")),
+    ],
+)
+async def test_sync_excludes_refused_client_tool_groups_with_warning(
+    caplog: pytest.LogCaptureFixture,
+    client_groups: list[str],
+    refused_groups: set[str],
+    expected_kept: list[str],
+    expected_refused: tuple[str, ...],
+) -> None:
+    """*Prepare*: A runtime that rejects specific client tool groups.
+    *Do*: Sync with ``drop_refused`` naming the client groups, then sync again.
+    *Assert*: Refused groups are excluded with warnings, valid groups and Vibe's
+    own tools are written, and a follow-up sync is a no-op.
+    """
+    ports = Ports()
+    written_batches: list[list[str | None]] = []
+
+    async def write_tools(tools: Sequence[ToolDefinition]) -> bool:
+        namespaces = [t.namespace for t in tools]
+        bad = [ns for ns in namespaces if ns in refused_groups]
+        if bad:
+            raise SessionConfigRejectedError(
+                f"unsupported group: {bad[0]}", code="invalid_tool"
+            )
+        written_batches.append(namespaces)
+        return True
+
+    bridge = SessionToolBridge(
+        root_session_id=ROOT,
+        write_tools=write_tools,
+        answer=ports.answer,
+        run=ports.run,
+        owns=lambda namespace: True,
+    )
+    defs = [_tool("todo", "vibe"), *(_tool("act", ns) for ns in client_groups)]
+    bridge.declare(defs)
+
+    with caplog.at_level("WARNING", logger="vibe.app_server._tool_bridge"):
+        dropped = await bridge.sync(drop_refused=frozenset(client_groups))
+
+    assert dropped == expected_refused
+    assert written_batches[-1] == expected_kept
+    for ns in expected_refused:
+        assert any(ns in record.message for record in caplog.records)
+
+    # Subsequent sync does not retry the excluded groups.
+    count_before = len(written_batches)
+    assert await bridge.sync() == ()
+    assert len(written_batches) == count_before
+    await bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_refused", [frozenset(), frozenset({"client"})])
+async def test_sync_raises_when_required_tools_or_no_drop_refused(
+    drop_refused: frozenset[str],
+) -> None:
+    """*Prepare*: A runtime that refuses Vibe's own tools (or ``drop_refused`` is empty).
+    *Do*: Sync.
+    *Assert*: ``SessionConfigRejectedError`` propagates.
+    """
+    ports = Ports()
+
+    async def reject_all(tools: Sequence[ToolDefinition]) -> bool:
+        raise SessionConfigRejectedError("refused", code="invalid_tool")
+
+    bridge = SessionToolBridge(
+        root_session_id=ROOT,
+        write_tools=reject_all,
+        answer=ports.answer,
+        run=ports.run,
+        owns=lambda namespace: True,
+    )
+    bridge.declare([_tool("todo", "vibe"), _tool("act", "client")])
+
+    with pytest.raises(SessionConfigRejectedError):
+        await bridge.sync(drop_refused=drop_refused)
+    await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_sync_after_open_still_updates_vibe_tools_when_client_group_refused() -> (
+    None
+):
+    """*Prepare*: A runtime that refuses client group ``bad``.
+    *Do*: Sync on open (dropping ``bad``), then re-declare updated Vibe tools
+    alongside ``bad`` and sync with ``drop_refused``.
+    *Assert*: The updated Vibe tools are written rather than failing.
+    """
+    ports = Ports()
+    written: list[list[tuple[str | None, str]]] = []
+
+    async def write_tools(tools: Sequence[ToolDefinition]) -> bool:
+        if any(t.namespace == "bad" for t in tools):
+            raise SessionConfigRejectedError("bad group", code="invalid_tool")
+        written.append([(t.namespace, t.name) for t in tools])
+        return True
+
+    bridge = SessionToolBridge(
+        root_session_id=ROOT,
+        write_tools=write_tools,
+        answer=ports.answer,
+        run=ports.run,
+        owns=lambda namespace: True,
+    )
+    bridge.declare([_tool("todo", "vibe"), _tool("act", "bad")])
+    assert await bridge.sync(drop_refused=frozenset({"bad"})) == ("bad",)
+    assert written[-1] == [("vibe", "todo")]
+
+    bridge.declare([_tool("todo", "vibe"), _tool("cron", "vibe"), _tool("act", "bad")])
+    assert await bridge.sync(drop_refused=frozenset({"bad"})) == ("bad",)
+    assert written[-1] == [("vibe", "todo"), ("vibe", "cron")]
+    await bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("client_groups", "refused_groups", "expected_kept"),
+    [(["bad"], {"bad"}, ["vibe"]), (["good", "bad"], {"bad"}, ["vibe", "good"])],
+)
+async def test_target_start_excludes_refused_client_tool_groups_with_warning(
+    caplog: pytest.LogCaptureFixture,
+    client_groups: list[str],
+    refused_groups: set[str],
+    expected_kept: list[str],
+) -> None:
+    """*Prepare*: A target runtime whose ``session/start`` and ``config/write``
+    refuse ``refused_groups``.
+    *Do*: Run ``_start_with_required_fallback`` and
+    ``_probe_refused_client_tools``.
+    *Assert*: The Session starts without the refused client group, keeps valid
+    client groups and Vibe's own tools, and logs a warning.
+    """
+    from types import SimpleNamespace
+
+    from mistralai.vibe.harness.app_server.session.models import AgentConfig
+    from mistralai.vibe.harness.app_server.session.procedures import ConfigReadResponse
+
+    from mistralai_vibe_local_harness.vibe import HarnessConfigurationRejectedError
+    from vibe.app_server._target_session_store import (
+        _probe_refused_client_tools,
+        _start_with_required_fallback,
+        _target_tools,
+    )
+
+    tools = (_tool("todo", "vibe"), *(_tool("act", ns) for ns in client_groups))
+    base_config = AgentConfig(tools=_target_tools(tools))
+    stored_config = base_config
+
+    async def request(method: str, params: object, response_type: object) -> object:
+        nonlocal stored_config
+        if method == "app_server/session/start":
+            cfg = params.agent_config  # type: ignore[attr-defined]
+            namespaces = [t.namespace for t in (cfg.tools or ())]
+            if any(ns in refused_groups for ns in namespaces):
+                raise HarnessConfigurationRejectedError("refused client tool")
+            stored_config = cfg
+            return SimpleNamespace(session_id=ROOT, last_event_id="1")
+        if method == "app_server/session/config/read":
+            return ConfigReadResponse(config=stored_config)
+        if method == "app_server/session/config/write":
+            cfg = params.config  # type: ignore[attr-defined]
+            namespaces = [t.namespace for t in (cfg.tools or ())]
+            if any(ns in refused_groups for ns in namespaces):
+                raise HarnessConfigurationRejectedError("refused client tool")
+            stored_config = cfg
+            return SimpleNamespace(config=stored_config)
+        raise AssertionError(f"unexpected method: {method}")
+
+    attachment = SimpleNamespace(request=request)
+    with caplog.at_level("WARNING", logger="vibe.app_server._target_session_store"):
+        started, started_tools, fallback_error = await _start_with_required_fallback(
+            attachment,  # type: ignore[arg-type]
+            ROOT,
+            base_config,
+            tools,
+        )
+        assert [t.namespace for t in started_tools] == ["vibe"]
+        assert fallback_error is not None
+        kept = await _probe_refused_client_tools(
+            attachment,  # type: ignore[arg-type]
+            ROOT,
+            tools,
+            fallback_error,
+        )
+
+    assert started.last_event_id == "1"
+    assert kept is not None
+    assert [t.namespace for t in kept] == expected_kept
+    assert [t.namespace for t in (stored_config.tools or ())] == expected_kept
+    for ns in refused_groups:
+        assert any(ns in record.message for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_probe_returns_none_when_try_write_returns_false_mid_probe() -> None:
+    """*Prepare*: ``probe_optional_tool_groups`` with two optional groups where
+    ``try_write`` accepts the first group and returns ``False`` on the second.
+    *Do*: Probe the optional groups with ``required_written=True``, and also
+    run ``SessionToolBridge.sync`` under the same mid-probe ``False``.
+    *Assert*: ``probe_optional_tool_groups`` returns ``None``, and
+    ``SessionToolBridge.sync`` does not drop unprobed groups from ``_wanted``.
+    """
+    import logging
+
+    from vibe.app_server._tool_bridge import probe_optional_tool_groups
+
+    tools = (_tool("todo", "vibe"), _tool("act", "first"), _tool("act", "second"))
+    calls = 0
+
+    async def stop_mid_probe(candidate: Sequence[ToolDefinition]) -> bool:
+        nonlocal calls
+        calls += 1
+        return calls == 1
+
+    result = await probe_optional_tool_groups(
+        tools,
+        frozenset({"first", "second"}),
+        try_write=stop_mid_probe,
+        rejected=SessionConfigRejectedError,
+        session_id=ROOT,
+        initial_error=SessionConfigRejectedError("refused", code="invalid_tool"),
+        required_written=True,
+        log=logging.getLogger(__name__),
+    )
+    assert result is None
+
+    sync_calls = 0
+
+    async def write_tools(candidate: Sequence[ToolDefinition]) -> bool:
+        nonlocal sync_calls
+        sync_calls += 1
+        if sync_calls == 1:
+            raise SessionConfigRejectedError("refused", code="invalid_tool")
+        # Accept required + first, then return False on second.
+        return sync_calls < 4
+
+    ports = Ports()
+    bridge = SessionToolBridge(
+        root_session_id=ROOT,
+        write_tools=write_tools,
+        answer=ports.answer,
+        run=ports.run,
+        owns=lambda namespace: True,
+    )
+    bridge.declare(tools)
+    dropped = await bridge.sync(drop_refused=frozenset({"first", "second"}))
+    assert dropped == ()
+    assert bridge._wanted == tools
+    assert bridge._written is None
     await bridge.close()

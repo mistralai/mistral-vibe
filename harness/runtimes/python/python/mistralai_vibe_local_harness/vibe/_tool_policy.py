@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 from mistralai_vibe_local_harness.session_protocol import JsonObject
 
 if TYPE_CHECKING:
-    from mistralai_vibe_local_harness.vibe._permissions import PushHold
+    from mistralai_vibe_local_harness.vibe._permissions import GitHold
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,7 +63,7 @@ class ToolPolicyRules:
     ``"reads all of ..."``); ``None`` when nothing."""
     powershell: bool = False
     """The shell line is PowerShell, which main's whole-line scan cannot read."""
-    push_hold: PushHold | None = None
+    git_hold: GitHold | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -7,6 +7,7 @@ import base64
 from pathlib import Path
 import shutil
 import tempfile
+from typing import Any
 
 from e2e.app_server.config import MINIMAL_HOME_CONFIG, REPLAY_NOW_MS
 from e2e.app_server.events import (
@@ -32,34 +33,43 @@ _OUTPUT = "".join(f"scanning invoices/batch-{index:02}.pdf\n" for index in range
 _OUTPUT += "\x1b[32mindexed 36 PDFs\x1b[0m\nprogress 10%\rprogress 100%\n"
 _OUTPUT_BYTES = _OUTPUT.encode()
 
-handshake = {
-    "session/start": {
-        "state": {
-            "session": {"goal": goal()},
-            "backgroundProcesses": [
-                {
-                    "processId": f"process-{index}",
-                    "command": command,
-                    "status": "running",
-                    "createdAt": "2026-08-24T17:41:00Z",
-                }
-                for index, command in enumerate(TASKS)
-            ],
-        }
-    },
-    "session/backgroundProcess/stop": {"processId": "process-0", "status": "stopped"},
-    "session/backgroundProcess/output": {
-        "availability": "available",
-        "processId": "process-1",
-        "outputBase64": base64.b64encode(_OUTPUT_BYTES).decode(),
-        "outputStartCursor": 0,
-        "nextCursor": len(_OUTPUT_BYTES),
-        "bytesAvailable": len(_OUTPUT_BYTES),
-        "hasMore": False,
-        "truncatedBefore": False,
-        "isFinal": True,
-    },
-}
+
+def tasks_handshake(tasks: list[str]) -> dict[str, Any]:
+    """The rail handshake with `tasks` as the running background commands; the second one's output is served."""
+    return {
+        "session/start": {
+            "state": {
+                "session": {"goal": goal()},
+                "backgroundProcesses": [
+                    {
+                        "processId": f"process-{index}",
+                        "command": command,
+                        "status": "running",
+                        "createdAt": "2026-08-24T17:41:00Z",
+                    }
+                    for index, command in enumerate(tasks)
+                ],
+            }
+        },
+        "session/backgroundProcess/stop": {
+            "processId": "process-0",
+            "status": "stopped",
+        },
+        "session/backgroundProcess/output": {
+            "availability": "available",
+            "processId": "process-1",
+            "outputBase64": base64.b64encode(_OUTPUT_BYTES).decode(),
+            "outputStartCursor": 0,
+            "nextCursor": len(_OUTPUT_BYTES),
+            "bytesAvailable": len(_OUTPUT_BYTES),
+            "hasMore": False,
+            "truncatedBefore": False,
+            "isFinal": True,
+        },
+    }
+
+
+handshake = tasks_handshake(TASKS)
 
 _PROMPT = "run the parity suite"
 

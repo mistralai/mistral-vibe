@@ -7,6 +7,8 @@ from typing import Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field
 
 __all__ = [
+    "ArchiveOnMerge",
+    "EnabledBy",
     "EventAuthor",
     "Guard",
     "GuardVerdict",
@@ -27,6 +29,7 @@ GuardVerdict = Literal["deliver", "skip_untrusted", "pause"]
 PauseReason = Literal[
     "budget_exhausted", "checkout_mismatch", "superseded", "store_corrupt"
 ]
+EnabledBy = Literal["default", "user", "agent"]
 
 
 class LedgerEntry(BaseModel):
@@ -35,6 +38,14 @@ class LedgerEntry(BaseModel):
 
     outcome: LedgerOutcome
     at: float = Field(allow_inf_nan=False)
+
+
+class ArchiveOnMerge(BaseModel):
+    # A field a newer build adds is ignored, not read as a corrupt store.
+    model_config = ConfigDict(extra="ignore")
+
+    pull_request_state: Literal["merged", "closed"] | None = None
+    by_default: bool = False
 
 
 class Subscription(BaseModel):
@@ -55,7 +66,15 @@ class Subscription(BaseModel):
     enabled: bool = True
     state: SubscriptionState = "active"
     pause_reason: str | None = None
+    # The session was told to reach the PR's checkout during this pause.
+    checkout_asked: bool = False
     ledger: dict[str, LedgerEntry] = Field(default_factory=dict)
+    archive_on_merge: ArchiveOnMerge | None = None
+    enabled_by: EnabledBy | None = None
+    default_pending: bool = False
+    # ISO 8601: a PR the session created takes the default only if the
+    # provider created it at or after this time.
+    default_created_since: str | None = None
 
     @property
     def is_evaluated(self) -> bool:

@@ -123,6 +123,52 @@ jobs:
           done
           exit 1
 
+  musl-build-install-smoke:
+    name: Musllinux x86_64 build and install smoke
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check musl build inputs
+        id: changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          required=false
+          if [[ -z "$BASE_SHA" || "$BASE_SHA" == 0000000000000000000000000000000000000000 ]]; then
+            required=true
+          else
+            git diff --no-renames --name-only "$BASE_SHA" HEAD > "$RUNNER_TEMP/musl-changes"
+            while IFS= read -r path; do
+              case "$path" in
+                harness/core/tests/* | harness/core/src/tests/* | harness/core/src/*/tests.rs | \
+                harness/core/src/*/tests/* | harness/core/src/core/checkpoint/fixture_tests.rs | \
+                harness/core/src/core/checkpoint/fixture_tests/* | */AGENTS.md) continue ;;
+                build_backend/* | pyproject.toml | uv.lock | rust-toolchain.toml | .cargo/* | \
+                vibe/cli-rust/Cargo.toml | vibe/cli-rust/Cargo.lock | vibe/cli-rust/build.rs | \
+                vibe/cli-rust/src/* | vibe/cli-rust/vendor/crossterm/Cargo.toml | \
+                vibe/cli-rust/vendor/crossterm/src/* | vibe/whats_new/* | harness/core/Cargo.toml | \
+                harness/core/Cargo.lock | harness/core/src/* | harness/rust-toolchain.toml | \
+                harness/runtimes/python/pyproject.toml | harness/runtimes/python/build_backend/* | \
+                harness/runtimes/python/python/* | mistralai_vibe_local_harness/*.py | \
+                scripts/ci/build-musl-wheel.sh | scripts/ci/validate-combined-wheel.py | .github/workflows/ci.yml)
+                  required=true ;;
+              esac
+            done < "$RUNNER_TEMP/musl-changes"
+          fi
+          echo "required=$required" >> "$GITHUB_OUTPUT"
+
+      - name: Build and install musl wheel
+        if: steps.changes.outputs.required == 'true'
+        run: bash scripts/ci/build-musl-wheel.sh
+
   build-install-smoke:
     name: "Build+install smoke: ${{ matrix.os }}-${{ matrix.arch }}${{ matrix.from_sdist && ' (sdist)' || '' }}"
     permissions:

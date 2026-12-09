@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 import time
 from typing import Any
 from unittest.mock import AsyncMock
@@ -59,9 +60,11 @@ def _select(
 @pytest.mark.parametrize("entrypoint", ["cli", "programmatic", "acp"])
 def test_cli_clients_use_the_cli_session_under_the_flag(monkeypatch, entrypoint):
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+    assert isinstance(_select(entrypoint), CliOidcPlatformCredentialProvider)
     monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     assert isinstance(_select(entrypoint), CliOidcPlatformCredentialProvider)
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED")
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     assert isinstance(_select(entrypoint), ApiKeyPlatformCredentialProvider)
 
 
@@ -86,6 +89,32 @@ async def test_other_clients_never_borrow_the_cli_session(monkeypatch, entrypoin
     assert resolved == PlatformCredentialRequired(reason="missing")
     assert not provider.has_credential()
     assert provider.cached_principal() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entrypoint", ["unknown", None])
+async def test_other_clients_still_resolve_their_own_api_key_under_oidc_flag(
+    monkeypatch, entrypoint
+):
+    """Non-CLI/non-Desktop connections set ``bypass_oidc=True`` so CLI OIDC
+    being enabled neither borrows the CLI session nor blocks reading their own
+    API key.
+    """
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
+    monkeypatch.setenv("MISTRAL_API_KEY", "non-cli-key")
+    monkeypatch.setattr(
+        "vibe.setup.auth._oidc_runtime.read_stored_oidc_tokens",
+        lambda: pytest.fail("the CLI session was read"),
+    )
+    provider = _select(entrypoint)
+    assert isinstance(provider, ApiKeyPlatformCredentialProvider)
+
+    resolved = await provider.resolve(
+        PlatformCredentialTarget("https://api.mistral.ai/v1")
+    )
+
+    assert isinstance(resolved, PlatformCredentialSnapshot)
+    assert resolved.headers["Authorization"] == "Bearer non-cli-key"
 
 
 @pytest.mark.asyncio
@@ -311,7 +340,7 @@ def test_a_connection_keeps_its_cli_provider_across_flag_changes_and_reads_api_k
     oidc_selection = ConnectionCredentialSelection(
         client=_client("cli"), connection=None, tenants=OidcTenantResolver()
     )
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED")
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     api_key_selection = ConnectionCredentialSelection(
         client=_client("cli"), connection=None, tenants=OidcTenantResolver()
     )
@@ -322,7 +351,7 @@ def test_a_connection_keeps_its_cli_provider_across_flag_changes_and_reads_api_k
     first_api_key = api_key_selection("MISTRAL_API_KEY")
     monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     after_flag_on_api_key = api_key_selection("MISTRAL_API_KEY")
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED")
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     after_flag_off_oidc = oidc_selection("MISTRAL_API_KEY")
 
     # Assert
@@ -381,11 +410,8 @@ async def test_persisted_oidc_selection_survives_restart_and_flag_disablement(
     *Assert*: The connection keeps using OIDC with the stored ID token, never
       silently falling back to an ambient MISTRAL_API_KEY.
     """
-    from vibe.core.config import (
-        EnvValueOrigin,
-        forget_env_value_origin,
-        record_env_value_origin,
-    )
+    from tests.conftest import forget_env_value_origin
+    from vibe.core.config import EnvValueOrigin, record_env_value_origin
     from vibe.setup.auth._auth_mechanism import (
         AuthMechanism,
         write_persisted_auth_mechanism,
@@ -393,7 +419,7 @@ async def test_persisted_oidc_selection_survives_restart_and_flag_disablement(
 
     _signed_in_cli(monkeypatch)
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.setenv("MISTRAL_API_KEY", "leftover-dotenv-key")
     record_env_value_origin(
         "MISTRAL_API_KEY", "leftover-dotenv-key", EnvValueOrigin.VIBE_HOME_ENV_FILE
@@ -437,11 +463,9 @@ async def test_another_cli_setup_does_not_switch_existing_connection_but_applies
 
     import keyring
 
-    from vibe.core.config import (
-        EnvValueOrigin,
-        forget_env_value_origin,
-        record_env_value_origin,
-    )
+    from tests.conftest import forget_env_value_origin
+    from vibe.core.config import EnvValueOrigin, record_env_value_origin
+    from vibe.core.paths import GLOBAL_ENV_FILE
     from vibe.setup.auth._auth_mechanism import (
         AuthMechanism,
         read_persisted_auth_mechanism,
@@ -449,7 +473,10 @@ async def test_another_cli_setup_does_not_switch_existing_connection_but_applies
     )
     from vibe.setup.auth._oidc_service import OidcService
 
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+    # Loaded from $VIBE_HOME/.env at start, which still holds it.
+    GLOBAL_ENV_FILE.path.parent.mkdir(parents=True, exist_ok=True)
+    GLOBAL_ENV_FILE.path.write_text("MISTRAL_API_KEY=initial-key\n", encoding="utf-8")
     monkeypatch.setenv("MISTRAL_API_KEY", "initial-key")
     record_env_value_origin(
         "MISTRAL_API_KEY", "initial-key", EnvValueOrigin.VIBE_HOME_ENV_FILE
@@ -513,7 +540,7 @@ async def test_another_cli_setup_does_not_switch_existing_connection_but_applies
         assert resolved_a.headers == {"Authorization": "Bearer initial-key"}
 
         # A brand-new connection inherits the persisted OIDC mechanism.
-        monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
         process_c = HarnessProcess(services=process_services)
         server_c, client_c = await _cli_connection(process_c)
         try:
@@ -606,7 +633,7 @@ async def test_platform_credential_headers_follows_connections_bound_mechanism(
     _, client_oidc = await _cli_connection(process_oidc)
 
     write_persisted_auth_mechanism(AuthMechanism.API_KEY)
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     process_key = HarnessProcess(services=process_services)
     _, client_key = await _cli_connection(process_key)
 
@@ -619,7 +646,7 @@ async def test_platform_credential_headers_follows_connections_bound_mechanism(
             )
 
         # Turn the flag off and leave API-key persisted: the OIDC connection still works.
-        monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
         response = await client_oidc.request(
             "platformCredentials/headers", {"url": "https://api.mistral.ai/v1"}
         )
@@ -643,7 +670,7 @@ async def test_initialize_exposes_bound_cli_auth_mechanism_and_omits_for_desktop
 
     # Persisted OIDC with rollout flag off -> initialize reports "oidc".
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     client_transport, server_transport = memory_transport_pair()
     server = await create_harness_server(
@@ -727,10 +754,10 @@ async def test_desktop_connection_never_touches_cli_oidc_keyring_or_ambient_mist
 ):
     """Desktop connections isolate ``resolve_api_key`` and
     ``uses_cli_oidc_credential`` from CLI OIDC and ambient ``MISTRAL_API_KEY``:
-    neither startup/session open (``ToolManager`` / ``WebSearch.is_available``,
-    ``_completion_facts``) nor ``config/get`` touches ``OidcCredentialStore``,
-    persists ``auth_mechanism.json``, or borrows an ambient ``MISTRAL_API_KEY``,
-    while third-party provider API keys keep resolving.
+    neither startup/session open (``_completion_facts``) nor ``config/get``
+    touches ``OidcCredentialStore``, persists ``auth_mechanism.json``, or borrows
+    an ambient ``MISTRAL_API_KEY``, while third-party provider API keys keep
+    resolving.
     """
     import asyncio
     from contextlib import suppress
@@ -750,7 +777,6 @@ async def test_desktop_connection_never_touches_cli_oidc_keyring_or_ambient_mist
     )
     from vibe.core.config import ProviderConfig
     from vibe.core.paths import AUTH_MECHANISM_FILE
-    from vibe.core.tools.builtins.web_search import WebSearch
     from vibe.core.types import Backend
     from vibe.setup.auth import _auth_mechanism
     from vibe.setup.auth._auth_mechanism import (
@@ -839,7 +865,6 @@ async def test_desktop_connection_never_touches_cli_oidc_keyring_or_ambient_mist
             assert uses_cli_oidc_credential("MISTRAL_API_KEY") is False
             assert resolve_api_key("MISTRAL_API_KEY") is None
             assert resolve_api_key("LITELLM_API_KEY") == "third-party-gateway-key"
-            assert WebSearch.is_available() is False
             assert (
                 _catalogue_endpoint(
                     ProviderConfig(
@@ -1107,17 +1132,19 @@ async def test_desktop_channel_connector_warm_up_waits_for_initialized_and_never
 
 
 @pytest.mark.asyncio
-async def test_desktop_permission_resolver_lazy_available_tools_never_reads_cli_oidc(
+async def test_desktop_lazy_available_tools_read_no_credential(
     monkeypatch: pytest.MonkeyPatch, tmp_path, process_services: ProcessServices
 ) -> None:
-    """Lazy ``ToolManager.available_tools`` access inside
-    ``UnifiedPermissionResolver`` (``vibe_tool_names``, ``_allowlist_scopes``,
-    and ``under()``) stays isolated on Desktop even when called outside any
-    request ``ContextVar``.
+    """The tool lists a Desktop session reads after it opens, outside any request
+    ``ContextVar``, run under no API-key policy: the permission resolver's
+    (``vibe_tool_names``, ``_allowlist_scopes``, ``under()``) and the catalogue
+    subagent profiles are measured against. Listing them must read no credential,
+    or Desktop would reach CLI OIDC or the ambient ``MISTRAL_API_KEY``.
     """
     from vibe.app_server._runtime import SessionOptions
     from vibe.setup.auth import _auth_mechanism
     from vibe.setup.auth._oidc_credentials import OidcCredentialStore
+    from vibe.utils import api_keys
 
     monkeypatch.setenv("MISTRAL_API_KEY", "ambient-cli-mistral-key")
     monkeypatch.setattr(
@@ -1140,13 +1167,28 @@ async def test_desktop_permission_resolver_lazy_available_tools_never_reads_cli_
             entrypoint="desktop",
             require_api_key=False,
         )
+
+        # Session start resolves keys under the policy; the lists below must not.
+        # Every key lookup ends in ``resolve_api_key_with_origin``: replace it in
+        # each loaded module that holds it, including those importing it by name.
+        def refuse(*args: Any, **kwargs: Any) -> Any:
+            pytest.fail("Listing the available tools must not resolve an API key")
+
+        original = api_keys.resolve_api_key_with_origin
+        for module in list(sys.modules.values()):
+            for name, value in list(vars(module).items()):
+                if value is original:
+                    monkeypatch.setattr(module, name, refuse)
         assert context.permissions.vibe_tool_names("file_system.bash")
-        assert context.permissions._allowlist_scopes("web_search")
+        assert context.permissions._allowlist_scopes("bash")
         child = context.permissions.under(
             context.permissions._tools, context.config_orchestrator
         )
         assert child.vibe_tool_names("file_system.bash")
-        assert child._allowlist_scopes("web_search")
+        assert child._allowlist_scopes("bash")
+        agent_tools = context.plugin_provider._agent_tools
+        assert agent_tools is not None
+        assert "bash" in agent_tools().available
     finally:
         await process.close()
 
@@ -1193,3 +1235,60 @@ async def test_bound_api_key_cli_runtime_policy_disables_cli_oidc_off_request_co
     finally:
         await client.close()
         await process.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("process_key", "client_key", "expected"),
+    [
+        pytest.param(None, "client-key", "api_key", id="client-key-binds-api-key"),
+        pytest.param("process-key", None, "oidc", id="process-key-is-not-the-client"),
+    ],
+)
+async def test_a_cli_connection_binds_its_mechanism_from_the_environment_it_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    process_key: str | None,
+    client_key: str | None,
+    expected: str,
+) -> None:
+    """*Prepare*: OIDC persisted, and a ``MISTRAL_API_KEY`` in either the
+      process's environment or the one the client sends, not both.
+    *Do*: Initialize a CLI connection that sends its environment.
+    *Assert*: The bound mechanism follows the client's environment: its key
+      binds API-key mode, and the process's key does not.
+    """
+    from vibe.app_server.protocol import ConnectionEnvironment
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        write_persisted_auth_mechanism,
+    )
+
+    # Prepare
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    if process_key is None:
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("MISTRAL_API_KEY", process_key)
+    client_transport, server_transport = memory_transport_pair()
+    server = await create_harness_server(
+        server_transport,
+        transport_kind="in_process",
+        process=HarnessProcess(services=process_services),
+    )
+    client = AppServerClient(client_transport, run_peer=server.serve)
+    try:
+        # Do
+        response = await client.initialize(
+            _client("cli"),
+            ClientCapabilities(),
+            environment=ConnectionEnvironment(
+                vars={} if client_key is None else {"MISTRAL_API_KEY": client_key}
+            ),
+        )
+
+        # Assert
+        assert response.cli_auth_mechanism == expected
+    finally:
+        await client.close()

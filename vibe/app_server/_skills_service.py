@@ -15,6 +15,7 @@ behaviour, the host owns the session.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -65,6 +66,7 @@ from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.platform_auth import PlatformCredentialFactory
 from vibe.core.skills.models import ManifestEntry, SkillScope
 from vibe.core.skills.registry import (
+    RegistryFailureCause,
     RegistrySkillsError,
     SharedSkillCatalog,
     check_new_versions,
@@ -164,6 +166,17 @@ class SkillsHost(Protocol):
         ``PENDING``, and ``runtime`` already shows the change.
         """
         ...
+
+
+_REGISTRY_FAILURE_CODES: Mapping[RegistryFailureCause, ProtocolErrorCode] = {
+    "unauthorized": ProtocolErrorCode.UNAUTHORIZED,
+    "forbidden": ProtocolErrorCode.FORBIDDEN,
+    "not_found": ProtocolErrorCode.NOT_FOUND,
+    "unavailable": ProtocolErrorCode.INTERNAL_ERROR,
+    "unsaved": ProtocolErrorCode.INTERNAL_ERROR,
+    "refused": ProtocolErrorCode.INVALID_PARAMS,
+}
+"""The code of a registry change's failure: only a refused request is bad input."""
 
 
 def _loaded_pick(runtime: RuntimeSnapshot, entry: ManifestEntry) -> str | None:
@@ -380,12 +393,17 @@ class SkillsController:
                 credentials=self._host.credentials,
             )
         except RegistrySkillsError as exc:
-            raise RequestFailure(ProtocolErrorCode.INVALID_PARAMS, exc.reason) from exc
+            code = _REGISTRY_FAILURE_CODES[exc.cause]
+            raise RequestFailure(code, exc.reason) from exc
         return await self._refreshed()
 
     async def _import_for_session(
         self, params: SkillsImportParams
     ) -> SkillsSessionImportResponse:
+        """Pick a shared skill for this session alone. A registry failure stays
+        ``invalid_params`` whatever its cause: Desktop shows that code as a
+        skill that could not load.
+        """
         if self._host.sandboxed:
             raise RequestFailure(
                 ProtocolErrorCode.INVALID_PARAMS,

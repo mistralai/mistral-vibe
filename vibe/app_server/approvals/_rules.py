@@ -26,7 +26,7 @@ from vibe.app_server._unified_permissions import (
 )
 from vibe.app_server.approvals._tools import ProvidedToolModes, ToolMode
 from vibe.app_server.approvals.gate import RuleAnswer
-from vibe.app_server.approvals.policy import PushHold
+from vibe.app_server.approvals.policy import GitHold
 from vibe.app_server.models import GrantScope
 from vibe.core.tools.permissions import ApprovedCall
 from vibe.permissions import RequiredPermission
@@ -36,8 +36,10 @@ class ResolverApprovalRules:
     """The rules a Session's local runtime asks today, for the approval gate.
 
     ``profile_resolver`` gives the resolver a subagent profile's calls go
-    through (``SubagentPermissions.resolver_for``), or None for an unknown
-    profile, whose calls then follow the root's rules. ``builtin_modes`` and
+    through (``SubagentPermissions.resolver_for``), or None to have them
+    follow the root's rules. A target Session's gate never answers None for a
+    named profile: it refuses the calls of a type it cannot read the rules of,
+    rather than run them on the root's. ``builtin_modes`` and
     ``provided_modes`` are read on every call, so a configuration change applies
     to the next call; ``resolver`` too, so the next call after a move to another
     folder is judged against the new folder. A call the user approved, and the
@@ -86,12 +88,18 @@ class ResolverApprovalRules:
             shell_read_allowlisted=outcome.shell_read_allowlisted,
             secret_dump=outcome.secret_dump,
             powershell=outcome.powershell,
-            push_hold=(
-                PushHold(outcome.push_hold.reason, outcome.push_hold.can_remember)
-                if outcome.push_hold is not None
+            git_hold=(
+                GitHold(
+                    outcome.git_hold.reason,
+                    outcome.git_hold.can_remember,
+                    outcome.git_hold.kind,
+                )
+                if outcome.git_hold is not None
                 else None
             ),
             remembered_by=outcome.call_remembered_by | outcome.tool_remembered_by,
+            allow_source=outcome.allow_source,
+            grant_scope_kind=outcome.grant_scope_kind,
         )
 
     async def grant(

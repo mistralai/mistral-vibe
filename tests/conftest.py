@@ -5,6 +5,7 @@ import functools
 import os
 from pathlib import Path
 import sys
+import tempfile
 import time
 import tomllib
 from types import SimpleNamespace
@@ -188,29 +189,36 @@ def _no_billing_reads(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _no_real_registry(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
-    """Under respx's own patch, which takes this method's name and arguments for the one
-    it replaces: a registry request respx lets through is refused here, and fails the
-    test.
-    """
-    reached: list[str] = []
+def _block_unmocked_mistral_catalog_requests() -> Generator[None]:
+    """Keep catalog requests offline while letting respx answer first."""
+    reached_registry: list[str] = []
     send = httpcore2.AsyncConnectionPool.handle_async_request
 
+    # respx patches this method in turn and needs its original name and signature.
     @functools.wraps(send)
     async def handle_async_request(
         self: httpcore2.AsyncConnectionPool, request: httpcore2.Request
     ) -> httpcore2.Response:
         url = request.url
-        if url.host == b"api.mistral.ai" and url.target.startswith(b"/v1/skills"):
-            reached.append(url.target.decode())
-            raise httpcore2.ConnectError("Tests never reach the real AI Registry")
+        if url.host == b"api.mistral.ai":
+            if url.target.startswith(b"/v1/skills"):
+                reached_registry.append(url.target.decode())
+                raise httpcore2.ConnectError("Tests never reach the real AI Registry")
+            if url.target.partition(b"?")[0] == b"/v1/connectors/bootstrap":
+                # Opening a session can schedule a refresh even in tests that did
+                # not ask for connectors. Fail it as offline, before DNS starts.
+                raise httpcore2.ConnectError("Connector bootstrap is not mocked")
         return await send(self, request)
 
-    monkeypatch.setattr(
-        httpcore2.AsyncConnectionPool, "handle_async_request", handle_async_request
+    # These guards wrap one another. Let each fixture undo only its own patch.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            httpcore2.AsyncConnectionPool, "handle_async_request", handle_async_request
+        )
+        yield
+    assert not reached_registry, (
+        f"Mock the AI Registry with respx; this test reached {reached_registry}"
     )
-    yield
-    assert not reached, f"Mock the AI Registry with respx; this test reached {reached}"
 
 
 @pytest.fixture(autouse=True)
@@ -235,7 +243,7 @@ def _isolate_git_config(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _disable_os_keyring() -> Generator[None]:
+def _disable_os_keyring(_fixture_dirs: Path) -> Generator[None]:
     """Keep the suite off the real OS keyring.
 
     ``resolve_api_key`` and ``VibeConfigSchema`` API-key validation now consult the keyring, so
@@ -249,6 +257,9 @@ def _disable_os_keyring() -> Generator[None]:
     """
     original = keyring.get_keyring()
     with pytest.MonkeyPatch.context() as mp:
+        # Pytest creates _fixture_dirs with mode 0700. Give the fake keyring's
+        # UID-scoped OIDC locks that private directory, not the OS temp dir.
+        mp.setenv("XDG_RUNTIME_DIR", str(_fixture_dirs))
         mp.delenv(TOKEN_STORE_ENV_VAR, raising=False)
         mp.setattr(keyring_utils, "_should_use_macos_security", lambda: False)
         keyring.set_keyring(_EmptyKeyring())
@@ -257,9 +268,13 @@ def _disable_os_keyring() -> Generator[None]:
         clear_default_cli_tenant_resolver()
         clear_auth_mechanism_cache()
         reset_token_store_state()
+        from vibe.core.config import vibe_schema
+
+        vibe_schema._ENV_VALUE_ORIGINS.clear()
         try:
             yield
         finally:
+            vibe_schema._ENV_VALUE_ORIGINS.clear()
             keyring_utils.clear_api_key_keyring_cache()
             clear_oidc_token_cache()
             clear_default_cli_tenant_resolver()
@@ -298,11 +313,9 @@ def get_base_config() -> dict[str, Any]:
 
 @pytest.fixture(autouse=True)
 def _fixture_dirs(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """One numbered directory per test for the directories the autouse fixtures
-    below need: each ``mktemp`` scans the whole basetemp, so four per test made
-    a worker's session quadratic.
-    """
-    return tmp_path_factory.mktemp("t")
+    # Avoid scanning the base for the next number on every test, but keep
+    # pytest in charge of cleaning up the base directory.
+    return Path(tempfile.mkdtemp(prefix="t-", dir=tmp_path_factory.getbasetemp()))
 
 
 @pytest.fixture(autouse=True)
@@ -355,14 +368,37 @@ def _reset_trusted_folders_manager(config_dir: Path) -> None:
     directory.  Redirect it to the temp config dir used by the ``config_dir``
     fixture.
     """
-    from vibe.core.trusted_folders import trusted_folders_manager
+    from vibe.core.trusted_folders import (
+        _FileSignature,
+        _SharedDecisions,
+        trusted_folders_manager,
+    )
 
     # Instance monkeypatches can leave restored methods bound to the singleton.
     vars(trusted_folders_manager).clear()
     trusted_folders_manager._file_path = config_dir / "trusted_folders.toml"
-    trusted_folders_manager._trusted = []
-    trusted_folders_manager._untrusted = []
+    trusted_folders_manager._decisions = _SharedDecisions()
     trusted_folders_manager._session_trusted = []
+    trusted_folders_manager._read_signature = _FileSignature()
+
+
+def forget_env_value_origin(env_key: str) -> None:
+    """Drop the origin record a test made with ``record_env_value_origin``."""
+    from vibe.core.config import vibe_schema
+
+    vibe_schema._ENV_VALUE_ORIGINS.pop(env_key, None)
+
+
+@pytest.fixture(autouse=True)
+def _release_process_api_keys() -> Generator[None]:
+    """A key setup holds in the process lasts for the process: not one test more."""
+    from vibe.utils import api_keys
+
+    yield
+    with api_keys._held_api_keys_lock:
+        api_keys._held_api_keys.clear()
+        api_keys._env_file_api_key_names.clear()
+        api_keys._keyring_api_keys_for_children.clear()
 
 
 @pytest.fixture(autouse=True)

@@ -1,18 +1,20 @@
 """The model and tool facts of target runtime Sessions, as content-free records.
 
 The target runtime runs in the app server's process, so it reports each model
-attempt and tool outcome through its in-process observability interface
+attempt, tool outcome and automatic compaction through its in-process
+observability interface
 (``mistralai.vibe.harness.runtime.observability``), not the Session API. One
 ``TargetObservations`` serves a store's Session manager: as its sink, it turns
 the events the app server needs into records and queues each on the
-``TargetObservationQueue`` of its root Session, which the app server is to
-drain on its own loop; as its observation context, it gives each model call the
+``TargetObservationQueue`` of its root Session, which the app server drains
+on its own loop; as its observation context, it gives each model call the
 Session and the allowlisted host context of the Turn, read at the call so it
 follows a long-lived Session from Turn to Turn.
 
 The runtime calls both synchronously and guards them: neither awaits, and an
 error in either is logged and dropped, so recording never changes model or tool
-work. A queue nobody drains keeps only its latest records.
+work. A queue nobody drains keeps only its latest records. The app server
+consumes each one in one place, the adapter's ``_drain_target_observations``.
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ from mistralai.vibe.harness.runtime.observability import (
     CompletionAttemptOutcome,
     CompletionCallType,
     CompletionUsageObservation,
+    ContextCompactionFinished,
     ModelAttemptFinished,
     ModelAttemptStarted,
     ModelOperationStarted,
@@ -121,7 +124,27 @@ class ToolOutcomeRecord:
     executed_by_core: bool
 
 
-type TargetObservation = ModelAttemptRecord | ToolOutcomeRecord
+@dataclass(frozen=True, slots=True)
+class CompactionRecord:
+    """One automatic compaction of a target Session that ended inside a Turn.
+
+    ``compaction_id`` names its history checkpoint, ``history:<compaction_id>``.
+    ``reason`` is the Vibe CLI's ``compaction_failed`` reason of a rejected
+    summary, None otherwise.
+    """
+
+    session_id: str
+    turn_id: str
+    compaction_id: str
+    context: Mapping[str, str]
+    succeeded: bool
+    compaction_threshold: int
+    reason: Literal["tool_call", "empty_summary"] | None
+
+
+type TargetObservation = ModelAttemptRecord | ToolOutcomeRecord | CompactionRecord
+type _TurnRecord = ToolOutcomeRecord | CompactionRecord
+"""A record that names only its Turn: the Turn gives its Session and context."""
 
 
 class TargetObservationQueue:
@@ -141,7 +164,7 @@ class TargetObservationQueue:
     def record(self, observation: TargetObservation) -> None:
         if len(self._pending) == self._limit and not self._warned:
             self._warned = True
-            # Debug: nothing drains the queue in production yet.
+            # Debug: the adapter drains it at each update of the Session.
             logger.debug(
                 "Dropping the oldest target runtime observations: nobody drained %d",
                 self._limit,
@@ -186,8 +209,9 @@ class TargetObservations:
         # Each subagent's root Session, whose queue gets its records.
         self._root_ids: dict[str, str] = {}
         self._turns: OrderedDict[str, _Turn] = OrderedDict()
-        # Tool outcomes of Turns not learned yet: one a reopen carries on.
-        self._unplaced: OrderedDict[str, deque[ToolOutcomeRecord]] = OrderedDict()
+        # Tool outcomes and compactions of Turns not learned yet: one a reopen
+        # carries on.
+        self._unplaced: OrderedDict[str, deque[_TurnRecord]] = OrderedDict()
         self._attempts: OrderedDict[str, _Attempt] = OrderedDict()
         self._remembered_limit = remembered_limit
         self._context_failed = False
@@ -310,7 +334,10 @@ class TargetObservations:
             case ModelAttemptFinished():
                 self._record_model_attempt(event)
             case ToolOperationFinished():
-                self._record_tool_outcome(event)
+                # Content-free from here, also while it waits for its Turn.
+                self._record_by_turn(event.turn_id, _tool_outcome(event))
+            case ContextCompactionFinished():
+                self._record_by_turn(event.turn_id, _compaction(event))
             case _:
                 pass
 
@@ -349,24 +376,20 @@ class TargetObservations:
     def _learn_turn(self, turn_id: str, turn: _Turn) -> None:
         _remember(self._turns, turn_id, turn, self._remembered_limit)
         for held in self._unplaced.pop(turn_id, ()):
-            self._place_tool_outcome(turn, held)
+            self._place(turn, held)
 
-    def _record_tool_outcome(self, event: ToolOperationFinished) -> None:
-        # Content-free from here, also while it waits for its Turn.
-        record = _tool_outcome(event)
-        turn = self._turns.get(event.turn_id)
+    def _record_by_turn(self, turn_id: str, record: _TurnRecord) -> None:
+        turn = self._turns.get(turn_id)
         if turn is None:
-            unplaced = self._unplaced.get(event.turn_id)
+            unplaced = self._unplaced.get(turn_id)
             if unplaced is None:
                 unplaced = deque(maxlen=_QUEUE_LIMIT)
-                _remember(
-                    self._unplaced, event.turn_id, unplaced, self._remembered_limit
-                )
+                _remember(self._unplaced, turn_id, unplaced, self._remembered_limit)
             unplaced.append(record)
             return
-        self._place_tool_outcome(turn, record)
+        self._place(turn, record)
 
-    def _place_tool_outcome(self, turn: _Turn, record: ToolOutcomeRecord) -> None:
+    def _place(self, turn: _Turn, record: _TurnRecord) -> None:
         root = self._root(turn.session_id)
         if root is None:
             return
@@ -421,6 +444,19 @@ def _tool_outcome(event: ToolOperationFinished) -> ToolOutcomeRecord:
     )
 
 
+def _compaction(event: ContextCompactionFinished) -> CompactionRecord:
+    """The compaction's record, without its Session and context: its Turn gives them."""
+    return CompactionRecord(
+        session_id="",
+        turn_id=event.turn_id,
+        compaction_id=event.compaction_id,
+        context={},
+        succeeded=event.outcome == "compacted",
+        compaction_threshold=event.compaction_threshold,
+        reason=event.reason,
+    )
+
+
 def _remember[T](
     remembered: OrderedDict[str, T], key: str, value: T, limit: int
 ) -> None:
@@ -441,6 +477,7 @@ def _allowed(attributes: Mapping[str, object]) -> dict[str, str]:
 
 __all__ = [
     "HOST_CONTEXT_KEYS",
+    "CompactionRecord",
     "ModelAttemptRecord",
     "TargetObservation",
     "TargetObservationQueue",

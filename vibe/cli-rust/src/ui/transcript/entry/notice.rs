@@ -1,5 +1,6 @@
 //! Notice entry rendering: side-channel signals that act on detail kind.
 
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
@@ -15,18 +16,21 @@ use crate::ui::theme;
 /// mounts a hook message line inside the run's container, and a goal notice,
 /// which paints its wrapped line where the goal changed or worked. A fired scheduled
 /// loop annotates its user prompt instead. Client-owned notices (app-server
-/// crash, failed suspend) render their message directly.
+/// crash, failed suspend) render their message directly. A goal start the
+/// rewind panel highlights is reversed, like a highlighted prompt.
 pub(super) fn push_notice(
     lines: &mut LinkedLines,
     notice: &NoticeEntry,
     width: u16,
-    local: bool,
+    (local, selected): (bool, bool),
     grouped: bool,
 ) {
     if let Some(detail) = notice.detail.as_ref() {
         match detail.kind.as_deref() {
             Some("hook_completed") => return push_hook_message(lines, detail, width, grouped),
-            Some("goal") if !local => return push_goal(lines, detail, &notice.message, width),
+            Some("goal") if !local => {
+                return push_goal(lines, detail, &notice.message, width, selected)
+            }
             _ => {}
         }
     }
@@ -48,7 +52,13 @@ pub(super) fn push_notice(
 
 /// A goal notice: glyph and label in the tone's color, then an objective (muted)
 /// or counters (dim foreground), wrapped under the label.
-fn push_goal(lines: &mut LinkedLines, detail: &NoticeDetail, message: &str, width: u16) {
+fn push_goal(
+    lines: &mut LinkedLines,
+    detail: &NoticeDetail,
+    message: &str,
+    width: u16,
+    selected: bool,
+) {
     let (glyph, tone, parts) = format::notice_parts(detail, message);
     let color = match tone {
         NoticeTone::Accent => theme::primary(),
@@ -57,7 +67,12 @@ fn push_goal(lines: &mut LinkedLines, detail: &NoticeDetail, message: &str, widt
     };
     let objective = detail.objective.as_deref();
     let mut chars: Vec<Sc> = Vec::new();
-    let mut push = |text: &str, style| chars.extend(text.chars().map(|c| (c, style, None)));
+    let reverse = |style: Style| match selected {
+        true => style.add_modifier(Modifier::REVERSED),
+        false => style,
+    };
+    let mut push =
+        |text: &str, style| chars.extend(text.chars().map(|c| (c, reverse(style), None)));
     for (index, part) in parts.iter().enumerate() {
         let style = if Some(part.as_str()) == objective {
             theme::muted_style()

@@ -48,7 +48,7 @@ pub fn start_compact(app: &mut App, client: &Arc<Client>, value: &str) {
     let client = client.clone();
     crate::work::spawn(async move {
         let params = json!({
-            "sessionId": session_id,
+            "sessionId": &session_id,
             "extraInstructions": extra,
         });
         let event = match client.request(method::SESSION_COMPACT, params).await {
@@ -58,6 +58,7 @@ pub fn start_compact(app: &mut App, client: &Arc<Client>, value: &str) {
                 .and_then(|state| serde_json::from_value::<PublicSessionState>(state).ok())
             {
                 Some(state) => CommandEvent::Compacted {
+                    session_id: session_id.clone(),
                     state: Box::new(state),
                     status_id: status_id.clone(),
                 },
@@ -84,6 +85,7 @@ pub fn settle_compact(app: &mut App) {
 pub fn apply_compacted(app: &mut App, state: &PublicSessionState) {
     settle_compact(app);
     crate::background_work::adopt_session(app, state);
+    app.session.context_unmeasured = true;
     if app.session.session_log_enabled {
         app.session.session_persisted = true;
     }
@@ -101,6 +103,7 @@ pub fn apply_compacted_notification(app: &mut App, params: &Value) {
         return;
     };
     app.set_session_id(id.to_owned());
+    app.session.context_unmeasured = true;
     if app.session.session_log_enabled {
         app.session.session_persisted = true;
     }
@@ -113,21 +116,40 @@ pub fn handoff_state(params: &Value) -> Option<PublicSessionState> {
     serde_json::from_value(params.get("state")?.clone()).ok()
 }
 
-/// Apply a successful manual `session/compact` response.
-pub fn apply_manual_compacted(app: &mut App, state: PublicSessionState, status_id: &str) {
+/// Apply a successful manual `session/compact` response, then send the prompts that waited for it.
+pub fn apply_manual_compacted(
+    app: &mut App,
+    client: &Arc<Client>,
+    compacted_session_id: &str,
+    state: PublicSessionState,
+    status_id: &str,
+) {
+    // The session's queue survives its compaction; a handoff leaves it behind with the old session.
+    let handoff = compacted_session_id != state.session.id;
     apply_compacted(app, &state);
-    // The server queue is cleared: dropped prompts lose their rows too.
-    let ids: Vec<String> = app
-        .queue
-        .items
-        .iter()
-        .map(|item| item.message_id.clone())
-        .collect();
-    for id in &ids {
-        app.view.transcript.remove(id);
-    }
-    app.queue.clear();
     app.session.tokens = (0, app.session.tokens.1);
     app.subagents.main_tokens = app.session.tokens;
     local::settle_compact_status(&mut app.view.transcript, status_id, None);
+    if !handoff {
+        return super::compact_queue::release(app, client);
+    }
+    let held = drop_queue(app);
+    crate::message_queue::requeue(app, client, held);
+}
+
+/// Settle a failed manual compaction, which never sees `session/compacted`, then send the prompts that waited for it.
+pub fn apply_compact_error(app: &mut App, client: &Arc<Client>, status_id: &str, error: &str) {
+    settle_compact(app);
+    local::settle_compact_status(&mut app.view.transcript, status_id, Some(error));
+    super::compact_queue::release(app, client);
+}
+
+/// Forget the queue the old session kept, rows too, and return the prompts it never accepted to enqueue again.
+fn drop_queue(app: &mut App) -> Vec<crate::message_queue::QueueItem> {
+    let held = crate::message_queue::take_held(app);
+    for item in app.queue.items.iter().chain(&held) {
+        app.view.transcript.remove(&item.message_id);
+    }
+    app.queue.clear();
+    held
 }

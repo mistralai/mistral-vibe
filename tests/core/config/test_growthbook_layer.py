@@ -392,6 +392,23 @@ async def test_maps_the_bash_descriptions_experiment_to_its_config_field(
     assert data.model_dump().get("experimental_enable_bash_descriptions") == expected
 
 
+@pytest.mark.parametrize(
+    ("variant", "expected"), [(True, True), ("on", True), (False, None), ("off", None)]
+)
+@pytest.mark.asyncio
+async def test_maps_the_final_message_guidance_experiment_to_its_config_field(
+    variant: object, expected: bool | None
+) -> None:
+    layer = GrowthbookLayer()
+    layer.set_variants({ExperimentName.FINAL_MESSAGE_GUIDANCE.value: variant})
+
+    data = await layer.load()
+
+    assert (
+        data.model_dump().get("experimental_enable_final_message_guidance") == expected
+    )
+
+
 @pytest.mark.parametrize(("variant", "expected"), [(True, True), ("off", None)])
 @pytest.mark.asyncio
 async def test_maps_the_pr_auto_fix_experiment_to_its_config_field(
@@ -403,6 +420,19 @@ async def test_maps_the_pr_auto_fix_experiment_to_its_config_field(
     data = await layer.load()
 
     assert data.model_dump().get("experimental_enable_pr_auto_fix") == expected
+
+
+@pytest.mark.parametrize(("variant", "expected"), [(True, True), ("off", None)])
+@pytest.mark.asyncio
+async def test_maps_the_pr_auto_fix_new_prs_experiment_to_its_config_field(
+    variant: object, expected: bool | None
+) -> None:
+    layer = GrowthbookLayer()
+    layer.set_variants({ExperimentName.PR_AUTO_FIX_NEW_PRS.value: variant})
+
+    data = await layer.load()
+
+    assert data.model_dump().get("pr_auto_fix_new_prs") == expected
 
 
 @pytest.mark.asyncio
@@ -756,6 +786,91 @@ async def test_default_orchestrator_applies_growthbook_behavior() -> None:
     assert (
         orchestrator.config.origin_of("system_prompt_behavior") == GrowthbookLayer.NAME
     )
+
+
+@pytest.mark.asyncio
+async def test_maps_model_system_prompts_dict_and_json_string_to_config_field() -> None:
+    for raw in (
+        {"  mistral-large-4-0 ": "  Be brief.\n", "mistral-medium-3.5": "Be thorough."},
+        '{"mistral-large-4-0": "Be brief.", "mistral-medium-3.5": "Be thorough."}',
+    ):
+        layer = GrowthbookLayer()
+        layer.set_variants({ExperimentName.MODEL_SYSTEM_PROMPTS.value: raw})
+
+        data = await layer.load()
+
+        assert data.model_dump() == {
+            "model_system_prompts": {
+                "mistral-large-4-0": "Be brief.",
+                "mistral-medium-3.5": "Be thorough.",
+            }
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        "",
+        "not json",
+        42,
+        True,
+        ["mistral-large-4-0"],
+        {"mistral-large-4-0": ""},
+        {"mistral-large-4-0": "   \n"},
+        {"   ": "Ignored blank key."},
+        {"mistral-large-4-0": 123},
+        {"mistral-large-4-0": None},
+    ],
+)
+async def test_ignores_invalid_or_empty_model_system_prompts(payload: object) -> None:
+    layer = GrowthbookLayer()
+    layer.set_variants({ExperimentName.MODEL_SYSTEM_PROMPTS.value: payload})
+
+    data = await layer.load()
+
+    assert data.model_dump() == {}
+
+
+@pytest.mark.asyncio
+async def test_filters_invalid_entries_from_model_system_prompts_and_keeps_valid() -> (
+    None
+):
+    layer = GrowthbookLayer()
+    layer.set_variants({
+        ExperimentName.MODEL_SYSTEM_PROMPTS.value: {
+            "mistral-large-4-0": "  Valid prompt.  ",
+            "blank-value": "   ",
+            "non-string": 42,
+            "   ": "blank key",
+            123: "non-string key",
+        }
+    })
+
+    data = await layer.load()
+
+    assert data.model_dump() == {
+        "model_system_prompts": {"mistral-large-4-0": "Valid prompt."}
+    }
+
+
+@pytest.mark.asyncio
+async def test_default_orchestrator_applies_model_system_prompts() -> None:
+    orchestrator = await build_default_orchestrator()
+    layer = _require_growthbook_layer(orchestrator.get_layer(GrowthbookLayer.NAME))
+    layer.set_variants({
+        ExperimentName.MODEL_SYSTEM_PROMPTS.value: {
+            "mistral-large-4-0": "Model specific guidance."
+        }
+    })
+
+    await orchestrator.reload()
+
+    assert orchestrator.config.model_system_prompts == {
+        "mistral-large-4-0": "Model specific guidance."
+    }
+    assert orchestrator.config.origin_of("model_system_prompts") == GrowthbookLayer.NAME
 
 
 # Flags Vibe used to read for its models: GrowthBook may still serve them.

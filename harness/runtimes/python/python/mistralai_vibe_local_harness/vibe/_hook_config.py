@@ -25,6 +25,7 @@ from mistralai_vibe_local_harness.vibe._foreign_hooks import (
     build_pre_llm_call_handler,
     build_pre_tool_call_handler,
 )
+from mistralai_vibe_local_harness.vibe._hook_core import HookSpec
 from mistralai_vibe_local_harness.vibe._hook_matcher import binding_id, compile_selector
 from mistralai_vibe_local_harness.vibe._local_actions import (
     HookHandlers,
@@ -77,6 +78,7 @@ class ForeignHookDefinition:
 class CompiledHooks:
     bindings: tuple[RustHarnessHookBinding, ...] = ()
     handlers: HookHandlers = field(default_factory=HookHandlers)
+    specs: tuple[HookSpec, ...] = ()
 
 
 def compile_foreign_hooks(
@@ -99,6 +101,7 @@ def compile_foreign_hooks(
     """
     del tool_catalog
     bindings: list[RustHarnessHookBinding] = []
+    specs: list[HookSpec] = []
     handlers = _HandlerMaps()
     seen: set[str] = set()
 
@@ -119,10 +122,26 @@ def compile_foreign_hooks(
                 id=bid, point=core_point, order=definition.order, selector=selector
             )
         )
+        specs.append(
+            HookSpec(
+                id=bid,
+                point=core_point,
+                order=definition.order,
+                name=definition.name,
+                command=definition.command,
+                match=definition.match,
+                timeout_s=definition.timeout_s,
+                strict=definition.strict,
+                process=definition.process
+                or HookProcess(cwd=definition.cwd, env=definition.env),
+            )
+        )
 
         handlers.add(core_point, bid, definition)
 
-    return CompiledHooks(bindings=tuple(bindings), handlers=handlers.compiled())
+    return CompiledHooks(
+        bindings=tuple(bindings), handlers=handlers.compiled(), specs=tuple(specs)
+    )
 
 
 @dataclass(slots=True)

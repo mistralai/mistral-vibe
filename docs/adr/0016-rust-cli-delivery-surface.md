@@ -6,7 +6,9 @@ The Rust `vibe-rs` binary is Vibe's terminal UI, a delivery surface under
 [0002](0002-core-engine-and-delivery-surfaces.md); the `vibe` command always
 runs it. It is a thin client over `vibe-app-server`
 ([0009](0009-app-server-boundary.md)), connected by newline-delimited JSON-RPC
-2.0 on stdio. It never imports Python internals or duplicates the agent runtime.
+2.0 on stdio, or on the shared app server's local socket or named pipe
+([0023](0023-shared-app-server.md)). It never imports Python internals or
+duplicates the agent runtime.
 
 The application follows a strict unidirectional `Action -> reduce(&mut AppStore)
 -> Vec<Effect>` loop. The reducer is pure: no I/O, no Ratatui, no Crossterm, no

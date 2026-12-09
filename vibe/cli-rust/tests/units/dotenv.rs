@@ -1,6 +1,6 @@
 //! `$VIBE_HOME/.env` parsing with python-dotenv semantics, as the server reads it.
 
-use vibe_rs::credentials::dotenv::parse;
+use vibe_rs::credentials::dotenv::{parse, value_after_load};
 
 #[test]
 fn inline_comments_drop_from_unquoted_values() {
@@ -41,4 +41,19 @@ fn empty_env_values_do_not_block_the_file_value() {
     // when the shell exported the variable empty.
     let parsed = parse("A=\nB=  \nC=set\n");
     assert_eq!(parsed, vec![("C".to_owned(), "set".to_owned())]);
+}
+
+#[test]
+fn a_value_read_without_loading_matches_what_the_load_would_set() {
+    let file = "FLAG=1\nFLAG=0\nOTHER=x\n";
+    assert_eq!(value_after_load(None, file, "FLAG").as_deref(), Some("1"));
+    assert_eq!(
+        value_after_load(Some(String::new()), file, "FLAG").as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        value_after_load(Some("0".into()), file, "FLAG").as_deref(),
+        Some("0")
+    );
+    assert_eq!(value_after_load(None, file, "MISSING"), None);
 }

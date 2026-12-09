@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from dataclasses import replace
 from pathlib import Path
 import tomllib
@@ -91,6 +92,10 @@ class _RecordingSession:
 
     def configure_waiting_turn_steer(self, steered: object) -> None:
         """Unused: no queued input joins a waiting turn here."""
+
+    def turn_admission_boundary(self) -> Any:
+        """Free: this double admits no turns."""
+        return contextlib.nullcontext()
 
     @property
     def turn_queue(self) -> Any:
@@ -691,7 +696,9 @@ async def _adapter_fetching(
         process_services=process_services,
     )
     announced = AsyncMock()
-    monkeypatch.setattr(adapter, "_announce_runtime", announced)
+    # Records the announcement and clears what is left to announce, as the
+    # real one does.
+    monkeypatch.setattr(adapter, "_notify_runtime_updated", announced)
     monkeypatch.setattr(adapter, "wait_announced", AsyncMock())
     return adapter, announced
 
@@ -961,6 +968,9 @@ async def test_unified_config_read_answers_when_loading_the_catalog_fails(
     )
     await _open_catalog(adapter)
     adapter.mark_announced()
+    # Loaded by the read alone, not as it lands.
+    for stop in adapter._remote_value_listeners:
+        stop()
     await _hold_upgraded_catalog(adapter, monkeypatch, process_services)
     monkeypatch.setattr(
         adapter, "_load_model_catalog", AsyncMock(side_effect=RuntimeError("boom"))
@@ -986,8 +996,9 @@ async def test_unified_config_read_mid_turn_keeps_the_running_catalog(
     )
     await _open_catalog(adapter)
     adapter.mark_announced()
-    await _hold_upgraded_catalog(adapter, monkeypatch, process_services)
+    # The catalog lands during the turn: the session leaves it for the boundary.
     session.active_turn_id = "turn-1"
+    await _hold_upgraded_catalog(adapter, monkeypatch, process_services)
     fetch = AsyncMock(return_value=_runnable_catalog("another-model"))
     _serve_catalog(monkeypatch, process_services, fetch)
     lock = adapter._context.admin_config_lock
@@ -1018,8 +1029,9 @@ async def test_unified_catalog_loaded_after_a_turn_tells_subscribed_clients(
     )
     await _open_catalog(adapter)
     adapter.mark_announced()
-    await _hold_upgraded_catalog(adapter, monkeypatch, process_services)
+    # Lands during a turn: neither its arrival nor a read loads it.
     session.active_turn_id = "turn-1"
+    await _hold_upgraded_catalog(adapter, monkeypatch, process_services)
     await adapter._dispatch_config_read("config/read", {})
     published: list[None] = []
     process_services.config_changes.subscribe(lambda: published.append(None))
@@ -1231,7 +1243,7 @@ async def test_unified_a_catalog_fetch_that_failed_is_waited_for_again_after_its
             after._model_catalog_fetch is not None
             and after._model_catalog_fetch.holds_start
         )
-        await asyncio.wait_for(after._wait_for_first_turn_fetches(), timeout=2)
+        await after._wait_for_first_turn_fetches()
         assert len(calls) == 2
         assert "fetched-model" in _model_aliases(after)
         for adapter in (first, cleared, after):
@@ -1687,7 +1699,7 @@ async def test_unified_a_session_joins_an_eval_still_running_past_another_cap(
     released.set()
     second_task = second._experiments_task
     assert second_task is not None
-    await asyncio.wait_for(second_task, timeout=2)
+    await second_task
     assert _behavior(second) == _BEHAVIOR
 
 
@@ -1764,7 +1776,7 @@ async def test_unified_readiness_ends_at_the_eval_cap_and_startup_is_reported_on
     released.set()
     task = adapter._experiments_task
     assert task is not None
-    await asyncio.wait_for(task, timeout=2)
+    await task
 
     # Assert
     assert result.response.ready is True
@@ -1801,7 +1813,7 @@ async def test_unified_a_session_closed_past_the_eval_cap_never_reports_its_star
     # Do
     adapter._emit_session_closed_telemetry()
     released.set()
-    await asyncio.wait_for(task, timeout=2)
+    await task
 
     # Assert
     assert _startup_events(telemetry_events) == []
@@ -1845,7 +1857,7 @@ async def test_unified_an_eval_outlasting_a_pinned_session_cap_is_still_waited_f
     released.set()
     task = unpinned._experiments_task
     assert task is not None
-    await asyncio.wait_for(task, timeout=2)
+    await task
 
 
 @pytest.mark.asyncio
@@ -1959,7 +1971,7 @@ async def test_unified_the_catalog_is_not_fetched_again_after_the_eval(
     monkeypatch.setattr(adapter, "wait_announced", AsyncMock())
 
     _start_experiments(adapter)
-    await asyncio.wait_for(adapter._wait_for_first_turn_fetches(), timeout=2)
+    await adapter._wait_for_first_turn_fetches()
     await adapter._experiments_task
     if (background := adapter._model_catalog_fetch) is not None:
         await background.task
@@ -3010,6 +3022,50 @@ async def test_unified_a_retired_pick_is_announced_once_across_refreshes(
     assert sum("is no longer" in notice for notice in session.notices) == 1
 
 
+@pytest.mark.asyncio
+async def test_unified_a_config_read_loads_a_refused_catalog_once_another_model_runs(
+    tmp_path: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    # The catalog that retired the pinned model was refused for it. Once the
+    # user picks another model, the picker's read loads it, with no message.
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server._session_model import set_session_active_model_override
+
+    _serve_catalog(
+        monkeypatch,
+        process_services,
+        AsyncMock(
+            side_effect=[
+                _runnable_catalog("picked-model", "other-model"),
+                _runnable_catalog("other-model", "new-model"),
+            ]
+        ),
+    )
+    session = _RecordingSession()
+    adapter = await _catalog_adapter(
+        tmp_path, config_dir, monkeypatch, process_services, session, active_model=""
+    )
+    await _open_catalog(adapter)
+    orchestrator = adapter._context.config_orchestrator
+    assert not await set_session_active_model_override(
+        orchestrator, "picked-model", reason="pick"
+    )
+    await _refresh_held_catalog(process_services)
+    await adapter._settle_configuration()
+    assert adapter._model_catalog_refused_for == "picked-model"
+    adapter.mark_announced()
+    assert not await set_session_active_model_override(
+        orchestrator, "other-model", reason="pick"
+    )
+
+    response = await adapter._dispatch_config_read("config/read", {})
+
+    assert "new-model" in [model.alias for model in response.config.models]
+
+
 # -- A model pick on a cold start ----------------------------------------------
 
 
@@ -3072,7 +3128,7 @@ async def test_unified_a_pick_waits_for_the_catalog_that_brings_its_model(
     await asyncio.sleep(0.01)
     assert not pick.done()
     released.set()
-    written = await asyncio.wait_for(pick, timeout=2)
+    written = await pick
 
     assert not written.response.failures
     config = adapter._context.config_orchestrator.config

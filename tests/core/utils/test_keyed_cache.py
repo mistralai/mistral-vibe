@@ -154,6 +154,28 @@ async def test_each_waiter_raises_its_own_copy_of_a_failure() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_failure_whose_message_init_sets_keeps_it() -> None:
+    cache: KeyedCache[str, int] = KeyedCache()
+    release = asyncio.Event()
+
+    async def fetch() -> int:
+        await release.wait()
+        "clé".encode("ascii")
+        return 1
+
+    waiters = [asyncio.create_task(cache.get("a", fetch)) for _ in range(2)]
+    await asyncio.sleep(0)
+    release.set()
+    first, second = await asyncio.gather(*waiters, return_exceptions=True)
+
+    assert isinstance(first, UnicodeEncodeError)
+    assert isinstance(second, UnicodeEncodeError)
+    assert first is not second
+    assert str(first) == str(second)
+    assert "can't encode character" in str(first)
+
+
+@pytest.mark.asyncio
 async def test_the_fetch_runs_outside_its_first_callers_context() -> None:
     marker: contextvars.ContextVar[str | None] = contextvars.ContextVar(
         "marker", default=None

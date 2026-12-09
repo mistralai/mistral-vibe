@@ -1,11 +1,13 @@
 """What each subagent of a session did, for ``session/subagents/read``.
 
 A subagent runs as a child session of the root, with its own store beside the
-root's. The root's child records say which children it spawned and where
-each one's lifecycle ended; each child's own session holds its token usage.
-The steps, the model calls each child's agent made, and the models they
-called are recorded here as they happen: no store records them. Each child
-is priced at its own model's rates.
+root's. On the local runtime, the root's child records say which children it
+spawned and where each one's lifecycle ended; each child's own session holds
+its token usage. On the target runtime, the Session API gives the same:
+``subagents/list`` names the children, and each child's read gives its status
+and usage. The steps, the model calls each child's agent made, and the models
+they called are recorded here as they happen: no store records them. Each
+child is priced at its own model's rates.
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ if TYPE_CHECKING:
     from mistralai_vibe_local_harness.vibe._subagents._models import (  # pyright: ignore[reportMissingImports]
         ChildSessionRecord,
     )
+    from vibe.app_server._session_api_subagents import SessionApiSubagents
     from vibe.core.config.models import ModelConfig
 
 # A child's turn IDs are ``<child session ID>:turn:<generation>``.
@@ -80,9 +83,13 @@ class SubagentSteps:
         session_id, separator, _ = payload.turn_id.rpartition(_CHILD_TURN_SEPARATOR)
         if not separator:
             return
+        self.count(session_id, payload.model)
+
+    def count(self, session_id: str, model: str) -> None:
+        """Count one agent model call of subagent ``session_id``, to ``model``."""
         with self._lock:
             self._counts[session_id] = self._counts.get(session_id, 0) + 1
-            self._models.setdefault(session_id, {})[payload.model] = None
+            self._models.setdefault(session_id, {})[model] = None
 
     def of(self, session_id: str) -> int | None:
         with self._lock:
@@ -195,6 +202,53 @@ async def read_subagent_runs(
     ]
 
 
+async def read_session_api_subagent_runs(
+    subagents: SessionApiSubagents,
+    root_session_id: str,
+    steps: SubagentSteps,
+    *,
+    storage_root: str,
+    pricing: SubagentPricing,
+    deadline: float,
+) -> list[SubagentRun]:
+    """The subagents ``root_session_id`` spawned, in spawn order, from the
+    Session API: for a Session whose runtime keeps no child records here.
+
+    ``subagents/list`` names them; it is the one read that must finish by
+    ``deadline``, and none is listed when it does not. Each child's read, for
+    its status and usage, and the root's, for each spawn, are given up at
+    ``deadline`` as ``read_subagent_runs`` gives up its store reads. A target
+    runtime spawn has no action ID: ``spawnActionId`` is its history entry's
+    ID, empty when the root's history no longer holds it.
+    """
+    try:
+        readings = await subagents.readings(deadline)
+    except Exception:
+        logger.warning(
+            "Could not list the subagents of Session %s", root_session_id, exc_info=True
+        )
+        return []
+    return [
+        _measured(
+            SubagentRun(
+                session_id=reading.session_id,
+                parent_session_id=root_session_id,
+                root_session_id=root_session_id,
+                name=reading.name,
+                agent_type=reading.agent_type,
+                spawn_action_id=reading.spawn_entry_id or "",
+                spawn_call_id=reading.spawn_call_id,
+                status=reading.status,
+            ),
+            reading.usage,
+            steps,
+            pricing,
+            storage_root,
+        )
+        for reading in readings
+    ]
+
+
 def _run(
     record: ChildSessionRecord,
     root_session_id: str,
@@ -206,27 +260,47 @@ def _run(
     spawn_call_id: str | None,
     status: SubagentRunStatus | None,
 ) -> SubagentRun:
-    called = steps.models_of(record.child_session_id)
     recorded = _status(record)
     if status is None or recorded is SubagentRunStatus.CLOSED:
         status = recorded
+    return _measured(
+        SubagentRun(
+            session_id=record.child_session_id,
+            parent_session_id=root_session_id,
+            root_session_id=root_session_id,
+            name=record.agent_name,
+            agent_type=record.agent_type,
+            spawn_action_id=record.spawn_action_id,
+            spawn_call_id=spawn_call_id,
+            status=status,
+        ),
+        usage,
+        steps,
+        pricing,
+        storage_root,
+    )
+
+
+def _measured(
+    run: SubagentRun,
+    usage: SubagentUsage | None,
+    steps: SubagentSteps,
+    pricing: SubagentPricing,
+    storage_root: str,
+) -> SubagentRun:
+    """``run`` with its store, model, usage, cost and steps."""
+    called = steps.models_of(run.session_id)
     price = pricing.price(called)
-    return SubagentRun(
-        session_id=record.child_session_id,
-        parent_session_id=root_session_id,
-        root_session_id=root_session_id,
-        name=record.agent_name,
-        agent_type=record.agent_type,
-        spawn_action_id=record.spawn_action_id,
-        spawn_call_id=spawn_call_id,
-        status=status,
-        session_dir=_session_dir(storage_root, record.child_session_id),
-        model=called[0] if len(called) == 1 else None,
-        usage=usage,
-        cost_usd=None if usage is None else _cost(usage, price.prices),
-        pricing_model=None if usage is None else price.alias,
-        pricing_fallback=usage is not None and price.fallback,
-        steps=steps.of(record.child_session_id),
+    return run.model_copy(
+        update={
+            "session_dir": _session_dir(storage_root, run.session_id),
+            "model": called[0] if len(called) == 1 else None,
+            "usage": usage,
+            "cost_usd": None if usage is None else _cost(usage, price.prices),
+            "pricing_model": None if usage is None else price.alias,
+            "pricing_fallback": usage is not None and price.fallback,
+            "steps": steps.of(run.session_id),
+        }
     )
 
 
@@ -343,4 +417,9 @@ def _spawn_call_ids(entries: Iterable[object]) -> dict[str, str]:
     return found
 
 
-__all__ = ["SubagentPricing", "SubagentSteps", "read_subagent_runs"]
+__all__ = [
+    "SubagentPricing",
+    "SubagentSteps",
+    "read_session_api_subagent_runs",
+    "read_subagent_runs",
+]

@@ -20,7 +20,9 @@ fn copied_output(text: &str, ssh_variable: &str, tmux: bool) -> String {
         .env_remove("TMUX_PANE")
         .env(ssh_variable, "test-ssh-session");
     if tmux {
-        command.env("TMUX", "test-tmux-session");
+        command
+            .env("TMUX", "test-tmux-session")
+            .env("TERM_PROGRAM", "tmux");
     }
     let output = command.output().expect("run clipboard helper");
     assert!(output.status.success(), "{output:?}");

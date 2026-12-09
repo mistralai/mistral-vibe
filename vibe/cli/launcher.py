@@ -37,7 +37,21 @@ _APP_SERVER_ENV_KEYS = (
     "VIBE_APP_SERVER_CMD",
     "VIBE_APP_SERVER_BIN",
     "VIBE_APP_SERVER_CWD",
+    "VIBE_APP_SERVER_BUILD",
 )
+# The shared app server (ADR 0023): the build id `vibe-rs` keys it by, set only
+# when no app-server override reached the launcher.
+_BUILD_ENV = "VIBE_APP_SERVER_BUILD"
+_MANUAL_OVERRIDES = (
+    "VIBE_APP_SERVER_CMD",
+    "VIBE_APP_SERVER_BIN",
+    "VIBE_REPLAY_BIN",
+    "VIBE_REPLAY_FIXTURE",
+)
+_FROM_SOURCE_ENV = "VIBE_SHARED_APP_SERVER_FROM_SOURCE"
+_FLAG_ENV = "VIBE_EXPERIMENTAL_SHARED_APP_SERVER"
+_STARTUP_CACHE = "ui_startup_config.json"
+_TRUE = frozenset({"1", "true", "yes", "on", "t", "y"})
 _INVOCATION_BIN_ENV = "VIBE_INVOCATION_BIN"
 
 
@@ -57,7 +71,10 @@ def exec_rust_cli(
     if invocation:
         env[_INVOCATION_BIN_ENV] = invocation
     binary = _rust_cli_binary()
-    selected = _app_server_env(env, app_server_cmd, bundled=binary == _BUNDLED_BIN)
+    bundled = binary == _BUNDLED_BIN
+    selected = _app_server_env(env, app_server_cmd, bundled=bundled)
+    if app_server_cmd is None:
+        selected.update(_shared_build_env(env, bundled=bundled))
     # Stale values from the parent env must not shadow the selected app-server.
     for name in _APP_SERVER_ENV_KEYS:
         env.pop(name, None)
@@ -121,16 +138,26 @@ def _bare_name_on_path(normalized: str, path_env: str | None) -> str | None:
     return None
 
 
+def installed_rust_cli_binary() -> Path | None:
+    """The Rust TUI this install execs, without building it; None when it has
+    none yet. The shared app server accepts `connect` from this file only.
+    """
+    for binary in (_BUNDLED_BIN, _RELEASE_BIN):
+        if binary.exists():
+            return binary
+    return None
+
+
 def _rust_cli_binary() -> Path:
-    if _BUNDLED_BIN.exists():
-        return _BUNDLED_BIN
+    # The file the shared app server accepts as this build's CLI: one lookup.
+    if (binary := installed_rust_cli_binary()) is not None:
+        return binary
     if not _MANIFEST.exists():
         sys.exit(
             f"Rust CLI not bundled at {_BUNDLED_BIN} and no source checkout at "
             f"{_MANIFEST}."
         )
-    if not _RELEASE_BIN.exists():
-        _build_release()
+    _build_release()
     return _RELEASE_BIN
 
 
@@ -148,6 +175,49 @@ def _app_server_env(
     if cmd := env.get("VIBE_APP_SERVER_CMD"):
         selected["VIBE_APP_SERVER_CMD"] = cmd
     return selected
+
+
+def _shared_build_env(env: dict[str, str], *, bundled: bool) -> dict[str, str]:
+    """`VIBE_APP_SERVER_BUILD` for `vibe-rs`, which shares a server only with it.
+
+    Empty with an override set by hand, an editable install without the
+    bundled runtime, or a source checkout that did not opt in; and when the
+    flag cannot be on, so a launch with it off never pays for the hash.
+    """
+    if any(env.get(name) for name in _MANUAL_OVERRIDES):
+        return {}
+    if env.get("VIBE_EXTERNAL_HARNESS") == "1":
+        return {}
+    if not bundled and env.get(_FROM_SOURCE_ENV, "").lower() not in _TRUE:
+        return {}
+    if not _flag_may_be_on(env):
+        return {}
+    from vibe import __version__
+    from vibe.core.build_id import compute_build_id
+
+    build = compute_build_id(_PKG_ROOT, __version__)
+    return {_BUILD_ENV: build} if build else {}
+
+
+def _flag_may_be_on(env: dict[str, str]) -> bool:
+    """The variable, or the startup cache `vibe-rs` decides from, may turn
+    the shared server on. `vibe-rs` applies the real precedence; a wrong yes
+    here only costs the hash.
+    """
+    if env.get(_FLAG_ENV, "").lower() in _TRUE:
+        return True
+    home = env.get("VIBE_HOME") or os.path.join(os.path.expanduser("~"), ".vibe")
+    try:
+        with open(os.path.join(os.path.expanduser(home), _STARTUP_CACHE), "rb") as file:
+            cache = file.read(1 << 20)
+    except OSError:
+        return False
+    key = b'"sharedAppServer"'
+    start = cache.find(key)
+    if start < 0:
+        return False
+    rest = cache[start + len(key) :].lstrip()
+    return rest.startswith(b":") and rest[1:].lstrip().startswith(b"true")
 
 
 def _build_release() -> None:

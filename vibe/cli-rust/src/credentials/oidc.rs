@@ -22,11 +22,74 @@ pub fn uses_oidc_for_client(client: Option<&Client>) -> bool {
     }
 }
 
-/// Legacy rollout-flag fallback, used only before `initialize` (pre-spawn
-/// probe) or when talking to an older app-server that omits `cliAuthMechanism`.
+/// Legacy rollout-flag fallback, used only when talking to an older app-server
+/// that omits `cliAuthMechanism`.
 pub fn env_flag_enabled() -> bool {
-    std::env::var("VIBE_CLI_OIDC_ENABLED")
-        .is_ok_and(|value| matches!(value.to_lowercase().as_str(), "1" | "true"))
+    std::env::var("VIBE_CLI_OIDC_ENABLED").map_or(true, |value| {
+        !matches!(
+            value.trim().to_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
+}
+
+/// Cheap pre-spawn check for whether a local CLI OIDC session may exist.
+pub fn has_stored_oidc_session() -> bool {
+    let mechanism = persisted_auth_mechanism();
+    if mechanism.as_deref() == Some("api_key") {
+        return false;
+    }
+    let store = std::env::var("VIBE_TOKEN_STORE")
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase());
+    match store.as_deref() {
+        Some("memory") => false,
+        Some("file") => has_oidc_tokens_file(),
+        Some("keyring") => super::keyring::has_oidc_tokens_in_keyring(),
+        None | Some("") => {
+            // Optimistic overlap hint; session/start enforces the authoritative token store.
+            if has_oidc_tokens_file() || mechanism.as_deref() == Some("oidc") {
+                return true;
+            }
+            super::keyring::has_oidc_tokens_in_keyring()
+        }
+        _ => false,
+    }
+}
+
+fn has_oidc_tokens_file() -> bool {
+    let Some(path) = crate::utils::paths::vibe_home().map(|home| home.join("oidc_tokens.json"))
+    else {
+        return false;
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    if value.get("version").and_then(serde_json::Value::as_u64) != Some(1) {
+        return false;
+    }
+    value
+        .get("entries")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|entries| {
+            entries
+                .get("cli-oidc:v1:tokens")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|token| {
+                    serde_json::from_str::<serde_json::Value>(token)
+                        .is_ok_and(|parsed| parsed.is_object())
+                })
+        })
+}
+
+fn persisted_auth_mechanism() -> Option<String> {
+    let path = crate::utils::paths::vibe_home()?.join("auth_mechanism.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    value.get("mechanism")?.as_str().map(str::to_owned)
 }
 
 #[derive(Deserialize)]

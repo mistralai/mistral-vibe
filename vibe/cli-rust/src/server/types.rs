@@ -79,6 +79,8 @@ pub mod method {
     pub const SESSION_REWIND_READ: &str = "session/rewind/read";
     /// Truncate the conversation at a user entry, optionally restoring files.
     pub const SESSION_REWIND: &str = "session/rewind";
+    /// Replace, in place, either the user entry and what follows it, or what precedes it, with a summary.
+    pub const SESSION_REWIND_SUMMARIZE: &str = "session/rewind/summarize";
     /// Copy the session into a new one, attached or left on disk (`/branch`).
     pub const SESSION_FORK: &str = "session/fork";
     /// Cancel the in-progress turn.
@@ -102,6 +104,7 @@ pub mod method {
     /// Persist the changed proxy variables.
     pub const CONFIG_PROXY_WRITE: &str = "config/proxy/write";
     /// The pre-session setup surface (app-server `_setup.py`).
+    pub const SETUP_LOGOUT: &str = "setup/logout";
     pub const SETUP_STATUS: &str = "setup/status";
     pub const SETUP_STORE_CREDENTIAL: &str = "setup/store-credential";
     pub const SETUP_SUBMIT_CHOICES: &str = "setup/submit-choices";
@@ -156,6 +159,10 @@ pub mod method {
     pub const PLUGIN_CATALOG_READ: &str = "plugin_catalog/read";
     /// Re-pin the session's plugins (`/reload-plugins`).
     pub const PLUGIN_RELOAD: &str = "plugin/reload";
+    /// Every installed plugin, on or off, as a session in a folder resolves them.
+    pub const PLUGINS_LOCAL_LIST: &str = "plugins/local/list";
+    /// Turn an installed plugin on or off in the user's config.
+    pub const PLUGINS_LOCAL_SET_ENABLED: &str = "plugins/local/setEnabled";
     /// The session's installed skills browsed by `/skills`, one per pin.
     pub const SKILLS_INSTALLED: &str = "skills/installed";
     /// The shared skills `/skills` can import, and newer versions of frozen pins.

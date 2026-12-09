@@ -194,7 +194,7 @@ fn post_tool_hook_receives_the_duration_of_a_succeeded_direct_call() {
         .only_action();
 
     // Assert
-    finish_direct_read(&mut runtime, turn_id, &read, &post_hook, &result);
+    finish_direct_read(&mut runtime, turn_id, &read, &post_hook, &result, Some(250));
     assert_eq!(post_hook["input"]["duration_ms"], 250);
 }
 
@@ -219,7 +219,7 @@ fn post_tool_hook_receives_the_duration_of_a_failed_direct_call() {
         .only_action();
 
     // Assert
-    finish_direct_read(&mut runtime, turn_id, &read, &post_hook, &result);
+    finish_direct_read(&mut runtime, turn_id, &read, &post_hook, &result, Some(400));
     assert_eq!(post_hook["input"]["duration_ms"], 400);
 }
 
@@ -244,7 +244,7 @@ fn post_tool_hook_duration_is_zero_when_host_time_goes_backwards() {
         .only_action();
 
     // Assert
-    finish_direct_read(&mut runtime, turn_id, &read, &post_hook, &result);
+    finish_direct_read(&mut runtime, turn_id, &read, &post_hook, &result, Some(0));
     assert_eq!(post_hook["input"]["duration_ms"], 0);
 }
 
@@ -269,7 +269,14 @@ fn post_tool_hook_receives_the_duration_of_a_program_call() {
         .only_action();
 
     // Assert
-    finish_program_read(&mut runtime, turn_id, &read, &post_hook, &result);
+    finish_program_read(
+        &mut runtime,
+        turn_id,
+        &read,
+        &post_hook,
+        &result,
+        Some(1_234),
+    );
     assert_eq!(post_hook["input"]["duration_ms"], 1_234);
 }
 
@@ -295,7 +302,7 @@ fn direct_call_duration_survives_a_checkpoint_taken_while_the_call_is_pending() 
         .only_action();
 
     // Assert
-    finish_direct_read(&mut runtime, turn_id, &read, &post_hook, &result);
+    finish_direct_read(&mut runtime, turn_id, &read, &post_hook, &result, Some(300));
     assert_eq!(post_hook["input"]["duration_ms"], 300);
 }
 
@@ -321,7 +328,7 @@ fn program_call_duration_survives_a_checkpoint_taken_while_the_call_is_pending()
         .only_action();
 
     // Assert
-    finish_program_read(&mut runtime, turn_id, &read, &post_hook, &result);
+    finish_program_read(&mut runtime, turn_id, &read, &post_hook, &result, Some(300));
     assert_eq!(post_hook["input"]["duration_ms"], 300);
 }
 
@@ -349,13 +356,13 @@ fn direct_call_duration_survives_a_checkpoint_taken_while_the_post_hook_is_pendi
 
     // Assert
     assert_eq!(runtime.checkpoint_value(), checkpoint);
-    finish_direct_read(&mut runtime, turn_id, &read, &post_hook, &result);
+    finish_direct_read(&mut runtime, turn_id, &read, &post_hook, &result, Some(300));
     assert_eq!(post_hook["input"]["duration_ms"], 300);
 }
 
 /// *Prepare*: Restore an earlier V1 checkpoint without recorded dispatch times: one direct read awaits its post-tool hook and a second read is pending.
 /// *Do*: Complete the first hook, then report the second read as succeeded.
-/// *Assert*: Both restore without error, and the second read's post-tool hook input carries a non-negative `duration_ms`.
+/// *Assert*: Both restore without error. Neither read has a known send time, so each post-tool hook input carries a `duration_ms` of 0 and each committed result carries none.
 #[test]
 fn earlier_checkpoint_without_dispatch_times_restores_a_pending_post_hook_and_a_pending_call() {
     // Prepare
@@ -415,7 +422,7 @@ fn earlier_checkpoint_without_dispatch_times_restores_a_pending_post_hook_and_a_
         DISPATCHED_AT_MS + 150,
         running(turn_id)
             .keep(&second)
-            .observe_completed_tool_result(&first, &first_result),
+            .observe_untimed_completed_tool_result(&first, &first_result),
     );
     let second_hook = runtime
         .apply_at(
@@ -433,16 +440,20 @@ fn earlier_checkpoint_without_dispatch_times_restores_a_pending_post_hook_and_a_
         .only_action();
 
     // Assert
-    finish_direct_read(&mut runtime, turn_id, &second, &second_hook, &second_result);
-    assert!(
-        second_hook["input"]["duration_ms"].is_u64(),
-        "post-tool hook input has no non-negative duration: {second_hook}"
+    assert_eq!(second_hook["input"]["duration_ms"], 0);
+    finish_direct_read(
+        &mut runtime,
+        turn_id,
+        &second,
+        &second_hook,
+        &second_result,
+        None,
     );
 }
 
 /// *Prepare*: Restore an earlier V1 checkpoint without recorded dispatch times, in which a program's file read is pending.
 /// *Do*: Report the read as succeeded.
-/// *Assert*: The post-tool hook input carries a non-negative `duration_ms`, and the program finishes.
+/// *Assert*: The read has no known send time, so the post-tool hook input carries a `duration_ms` of 0, the committed result carries none, and the program finishes.
 #[test]
 fn earlier_checkpoint_without_dispatch_times_restores_a_pending_program_call() {
     // Prepare
@@ -483,11 +494,8 @@ fn earlier_checkpoint_without_dispatch_times_restores_a_pending_program_call() {
         .only_action();
 
     // Assert
-    finish_program_read(&mut runtime, turn_id, &read, &post_hook, &result);
-    assert!(
-        post_hook["input"]["duration_ms"].is_u64(),
-        "post-tool hook input has no non-negative duration: {post_hook}"
-    );
+    assert_eq!(post_hook["input"]["duration_ms"], 0);
+    finish_program_read(&mut runtime, turn_id, &read, &post_hook, &result, None);
 }
 
 fn post_tool_config() -> HarnessConfig {
@@ -574,14 +582,21 @@ fn post_tool_hook(action: &Value, command: &Value, duration_ms: u64) -> Value {
     )
 }
 
-/// Returns the hook output unchanged, then answers with text.
+/// Returns the hook output unchanged, then answers with text. The committed
+/// result carries `duration_ms`.
 fn finish_direct_read(
     runtime: &mut SynchronousRuntime,
     turn_id: &str,
     read: &Value,
     post_hook: &Value,
     command: &Value,
+    duration_ms: Option<u64>,
 ) {
+    let expected = running(turn_id).dispatch(llm_call(1));
+    let expected = match duration_ms {
+        Some(duration_ms) => expected.observe_completed_tool_result(read, command, duration_ms),
+        None => expected.observe_untimed_completed_tool_result(read, command),
+    };
     let completion = runtime
         .apply(
             hook_completed(
@@ -589,22 +604,27 @@ fn finish_direct_read(
                 "post_tool_call",
                 json!({"tool_result": command["result"]}),
             ),
-            running(turn_id)
-                .dispatch(llm_call(1))
-                .observe_completed_tool_result(read, command),
+            expected,
         )
         .only_action();
     runtime.finish_turn_with_text(turn_id, &completion, "read");
 }
 
-/// Returns the hook output unchanged, lets the program finish, then answers with text.
+/// Returns the hook output unchanged, lets the program finish, then answers with
+/// text. The committed result carries `duration_ms`.
 fn finish_program_read(
     runtime: &mut SynchronousRuntime,
     turn_id: &str,
     read: &Value,
     post_hook: &Value,
     command: &Value,
+    duration_ms: Option<u64>,
 ) {
+    let expected = running(turn_id).dispatch(llm_call(1));
+    let expected = match duration_ms {
+        Some(duration_ms) => expected.observe_tool_result(read, command, duration_ms),
+        None => expected.observe_untimed_tool_result(read, command),
+    };
     let completion = runtime
         .apply(
             hook_completed(
@@ -612,9 +632,7 @@ fn finish_program_read(
                 "post_tool_call",
                 json!({"tool_result": command["result"]}),
             ),
-            running(turn_id)
-                .dispatch(llm_call(1))
-                .observe_tool_result(read, command)
+            expected
                 .observe_tool_execution_finished("program", run_typescript_success(json!("done"))),
         )
         .only_action();

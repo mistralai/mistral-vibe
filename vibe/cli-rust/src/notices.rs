@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
-use crate::app::{App, Severity, Status};
+use crate::app::{App, Severity};
 use crate::commands::submission::new_message_id;
 use crate::focus::Focus;
 use crate::transcript::local;
@@ -45,10 +45,7 @@ pub fn show_config_issues(app: &mut App, runtime: &Value) {
 /// Mount validation warnings that appear after startup, once the session is ready.
 pub fn show_updated_config_warnings(app: &mut App, runtime: &Value) {
     // Pre-ready snapshots still carry the config a catalog fetch may resolve.
-    if !matches!(
-        app.session.status,
-        Status::Ready | Status::Generating { .. }
-    ) {
+    if !app.session.status.is_started() {
         return;
     }
     show_validation_warnings(app, runtime);

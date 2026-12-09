@@ -17,11 +17,12 @@ separate choice. Metadata replacement remains atomic.
 
 The app server keeps its own per-Session data in its files in a Unified
 Session's folder, next to the runtime's: `meta.json` for small per-Session
-values and `tool-calls.jsonl` for data per tool call, one appended line each,
-keyed by `(session_id, tool_call_id)`. One module, `_session_data_store`,
-writes them under a short cross-process file lock taken from a fixed pool in
-the store root (never adding a lock file inside each Session's folder) that
-depends on no runtime.
+values, `tool-calls.jsonl` for data per tool call, one appended line each,
+keyed by `(session_id, tool_call_id)`, and, for a target Session, whose runtime
+keeps none, `host-effects.jsonl` for the transcript rows the app server
+authors. One module, `_session_data_store`, writes them under a short
+cross-process file lock taken from a fixed pool in the store root (never adding
+a lock file inside each Session's folder) that depends on no runtime.
 `meta.json` is compatible both ways between builds sharing a store: a write
 starts from the file on disk and replaces only the top-level fields its caller
 changed, so a field, value or subfield this build does not know is kept; an
@@ -32,7 +33,12 @@ file it cannot use (not a JSON object, or a required field missing or invalid)
 is set aside as `meta.json.unreadable-<timestamp>` before a new one is written,
 never overwritten. A fork writes a new file and copies the tool-call records
 its history keeps; a delete removes the app server's files; an in-place rewind
-leaves them.
+leaves them, except `host-effects.jsonl`, which drops the rows the rewind cuts,
+as the runtime cuts its history, and keeps every other line as written. A
+target Session's fork copies, as written, the host effect lines of the history
+it keeps: the rows of the Turns it copies, and the rows of no Turn recorded
+before its last Turn ended. The runtime's fork drops the context waiting for a
+next Turn, so the fork does not show it either.
 
 Historical Vibe 2.0+ folders (`meta.json`, `messages.jsonl`) import validated
 committed history into an independent Unified session with provenance. The
@@ -50,7 +56,8 @@ private recovery formats to evolve independently of client projections.
 - Preserve source history on import and fork.
 - Test durable recovery through session operations, including failure paths.
 - Keep ordinary history writes append-friendly outside explicit truncation.
-- Write a Unified Session's `meta.json` and `tool-calls.jsonl` only through
+- Write a Unified Session's `meta.json`, `tool-calls.jsonl` and
+  `host-effects.jsonl` only through
   `_session_data_store`, and read them through it in new code. Give every new
   `meta.json` field a value for "absent" and its fork rule, and never write a
   new optional field as null where an older build expects a value.

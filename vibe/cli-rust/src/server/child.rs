@@ -25,6 +25,20 @@ pub struct ChildHandle {
     job: Option<super::windows_job::WindowsJob>,
 }
 
+/// Cap glibc malloc arenas unless the user's environment already sets it,
+/// preventing per-thread 64 MiB arena growth on high-core Linux machines.
+/// Mark the default so the app-server removes it from os.environ before
+/// spawning user tool subprocesses (glibc already read it at process start).
+pub(crate) fn default_malloc_env() -> Vec<(&'static str, &'static str)> {
+    if std::env::var_os("MALLOC_ARENA_MAX").is_some() {
+        return Vec::new();
+    }
+    vec![
+        ("MALLOC_ARENA_MAX", "2"),
+        ("VIBE_INTERNAL_MALLOC_ARENA_DEFAULT", "1"),
+    ]
+}
+
 impl ChildHandle {
     /// Launch the app-server with `extra_args` and `env`, its stderr drained to the log.
     pub(super) fn launch(
@@ -42,6 +56,7 @@ impl ChildHandle {
             // writes there corrupts cells ratatui does not know it must repaint.
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        cmd.envs(default_malloc_env());
         // The child gets its own process group: the terminal sends Ctrl-C to
         // the whole foreground group, and a SIGINT landing on the app-server
         // mid-shutdown aborts it with a traceback. We drive its lifetime over

@@ -1,5 +1,5 @@
-"""A session whose channel closes while its turn runs keeps running, parked in
-the process's ``OpenSessions``, and a ``session/resume`` on another channel of
+"""A session whose channel closes during a turn or manual compaction stays parked
+in the process's ``OpenSessions``, and a ``session/resume`` on another channel of
 the process attaches to it. One the server reopened itself after a restart
 also stays parked while it has scheduled loops, until a client opens it.
 
@@ -30,6 +30,7 @@ from vibe.app_server._session_backend_port import (
     SessionBackend,
     SessionBackendActiveWork,
     SessionBackendClientWidening,
+    SessionBackendCompactionWork,
     SessionBackendError,
     SessionBackendHostClientLoss,
     SessionBackendLeftTurnEnd,
@@ -89,6 +90,7 @@ class ParkedChannel:
         )
         return (
             self.runs_turn()
+            or _compacting(root)
             or _keeps_open_for_turn_end_actions(root)
             or (
                 self.server_resumed
@@ -139,6 +141,10 @@ class ParkedChannel:
         return await self.server.answer_held(session_id, method, params, owner=owner)
 
 
+def _compacting(root: SessionBackend | None) -> bool:
+    return isinstance(root, SessionBackendCompactionWork) and root.compacting
+
+
 def _has_turn_work(root: SessionBackend | None) -> bool:
     return isinstance(root, SessionBackendTurnWork) and root.has_turn_work
 
@@ -174,14 +180,15 @@ def _runs_loop_turn(root: SessionBackend | None) -> bool:
 
 
 async def close_parked_for_delete(open_sessions: OpenSessions, session_id: str) -> None:
-    """A delete refuses a session a process holds: one parked only for its
-    scheduled loops is closed first, one running any turn, its loops' too, is
-    left running.
+    """Close a session parked only for its loops or subagents. Leave a root
+    turn (including one started by a loop) or manual compaction running.
     """
     await open_sessions.stop_parked(
         session_id,
         unless=lambda parked: (
-            not isinstance(parked, ParkedChannel) or _has_turn_work(parked.root())
+            not isinstance(parked, ParkedChannel)
+            or _has_turn_work(parked.root())
+            or _compacting(parked.root())
         ),
     )
 
@@ -303,17 +310,15 @@ async def attach_parked(
             "session/resume", root, params.history_limit
         )
     except BaseException:
-        backend_events = server._backend_event_task
-        server._backend_event_task = None
-        server._backend_event_backend = None
-        if backend_events is not None:
-            await cancel_tasks([backend_events], label="unattached session events")
-        server._root = None
-        _swap_runtime(server, holder)
-        holder._root = root
-        open_sessions.park(params.session_id, parked)
-        if watches_artifacts:
-            server._subscribe_artifacts()
+        await _rollback_attach_parked(
+            server,
+            holder,
+            root,
+            open_sessions,
+            params.session_id,
+            parked,
+            watches_artifacts=watches_artifacts,
+        )
         raise
     open_sessions.attached(params.session_id)
     if isinstance(server._session_backend_host, SessionBackendHostClientLoss):
@@ -327,6 +332,30 @@ async def attach_parked(
     except Exception:
         logger.warning("Could not shut down an unused session host", exc_info=True)
     return response
+
+
+async def _rollback_attach_parked(
+    server: AppServer,
+    holder: AppServer,
+    root: SessionBackend,
+    open_sessions: OpenSessions,
+    session_id: str,
+    parked: ParkedSession,
+    *,
+    watches_artifacts: bool,
+) -> None:
+    backend_events = server._backend_event_task
+    server._backend_event_task = None
+    server._backend_event_backend = None
+    if backend_events is not None:
+        await cancel_tasks([backend_events], label="unattached session events")
+    server._event_replay.discard_root(root.session_id)
+    server._root = None
+    _swap_runtime(server, holder)
+    holder._root = root
+    open_sessions.park(session_id, parked)
+    if watches_artifacts:
+        server._subscribe_artifacts()
 
 
 async def _take_over(
@@ -438,6 +467,7 @@ def _idle_for_loops(parked: ParkedSession) -> bool:
     return (
         isinstance(parked, ParkedChannel)
         and parked.server_resumed
+        and not _compacting(root)
         and not _has_tree_turn_work(root)
         and not _has_tree_active_work(root)
         and not _has_parked_work(root)

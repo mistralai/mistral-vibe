@@ -10,6 +10,7 @@ from mistralai_vibe_local_harness.vibe import UtilityReply
 from tests.conftest import build_test_vibe_config
 from tests.mock.utils import utility_reply
 from vibe.app_server import _vision
+from vibe.app_server._session_message import session_title_text
 from vibe.app_server._vision import FALLBACK_EVENT, SessionImageDescriber
 from vibe.app_server._workspace import PromptPreparationError
 from vibe.app_server.models import (
@@ -155,6 +156,19 @@ class TestDescribedBlocks:
 
         [messages] = complete.calls
         assert "what is the error?" in (messages[-1].content or "")
+
+    @pytest.mark.asyncio
+    async def test_hidden_session_title_is_omitted_from_vision_instruction(
+        self, tmp_path: Path, complete: RecordingComplete
+    ) -> None:
+        title_block = TextContentBlock(text=session_title_text("Fix flaky CI"))
+        described = await _describer(
+            _config(active_sees_images=False, vision_model=True)
+        ).described_blocks([_image_block(tmp_path), title_block])
+
+        [messages] = complete.calls
+        assert "<session_title" not in (messages[-1].content or "")
+        assert described[-1] is title_block
 
     @pytest.mark.asyncio
     async def test_a_model_with_vision_keeps_its_images(

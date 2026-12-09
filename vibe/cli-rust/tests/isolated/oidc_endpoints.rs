@@ -151,7 +151,7 @@ async fn audio_says_update_or_sign_in_after_a_refused_refresh() {
 #[tokio::test]
 async fn api_key_mode_and_custom_providers_do_not_call_oidc_rpc() {
     let _sandbox = sandbox::sandbox();
-    std::env::remove_var("VIBE_CLI_OIDC_ENABLED");
+    std::env::set_var("VIBE_CLI_OIDC_ENABLED", "0");
     std::env::set_var("MISTRAL_API_KEY", "api-key");
     assert_eq!(
         resolve_api_key("MISTRAL_API_KEY").as_deref(),
@@ -278,7 +278,7 @@ async fn manual_key_submission_in_oidc_mode_sends_no_authenticated_request() {
     let (client, _child) = fake_server::spawn(&test_name!("headers_server")).await;
     let mut wizard = OnboardingState::default();
     wizard.context.oidc_enabled = true;
-    wizard.context.allow_mistral_api_key_setup = false;
+    wizard.context.provider.allow_mistral_api_key_setup = Some(false);
     let close = actions::handle_onboarding_action(
         &mut wizard,
         &mut None,
@@ -307,7 +307,7 @@ async fn manual_key_submission_succeeds_when_server_allows_api_key_under_oidc_fl
     assert_eq!(client.cli_auth_mechanism(), Some(CliAuthMechanism::ApiKey));
     let mut wizard = OnboardingState::default();
     wizard.context.oidc_enabled = true;
-    wizard.context.allow_mistral_api_key_setup = true;
+    wizard.context.provider.allow_mistral_api_key_setup = Some(true);
     let close = actions::handle_onboarding_action(
         &mut wizard,
         &mut None,
@@ -315,7 +315,7 @@ async fn manual_key_submission_succeeds_when_server_allows_api_key_under_oidc_fl
         Action::SubmitApiKey("allowed-key".into()),
     )
     .await;
-    assert!(matches!(close, Some(actions::Close::Completed { .. })));
+    assert!(matches!(close, Some(actions::Close::Completed(..))));
     let requests = fake_server::requests(&client).await;
     assert!(requests
         .iter()
@@ -326,7 +326,7 @@ async fn manual_key_submission_succeeds_when_server_allows_api_key_under_oidc_fl
 async fn initialize_binds_mechanism_and_setup_rebinds_connection_state() {
     let _sandbox = sandbox::sandbox();
     // Rollout flag off, server bound to OIDC (persisted rollback case).
-    std::env::remove_var("VIBE_CLI_OIDC_ENABLED");
+    std::env::set_var("VIBE_CLI_OIDC_ENABLED", "0");
     std::env::set_var("MISTRAL_API_KEY", "ambient-api-key");
     let (client, _child) = fake_server::spawn(&test_name!("headers_server")).await;
     vibe_rs::startup::initialize_connection(&client)
@@ -340,7 +340,7 @@ async fn initialize_binds_mechanism_and_setup_rebinds_connection_state() {
 
     // Explicit Mistral API-key setup on the same connection rebinds it to ApiKey.
     let mut wizard = OnboardingState::default();
-    wizard.context.allow_mistral_api_key_setup = true;
+    wizard.context.provider.allow_mistral_api_key_setup = Some(true);
     let close = actions::handle_onboarding_action(
         &mut wizard,
         &mut None,
@@ -348,7 +348,7 @@ async fn initialize_binds_mechanism_and_setup_rebinds_connection_state() {
         Action::SubmitApiKey("fresh-key".into()),
     )
     .await;
-    assert!(matches!(close, Some(actions::Close::Completed { .. })));
+    assert!(matches!(close, Some(actions::Close::Completed(..))));
     assert_eq!(client.cli_auth_mechanism(), Some(CliAuthMechanism::ApiKey));
     assert_eq!(
         resolve_request_credential("MISTRAL_API_KEY", Some(&client)),
@@ -366,7 +366,7 @@ async fn initialize_binds_mechanism_and_setup_rebinds_connection_state() {
         Action::CompleteOidc(Some(CliAuthMechanism::Oidc)),
     )
     .await;
-    assert!(matches!(close, Some(actions::Close::Completed { .. })));
+    assert!(matches!(close, Some(actions::Close::Completed(..))));
     assert_eq!(client.cli_auth_mechanism(), Some(CliAuthMechanism::Oidc));
     assert_eq!(
         resolve_request_credential("MISTRAL_API_KEY", Some(&client)),
@@ -392,7 +392,7 @@ async fn complete_oidc_does_not_rebind_without_server_confirmation_or_on_submit_
         Action::CompleteOidc(None),
     )
     .await;
-    assert!(matches!(close, Some(actions::Close::Completed { .. })));
+    assert!(matches!(close, Some(actions::Close::Completed(..))));
     assert_eq!(client.cli_auth_mechanism(), Some(CliAuthMechanism::ApiKey));
 
     // When setup/submit-choices fails, client keeps ApiKey even if poll reported Oidc.
@@ -425,4 +425,84 @@ async fn api_key_bound_connection_ignores_oidc_flag_for_audio_resolution() {
         resolve_request_credential("MISTRAL_API_KEY", Some(&client)),
         Some(RequestCredential::ApiKey("persisted-api-key".into()))
     );
+}
+
+#[tokio::test]
+async fn custom_domain_api_key_submission_succeeds_even_when_oidc_disallows_saas_key() {
+    let _sandbox = sandbox::sandbox();
+    let (client, _child) = fake_server::spawn(&test_name!("api_key_bound_server")).await;
+    let mut wizard = OnboardingState::default();
+    wizard.context.oidc_enabled = true;
+    wizard.context.provider.allow_mistral_api_key_setup = Some(false);
+    wizard.context.provider.browser_auth_base_url = Some("https://console.acme.internal".into());
+    wizard.context.provider.browser_auth_api_base_url =
+        Some("https://console.acme.internal/api".into());
+    wizard.context.console_base_url = "https://console.acme.internal".into();
+    let close = actions::handle_onboarding_action(
+        &mut wizard,
+        &mut None,
+        &client,
+        Action::SubmitApiKey("onprem-key".into()),
+    )
+    .await;
+    assert!(matches!(close, Some(actions::Close::Completed { .. })));
+    let requests = fake_server::requests(&client).await;
+    assert!(requests
+        .iter()
+        .any(|r| r["method"] == "setup/store-credential" && r["params"]["customDomain"] == true));
+}
+
+#[tokio::test]
+async fn split_horizon_default_console_api_key_submission_succeeds_under_oidc() {
+    let _sandbox = sandbox::sandbox();
+    let (client, _child) = fake_server::spawn(&test_name!("api_key_bound_server")).await;
+    let mut wizard = OnboardingState::default();
+    wizard.context.oidc_enabled = true;
+    wizard.context.provider.allow_mistral_api_key_setup = Some(false);
+    wizard.context.provider.browser_auth_base_url = Some("https://console.mistral.ai".into());
+    wizard.context.provider.browser_auth_api_base_url =
+        Some("https://connector.acme.internal/api".into());
+    wizard.context.provider.browser_auth_allow_origin_rewrite = true;
+    let close = actions::handle_onboarding_action(
+        &mut wizard,
+        &mut None,
+        &client,
+        Action::SubmitApiKey("split-horizon-key".into()),
+    )
+    .await;
+    assert!(matches!(close, Some(actions::Close::Completed { .. })));
+    let requests = fake_server::requests(&client).await;
+    assert!(requests
+        .iter()
+        .any(|r| r["method"] == "setup/store-credential" && r["params"]["customDomain"] == true));
+}
+
+#[tokio::test]
+async fn non_browser_proxy_using_mistral_env_var_is_not_blocked_by_oidc() {
+    let _sandbox = sandbox::sandbox();
+    let (client, _child) = fake_server::spawn(&test_name!("api_key_bound_server")).await;
+    let mut wizard = OnboardingState::default();
+    wizard.context.oidc_enabled = true;
+    // Server computes allow_mistral_api_key_setup per provider view: non-Mistral
+    // proxies arrive with Some(true) even while the offered Mistral SaaS provider
+    // carries Some(false).
+    wizard.context.provider.allow_mistral_api_key_setup = Some(true);
+    wizard.context.supports_browser_sign_in = false;
+    wizard.context.provider.name = "mistral-proxy".into();
+    wizard.context.provider.api_base = "https://proxy.acme.internal/v1".into();
+    wizard.context.provider.browser_auth_base_url = None;
+    wizard.context.provider.browser_auth_api_base_url = None;
+    let close = actions::handle_onboarding_action(
+        &mut wizard,
+        &mut None,
+        &client,
+        Action::SubmitApiKey("proxy-key".into()),
+    )
+    .await;
+    assert!(matches!(close, Some(actions::Close::Completed { .. })));
+    let requests = fake_server::requests(&client).await;
+    assert!(requests
+        .iter()
+        .any(|r| r["method"] == "setup/store-credential"
+            && r["params"]["provider"] == "mistral-proxy"));
 }

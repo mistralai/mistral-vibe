@@ -17,7 +17,10 @@ watermark and live route atomically. Clients ignore duplicate event IDs and
 replace state after gaps. Handoffs replace identity, projection and watermark
 together. Queue editing and queued steering commit independently of response
 delivery: updates may precede the response, and a lost response does not undo
-acceptance. Other accepted responses precede notifications caused by the request.
+acceptance. Manual compaction publishes its running checkpoint as soon as the
+engine starts, after the updates the session made before that start. The
+terminal reply remains authoritative for the new context. Other accepted
+responses precede notifications caused by the request.
 
 Callbacks and client-tool requests require advertised capabilities and validated
 correlation. Callback delivery acknowledgement differs from the semantic
@@ -34,7 +37,8 @@ coupling them to implementation identity or private execution formats.
 ## Agent Guidance
 
 - Keep protocol models independent of private execution types.
-- Preserve serialized in-process and stdio coverage.
+- Preserve serialized in-process, stdio and shared-server socket coverage
+  ([0023](0023-shared-app-server.md)).
 - Make long-running operations cancellable and bound transport work.
 - Test event gaps, callback retries, handoffs and cleanup failures.
 

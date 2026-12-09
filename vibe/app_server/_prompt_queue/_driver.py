@@ -47,9 +47,8 @@ from vibe.app_server.protocol import ProtocolErrorCode
 
 logger = logging.getLogger(__name__)
 
-WAIT_TOOL_NAMES: Final = frozenset({"wait", "self.wait"})
-"""The model's ``wait`` tool: ``self.wait`` on the local runtime, ``wait`` on
-the target runtime."""
+WAIT_TOOL_NAMES: Final = frozenset({"self.wait"})
+"""The model's ``wait`` tool, as Vibe's history names it on both runtimes."""
 
 _RUNNING_TOOL_STATUSES: Final = frozenset({"pending", "running", "blocked"})
 _RETRY_SECONDS: Final = 0.5
@@ -627,8 +626,13 @@ class PromptQueue(SessionFollowerConsumer):
         if item.user_entry is None:
             await self._runtime.send_queued_context(item.entries)
             return None
+        from vibe.app_server._skill_invocation import is_invoked_skill_context_entry
+
         context = tuple(
-            entry for entry in item.entries if not isinstance(entry, TurnUserInputEntry)
+            entry
+            for entry in item.entries
+            if not isinstance(entry, TurnUserInputEntry)
+            and not is_invoked_skill_context_entry(entry)
         )
         if context:
             # Ahead of the prompt, as the local runtime's queue sent it; once

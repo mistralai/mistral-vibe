@@ -115,6 +115,14 @@ pub struct ConfigView {
     /// GrowthBook `vibe_storage_usage`; absent on an older server: off.
     #[serde(default)]
     pub experimental_enable_storage_usage: bool,
+    /// The user's or the organization's `experimental_shared_app_server`,
+    /// cached for the next launches; absent on an older server: off.
+    #[serde(default)]
+    pub experimental_shared_app_server: bool,
+    /// Whether the organization's config set it, so the CLI's variable
+    /// cannot override it; absent on an older server: not enforced.
+    #[serde(default)]
+    pub experimental_shared_app_server_enforced: bool,
     /// Telemetry on and a deployment that is not self-hosted. Absent on an
     /// older server: stay silent rather than assume consent.
     #[serde(default)]

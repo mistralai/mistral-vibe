@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     )
     from vibe.app_server.server import AppServer
     from vibe.core.platform_auth import PlatformCredentialProvider
+    from vibe.utils.session_environment import SessionEnvironment
 
 
 class SessionLink:  # noqa: PLR0904 - forwards AppServer session services
@@ -80,6 +81,9 @@ class SessionLink:  # noqa: PLR0904 - forwards AppServer session services
 
     def api_key_policy(self) -> AbstractContextManager[None]:
         return self.server._api_key_policy()
+
+    def environment(self) -> SessionEnvironment | None:
+        return self.server.connection_environment
 
     def lender_availability(self) -> LenderAvailability:
         return self.server.lender_availability()

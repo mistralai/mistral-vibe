@@ -2,6 +2,10 @@
 //! the client holds the terminal back until the app-server has raised it,
 //! printing two stderr lines. The prep itself stays server-side (ADR 0016);
 //! the client only waits for the server's settle or failure signal.
+//!
+//! A worktree run keeps a private app server, even with the shared one on: the wait below owns
+//! its child (a Ctrl-C kills it, which stops the preparation), the preparation's Git runs with
+//! the server's environment, and a fallback line could not show before the TUI (VIBE-6503).
 
 use std::sync::Arc;
 use std::time::Duration;

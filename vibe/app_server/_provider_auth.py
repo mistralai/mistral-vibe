@@ -3,8 +3,8 @@
 A read-only view for ``/status``: it inspects credential *sources* — never
 sends a provider request, never resolves Google ADC, and never lets credential
 material or a raw storage error into the view. The precedence itself lives in
-``active_api_key``, which resolution also consumes; this module reports on it
-without changing it. Where the CLI OIDC sign-in replaces the API key
+``api_key_sources``, which resolution also consumes; this module renders it
+without restating it. Where the CLI OIDC sign-in replaces the API key
 (``uses_cli_oidc_credential``), no API-key source is inspected: the sign-in is
 the only source resolution reads. The predicate is resolution's own, not the
 connection's (``uses_cli_oidc``): in OIDC mode no connection ever reads an
@@ -18,14 +18,14 @@ import asyncio
 from collections.abc import Callable, Collection, Mapping
 import concurrent.futures
 from dataclasses import dataclass
-import os
+import hmac
 from pathlib import Path
 import re
 import threading
+from typing import Final
 import unicodedata
 from urllib.parse import urlsplit
 
-from dotenv import dotenv_values
 from keyring.errors import KeyringError
 
 from vibe.app_server.provider_auth import (
@@ -35,12 +35,20 @@ from vibe.app_server.provider_auth import (
     ProviderCredentialSourceState,
     ProviderCredentialSourceView,
 )
-from vibe.core.config import EnvValueOrigin, VibeConfigSchema, env_value_origin
+from vibe.core.config import VibeConfigSchema
 from vibe.core.config.models import ModelConfig, ProviderConfig
 from vibe.core.paths import GLOBAL_ENV_FILE
 from vibe.observability.logging import logger
-from vibe.utils.api_keys import ApiKeySource, active_api_key, uses_cli_oidc_credential
+from vibe.utils.api_keys import (
+    ApiKeySource,
+    api_key_sources,
+    env_file_value_in,
+    env_file_values,
+    held_process_api_key,
+    uses_cli_oidc_credential,
+)
 from vibe.utils.keyring import probe_api_key_from_keyring
+from vibe.utils.session_environment import session_variables
 from vibe.utils.url import display_url
 
 __all__ = [
@@ -77,11 +85,14 @@ def _secret_pattern(secret: str) -> str:
     A pasted base can encode the credential with any hex case and can
     percent-encode characters ``quote`` leaves bare (RFC 3986 unreserved), so
     each character matches its raw form or its UTF-8 percent encoding. A space
-    also matches ``+``, the form-style spelling a pasted value can carry.
+    also matches ``+``, the form-style spelling a pasted value can carry. A
+    secret from a shell value that is not valid UTF-8 carries surrogate
+    escapes: each matches the byte it stands for.
     """
     parts = []
     for char in secret:
-        encoded = "".join(f"%{byte:02x}" for byte in char.encode())
+        raw = char.encode("utf-8", "surrogateescape")
+        encoded = "".join(f"%{byte:02x}" for byte in raw)
         alternatives = [re.escape(char), encoded]
         if char == " ":
             alternatives.append(r"\+")
@@ -127,10 +138,12 @@ def sanitize_api_base(api_base: str, secrets: Collection[str]) -> str | None:
 class SourceProbe:
     """One source's inspection result.
 
-    ``value`` is the credential the source holds (``None`` when it holds none);
-    ``unavailable`` means the source could not be inspected at all, so whether
-    it holds a credential is unknown. The value never leaves this module: only
-    presence feeds the view.
+    ``value`` is the credential resolution would read from the source
+    (``None`` when none); ``unavailable`` means the source could not be
+    inspected now. Both can hold: a ``.env`` file that cannot be read again
+    still serves the value loaded from it at start. The value never leaves
+    this module: only presence, and whether it equals the in-use key, feed
+    the view.
     """
 
     value: str | None = None
@@ -140,27 +153,24 @@ class SourceProbe:
 # A checked-and-empty probe: the builder's default for callers that inspect no
 # sources (the non-API-key kinds).
 _EMPTY_PROBE = SourceProbe()
+_UNAVAILABLE_PROBE = SourceProbe(unavailable=True)
 
 
 def probe_env_file(path: Path, env_var: str) -> SourceProbe:
     """Inspect a ``.env`` file for ``env_var`` without touching the process.
 
-    A ``.env`` inside an unreadable directory reads as checked-and-empty,
-    not unavailable: ``is_file``/``is_fifo`` swallow the stat error, mirroring
-    ``load_dotenv_values``, which treats the same condition as "nothing
-    injected". An unreadable file itself is reported unavailable.
+    It reads through ``env_file_values`` and ``env_file_value_in``, as
+    resolution does, so the in-use source cannot drift from what a model call
+    sends. A file whose values cannot be read is unavailable: one that is not
+    a regular file (a FIFO, never read again) or cannot be parsed or opened;
+    the value loaded from it at start, which resolution then serves, is its
+    value. A missing file, or one inside a directory that cannot be listed,
+    reads as checked-and-empty.
     """
-    try:
-        if not path.is_file() and not path.is_fifo():
-            return SourceProbe(value=None)
-        value = dotenv_values(path).get(env_var)
-    except (OSError, ValueError):
-        # ``dotenv_values`` raises UnicodeDecodeError (a ValueError) on a
-        # non-UTF-8 file; either way the file could not be inspected.
-        return SourceProbe(unavailable=True)
-    if isinstance(value, str) and value:
-        return SourceProbe(value=value)
-    return SourceProbe(value=None)
+    values = env_file_values(path)
+    return SourceProbe(
+        value=env_file_value_in(values, env_var), unavailable=values is None
+    )
 
 
 def probe_keyring(env_var: str) -> SourceProbe:
@@ -209,11 +219,27 @@ def _auth_kind(provider: ProviderConfig) -> ProviderAuthKind:
     return ProviderAuthKind.API_KEY
 
 
+def _same_key(left: str, right: str) -> bool:
+    """Whether two credential values are the same key, in constant time.
+
+    A shell value that is not valid UTF-8 reaches ``os.environ`` with
+    surrogate escapes; ``surrogateescape`` encodes it back to its bytes
+    instead of raising.
+    """
+    return hmac.compare_digest(
+        left.encode("utf-8", "surrogateescape"),
+        right.encode("utf-8", "surrogateescape"),
+    )
+
+
 def _shadowed_sources(
-    probe: SourceProbe, kind: ProviderCredentialSourceKind
+    probe: SourceProbe,
+    kind: ProviderCredentialSourceKind,
+    in_use_value: str | None = None,
 ) -> list[ProviderCredentialSourceView]:
     """A source that is not the active one: listed when it holds a credential
-    or cannot be inspected. A checked, empty source is omitted.
+    or cannot be inspected. A checked, empty source is omitted. It is marked
+    ``same_as_in_use`` when it holds ``in_use_value``; only the flag leaves.
     """
     if probe.unavailable:
         return [
@@ -222,7 +248,8 @@ def _shadowed_sources(
             )
         ]
     if probe.value is not None:
-        return [ProviderCredentialSourceView(kind=kind)]
+        same = in_use_value is not None and _same_key(probe.value, in_use_value)
+        return [ProviderCredentialSourceView(kind=kind, same_as_in_use=same)]
     return []
 
 
@@ -250,63 +277,74 @@ def _cli_oidc_sources(probe: SourceProbe) -> list[ProviderCredentialSourceView]:
     ]
 
 
+_SOURCE_KINDS: Final = {
+    ApiKeySource.ENVIRONMENT: ProviderCredentialSourceKind.PROCESS_ENV,
+    # The wire has no kind for a key setup holds in this process: it is the
+    # process's own, as telemetry reports it. ``/status`` marks it
+    # ``held_by_setup``.
+    ApiKeySource.HELD: ProviderCredentialSourceKind.PROCESS_ENV,
+    ApiKeySource.ENV_FILE: ProviderCredentialSourceKind.VIBE_HOME_ENV_FILE,
+    ApiKeySource.KEYRING: ProviderCredentialSourceKind.OS_KEYRING,
+}
+
+
 def _api_key_sources(
     *,
     env_var: str,
     environ: Mapping[str, str],
-    origin_of: Callable[[str], EnvValueOrigin | None] | None,
     env_file_probe: SourceProbe,
     keyring_probe: SourceProbe,
 ) -> list[ProviderCredentialSourceView]:
     """The ordered source list for an API-key provider.
 
-    Resolution reads the process environment first and the keyring second;
-    ``$VIBE_HOME/.env`` participates through the values injected into the
-    process environment at startup, so a key in the environment that this
-    process injected from ``.env`` reports ``.env`` as its source. A value the
-    file gained after startup was never injected, so it holds no credential
-    the session would send and lists without a marker.
-
-    The active source comes first; the sources it shadows follow in current
-    precedence order. An empty list is the "no source available" state.
+    The in-use source is ``api_key_sources``' first, the precedence
+    resolution consumes, fed the probed values: it cannot drift from what a
+    model call sends. The sources it shadows follow in precedence order,
+    including a key setup holds behind a shell export: unsetting the export
+    sends that one, not a store's. An empty list is the "no source available"
+    state.
     """
-    # ``active_api_key`` is the same precedence resolution consumes, so the
-    # in-use marker cannot drift from what a model call sends. Which source
-    # the winning environment value came from — Vibe wrote it (``.env``
-    # injection, a stored credential) or the parent shell exported it — is
-    # provenance, not precedence, and is decided here.
-    resolved = active_api_key(
-        env_value=environ.get(env_var), keyring_value=keyring_probe.value
+    found = api_key_sources(
+        env_var,
+        environ=environ,
+        env_file=lambda: env_file_probe.value,
+        keyring=lambda: keyring_probe.value,
     )
-    if resolved is None:
-        active = None
-    elif resolved[0] is ApiKeySource.ENVIRONMENT:
-        origin = origin_of(env_var) if origin_of is not None else None
-        if origin is EnvValueOrigin.VIBE_HOME_ENV_FILE:
-            active = ProviderCredentialSourceKind.VIBE_HOME_ENV_FILE
-        elif origin is EnvValueOrigin.OS_KEYRING:
-            active = ProviderCredentialSourceKind.OS_KEYRING
-        else:
-            active = ProviderCredentialSourceKind.PROCESS_ENV
-    else:
-        active = ProviderCredentialSourceKind.OS_KEYRING
+    first = next(found, None)
+    active = None if first is None else _SOURCE_KINDS[first[0]]
+    held = first is not None and first[0] is ApiKeySource.HELD
+    in_use_value = None if first is None else first[1]
 
     shadowed: list[ProviderCredentialSourceView] = []
+    if first is not None and first[0] is ApiKeySource.ENVIRONMENT:
+        second = next(found, None)
+        if second is not None and second[0] is ApiKeySource.HELD:
+            shadowed.append(
+                ProviderCredentialSourceView(
+                    kind=ProviderCredentialSourceKind.PROCESS_ENV,
+                    held_by_setup=True,
+                    same_as_in_use=_same_key(second[1], first[1]),
+                )
+            )
     if active is not ProviderCredentialSourceKind.VIBE_HOME_ENV_FILE:
         shadowed.extend(
             _shadowed_sources(
-                env_file_probe, ProviderCredentialSourceKind.VIBE_HOME_ENV_FILE
+                env_file_probe,
+                ProviderCredentialSourceKind.VIBE_HOME_ENV_FILE,
+                in_use_value,
             )
         )
     if active is not ProviderCredentialSourceKind.OS_KEYRING:
         shadowed.extend(
-            _shadowed_sources(keyring_probe, ProviderCredentialSourceKind.OS_KEYRING)
+            _shadowed_sources(
+                keyring_probe, ProviderCredentialSourceKind.OS_KEYRING, in_use_value
+            )
         )
     if active is None:
         return shadowed
     return [
         ProviderCredentialSourceView(
-            kind=active, state=ProviderCredentialSourceState.IN_USE
+            kind=active, state=ProviderCredentialSourceState.IN_USE, held_by_setup=held
         ),
         *shadowed,
     ]
@@ -316,7 +354,6 @@ def _sources(
     *,
     env_var: str,
     environ: Mapping[str, str],
-    origin_of: Callable[[str], EnvValueOrigin | None] | None,
     env_file_probe: SourceProbe,
     keyring_probe: SourceProbe,
     cli_oidc_probe: SourceProbe | None,
@@ -329,7 +366,6 @@ def _sources(
     return _api_key_sources(
         env_var=env_var,
         environ=environ,
-        origin_of=origin_of,
         env_file_probe=env_file_probe,
         keyring_probe=keyring_probe,
     )
@@ -340,7 +376,6 @@ def build_provider_auth_view(
     provider: ProviderConfig,
     *,
     environ: Mapping[str, str],
-    origin_of: Callable[[str], EnvValueOrigin | None] | None = None,
     env_file_probe: SourceProbe = _EMPTY_PROBE,
     keyring_probe: SourceProbe = _EMPTY_PROBE,
     cli_oidc_probe: SourceProbe | None = None,
@@ -358,13 +393,15 @@ def build_provider_auth_view(
     )
     env_var = provider.api_key_env_var
 
-    # The environment credential is redacted for every kind: an ADC provider
-    # never sends the configured key, but a base pasted with it still shows
-    # credential material. The file and keyring values join the set only
-    # where they were probed.
+    # The environment credential and the key setup holds are redacted for
+    # every kind: an ADC provider never sends the configured key, but a base
+    # pasted with it still shows credential material. The file and keyring
+    # values join the set only where they were probed.
     secrets: list[str] = []
     if env_var and (value := environ.get(env_var)):
         secrets.append(value)
+    if env_var and (held := held_process_api_key(env_var)):
+        secrets.append(held)
     sources: list[ProviderCredentialSourceView] = []
     if kind is ProviderAuthKind.API_KEY:
         if env_file_probe.value is not None:
@@ -374,7 +411,6 @@ def build_provider_auth_view(
         sources = _sources(
             env_var=env_var,
             environ=environ,
-            origin_of=origin_of,
             env_file_probe=env_file_probe,
             keyring_probe=keyring_probe,
             cli_oidc_probe=cli_oidc_probe,
@@ -394,15 +430,19 @@ def build_provider_auth_view(
 
 
 async def _probe_with_deadline(
-    probe: Callable[[], SourceProbe], permits: threading.BoundedSemaphore | None = None
+    probe: Callable[[], SourceProbe],
+    permits: threading.BoundedSemaphore | None = None,
+    *,
+    unavailable: SourceProbe = _UNAVAILABLE_PROBE,
 ) -> SourceProbe:
+    """``probe``'s answer, or ``unavailable`` when it cannot answer in time."""
     # A timed-out thread cannot be cancelled and is abandoned: a wedged
     # source leaks one blocked daemon thread per read. Accepted — holding
     # the command open instead is worse, and a daemon cannot block exit.
     if permits is None:
         permits = _PROBE_PERMITS
     if not permits.acquire(blocking=False):
-        return SourceProbe(unavailable=True)
+        return unavailable
     result: concurrent.futures.Future[SourceProbe] = concurrent.futures.Future()
     threading.Thread(
         target=_run_probe,
@@ -418,14 +458,14 @@ async def _probe_with_deadline(
             asyncio.wrap_future(result), timeout=_SOURCE_DEADLINE_SECONDS
         )
     except TimeoutError:
-        return SourceProbe(unavailable=True)
+        return unavailable
     except Exception as exc:
         # The exception type is all the log gets: a storage error's text is not
         # ours to republish, and it must never reach output or telemetry.
         logger.debug(
             "Provider credential source inspection failed (%s)", type(exc).__name__
         )
-        return SourceProbe(unavailable=True)
+        return unavailable
 
 
 def _run_probe(
@@ -446,6 +486,14 @@ def _run_probe(
         permits.release()
 
 
+def _environ() -> Mapping[str, str]:
+    """The variables ``/status`` reads and redacts: the session environment in
+    effect (a client's, on a shared server) in place of the process's, else
+    the process's.
+    """
+    return session_variables()
+
+
 async def read_provider_auth(
     config: VibeConfigSchema, *, uses_cli_oidc: bool | None = None
 ) -> ProviderAuthView:
@@ -456,15 +504,14 @@ async def read_provider_auth(
         _auth_kind(provider) is not ProviderAuthKind.API_KEY
         and uses_cli_oidc is not True
     ):
-        return build_provider_auth_view(model, provider, environ=os.environ)
+        return build_provider_auth_view(model, provider, environ=_environ())
     env_file_probe, keyring_probe, cli_oidc_probe = await _probe_provider_sources(
         provider.api_key_env_var, uses_cli_oidc=uses_cli_oidc
     )
     return build_provider_auth_view(
         model,
         provider,
-        environ=os.environ,
-        origin_of=env_value_origin,
+        environ=_environ(),
         env_file_probe=env_file_probe,
         keyring_probe=keyring_probe,
         cli_oidc_probe=cli_oidc_probe,
@@ -474,7 +521,16 @@ async def read_provider_auth(
 async def active_credential_source(
     provider: ProviderConfig, *, uses_cli_oidc: bool | None = None
 ) -> ProviderCredentialSourceKind | None:
-    """The source ``provider``'s next model call would send, as ``/status`` reports it."""
+    """The source of ``provider``'s stored credential, for ``setup/status``.
+
+    A key setup holds in this process is reported as the later store holding
+    the same key, else the next store, never ``process_env``. Setup holds the
+    key it just saved to the keyring when removing an older ``.env`` copy
+    failed: that is the keyring's key, and the wizard reads ``process_env`` as
+    "set in your shell", which nothing exported. ``/status``
+    (``build_provider_auth_view``) still names the held key, as
+    ``process_env``, as the one in use.
+    """
     if (
         _auth_kind(provider) is not ProviderAuthKind.API_KEY
         and uses_cli_oidc is not True
@@ -483,16 +539,32 @@ async def active_credential_source(
     env_file_probe, keyring_probe, cli_oidc_probe = await _probe_provider_sources(
         provider.api_key_env_var, uses_cli_oidc=uses_cli_oidc
     )
-    sources = _sources(
-        env_var=provider.api_key_env_var,
-        environ=os.environ,
-        origin_of=env_value_origin,
-        env_file_probe=env_file_probe,
-        keyring_probe=keyring_probe,
-        cli_oidc_probe=cli_oidc_probe,
+    if cli_oidc_probe is not None:
+        in_use = (
+            source
+            for source in _cli_oidc_sources(cli_oidc_probe)
+            if source.state is ProviderCredentialSourceState.IN_USE
+        )
+        return next((source.kind for source in in_use), None)
+    found = list(
+        api_key_sources(
+            provider.api_key_env_var,
+            environ=_environ(),
+            env_file=lambda: env_file_probe.value,
+            keyring=lambda: keyring_probe.value,
+        )
     )
-    in_use = (s for s in sources if s.state is ProviderCredentialSourceState.IN_USE)
-    return next((source.kind for source in in_use), None)
+    if not found:
+        return None
+    source, value = found[0]
+    if source is ApiKeySource.HELD:
+        later = found[1:]
+        same = [later_source for later_source, v in later if v == value]
+        candidates = same or [later_source for later_source, _ in later]
+        if not candidates:
+            return None
+        source = candidates[0]
+    return _SOURCE_KINDS[source]
 
 
 async def _probe_provider_sources(
@@ -515,7 +587,14 @@ async def _probe_provider_sources(
         cli_oidc_probe = await _probe_with_deadline(probe_cli_oidc)
         return _EMPTY_PROBE, _EMPTY_PROBE, cli_oidc_probe
     env_file_probe, keyring_probe = await asyncio.gather(
-        _probe_with_deadline(lambda: probe_env_file(GLOBAL_ENV_FILE.path, env_var)),
+        _probe_with_deadline(
+            lambda: probe_env_file(GLOBAL_ENV_FILE.path, env_var),
+            # A file past its deadline cannot be read now either: the value
+            # loaded from it at start answers, as for a FIFO.
+            unavailable=SourceProbe(
+                value=env_file_value_in(None, env_var), unavailable=True
+            ),
+        ),
         _probe_with_deadline(lambda: probe_keyring(env_var)),
     )
     return env_file_probe, keyring_probe, None

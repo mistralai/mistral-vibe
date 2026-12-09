@@ -1,4 +1,4 @@
-//! Keys on a conversation item: ↑↓ walk items, → unfolds or enters, ← folds or leaves, Space/Enter toggles, `c` `m` `r` act.
+//! Keys on a conversation item: ↑↓ walk items, → unfolds or enters, ← folds or leaves, Space/Enter toggles, `c` `m` `r` act; Enter retries an interrupt.
 
 use std::sync::Arc;
 
@@ -28,7 +28,7 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: &KeyEvent) -> bool {
         }
         KeyCode::Right | KeyCode::Char('l') => unfold(app),
         KeyCode::Left | KeyCode::Char('h') => fold(app),
-        KeyCode::Enter => super::activate(app),
+        KeyCode::Enter => super::activate(app, client),
         KeyCode::Char(' ') => {
             if let Some(item) = current(app).filter(|item| item.folds).cloned() {
                 super::toggle(app, &item.key);
@@ -108,6 +108,7 @@ pub fn hints(app: &App) -> Option<Vec<Hint>> {
         (true, true) => hints.extend([(key::ENTER, action::OPEN), (key::SPACE, action::TOGGLE)]),
         (true, false) => hints.push((key::ENTER, action::OPEN)),
         (false, true) => hints.push((key::SPACE_ENTER, action::TOGGLE)),
+        (false, false) if super::retryable(app, item) => hints.push((key::ENTER, action::RETRY)),
         (false, false) => {}
     }
     // `c` and `m` show only when they have text to copy; an answer's Markdown copies exactly when its text does.

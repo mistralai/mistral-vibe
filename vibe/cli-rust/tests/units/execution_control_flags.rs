@@ -1,6 +1,6 @@
 //! `--agent` / `--approval-policy` / `--auto-approve` (`--yolo`) / `--smart-approve` parsing, resolution, and wire serialization.
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use serde_json::{json, Value};
 use vibe_rs::cli::{Cli, ExecutionControl};
 use vibe_rs::server::{AgentConfig, SessionStartParams, HISTORY_LIMIT};
@@ -147,4 +147,39 @@ fn headless_yolo_without_agent_is_a_session_wide_bypass() {
     let value: Value = serde_json::to_value(&params).unwrap();
     assert!(value["agentConfig"].get("agent").is_none());
     assert_eq!(value["agentConfig"]["autoApprove"], true);
+}
+
+fn flag_help(long: &str) -> String {
+    let command = Cli::command();
+    let arg = command
+        .get_arguments()
+        .find(|arg| arg.get_long() == Some(long));
+    arg.and_then(|arg| arg.get_help())
+        .map(ToString::to_string)
+        .unwrap_or_default()
+}
+
+fn help_names(help: &str, name: &str) -> bool {
+    help.split(|c: char| !(c.is_alphanumeric() || c == '-'))
+        .any(|word| word == name)
+}
+
+#[test]
+fn help_lists_the_approval_policies_under_both_flags() {
+    let policies = ["ask", "accept-edits", "smart-approve", "auto-approve"];
+    for flag in ["agent", "approval-policy"] {
+        let help = flag_help(flag);
+        for policy in policies {
+            assert!(help_names(&help, policy), "--{flag}: {help}");
+        }
+    }
+    assert!(!flag_help("approval-policy").contains("custom"));
+    assert!(flag_help("agent").contains("--approval-policy"));
+}
+
+#[test]
+fn auto_approve_help_names_the_policy_not_an_agent() {
+    let help = flag_help("auto-approve");
+    assert!(help_names(&help, "auto-approve"), "{help}");
+    assert!(!help.contains("agent"), "{help}");
 }

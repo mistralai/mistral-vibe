@@ -34,8 +34,7 @@ pub struct ChannelGuard {
 impl MuxClient {
     /// Start the app-server; no channel opens until `open_channel`.
     pub fn spawn(launch: &Launch) -> Result<Self> {
-        let (child, stdin, stdout) =
-            ChildHandle::launch(launch, &["--multiplex"], &app_server_env())?;
+        let (child, stdin, stdout) = ChildHandle::launch(launch, &["--multiplex"], &[])?;
         let (to_child, from_slots) = mpsc::unbounded_channel();
         write_lines(stdin, from_slots);
         let slots = Arc::new(Slots::new(to_child));
@@ -120,15 +119,6 @@ impl MuxClient {
             child.wait_with_grace().await;
         }
     }
-}
-
-/// Two glibc malloc arenas, unless the user chose: with the default, a
-/// long-lived app-server's memory grows about 45 KiB a run.
-fn app_server_env() -> Vec<(&'static str, &'static str)> {
-    if std::env::var_os("MALLOC_ARENA_MAX").is_some() {
-        return Vec::new();
-    }
-    vec![("MALLOC_ARENA_MAX", "2")]
 }
 
 impl ChannelGuard {

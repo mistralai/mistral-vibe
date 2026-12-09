@@ -301,6 +301,13 @@ def discard_entry(entry_id: str, cause: str = "failure") -> AppServerEvent:
     )
 
 
+def resumed_checkpoint() -> AppServerEvent:
+    """Build the checkpoint the server adds when a turn carries on after a restart."""
+    return _added(
+        _entry("checkpoint", kind="resumed", message="Resumed after a restart")
+    )
+
+
 COMPACTION_ENTRY_ID = "checkpoint-compaction-00000000-0000-4000-8000-0000000000c1"
 
 
@@ -895,6 +902,7 @@ def child_session_updated(
     context_tokens: int | None = None,
     created_at: int = _TIMESTAMP,
     model: dict[str, str] | None = None,
+    message: str = "the subagent failed",
 ) -> AppServerEvent:
     """Build a `session/childSessionUpdated` notification (PublicChildSession)."""
     child = child_session(
@@ -906,6 +914,7 @@ def child_session_updated(
         context_tokens=context_tokens,
         created_at=created_at,
         model=model,
+        message=message,
     )
     return _event(
         "session/childSessionUpdated",
@@ -923,6 +932,7 @@ def child_session(
     context_tokens: int | None = None,
     created_at: int = _TIMESTAMP,
     model: dict[str, str] | None = None,
+    message: str = "the subagent failed",
 ) -> dict[str, Any]:
     """Build a `PublicChildSession`, as session state and child updates carry it."""
     status_union: dict[str, Any] = {"type": status}
@@ -932,7 +942,7 @@ def child_session(
         status_union["callbackId"] = "callback-1"
         status_union["reason"] = "waiting for input"
     elif status == "failed":
-        status_union["message"] = "the subagent failed"
+        status_union["message"] = message
 
     def usage(tokens: int) -> dict[str, Any]:
         half = tokens // 2

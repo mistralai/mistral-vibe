@@ -61,12 +61,11 @@ def test_record_artifact_created(telemetry_events: list[dict[str, Any]]) -> None
     assert props["source"] == "detected"
 
 
-def test_record_artifact_created_discovered_source(
+def test_record_artifact_created_checked_out_source(
     telemetry_events: list[dict[str, Any]],
 ) -> None:
-    """Phase 2 discovery reuses ``vibe.artifact_created`` with
-    ``source=discovered`` — no separate ``vibe.artifact_discovered`` event
-    (``discovered`` is not in the closed past-tense verb list).
+    """A checked-out PR/MR reuses ``vibe.artifact_created`` with
+    ``source=checked_out`` — no separate event.
     """
     service = _service()
 
@@ -76,11 +75,11 @@ def test_record_artifact_created_discovered_source(
         host_type="github_com",
         repo_id_resolved=False,
         has_title=True,
-        source="discovered",
+        source="checked_out",
     )
 
     (event,) = _events(telemetry_events, "vibe.artifact_created")
-    assert event["properties"]["source"] == "discovered"
+    assert event["properties"]["source"] == "checked_out"
 
 
 def test_record_artifact_mark_viewed(telemetry_events: list[dict[str, Any]]) -> None:
@@ -142,6 +141,13 @@ def test_artifact_events_carry_no_pii(monkeypatch: Any) -> None:
     service.record_artifact_detection_failed(
         error_type="ValueError", provider="unknown", stage="output_extract"
     )
+    service.record_artifact_dismissed(
+        provider="github",
+        state="open",
+        had_auto_fix=True,
+        had_archive_on_merge=False,
+        had_auto_merge=True,
+    )
 
     payloads = dict(captured)
     assert set(payloads["vibe.artifact_detected"]) == {
@@ -167,4 +173,11 @@ def test_artifact_events_carry_no_pii(monkeypatch: Any) -> None:
         "error_type",
         "provider",
         "stage",
+    }
+    assert set(payloads["vibe.artifact_dismissed"]) == {
+        "provider",
+        "state",
+        "had_auto_fix",
+        "had_archive_on_merge",
+        "had_auto_merge",
     }

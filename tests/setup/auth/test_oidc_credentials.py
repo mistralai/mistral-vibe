@@ -1065,6 +1065,14 @@ async def test_generation_bump_during_keyring_save_fences_refresh_commit(
     assert committed is None
 
 
+@pytest.mark.asyncio
+async def test_keyring_refresh_lock_stays_in_the_test_directory(
+    _fixture_dirs: Path,
+) -> None:
+    async with OidcCredentialStore().refresh_lock():
+        assert list(_fixture_dirs.glob(".vibe-oidc-slot-*.refresh.lock"))
+
+
 def test_cross_process_lock_path_prefers_private_xdg_runtime_dir(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1479,7 +1487,7 @@ async def test_headless_file_store_preserves_oidc_auth_mechanism_across_flag_cha
     clear_oidc_token_cache()
 
     # Flag off with no persisted auth_mechanism.json: probe finds the file-stored session.
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     assert _probe_stored_oidc_session() is True
     assert (
         effective_cli_auth_mechanism(path=tmp_path / "mech1.json") is AuthMechanism.OIDC
@@ -1986,3 +1994,58 @@ async def test_sign_out_in_forced_keyring_mode_also_clears_leftover_file(
         taken = await store.take_all()
         assert taken == [tokens]
         assert (_SERVICE, _ENTRY) not in fake_keyring.values
+
+
+@pytest.mark.asyncio
+async def test_clear_if_current_clears_matching_bundle_even_after_tenant_update(
+    tokens: OidcTokens, fake_keyring: FakeKeyring
+) -> None:
+    store = OidcCredentialStore()
+    await store.save(tokens)
+    loaded, slot_gen = await store.load_with_generation()
+    assert loaded == tokens
+
+    # A tenant saved during refresh must not prevent clearing the dead bundle.
+    store.save_tenant(
+        tokens, OidcTenant(selection="", organization_id="org-1", workspace_id="ws-1")
+    )
+
+    assert await store.clear_if_current(
+        expected=tokens,
+        expected_generation=slot_gen,  # gitleaks:allow
+    )
+    assert await store.load() is None
+    assert (_SERVICE, _ENTRY) not in fake_keyring.values
+
+
+@pytest.mark.asyncio
+async def test_clear_if_current_preserves_newer_signin_or_bumped_generation(
+    tokens: OidcTokens, fake_keyring: FakeKeyring
+) -> None:
+    store = OidcCredentialStore()
+    await store.save(tokens)
+    _loaded, slot_gen = await store.load_with_generation()
+
+    # Concurrent newer sign-in bumps slot generation and replaces the bundle.
+    newer = tokens.model_copy(
+        update={
+            "session_id": "newer-session",
+            "access_token": SecretStr("newer-access"),
+            "refresh_token": SecretStr("newer-refresh"),
+        }
+    )
+    await store.save(newer)
+
+    assert not await store.clear_if_current(
+        expected=tokens,
+        expected_generation=slot_gen,  # gitleaks:allow
+    )
+    assert await store.load() == newer
+
+    # Same-slot generation mismatch alone also prevents clearing.
+    _loaded2, newer_gen = await store.load_with_generation()
+    bump_oidc_slot_generation()
+    assert not await store.clear_if_current(
+        expected=newer, expected_generation=newer_gen
+    )
+    assert await store.load() == newer

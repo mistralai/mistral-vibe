@@ -5,8 +5,8 @@ use std::sync::Arc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::sync::mpsc;
 
-use crate::app::{App, Status};
-use crate::commands::{stress, submission};
+use crate::app::App;
+use crate::commands::submission;
 use crate::config_write::Scope;
 use crate::focus::Focus;
 use crate::mouse::{scroll_chat, KEY_SCROLL_STEP};
@@ -16,9 +16,12 @@ use crate::utils::input_edit;
 use crate::{
     agents, chat_input, clipboard, completion_manager, composer_stash, composer_yank, config,
     config_write, connector_auth, debug_console, feedback, keymap, log_level_picker, mcp,
-    mcp_oauth, message_queue, model_picker, paste_files, paste_image, paste_path, question_input,
-    reverse_search, rewind, subagents, theme_picker, thinking_picker, turn_summary, voice,
+    mcp_oauth, message_queue, model_picker, paste_files, paste_image, paste_path, reverse_search,
+    rewind, subagents, theme_picker, thinking_picker, voice,
 };
+
+pub(crate) mod ctrl_c;
+pub(crate) mod esc;
 
 fn is_ctrl_c(key: &KeyEvent) -> bool {
     // Ctrl+Shift+C is copy (handled below), so quit is Ctrl+C without shift.
@@ -138,34 +141,8 @@ pub fn handle_priority_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) -
         agents::cycle(app, client);
         return Some(false);
     }
-    // The crash notice says "Press Ctrl+C to exit": nothing is left to copy, cancel or confirm.
-    if is_ctrl_c(&key) && app.server_closed {
-        return Some(true);
-    }
-    if is_ctrl_c(&key) && crate::proxy_setup::copy_selection(app, false) {
-        return Some(false);
-    }
     if is_ctrl_c(&key) {
-        if app.recording_active() {
-            app.cancel_recording();
-            return Some(false);
-        }
-        if stress::stop(app) {
-            return Some(false);
-        }
-        if composer_reachable(app) && reverse_search::cancel(app) {
-            return Some(false);
-        }
-        // Queue selection takes Ctrl+C to remove the highlighted prompt (ADR 0013).
-        if app.queue.selected.is_some() && !app.queue.editing && composer_reachable(app) {
-            message_queue::handle_selection_key(app, client, key);
-            return Some(false);
-        }
-        app.chat_input.normalize_positions();
-        if composer_owns_key(app) && copy_selected_input(app) {
-            return Some(false);
-        }
-        return Some(handle_ctrl_c(app, client));
+        return Some(ctrl_c::run(app, client, key));
     }
     // The search previews text Ctrl+D must not delete, nor quit over.
     if is_ctrl_d(&key) && app.reverse_search.is_some() && composer_reachable(app) {
@@ -195,6 +172,11 @@ pub fn handle_priority_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) -
     None
 }
 
+fn has_selected_input(app: &App) -> bool {
+    let input = &app.chat_input;
+    chat_input::selection_range(&input.input, input.cursor, input.anchor).is_some()
+}
+
 fn copy_selected_input(app: &App) -> bool {
     let input = &app.chat_input;
     let Some((lo, hi)) = chat_input::selection_range(&input.input, input.cursor, input.anchor)
@@ -209,7 +191,12 @@ fn copy_selected_input(app: &App) -> bool {
 }
 
 pub(crate) fn composer_owns_key(app: &App) -> bool {
-    app.focus() == Focus::Composer && (app.queue.selected.is_none() || app.queue.editing)
+    app.focus() == Focus::Composer && queue_yields_keys(app)
+}
+
+/// Whether the queue leaves keys to the composer: nothing selected, or the selection is being edited.
+pub(crate) fn queue_yields_keys(app: &App) -> bool {
+    app.queue.selected.is_none() || app.queue.editing
 }
 
 /// Whether the composer and its queue mode receive keys before any modal or view.
@@ -250,6 +237,10 @@ fn handle_key_inner(
         app.chat_input.vertical_column = None;
     }
     app.chat_input.normalize_positions();
+    if key.code == KeyCode::Esc {
+        esc::run(app, client, key);
+        return false;
+    }
     // The subagent list owns navigation and selection while focused; other
     // keys fall through, and the unfocused composer never edits.
     if app.subagents.list.focused {
@@ -270,13 +261,7 @@ fn handle_key_inner(
                 subagents::handle_list_key(app, key);
                 return false;
             }
-            // Esc on the list in main chat hands focus back with Main highlighted.
-            KeyCode::Esc if app.subagents.viewed_subagent_id.is_none() => {
-                subagents::leave_list(app);
-                return false;
-            }
             // App-level bindings still run while the list is focused.
-            KeyCode::Esc => {}
             KeyCode::Char('o') if ctrl => {}
             _ => return false,
         }
@@ -291,11 +276,9 @@ fn handle_key_inner(
         app.toggle_recording();
         return false;
     }
-    // While recording, Esc cancels and any other key stops it.
+    // While recording, any key but Esc stops it.
     if app.recording_active() {
-        if key.code == KeyCode::Esc {
-            app.cancel_recording();
-        } else if app.voice.transcribe_state == voice::TranscribeState::Recording {
+        if app.voice.transcribe_state == voice::TranscribeState::Recording {
             app.stop_recording();
         }
         return false;
@@ -350,13 +333,12 @@ fn handle_key_inner(
         reverse_search::open(app);
         return false;
     }
-    if composer_stash::is_stash_key(&key) && !app.queue.editing && !composer_hidden(app) {
-        composer_stash::toggle(app);
+    if crate::transcript_search::is_open_key(&key) && !app.queue.editing && !composer_hidden(app) {
+        crate::transcript_search::shortcut(app);
         return false;
     }
-    // Editing a queued prompt: only Escape is special, the rest edits the text.
-    if app.queue.editing && key.code == KeyCode::Esc && composer_reachable(app) {
-        message_queue::end_edit(app);
+    if composer_stash::is_stash_key(&key) && !app.queue.editing && !composer_hidden(app) {
+        composer_stash::toggle(app);
         return false;
     }
     if crate::external_editor::request(app, &key) {
@@ -378,6 +360,9 @@ fn handle_key_inner(
         return false;
     }
     if enters_rail(app, &key) && crate::rail::enter(app) {
+        return false;
+    }
+    if crate::transcript_keys::handle(app, &key) {
         return false;
     }
     // ChatInput editing (keymap -> Action -> apply), decoupled from the backend.
@@ -429,32 +414,10 @@ fn handle_key_inner(
         return false;
     }
 
-    // App-level keys: Esc, scroll, completion/history nav, accept, submit.
+    // App-level keys: scroll, completion/history nav, accept, submit.
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
-        // The subagent view is checked first.
-        KeyCode::Esc if app.subagents.viewed_subagent_id.is_some() => {
-            app.overlays.last_escape = None;
-            subagents::show_main_chat(app, true);
-        }
-        KeyCode::Esc if completion_manager::dismiss(app) => app.overlays.last_escape = None,
-        // The server is opening a session: it lands whatever is pressed, so Esc waits for it.
-        KeyCode::Esc if crate::sessions_page::switching(app) => app.overlays.last_escape = None,
-        KeyCode::Esc if app.session.shell_operation_id.is_some() => {
-            crate::commands::shell::interrupt(app, client);
-            app.overlays.last_escape = Some(crate::clock::now());
-        }
-        // Only a docked panel owns Esc; a dropped column must not swallow the interrupt.
-        KeyCode::Esc if app.todo_sidebar.close() => {}
-        // Escape while generating interrupts the turn.
-        KeyCode::Esc if matches!(app.session.status, Status::Generating { .. }) => {
-            submission::interrupt_turn(app, client);
-            app.overlays.last_escape = Some(crate::clock::now());
-        }
-        // An active narrator stops without arming the double-escape.
-        KeyCode::Esc if turn_summary::cancel(app) => {}
-        KeyCode::Esc => handle_escape(app, client),
         // Ctrl+O toggles every tool group and result body.
         KeyCode::Char('o') if ctrl => app.toggle_tools(),
         KeyCode::Up if shift => scroll_chat(app, true, KEY_SCROLL_STEP),
@@ -463,8 +426,6 @@ fn handle_key_inner(
         KeyCode::Down if completion_manager::is_open(app) => {
             completion_manager::navigate(app, true)
         }
-        KeyCode::PageUp if key.modifiers.is_empty() => move_cursor_page(app, false),
-        KeyCode::PageDown if key.modifiers.is_empty() => move_cursor_page(app, true),
         // Up/Down move the caret within a multi-line chat input; at the top/bottom
         // they recall input history.
         KeyCode::Up => {
@@ -486,6 +447,7 @@ fn handle_key_inner(
                 move_vertically(app, target, column);
             }
         }
+        KeyCode::Tab if submission::run_pending_now(app, client, config_tx) => {}
         KeyCode::Tab => completion_manager::tab(app),
         // A file (`@`) or skill (`/`) mention completion accepts on Enter without submitting.
         KeyCode::Enter
@@ -552,16 +514,6 @@ fn move_vertically(app: &mut App, target: usize, column: usize) {
         input_len: chat.input.len(),
         column,
     });
-    mark_cursor_moved(app);
-    completion_manager::refresh(app);
-}
-
-fn move_cursor_page(app: &mut App, down: bool) {
-    app.chat_input.scroll = None;
-    app.chat_input.anchor = None;
-    let from = app.chat_input.cursor;
-    app.chat_input.cursor = crate::ui::chat_input::page_cursor(app, down);
-    app.chat_input.snap_cursor(from);
     mark_cursor_moved(app);
     completion_manager::refresh(app);
 }
@@ -890,81 +842,6 @@ fn handle_paste_inner(app: &mut App, text: &str) -> Option<(usize, String, Vec<S
     app.chat_input.sync_mentions_at(start);
     completion_manager::input_changed(app);
     (!candidates.is_empty()).then(|| (start, text.to_owned(), candidates))
-}
-
-/// Ctrl+C ladder; returns true to exit.
-fn handle_ctrl_c(app: &mut App, client: &Arc<Client>) -> bool {
-    // A rail window hides the composer, so it closes before an unseen draft is cleared or a subagent view arms quit.
-    if crate::rail::close_window(app) {
-        return false;
-    }
-    if app.focus() == Focus::SessionsPage {
-        crate::sessions_page::close(app, client);
-        return false;
-    }
-    // The server is opening a session the page picked: it lands whatever is
-    // pressed, so Ctrl+C neither cancels it nor arms quit meanwhile.
-    if crate::sessions_page::switching(app) {
-        return false;
-    }
-    if app.focus() == Focus::Loops {
-        crate::loops::close(app);
-        return false;
-    }
-    // The subagent view is checked before touching the input or the queue.
-    if let Some(viewed) = app.subagents.viewed_subagent_id.clone() {
-        if app.quit.is_confirmed(QuitConfirmKey::CtrlC) {
-            return true;
-        }
-        // A read-only error message is appended instead of quitting.
-        subagents::append_read_only_message(app, &viewed);
-        request_quit_confirmation(app, QuitConfirmKey::CtrlC);
-        return false;
-    }
-    if !app.chat_input.full_text().is_empty() {
-        crate::composer_history::clear(app);
-        reset_history_state(app);
-        completion_manager::input_changed(app);
-        app.quit.cancel_confirmation();
-        return false;
-    }
-    if app.quit.is_confirmed(QuitConfirmKey::CtrlC) {
-        return true;
-    }
-    // Reject the approval or cancel the question, which a turn shows over any picker.
-    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-    if app.approval.open {
-        crate::approval::handle_key(app, client, esc);
-        return false;
-    }
-    if app.question_app.open {
-        question_input::handle_key(app, client, esc);
-        return false;
-    }
-    // An active narrator stops first, before the queue step.
-    if turn_summary::cancel(app) {
-        return false;
-    }
-    // A picker hides the queue and the turn behind it, so never drop or interrupt them.
-    if app.picker_focused() {
-        request_quit_confirmation(app, QuitConfirmKey::CtrlC);
-        return false;
-    }
-    // Ladder step before arming quit: drop the newest queued prompt (LIFO).
-    if message_queue::pop_last(app, client) {
-        return false;
-    }
-    // Running jobs the loading hint offers to interrupt.
-    if app.session.shell_operation_id.is_some() {
-        crate::commands::shell::interrupt(app, client);
-        return false;
-    }
-    if matches!(app.session.status, Status::Generating { .. }) {
-        submission::interrupt_turn(app, client);
-        return false;
-    }
-    request_quit_confirmation(app, QuitConfirmKey::CtrlC);
-    false
 }
 
 /// Ctrl+D; returns true to exit. Deletes right in the main-view input, else

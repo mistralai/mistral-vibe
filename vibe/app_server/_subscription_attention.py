@@ -5,7 +5,7 @@ and asked for with ``subscriptions/attention``.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 import time
@@ -20,11 +20,15 @@ from vibe.app_server._session_subscriptions import (
     read_stored_subscriptions,
 )
 from vibe.app_server._subscription_index import subscription_index
-from vibe.app_server._unified_subscriptions import logged
+from vibe.app_server._unified_subscriptions import archive_due, archive_waiting, logged
 from vibe.app_server._utils import now_ms
 from vibe.app_server.protocol import SubscriptionsAttentionParams
 from vibe.core.git.forge_sync import PullRequestSnapshot
-from vibe.core.subscriptions import GitHubPullRequestSource, evaluate_guards
+from vibe.core.subscriptions import (
+    GitHubPullRequestSource,
+    Subscription,
+    evaluate_guards,
+)
 
 _SOURCE = GitHubPullRequestSource()
 
@@ -35,27 +39,43 @@ async def pending_events(
     """The events a session no process holds would act on once loaded, read
     without touching its store or its checkout.
     """
-    subscription = next(
-        (
-            item
-            for item in await asyncio.to_thread(
-                read_stored_subscriptions, session_dir / SUBSCRIPTIONS_FILE
-            )
-            if item.external_key == external_key
-        ),
-        None,
+    subscriptions = await asyncio.to_thread(
+        read_stored_subscriptions, session_dir / SUBSCRIPTIONS_FILE
     )
-    if subscription is None or not subscription.is_evaluated:
+    subscription = next(
+        (item for item in subscriptions if item.external_key == external_key), None
+    )
+    if subscription is None:
         return frozenset()
+    archive = _pending_archive(subscriptions, subscription, snapshot.state)
+    if not subscription.is_evaluated:
+        return archive
     if (await subscription_index().owners()).get(external_key) != session_dir.name:
-        return frozenset()
-    return frozenset(
+        return archive
+    return archive | frozenset(
         event.dedupe_key
         for event in _SOURCE.events(subscription, snapshot)
         if event.dedupe_key not in subscription.ledger
         and evaluate_guards(_SOURCE.guards(event.kind), subscription, event)
         != "skip_untrusted"
     )
+
+
+def _pending_archive(
+    subscriptions: Sequence[Subscription], subscription: Subscription, state: str
+) -> frozenset[str]:
+    if not archive_waiting(subscription):
+        return frozenset()
+    recorded = (
+        subscription.archive_on_merge.pull_request_state
+        if subscription.archive_on_merge is not None
+        else None
+    )
+    if state in {"merged", "closed"} and recorded != state:
+        return frozenset({f"archive_on_merge:{state}"})
+    if archive_due(subscriptions):
+        return frozenset({"archive_on_merge:due"})
+    return frozenset()
 
 
 # How long a session's same pending events stay quiet after an attention.

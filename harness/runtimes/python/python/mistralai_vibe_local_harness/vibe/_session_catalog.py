@@ -30,7 +30,8 @@ sessions this process changed, and have the next one run in the background.
 from __future__ import annotations
 
 import atexit
-from collections.abc import Callable, Collection, Iterable
+from collections import OrderedDict
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, field
 import hashlib
 import logging
@@ -98,6 +99,13 @@ _PRE_SAVE_LEFTOVER = re.compile(
 # unless its first save is under way.
 _SAVED_DATA = ("journal", "generations", _session_log.LOGS_DIRNAME)
 
+# Room for the children a root's resume reads and clients then read again.
+_READ_STORE_CACHE_SIZE = 32
+_RETIREMENTS_REMEMBERED = 1024
+_READ_STORE_CACHE_BYTES = 32 * 1024 * 1024
+# A read that took more bytes from disk stays only while its caller holds it.
+_READ_STORE_ENTRY_BYTES = 4 * 1024 * 1024
+
 logger = logging.getLogger(__name__)
 
 type LiveStoredSession = Callable[[], HeldGeneration | None]
@@ -162,6 +170,124 @@ class _SweepYielded(Exception):
 type _Basis = tuple[_Sweep, frozenset[str]]
 
 
+class SharedReadStores:
+    """Stores read without being opened, one pool per storage root.
+
+    Every Host of the process reads and opens through it, so a resume on any
+    Host takes the read another Host made and retires it, and a read keeps
+    nothing past the pool's budgets: a count, a total of bytes read, and a size
+    over which a read is not kept at all. Hosts call it from their own loops,
+    hence the lock.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._stores: OrderedDict[str, tuple[object, UnifiedSessionStore]] = (
+            OrderedDict()
+        )
+        self._retirements = 0
+        self._retired_at: OrderedDict[str, int] = OrderedDict()
+        self._forgotten_through = 0
+
+    @property
+    def retirements(self) -> int:
+        """Counts retirements: a read of a session that was retired after the
+        read began, at the count it noted, is not admitted.
+        """
+        return self._retirements
+
+    def __contains__(self, session_id: object) -> bool:
+        with self._lock:
+            return session_id in self._stores
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._stores)
+
+    def __iter__(self) -> Iterator[str]:
+        with self._lock:
+            return iter(tuple(self._stores))
+
+    def retained_bytes(self) -> int:
+        with self._lock:
+            return sum(store.last_load_bytes for _, store in self._stores.values())
+
+    def get(self, session_id: str) -> UnifiedSessionStore | None:
+        """The read of ``session_id``, unless a caller has loaded it past the
+        size a read may be kept at.
+        """
+        with self._lock:
+            entry = self._stores.get(session_id)
+            if entry is None:
+                return None
+            if entry[1].last_load_bytes > _READ_STORE_ENTRY_BYTES:
+                self._drop(session_id)
+                return None
+            return entry[1]
+
+    def admit(
+        self, owner: object, store: UnifiedSessionStore, *, since: int | None = None
+    ) -> None:
+        """Keep ``store``, the newest read of ``owner``, unless it is too big or a
+        retirement came after ``since`` (``retirements`` as the read began); drop
+        the reads a caller grew past the cap, then the oldest past the budgets.
+        """
+        with self._lock:
+            for session_id in [
+                session_id
+                for session_id, (_, kept) in self._stores.items()
+                if kept.last_load_bytes > _READ_STORE_ENTRY_BYTES
+            ]:
+                self._drop(session_id)
+            if since is not None and (
+                since < self._forgotten_through
+                or since < self._retired_at.get(store.session_id, 0)
+            ):
+                return
+            if store.last_load_bytes > _READ_STORE_ENTRY_BYTES:
+                self._drop(store.session_id, keeping=store)
+                return
+            self._drop(store.session_id, keeping=store)
+            self._stores[store.session_id] = (owner, store)
+            self._stores.move_to_end(store.session_id)
+            retained = self.retained_bytes()
+            while self._stores and (
+                len(self._stores) > _READ_STORE_CACHE_SIZE
+                or retained > _READ_STORE_CACHE_BYTES
+            ):
+                _, (_, evicted) = self._stores.popitem(last=False)
+                evicted.release_chunk_bodies()
+                retained -= evicted.last_load_bytes
+
+    def retire(self, session_ids: Iterable[str]) -> None:
+        with self._lock:
+            self._retirements += 1
+            for session_id in session_ids:
+                self._drop(session_id)
+                self._retired_at[session_id] = self._retirements
+                self._retired_at.move_to_end(session_id)
+            while len(self._retired_at) > _RETIREMENTS_REMEMBERED:
+                _, forgotten = self._retired_at.popitem(last=False)
+                self._forgotten_through = forgotten
+
+    def release(self, owner: object) -> None:
+        """Drop the reads ``owner`` last admitted."""
+        with self._lock:
+            for session_id in [
+                session_id
+                for session_id, (kept_by, _) in self._stores.items()
+                if kept_by is owner
+            ]:
+                self._drop(session_id)
+
+    def _drop(
+        self, session_id: str, *, keeping: UnifiedSessionStore | None = None
+    ) -> None:
+        entry = self._stores.pop(session_id, None)
+        if entry is not None and entry[1] is not keeping:
+            entry[1].release_chunk_bodies()
+
+
 @dataclass(slots=True, weakref_slot=True)
 class SessionCatalogCache:
     """Parsed catalogue state one process reuses across reconciliations.
@@ -187,6 +313,8 @@ class SessionCatalogCache:
     legacy_lock: threading.Lock = field(default_factory=threading.Lock)
     # Entries taken from sessions as they closed, until the next sweep.
     closed: dict[str, SessionCatalogEntryV1] = field(default_factory=dict)
+    # The reads of sessions no Host holds, whichever Host made them.
+    read_stores: SharedReadStores = field(default_factory=SharedReadStores)
     # How to read each session open in this process from memory, whichever
     # Host holds it. Held weakly: a holder dropped without unregistering takes
     # its registration with it.
@@ -1488,6 +1616,7 @@ __all__ = [
     "SessionCatalogCache",
     "SessionCatalogEntryV1",
     "SessionCatalogKeyV1",
+    "SharedReadStores",
     "UnifiedSessionCatalog",
     "shared_session_catalog_cache",
 ]

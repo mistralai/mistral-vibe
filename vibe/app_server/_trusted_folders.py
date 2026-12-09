@@ -1,10 +1,11 @@
 """The ``workspace/trust/folders/*`` RPCs: read, edit and add trust-store entries.
 
 Every call works on the trust file as it is now, which other Vibe processes
-may have written, through a manager of its own: the managers of running app
-servers are never touched, so a change applies the next time Vibe starts.
-Their own later writes only merge their change into the file, so they never
-undo one made here.
+may have written, through a manager of its own. The managers of running app
+servers read the file again once it changed, so a change reaches their next
+trust check; a session keeps the project config it already loaded. Their own
+later writes only merge their change into the file, so they never undo one
+made here.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ from vibe.core.trusted_folders import (
     TrustFileError,
     is_in_scratch_dir,
 )
+from vibe.utils.session_environment import fallback_cwd
 
 TRUST_FOLDER_METHODS = frozenset({
     "workspace/trust/folders/add",
@@ -107,7 +109,7 @@ def update_trusted_folder(
     trust_store: TrustedFoldersManager, path: str, state: TrustFolderState
 ) -> WorkspaceTrustFoldersResponse:
     """Move or drop one stored entry; home and its ancestors are never trusted."""
-    if state == "trusted" and (problem := _problem(_resolve(path, Path.cwd()))):
+    if state == "trusted" and (problem := _problem(_resolve(path, fallback_cwd()))):
         raise WorkspaceTrustError(f"Cannot trust {path}: {problem}")
     target = None if state == "undecided" else state == "trusted"
     if not trust_store.edit(path, target):

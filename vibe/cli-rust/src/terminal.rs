@@ -41,12 +41,18 @@ enum Restore {
     ExitAfterReplies,
 }
 
+/// Set once the panic hook calls `ratatui::restore()`, avoiding a second `?1049l` on unwind.
+static PANIC_RESTORED: AtomicBool = AtomicBool::new(false);
+
 /// Ratatui's `try_init`, with the resyncing backend.
 pub fn try_init() -> std::io::Result<Tui> {
+    PANIC_RESTORED.store(false, Ordering::Release);
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         set_bar_cursor(false);
-        ratatui::restore();
+        if !PANIC_RESTORED.swap(true, Ordering::AcqRel) {
+            ratatui::restore();
+        }
         hook(info);
     }));
     enable_raw_mode()?;
@@ -134,27 +140,32 @@ pub fn hold_cell_reports(held: bool) {
 /// Whether the terminal cursor is bar-shaped, as vim Insert mode shows it.
 static BAR_CURSOR: AtomicBool = AtomicBool::new(false);
 
-fn set_bar_cursor(bar: bool) {
+/// The cursor style that makes the cursor bar-shaped or not, if it changes.
+fn bar_cursor_change(bar: bool) -> Option<SetCursorStyle> {
     if BAR_CURSOR.swap(bar, Ordering::Relaxed) == bar {
-        return;
+        return None;
     }
-    let style = match bar {
+    Some(match bar {
         true => SetCursorStyle::SteadyBar,
         false => SetCursorStyle::DefaultUserShape,
-    };
-    let _ = execute!(std::io::stdout(), style);
+    })
+}
+
+fn set_bar_cursor(bar: bool) {
+    if let Some(style) = bar_cursor_change(bar) {
+        let _ = execute!(std::io::stdout(), style);
+    }
 }
 
 /// Draw `app`, then park the hidden cursor on its caret, else the static bottom-left cell.
 pub fn draw(terminal: &mut Tui, app: &mut crate::app::App) -> std::io::Result<()> {
-    set_bar_cursor(crate::vim::inserting(app));
-    let area = terminal.draw(|frame| app.draw(frame))?.area;
-    let bottom_left = ratatui::layout::Position::new(area.x, area.bottom().saturating_sub(1));
-    let caret = app.view.cursor_position.take().unwrap_or(bottom_left);
-    terminal.set_cursor_position((
-        caret.x.min(area.right().saturating_sub(1)),
-        caret.y.min(area.bottom().saturating_sub(1)),
-    ))
+    if let Some(style) = bar_cursor_change(crate::vim::inserting(app)) {
+        terminal.backend_mut().queue_cursor_style(style)?;
+    }
+    crate::resync_backend::draw_frame(terminal, |frame| {
+        app.draw(frame);
+        app.view.cursor_position.take()
+    })
 }
 
 /// Clear the screen and force a full redraw. Unlike `Terminal::clear`, this sends no cursor-position query.
@@ -168,7 +179,10 @@ pub fn repaint<B: ratatui::backend::Backend>(
 /// Give the Ratatui terminal back, skipping its Drop when the terminal is gone:
 /// Ratatui panics there if showing the cursor and stderr both fail.
 pub fn release(mut terminal: Tui) {
-    if terminal.show_cursor().is_err() {
+    let shown = terminal
+        .show_cursor()
+        .and_then(|()| ratatui::backend::Backend::flush(terminal.backend_mut()));
+    if shown.is_err() {
         std::mem::forget(terminal);
     }
 }
@@ -264,7 +278,7 @@ impl TerminalGuard {
         if how != Restore::Suspend {
             crate::terminal_probe::drain(how == Restore::ExitAfterReplies);
         }
-        let _ = ratatui::try_restore();
+        let _ = (!PANIC_RESTORED.load(Ordering::Acquire)).then(ratatui::try_restore);
         let _ = execute!(std::io::stdout(), Show, crossterm::terminal::SetTitle(""));
     }
 
@@ -277,6 +291,7 @@ impl TerminalGuard {
         enable_raw_mode()?;
         // Raw mode is on, so teardown is owed even if the rest fails below.
         self.active = true;
+        PANIC_RESTORED.store(false, Ordering::Release);
         execute!(std::io::stdout(), EnterAlternateScreen, Hide)?;
         // tmux's `mouse` option may have changed while suspended.
         crate::tmux::refresh();

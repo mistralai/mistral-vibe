@@ -8,7 +8,11 @@ client_args = ("--setup",)
 exit_after_last_step = True
 handshake = {
     "initialize": {"cliAuthMechanism": "oidc"},
-    "setup/status": {"oidcEnabled": True, "allowMistralApiKeySetup": False},
+    "setup/status": {
+        "oidcEnabled": True,
+        "allowMistralApiKeySetup": False,
+        "provider": {"allowMistralApiKeySetup": False},
+    },
 }
 request_methods = {
     "setup/status",

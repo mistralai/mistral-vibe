@@ -10,6 +10,9 @@ import pytest
 
 pytest.importorskip("mistralai_vibe_local_harness.vibe")
 
+from mistralai_vibe_local_harness.vibe._ssl import (
+    build_ssl_context as harness_ssl_context,
+)
 from mistralai_vibe_local_harness.vibe.completion_profile import (
     CatalogueEntry,
     InputModality,
@@ -32,6 +35,7 @@ from vibe.app_server._completion_facts import (
 from vibe.app_server.run_export import RunOutcome
 from vibe.core.config import ModelConfig, ProviderConfig
 from vibe.core.types import Backend
+from vibe.utils.http import build_ssl_context, configure_ssl_context
 
 _TEXT_AND_IMAGE = (InputModality.TEXT, InputModality.IMAGE)
 _TEXT_ONLY = (InputModality.TEXT,)
@@ -694,6 +698,40 @@ def test_a_client_that_cannot_be_built_costs_the_catalogue_not_the_session(
     assert facts.agent.context_window == 262_144
     assert [warning.code for warning in facts.warnings] == [WarningCode.WINDOW_GUESSED]
     assert catalogue.fetched == []
+
+
+@pytest.mark.parametrize("enable_system_trust_store", [False, True])
+def test_the_catalogue_trusts_what_completions_trust(
+    catalogue: _CountingFetcher,
+    monkeypatch: pytest.MonkeyPatch,
+    enable_system_trust_store: bool,
+) -> None:
+    """*Prepare*: The process's trust store setting, on or off.
+    *Do*: Compile the session's facts, catching the catalogue client's context.
+    *Assert*: It is the Harness Runtime's context for the provider, the one
+    completions use, not Vibe's own: off, that one trusts certifi only, so an
+    on-prem server completions reach failed the lookup (ConnectError) and the
+    session fell back to a guessed window.
+    """
+    # Prepare
+    configure_ssl_context(enable_system_trust_store=enable_system_trust_store)
+    contexts: list[object] = []
+
+    def _catching_client(**kwargs: object) -> httpx2.AsyncClient:
+        contexts.append(kwargs.get("verify"))
+        raise RuntimeError("stop before any request")
+
+    monkeypatch.setattr(_completion_facts, "VibeAsyncHTTPClient", _catching_client)
+
+    # Do
+    compile_session_model_facts(_keyed_provider(), _model(), _model())
+
+    # Assert
+    completions_context = harness_ssl_context(
+        use_system_trust_store=enable_system_trust_store
+    )
+    assert contexts == [completions_context]
+    assert contexts[0] is not build_ssl_context()
 
 
 def test_a_compile_on_the_event_loop_reads_only_the_cache(

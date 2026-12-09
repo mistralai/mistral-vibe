@@ -339,6 +339,38 @@ async def test_a_stale_rejection_does_not_discard_fresh_material(
 
 
 @pytest.mark.asyncio
+async def test_a_client_key_refused_after_its_request_is_not_offered_again() -> None:
+    """*Prepare*: A shared server whose process exports its own key, and a
+      session of a client with another key, resolved outside its requests as
+      model calls are.
+    *Do*: Report a 401 for the client's key, outside its requests too, and
+      resolve again.
+    *Assert*: The client's key is withheld, never taken as replaced by the
+      process's.
+    """
+    from vibe.utils.session_environment import SessionEnvironment
+
+    # Prepare
+    service = ProviderCredentialService(
+        _orchestrator(_config(_provider("primary"))),
+        environment=SessionEnvironment.from_client({"PRIMARY_KEY": "client-secret"}),
+    )
+    resolved = await service.resolve()
+    assert isinstance(resolved, ProviderCredentialSnapshot)
+    assert resolved.token == "client-secret"
+
+    # Do
+    await service.reject(
+        observed_revision=resolved.revision, reason="http_unauthorized"
+    )
+    result = await service.resolve()
+
+    # Assert
+    assert isinstance(result, ProviderAuthRequired)
+    assert result.reason == "rejected"
+
+
+@pytest.mark.asyncio
 async def test_a_vertex_rejection_drops_the_shared_google_credential() -> None:
     """*Prepare*: A Vertex provider whose process-wide credential is minted.
     *Do*: Report a rejection of the minted token.
@@ -1071,13 +1103,10 @@ async def test_explicit_shell_mistral_key_overrides_persisted_oidc_and_run_keys_
 
     from pydantic import SecretStr
 
+    from tests.conftest import forget_env_value_origin
     from vibe.app_server._connection_protocol import ClientInfo
     from vibe.app_server._credential_selection import ConnectionCredentialSelection
-    from vibe.core.config import (
-        EnvValueOrigin,
-        forget_env_value_origin,
-        record_env_value_origin,
-    )
+    from vibe.core.config import EnvValueOrigin, record_env_value_origin
     from vibe.setup.auth._auth_mechanism import (
         AuthMechanism,
         read_persisted_auth_mechanism,
@@ -1572,3 +1601,134 @@ async def test_cli_oidc_transient_refresh_after_401_is_unavailable_then_recovers
     recovered = await service.resolve()
     assert isinstance(recovered, ProviderCredentialSnapshot)
     assert recovered.token == "id-token-2"
+
+
+@pytest.mark.asyncio
+async def test_a_non_ascii_api_key_asks_to_update_the_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vibe.core.platform_auth import ApiKeyPlatformCredentialProvider
+
+    monkeypatch.setenv("MISTRAL_API_KEY", "clé-secret")
+    service = ProviderCredentialService(
+        cast(
+            "ConfigOrchestrator[VibeConfigSchema]",
+            FakeConfigOrchestrator(build_test_vibe_config()),
+        ),
+        platform_credentials=lambda env_var: ApiKeyPlatformCredentialProvider(
+            env_var, bypass_oidc=True
+        ),
+    )
+
+    resolved = await service.resolve()
+
+    assert isinstance(resolved, ProviderAuthRequired)
+    assert resolved.reason == "rejected"
+    assert "Update the API key" in resolved.message
+
+
+@pytest.mark.asyncio
+async def test_non_mistral_provider_reusing_mistral_env_var_ignores_cli_oidc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vibe.core.config import ModelConfig, ProviderConfig
+    from vibe.core.types import Backend
+
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
+    monkeypatch.setenv("MISTRAL_API_KEY", "proxy-api-key")
+    config = build_test_vibe_config(
+        providers=[
+            ProviderConfig(
+                name="generic-proxy",
+                api_base="https://proxy.acme.internal/v1",
+                api_key_env_var="MISTRAL_API_KEY",
+                backend=Backend.GENERIC,
+            )
+        ],
+        models=[
+            ModelConfig(
+                name="proxy-model", provider="generic-proxy", alias="proxy-model"
+            )
+        ],
+        active_model="proxy-model",
+    )
+    service = ProviderCredentialService(
+        cast("ConfigOrchestrator[VibeConfigSchema]", FakeConfigOrchestrator(config))
+    )
+
+    resolved = await service.resolve()
+
+    assert isinstance(resolved, ProviderCredentialSnapshot)
+    assert resolved.token == "proxy-api-key"
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected_reason", "expected_message"),
+    [
+        (
+            "reauthentication_required",
+            "expired",
+            "Your Mistral sign-in has expired. Run `vibe --setup` to sign in again, "
+            "then retry.",
+        ),
+        (
+            "expired",
+            "expired",
+            "Your Mistral sign-in has expired. Run `vibe --setup` to sign in again, "
+            "then retry.",
+        ),
+        (
+            "rejected",
+            "rejected",
+            "Your Mistral sign-in was rejected. Run `vibe --setup` to sign in again, "
+            "then retry.",
+        ),
+        (
+            "missing",
+            "missing",
+            "You are not signed in to Mistral. Run `vibe --setup` to sign in, then "
+            "retry.",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_cli_oidc_auth_required_messages_point_to_vibe_setup(
+    monkeypatch: pytest.MonkeyPatch,
+    reason: str,
+    expected_reason: str,
+    expected_message: str,
+) -> None:
+    """CLI OIDC auth failures tell CLI users how to recover (``vibe --setup``),
+    while Desktop connection credentials keep their Desktop-neutral wording.
+    """
+    from vibe.core.platform_auth import (
+        PlatformCredentialRequired,
+        PlatformCredentialTarget,
+    )
+    from vibe.setup.auth._cli_oidc_platform_credentials import (
+        CliOidcPlatformCredentialProvider,
+    )
+    from vibe.setup.auth._oidc_tenant import OidcTenantResolver
+
+    cli_oidc = CliOidcPlatformCredentialProvider(OidcTenantResolver())
+
+    async def _require(target: PlatformCredentialTarget) -> PlatformCredentialRequired:
+        del target
+        return PlatformCredentialRequired(reason=reason)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli_oidc, "resolve", _require)
+    service = ProviderCredentialService(
+        cast(
+            "ConfigOrchestrator[VibeConfigSchema]",
+            FakeConfigOrchestrator(build_test_vibe_config()),
+        ),
+        platform_credentials=lambda _env_var: cli_oidc,
+    )
+
+    resolved = await service.resolve()
+
+    assert resolved == ProviderAuthRequired(
+        reason=expected_reason,  # type: ignore[arg-type]
+        provider="mistral",
+        message=expected_message,
+    )

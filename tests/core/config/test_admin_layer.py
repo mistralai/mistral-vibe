@@ -91,7 +91,12 @@ async def test_write_to_lower_layer_stays_shadowed() -> None:
 @pytest.mark.asyncio
 async def test_a_users_model_threshold_wins_over_an_admin_global() -> None:
     defaults = DefaultConfigLayer(schema=VibeConfigSchema)
-    overrides = OverridesLayer(data={"active_model": "mistral-medium-3.5"})
+    overrides = OverridesLayer(
+        data={
+            "models": {"custom": {"name": "custom", "provider": "mistral"}},
+            "active_model": "custom",
+        }
+    )
     admin = AdminConfigLayer(data={"auto_compact_threshold": 50_000})
 
     orchestrator = await ConfigOrchestrator.create(
@@ -177,12 +182,14 @@ async def test_admin_allowed_model_names_cannot_be_bypassed_by_a_user_alias() ->
                 {
                     "name": "unapproved-model",
                     "provider": "mistral",
-                    "alias": "mistral-vibe-cli-latest",
+                    "alias": "approved-model",
                 }
             ]
         }
     )
-    admin = AdminConfigLayer(data={"allowed_models": ["mistral-vibe-cli-latest"]})
+    admin = AdminConfigLayer(
+        data={"allowed_models": ["mistral-large-4-0", "approved-model"]}
+    )
 
     orchestrator = await ConfigOrchestrator.create(
         schema=VibeConfigSchema,
@@ -190,7 +197,7 @@ async def test_admin_allowed_model_names_cannot_be_bypassed_by_a_user_alias() ->
         default_layer_resolver=lambda: overrides,
     )
 
-    assert set(orchestrator.config.available_models()) == {"mistral-medium-3.5"}
+    assert set(orchestrator.config.available_models()) == {"mistral-large-4-0"}
 
 
 @pytest.mark.asyncio
@@ -274,7 +281,7 @@ async def test_admin_allowed_model_without_a_configured_model_is_not_a_warning()
     defaults = DefaultConfigLayer(schema=VibeConfigSchema)
     overrides = OverridesLayer(data={})
     admin = AdminConfigLayer(
-        data={"allowed_models": ["mistral-vibe-cli-latest", "undefined-model-*"]}
+        data={"allowed_models": ["mistral-large-4-0", "undefined-model-*"]}
     )
 
     orchestrator = await ConfigOrchestrator.create(
@@ -290,7 +297,7 @@ async def test_admin_allowed_model_without_a_configured_model_is_not_a_warning()
 async def test_admin_allowed_models_replace_a_user_list_without_warning() -> None:
     defaults = DefaultConfigLayer(schema=VibeConfigSchema)
     overrides = OverridesLayer(data={"allowed_models": ["typo-*"]})
-    admin = AdminConfigLayer(data={"allowed_models": ["mistral-vibe-cli-latest"]})
+    admin = AdminConfigLayer(data={"allowed_models": ["mistral-large-4-0"]})
 
     orchestrator = await ConfigOrchestrator.create(
         schema=VibeConfigSchema,
@@ -298,7 +305,7 @@ async def test_admin_allowed_models_replace_a_user_list_without_warning() -> Non
         default_layer_resolver=lambda: overrides,
     )
 
-    assert orchestrator.config.allowed_models == ["mistral-vibe-cli-latest"]
+    assert orchestrator.config.allowed_models == ["mistral-large-4-0"]
     assert orchestrator.config.validation_warnings == ()
 
 
@@ -306,7 +313,7 @@ async def test_admin_allowed_models_replace_a_user_list_without_warning() -> Non
 async def test_user_allowed_model_without_a_configured_model_is_a_warning() -> None:
     defaults = DefaultConfigLayer(schema=VibeConfigSchema)
     overrides = OverridesLayer(
-        data={"allowed_models": ["mistral-vibe-cli-latest", "undefined-model-*"]}
+        data={"allowed_models": ["mistral-large-4-0", "undefined-model-*"]}
     )
 
     orchestrator = await ConfigOrchestrator.create(

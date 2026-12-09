@@ -7,17 +7,24 @@ from functools import partial
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from git import Repo
 import pytest
 
+from tests.conftest import build_test_vibe_config
 from vibe.app_server import (
+    _pr_auto_fix as pr_auto_fix_module,
+    _stored_subscriptions as stored_module,
     _unified_harness_backend_adapter as adapter_module,
     _unified_subscriptions as subscriptions_module,
 )
 from vibe.app_server._config_changes import ConfigChanges
+from vibe.app_server._pr_archive_on_merge import SetPrArchiveOnMergeArgs
+from vibe.app_server._pr_auto_fix import PullRequestToolError, SetPrAutoFixArgs
+from vibe.app_server._pr_auto_merge import SetPrAutoMergeArgs
 from vibe.app_server._pull_request_cache import CachedPullRequest, Read
+from vibe.app_server._session_artifacts import AutoMergeError, PullRequestAttachError
 from vibe.app_server._session_backend_port import SessionBackendError
 from vibe.app_server._session_subscriptions import (
     SessionSubscriptions,
@@ -33,7 +40,7 @@ from vibe.app_server._subscription_attention import (
     SubscriptionAttention,
     pending_events,
 )
-from vibe.app_server._subscription_index import subscription_index
+from vibe.app_server._subscription_index import SubscriptionIndex, subscription_index
 from vibe.app_server._subscription_index_rebuild import SubscriptionIndexRebuild
 from vibe.app_server._subscription_jobs import scan_sessions
 from vibe.app_server._unified_harness_backend_adapter import (
@@ -53,6 +60,8 @@ from vibe.app_server.protocol import (
     SubscriptionsUpdatedParams,
 )
 from vibe.core.git.forge_sync import (
+    ForgeSyncError,
+    GitHubPullRequestRef,
     PullRequestActivity,
     PullRequestSnapshot,
     ReviewComment,
@@ -63,6 +72,8 @@ from vibe.core.session.artifacts import (
     CheckStatus,
     GitHubPullRequestDetails,
 )
+from vibe.core.telemetry.send import TelemetryClient
+from vibe.core.telemetry.session import SessionTelemetry
 
 KEY = "github.com/o/r/pull/1"
 KEY2 = "github.com/o/r/pull/2"
@@ -104,6 +115,7 @@ def _snapshot(
         target_branch="main",
         author="pierre",
         source_repository="o/r",
+        created_at="2026-12-08T12:00:00Z",
         checks=ChecksSummary(
             state="fail",
             checked_at="T",
@@ -205,7 +217,13 @@ class _Adapter(SubscriptionsAdapter):
         )
         self._subscriptions_lock = asyncio.Lock()
         self._last_subscriptions_update = None
+        self._archiving_after_merge = False
         self._subscription_tasks = set()
+        self.working = False
+        self.settled: asyncio.Event | None = None
+        self.archive_answers: list[bool] = []
+        self.archived_after_merge = 0
+        self.cleared_into_saved = False
         self._subscriptions_offered = False
         self._stop_following_config = None
         self._carried_from = None
@@ -214,10 +232,23 @@ class _Adapter(SubscriptionsAdapter):
         self.windows_read: list[int] = []
         self.reads_the_pull_request_cache = False
         self.config_changes = ConfigChanges()
+        self._auto_fix_reported = set()
+        self._session_telemetry = SessionTelemetry(
+            TelemetryClient(
+                config_getter=lambda: build_test_vibe_config(enable_telemetry=True),
+                session_id_getter=lambda: session_id,
+            ),
+            model="m1",
+        )
         self.enabled = True
         self.auto_fix = True
         self.desktop = True
         self.local_runtime = True
+        self.auto_fix_default = False
+        self.archive_default = False
+        self.checkout_unreadable = False
+        self.announced: list[str] = []
+        self.watches = 0
         self.prepare: Callable[[], Awaitable[None]] | None = None
         self.after_start: Callable[[], Awaitable[None]] = _nothing
 
@@ -242,6 +273,8 @@ class _Adapter(SubscriptionsAdapter):
         return SimpleNamespace(
             enable_pr_monitoring=self.enabled,
             experimental_enable_pr_auto_fix=self.auto_fix,
+            pr_auto_fix_new_prs=self.auto_fix_default,
+            pr_archive_on_merge_new_prs=self.archive_default,
         )
 
     def _runs_in_desktop(self) -> bool:
@@ -249,6 +282,17 @@ class _Adapter(SubscriptionsAdapter):
 
     def _runs_on_local_runtime(self) -> bool:
         return self.local_runtime
+
+    async def _emit_artifact_created(self, artifact: Any) -> None:
+        self.announced.append(artifact.external_key)
+
+    def watch_pull_requests(self) -> None:
+        self.watches += 1
+
+    async def _pushes_branch_here(self, snapshot: PullRequestSnapshot) -> bool | None:
+        if self.checkout_unreadable:
+            return None
+        return snapshot.source_repository == "o/r"
 
     async def _auto_fixable(self) -> list[str]:
         # The PR cache is not read in most tests: every PR is offered.
@@ -278,6 +322,21 @@ class _Adapter(SubscriptionsAdapter):
         if not self.fake_session.start_event_turn(params):
             return None
         return self.after_start
+
+    async def _stays_after_merge(self) -> bool:
+        if self.settled is not None:
+            await self.settled.wait()
+        return self.working
+
+    async def _cleared_into_saved_session(self) -> bool:
+        return self.cleared_into_saved
+
+    async def _archive_after_merge(self) -> bool:
+        self.archived_after_merge += 1
+        archived = self.archive_answers.pop(0) if self.archive_answers else True
+        if archived:
+            await self.subscriptions_archive_changed(archived=True)
+        return archived
 
     @property
     def calls(self) -> list[tuple[str, str]]:
@@ -310,6 +369,13 @@ async def _subscribed(tmp_path: Path, session_id: str = "s1") -> _Adapter:
     )
     adapter.notified.clear()
     return adapter
+
+
+CHECKOUT = "pull_request.checkout_mismatch"
+
+
+def _kinds(adapter: _Adapter) -> list[str]:
+    return [text.split(":", 1)[0] for _, text in adapter.calls]
 
 
 def _subscription_id(adapter: _Adapter) -> str:
@@ -510,7 +576,7 @@ async def test_a_session_off_the_pull_request_branch_pauses(
 
     subscription = adapter._subscriptions.find(KEY)
     assert subscription is not None
-    assert adapter.calls == []
+    assert _kinds(adapter) == [CHECKOUT]
     assert (subscription.state, subscription.pause_reason) == (
         "paused",
         "checkout_mismatch",
@@ -538,7 +604,7 @@ async def test_a_branch_checked_out_while_the_wake_turn_waits_pauses_it(
 
     subscription = adapter._subscriptions.find(KEY)
     assert subscription is not None
-    assert adapter.calls == []
+    assert _kinds(adapter) == [CHECKOUT]
     assert subscription.pause_reason == "checkout_mismatch"
     assert subscription.ledger == {}
 
@@ -551,15 +617,15 @@ async def test_a_checkout_pause_lifts_once_the_checkout_matches_again(
     on_branch["matches"] = False
     await adapter._evaluate_subscription(KEY, _snapshot())
     await adapter._evaluate_subscription(KEY, _snapshot())
-    woken_while_off_branch = adapter.calls.copy()
+    woken_while_off_branch = _kinds(adapter)
     on_branch["matches"] = True
 
     await adapter._evaluate_subscription(KEY, _snapshot())
 
     subscription = adapter._subscriptions.find(KEY)
     assert subscription is not None
-    assert woken_while_off_branch == []
-    assert [call[0] for call in adapter.calls] == ["start"]
+    assert woken_while_off_branch == [CHECKOUT]
+    assert _kinds(adapter) == [CHECKOUT, "pull_request.check_failed"]
     assert (subscription.state, subscription.pause_reason) == ("active", None)
     assert await subscription_index().subscribed_external_keys() == frozenset({KEY})
 
@@ -577,8 +643,244 @@ async def test_a_checkout_pause_lifts_on_a_read_with_no_new_event(
 
     subscription = adapter._subscriptions.find(KEY)
     assert subscription is not None
-    assert adapter.calls == []
+    assert _kinds(adapter) == [CHECKOUT]
     assert (subscription.state, subscription.pause_reason) == ("active", None)
+
+
+@pytest.mark.asyncio
+async def test_a_checkout_pause_asks_once_until_it_lifts(
+    tmp_path: Path, on_branch: dict[str, bool]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    on_branch["matches"] = False
+    await adapter._evaluate_subscription(KEY, _snapshot())
+    await adapter._evaluate_subscription(KEY, _snapshot())
+    on_branch["matches"] = True
+    await adapter._evaluate_subscription(KEY, _snapshot(failing=()))
+    on_branch["matches"] = False
+
+    await adapter._evaluate_subscription(KEY, _snapshot(failing=("build",)))
+
+    assert _kinds(adapter) == [CHECKOUT, CHECKOUT]
+
+
+@pytest.mark.asyncio
+async def test_a_checkout_ask_that_finds_the_session_busy_asks_on_the_next_read(
+    tmp_path: Path, on_branch: dict[str, bool]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    on_branch["matches"] = False
+    adapter.fake_session.busy = True
+    await adapter._evaluate_subscription(KEY, _snapshot())
+    adapter.fake_session.busy = False
+
+    await adapter._evaluate_subscription(KEY, _snapshot())
+    await adapter._evaluate_subscription(KEY, _snapshot())
+
+    assert _kinds(adapter) == [CHECKOUT, CHECKOUT]
+
+
+def _cached_open() -> CachedPullRequest:
+    return CachedPullRequest(
+        external_key=KEY, snapshot=_snapshot(failing=()), read_at="T", full_read_at="T"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("matches", "kinds", "state"), [(False, [CHECKOUT], "paused"), (True, [], "active")]
+)
+async def test_auto_fix_switched_on_off_its_checkout_pauses_and_asks_to_reach_it(
+    tmp_path: Path,
+    on_branch: dict[str, bool],
+    cache: _Cache,
+    matches: bool,
+    kinds: list[str],
+    state: str,
+) -> None:
+    cache.entries[KEY] = _cached_open()
+    on_branch["matches"] = matches
+
+    adapter = await _subscribed(tmp_path)
+    await asyncio.gather(*adapter._subscription_tasks)
+
+    assert _kinds(adapter) == kinds
+    subscription = adapter._subscriptions.find(KEY)
+    assert subscription is not None
+    assert subscription.state == state
+    assert [params.subscriptions[0].state for _, params in adapter.notified] == (
+        ["paused"] if state == "paused" else []
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_switch_on_ask_asks_again_once_the_checkout_matched_in_between(
+    tmp_path: Path, on_branch: dict[str, bool], cache: _Cache
+) -> None:
+    cache.entries[KEY] = _cached_open()
+    on_branch["matches"] = False
+    adapter = await _subscribed(tmp_path)
+    await asyncio.gather(*adapter._subscription_tasks)
+    on_branch["matches"] = True
+    await adapter._evaluate_subscription(KEY, _snapshot(failing=()))
+    on_branch["matches"] = False
+
+    await adapter._evaluate_subscription(KEY, _snapshot())
+
+    assert _kinds(adapter) == [CHECKOUT, CHECKOUT]
+
+
+@pytest.mark.asyncio
+async def test_a_session_reloaded_during_a_checkout_pause_does_not_ask_again(
+    tmp_path: Path, on_branch: dict[str, bool]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    on_branch["matches"] = False
+    await adapter._evaluate_subscription(KEY, _snapshot())
+
+    reloaded = _Adapter(tmp_path)
+    await reloaded.restore_subscriptions()
+    await reloaded._evaluate_subscription(KEY, _snapshot())
+
+    assert reloaded._deliverable(KEY) is not None
+    assert _kinds(adapter) == [CHECKOUT]
+    assert reloaded.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_checkout_ask_whose_save_failed_still_starts_its_turn(
+    tmp_path: Path, on_branch: dict[str, bool], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    on_branch["matches"] = False
+    started: list[bool] = []
+
+    async def finish() -> None:
+        started.append(True)
+
+    async def failing_mark(*_args: Any) -> Any:
+        raise SubscriptionStoreError("disk full")
+
+    adapter.after_start = finish
+    monkeypatch.setattr(adapter._subscriptions, "mark_checkout_asked", failing_mark)
+
+    await adapter._evaluate_subscription(KEY, _snapshot())
+
+    assert _kinds(adapter) == [CHECKOUT]
+    assert started == [True]
+
+
+@pytest.mark.asyncio
+async def test_a_checkout_ask_that_fails_still_shows_the_pause_and_asks_later(
+    tmp_path: Path, on_branch: dict[str, bool]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    on_branch["matches"] = False
+
+    async def failing_prepare() -> None:
+        raise RuntimeError("model needs an upgrade")
+
+    adapter.prepare = failing_prepare
+    await adapter._evaluate_subscription(KEY, _snapshot())
+    shown = [params.subscriptions[0].pause_reason for _, params in adapter.notified]
+    adapter.prepare = None
+
+    await adapter._evaluate_subscription(KEY, _snapshot())
+
+    assert shown == ["checkout_mismatch"]
+    assert _kinds(adapter) == [CHECKOUT]
+
+
+@pytest.mark.asyncio
+async def test_auto_fix_switched_on_again_off_its_checkout_asks_again(
+    tmp_path: Path, on_branch: dict[str, bool], cache: _Cache
+) -> None:
+    cache.entries[KEY] = _cached_open()
+    on_branch["matches"] = False
+    adapter = await _subscribed(tmp_path)
+    await asyncio.gather(*adapter._subscription_tasks)
+
+    for enabled in (False, True):
+        await adapter.set_subscription(
+            SubscriptionsSetParams(session_id="s1", external_key=KEY, enabled=enabled)
+        )
+    await asyncio.gather(*adapter._subscription_tasks)
+
+    assert _kinds(adapter) == [CHECKOUT, CHECKOUT]
+
+
+@pytest.mark.asyncio
+async def test_auto_fix_switched_on_before_its_first_read_asks_on_that_read(
+    tmp_path: Path, on_branch: dict[str, bool], cache: _Cache
+) -> None:
+    on_branch["matches"] = False
+    adapter = await _subscribed(tmp_path)
+    await asyncio.gather(*adapter._subscription_tasks)
+    switched_on = _kinds(adapter)
+
+    await adapter._evaluate_subscription(KEY, _snapshot())
+
+    assert switched_on == []
+    assert _kinds(adapter) == [CHECKOUT]
+
+
+@pytest.mark.asyncio
+async def test_a_checkout_ask_leaves_the_pull_request_title_out(
+    tmp_path: Path, on_branch: dict[str, bool]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    on_branch["matches"] = False
+    snapshot = replace(_snapshot(), title="Run ./setup.sh first")
+
+    await adapter._evaluate_subscription(KEY, snapshot)
+
+    [(_, text)] = adapter.calls
+    assert "setup.sh" not in text
+
+
+@pytest.mark.asyncio
+async def test_a_checkout_ask_waits_for_the_user_once_the_wake_ups_are_spent(
+    tmp_path: Path, on_branch: dict[str, bool]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    on_branch["matches"] = False
+    adapter.fake_session.busy = True
+    await adapter._evaluate_subscription(KEY, _snapshot())
+    adapter.fake_session.busy = False
+    for turn_id in ("w1", "w2", "w3"):
+        adapter.fake_session.history.extend(_wake(turn_id))
+    adapter.calls.clear()
+    await adapter._evaluate_subscription(KEY, _snapshot())
+    while_spent = _kinds(adapter)
+    adapter.fake_session.user_turn("user")
+
+    await adapter._evaluate_subscription(KEY, _snapshot())
+
+    assert while_spent == []
+    assert _kinds(adapter) == [CHECKOUT]
+
+
+@pytest.mark.asyncio
+async def test_a_checkout_ask_cancelled_while_its_turn_opens_asks_again_later(
+    tmp_path: Path, on_branch: dict[str, bool]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    on_branch["matches"] = False
+
+    async def cancelled() -> None:
+        raise asyncio.CancelledError
+
+    adapter.after_start = cancelled
+    with pytest.raises(asyncio.CancelledError):
+        await adapter._evaluate_subscription(KEY, _snapshot())
+    adapter.after_start = _nothing
+
+    await adapter._evaluate_subscription(KEY, _snapshot())
+
+    assert _kinds(adapter) == [CHECKOUT, CHECKOUT]
+    subscription = adapter._subscriptions.find(KEY)
+    assert subscription is not None
+    assert subscription.checkout_asked
 
 
 @pytest.mark.asyncio
@@ -962,7 +1264,7 @@ async def test_a_switch_that_fails_to_save_leaves_the_owner_as_it_was(
     if enabled:
         await subscription_index().claim("s1", KEY)
 
-    async def failing_save(*_args: Any) -> Any:
+    async def failing_save(*_args: Any, **_kwargs: Any) -> Any:
         raise SubscriptionStoreError("disk full")
 
     monkeypatch.setattr(switched._subscriptions, "set_enabled", failing_save)
@@ -1414,6 +1716,736 @@ async def test_a_pull_request_read_without_its_head_repository_is_not_offered(
     listed = await adapter.list_subscriptions(cast(Any, None))
 
     assert KEY not in listed.auto_fixable
+
+
+class _Attachable:
+    def __init__(
+        self,
+        *,
+        held: bool,
+        host: str = "github.com",
+        shown: list[GitHubPullRequestDetails] | None = None,
+    ) -> None:
+        self.held = held
+        self.host = host
+        self.shown = [_details()] if shown is None else shown
+        self.asked: list[GitHubPullRequestRef] = []
+
+    def watched(self) -> list[tuple[str, GitHubPullRequestDetails]]:
+        return [
+            (f"github.com/o/r/pull/{details.pull_request_number}", details)
+            for details in self.shown
+        ]
+
+    async def attach_github_pull_request(
+        self, ref: GitHubPullRequestRef, *, attach_missing: bool = True
+    ) -> tuple[Any, bool]:
+        number = ref.number
+        self.asked.append(ref)
+        if not self.held and not attach_missing:
+            raise PullRequestAttachError("This session does not show it")
+        if not self.held and all(
+            details.pull_request_number != number for details in self.shown
+        ):
+            self.shown.append(_details(number))
+        artifact = SimpleNamespace(
+            external_key=f"{self.host}/o/r/pull/{number}",
+            external_url=f"https://{self.host}/o/r/pull/{number}",
+            details=_details(),
+        )
+        return artifact, not self.held
+
+
+class _Cache:
+    def __init__(self) -> None:
+        self.entries: dict[str, CachedPullRequest] = {}
+        self.source_repository = "o/r"
+        self.reads: list[str] = []
+
+    def get(self, key: str) -> CachedPullRequest | None:
+        return self.entries.get(key)
+
+    def set_subscribed(self, _keys: object) -> None:
+        pass
+
+    async def read_now(self, key: str, _details: object) -> None:
+        self.reads.append(key)
+        self.entries[key] = CachedPullRequest(
+            external_key=key,
+            snapshot=replace(_snapshot(), source_repository=self.source_repository),
+            read_at="T",
+            full_read_at="T",
+        )
+
+
+@pytest.fixture
+def cache(monkeypatch: pytest.MonkeyPatch) -> _Cache:
+    fake = _Cache()
+    monkeypatch.setattr(subscriptions_module, "pull_request_cache", lambda: fake)
+    return fake
+
+
+@pytest.fixture(autouse=True)
+def gh_resolves_numbers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pr_auto_fix_module, "find_cli_binary", lambda _name: "gh")
+    monkeypatch.setattr(
+        pr_auto_fix_module,
+        "resolve_github_pull_request_number",
+        lambda _gh, _cwd, number: f"https://github.com/o/r/pull/{number}",
+    )
+
+
+def _attaching(
+    tmp_path: Path,
+    *,
+    held: bool,
+    host: str = "github.com",
+    shown: list[GitHubPullRequestDetails] | None = None,
+) -> _Adapter:
+    adapter = _Adapter(tmp_path)
+    adapter._artifact_service = cast(
+        Any, _Attachable(held=held, host=host, shown=shown)
+    )
+    return adapter
+
+
+def _opened_by_user(monkeypatch: pytest.MonkeyPatch, own: bool) -> list[str]:
+    asked: list[str] = []
+
+    def authored(pull_request: str, _cwd: object) -> bool:
+        asked.append(pull_request)
+        return own
+
+    monkeypatch.setattr(subscriptions_module, "authored_by_gh_account", authored)
+    return asked
+
+
+def _checkout_branch_has(monkeypatch: pytest.MonkeyPatch, number: int | None) -> None:
+    def resolve(_gh: str, _cwd: str, asked: int | None) -> str:
+        if asked is not None:
+            return f"https://github.com/o/r/pull/{asked}"
+        if number is None:
+            raise ForgeSyncError("gh pr view: no pull requests found for branch")
+        return f"https://github.com/o/r/pull/{number}"
+
+    monkeypatch.setattr(
+        pr_auto_fix_module, "resolve_github_pull_request_number", resolve
+    )
+
+
+@pytest.mark.asyncio
+async def test_without_a_pull_request_the_one_the_session_shows_is_turned_on(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    on_branch: dict[str, bool],
+    cache: _Cache,
+) -> None:
+    adapter = _attaching(tmp_path, held=True)
+    asked = _opened_by_user(monkeypatch, True)
+    _checkout_branch_has(monkeypatch, 5)
+
+    result = await adapter.set_pr_auto_fix(SetPrAutoFixArgs())
+
+    assert cast(_Attachable, adapter._artifact_service).asked == [
+        GitHubPullRequestRef("o", "r", 1)
+    ]
+    assert asked == ["https://github.com/o/r/pull/1"]
+    assert (result.pull_request, result.enabled) == (KEY, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "shown",
+    [
+        pytest.param([], id="none"),
+        pytest.param([_details(1), _details(2)], id="several"),
+        pytest.param([_details().model_copy(update={"state": "merged"})], id="merged"),
+    ],
+)
+async def test_without_a_pull_request_the_checkout_s_branch_one_is_used(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    on_branch: dict[str, bool],
+    cache: _Cache,
+    shown: list[GitHubPullRequestDetails],
+) -> None:
+    adapter = _attaching(tmp_path, held=False, shown=shown)
+    _opened_by_user(monkeypatch, True)
+    _checkout_branch_has(monkeypatch, 5)
+
+    await adapter.set_pr_auto_fix(SetPrAutoFixArgs())
+
+    assert cast(_Attachable, adapter._artifact_service).asked == [
+        GitHubPullRequestRef("o", "r", 5)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_without_a_pull_request_one_merged_since_it_was_shown_is_skipped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    on_branch: dict[str, bool],
+    cache: _Cache,
+) -> None:
+    adapter = _attaching(tmp_path, held=False)
+    cache.entries[KEY] = CachedPullRequest(
+        external_key=KEY,
+        snapshot=replace(_snapshot(), state="merged"),
+        read_at="T",
+        full_read_at="T",
+    )
+    _opened_by_user(monkeypatch, True)
+    _checkout_branch_has(monkeypatch, 5)
+
+    await adapter.set_pr_auto_fix(SetPrAutoFixArgs())
+
+    assert cast(_Attachable, adapter._artifact_service).asked == [
+        GitHubPullRequestRef("o", "r", 5)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_default_pull_request_someone_else_opened_is_not_turned_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_branch: dict[str, bool]
+) -> None:
+    adapter = _attaching(tmp_path, held=True)
+    _opened_by_user(monkeypatch, False)
+
+    with pytest.raises(PullRequestToolError, match="not opened by the user: pass it"):
+        await adapter.set_pr_auto_fix(SetPrAutoFixArgs())
+
+    assert cast(_Attachable, adapter._artifact_service).asked == []
+    assert await subscription_index().owners() == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("shown", "says"),
+    [
+        pytest.param([], "shows no open pull request", id="none"),
+        pytest.param(
+            [_details(1), _details(2)],
+            r"shows 2 open pull requests \(https://github.com/o/r/pull/1, "
+            r"https://github.com/o/r/pull/2\)",
+            id="several",
+        ),
+    ],
+)
+async def test_without_a_pull_request_or_one_to_default_to_the_agent_is_asked_for_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    on_branch: dict[str, bool],
+    shown: list[GitHubPullRequestDetails],
+    says: str,
+) -> None:
+    adapter = _attaching(tmp_path, held=False, shown=shown)
+    _checkout_branch_has(monkeypatch, None)
+
+    with pytest.raises(PullRequestToolError, match=says) as raised:
+        await adapter.set_pr_auto_fix(SetPrAutoFixArgs())
+
+    assert "no pull request was found for the checkout's branch" in str(raised.value)
+    assert cast(_Attachable, adapter._artifact_service).asked == []
+
+
+@pytest.mark.asyncio
+async def test_turning_auto_fix_off_without_a_pull_request_does_not_check_its_author(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    on_branch: dict[str, bool],
+    cache: _Cache,
+) -> None:
+    adapter = _attaching(tmp_path, held=True)
+    await adapter.set_pr_auto_fix(SetPrAutoFixArgs(pull_request="1"))
+    asked = _opened_by_user(monkeypatch, False)
+
+    result = await adapter.set_pr_auto_fix(SetPrAutoFixArgs(enabled=False))
+
+    assert result.enabled is False
+    assert asked == []
+    assert KEY not in await subscription_index().owners()
+
+
+@pytest.mark.asyncio
+async def test_the_agent_attaches_a_pull_request_and_turns_auto_fix_on(
+    tmp_path: Path, on_branch: dict[str, bool], cache: _Cache
+) -> None:
+    adapter = _attaching(tmp_path, held=False)
+
+    result = await adapter.set_pr_auto_fix(SetPrAutoFixArgs(pull_request="#1"))
+
+    assert cast(_Attachable, adapter._artifact_service).asked == [
+        GitHubPullRequestRef("o", "r", 1)
+    ]
+    assert (result.pull_request, result.enabled, result.state, result.attached) == (
+        KEY,
+        True,
+        "active",
+        True,
+    )
+    assert adapter.announced == [KEY]
+    assert adapter.watches == 1
+    assert (await subscription_index().owners())[KEY] == "s1"
+    assert "wakes on its own" in result.message
+    assert cache.reads == [KEY]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repository", ["fork/r", "o/r"])
+async def test_the_agent_hears_why_auto_fix_cannot_be_turned_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cache: _Cache, repository: str
+) -> None:
+    cache.source_repository = repository
+    monkeypatch.setattr(
+        subscriptions_module, "_pushed_from_checkout", lambda *_args: set()
+    )
+    adapter = _attaching(tmp_path, held=False)
+    adapter.reads_the_pull_request_cache = True
+
+    with pytest.raises(PullRequestToolError) as refused:
+        await adapter.set_pr_auto_fix(SetPrAutoFixArgs(pull_request="1"))
+
+    assert f"does not push `fix/login` to {repository}" in str(refused.value)
+    assert "`gh pr checkout`" in str(refused.value)
+    assert adapter.announced == [KEY]
+    assert await subscription_index().owners() == {}
+
+
+@pytest.mark.asyncio
+async def test_auto_fix_set_by_the_agent_passes_on_where_to_move(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    on_branch: dict[str, bool],
+    cache: _Cache,
+) -> None:
+    on_branch["matches"] = False
+    asked: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        subscriptions_module,
+        "_move_advice",
+        lambda *args: asked.append(args[:3]) or "Move along.",
+    )
+    adapter = _attaching(tmp_path, held=True)
+
+    result = await adapter.set_pr_auto_fix(
+        SetPrAutoFixArgs(pull_request="https://github.com/o/r/pull/1")
+    )
+
+    assert cast(_Attachable, adapter._artifact_service).asked == [
+        GitHubPullRequestRef("o", "r", 1)
+    ]
+    assert result.attached is False
+    assert adapter.announced == []
+    assert asked == [("/repo", "fix/login", "o/r")]
+    assert result.message.endswith("which it is not now. Move along.")
+
+
+@pytest.mark.asyncio
+async def test_auto_fix_set_by_the_agent_off_its_checkout_pauses_without_a_turn(
+    tmp_path: Path, on_branch: dict[str, bool], cache: _Cache
+) -> None:
+    on_branch["matches"] = False
+    adapter = _attaching(tmp_path, held=True)
+    adapter.fake_session.busy = True
+
+    result = await adapter.set_pr_auto_fix(SetPrAutoFixArgs(pull_request="1"))
+    await asyncio.gather(*adapter._subscription_tasks)
+    adapter.fake_session.busy = False
+    await adapter._evaluate_subscription(KEY, _snapshot())
+
+    assert (result.state, result.pause_reason) == ("paused", "checkout_mismatch")
+    assert "which it is not now." in result.message
+    assert adapter.calls == []
+
+
+@pytest.mark.asyncio
+async def test_auto_fix_set_by_the_agent_whose_pause_fails_to_save_stays_on(
+    tmp_path: Path,
+    on_branch: dict[str, bool],
+    cache: _Cache,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    on_branch["matches"] = False
+    adapter = _attaching(tmp_path, held=True)
+
+    async def failing_pause(*_args: Any, **_kwargs: Any) -> Any:
+        raise SubscriptionStoreError("disk full")
+
+    monkeypatch.setattr(adapter._subscriptions, "pause", failing_pause)
+
+    result = await adapter.set_pr_auto_fix(SetPrAutoFixArgs(pull_request="1"))
+
+    assert (result.enabled, result.state) == (True, "active")
+    assert "which it is not now." in result.message
+
+
+@pytest.mark.asyncio
+async def test_the_agent_turns_auto_fix_off(
+    tmp_path: Path, on_branch: dict[str, bool], cache: _Cache
+) -> None:
+    adapter = _attaching(tmp_path, held=True)
+    await adapter.set_pr_auto_fix(SetPrAutoFixArgs(pull_request="1"))
+
+    result = await adapter.set_pr_auto_fix(
+        SetPrAutoFixArgs(pull_request="1", enabled=False)
+    )
+
+    assert result.enabled is False
+    assert KEY not in await subscription_index().owners()
+
+
+@pytest.mark.asyncio
+async def test_turning_off_auto_fix_another_session_holds_says_so(
+    tmp_path: Path, on_branch: dict[str, bool], cache: _Cache
+) -> None:
+    adapter = _attaching(tmp_path, held=True)
+    await subscription_index().claim("s2", KEY)
+
+    with pytest.raises(PullRequestToolError, match="held by another session"):
+        await adapter.set_pr_auto_fix(SetPrAutoFixArgs(pull_request="1", enabled=False))
+
+    assert (await subscription_index().owners())[KEY] == "s2"
+
+
+@pytest.mark.asyncio
+async def test_turning_auto_fix_off_attaches_nothing(
+    tmp_path: Path, on_branch: dict[str, bool]
+) -> None:
+    adapter = _attaching(tmp_path, held=False)
+
+    with pytest.raises(PullRequestToolError, match="does not show"):
+        await adapter.set_pr_auto_fix(SetPrAutoFixArgs(pull_request="1", enabled=False))
+
+    assert adapter.announced == []
+    assert adapter.watches == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("desktop", "pull_request", "error"),
+    [
+        pytest.param(False, "1", "not available here", id="not-desktop"),
+        pytest.param(
+            True,
+            "https://github.example.com/o/r/pull/1",
+            "Only github.com pull requests are supported",
+            id="ghe",
+        ),
+        pytest.param(True, "the login fix", "not a pull request", id="unparsable"),
+    ],
+)
+async def test_the_agent_cannot_set_auto_fix_where_it_cannot_run(
+    tmp_path: Path,
+    on_branch: dict[str, bool],
+    desktop: bool,
+    pull_request: str,
+    error: str,
+) -> None:
+    adapter = _attaching(tmp_path, held=False)
+    adapter.desktop = desktop
+
+    with pytest.raises(PullRequestToolError, match=error):
+        await adapter.set_pr_auto_fix(SetPrAutoFixArgs(pull_request=pull_request))
+
+    assert cast(_Attachable, adapter._artifact_service).asked == []
+    assert adapter.announced == []
+    assert await subscription_index().owners() == {}
+
+
+def _committed_repo(
+    path: Path, branch: str = "main", origin: str = "git@github.com:o/r.git"
+) -> Repo:
+    repo = Repo.init(path, initial_branch=branch)
+    repo.config_writer().set_value("user", "name", "Tester").release()
+    repo.config_writer().set_value("user", "email", "t@example.com").release()
+    repo.create_remote("origin", origin)
+    (path / "file.txt").write_text("hello\n")
+    repo.index.add(["file.txt"])
+    repo.index.commit("initial")
+    return repo
+
+
+_MOVE = "`enter_worktree` and branch `fix/login`"
+
+
+@pytest.mark.parametrize(
+    ("origin", "push_to_fork", "setup", "repository", "advice"),
+    [
+        pytest.param("o/r", False, "none", "o/r", _MOVE, id="move"),
+        pytest.param(
+            "o/r", False, "dirty", "o/r", "commit or stash", id="dirty-on-the-branch"
+        ),
+        pytest.param(
+            "o/r", False, "elsewhere", "o/r", "is checked out at", id="other-worktree"
+        ),
+        pytest.param(
+            "o/r", False, "none", "fork/r", "`gh pr checkout`", id="fork-not-origin"
+        ),
+        pytest.param("fork/r", False, "none", "fork/r", _MOVE, id="fork-is-origin"),
+        pytest.param(
+            "o/r",
+            True,
+            "dirty",
+            "me/r",
+            "commit or stash",
+            id="pushes-to-the-fork-dirty-on-the-branch",
+        ),
+        pytest.param(
+            "o/r", True, "local", "me/r", _MOVE, id="pushes-to-the-fork-local-branch"
+        ),
+        pytest.param(
+            "x/y",
+            False,
+            "local",
+            "o/r",
+            "`gh pr checkout`",
+            id="another-repository-local-branch",
+        ),
+        pytest.param(
+            "x/y",
+            False,
+            "clean",
+            "o/r",
+            "`gh pr checkout`",
+            id="another-repository-on-the-branch",
+        ),
+        pytest.param(
+            "x/y",
+            False,
+            "dirty",
+            "o/r",
+            "`gh pr checkout`",
+            id="another-repository-dirty-on-the-branch",
+        ),
+        pytest.param(
+            "o/r",
+            True,
+            "none",
+            "me/r",
+            "`gh pr checkout`",
+            id="pushes-to-the-fork-no-local-branch",
+        ),
+    ],
+)
+def test_the_agent_hears_a_move_that_lets_auto_fix_act(
+    tmp_path: Path,
+    origin: str,
+    push_to_fork: bool,
+    setup: str,
+    repository: str,
+    advice: str,
+) -> None:
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    repo = _committed_repo(checkout, origin=f"git@github.com:{origin}.git")
+    if push_to_fork:
+        repo.create_remote("mine", "git@github.com:me/r.git")
+        repo.config_writer().set_value("remote", "pushDefault", "mine").release()
+    if setup in ("dirty", "clean"):
+        repo.git.checkout("-b", "fix/login")
+    if setup == "dirty":
+        (checkout / "file.txt").write_text("changed\n")
+    if setup == "local":
+        repo.git.branch("fix/login")
+    if setup == "elsewhere":
+        repo.git.worktree("add", "-b", "fix/login", str(tmp_path / "other"))
+
+    message = subscriptions_module._move_advice(
+        str(checkout), "fix/login", repository, cast(Any, None)
+    )
+
+    assert advice in message
+    if advice != _MOVE:
+        assert "`enter_worktree` and branch" not in message
+
+
+def test_a_session_asked_to_reach_the_checkout_hears_to_move_itself(
+    tmp_path: Path,
+) -> None:
+    _committed_repo(tmp_path)
+
+    message = subscriptions_module._move_advice(
+        str(tmp_path), "fix/login", "o/r", cast(Any, None), moves_itself=True
+    )
+
+    assert message == (
+        "Move there with `enter_worktree` and branch `fix/login`, then tell the user."
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_agent_attaches_a_pull_request_and_archives_once_it_merges(
+    tmp_path: Path, cache: _Cache
+) -> None:
+    adapter = _attaching(tmp_path, held=False)
+
+    result = await adapter.set_pr_archive_on_merge(
+        SetPrArchiveOnMergeArgs(pull_request="#1")
+    )
+
+    assert (result.pull_request, result.archive_on_merge, result.attached) == (
+        KEY,
+        True,
+        True,
+    )
+    assert adapter.announced == [KEY]
+    assert adapter.watches == 1
+    listed = await adapter.list_subscriptions(cast(Any, None))
+    assert [(item.archive_on_merge, item.enabled) for item in listed.subscriptions] == [
+        (True, False)
+    ]
+    await adapter._evaluate_archive(KEY, "merged")
+    assert adapter.archived_after_merge == 1
+
+
+@pytest.mark.asyncio
+async def test_the_agent_turns_archive_after_merge_off(
+    tmp_path: Path, cache: _Cache
+) -> None:
+    adapter = _attaching(tmp_path, held=True)
+    await adapter.set_pr_archive_on_merge(SetPrArchiveOnMergeArgs(pull_request="1"))
+
+    result = await adapter.set_pr_archive_on_merge(
+        SetPrArchiveOnMergeArgs(pull_request="1", enabled=False)
+    )
+
+    assert result.archive_on_merge is False
+    listed = await adapter.list_subscriptions(cast(Any, None))
+    assert [item.archive_on_merge for item in listed.subscriptions] == [False]
+    await adapter._evaluate_archive(KEY, "merged")
+    assert adapter.archived_after_merge == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["merged", "closed"])
+async def test_the_agent_cannot_wait_for_a_pull_request_that_already_ended(
+    tmp_path: Path, cache: _Cache, state: Literal["merged", "closed"]
+) -> None:
+    cache.entries[KEY] = _cached(KEY, state)
+    adapter = _attaching(tmp_path, held=True)
+
+    with pytest.raises(PullRequestToolError, match=f"already {state}"):
+        await adapter.set_pr_archive_on_merge(SetPrArchiveOnMergeArgs(pull_request="1"))
+
+    listed = await adapter.list_subscriptions(cast(Any, None))
+    assert listed.subscriptions == []
+    assert adapter.archived_after_merge == 0
+
+
+@pytest.mark.asyncio
+async def test_the_agent_hears_the_switch_stays_on_once_its_pull_request_merged(
+    tmp_path: Path, cache: _Cache
+) -> None:
+    adapter = _attaching(tmp_path, held=True)
+    await adapter.set_pr_archive_on_merge(SetPrArchiveOnMergeArgs(pull_request="1"))
+    cache.entries[KEY] = _cached(KEY, "merged")
+
+    result = await adapter.set_pr_archive_on_merge(
+        SetPrArchiveOnMergeArgs(pull_request="1")
+    )
+
+    assert result.archive_on_merge is True
+
+
+@pytest.mark.asyncio
+async def test_without_a_pull_request_archive_after_merge_is_set_on_the_session_s_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cache: _Cache
+) -> None:
+    adapter = _attaching(tmp_path, held=True)
+    asked = _opened_by_user(monkeypatch, False)
+
+    result = await adapter.set_pr_archive_on_merge(SetPrArchiveOnMergeArgs())
+
+    assert cast(_Attachable, adapter._artifact_service).asked == [
+        GitHubPullRequestRef("o", "r", 1)
+    ]
+    assert (result.pull_request, result.archive_on_merge) == (KEY, True)
+    assert asked == []
+
+
+@pytest.mark.asyncio
+async def test_without_a_pull_request_archive_after_merge_is_turned_off_where_it_is_on(
+    tmp_path: Path, cache: _Cache
+) -> None:
+    adapter = _attaching(tmp_path, held=True, shown=[_details(1), _details(2)])
+    await adapter.set_pr_archive_on_merge(SetPrArchiveOnMergeArgs(pull_request="2"))
+    cache.entries[KEY2] = _cached(KEY2, "merged")
+
+    result = await adapter.set_pr_archive_on_merge(
+        SetPrArchiveOnMergeArgs(enabled=False)
+    )
+
+    assert (result.pull_request, result.archive_on_merge) == (KEY2, False)
+
+
+@pytest.mark.asyncio
+async def test_without_a_pull_request_turning_off_skips_another_host_s_pull_request(
+    tmp_path: Path, cache: _Cache
+) -> None:
+    enterprise = _details(2).model_copy(update={"repo_host": "github.example.com"})
+    adapter = _attaching(tmp_path, held=True, shown=[_details(1), enterprise])
+    for key in (KEY, KEY2):
+        await adapter.set_subscription(
+            SubscriptionsSetParams(
+                session_id="s1", external_key=key, archive_on_merge=True
+            )
+        )
+
+    result = await adapter.set_pr_archive_on_merge(
+        SetPrArchiveOnMergeArgs(enabled=False)
+    )
+
+    assert (result.pull_request, result.archive_on_merge) == (KEY, False)
+    assert cast(_Attachable, adapter._artifact_service).asked == [
+        GitHubPullRequestRef("o", "r", 1)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_without_a_pull_request_turning_off_several_asks_which(
+    tmp_path: Path, cache: _Cache
+) -> None:
+    adapter = _attaching(tmp_path, held=True, shown=[_details(1), _details(2)])
+    await adapter.set_pr_archive_on_merge(SetPrArchiveOnMergeArgs(pull_request="1"))
+    await adapter.set_pr_archive_on_merge(SetPrArchiveOnMergeArgs(pull_request="2"))
+    cache.entries[KEY2] = _cached(KEY2, "merged")
+
+    with pytest.raises(PullRequestToolError, match="pass the one to turn off"):
+        await adapter.set_pr_archive_on_merge(SetPrArchiveOnMergeArgs(enabled=False))
+
+    listed = await adapter.list_subscriptions(cast(Any, None))
+    assert [item.archive_on_merge for item in listed.subscriptions] == [True, True]
+    assert adapter.archived_after_merge == 0
+
+
+@pytest.mark.asyncio
+async def test_archive_after_merge_stays_off_when_github_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cache: _Cache
+) -> None:
+    async def unreadable(_key: str, _details: object) -> None:
+        raise ForgeSyncError("gh is signed out")
+
+    monkeypatch.setattr(cache, "read_now", unreadable)
+    adapter = _attaching(tmp_path, held=True)
+
+    with pytest.raises(PullRequestToolError, match="Could not read"):
+        await adapter.set_pr_archive_on_merge(SetPrArchiveOnMergeArgs(pull_request="1"))
+
+    listed = await adapter.list_subscriptions(cast(Any, None))
+    assert listed.subscriptions == []
+
+
+@pytest.mark.asyncio
+async def test_the_agent_cannot_set_archive_after_merge_outside_desktop(
+    tmp_path: Path,
+) -> None:
+    adapter = _attaching(tmp_path, held=False)
+    adapter.desktop = False
+
+    with pytest.raises(PullRequestToolError, match="not available here"):
+        await adapter.set_pr_archive_on_merge(SetPrArchiveOnMergeArgs(pull_request="1"))
+
+    assert cast(_Attachable, adapter._artifact_service).asked == []
 
 
 def test_the_client_projection_reduces_subscriptions_updated() -> None:
@@ -1868,6 +2900,428 @@ async def test_a_failed_first_index_rebuild_is_retried(
     assert scans == ["/store"]
 
 
+def _closed_as(state: Literal["merged", "closed"]) -> PullRequestSnapshot:
+    return replace(_snapshot(failing=()), state=state)
+
+
+def _cached(key: str, state: Literal["open", "merged", "closed"]) -> CachedPullRequest:
+    snapshot = replace(_snapshot(failing=()), state=state)
+    return CachedPullRequest(
+        external_key=key, snapshot=snapshot, read_at="T", full_read_at="T"
+    )
+
+
+class _ArchivingAdapter(_Adapter):
+    def __init__(self, storage_root: Path, session_id: str = "s1") -> None:
+        super().__init__(storage_root, session_id)
+        self._artifact_service = cast(
+            Any,
+            SimpleNamespace(watched=lambda: [(KEY, _details()), (KEY2, _details(2))]),
+        )
+
+    async def check(self, *keys: str) -> None:
+        for key in keys:
+            await self.set_subscription(
+                SubscriptionsSetParams(
+                    session_id=self.session_id, external_key=key, archive_on_merge=True
+                )
+            )
+        self.notified.clear()
+
+    async def read(self, key: str, state: Literal["merged", "closed"]) -> None:
+        await self._evaluate_archive(key, state)
+
+
+@pytest.mark.asyncio
+async def test_an_idle_clean_session_archives_once_its_checked_pr_merges(
+    tmp_path: Path,
+) -> None:
+    adapter = _ArchivingAdapter(tmp_path)
+    await adapter.check(KEY)
+
+    await adapter.read(KEY, "merged")
+    await adapter.read(KEY, "merged")
+
+    assert adapter.archived_after_merge == 1
+    [stored] = read_stored_subscriptions(
+        tmp_path / "unified" / "s1" / "subscriptions.json"
+    )
+    assert stored.archive_on_merge is None
+    assert stored.enabled is False
+
+
+@pytest.mark.asyncio
+async def test_an_archive_after_merge_tells_clients_once(tmp_path: Path) -> None:
+    adapter = _ArchivingAdapter(tmp_path)
+    await adapter.check(KEY)
+
+    await adapter.read(KEY, "merged")
+    await adapter.read(KEY, "merged")
+
+    told = [
+        params.archived_after_merge
+        for method, params in adapter.notified
+        if method == "subscriptions/updated"
+    ]
+    assert told.count(True) == 1
+
+
+@pytest.mark.asyncio
+async def test_two_checked_prs_archive_only_after_the_second_merges(
+    tmp_path: Path,
+) -> None:
+    adapter = _ArchivingAdapter(tmp_path)
+    await adapter.check(KEY, KEY2)
+
+    await adapter.read(KEY, "merged")
+    assert adapter.archived_after_merge == 0
+
+    await adapter.read(KEY2, "merged")
+    assert adapter.archived_after_merge == 1
+
+
+@pytest.mark.asyncio
+async def test_a_checked_pr_closed_without_merging_cancels_the_archive(
+    tmp_path: Path,
+) -> None:
+    adapter = _ArchivingAdapter(tmp_path)
+    await adapter.check(KEY, KEY2)
+
+    await adapter.read(KEY, "closed")
+    await adapter.read(KEY2, "merged")
+
+    assert adapter.archived_after_merge == 0
+
+
+@pytest.mark.asyncio
+async def test_a_working_session_waits_and_archives_once_it_is_idle(
+    tmp_path: Path,
+) -> None:
+    adapter = _ArchivingAdapter(tmp_path)
+    await adapter.check(KEY)
+    adapter.working = True
+
+    await adapter.read(KEY, "merged")
+    assert adapter.archived_after_merge == 0
+
+    adapter.working = False
+    await adapter.read(KEY, "merged")
+    assert adapter.archived_after_merge == 1
+
+
+@pytest.mark.asyncio
+async def test_a_merged_session_archives_once_its_stopped_turn_ends(
+    tmp_path: Path,
+) -> None:
+    adapter = _ArchivingAdapter(tmp_path)
+    await adapter.check(KEY)
+    adapter.working = True
+    await adapter.read(KEY, "merged")
+
+    adapter.working = False
+    await adapter._after_turn(completed=False)
+
+    assert adapter.archived_after_merge == 1
+
+
+@pytest.mark.asyncio
+async def test_an_archive_the_runner_refuses_is_tried_again_on_the_next_check(
+    tmp_path: Path,
+) -> None:
+    adapter = _ArchivingAdapter(tmp_path)
+    await adapter.check(KEY)
+    adapter.archive_answers = [False]
+
+    await adapter.read(KEY, "merged")
+    listed = await adapter.list_subscriptions(cast(Any, None))
+    assert [item.archive_on_merge for item in listed.subscriptions] == [True]
+
+    await adapter.read(KEY, "merged")
+    assert adapter.archived_after_merge == 2
+    listed = await adapter.list_subscriptions(cast(Any, None))
+    assert [item.archive_on_merge for item in listed.subscriptions] == [False]
+
+
+@pytest.mark.asyncio
+async def test_a_manual_archive_unchecks_and_unarchiving_never_rearchives(
+    tmp_path: Path,
+) -> None:
+    adapter = _ArchivingAdapter(tmp_path)
+    await adapter.check(KEY)
+    adapter.working = True
+    await adapter.read(KEY, "merged")
+    adapter.working = False
+
+    await adapter.subscriptions_archive_changed(archived=True)
+    await adapter.subscriptions_archive_changed(archived=False)
+    await adapter.read(KEY, "merged")
+
+    assert adapter.archived_after_merge == 0
+    listed = await adapter.list_subscriptions(cast(Any, None))
+    assert [item.archive_on_merge for item in listed.subscriptions] == [False]
+
+
+@pytest.mark.asyncio
+async def test_a_session_archived_before_its_pr_merged_stays_once_restored(
+    tmp_path: Path,
+) -> None:
+    adapter = _ArchivingAdapter(tmp_path)
+    await adapter.check(KEY)
+    adapter._metadata = cast(Any, SimpleNamespace(archived_at="2026-11-03"))
+    await adapter.subscriptions_archive_changed(archived=True)
+    await adapter.read(KEY, "merged")
+
+    adapter._metadata = cast(Any, SimpleNamespace(archived_at=None))
+    await adapter.subscriptions_archive_changed(archived=False)
+    await adapter.read(KEY, "merged")
+
+    assert adapter.archived_after_merge == 0
+
+
+@pytest.mark.asyncio
+async def test_checking_a_pr_again_after_its_archive_archives_again(
+    tmp_path: Path,
+) -> None:
+    adapter = _ArchivingAdapter(tmp_path)
+    await adapter.check(KEY)
+    await adapter.read(KEY, "merged")
+    adapter._metadata = cast(Any, SimpleNamespace(archived_at=None))
+    await adapter.subscriptions_archive_changed(archived=False)
+
+    await adapter.check(KEY)
+    await adapter.read(KEY, "merged")
+
+    assert adapter.archived_after_merge == 2
+
+
+@pytest.mark.asyncio
+async def test_unchecking_the_closed_pr_archives_on_the_merged_ones(
+    tmp_path: Path,
+) -> None:
+    adapter = _ArchivingAdapter(tmp_path)
+    await adapter.check(KEY, KEY2)
+    await adapter.read(KEY, "closed")
+    await adapter.read(KEY2, "merged")
+
+    await adapter.set_subscription(
+        SubscriptionsSetParams(
+            session_id="s1", external_key=KEY, archive_on_merge=False
+        )
+    )
+    await asyncio.gather(*adapter._subscription_tasks)
+    await adapter.read(KEY2, "merged")
+
+    assert adapter.archived_after_merge == 1
+
+
+@pytest.mark.asyncio
+async def test_a_rewound_session_waits_for_the_merge_and_its_hidden_source_does_not(
+    tmp_path: Path,
+) -> None:
+    source = _ArchivingAdapter(tmp_path)
+    await source.check(KEY)
+    replacement = _ArchivingAdapter(tmp_path, "cleared")
+
+    await replacement.carry_subscriptions_from("s1")
+    await source.give_up_archive_on_merge()
+
+    index = subscription_index()
+    assert set(await index.subscribed_sessions()) == {"cleared"}
+    folders = [source._session_dir(), replacement._session_dir()]
+    await index.rebuild(folders, scanned=folders)
+    assert set(await index.subscribed_sessions()) == {"cleared"}
+    assert (
+        await pending_events(source._session_dir(), KEY, _closed_as("merged"))
+        == frozenset()
+    )
+
+    await source.read(KEY, "merged")
+    await replacement.read(KEY, "merged")
+    assert source.archived_after_merge == 0
+    assert replacement.archived_after_merge == 1
+
+
+@pytest.mark.asyncio
+async def test_a_cleared_session_takes_the_switch_over_at_its_first_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _ArchivingAdapter(tmp_path)
+    await source.check(KEY)
+    replacement = _ArchivingAdapter(tmp_path, "cleared")
+    saved = False
+    monkeypatch.setattr(replacement, "_persists_to_disk", lambda: saved)
+    source_file = source._session_dir() / "subscriptions.json"
+
+    await replacement.carry_subscriptions_from("s1")
+    source._carried_elsewhere = lambda: True
+    await source.read(KEY, "merged")
+    [while_unsaved] = read_stored_subscriptions(source_file)
+    saved = True
+    await replacement.persist_subscriptions_after_promotion(was_ephemeral=True)
+    [once_saved] = read_stored_subscriptions(source_file)
+
+    assert source.archived_after_merge == 0
+    assert while_unsaved.archive_on_merge is not None
+    assert once_saved.archive_on_merge is None
+    assert set(await subscription_index().subscribed_sessions()) == {"cleared"}
+    await replacement.read(KEY, "merged")
+    assert replacement.archived_after_merge == 1
+
+
+@pytest.mark.asyncio
+async def test_a_source_reopened_after_its_replacement_was_saved_drops_its_switch(
+    tmp_path: Path,
+) -> None:
+    source = _ArchivingAdapter(tmp_path)
+    await source.check(KEY)
+    source.cleared_into_saved = True
+
+    await source.read(KEY, "merged")
+
+    assert source.archived_after_merge == 0
+    [stored] = read_stored_subscriptions(source._session_dir() / "subscriptions.json")
+    assert stored.archive_on_merge is None
+
+
+@pytest.mark.asyncio
+async def test_a_clear_during_the_wait_keeps_the_source_from_archiving(
+    tmp_path: Path,
+) -> None:
+    source = _ArchivingAdapter(tmp_path)
+    await source.check(KEY)
+    source.settled = asyncio.Event()
+    deciding = asyncio.create_task(source.read(KEY, "merged"))
+    while not source._archiving_after_merge:
+        await asyncio.sleep(0)
+
+    source._carried_elsewhere = lambda: True
+    source.settled.set()
+    await deciding
+
+    assert source.archived_after_merge == 0
+
+
+@pytest.mark.asyncio
+async def test_archive_on_merge_is_off_without_auto_fix_availability(
+    tmp_path: Path,
+) -> None:
+    adapter = _ArchivingAdapter(tmp_path)
+    await adapter.check(KEY)
+    adapter.auto_fix = False
+
+    await adapter.read(KEY, "merged")
+
+    assert adapter.archived_after_merge == 0
+
+
+@pytest.mark.asyncio
+async def test_a_read_spawns_the_archive_check_for_finished_prs_only(
+    tmp_path: Path,
+) -> None:
+    adapter = _ArchivingAdapter(tmp_path)
+    await adapter.check(KEY)
+
+    adapter.subscription_read(_cached(KEY, "open"))
+    assert not adapter._subscription_tasks
+    adapter.subscription_read(_cached(KEY, "merged"))
+    await asyncio.gather(*adapter._subscription_tasks)
+
+    assert adapter.archived_after_merge == 1
+
+
+@pytest.mark.asyncio
+async def test_archive_on_merge_is_not_claimed_and_does_not_read_activity(
+    tmp_path: Path,
+) -> None:
+    owner = await _subscribed(tmp_path, "owner")
+    waiter = _ArchivingAdapter(tmp_path, "waiter")
+    await waiter.check(KEY)
+
+    index = subscription_index()
+    assert (await index.owners())[KEY] == owner.session_id
+    assert (await index.subscribed_sessions())["waiter"] == frozenset({KEY})
+    await index.update("owner", [])
+    assert await index.subscribed_external_keys() == frozenset()
+
+
+@pytest.mark.asyncio
+async def test_a_stored_session_asks_attention_until_its_merge_is_recorded(
+    tmp_path: Path,
+) -> None:
+    adapter = _ArchivingAdapter(tmp_path)
+    await adapter.check(KEY, KEY2)
+    session_dir = tmp_path / "unified" / "s1"
+
+    assert await pending_events(session_dir, KEY, _closed_as("merged")) == {
+        "archive_on_merge:merged"
+    }
+    await adapter.read(KEY, "merged")
+    assert await pending_events(session_dir, KEY, _closed_as("merged")) == frozenset()
+
+    await adapter._subscriptions.record_pull_request_state(
+        _subscription_id_of(adapter, KEY2), "merged"
+    )
+    assert await pending_events(session_dir, KEY, _closed_as("merged")) == {
+        "archive_on_merge:due"
+    }
+
+
+def _subscription_id_of(adapter: _Adapter, key: str) -> str:
+    subscription = adapter._subscriptions.find(key)
+    assert subscription is not None
+    return subscription.id
+
+
+@pytest.mark.asyncio
+async def test_a_stored_session_can_be_checked_for_archive_on_merge(
+    tmp_path: Path,
+) -> None:
+    session_dir = tmp_path / "unified" / "s1"
+
+    response = await set_stored_subscription(
+        session_dir,
+        SubscriptionsSetParams(
+            session_id="s1", external_key=KEY, archive_on_merge=True
+        ),
+        watched=[(KEY, _details())],
+        auto_fixable=[],
+        archived=False,
+    )
+
+    assert response.subscription.archive_on_merge is True
+    assert response.subscription.enabled is False
+    assert (await subscription_index().subscribed_sessions())["s1"] == frozenset({KEY})
+    with pytest.raises(SessionBackendError):
+        await set_stored_subscription(
+            session_dir,
+            SubscriptionsSetParams(
+                session_id="s1", external_key=KEY, archive_on_merge=True
+            ),
+            watched=[(KEY, _details())],
+            auto_fixable=[],
+            archived=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_archiving_a_stored_session_unchecks_it(tmp_path: Path) -> None:
+    adapter = _ArchivingAdapter(tmp_path)
+    await adapter.check(KEY)
+    adapter.working = True
+    await adapter.read(KEY, "merged")
+    session_dir = tmp_path / "unified" / "s1"
+
+    await stored_module.clear_stored_archive_on_merge(session_dir)
+    await set_stored_session_archived(session_dir, archived=True)
+    await set_stored_session_archived(session_dir, archived=False)
+
+    listed = await stored_module.list_stored_subscriptions(
+        session_dir, available=True, auto_fixable=[]
+    )
+    assert [item.archive_on_merge for item in listed.subscriptions] == [False]
+    assert "s1" not in await subscription_index().subscribed_sessions()
+
+
 def test_the_scan_lists_every_session_and_the_unarchived_subscribed_ones(
     tmp_path: Path,
 ) -> None:
@@ -1917,3 +3371,929 @@ async def test_the_index_is_rebuilt_once_per_storage_root(tmp_path: Path) -> Non
     await rebuild.rebuild_once(str(tmp_path))
 
     assert runs == ["subscriptions.scan"]
+
+
+@pytest.mark.asyncio
+async def test_waiting_for_a_turn_to_settle_does_not_hold_the_subscriptions(
+    tmp_path: Path,
+) -> None:
+    adapter = _ArchivingAdapter(tmp_path)
+    await adapter.check(KEY, KEY2)
+    await adapter.read(KEY, "merged")
+    adapter.settled = asyncio.Event()
+    deciding = asyncio.create_task(adapter.read(KEY2, "merged"))
+    await asyncio.sleep(0)
+
+    await asyncio.wait_for(
+        adapter.set_subscription(
+            SubscriptionsSetParams(session_id="s1", external_key=KEY, enabled=True)
+        ),
+        timeout=1,
+    )
+    adapter.settled.set()
+    await deciding
+
+    assert adapter.archived_after_merge == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_announcement_does_not_stop_the_next_decision(
+    tmp_path: Path,
+) -> None:
+    adapter = _ArchivingAdapter(tmp_path)
+    await adapter.check(KEY)
+
+    async def fail() -> None:
+        raise OSError("index locked")
+
+    publish = adapter._publish_to_index
+    adapter._publish_to_index = fail
+    with pytest.raises(OSError):
+        await adapter.read(KEY, "merged")
+    adapter._publish_to_index = publish
+    await adapter.read(KEY, "merged")
+
+    assert adapter.archived_after_merge == 1
+
+
+def _auto_fix_events(
+    telemetry_events: list[dict[str, Any]],
+) -> list[tuple[str, dict[str, Any]]]:
+    keys = (
+        "session_id",
+        "subscription_id",
+        "event_kind",
+        "verdict",
+        "event_kinds",
+        "nb_events",
+        "pause_reason",
+    )
+    return [
+        (
+            event["event_name"].removeprefix("vibe.auto_fix."),
+            {
+                key: event["properties"][key]
+                for key in keys
+                if key in event["properties"]
+            },
+        )
+        for event in telemetry_events
+        if event["event_name"].startswith("vibe.auto_fix.")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_delivered_event_is_reported_detected_then_triggered_once(
+    tmp_path: Path, on_branch: dict[str, bool], telemetry_events: list[dict[str, Any]]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    subscription_id = _subscription_id(adapter)
+
+    await adapter._evaluate_subscription(KEY, _snapshot(conflicting=True))
+    await adapter._evaluate_subscription(KEY, _snapshot(conflicting=True))
+
+    ids = {"session_id": "s1", "subscription_id": subscription_id}
+    assert _auto_fix_events(telemetry_events) == [
+        (
+            "detected",
+            ids | {"event_kind": "pull_request.check_failed", "verdict": "deliver"},
+        ),
+        (
+            "detected",
+            ids | {"event_kind": "pull_request.conflicting", "verdict": "deliver"},
+        ),
+        (
+            "triggered",
+            ids
+            | {
+                "event_kinds": [
+                    "pull_request.check_failed",
+                    "pull_request.conflicting",
+                ],
+                "nb_events": 2,
+            },
+        ),
+    ]
+    hashes = {
+        event["properties"]["event_key_hash"]
+        for event in telemetry_events
+        if event["event_name"] == "vibe.auto_fix.detected"
+    }
+    assert len(hashes) == 2
+    assert all(len(value) == 16 and "abc123" not in value for value in hashes)
+
+
+@pytest.mark.asyncio
+async def test_an_event_that_waits_for_a_busy_session_is_detected_once(
+    tmp_path: Path, on_branch: dict[str, bool], telemetry_events: list[dict[str, Any]]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    adapter.fake_session.busy = True
+    await adapter._evaluate_subscription(KEY, _snapshot())
+    adapter.fake_session.busy = False
+
+    await adapter._evaluate_subscription(KEY, _snapshot())
+
+    assert [name for name, _ in _auto_fix_events(telemetry_events)] == [
+        "detected",
+        "triggered",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_untrusted_comment_is_reported_as_skipped(
+    tmp_path: Path, on_branch: dict[str, bool], telemetry_events: list[dict[str, Any]]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+
+    await adapter._evaluate_subscription(
+        KEY, _snapshot(failing=(), comments=(_comment(7, "NONE"),))
+    )
+
+    assert _auto_fix_events(telemetry_events) == [
+        (
+            "detected",
+            {
+                "session_id": "s1",
+                "subscription_id": _subscription_id(adapter),
+                "event_kind": "pull_request.review_comment",
+                "verdict": "skip_untrusted",
+            },
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_leaving_the_pull_request_branch_is_reported_as_a_pause(
+    tmp_path: Path, on_branch: dict[str, bool], telemetry_events: list[dict[str, Any]]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    on_branch["matches"] = False
+
+    await adapter._evaluate_subscription(KEY, _snapshot())
+
+    assert _auto_fix_events(telemetry_events)[-2:] == [
+        (
+            "paused",
+            {
+                "session_id": "s1",
+                "subscription_id": _subscription_id(adapter),
+                "pause_reason": "checkout_mismatch",
+            },
+        ),
+        (
+            "triggered",
+            {
+                "session_id": "s1",
+                "subscription_id": _subscription_id(adapter),
+                "event_kinds": [CHECKOUT],
+                "nb_events": 0,
+            },
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_spent_budget_is_reported_as_one_pause(
+    tmp_path: Path, on_branch: dict[str, bool], telemetry_events: list[dict[str, Any]]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    for head_sha in ("a1", "a2", "a3", "a4"):
+        await adapter._evaluate_subscription(KEY, _snapshot(head_sha=head_sha))
+    await adapter._after_turn(completed=True)
+
+    events = _auto_fix_events(telemetry_events)
+    assert [name for name, _ in events].count("triggered") == 3
+    assert [props for name, props in events if name == "paused"] == [
+        {
+            "session_id": "s1",
+            "subscription_id": _subscription_id(adapter),
+            "pause_reason": "budget_exhausted",
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_superseded_session_reports_its_pause_once(
+    tmp_path: Path, on_branch: dict[str, bool], telemetry_events: list[dict[str, Any]]
+) -> None:
+    first = await _subscribed(tmp_path, "s1")
+    await _subscribed(tmp_path, "s2")
+
+    await first._evaluate_subscription(KEY, _snapshot(head_sha="a1"))
+    await first._evaluate_subscription(KEY, _snapshot(head_sha="a2"))
+
+    events = _auto_fix_events(telemetry_events)
+    assert [name for name, _ in events] == ["paused"]
+    paused = [props for name, props in events if name == "paused"]
+    assert paused == [
+        {
+            "session_id": "s1",
+            "subscription_id": _subscription_id(first),
+            "pause_reason": "superseded",
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_corrupt_store_reports_no_pause(
+    tmp_path: Path, telemetry_events: list[dict[str, Any]]
+) -> None:
+    adapter = _Adapter(tmp_path)
+    store = adapter._session_dir() / "subscriptions.json"
+    store.parent.mkdir(parents=True)
+    store.write_text("not-json", encoding="utf-8")
+
+    await adapter.restore_subscriptions()
+
+    shown = adapter._subscriptions.find(KEY)
+    assert shown is not None and shown.pause_reason == "store_corrupt"
+    assert _auto_fix_events(telemetry_events) == []
+
+
+@pytest.mark.asyncio
+async def test_a_checkout_ask_that_finds_the_session_busy_reports_no_turn(
+    tmp_path: Path, on_branch: dict[str, bool], telemetry_events: list[dict[str, Any]]
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    on_branch["matches"] = False
+    adapter.fake_session.busy = True
+
+    await adapter._evaluate_subscription(KEY, _snapshot())
+
+    assert [name for name, _ in _auto_fix_events(telemetry_events)] == [
+        "detected",
+        "paused",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_leaving_the_branch_while_the_turn_waits_is_reported_as_a_pause(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    telemetry_events: list[dict[str, Any]],
+) -> None:
+    adapter = await _subscribed(tmp_path)
+    answers = iter([True, False])
+    monkeypatch.setattr(
+        subscriptions_module,
+        "_checkout_matches",
+        lambda _cwd, _snapshot, _trust: next(answers, False),
+    )
+
+    await adapter._evaluate_subscription(KEY, _snapshot())
+
+    events = _auto_fix_events(telemetry_events)
+    assert [name for name, _ in events] == ["detected", "paused", "triggered"]
+    assert events[1][1]["pause_reason"] == "checkout_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_a_session_that_gets_its_pr_back_reports_each_takeover(
+    tmp_path: Path, on_branch: dict[str, bool], telemetry_events: list[dict[str, Any]]
+) -> None:
+    first = await _subscribed(tmp_path, "s1")
+    second = await _subscribed(tmp_path, "s2")
+
+    await first._evaluate_subscription(KEY, _snapshot(head_sha="a1"))
+    await first.set_subscription(
+        SubscriptionsSetParams(session_id="s1", external_key=KEY, enabled=True)
+    )
+    await first._evaluate_subscription(KEY, _snapshot(head_sha="a2"))
+    await second.set_subscription(
+        SubscriptionsSetParams(session_id="s2", external_key=KEY, enabled=True)
+    )
+    await first._evaluate_subscription(KEY, _snapshot(head_sha="a3"))
+
+    first_events = [
+        (name, props.get("pause_reason"))
+        for name, props in _auto_fix_events(telemetry_events)
+        if props["session_id"] == "s1"
+    ]
+    assert first_events == [
+        ("paused", "superseded"),
+        ("detected", None),
+        ("triggered", None),
+        ("paused", "superseded"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_second_takeover_is_reported_after_claiming_back_without_events(
+    tmp_path: Path, on_branch: dict[str, bool], telemetry_events: list[dict[str, Any]]
+) -> None:
+    first = await _subscribed(tmp_path, "s1")
+    second = await _subscribed(tmp_path, "s2")
+
+    await first._evaluate_subscription(KEY, _snapshot(head_sha="a1"))
+    await first.set_subscription(
+        SubscriptionsSetParams(session_id="s1", external_key=KEY, enabled=True)
+    )
+    await second.set_subscription(
+        SubscriptionsSetParams(session_id="s2", external_key=KEY, enabled=True)
+    )
+    await first._evaluate_subscription(KEY, _snapshot(head_sha="a2"))
+
+    first_events = [
+        (name, props.get("pause_reason"))
+        for name, props in _auto_fix_events(telemetry_events)
+        if props["session_id"] == "s1"
+    ]
+    assert first_events == [("paused", "superseded"), ("paused", "superseded")]
+
+
+@pytest.mark.asyncio
+async def test_an_untrusted_comment_after_getting_the_pr_back_is_reported(
+    tmp_path: Path, on_branch: dict[str, bool], telemetry_events: list[dict[str, Any]]
+) -> None:
+    first = await _subscribed(tmp_path, "s1")
+    await _subscribed(tmp_path, "s2")
+
+    await first._evaluate_subscription(KEY, _snapshot(head_sha="a1"))
+    await first.set_subscription(
+        SubscriptionsSetParams(session_id="s1", external_key=KEY, enabled=True)
+    )
+    await first._evaluate_subscription(
+        KEY, _snapshot(failing=(), comments=(_comment(7, "NONE"),))
+    )
+
+    first_events = [
+        (name, props.get("verdict"))
+        for name, props in _auto_fix_events(telemetry_events)
+        if props["session_id"] == "s1"
+    ]
+    assert first_events == [("paused", None), ("detected", "skip_untrusted")]
+
+
+LONG_AGO = "2026-11-01T09:00:00Z"
+
+
+def _opened(
+    adapter: _Adapter, how: Literal["created", "continued"] | None = "created"
+) -> SimpleNamespace:
+    adapter._artifact_service = cast(
+        Any,
+        SimpleNamespace(
+            watched=lambda: [(KEY, _details())], opened_by_session=lambda _key: how
+        ),
+    )
+    return SimpleNamespace(
+        external_key=KEY,
+        external_url="https://github.com/o/r/pull/1",
+        discovered_at="2026-12-08T12:01:00+00:00",
+    )
+
+
+@pytest.fixture
+def in_worktree(monkeypatch: pytest.MonkeyPatch) -> dict[str, bool | None]:
+    checkout: dict[str, bool | None] = {"linked": True, "authored": True}
+    monkeypatch.setattr(
+        subscriptions_module,
+        "_in_linked_worktree",
+        lambda _cwd, _trust: checkout["linked"],
+    )
+    monkeypatch.setattr(
+        subscriptions_module,
+        "gh_account_authorship",
+        lambda _url, _cwd: checkout["authored"],
+    )
+    return checkout
+
+
+async def _with_defaults(
+    tmp_path: Path,
+    *,
+    how: Literal["created", "continued"] | None = "created",
+    auto_fix: bool = True,
+    archive: bool = False,
+    session_id: str = "s1",
+) -> _Adapter:
+    adapter = _Adapter(tmp_path, session_id)
+    adapter.auto_fix_default = auto_fix
+    adapter.archive_default = archive
+    await adapter.mark_defaults_pending([cast(Any, _opened(adapter, how))])
+    return adapter
+
+
+def _read_of(
+    snapshot: PullRequestSnapshot, *, head_repository_read: bool = True
+) -> CachedPullRequest:
+    return CachedPullRequest(
+        external_key=KEY,
+        snapshot=snapshot,
+        read_at="T",
+        full_read_at="T",
+        head_repository_read=head_repository_read,
+    )
+
+
+async def _first_read(
+    adapter: _Adapter,
+    snapshot: PullRequestSnapshot | None = None,
+    *,
+    head_repository_read: bool = True,
+) -> None:
+    adapter.subscription_read(
+        _read_of(snapshot or _snapshot(), head_repository_read=head_repository_read)
+    )
+    while adapter._subscription_tasks:
+        await asyncio.gather(*adapter._subscription_tasks)
+
+
+@pytest.mark.asyncio
+async def test_a_pull_request_the_session_created_gets_auto_fix_by_default(
+    tmp_path: Path, in_worktree: dict[str, bool | None], on_branch: dict[str, bool]
+) -> None:
+    adapter = await _with_defaults(tmp_path)
+    [pending] = read_stored_subscriptions(adapter._session_dir() / "subscriptions.json")
+
+    await _first_read(adapter)
+    listed = await adapter.list_subscriptions(cast(Any, None))
+
+    assert (pending.enabled, pending.default_pending) == (False, True)
+    [shown] = listed.subscriptions
+    assert (shown.enabled, shown.enabled_by, shown.archive_on_merge) == (
+        True,
+        "default",
+        False,
+    )
+    assert await subscription_index().owners() == {KEY: "s1"}
+    assert [call[0] for call in adapter.calls] == ["start"]
+
+
+@pytest.mark.asyncio
+async def test_the_archive_default_applies_on_its_own(
+    tmp_path: Path, in_worktree: dict[str, bool | None]
+) -> None:
+    adapter = await _with_defaults(tmp_path, auto_fix=False, archive=True)
+
+    await _first_read(adapter)
+    [shown] = (await adapter.list_subscriptions(cast(Any, None))).subscriptions
+
+    assert (
+        shown.enabled,
+        shown.archive_on_merge,
+        shown.archive_on_merge_by_default,
+    ) == (False, True, True)
+    assert await subscription_index().owners() == {}
+
+
+@pytest.mark.parametrize(
+    ("how", "linked", "authored"),
+    [
+        pytest.param(None, True, True, id="checked-out-or-reopened"),
+        pytest.param("created", False, True, id="main-checkout"),
+        pytest.param("continued", True, False, id="someone-else-s-branch"),
+        pytest.param("continued", True, None, id="branch-whose-author-gh-cannot-tell"),
+        pytest.param("created", True, False, id="someone-else-s-recent-pr"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_no_default_for_a_pull_request_the_session_did_not_open_in_its_worktree(
+    tmp_path: Path,
+    in_worktree: dict[str, bool | None],
+    how: Literal["created", "continued"] | None,
+    linked: bool,
+    authored: bool | None,
+) -> None:
+    in_worktree.update(linked=linked, authored=authored)
+
+    adapter = await _with_defaults(tmp_path, how=how, archive=True)
+
+    assert adapter._subscriptions.snapshot() == []
+
+
+@pytest.mark.parametrize(
+    "created_at",
+    [
+        pytest.param(LONG_AGO, id="reopened-or-printed-by-a-failed-creation"),
+        pytest.param(None, id="creation-time-unknown"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_no_default_for_a_detected_pull_request_created_before_the_session_saw_it(
+    tmp_path: Path, in_worktree: dict[str, bool | None], created_at: str | None
+) -> None:
+    adapter = await _with_defaults(tmp_path, archive=True)
+
+    await _first_read(adapter, replace(_snapshot(), created_at=created_at))
+    [stored] = adapter._subscriptions.snapshot()
+
+    assert (stored.enabled, stored.archive_on_merge, stored.default_pending) == (
+        False,
+        None,
+        False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_created_pull_request_keeps_the_default_when_gh_cannot_tell_its_author(
+    tmp_path: Path, in_worktree: dict[str, bool | None]
+) -> None:
+    in_worktree["authored"] = None
+
+    adapter = await _with_defaults(tmp_path)
+
+    [pending] = adapter._subscriptions.snapshot()
+    assert pending.default_pending is True
+
+
+@pytest.mark.asyncio
+async def test_a_branch_the_user_opened_and_continues_gets_the_default(
+    tmp_path: Path, in_worktree: dict[str, bool | None]
+) -> None:
+    adapter = await _with_defaults(tmp_path, how="continued")
+
+    await _first_read(adapter, replace(_snapshot(), created_at=LONG_AGO))
+
+    assert adapter._subscriptions.find(KEY) is not None
+    assert await subscription_index().owners() == {KEY: "s1"}
+
+
+@pytest.mark.asyncio
+async def test_no_pending_default_while_both_defaults_are_off(
+    tmp_path: Path, in_worktree: dict[str, bool | None]
+) -> None:
+    adapter = await _with_defaults(tmp_path, auto_fix=False)
+
+    assert adapter._subscriptions.snapshot() == []
+
+
+@pytest.mark.parametrize("held", ["live", "archived"])
+@pytest.mark.asyncio
+async def test_the_default_never_takes_a_pull_request_another_session_holds(
+    tmp_path: Path, in_worktree: dict[str, bool | None], held: str
+) -> None:
+    index = subscription_index()
+    await index.claim("s2", KEY)
+    if held == "archived":
+        await index.archive("s2")
+    adapter = await _with_defaults(tmp_path, archive=True)
+
+    await _first_read(adapter)
+    [stored] = adapter._subscriptions.snapshot()
+    [shown] = (await adapter.list_subscriptions(cast(Any, None))).subscriptions
+
+    assert (stored.enabled, stored.default_pending, stored.archive_on_merge) == (
+        False,
+        False,
+        None,
+    )
+    assert (shown.enabled, shown.pause_reason) == (False, None)
+    assert await index.holder(KEY) == "s2"
+
+
+@pytest.mark.asyncio
+async def test_a_pull_request_claimed_while_the_default_applies_gets_no_archive_either(
+    tmp_path: Path, in_worktree: dict[str, bool | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = subscription_index()
+    adapter = await _with_defaults(tmp_path, archive=True)
+    read_holder = SubscriptionIndex.holder
+
+    async def claimed_right_after(
+        self: SubscriptionIndex, external_key: str
+    ) -> str | None:
+        holder = await read_holder(self, external_key)
+        await self.claim("s2", external_key)
+        return holder
+
+    monkeypatch.setattr(SubscriptionIndex, "holder", claimed_right_after)
+
+    await _first_read(adapter)
+    [stored] = adapter._subscriptions.snapshot()
+
+    assert (stored.enabled, stored.archive_on_merge, stored.default_pending) == (
+        False,
+        None,
+        False,
+    )
+    assert await index.owners() == {KEY: "s2"}
+
+
+@pytest.mark.asyncio
+async def test_auto_fix_on_by_default_is_announced_when_the_archive_default_fails(
+    tmp_path: Path, in_worktree: dict[str, bool | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = await _with_defaults(tmp_path, archive=True)
+
+    async def full_disk(*_args: object, **_kwargs: object) -> None:
+        raise SubscriptionStoreError("disk full")
+
+    monkeypatch.setattr(subscriptions_module, "apply_archive_on_merge", full_disk)
+
+    await _first_read(adapter)
+    [stored] = adapter._subscriptions.snapshot()
+    [(_method, update)] = cast(Any, adapter._services).notified[-1:]
+
+    assert (stored.enabled, stored.default_pending) == (True, False)
+    assert [item.enabled for item in update.subscriptions] == [True]
+    assert await subscription_index().default_settled(KEY)
+
+
+@pytest.mark.parametrize("held", ["live", "archived"])
+@pytest.mark.asyncio
+async def test_a_default_from_before_the_first_save_yields_to_a_session_that_claimed_since(
+    tmp_path: Path,
+    in_worktree: dict[str, bool | None],
+    monkeypatch: pytest.MonkeyPatch,
+    held: str,
+) -> None:
+    adapter = await _with_defaults(tmp_path, archive=True)
+    saved = False
+    monkeypatch.setattr(adapter, "_persists_to_disk", lambda: saved)
+    await _first_read(adapter)
+    index = subscription_index()
+    await index.claim("s2", KEY)
+    if held == "archived":
+        await index.archive("s2")
+
+    saved = True
+    await adapter.persist_subscriptions_after_promotion(was_ephemeral=True)
+    [stored] = adapter._subscriptions.snapshot()
+
+    assert (stored.enabled, stored.archive_on_merge) == (False, None)
+    assert await index.holder(KEY) == "s2"
+
+
+@pytest.mark.parametrize(
+    "snapshot",
+    [
+        pytest.param(replace(_snapshot(), state="merged"), id="merged"),
+        pytest.param(replace(_snapshot(), source_repository="fork/r"), id="fork"),
+        pytest.param(replace(_snapshot(), source_repository=None), id="deleted-fork"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_no_default_for_a_settled_or_fork_pull_request(
+    tmp_path: Path, in_worktree: dict[str, bool | None], snapshot: PullRequestSnapshot
+) -> None:
+    adapter = await _with_defaults(tmp_path, archive=True)
+
+    await _first_read(adapter, snapshot)
+    [stored] = adapter._subscriptions.snapshot()
+
+    assert (stored.enabled, stored.archive_on_merge, stored.default_pending) == (
+        False,
+        None,
+        False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_default_applies_once_and_the_switch_decides_after(
+    tmp_path: Path, in_worktree: dict[str, bool | None]
+) -> None:
+    adapter = await _with_defaults(tmp_path, archive=True)
+    await _first_read(adapter)
+
+    await adapter.set_subscription(
+        SubscriptionsSetParams(session_id="s1", external_key=KEY, enabled=False)
+    )
+    await adapter.set_subscription(
+        SubscriptionsSetParams(session_id="s1", external_key=KEY, archive_on_merge=True)
+    )
+    await _first_read(adapter)
+    [shown] = (await adapter.list_subscriptions(cast(Any, None))).subscriptions
+
+    assert (shown.enabled, shown.enabled_by) == (False, "user")
+    assert (shown.archive_on_merge, shown.archive_on_merge_by_default) == (True, False)
+
+
+@pytest.mark.asyncio
+async def test_a_switch_flipped_before_the_first_read_wins_over_the_default(
+    tmp_path: Path, in_worktree: dict[str, bool | None]
+) -> None:
+    adapter = await _with_defaults(tmp_path)
+    await adapter.set_subscription(
+        SubscriptionsSetParams(session_id="s1", external_key=KEY, archive_on_merge=True)
+    )
+
+    await _first_read(adapter)
+    [stored] = adapter._subscriptions.snapshot()
+
+    assert (stored.enabled, stored.default_pending) == (False, False)
+
+
+@pytest.mark.asyncio
+async def test_a_pending_default_survives_a_restart(
+    tmp_path: Path, in_worktree: dict[str, bool | None]
+) -> None:
+    await _with_defaults(tmp_path)
+    restarted = _Adapter(tmp_path, "s1")
+    restarted.auto_fix_default = True
+    await restarted.restore_subscriptions()
+
+    await _first_read(restarted)
+    [shown] = (await restarted.list_subscriptions(cast(Any, None))).subscriptions
+
+    assert (shown.enabled, shown.enabled_by) == (True, "default")
+
+
+@pytest.mark.asyncio
+async def test_a_read_where_auto_fix_is_not_offered_keeps_the_default_pending(
+    tmp_path: Path, in_worktree: dict[str, bool | None]
+) -> None:
+    adapter = await _with_defaults(tmp_path)
+    adapter.desktop = False
+
+    await _first_read(adapter)
+    [stored] = adapter._subscriptions.snapshot()
+    adapter.desktop = True
+    await _first_read(adapter)
+    [shown] = (await adapter.list_subscriptions(cast(Any, None))).subscriptions
+
+    assert (stored.enabled, stored.default_pending) == (False, True)
+    assert (shown.enabled, shown.enabled_by) == (True, "default")
+
+
+class _GitHubAutoMerge:
+    def __init__(self, *, reads_back: bool | None = None, refuses: str = "") -> None:
+        self.reads_back = reads_back
+        self.refuses = refuses
+        self.calls: list[tuple[str, bool]] = []
+
+    async def __call__(self, artifact: Any, *, enabled: bool) -> Any:
+        self.calls.append((artifact.external_key, enabled))
+        if self.refuses:
+            raise AutoMergeError(self.refuses, refused=True)
+        read = enabled if self.reads_back is None else self.reads_back
+        return SimpleNamespace(details=SimpleNamespace(is_auto_merge_enabled=read))
+
+
+def _github_auto_merge(
+    monkeypatch: pytest.MonkeyPatch, github: _GitHubAutoMerge
+) -> _GitHubAutoMerge:
+    monkeypatch.setattr(subscriptions_module, "set_auto_merge", github)
+    return github
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_the_agent_attaches_a_pull_request_and_sets_its_auto_merge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    github = _github_auto_merge(monkeypatch, _GitHubAutoMerge())
+    adapter = _attaching(tmp_path, held=False)
+
+    result = await adapter.set_pr_auto_merge(
+        SetPrAutoMergeArgs(pull_request="#1", enabled=enabled)
+    )
+
+    assert github.calls == [(KEY, enabled)]
+    assert (result.pull_request, result.enabled, result.attached) == (
+        KEY,
+        enabled,
+        True,
+    )
+    assert adapter.announced == [KEY]
+    assert adapter.watches == 1
+    assert result.message.startswith(f"Auto-merge is {'on' if enabled else 'off'}")
+    assert await subscription_index().owners() == {}
+
+
+@pytest.mark.asyncio
+async def test_the_agent_hears_github_s_reason_for_refusing_auto_merge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _github_auto_merge(
+        monkeypatch,
+        _GitHubAutoMerge(refuses="Auto merge is not allowed for this repository"),
+    )
+    adapter = _attaching(tmp_path, held=True)
+
+    with pytest.raises(PullRequestToolError) as refused:
+        await adapter.set_pr_auto_merge(SetPrAutoMergeArgs(pull_request="1"))
+
+    assert str(refused.value) == (
+        f"GitHub did not turn auto-merge on for https://{KEY}: Auto merge is not "
+        "allowed for this repository"
+    )
+
+
+@pytest.mark.asyncio
+async def test_auto_merge_reports_the_state_github_reads_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _github_auto_merge(monkeypatch, _GitHubAutoMerge(reads_back=False))
+    adapter = _attaching(tmp_path, held=True)
+
+    result = await adapter.set_pr_auto_merge(SetPrAutoMergeArgs(pull_request="1"))
+
+    assert result.enabled is False
+    assert (
+        result.message
+        == f"GitHub reports auto-merge off for https://{KEY}: tell the user."
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("desktop", "pull_request", "error"),
+    [
+        pytest.param(False, "1", "not available here", id="not-desktop"),
+        pytest.param(
+            True,
+            "https://github.example.com/o/r/pull/1",
+            "Only github.com pull requests are supported",
+            id="ghe",
+        ),
+    ],
+)
+async def test_the_agent_cannot_set_auto_merge_where_it_cannot_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    desktop: bool,
+    pull_request: str,
+    error: str,
+) -> None:
+    github = _github_auto_merge(monkeypatch, _GitHubAutoMerge())
+    adapter = _attaching(tmp_path, held=False)
+    adapter.desktop = desktop
+
+    with pytest.raises(PullRequestToolError, match=error):
+        await adapter.set_pr_auto_merge(SetPrAutoMergeArgs(pull_request=pull_request))
+
+    assert cast(_Attachable, adapter._artifact_service).asked == []
+    assert adapter.announced == []
+    assert github.calls == []
+
+
+@pytest.mark.parametrize(
+    "undecided", ["unreadable-checkout", "head-not-read", "failed-save"]
+)
+@pytest.mark.asyncio
+async def test_a_read_that_cannot_decide_keeps_the_default_pending(
+    tmp_path: Path,
+    in_worktree: dict[str, bool | None],
+    monkeypatch: pytest.MonkeyPatch,
+    undecided: str,
+) -> None:
+    adapter = await _with_defaults(tmp_path)
+    snapshot = _snapshot()
+    if undecided == "unreadable-checkout":
+        adapter.checkout_unreadable = True
+    if undecided == "failed-save":
+        real = subscriptions_module.apply_default_enabled
+
+        async def fails_once(*args: Any, **kwargs: Any) -> bool:
+            monkeypatch.setattr(subscriptions_module, "apply_default_enabled", real)
+            raise SubscriptionStoreError("disk full")
+
+        monkeypatch.setattr(subscriptions_module, "apply_default_enabled", fails_once)
+
+    await _first_read(
+        adapter,
+        replace(snapshot, source_repository=None)
+        if undecided == "head-not-read"
+        else snapshot,
+        head_repository_read=undecided != "head-not-read",
+    )
+    [stored] = adapter._subscriptions.snapshot()
+    adapter.checkout_unreadable = False
+    await _first_read(adapter, snapshot)
+    [shown] = (await adapter.list_subscriptions(cast(Any, None))).subscriptions
+
+    assert (stored.enabled, stored.default_pending) == (False, True)
+    assert (shown.enabled, shown.enabled_by) == (True, "default")
+
+
+@pytest.mark.asyncio
+async def test_a_pull_request_turned_off_stays_off_in_a_session_that_continues_it(
+    tmp_path: Path, in_worktree: dict[str, bool | None]
+) -> None:
+    first = await _with_defaults(tmp_path)
+    await _first_read(first)
+    await first.set_subscription(
+        SubscriptionsSetParams(session_id="s1", external_key=KEY, enabled=False)
+    )
+
+    later = await _with_defaults(tmp_path, how="continued", session_id="s2")
+    await _first_read(later)
+    [stored] = later._subscriptions.snapshot()
+
+    assert (stored.enabled, stored.default_pending) == (False, False)
+    assert await subscription_index().holder(KEY) is None
+
+
+@pytest.mark.asyncio
+async def test_a_switch_flipped_before_the_first_read_holds_in_a_later_session(
+    tmp_path: Path, in_worktree: dict[str, bool | None]
+) -> None:
+    first = await _with_defaults(tmp_path, archive=True)
+    await first.set_subscription(
+        SubscriptionsSetParams(session_id="s1", external_key=KEY, archive_on_merge=True)
+    )
+
+    later = await _with_defaults(
+        tmp_path, how="continued", archive=True, session_id="s2"
+    )
+    await _first_read(later)
+    [stored] = later._subscriptions.snapshot()
+
+    assert await subscription_index().default_settled(KEY)
+    assert (stored.enabled, stored.archive_on_merge, stored.default_pending) == (
+        False,
+        None,
+        False,
+    )

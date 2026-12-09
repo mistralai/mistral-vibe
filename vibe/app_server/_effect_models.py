@@ -289,6 +289,15 @@ def _mcp_app_kind(value: object) -> str | None:
     return kind if isinstance(kind, str) else None
 
 
+AnyMcpAppReference = Annotated[
+    Annotated[McpAppReference, Tag("connector")]
+    | Annotated[PluginMcpAppReference, Tag("plugin")]
+    | Annotated[McpServerAppReference, Tag("mcp_server")],
+    Discriminator(_mcp_app_kind),
+]
+"""The MCP App that renders a tool call, of any provider, read by its ``kind``."""
+
+
 class GenericEffectDetail(_EffectDetailBase):
     kind: Literal[ToolEffectKind.TOOL] = ToolEffectKind.TOOL
     input: JsonValue = None
@@ -297,15 +306,7 @@ class GenericEffectDetail(_EffectDetailBase):
     plugin_name: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
-    mcp_app: (
-        Annotated[
-            Annotated[McpAppReference, Tag("connector")]
-            | Annotated[PluginMcpAppReference, Tag("plugin")]
-            | Annotated[McpServerAppReference, Tag("mcp_server")],
-            Discriminator(_mcp_app_kind),
-        ]
-        | None
-    ) = None
+    mcp_app: AnyMcpAppReference | None = None
 
 
 class ShellEffectDetail(_EffectDetailBase):

@@ -183,9 +183,7 @@ impl UserHints {
             self.last_completed_turn_id = Some(id.to_owned());
         }
         self.active_turn_id = None;
-        if self.active.is_some_and(|tip| tip.kind == Kind::Working) {
-            self.active = None;
-        }
+        self.clear_working();
         if !self.enabled
             || self.mode == Mode::Off
             || !eligible
@@ -237,10 +235,13 @@ impl UserHints {
         self.active = None;
     }
 
-    /// Clear any pending working timer and active working tip when leaving `Generating`.
+    /// Clear the pending working timer and an unpainted working tip; a painted one stays until typing or the next turn.
     pub fn clear_working(&mut self) {
         self.working_due_at = None;
-        if self.active.is_some_and(|tip| tip.kind == Kind::Working) {
+        if self
+            .active
+            .is_some_and(|tip| tip.kind == Kind::Working && !tip.rendered)
+        {
             self.active = None;
         }
     }
@@ -286,5 +287,8 @@ pub fn context(app: &App) -> TipContext {
         voice_enabled: app.voice.mode_enabled,
         collapse_turn_details: app.view.collapse_turn_details,
         vim_keybindings: app.vim.enabled,
+        recent_commands: catalog::recently_ran(
+            app.chat_input.history.entries().iter().map(String::as_str),
+        ),
     }
 }

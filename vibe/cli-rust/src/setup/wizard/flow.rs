@@ -132,7 +132,7 @@ pub async fn run_wizard(
                             .then_some((mouse.column, mouse.row));
                         app.view.mouse_position = next;
                         crate::pointer::sync(app);
-                        if ended || mouse::hover_changed(app, wizard, prev, next) {
+                        if ended || mouse::hover_changed(app, prev, next) {
                             state.redraw_pending = true;
                         }
                     } else {
@@ -255,29 +255,27 @@ async fn wizard_key(
     }
 }
 
-/// Paint the wizard's frame, synchronized like the loop's draws: the wizard
-/// owns the whole screen, so the shared mouse regions rebuild around it.
+/// Paint the wizard's frame; the backend synchronizes it like the loop's draws.
+/// The wizard owns the whole screen, so the shared mouse regions rebuild around it.
 fn draw(
     terminal: &mut crate::terminal::Tui,
     app: &mut App,
     wizard: &mut OnboardingState,
 ) -> Result<()> {
-    use crossterm::SynchronizedUpdate;
-    std::io::stdout().sync_update(|_| {
-        terminal.draw(|f| {
-            app.chat_input.normalize_positions();
-            app.view.mouse_regions.clear();
-            crate::mouse::register_region(app, f.area(), crate::mouse::MouseTarget::Onboarding);
-            app.view.link_hitmap.clear();
-            super::paint::draw(app, wizard, f, f.area());
-            crate::terminal_hyperlinks::mark(
-                app,
-                f.buffer_mut(),
-                crate::mouse::MouseTarget::OnboardingLinks,
-            );
-            app.view.wide_cells.refresh(f.buffer_mut());
-        })
-    })??;
+    terminal.draw(|f| {
+        app.chat_input.normalize_positions();
+        app.view.mouse_regions.clear();
+        crate::mouse::register_region(app, f.area(), crate::mouse::MouseTarget::Onboarding);
+        app.view.link_hitmap.clear();
+        app.view.wizard_clicks.clear();
+        super::paint::draw(app, wizard, f, f.area());
+        crate::terminal_hyperlinks::mark(
+            app,
+            f.buffer_mut(),
+            crate::mouse::MouseTarget::OnboardingLinks,
+        );
+        app.view.wide_cells.refresh(f.buffer_mut());
+    })?;
     crate::pointer::sync(app);
     crate::terminal_notifier::flush(app);
     Ok(())

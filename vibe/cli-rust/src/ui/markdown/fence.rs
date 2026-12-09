@@ -33,8 +33,8 @@ pub fn lines(code: &str, lang: &str) -> Vec<Vec<Span<'static>>> {
         .collect()
 }
 
-/// Fence tabs expand to 8-column stops; a raw tab would move the cursor.
-fn expand_tabs(code: &str) -> String {
+/// Fence and raw HTML tabs expand to 8-column stops; a raw tab would move the cursor.
+pub(super) fn expand_tabs(code: &str) -> String {
     if !code.contains('\t') {
         return code.to_string();
     }

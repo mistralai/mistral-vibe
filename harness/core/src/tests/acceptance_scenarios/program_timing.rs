@@ -74,7 +74,7 @@ fn program_approval_longer_than_the_time_budget_does_not_stop_the_program() {
             START_MS + 125_000,
             running(turn_id)
                 .dispatch(runtime_tool("self.sleep", json!({"seconds": 1})))
-                .observe_tool_result(&write, &write_result),
+                .observe_tool_result(&write, &write_result, 5000),
         )
         .only_action();
     let sleep_result = structured_tool_success(&sleep, json!({"seconds": 1}));
@@ -86,7 +86,7 @@ fn program_approval_longer_than_the_time_budget_does_not_stop_the_program() {
             START_MS + 126_000,
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(&sleep, &sleep_result)
+                .observe_tool_result(&sleep, &sleep_result, 1000)
                 .observe_tool_execution_finished(
                     call_id,
                     run_typescript_success(json!("draft created")),
@@ -159,7 +159,7 @@ fn pre_hook_wait_does_not_count_toward_the_time_budget() {
         START_MS + 66_000,
         running(turn_id)
             .dispatch(llm_call(1))
-            .observe_tool_result(&sleep, &sleep_result)
+            .observe_tool_result(&sleep, &sleep_result, 1000)
             .observe_tool_execution_finished(call_id, run_typescript_success(json!("slept"))),
     );
 }
@@ -221,7 +221,7 @@ fn a_sleep_a_pre_hook_shortened_is_not_a_budget_stop() {
         START_MS + 5_000,
         running(turn_id)
             .dispatch(llm_call(1))
-            .observe_tool_result(&sleep, &sleep_result)
+            .observe_tool_result(&sleep, &sleep_result, 5000)
             .observe_tool_execution_finished(call_id, run_typescript_success(json!("slept"))),
     );
 }
@@ -277,7 +277,7 @@ fn a_sleep_a_pre_hook_lengthened_is_still_cut_to_the_time_budget_across_a_restor
             START_MS + 50_000,
             running(turn_id)
                 .dispatch(hook_call("pre_tool_call", &["pre-tool"], Value::Null))
-                .observe_tool_result(&read, &read_result),
+                .observe_tool_result(&read, &read_result, 50000),
         )
         .only_action();
     let sleep = runtime
@@ -320,7 +320,10 @@ fn a_sleep_a_pre_hook_lengthened_is_still_cut_to_the_time_budget_across_a_restor
         START_MS + 60_000,
         running(turn_id)
             .dispatch(llm_call(1))
-            .observe(tool_result_committed(turn_id, &sleep, budget_failure))
+            .observe(with_duration(
+                tool_result_committed(turn_id, &sleep, budget_failure),
+                10000,
+            ))
             .observe_tool_execution_finished(call_id, success),
     );
 }
@@ -366,7 +369,7 @@ fn a_sleep_the_time_budget_cut_short_is_listed_as_never_started() {
             START_MS + 40_000,
             running(turn_id)
                 .dispatch(runtime_tool("self.sleep", json!({"seconds": 20.0})))
-                .observe_tool_result(&read, &read_result),
+                .observe_tool_result(&read, &read_result, 40000),
         )
         .only_action();
 
@@ -399,7 +402,10 @@ fn a_sleep_the_time_budget_cut_short_is_listed_as_never_started() {
         START_MS + 60_000,
         running(turn_id)
             .dispatch(llm_call(1))
-            .observe(tool_result_committed(turn_id, &sleep, budget_failure))
+            .observe(with_duration(
+                tool_result_committed(turn_id, &sleep, budget_failure),
+                20000,
+            ))
             .observe(never_started_commit(
                 turn_id,
                 "typescript:3:program:2:tool:2",
@@ -455,7 +461,7 @@ fn sleep_beyond_the_time_budget_ends_early_and_the_program_continues() {
                     "file_system.read_file",
                     json!({"path": "slow.txt"}),
                 ))
-                .observe_tool_result(&first_sleep, &first_sleep_result),
+                .observe_tool_result(&first_sleep, &first_sleep_result, 30000),
         )
         .only_action();
     runtime.restart_from_checkpoint();
@@ -466,7 +472,7 @@ fn sleep_beyond_the_time_budget_ends_early_and_the_program_continues() {
             START_MS + 55_000,
             running(turn_id)
                 .dispatch(runtime_tool("self.sleep", json!({"seconds": 5.0})))
-                .observe_tool_result(&read, &read_result),
+                .observe_tool_result(&read, &read_result, 25000),
         )
         .only_action();
 
@@ -496,10 +502,9 @@ fn sleep_beyond_the_time_budget_ends_early_and_the_program_continues() {
             START_MS + 60_000,
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe(tool_result_committed(
-                    turn_id,
-                    &shortened_sleep,
-                    budget_failure,
+                .observe(with_duration(
+                    tool_result_committed(turn_id, &shortened_sleep, budget_failure),
+                    5000,
                 ))
                 .observe_tool_execution_finished(call_id, success.clone()),
         )
@@ -626,7 +631,7 @@ fn slow_tool_execution_counts_and_the_program_stops_before_its_next_call() {
             START_MS + 70_000,
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(&read, &read_result)
+                .observe_tool_result(&read, &read_result, 70000)
                 .observe(never_started_commit(
                     turn_id,
                     "typescript:3:program:1:tool:1",
@@ -705,7 +710,7 @@ fn a_call_still_pending_when_the_program_stops_is_committed_as_never_started() {
         START_MS + 70_000,
         running(turn_id)
             .dispatch(llm_call(1))
-            .observe_tool_result(&read, &read_result)
+            .observe_tool_result(&read, &read_result, 70000)
             .observe(never_started_commit(
                 turn_id,
                 "typescript:3:program:1:tool:1",
@@ -764,7 +769,7 @@ fn steering_reaches_the_model_at_the_first_tool_call_after_the_time_budget() {
                     "file_system.read_file",
                     json!({"path": "b.txt"}),
                 ))
-                .observe_tool_result(&first, &first_result),
+                .observe_tool_result(&first, &first_result, 40000),
         )
         .only_action();
     let second_result = file_read_success(&second, "b");
@@ -788,7 +793,7 @@ fn steering_reaches_the_model_at_the_first_tool_call_after_the_time_budget() {
             START_MS + 65_000,
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(&second, &second_result)
+                .observe_tool_result(&second, &second_result, 25000)
                 .observe(never_started_commit(
                     turn_id,
                     "typescript:3:program:2:tool:2",
@@ -887,7 +892,7 @@ fn process_output_waits_only_for_the_remaining_time_budget() {
                     "process.output",
                     json!({"processId": "p", "waitMs": 1_500}),
                 ))
-                .observe_tool_result(&first, &first_result),
+                .observe_tool_result(&first, &first_result, 500),
         )
         .only_action();
     let second_result = structured_tool_success(&second, output);
@@ -898,7 +903,7 @@ fn process_output_waits_only_for_the_remaining_time_budget() {
         START_MS + 2_000,
         running(turn_id)
             .dispatch(llm_call(1))
-            .observe_tool_result(&second, &second_result)
+            .observe_tool_result(&second, &second_result, 1500)
             .observe_tool_execution_finished(call_id, run_typescript_success(json!("read"))),
     );
 }
@@ -964,7 +969,7 @@ fn stopped_program_summary_stays_small_after_many_large_tool_calls() {
                         "file_system.read_file",
                         json!({"path": format!("page-{index}.txt")}),
                     ))
-                    .observe_tool_result(&read, &result),
+                    .observe_tool_result(&read, &result, 1000),
             )
             .actions()
             .pop()
@@ -1007,7 +1012,7 @@ fn stopped_program_summary_stays_small_after_many_large_tool_calls() {
             START_MS + 40_000,
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(&read, &last_result)
+                .observe_tool_result(&read, &last_result, 1000)
                 .observe(tool_result_committed(
                     turn_id,
                     &denied_write,
@@ -1101,7 +1106,7 @@ fn interrupted_program_result_says_which_tool_calls_ran() {
                     json!({"path": "slow.txt"}),
                 ))
                 .dispatch(json!({"type": "approval", "call_id": write_operation_id}))
-                .observe_tool_result(&first_read, &first_read_result),
+                .observe_tool_result(&first_read, &first_read_result, 1000),
         )
         .actions();
     let reason = "user pressed stop";

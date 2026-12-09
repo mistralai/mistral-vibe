@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 from vibe.utils.platform import WindowsShellKind, is_windows, resolve_windows_shell
+from vibe.utils.session_environment import fallback_cwd, session_environ
 
 # Lets a command or script tell it was started by Vibe.
 VIBE_SESSION_ENV = {"VIBE_SESSION": "1"}
@@ -19,8 +20,10 @@ def uses_posix_shell() -> bool:
 async def spawn_shell_command(
     command: str, *, cwd: Path | None = None
 ) -> asyncio.subprocess.Process:
-    env = _shell_environment()
-    cwd = cwd or Path.cwd()
+    # Off the event loop: the environment may read $VIBE_HOME/.env, and a hung
+    # mount there must stall only this command, not every connection.
+    env = await asyncio.to_thread(_shell_environment)
+    cwd = cwd or fallback_cwd()
     if is_windows():
         shell = resolve_windows_shell()
         if shell.kind is WindowsShellKind.BASH and shell.executable is not None:
@@ -58,7 +61,7 @@ async def spawn_shell_command(
             stdin=stdin,
             env=env,
             cwd=cwd,
-            executable=os.environ.get("SHELL"),
+            executable=session_environ().get("SHELL"),
             start_new_session=True,
         )
     finally:
@@ -66,9 +69,11 @@ async def spawn_shell_command(
 
 
 def _shell_environment() -> dict[str, str]:
+    # The session's environment on a shared server, else the process's. No
+    # CI=true: tools read it as "running in CI" and change behavior, such as
+    # keeping credentials out of the OS keychain. A CI the user set stays.
     env = {
-        **os.environ,
-        "CI": "true",
+        **session_environ(),
         "NONINTERACTIVE": "1",
         "NO_TTY": "1",
         **VIBE_SESSION_ENV,

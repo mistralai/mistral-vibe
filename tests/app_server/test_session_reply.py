@@ -2837,6 +2837,113 @@ async def test_a_handed_task_points_to_request_answer_only_when_it_reaches_the_s
     await host.shutdown()
 
 
+@pytest.mark.asyncio
+async def test_a_titled_start_tells_the_model_its_title_and_hides_it_from_history(
+    tmp_path: Path, respx_mock: respx.MockRouter
+) -> None:
+    """*Prepare*: A session started with a title and a first turn.
+    *Do*: Run the turn against the real harness, then read history and listing.
+    *Assert*: The model request includes ``<session_title>``, while public
+        history and the session preview show only the prompt.
+    """
+    requests = _waits_then_answers(respx_mock)
+    host = _host(tmp_path, _Peers(), waits=True)
+    child = (
+        await host.start(
+            SessionStartParams(
+                title="Fix flaky CI",
+                first_turn=SessionStartTurn(
+                    message=[TextContentBlock(text="Check logs")]
+                ),
+            )
+        )
+    ).backend
+
+    turn = await child.start_turn(
+        TurnStartParams(
+            session_id=child.session_id, message=[TextContentBlock(text="Check logs")]
+        )
+    )
+    if turn.after_response is not None:
+        turn.after_response()
+    await _until(lambda: bool(requests))
+
+    read = await child.read(SessionReadParams(session_id=child.session_id))
+    listed = await _listed(host, child.session_id)
+
+    assert '<session_title title=\\"Fix flaky CI\\">' in requests[0]
+    user_entries = [
+        entry
+        for entry in (read.state.history or [])
+        if isinstance(entry, PublicMessageEntry) and entry.role == "user"
+    ]
+    assert len(user_entries) == 1
+    assert user_entries[0].content == [TextContentBlock(text="Check logs")]
+    assert listed.preview == "Check logs"
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_titled_start_with_queued_first_turn_tells_the_model_once(
+    tmp_path: Path, respx_mock: respx.MockRouter
+) -> None:
+    """*Prepare*: A session started with a title and no ``first_turn``.
+    *Do*: Send its first turn through ``enqueue_turn``, let it finish, then
+        send a second turn through ``start_turn``.
+    *Assert*: Turn 1 carries ``<session_title>`` to the model while public
+        history and preview hide it, and turn 2 does not repeat it.
+    """
+    requests: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request.content.decode())
+        return httpx.Response(200, json=mistral_completion("done"))
+
+    respx_mock.post(f"{MISTRAL_BASE_URL}{CHAT_COMPLETIONS_PATH}").mock(
+        side_effect=respond
+    )
+    host = _host(tmp_path, _Peers(), waits=False)
+    child = (await host.start(SessionStartParams(title="Queued title"))).backend
+
+    queued = await child.enqueue_turn(
+        TurnEnqueueParams(
+            session_id=child.session_id,
+            entries=[
+                TurnUserInputEntry(
+                    entry_id="e-1",
+                    content=[SessionTextContentBlock(text="First queued")],
+                )
+            ],
+        )
+    )
+    if queued.after_response is not None:
+        queued.after_response()
+    await _until(lambda: len(requests) >= 1 and child._session.active_turn_id is None)
+
+    second = await child.start_turn(
+        TurnStartParams(
+            session_id=child.session_id, message=[TextContentBlock(text="Second turn")]
+        )
+    )
+    if second.after_response is not None:
+        second.after_response()
+    await _until(lambda: len(requests) >= 2)
+
+    read = await child.read(SessionReadParams(session_id=child.session_id))
+    listed = await _listed(host, child.session_id)
+
+    assert '<session_title title=\\"Queued title\\">' in requests[0]
+    assert requests[1].count('<session_title title=\\"Queued title\\">') == 1
+    user_entries = [
+        entry
+        for entry in (read.state.history or [])
+        if isinstance(entry, PublicMessageEntry) and entry.role == "user"
+    ]
+    assert user_entries[0].content == [TextContentBlock(text="First queued")]
+    assert listed.preview == "First queued"
+    await host.shutdown()
+
+
 async def _listed(host: Any, session_id: str) -> Any:
     listed = await host.list(SessionListParams())
     return next(session for session in listed.items if session.id == session_id)
@@ -2978,6 +3085,47 @@ async def test_a_reply_that_cannot_land_leaves_one_notice_and_is_not_sent_again(
         {"type": "vibe.session_reply_dropped", "sessionId": _PARENT, "reason": reason}
     ]
     assert await _dropped_reply_markers(resumed) == markers_after_drop
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_reply_its_client_holds_is_not_retried_and_stays_owed_for_the_next_open(
+    tmp_path: Path, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A host that cannot take the reply from this client now, and
+        will not until a later open (the starter belongs to another account).
+    *Do*: A started session's task ends; then the app restarts and the session
+        is resumed.
+    *Assert*: The reply is sent once per open, not in a loop, stays owed and
+        leaves no notice: it is not dropped.
+    """
+    # Prepare
+    monkeypatch.setattr(_session_reply, "SEND_RETRY_SECONDS", 0.01)
+    _answers(respx_mock, "Found one about a cat.")
+    peers = _Peers(refusal=SessionPeerError("Not served here", hold=True))
+    host = _host(tmp_path, peers)
+
+    # Do
+    child = await _start_child(host)
+    async with asyncio.timeout(_WAIT_SECONDS):
+        await _settled(child)
+    await asyncio.sleep(0.1)
+    sends_after_first_open = len(peers.sends)
+    owed_after_first_open = child._owed_replies()
+    markers_after_first_open = await _dropped_reply_markers(child)
+    session_id = child.session_id
+    await host.shutdown()
+    host = _host(tmp_path, peers)
+    resumed = (await host.resume(SessionResumeParams(session_id=session_id))).backend
+    async with asyncio.timeout(_WAIT_SECONDS):
+        await _replies_sent(resumed)
+
+    # Assert
+    assert sends_after_first_open == 1
+    assert len(owed_after_first_open) == 1
+    assert markers_after_first_open == []
+    assert len(peers.sends) == 2
+    assert len(resumed._owed_replies()) == 1
     await host.shutdown()
 
 

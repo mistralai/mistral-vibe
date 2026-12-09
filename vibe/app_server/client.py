@@ -10,6 +10,7 @@ from vibe.app_server.protocol import (
     AppServerResponseError,
     ClientCapabilities,
     ClientInfo,
+    ConnectionEnvironment,
     InitializeParams,
     InitializeResponse,
     JsonRpcErrorResponse,
@@ -88,13 +89,18 @@ class AppServerClient:
         self._reader_task = asyncio.create_task(self._read_messages())
 
     async def initialize(
-        self, client_info: ClientInfo, capabilities: ClientCapabilities | None = None
+        self,
+        client_info: ClientInfo,
+        capabilities: ClientCapabilities | None = None,
+        *,
+        environment: ConnectionEnvironment | None = None,
     ) -> InitializeResponse:
         result = await self.request(
             "initialize",
             InitializeParams(
                 client_info=client_info,
                 capabilities=capabilities or ClientCapabilities(),
+                environment=environment,
             ),
         )
         return validate_wire(InitializeResponse, result)

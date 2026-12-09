@@ -189,44 +189,7 @@ fn handle_input_event(
             drop_box_selection(app);
             crate::ui::notice::answered(app);
             app.user_hints.dismiss_completion();
-            match app.focus() {
-                // These surfaces take no text input and hide the composer; the paste is dropped.
-                Focus::Trust
-                | Focus::Approval
-                | Focus::VoiceApp
-                | Focus::BranchApp
-                | Focus::Storage
-                | Focus::McpOAuth
-                | Focus::ConnectorAuth
-                | Focus::Rewind
-                | Focus::ThemePicker
-                | Focus::LogLevelPicker
-                | Focus::ThinkingPicker
-                | Focus::ModePicker
-                | Focus::ContextApp => {}
-                Focus::RailWindow => {
-                    crate::tasks_panel::paste(app, &text);
-                }
-                Focus::Loops => crate::loops::paste(app, &text),
-                Focus::Goal => crate::goal::paste(app, &text),
-                Focus::Question => crate::question_input::handle_paste(app, text),
-                Focus::ProxySetup => crate::proxy_setup::paste(app, &text),
-                Focus::ProviderKey => crate::provider_key::paste(app, &text),
-                Focus::Config => config::handle_paste(app, text),
-                Focus::ReleaseNotes => crate::release_notes::paste(app, &text),
-                Focus::Mcp => crate::mcp::search::paste(app, &text),
-                Focus::SessionsPage => crate::sessions_page::keys::paste(app, &text),
-                Focus::ModelPicker => crate::model_picker::paste_search(app, &text),
-                Focus::Plugins => crate::plugins::paste(app, &text),
-                Focus::TrustedFolders => crate::trusted_folders::paste(app, client, &text),
-                Focus::Hooks => crate::hooks::paste(app, &text),
-                Focus::Skills => crate::skills_browser::paste(app, client, &text),
-                Focus::Rail => {
-                    crate::rail::back(app);
-                    input::handle_paste(app, text);
-                }
-                Focus::SubagentList | Focus::Composer => input::handle_paste(app, text),
-            }
+            super::paste::route(app, client, text);
             if !app.chat_input.input.is_empty() {
                 app.user_hints.dismiss_active();
             }
@@ -239,7 +202,9 @@ fn handle_input_event(
             InputOutcome::Redraw { reset_blink: false }
         }
         Some(Event::FocusGained) => {
-            app.terminal_notifier.set_focus(true);
+            if app.terminal_notifier.set_focus(true) {
+                crate::terminal_events::refresh_palette();
+            }
             app.set_app_focus_from_terminal(true);
             InputOutcome::Redraw { reset_blink: true }
         }
@@ -320,6 +285,10 @@ pub(crate) fn dispatch_key(
         Focus::ContextApp => crate::context_app::handle_key(app, key),
         Focus::McpOAuth => input::handle_mcp_oauth_key(app, client, key),
         Focus::ConnectorAuth => input::handle_connector_auth_key(app, client, key),
+        Focus::OidcMigration if crate::oidc_migration::dismiss_for_typing(app, &key) => {
+            return dispatch_key(app, client, config_tx, key, vim_pending);
+        }
+        Focus::OidcMigration => crate::oidc_migration::handle_key(app, client, key),
         Focus::Rewind => crate::rewind::handle_key(app, client, key),
         Focus::ProviderKey => crate::provider_key::handle_key(app, client, key),
         Focus::ThemePicker => input::handle_theme_key(app, client, key),
@@ -332,6 +301,11 @@ pub(crate) fn dispatch_key(
         Focus::RailWindow => crate::rail::handle_window_key(app, client, key),
         // The rail owns its keys; any other key leaves it and reaches the prompt.
         Focus::Rail if crate::rail::handle_key(app, client, &key) => {}
+        // Over a question, the key that left the rail answers it; an approval takes only a key pressed on it.
+        Focus::Rail if app.focus() == Focus::Question => {
+            return dispatch_key(app, client, config_tx, key, vim_pending);
+        }
+        Focus::Rail if app.focus() == Focus::Approval => {}
         Focus::Composer if crate::sessions_page::left_opens(app, &key, vim_pending) => {
             crate::sessions_page::open(app, client, crate::sessions_page::Trigger::Left)
         }

@@ -1,4 +1,4 @@
-//! How a run reaches its app-server: a process of its own, or a channel of a shared one.
+//! How a run reaches its app-server: a private process, a `--multiplex` channel, or a shared server.
 
 use anyhow::{Context, Result};
 use tokio::sync::mpsc;
@@ -13,9 +13,9 @@ pub enum Connect {
     Channel(Box<Connected>),
 }
 
-/// What keeps a run's app-server alive; dropping it ends the run's side of it.
+/// Keeps the app-server alive for runs that never use the shared server (`-p`, `--prompt-file`, `run-server`).
 pub enum Connection {
-    Child(ChildHandle),
+    Process(ChildHandle),
     Channel(ChannelGuard),
 }
 
@@ -34,11 +34,32 @@ impl Connect {
                     Client::spawn(launch).await.context("spawn app-server")?;
                 Ok(Connected {
                     client,
-                    connection: Connection::Child(child),
+                    connection: Connection::Process(child),
                     notifications,
                 })
             }
             Connect::Channel(connected) => Ok(*connected),
+        }
+    }
+}
+
+/// The TUI loop's app-server: a private child, or a shared server it only leaves on exit.
+pub enum ServerHandle {
+    /// A private child, which exits on the closed connection or is killed.
+    Process(ChildHandle),
+    /// A shared server, which outlives this client.
+    Shared,
+}
+
+impl ServerHandle {
+    /// Finish with the server after `close_stdin`: reap a private child within its grace.
+    pub async fn finish(self, stage: &'static str) {
+        match self {
+            Self::Process(child) => match child.wait_with_grace().await {
+                Some(status) => tracing::debug!(stage, %status, "app-server reaped"),
+                None => tracing::debug!(stage, "app-server SIGKILLed after grace"),
+            },
+            Self::Shared => tracing::debug!(stage, "left the shared app-server"),
         }
     }
 }

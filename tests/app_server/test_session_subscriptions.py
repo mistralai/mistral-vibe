@@ -247,7 +247,11 @@ async def test_a_fork_starts_with_its_parents_subscriptions_disabled(
 ) -> None:
     parent_path = tmp_path / "parent" / "subscriptions.json"
     parent = SessionSubscriptions(parent_path, persistent=lambda: True)
-    await parent.upsert(_subscription())
+    await parent.upsert(
+        _subscription().model_copy(
+            update={"enabled_by": "default", "default_pending": True}
+        )
+    )
     await parent.record("sub", "conflicting:abc", "delivered", now=1.0)
     fork = SessionSubscriptions(
         tmp_path / "fork" / "subscriptions.json", persistent=lambda: True
@@ -257,6 +261,7 @@ async def test_a_fork_starts_with_its_parents_subscriptions_disabled(
 
     [copied] = fork.snapshot()
     assert copied.enabled is False
+    assert (copied.enabled_by, copied.default_pending) == (None, False)
     assert "conflicting:abc" in copied.ledger
     assert [item.enabled for item in parent.snapshot()] == [True]
 
@@ -269,8 +274,8 @@ async def test_turning_a_subscription_on_resumes_it(tmp_path: Path) -> None:
     await store.upsert(_subscription())
     await store.pause("sub", "checkout_mismatch")
 
-    off = await store.set_enabled("sub", False)
-    on = await store.set_enabled("sub", True)
+    off = await store.set_enabled("sub", False, by="user")
+    on = await store.set_enabled("sub", True, by="agent")
 
     assert off is not None
     assert (off.enabled, off.state, off.pause_reason) == (
@@ -280,6 +285,7 @@ async def test_turning_a_subscription_on_resumes_it(tmp_path: Path) -> None:
     )
     assert on is not None
     assert (on.enabled, on.state, on.pause_reason) == (True, "active", None)
+    assert (off.enabled_by, on.enabled_by) == ("user", "agent")
     assert store.find("github.com/o/r/pull/1") == on
     assert store.find("github.com/o/r/pull/2") is None
     assert await store.pause("missing", "superseded") is None
@@ -306,3 +312,91 @@ async def test_a_fork_does_not_inherit_its_parents_pause(tmp_path: Path) -> None
     assert copied["paused"].pause_reason is None
     assert copied["ended"].state == "ended"
     assert [item.state for item in parent.snapshot()] == ["paused", "ended"]
+
+
+async def _checked_store(path: Path) -> SessionSubscriptions:
+    store = SessionSubscriptions(path, persistent=lambda: True)
+    await store.upsert(_subscription("a", 1))
+    await store.upsert(_subscription("b", 2))
+    await store.set_archive_on_merge("a", True)
+    await store.set_archive_on_merge("b", True)
+    await store.record_pull_request_state("a", "merged")
+    return store
+
+
+@pytest.mark.asyncio
+async def test_checking_a_checked_pr_again_keeps_its_recorded_merge(
+    tmp_path: Path,
+) -> None:
+    store = await _checked_store(tmp_path / "subscriptions.json")
+
+    await store.set_archive_on_merge("a", True)
+    await store.set_archive_on_merge("b", False)
+
+    [a, b] = store.snapshot()
+    assert a.archive_on_merge is not None
+    assert a.archive_on_merge.pull_request_state == "merged"
+    assert b.archive_on_merge is None
+
+
+@pytest.mark.asyncio
+async def test_clearing_archive_on_merge_unchecks_every_pr(tmp_path: Path) -> None:
+    store = await _checked_store(tmp_path / "subscriptions.json")
+
+    await store.clear_archive_on_merge()
+
+    assert [item.archive_on_merge for item in store.snapshot()] == [None, None]
+
+
+@pytest.mark.asyncio
+async def test_a_fork_drops_archive_on_merge_and_a_clear_keeps_it(
+    tmp_path: Path,
+) -> None:
+    parent_path = tmp_path / "parent" / "subscriptions.json"
+    await _checked_store(parent_path)
+    fork = SessionSubscriptions(
+        tmp_path / "fork" / "subscriptions.json", persistent=lambda: True
+    )
+    cleared = SessionSubscriptions(
+        tmp_path / "cleared" / "subscriptions.json", persistent=lambda: True
+    )
+
+    await fork.copy_from_fork(parent_path)
+    await cleared.carry_over(parent_path, lambda _key: False)
+
+    assert [item.archive_on_merge for item in fork.snapshot()] == [None, None]
+    assert all(item.archive_on_merge is not None for item in cleared.snapshot())
+
+
+@pytest.mark.asyncio
+async def test_a_clear_asks_again_for_a_checkout_its_source_asked_for(
+    tmp_path: Path,
+) -> None:
+    parent_path = tmp_path / "parent" / "subscriptions.json"
+    parent = SessionSubscriptions(parent_path, persistent=lambda: True)
+    await parent.upsert(_subscription())
+    [subscription] = parent.snapshot()
+    await parent.pause(subscription.id, "checkout_mismatch", checkout_asked=True)
+    cleared = SessionSubscriptions(
+        tmp_path / "cleared" / "subscriptions.json", persistent=lambda: True
+    )
+
+    await cleared.carry_over(parent_path, lambda _key: True)
+
+    [carried] = cleared.snapshot()
+    assert (carried.pause_reason, carried.checkout_asked) == (
+        "checkout_mismatch",
+        False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_subscription_without_archive_on_merge_stores_no_field(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "subscriptions.json"
+    store = SessionSubscriptions(path, persistent=lambda: True)
+
+    await store.upsert(_subscription())
+
+    assert "archive_on_merge" not in path.read_text()

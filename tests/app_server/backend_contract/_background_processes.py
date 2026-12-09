@@ -33,7 +33,7 @@ def process_starting_model(
         last = messages[-1]
         if last["role"] == "tool":
             return backend_contract_mistral_response("Started.")
-        prompt = _last_text(last)
+        prompt = last_text(last)
         command = commands.get(prompt)
         if command is None:
             return backend_contract_mistral_response(f"{prompt} answer")
@@ -57,7 +57,7 @@ def process_starting_model(
     return respond
 
 
-def _last_text(message: dict[str, Any]) -> str:
+def last_text(message: dict[str, Any]) -> str:
     content = message.get("content")
     if isinstance(content, str):
         return content

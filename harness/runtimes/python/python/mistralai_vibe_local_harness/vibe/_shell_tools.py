@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 import json
 import logging
-import os
 import sys
 from typing import cast
 
@@ -341,19 +340,22 @@ async def _read_sandbox_login_env(
 async def _spawn_bash_command(
     command: str, config: LocalRuntimeAdapterConfig
 ) -> SpawnedShell:
-    env = _shell_env(config.env)
+    # Off the event loop: base_env may read $VIBE_HOME/.env, and a hung
+    # mount there must stall only this command, not every connection.
+    base = await asyncio.to_thread(config.host_base_environment)
+    env = _shell_env(base, config.env)
     argv = _shell_argv(command, config, env)
     if config.command_environment == "unix":
         # The login profile is read once, not by a login shell per command,
         # and before the command starts, outside its timeout. It runs with
-        # this process's environment and ``config.env``, the base a sandbox
+        # the host environment and ``config.env``, the base a sandbox
         # command gets from its sandbox; a bash call has no variables of its
         # own. The fixed non-interactive settings win over what it sets. The
         # command first sources the functions and aliases the profile defined.
         login = await asyncio.to_thread(
             _sandbox_helper.login_shell,
             argv[0],
-            {**os.environ, **config.env},
+            {**base, **config.env},
             on_failure=logger.warning,
         )
         env = _sandbox_helper.shell_env(login.env, {}, windows=False)
@@ -389,11 +391,9 @@ def _shell_argv(
             )
 
 
-def _shell_env(extra_env: dict[str, str]) -> dict[str, str]:
+def _shell_env(base: Mapping[str, str], extra_env: dict[str, str]) -> dict[str, str]:
     return with_registry_path(
-        _sandbox_helper.shell_env(
-            os.environ, extra_env, windows=sys.platform == "win32"
-        )
+        _sandbox_helper.shell_env(base, extra_env, windows=sys.platform == "win32")
     )
 
 

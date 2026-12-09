@@ -5,6 +5,8 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::transcript::Transcript;
+use crate::utils::clean::clean_output;
+use crate::utils::text::bounded_message;
 
 pub const MAX_CACHED_SUBAGENT_TRANSCRIPTS: usize = 5;
 /// Messages the first backward history read fetches for a child transcript.
@@ -19,6 +21,20 @@ pub const ERROR_PLACEHOLDER: &str =
     "This subagent is closed. Its transcript is no longer available.";
 pub const READ_ONLY_MESSAGE: &str = "You can't interact with a subagent directly. Return to Main conversation and ask the main agent to stop it.";
 pub const READY_MESSAGE: &str = "This subagent is ready for a new instruction. Return to Main conversation and ask the main agent to give it a new goal or stop it.";
+
+/// The failed child's row: its history never records the failed Turn, so the error shows here.
+pub fn failed_message(error: Option<&str>) -> String {
+    let error = error.map(|error| clean_output(&bounded_message(error.trim())));
+    let head = match error
+        .as_deref()
+        .map(str::trim)
+        .filter(|error| !error.is_empty())
+    {
+        Some(error) => format!("This subagent failed: {error}"),
+        None => "This subagent failed.".to_owned(),
+    };
+    format!("{head}\nIt keeps its work so far. Return to Main conversation and ask the main agent to resume it.")
+}
 
 /// Severity of locally appended child-transcript messages.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,6 +74,8 @@ pub struct ChildTranscript {
     pub history: Option<Vec<Value>>,
     pub history_complete: bool,
     pub local_user_messages: Vec<(String, Severity)>,
+    /// Index in `local_user_messages` of the ready or failed row, retired when the child works again.
+    pub parked_row: Option<usize>,
     pub fetch_state: Option<FetchState>,
 }
 
@@ -71,6 +89,7 @@ impl Default for ChildTranscript {
             history: None,
             history_complete: false,
             local_user_messages: Vec::new(),
+            parked_row: None,
             fetch_state: Some(FetchState::Loading),
         }
     }

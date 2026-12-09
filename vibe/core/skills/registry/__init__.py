@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from vibe.core.skills.registry._client import RegistrySkillsError
+from vibe.core.skills.registry._client import RegistryFailureCause, RegistrySkillsError
 from vibe.core.skills.registry._eviction import cleanup_ran_lately, evict_versions
 from vibe.core.skills.registry._leases import StoreLease
 from vibe.core.skills.registry._manifest import SkillManifest, pinned_names_sync
@@ -36,6 +36,7 @@ from vibe.core.skills.registry.models import SkillVersionInfo
 
 __all__ = [
     "CatalogItem",
+    "RegistryFailureCause",
     "RegistrySkillsError",
     "RegistrySyncResult",
     "RegistrySyncStatus",

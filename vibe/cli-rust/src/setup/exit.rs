@@ -2,13 +2,14 @@
 //! session-less exit that reaps the child. No session is ever opened, so
 //! the trust gate never fires and nothing lands through `config/write`.
 
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::sync::Arc;
 
 use anyhow::Result;
 
 use crate::server::{child::ChildHandle, Client};
 use crate::startup::StartupRecorder;
+use crate::terminal::{TerminalGuard, Tui};
 use crate::ui::theme::fixed::sgr;
 use crate::utils::history_persist::Persister;
 
@@ -16,24 +17,80 @@ pub const SETUP_CANCELLED: &str = "Setup cancelled. See you next time!";
 pub const SETUP_COMPLETE: &str =
     "Setup complete 🎉. Run \"vibe\" to start using the Mistral Vibe CLI.";
 
-/// The completed-setup exit line highlights the quoted
-/// `\"vibe\"` in green and keeps the rest in the terminal default, dropping the
-/// color off-TTY and under NO_COLOR exactly like rich does.
-pub fn setup_complete_message() -> String {
+/// Which credential a completed wizard run persisted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavedCredential {
+    /// Browser or device-flow OIDC sign-in for Mistral AI.
+    OidcSignIn,
+    /// An API key stored for the provider.
+    ApiKey { provider: String, env_var: String },
+}
+
+/// What a completed wizard run saved and warned about.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SetupCompletion {
+    pub warnings: Vec<String>,
+    pub saved: Option<SavedCredential>,
+    pub shell_key_override: Option<String>,
+}
+
+/// The completed-setup exit message: highlights the quoted `"vibe"` in green
+/// and names what was saved, dropping color off-TTY and under NO_COLOR.
+pub fn setup_complete_message(saved: Option<&SavedCredential>) -> String {
     let green =
         crate::session_exit::color_span(std::io::stdout().is_terminal(), sgr::GREEN, sgr::GREEN)
             .filter(|_| !crate::session_exit::no_color());
-    match green {
-        Some(code) => format!(
-            "\n{}\n",
-            SETUP_COMPLETE.replace("\"vibe\"", &format!("{code}\"vibe\"\u{1b}[0m"))
-        ),
-        None => format!("\n{SETUP_COMPLETE}\n"),
+    let highlight = |text: &str| match green {
+        Some(code) => text.replace("\"vibe\"", &format!("{code}\"vibe\"\u{1b}[0m")),
+        None => text.to_owned(),
+    };
+    match (saved_summary(saved), SETUP_COMPLETE.split_once(". ")) {
+        (Some(detail), Some((heading, run_line))) => {
+            format!("\n{heading}. {detail}\n{}\n", highlight(run_line))
+        }
+        _ => format!("\n{}\n", highlight(SETUP_COMPLETE)),
     }
 }
 
-/// The `save_error` warning: the key lives in the server process env
-/// for this run only (the keyring and `.env` writes both failed).
+fn saved_summary(saved: Option<&SavedCredential>) -> Option<String> {
+    match saved? {
+        SavedCredential::OidcSignIn => Some("Mistral sign-in saved.".to_owned()),
+        SavedCredential::ApiKey { provider, env_var } => {
+            Some(match (provider.as_str(), env_var.is_empty()) {
+                ("mistral", false) => format!("Saved Mistral API key ({env_var})."),
+                (_, false) => format!("Saved API key for {provider} ({env_var})."),
+                (_, true) => format!("Saved API key for {provider}."),
+            })
+        }
+    }
+}
+
+/// Prominent post-setup warning when the parent shell already exports the
+/// provider's API key env var, which shadows whatever setup just saved.
+pub fn shell_override_exit_warning(env_var: &str, saved: Option<&SavedCredential>) -> String {
+    let enabled = std::io::stdout().is_terminal() && !crate::session_exit::no_color();
+    let (yellow, reset) = if enabled {
+        (sgr::YELLOW, "\x1b[0m")
+    } else {
+        ("", "")
+    };
+    let (target, use_target) = match saved {
+        Some(SavedCredential::OidcSignIn) => ("your saved sign-in", "it"),
+        _ => ("your saved API key", "the new key"),
+    };
+    let env_where = if cfg!(windows) {
+        "in your system or PowerShell profile environment variables"
+    } else {
+        "e.g. in ~/.zshrc or ~/.bashrc"
+    };
+    format!(
+        "\n{yellow}Warning: {env_var} is set in your shell environment and overrides {target}.{reset}\n\
+         Unset {env_var} ({env_where}) to use {use_target}.\n"
+    )
+}
+
+/// The `save_error` warning: the key lives in the server process's
+/// memory for this run only (the keyring and `.env` writes both failed).
 pub fn save_warning_message(error: &str) -> String {
     let path = crate::utils::paths::vibe_home()
         .map(|home| home.join(".env").display().to_string())
@@ -57,9 +114,9 @@ pub fn provider_config_warning(error: &str) -> String {
     )
 }
 
-/// The `env_var_error` exit print: nothing was saved
-/// and the run exits 1. The failure line is yellow, the remedy dim.
-pub fn print_env_var_error(env_key: &str) {
+/// The `env_var_error` exit message: nothing was saved and the run exits 1.
+/// The failure line is yellow, the remedy dim.
+pub fn env_var_error_message(env_key: &str) -> String {
     let enabled = std::io::stdout().is_terminal() && !crate::session_exit::no_color();
     let (yellow, dim) = if enabled {
         (sgr::YELLOW, "\x1b[2m")
@@ -67,12 +124,12 @@ pub fn print_env_var_error(env_key: &str) {
         ("", "")
     };
     let reset = if enabled { "\x1b[0m" } else { "" };
-    print_setup_exit(format!(
+    format!(
         "\n{yellow}Could not save the API key because this provider is \
          configured with an invalid environment variable name: {env_key}.{reset}\n\
          {dim}The API key was not saved for this session. Update the \
          provider's api_key_env_var setting in your config and try again.{reset}\n"
-    ));
+    )
 }
 
 /// The interactive paths' post-wizard warnings (both print in every
@@ -87,12 +144,11 @@ pub fn warnings_message(warnings: &[String]) -> Option<String> {
 /// screen, print, re-enter, and clear so the next frame paints in full.
 pub fn print_pre_tui_warning(
     message: &str,
-    terminal: &mut crate::terminal::Tui,
-    guard: &mut crate::terminal::TerminalGuard,
+    terminal: &mut Tui,
+    guard: &mut TerminalGuard,
 ) -> Result<()> {
     guard.suspend();
     {
-        use std::io::Write;
         let mut out = std::io::stdout();
         let _ = writeln!(out, "{message}");
         let _ = out.flush();
@@ -104,56 +160,74 @@ pub fn print_pre_tui_warning(
 
 /// The old-server skew: `setup/*` is absent, and no local fallback writer
 /// exists (decision 10) — the run fails with a clear error instead.
-pub fn print_setup_unavailable(detail: &str) {
-    print_setup_exit(format!(
+pub fn setup_unavailable_message(detail: &str) -> String {
+    format!(
         "\nSetup is unavailable: {detail}.\n\
          Update the Mistral Vibe CLI and app-server, then run setup again.\n"
-    ));
+    )
 }
 
 /// The wizard could not run at all: the app-server never started, or a
 /// `setup/*` call failed on the wire — a plain failure, never the
 /// old-server skew's version wording.
-pub fn print_setup_failed(detail: &str) {
-    print_setup_exit(format!("\nSetup failed: {detail}.\n"));
+pub fn setup_failed_message(detail: &str) -> String {
+    format!("\nSetup failed: {detail}.\n")
 }
 
-/// Print the post-wizard message after the alternate screen closes;
-/// the terminal guard's later restore is idempotent.
-pub fn print_setup_exit(message: String) {
-    ratatui::restore();
-    println!("{message}");
-}
-
-/// Print the cancelled message in named ANSI yellow, kept at every color
+/// The cancelled exit message in named ANSI yellow, kept at every color
 /// depth and dropped under NO_COLOR or off-TTY.
-pub fn print_setup_cancelled() {
+pub fn setup_cancelled_message() -> String {
     let yellow =
         crate::session_exit::color_span(std::io::stdout().is_terminal(), sgr::YELLOW, sgr::YELLOW)
             .filter(|_| !crate::session_exit::no_color());
-    let message = match yellow {
+    match yellow {
         Some(code) => format!("\n{code}{SETUP_CANCELLED}\x1b[0m"),
         None => format!("\n{SETUP_CANCELLED}"),
-    };
-    print_setup_exit(message);
+    }
 }
 
-/// The `--setup` exit line: the completion message, or the
-/// save/provider warnings — the two continue-anyway outcomes replace the
-/// success line.
-pub fn setup_exit_message(warnings: &[String]) -> String {
-    warnings_message(warnings).unwrap_or_else(setup_complete_message)
+/// Restore the terminal once through `TerminalGuard`, then print the
+/// post-wizard message on the primary screen so no later `LeaveAlternateScreen`
+/// can restore the cursor back over it.
+pub fn restore_and_print(terminal: Tui, guard: TerminalGuard, message: Option<&str>) {
+    drop(guard);
+    crate::terminal::release(terminal);
+    if let Some(message) = message {
+        let mut out = std::io::stdout();
+        let _ = writeln!(out, "{message}");
+        let _ = out.flush();
+    }
+}
+
+/// The `--setup` exit message: the completion confirmation (or continue-anyway
+/// save/provider warnings), followed by the shell-override warning whenever
+/// a credential was persisted and the shell environment shadows it.
+pub fn setup_exit_message(outcome: &SetupCompletion) -> String {
+    let mut message = warnings_message(&outcome.warnings)
+        .unwrap_or_else(|| setup_complete_message(outcome.saved.as_ref()));
+    if outcome.saved.is_some() {
+        if let Some(env_var) = &outcome.shell_key_override {
+            message.push_str(&shell_override_exit_warning(
+                env_var,
+                outcome.saved.as_ref(),
+            ));
+        }
+    }
+    message
 }
 
 /// `--setup`'s session-less end: the wizard already ran `setup/*` on the
-/// initialized connection, so the outcome prints and the child is reaped —
-/// no handshake, no session, no trust gate.
+/// initialized connection, so the terminal restores once, the outcome prints,
+/// and the child is reaped — no handshake, no session, no trust gate.
 pub async fn finish_setup(
+    terminal: Tui,
+    guard: TerminalGuard,
     client: &Arc<Client>,
     child: ChildHandle,
-    warnings: Vec<String>,
+    outcome: SetupCompletion,
 ) -> Result<std::process::ExitCode> {
-    print_setup_exit(setup_exit_message(&warnings));
+    let message = setup_exit_message(&outcome);
+    restore_and_print(terminal, guard, Some(&message));
     // stdin EOF is the server's exit signal; the child is reaped after.
     client.close_stdin().await;
     match child.wait_with_grace().await {

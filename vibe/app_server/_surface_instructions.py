@@ -41,6 +41,7 @@ def with_surface_instructions(
     variant: str | None,
     surface: ClientSurface,
     loadable_skills: Collection[str],
+    final_message: bool,
 ) -> str:
     """Append ``surface``'s block to the product prompt of ``variant``.
 
@@ -48,14 +49,16 @@ def with_surface_instructions(
     GrowthBook sends: it takes the default layout. ``loadable_skills`` are the
     names the session's ``skill`` tool can load: the block points only to
     those, so a session started without a plugin, or without the tool, is
-    never told to load a skill it does not have.
+    never told to load a skill it does not have. ``final_message`` adds the
+    final-message paragraph, while its experiment rolls out.
     """
     layout = (
         _DEFAULT_LAYOUT
         if variant is None
         else _VARIANT_LAYOUTS.get(variant, _DEFAULT_LAYOUT)
     )
-    return f"{instructions}\n\n{_surface_block(surface, layout, loadable_skills)}"
+    block = _surface_block(surface, layout, loadable_skills, final_message)
+    return f"{instructions}\n\n{block}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +115,19 @@ _DISPLAY: dict[ClientSurface, str] = {
         " plain text."
     ),
 }
+
+# Any client may hide the text written before the last tool call, such as the
+# CLI's "Worked for" group (`collapse_turn_details`) or `vibe -p --output
+# text`, which prints only the final message. Every surface and every variant
+# gets this paragraph for that reason.
+_FINAL_MESSAGE = (
+    "**Final message.** The client may fold the text you write before your"
+    " last tool call into a collapsed group of work steps, or show only your"
+    " final message. Write that final message after your last tool call, as an"
+    " answer that stands on its own: the outcome, and anything the user must"
+    " know or decide. Carry into it what the user needs from your own earlier"
+    " messages in the turn, even if you already wrote it there."
+)
 
 _RESPONSE_FORMAT_OPENING = (
     "**Response format.** Default to concise prose. Use structure only when it"
@@ -179,12 +195,17 @@ def _desktop_identity(loadable_skills: Collection[str]) -> str:
 
 
 def _surface_block(
-    surface: ClientSurface, layout: _VariantLayout, loadable_skills: Collection[str]
+    surface: ClientSurface,
+    layout: _VariantLayout,
+    loadable_skills: Collection[str],
+    final_message: bool,
 ) -> str:
     sections = [f"{'#' * layout.heading_level} {_HEADINGS[surface]}"]
     if surface == "desktop":
         sections.append(_desktop_identity(loadable_skills))
     sections.append(_DISPLAY[surface])
+    if final_message:
+        sections.append(_FINAL_MESSAGE)
     if layout.carries_response_format:
         sections.append(_RESPONSE_FORMATS[surface])
     if surface == "desktop":

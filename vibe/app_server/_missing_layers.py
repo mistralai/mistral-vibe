@@ -6,7 +6,9 @@ catalog itself. The picker reads models and modes outside a session
 cached, so with nothing cached for the current API key -- first launch, a key
 change, an expired entry -- it would answer from local config alone. These
 reads fetch what is missing, wait for it within each fetch's limit, and answer
-from the caches the fetches wrote.
+from the caches the fetches wrote. They also refresh, in the background, an org
+config held longer than ``ORG_CONFIG_OPEN_REFRESH_AFTER_S``, as a session
+opening does.
 
 The org config, the GrowthBook eval and the model catalog are the process's
 ``OrgConfigService``, ``ExperimentsService`` and ``ModelCatalogService``,
@@ -19,7 +21,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Coroutine
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from vibe.app_server._cached_layers import apply_cached_layers
@@ -40,6 +41,7 @@ from vibe.core.experiments.wait import experiments_eval_runs
 from vibe.core.model_catalog import wait as model_catalog_wait
 from vibe.core.telemetry.send import credential_cache_key_is_current
 from vibe.observability.logging import logger
+from vibe.utils.session_environment import fallback_cwd
 
 if TYPE_CHECKING:
     from vibe.app_server._connection_protocol import ClientInfo
@@ -94,7 +96,7 @@ class MissingLayerFetches:
                 org_config_failure=failure,
             )
 
-        cwd = (harness_files.cwd or Path.cwd()).expanduser().resolve()
+        cwd = (harness_files.cwd or fallback_cwd()).expanduser().resolve()
         return await self._session_configs.get(
             SessionConfigKey.of(
                 cwd,
@@ -118,12 +120,17 @@ class MissingLayerFetches:
         what nothing is cached for.
         """
         built = await self._load_built(harness_files)
-        if not await self._fetch_missing(
+        fetched = await self._fetch_missing(
             built.config_orchestrator.config,
             built.org_config_key,
             harness_files,
             client_info,
-        ):
+        )
+        # No session refreshes the org config for the new-session picker, so
+        # this read does. When the refresh lands, `config/changed` makes the
+        # client read again.
+        await self._org_config.check_on_open(built.org_config_key)
+        if not fetched:
             return built.config_orchestrator
         # Rebuilt rather than re-applied: the org config's cache key is read
         # from the config before the org config applies.

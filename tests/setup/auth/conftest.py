@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Generator
+import functools
 import os
 import time
 
+import httpcore2
 from joserfc import jwt
 from joserfc.jwk import RSAKey
 from pydantic import SecretStr
@@ -10,6 +13,29 @@ import pytest
 
 from vibe.setup.auth._oidc_config import OidcConfig
 from vibe.setup.auth._oidc_credentials import OidcCredentialStore, OidcTokens
+
+
+@pytest.fixture(autouse=True)
+def _no_real_oidc_issuer() -> Generator[None]:
+    reached: list[str] = []
+    send = httpcore2.AsyncConnectionPool.handle_async_request
+
+    # Keep the original signature so respx can intercept mocked requests first.
+    @functools.wraps(send)
+    async def handle_async_request(
+        self: httpcore2.AsyncConnectionPool, request: httpcore2.Request
+    ) -> httpcore2.Response:
+        if request.url.host in {b"auth.mistral.ai", b"auth.globalaegis.net"}:
+            reached.append(request.url.host.decode())
+            raise httpcore2.ConnectError("OIDC issuer request is not mocked")
+        return await send(self, request)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            httpcore2.AsyncConnectionPool, "handle_async_request", handle_async_request
+        )
+        yield
+    assert not reached, f"Mock requests to the OIDC issuer: {reached}"
 
 
 @pytest.fixture

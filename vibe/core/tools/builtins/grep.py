@@ -11,6 +11,7 @@ from vibe.core.tools.utils import (
     ToolPath,
     resolve_file_tool_permission,
 )
+from vibe.utils.session_environment import fallback_cwd
 
 
 class GrepToolConfig(BaseToolConfig):
@@ -125,7 +126,7 @@ class GrepResult(BaseModel):
         description="True if output was cut short by max_matches or max_output_bytes."
     )
     cwd: str = Field(
-        default_factory=lambda: str(Path.cwd()),
+        default_factory=lambda: str(fallback_cwd()),
         exclude=True,
         description=(
             "Search working directory that relative match paths resolve against. "

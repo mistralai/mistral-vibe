@@ -159,10 +159,11 @@ fn display_content_marks_pastes_then_chip_plugins() {
 #[test]
 fn the_transcript_marks_each_marked_plugin() {
     let display = json!({"content": [{"type": "vibe.plugin_mention", "name": "devtools"}]});
-    let rendered = display_content::render("ask @devtools, @devtools now @docs", Some(&display));
+    let rendered = display_content::render("ask @devtools, @devtools now @docs", Some(&display), 0);
     assert_eq!(rendered.marks.len(), 1);
     assert_eq!(rendered.marks[0], 15..24);
-    let segments: Vec<_> = rendered.lines().next().unwrap();
+    let runs = rendered.lines().next().unwrap();
+    let segments: Vec<_> = runs.iter().map(|run| (run.text, run.marked)).collect();
     assert_eq!(
         segments,
         [
@@ -171,9 +172,24 @@ fn the_transcript_marks_each_marked_plugin() {
             (" now @docs", false)
         ]
     );
-    assert!(display_content::render("ask @devtools", None)
+    assert!(display_content::render("ask @devtools", None, 0)
         .marks
         .is_empty());
+}
+
+#[test]
+fn a_mention_inside_a_paste_shown_in_full_stays_plain() {
+    let pasted = "log: @devtools failed";
+    let text = format!("ask @devtools about {pasted}");
+    let mut pastes = CollapsedPastes::default();
+    pastes.remember(Arc::from(pasted));
+    let display = display_content::build(&pastes, &text, &names(&["devtools"]));
+
+    let rendered = display_content::render(&text, display.as_ref(), 1);
+
+    assert_eq!(rendered.text, text);
+    assert_eq!(rendered.marks.len(), 1);
+    assert_eq!(rendered.marks[0], 4..13);
 }
 
 #[test]

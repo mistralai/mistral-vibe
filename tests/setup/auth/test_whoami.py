@@ -170,6 +170,21 @@ async def test_http_account_gateway_raises_unauthorized_for_401(respx_mock) -> N
 
 
 @pytest.mark.asyncio
+async def test_http_account_gateway_raises_unauthorized_for_a_non_ascii_key(
+    respx_mock,
+) -> None:
+    route = respx_mock.get("https://console.test/api/vibe/whoami").mock(
+        return_value=httpx.Response(200)
+    )
+
+    with pytest.raises(AccountGatewayUnauthorized):
+        await HttpAccountGateway().read(
+            base_url="https://console.test", credentials=_key("clé-secret")
+        )
+    assert not route.called
+
+
+@pytest.mark.asyncio
 async def test_resolve_tenant_domains_returns_inputs_when_whoami_unreachable(
     respx_mock,
 ) -> None:

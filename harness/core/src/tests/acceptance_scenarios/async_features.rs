@@ -243,7 +243,7 @@ fn one_subagent_completion_notification_reaches_the_model() {
             spawn_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(&spawn_action, &spawn_result)
+                .observe_tool_result(&spawn_action, &spawn_result, 1)
                 .observe_tool_execution_finished("program-one-subagent", outer_result),
         )
         .only_action();
@@ -457,9 +457,11 @@ fn parallel_subagents_receive_messages_and_completion_notifications() {
     let alpha_spawn_result = structured_tool_success(&alpha_spawn, json!({"type": "success"}));
     runtime.apply(
         alpha_spawn_result.clone(),
-        running(turn_id)
-            .keep(&beta_spawn)
-            .observe_tool_result(&alpha_spawn, &alpha_spawn_result),
+        running(turn_id).keep(&beta_spawn).observe_tool_result(
+            &alpha_spawn,
+            &alpha_spawn_result,
+            1,
+        ),
     );
     let beta_spawn_result = structured_tool_success(&beta_spawn, json!({"type": "success"}));
     let spawn_outer_result = run_typescript_success(json!([
@@ -471,7 +473,7 @@ fn parallel_subagents_receive_messages_and_completion_notifications() {
             beta_spawn_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(&beta_spawn, &beta_spawn_result)
+                .observe_tool_result(&beta_spawn, &beta_spawn_result, 2)
                 .observe_tool_execution_finished("program-spawn-subagents", spawn_outer_result),
         )
         .only_action();
@@ -508,9 +510,11 @@ fn parallel_subagents_receive_messages_and_completion_notifications() {
     let alpha_message_result = structured_tool_success(&alpha_message, json!({"type": "success"}));
     runtime.apply(
         alpha_message_result.clone(),
-        running(turn_id)
-            .keep(&beta_message)
-            .observe_tool_result(&alpha_message, &alpha_message_result),
+        running(turn_id).keep(&beta_message).observe_tool_result(
+            &alpha_message,
+            &alpha_message_result,
+            1,
+        ),
     );
     let beta_message_result = structured_tool_success(&beta_message, json!({"type": "success"}));
     let message_outer_result = run_typescript_success(json!([
@@ -522,7 +526,7 @@ fn parallel_subagents_receive_messages_and_completion_notifications() {
             beta_message_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(2))
-                .observe_tool_result(&beta_message, &beta_message_result)
+                .observe_tool_result(&beta_message, &beta_message_result, 2)
                 .observe_tool_execution_finished("program-message-subagents", message_outer_result),
         )
         .only_action();
@@ -623,7 +627,7 @@ fn one_background_process_completion_notification_reaches_the_model() {
             process_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(&process_action, &process_result)
+                .observe_tool_result(&process_action, &process_result, 1)
                 .observe_tool_execution_finished("program-one-process", outer_result),
         )
         .only_action();
@@ -818,7 +822,7 @@ fn notification_during_parallel_tools_waits_for_the_complete_batch() {
         first_result.clone(),
         running(turn_id)
             .keep(&second_tool)
-            .observe_completed_tool_result(&first_tool, &first_result),
+            .observe_completed_tool_result(&first_tool, &first_result, 0),
     );
     let second_result = text_tool_success(&second_tool, "b contents");
     let completion = runtime
@@ -826,7 +830,7 @@ fn notification_during_parallel_tools_waits_for_the_complete_batch() {
             second_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_completed_tool_result(&second_tool, &second_result)
+                .observe_completed_tool_result(&second_tool, &second_result, 0)
                 .observe(notification_delivered(
                     turn_id,
                     observed_notification(&notification),
@@ -887,9 +891,11 @@ fn steering_combines_subagent_and_background_process_notifications() {
     let subagent_result = structured_tool_success(&subagent_action, json!({"type": "success"}));
     runtime.apply(
         subagent_result.clone(),
-        running(turn_id)
-            .keep(&process_action)
-            .observe_tool_result(&subagent_action, &subagent_result),
+        running(turn_id).keep(&process_action).observe_tool_result(
+            &subagent_action,
+            &subagent_result,
+            1,
+        ),
     );
     let process_result = structured_tool_success(
         &process_action,
@@ -900,7 +906,7 @@ fn steering_combines_subagent_and_background_process_notifications() {
             process_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(&process_action, &process_result)
+                .observe_tool_result(&process_action, &process_result, 2)
                 .observe_tool_execution_finished(
                     "program-combined-work",
                     run_typescript_success(json!([

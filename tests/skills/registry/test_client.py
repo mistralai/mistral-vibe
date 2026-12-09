@@ -10,7 +10,11 @@ from vibe.core.platform_auth import (
     PlatformCredentialResult,
     PlatformCredentialTarget,
 )
-from vibe.core.skills.registry._client import RegistrySkillsClient, RegistrySkillsError
+from vibe.core.skills.registry._client import (
+    RegistryFailureCause,
+    RegistrySkillsClient,
+    RegistrySkillsError,
+)
 
 _URL = "https://api.mistral.ai/v1/skills"
 
@@ -90,6 +94,44 @@ async def test_network_error_raises() -> None:
     async with RegistrySkillsClient("https://api.mistral.ai/v1", _key()) as client:
         with pytest.raises(RegistrySkillsError, match="request failed"):
             await client.list_catalog(page_size=10)
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize(
+    ("answer", "cause"),
+    [
+        (httpx.Response(401), "unauthorized"),
+        (httpx.Response(403), "forbidden"),
+        (httpx.Response(404), "not_found"),
+        (httpx.Response(400), "refused"),
+        (httpx.Response(429), "unavailable"),
+        (httpx.Response(503), "unavailable"),
+        (httpx.Response(200, text="not json"), "unavailable"),
+        (httpx.Response(200, json={"data": "not a list"}), "unavailable"),
+        (httpx.ConnectError("boom"), "unavailable"),
+    ],
+    ids=[
+        "unauthorized",
+        "forbidden",
+        "not_found",
+        "bad_request",
+        "rate_limited",
+        "outage",
+        "not_json",
+        "malformed",
+        "unreachable",
+    ],
+)
+async def test_a_failed_request_says_why(
+    answer: httpx.Response | Exception, cause: RegistryFailureCause
+) -> None:
+    respx.get(_URL).mock(side_effect=[answer])
+    async with RegistrySkillsClient("https://api.mistral.ai/v1", _key()) as client:
+        with pytest.raises(RegistrySkillsError) as failed:
+            await client.list_catalog(page_size=10)
+
+    assert failed.value.cause == cause
 
 
 @pytest.mark.asyncio
@@ -225,6 +267,9 @@ async def test_signed_out_credential_raises_without_a_request() -> None:
     async with RegistrySkillsClient(
         "https://api.mistral.ai/v1", _SignedOut()
     ) as client:
-        with pytest.raises(RegistrySkillsError, match="no platform credential"):
+        with pytest.raises(
+            RegistrySkillsError, match="no platform credential"
+        ) as failed:
             await client.list_catalog(page_size=10)
     assert not route.called
+    assert failed.value.cause == "unauthorized"

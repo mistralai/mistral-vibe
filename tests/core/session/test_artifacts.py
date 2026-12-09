@@ -295,3 +295,27 @@ class TestSessionMetadataArtifacts:
         meta = SessionMetadata.model_validate(sanitize_artifacts_in_raw_metadata(raw))
 
         assert [w.path for w in meta.worktrees] == ["/wt/a"]
+
+    def test_every_read_drops_a_malformed_artifact(self):
+        """*Prepare*: Two stored metadata, each with one malformed artifact.
+        *Do*: Sanitize them one after the other (the validators are shared).
+        *Assert*: Each loses its malformed artifact and keeps the other fields.
+        """
+
+        def stored() -> dict[str, object]:
+            return {
+                "session_id": "s1",
+                "start_time": "2026-01-01T00:00:00+00:00",
+                "end_time": None,
+                "git_commit": None,
+                "git_branch": None,
+                "environment": {},
+                "username": "test",
+                "artifacts": [{"kind": "unknown"}],
+                "worktrees": [{"path": "/wt/b"}],
+            }
+
+        first = sanitize_artifacts_in_raw_metadata(stored())
+        second = sanitize_artifacts_in_raw_metadata(stored())
+
+        assert first == second == {**stored(), "artifacts": [], "worktrees": []}

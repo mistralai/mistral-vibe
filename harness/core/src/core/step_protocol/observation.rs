@@ -253,6 +253,11 @@ pub(crate) enum Observation {
         call_id: String,
         call: ExternalTool,
         result: ToolResult,
+        /// How long the tool ran: from the step that sent its Action to the step
+        /// that received its result. Absent when no tool ran, or when its send
+        /// time is unknown.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
     },
     ToolDiscoveryFinished {
         turn_id: String,

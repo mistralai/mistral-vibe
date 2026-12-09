@@ -21,22 +21,25 @@ use tokio::sync::mpsc;
 
 use crate::app::App;
 use crate::event_loop::EventLoop;
-use crate::server::Client;
+use crate::server::{Client, ServerHandle};
 use crate::setup::auth::rpc;
 use crate::setup::wizard::OnboardingState;
 use crate::startup::HandshakeParams;
 use crate::terminal::Tui;
 
-/// One wizard round's verdict for its caller, every terminal message
-/// already printed inside.
+/// One wizard round's verdict for its caller; the caller restores the terminal
+/// once before printing any exit message.
 #[derive(Debug, PartialEq)]
 pub enum SetupVerdict {
-    /// The wizard completed; the continue-anyway warnings ride along for
-    /// the caller's surface (`--setup` folds them into its exit line; the
-    /// interactive rounds print them before the TUI repaints).
-    Continue { warnings: Vec<String> },
-    /// The run exits with this code.
-    Exit(std::process::ExitCode),
+    /// The wizard completed; the completion summary and warnings ride along for
+    /// the caller's surface (`--setup` folds them into its exit message; the
+    /// interactive rounds print continue-anyway warnings before the TUI repaints).
+    Continue { outcome: exit::SetupCompletion },
+    /// The run exits with this code and optional message.
+    Exit {
+        code: std::process::ExitCode,
+        message: Option<String>,
+    },
 }
 
 /// The live-verdict round's answer for the rounds driver.
@@ -70,7 +73,7 @@ pub(crate) async fn run_setup_round(
 
 /// The live verdict's wizard round (run from the entrypoint, never from
 /// inside the TUI): a handshake ran and failed
-/// unauthorized, so stop the child that can never see the persisted key,
+/// unauthorized, so stop the server that can never see the persisted key,
 /// spawn a FRESH child and initialize it BEFORE the wizard, run the wizard
 /// talking `setup/*` on that connection, then re-run the handshake on the
 /// SAME child — the server's own `os.environ` mutation is what makes the
@@ -80,18 +83,14 @@ pub(crate) async fn run_setup_round(
 /// pre-loop round (`preloop::round`) owns the overlapped boot.
 pub async fn onboarding_round(run: EventLoop, provider: Option<String>) -> Result<SetupRound> {
     let mut run = run;
-    // The old child never opened a session, so EOF exit or the grace
-    // SIGKILL is all the cleanup it needs.
+    // The old server never opened a session: closing the connection is all the cleanup it needs.
     run.client.close_stdin().await;
-    if let Some(child) = run.child.take() {
-        crate::work::spawn_daemon(async move {
-            match child.wait_with_grace().await {
-                Some(status) => {
-                    tracing::debug!(status = %status, "app-server reaped before onboarding")
-                }
-                None => tracing::debug!("app-server SIGKILLed before onboarding grace"),
-            }
-        });
+    match run.server.take() {
+        Some(server @ ServerHandle::Process(_)) => {
+            crate::work::spawn_daemon(server.finish("before onboarding"));
+        }
+        // Shared: it stays up for its other clients; the wizard and this session use a private child.
+        Some(ServerHandle::Shared) | None => {}
     }
     let (client, child, notifications, crash_rx) = match Client::spawn(run.launch.clone()).await {
         Ok(spawned) => spawned,
@@ -110,10 +109,12 @@ pub async fn onboarding_round(run: EventLoop, provider: Option<String>) -> Resul
     let status = match rpc::status(&client, provider.as_deref()).await {
         Ok(status) => status,
         Err(rpc::SetupError::Unavailable) => {
-            drop(run.terminal_guard);
-            crate::terminal::release(run.terminal);
-            crate::setup::exit::print_setup_unavailable(
-                "this app-server does not support the setup methods",
+            exit::restore_and_print(
+                run.terminal,
+                run.terminal_guard,
+                Some(&exit::setup_unavailable_message(
+                    "this app-server does not support the setup methods",
+                )),
             );
             reap_round_child(&client, child).await;
             return Ok(SetupRound::Exit(std::process::ExitCode::from(1)));
@@ -137,23 +138,17 @@ pub async fn onboarding_round(run: EventLoop, provider: Option<String>) -> Resul
     )
     .await?;
     match verdict {
-        // The messages printed inside the round; the terminal restore runs
-        // here, like every round exit.
-        SetupVerdict::Exit(code) => {
-            drop(run.terminal_guard);
-            crate::terminal::release(run.terminal);
+        // Restore the terminal once before printing the exit message.
+        SetupVerdict::Exit { code, message } => {
+            exit::restore_and_print(run.terminal, run.terminal_guard, message.as_deref());
             reap_round_child(&client, child).await;
             Ok(SetupRound::Exit(code))
         }
         // The continue-anyway warnings print in every mode; the round
         // owes them on the real terminal before the loop repaints.
-        SetupVerdict::Continue { warnings } => {
-            if let Some(message) = crate::setup::exit::warnings_message(&warnings) {
-                crate::setup::exit::print_pre_tui_warning(
-                    &message,
-                    &mut run.terminal,
-                    &mut run.terminal_guard,
-                )?;
+        SetupVerdict::Continue { outcome } => {
+            if let Some(message) = exit::warnings_message(&outcome.warnings) {
+                exit::print_pre_tui_warning(&message, &mut run.terminal, &mut run.terminal_guard)?;
             }
             // No respawn: the child the wizard talked to IS the session's child.
             adopt_and_retry(
@@ -174,10 +169,9 @@ pub async fn onboarding_round(run: EventLoop, provider: Option<String>) -> Resul
 /// the drop's SIGKILL.
 async fn reap_round_child(client: &Arc<Client>, child: crate::server::child::ChildHandle) {
     client.close_stdin().await;
-    match child.wait_with_grace().await {
-        Some(status) => tracing::debug!("app-server reaped after the onboarding exit: {status}"),
-        None => tracing::debug!("app-server SIGKILLed after the onboarding grace"),
-    }
+    ServerHandle::Process(child)
+        .finish("after onboarding exit")
+        .await;
 }
 
 /// Move the round's pre-wizard child into the loop it now serves, and
@@ -194,7 +188,7 @@ fn adopt_and_retry(
 ) {
     run.app.credential_client = Some(client.clone());
     run.client = client;
-    run.child = Some(child);
+    run.server = Some(ServerHandle::Process(child));
     run.crash_rx = crash_rx;
     // A worktree run's retry re-runs the settle wait inside the new
     // handshake, which needs the notification stream; the event loop reads

@@ -243,9 +243,11 @@ class OidcService:
         if self._require_flag:
             require_oidc_enabled()
 
-    async def start(self, *, flow: OidcFlowPreference | None = None) -> OidcAttempt:
+    async def start(
+        self, *, flow: OidcFlowPreference | None = None, delegated: bool = False
+    ) -> OidcAttempt:
         require_oidc_enabled()
-        selected_flow = resolve_oidc_flow(flow)
+        selected_flow = resolve_oidc_flow(flow, delegated=delegated)
         allow_browser_fallback = (
             selected_flow == "device" and not is_explicit_oidc_flow(flow)
         )
@@ -544,7 +546,11 @@ class OidcService:
             pass
 
     async def clear(self) -> None:
-        if self._require_flag and not oidc_enabled():
+        await self.clear_session()
+
+    async def clear_session(self, *, require_flag: bool | None = None) -> bool:
+        enforce_flag = self._require_flag if require_flag is None else require_flag
+        if enforce_flag and not oidc_enabled():
             if not has_configured_cli_oidc():
                 require_oidc_enabled()
         # Advance the slot generation and invalidate connection caches
@@ -566,9 +572,10 @@ class OidcService:
             self._notify_replaced_credentials(taken_tokens)
         if not taken_tokens:
             logger.info("OIDC sign-out skipped revocation: no readable stored session")
-            return
+            return False
         for tokens in taken_tokens:
             await self._revoke(tokens)
+        return True
 
     async def _revoke(self, tokens: OidcTokens) -> None:
         """Best-effort RFC 7009 revocation once the local session is gone."""
@@ -754,6 +761,10 @@ class OidcService:
                 )
                 if peer is not None:
                     return peer
+                await self._clear_rejected_tokens(
+                    expected=tokens,
+                    expected_generation=slot_gen,  # gitleaks:allow
+                )
                 raise OidcError(
                     "OIDC re-login required: refresh token rejected"
                 ) from None
@@ -780,6 +791,31 @@ class OidcService:
                     "OIDC credentials changed during refresh; retry or re-login"
                 )
             return updated, committed_session_generation
+
+    async def _clear_rejected_tokens(
+        self, *, expected: OidcTokens, expected_generation: int
+    ) -> None:
+        """Clear a permanently rejected OIDC token bundle unless superseded.
+
+        Keeps ``auth_mechanism.json`` intact so OIDC mode never silently falls
+        back to an API key while allowing ACP/CLI recovery to sign in again.
+        """
+        try:
+            cleared = await self.store.clear_if_current(
+                expected=expected, expected_generation=expected_generation
+            )
+        except OidcStorageError as exc:
+            logger.warning(
+                "Could not clear rejected OIDC credentials from storage: %s", exc
+            )
+            return
+        if cleared:
+            from vibe.setup.auth._cli_oidc_platform_credentials import (
+                clear_default_cli_tenant_resolver,
+            )
+
+            clear_default_cli_tenant_resolver()
+            self._notify_replaced_credentials((expected,))
 
     async def _exchange_refresh_token(self, tokens: OidcTokens) -> OidcTokens:
         assert tokens.refresh_token is not None

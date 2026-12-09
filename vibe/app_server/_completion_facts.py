@@ -19,6 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 import inspect
 import json
+import ssl
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx2
@@ -26,6 +27,9 @@ import httpx2
 from mistralai_vibe_local_harness.vibe import (
     LocalRuntimeAdapterConfig,
     adapter_capabilities,
+)
+from mistralai_vibe_local_harness.vibe._ssl import (
+    build_ssl_context as harness_ssl_context,
 )
 from mistralai_vibe_local_harness.vibe.completion_profile import (
     CATALOGUE_TIMEOUT_SECONDS,
@@ -81,7 +85,13 @@ from vibe.core.platform_auth._mistral import (
 from vibe.core.types import Backend
 from vibe.observability.logging import logger
 from vibe.utils.api_keys import resolve_api_key
-from vibe.utils.http import VibeAsyncHTTPClient, build_ssl_context, with_user_agent
+from vibe.utils.http import (
+    VibeAsyncHTTPClient,
+    client_certificate,
+    harness_client_certificate,
+    system_trust_store_enabled,
+    with_user_agent,
+)
 
 if TYPE_CHECKING:
     from vibe.core.config import VibeConfigSchema
@@ -799,7 +809,7 @@ async def _fetch(
     if not ok:
         return {}
     try:
-        client = VibeAsyncHTTPClient(verify=build_ssl_context())
+        client = VibeAsyncHTTPClient(verify=_provider_ssl_context())
     except Exception as error:
         # The client builds its proxy transports from the environment's
         # settings, so it can fail before any request: a proxy it cannot
@@ -815,6 +825,20 @@ async def _fetch(
             *(lookup_catalogue(fetcher, model) for model in models)
         )
         return dict(zip(models, lookups, strict=True))
+
+
+def _provider_ssl_context() -> ssl.SSLContext:
+    """The TLS context the Harness Runtime's completions use for the provider.
+
+    The catalogue is on the provider's server, so it trusts what completions
+    trust: with the system trust store off, Vibe's own context keeps only
+    certifi and strict RFC 5280 checks (ADR 0015), and a server that
+    completions reach could then fail the lookup and lose its context window.
+    """
+    return harness_ssl_context(
+        use_system_trust_store=system_trust_store_enabled(),
+        client_certificate=harness_client_certificate(client_certificate()),
+    )
 
 
 def _catalogue_endpoint(

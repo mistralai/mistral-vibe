@@ -166,6 +166,7 @@ async fn a_change_that_moves_the_picker_highlight_fetches_its_preview() {
     highlight_pick(&mut app, &PickerRow::Unpin { inert: false });
     let remaining = vec![registry("deploy", "global", 2, None)];
     let changed = Event::Changed {
+        tracked: None,
         outcome: Outcome::default(),
         installed: Ok(pins(remaining).into()),
     };
@@ -250,6 +251,7 @@ fn a_change_to_the_pin_on_screen_shows_its_new_body() {
     let screen = |app: &mut App| rows(&render(100, 40, |frame| app.draw(frame))).join("\n");
     assert!(screen(&mut app).contains("deploy v1"));
     let changed = Event::Changed {
+        tracked: None,
         outcome: Outcome::default(),
         installed: Ok(pins(vec![deploy("# deploy v2")]).into()),
     };

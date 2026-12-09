@@ -177,7 +177,7 @@ def test_an_unseen_model_input_reports_the_total_without_a_split() -> None:
     assert breakdown.categories == []
 
 
-def test_a_reading_zeroed_by_compaction_drops_the_replaced_split() -> None:
+def test_a_reading_zeroed_by_compaction_is_unmeasured_and_unsplit() -> None:
     # Compaction zeroes the usage without a new model input: the newest input
     # (in memory or saved for a resume) describes the context it replaced.
     breakdown = build_context_breakdown(
@@ -187,10 +187,22 @@ def test_a_reading_zeroed_by_compaction_drops_the_replaced_split() -> None:
         compaction_threshold=150_000,
     )
 
-    assert breakdown.measured is True
+    assert breakdown.measured is False
     assert breakdown.used_tokens == 0
     assert breakdown.categories == []
     assert breakdown.total_characters == 0
+
+
+def test_a_reading_without_input_tokens_is_unmeasured() -> None:
+    breakdown = build_context_breakdown(
+        _state(TokenUsage(input_tokens=0, output_tokens=50)),
+        payload=PayloadSizes(system=400, tools=300, skills=100, conversation=200),
+        context_window=200_000,
+        compaction_threshold=150_000,
+    )
+
+    assert breakdown.measured is False
+    assert breakdown.categories == []
 
 
 def test_threshold_is_clamped_to_the_window() -> None:

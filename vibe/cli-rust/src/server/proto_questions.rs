@@ -8,6 +8,8 @@ pub struct QuestionChoice {
     pub label: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub recommended: bool,
 }
 
 /// One question of a request (`UserQuestion`).
@@ -15,6 +17,8 @@ pub struct QuestionChoice {
 #[serde(rename_all = "camelCase")]
 pub struct UserQuestion {
     pub question: String,
+    #[serde(default)]
+    pub context: String,
     #[serde(default)]
     pub header: String,
     pub options: Vec<QuestionChoice>,

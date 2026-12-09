@@ -1,0 +1,425 @@
+//! Pure logic tests for the OIDC soft-migration prompt state, gates, navigation, and events.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde_json::json;
+use tokio::sync::mpsc;
+use vibe_rs::app::{App, Severity};
+use vibe_rs::clock;
+use vibe_rs::event_loop;
+use vibe_rs::focus::Focus;
+use vibe_rs::message_queue::{Prompt, QueueItem};
+use vibe_rs::oidc_migration::{self, cache, Event, Phase, SignInView};
+use vibe_rs::server::{CliAuthMechanism, Client};
+use vibe_rs::setup::auth::sign_in_flow::{SignInEvent, SignInStatus, StoredApiKeyRemoval};
+use vibe_rs::telemetry;
+
+use crate::common::entries::assistant;
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+#[test]
+fn suppression_state_respects_cooldown_window() {
+    assert!(!cache::is_suppressed_state(None, 1_000));
+    assert!(cache::is_suppressed_state(Some(2_000), 1_000));
+    assert!(!cache::is_suppressed_state(Some(2_000), 2_000));
+    assert!(!cache::is_suppressed_state(Some(2_000), 3_000));
+}
+
+#[test]
+fn server_offers_migration_requires_explicit_true() {
+    assert!(oidc_migration::server_offers_migration(&json!({
+        "offerOidcMigration": true
+    })));
+    assert!(oidc_migration::server_offers_migration(&json!({
+        "status": "unavailable",
+        "offerOidcMigration": true
+    })));
+    assert!(!oidc_migration::server_offers_migration(&json!({
+        "offerOidcMigration": false
+    })));
+    assert!(!oidc_migration::server_offers_migration(&json!({
+        "status": "ready"
+    })));
+    assert!(!oidc_migration::server_offers_migration(&json!({
+        "status": "unavailable"
+    })));
+}
+
+#[test]
+fn should_offer_allows_unavailable_account_status_when_dual_provider_is_eligible() {
+    let mut app = App::default();
+    app.session.fresh_for_oidc_migration = true;
+    let dual_provider_account = json!({
+        "status": "unavailable",
+        "plan": { "kind": "chat", "name": "INDIVIDUAL", "title": "Pro" },
+        "apiKey": { "preview": "****2345", "scope": "vibe" },
+        "offerOidcMigration": true
+    });
+    assert!(oidc_migration::should_offer(
+        &app,
+        &dual_provider_account,
+        true,
+        1_000
+    ));
+}
+
+#[test]
+fn should_offer_rejects_non_fresh_or_busy_or_non_tty_sessions() {
+    let eligible_account = json!({ "offerOidcMigration": true });
+    let ineligible_account = json!({ "offerOidcMigration": false });
+
+    // Non-TTY rejected.
+    let mut app = App::default();
+    app.session.fresh_for_oidc_migration = true;
+    assert!(!oidc_migration::should_offer(
+        &app,
+        &eligible_account,
+        false,
+        1_000
+    ));
+
+    // Non-fresh session (e.g. --resume, --continue, initial prompt) rejected.
+    app.session.fresh_for_oidc_migration = false;
+    assert!(!oidc_migration::should_offer(
+        &app,
+        &eligible_account,
+        true,
+        1_000
+    ));
+
+    // Server flag false rejected.
+    app.session.fresh_for_oidc_migration = true;
+    assert!(!oidc_migration::should_offer(
+        &app,
+        &ineligible_account,
+        true,
+        1_000
+    ));
+
+    // Already offered this session rejected.
+    app.oidc_migration.offered_this_session = true;
+    assert!(!oidc_migration::should_offer(
+        &app,
+        &eligible_account,
+        true,
+        1_000
+    ));
+    app.oidc_migration.offered_this_session = false;
+
+    // Non-empty composer rejected so we never steal focus mid-typing.
+    app.chat_input.input = "hello".to_owned();
+    assert!(!oidc_migration::should_offer(
+        &app,
+        &eligible_account,
+        true,
+        1_000
+    ));
+    app.chat_input.input.clear();
+
+    // Another surface focused rejected.
+    app.theme_picker.open = true;
+    assert!(!oidc_migration::should_offer(
+        &app,
+        &eligible_account,
+        true,
+        1_000
+    ));
+    app.theme_picker.open = false;
+
+    // Queued prompt rejected.
+    app.queue.items.push(QueueItem {
+        queue_item_id: None,
+        message_id: "q1".into(),
+        server_message_id: "q1".into(),
+        prompt: Prompt::from("hi".to_owned()),
+        mentions: None,
+        sent: false,
+        ever_sent: false,
+        revision: 0,
+        replacing: false,
+    });
+    assert!(!oidc_migration::should_offer(
+        &app,
+        &eligible_account,
+        true,
+        1_000
+    ));
+    app.queue.items.clear();
+
+    // Server history entries rejected.
+    app.view
+        .transcript
+        .add(&assistant("m1", "hi").completed().wrapped());
+    assert!(!oidc_migration::should_offer(
+        &app,
+        &eligible_account,
+        true,
+        1_000
+    ));
+}
+
+#[tokio::test]
+async fn typing_printable_text_dismisses_prompt_and_forwards_to_composer_even_during_input_guard() {
+    let client = Arc::new(Client::stub());
+    let mut app = App::default();
+    app.oidc_migration.open = true;
+    app.oidc_migration.offered_this_session = true;
+    app.oidc_migration.phase = Phase::Prompt;
+    app.oidc_migration
+        .list
+        .select(oidc_migration::DEFAULT_CHOICE);
+    app.oidc_migration.opened_at = Some(clock::now());
+    assert_eq!(app.focus(), Focus::OidcMigration);
+
+    // Non-printable and modified keys do not dismiss the prompt.
+    event_loop::route_key(&mut app, &client, key(KeyCode::Up));
+    event_loop::route_key(&mut app, &client, key(KeyCode::Down));
+    event_loop::route_key(&mut app, &client, key(KeyCode::Tab));
+    event_loop::route_key(
+        &mut app,
+        &client,
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
+    );
+    assert!(app.oidc_migration.open);
+    assert_eq!(app.chat_input.input, "");
+
+    // Typing printable text closes the prompt immediately (even within the 400ms guard)
+    // and forwards every character straight to the composer.
+    for ch in "fix the failing test".chars() {
+        event_loop::route_key(&mut app, &client, key(KeyCode::Char(ch)));
+    }
+    assert!(!app.oidc_migration.open);
+    assert_eq!(app.focus(), Focus::Composer);
+    assert_eq!(app.chat_input.input, "fix the failing test");
+    assert!(matches!(app.oidc_migration.phase, Phase::Prompt));
+
+    // A trailing Enter acts on the composer instead of launching OIDC sign-in.
+    event_loop::route_key(&mut app, &client, key(KeyCode::Enter));
+    assert!(!app.oidc_migration.open);
+    assert!(matches!(app.oidc_migration.phase, Phase::Prompt));
+}
+
+#[test]
+fn pasting_text_dismisses_prompt_and_forwards_to_composer_even_during_input_guard() {
+    let client = Arc::new(Client::stub());
+    let mut app = App::default();
+    app.oidc_migration.open = true;
+    app.oidc_migration.offered_this_session = true;
+    app.oidc_migration.phase = Phase::Prompt;
+    app.oidc_migration.opened_at = Some(clock::now());
+
+    // Empty paste does not dismiss the prompt.
+    event_loop::route_paste(&mut app, &client, String::new());
+    assert!(app.oidc_migration.open);
+
+    event_loop::route_paste(&mut app, &client, "fix the failing test".into());
+    assert!(!app.oidc_migration.open);
+    assert_eq!(app.focus(), Focus::Composer);
+    assert_eq!(app.chat_input.input, "fix the failing test");
+    assert!(matches!(app.oidc_migration.phase, Phase::Prompt));
+
+    // During SigningIn, typing and pasting do not dismiss the overlay.
+    app.oidc_migration.open = true;
+    app.oidc_migration.phase = Phase::SigningIn(SignInView::default());
+    app.chat_input.input.clear();
+    event_loop::route_key(&mut app, &client, key(KeyCode::Char('a')));
+    event_loop::route_paste(&mut app, &client, "more text".into());
+    assert!(app.oidc_migration.open);
+    assert_eq!(app.chat_input.input, "");
+}
+
+#[test]
+fn input_guard_absorbs_enter_and_esc_during_grace_window() {
+    let t0 = clock::now();
+    assert!(oidc_migration::is_input_guarded_at(
+        Some(t0),
+        t0 + Duration::from_millis(399)
+    ));
+    assert!(!oidc_migration::is_input_guarded_at(
+        Some(t0),
+        t0 + oidc_migration::INPUT_GUARD
+    ));
+    assert!(!oidc_migration::is_input_guarded_at(None, t0));
+
+    let client = Arc::new(Client::stub());
+    let mut app = App::default();
+    app.oidc_migration.open = true;
+    app.oidc_migration.phase = Phase::Prompt;
+    app.oidc_migration
+        .list
+        .select(oidc_migration::DEFAULT_CHOICE);
+    app.oidc_migration.opened_at = Some(clock::now());
+
+    // Enter and Esc are ignored while inside the 400ms grace window.
+    oidc_migration::handle_key(&mut app, &client, key(KeyCode::Enter));
+    oidc_migration::handle_key(&mut app, &client, key(KeyCode::Esc));
+    assert!(app.oidc_migration.open);
+    assert!(matches!(app.oidc_migration.phase, Phase::Prompt));
+    assert_eq!(app.oidc_migration.list.selected(), 0);
+}
+
+#[test]
+fn apply_event_folds_device_flow_and_completion_rebinds_client_mechanism() {
+    let client = Arc::new(Client::stub());
+    client.set_cli_auth_mechanism(CliAuthMechanism::ApiKey);
+    let mut app = App::default();
+    let (tx, mut rx) = mpsc::channel(16);
+    app.telemetry_tx = Some(tx);
+    app.oidc_migration.open = true;
+    app.oidc_migration.generation = 4;
+    app.oidc_migration.phase = Phase::SigningIn(SignInView::default());
+
+    // Stale generation is ignored.
+    oidc_migration::apply_event(
+        &mut app,
+        &client,
+        Event {
+            generation: 3,
+            event: SignInEvent::DeviceFlowStarted,
+        },
+    );
+    if let Phase::SigningIn(view) = &app.oidc_migration.phase {
+        assert!(!view.is_device_flow);
+    }
+
+    oidc_migration::apply_event(
+        &mut app,
+        &client,
+        Event {
+            generation: 4,
+            event: SignInEvent::DeviceCodeReady {
+                verification_uri: "https://auth.mistral.ai/device".into(),
+                verification_uri_complete: Some(
+                    "https://auth.mistral.ai/device?user_code=ABCD-1234".into(),
+                ),
+                user_code: "ABCD-1234".into(),
+            },
+        },
+    );
+    if let Phase::SigningIn(view) = &app.oidc_migration.phase {
+        assert!(view.is_device_flow);
+        assert_eq!(view.user_code.as_deref(), Some("ABCD-1234"));
+    } else {
+        panic!("expected SigningIn phase");
+    }
+
+    oidc_migration::apply_event(
+        &mut app,
+        &client,
+        Event {
+            generation: 4,
+            event: SignInEvent::StatusChanged(SignInStatus::Exchanging),
+        },
+    );
+    if let Phase::SigningIn(view) = &app.oidc_migration.phase {
+        assert_eq!(view.status, "Completing sign-in...");
+    }
+
+    oidc_migration::apply_event(
+        &mut app,
+        &client,
+        Event {
+            generation: 4,
+            event: SignInEvent::OidcCompleted {
+                cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
+                stored_api_key_removal: Some(StoredApiKeyRemoval::Removed),
+            },
+        },
+    );
+    assert!(!app.oidc_migration.open);
+    assert_eq!(client.cli_auth_mechanism(), Some(CliAuthMechanism::Oidc));
+    let notice = app
+        .overlays
+        .notice
+        .as_ref()
+        .expect("inline completion notice");
+    assert_eq!(notice.text, "Switched to Mistral account sign-in (OIDC)");
+    assert_eq!(notice.severity, Severity::Information);
+    let event = rx.try_recv().expect("outcome telemetry emitted");
+    assert_eq!(event.name, telemetry::event::OIDC_MIGRATION_OUTCOME);
+    assert_eq!(event.properties.get("outcome"), Some(&json!("completed")));
+    assert_eq!(
+        event.properties.get("api_key_removal"),
+        Some(&json!("removed"))
+    );
+}
+
+#[test]
+fn apply_event_reports_kept_api_key_on_account_mismatch_and_unverified() {
+    let client = Arc::new(Client::stub());
+    for (removal, expected_wire, expected_substr) in [
+        (
+            StoredApiKeyRemoval::AccountMismatch,
+            "account_mismatch",
+            "belongs to a different workspace or account",
+        ),
+        (
+            StoredApiKeyRemoval::Unverified,
+            "unverified",
+            "Could not verify account ownership",
+        ),
+        (
+            StoredApiKeyRemoval::Failed,
+            "failed",
+            "Could not remove your local stored API key",
+        ),
+        (
+            StoredApiKeyRemoval::Skipped,
+            "skipped",
+            "Your local API key was kept",
+        ),
+    ] {
+        let mut app = App::default();
+        let (tx, mut rx) = mpsc::channel(16);
+        app.telemetry_tx = Some(tx);
+        app.oidc_migration.open = true;
+        app.oidc_migration.generation = 2;
+        app.oidc_migration.phase = Phase::SigningIn(SignInView::default());
+
+        oidc_migration::apply_event(
+            &mut app,
+            &client,
+            Event {
+                generation: 2,
+                event: SignInEvent::OidcCompleted {
+                    cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
+                    stored_api_key_removal: Some(removal),
+                },
+            },
+        );
+        let event = rx.try_recv().expect("outcome telemetry emitted");
+        assert_eq!(event.name, telemetry::event::OIDC_MIGRATION_OUTCOME);
+        assert_eq!(event.properties.get("outcome"), Some(&json!("completed")));
+        assert_eq!(
+            event.properties.get("api_key_removal"),
+            Some(&json!(expected_wire))
+        );
+        let last_id = app
+            .view
+            .transcript
+            .entry_count()
+            .checked_sub(1)
+            .and_then(|i| app.view.transcript.entry(i))
+            .expect("status entry")
+            .id
+            .to_owned();
+        let text = app
+            .view
+            .transcript
+            .entry_raw(&last_id)
+            .expect("raw entry")
+            .to_string();
+        assert!(
+            text.contains(expected_substr),
+            "expected {expected_substr:?} in {text}"
+        );
+        let notice = app.overlays.notice.as_ref().expect("inline warning notice");
+        assert_eq!(notice.text, "Switched to Mistral account sign-in (OIDC)");
+        assert_eq!(notice.severity, Severity::Warning);
+    }
+}

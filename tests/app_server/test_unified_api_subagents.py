@@ -43,10 +43,12 @@ from tests.app_server._session_api_harness import (
 from tests.app_server.test_unified_api_telemetry import _bash_call, _usage
 from tests.conftest import build_test_vibe_config
 from tests.core.telemetry.test_telemetry_send import _original_send_telemetry_event
+from tests.stubs.app_server import FakeSessionBackendServices
 from tests.stubs.subagent_programs import spawn_only, spawn_two
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._session_api_session import context_size
 from vibe.app_server._session_backend_port import SessionBackendEvent
+from vibe.app_server._target_observations import CompactionRecord
 from vibe.app_server.events import (
     ChildSessionUpdated,
     SessionSnapshot,
@@ -59,11 +61,13 @@ from vibe.app_server.models import (
     TextContentBlock,
 )
 from vibe.app_server.protocol import (
+    ArtifactCreatedParams,
     PageRequest,
     SessionOptions,
     SessionReadParams,
     TurnStartParams,
 )
+from vibe.core.git.forge_sync import ForgeSyncError
 
 
 class _RootSpawnsHeldChild:
@@ -687,6 +691,131 @@ async def test_child_re_adoption_seeds_completed_effects_without_re_emitting(
 
 
 @pytest.mark.asyncio
+async def test_target_adoption_reports_only_what_this_process_ran_unreported(
+    root: ApiAdapter, telemetry_events: list[dict[str, Any]]
+) -> None:
+    """*Prepare*: A followed target subagent whose history holds a bash call
+        this process ran, a failed automatic compaction it ran, and an older
+        call it did not run. A target Session has no execution metadata: the
+        observations name what ran here.
+    *Do*: Adopt that history, publish its entries again, then adopt it once
+        more after the subagent was forgotten.
+    *Assert*: The call and the compaction this process ran are reported once,
+        with the observations' model, threshold and reason; the older call
+        never is.
+    """
+    adapter = root.adapter
+    child_id = (await _spawn_child(root)).child_id
+    api = adapter._api_path
+    assert api is not None
+    older_call, older_result = _bash_call("older-call", "echo old", "old output")
+    call, result = _bash_call("settled-call", "echo settled", "settled output")
+    older_call, older_result, call, result = (
+        entry.model_copy(update={"index": index, "turn_id": "child-turn"})
+        for index, entry in zip(
+            (68, 69, 71, 72), (older_call, older_result, call, result), strict=True
+        )
+    )
+    question = MessageHistoryEntry.model_validate({
+        "id": "child-question",
+        "index": 70,
+        "turn_id": "child-turn",
+        "generation_status": "complete",
+        "created_at": 1,
+        "updated_at": 1,
+        "role": "user",
+        "content": [{"type": "text", "text": "child task"}],
+    })
+    compaction = CheckpointHistoryEntry(
+        id="history:compaction-1",
+        index=73,
+        turn_id="child-turn",
+        generation_status="complete",
+        created_at=1,
+        updated_at=2,
+        checkpoint_kind="compaction",
+        details={"outcome": "failed", "code": "invalid_compaction_summary"},
+    )
+    read, extensions = await api._read(child_id, 100)
+    assert read.state.history is not None
+    history = read.state.history.model_copy(
+        update={
+            "items": [
+                *read.state.history.items,
+                older_call,
+                older_result,
+                question,
+                call,
+                result,
+                compaction,
+            ]
+        }
+    )
+    read = read.model_copy(
+        update={"state": read.state.model_copy(update={"history": history})}
+    )
+    api.commands._on_target = True
+    facts = adapter._target_facts
+    facts.called(child_id, "child-model", 4321)
+    facts.ran(child_id, "settled-call")
+    facts.compacted(
+        CompactionRecord(
+            session_id=child_id,
+            turn_id="child-turn",
+            compaction_id="compaction-1",
+            context={},
+            succeeded=False,
+            compaction_threshold=5000,
+            reason="empty_summary",
+        )
+    )
+    reported = {
+        "vibe.tool_call_finished",
+        "vibe.auto_compact_triggered",
+        "vibe.compaction_failed",
+    }
+    before = len(telemetry_events)
+
+    await api._adopt_child(child_id, read, extensions)
+    await _flush_child_telemetry(adapter)
+    sent = [e for e in telemetry_events[before:] if e["event_name"] in reported]
+    await _publish_child(
+        adapter,
+        child_id,
+        HistoryEntryCompletedEvent(entry=older_result),
+        HistoryEntryCompletedEvent(entry=result),
+        HistoryEntryCompletedEvent(entry=compaction),
+    )
+    await _flush_child_telemetry(adapter)
+    api.forget_child(child_id)
+    await api._adopt_child(child_id, read, extensions)
+    await _flush_child_telemetry(adapter)
+
+    assert [e for e in telemetry_events[before:] if e["event_name"] in reported] == sent
+    finished = [
+        e["properties"] for e in sent if e["event_name"] == "vibe.tool_call_finished"
+    ]
+    assert len(finished) == 1
+    assert finished[0]["session_id"] == child_id
+    assert finished[0]["parent_session_id"] == adapter.session_id
+    assert finished[0]["message_id"] == "child-question"
+    assert finished[0]["model"] == "child-model"
+    triggered = [
+        e["properties"]
+        for e in sent
+        if e["event_name"] == "vibe.auto_compact_triggered"
+    ]
+    assert len(triggered) == 1
+    assert triggered[0]["nb_context_tokens_before"] == 4321
+    assert triggered[0]["auto_compact_threshold"] == 5000
+    assert triggered[0]["status"] == "failure"
+    failures = [
+        e["properties"] for e in sent if e["event_name"] == "vibe.compaction_failed"
+    ]
+    assert [f["reason"] for f in failures] == ["empty_summary"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("delay_first_read", [False, True])
 @pytest.mark.parametrize(
     "tool", ["read_file", "run_typescript", "search_tool_functions"]
@@ -1268,30 +1397,36 @@ async def test_core_input_rollback_preserves_a_concurrent_execution_capture(
     def fail(*args: Any) -> None:
         raise OSError("test journal failure")
 
+    async def steer() -> Any:
+        # Production callers of ``_apply`` hold the Runtime lock.
+        async with runtime._lock:
+            return await runtime._apply_core_input(
+                RustUserMessageEvent(
+                    turn_id=action.turn_id,
+                    content=[RustTextContentBlock(text="steer")],
+                    mode="steer",
+                )
+            )
+
     monkeypatch.setattr(runtime, "_persist_plain_core_transition", paused)
     monkeypatch.setattr(runtime._store, "record_core_input", fail)
-    pending = asyncio.create_task(
-        runtime._apply_core_input(
-            RustUserMessageEvent(
-                turn_id=action.turn_id,
-                content=[RustTextContentBlock(text="steer")],
-                mode="steer",
+    pending = asyncio.create_task(steer())
+    try:
+        await entered.wait()
+        assert runtime._lock.locked()
+        if compaction:
+            action = action.model_copy(
+                update={
+                    "purpose": "compaction",
+                    "compaction_id": "concurrent-compaction",
+                    "attempt": 1,
+                    "trigger": "automatic",
+                }
             )
-        )
-    )
-    await entered.wait()
-    if compaction:
-        action = action.model_copy(
-            update={
-                "purpose": "compaction",
-                "compaction_id": "concurrent-compaction",
-                "attempt": 1,
-                "trigger": "automatic",
-            }
-        )
-    runtime._capture_execution_model(action, "model-A")
-    captured = dict(runtime._execution_metadata)
-    release.set()
+        runtime._capture_execution_model(action, "model-A")
+        captured = dict(runtime._execution_metadata)
+    finally:
+        release.set()
     with pytest.raises(OSError, match="test journal failure"):
         await pending
     if compaction:
@@ -2237,20 +2372,24 @@ async def test_execution_rollback_keeps_the_session_retained_map_identity(
     def fail(*args: Any) -> None:
         raise OSError("test journal failure")
 
-    with monkeypatch.context() as patched:
-        patched.setattr(runtime, "_persist_plain_core_transition", paused)
-        patched.setattr(runtime._store, "record_core_input", fail)
-        pending = asyncio.create_task(
-            runtime._apply_core_input(
+    async def steer() -> Any:
+        # Production callers of ``_apply`` hold the Runtime lock.
+        async with runtime._lock:
+            return await runtime._apply_core_input(
                 RustUserMessageEvent(
                     turn_id=action.turn_id,
                     content=[RustTextContentBlock(text="steer")],
                     mode="steer",
                 )
             )
-        )
+
+    with monkeypatch.context() as patched:
+        patched.setattr(runtime, "_persist_plain_core_transition", paused)
+        patched.setattr(runtime._store, "record_core_input", fail)
+        pending = asyncio.create_task(steer())
         try:
             await entered.wait()
+            assert runtime._lock.locked()
             runtime._capture_execution_model(action, "compaction-model")
         finally:
             release.set()
@@ -2517,22 +2656,21 @@ async def test_followed_child_execution_facts_survive_close_before_stream_drain(
             for e in telemetry_events[before:]
         )
 
-        drain.set()
-        assert child_transport._pump is not None
-        await child_transport._pump
-        gc.collect()
-        assert runtime_ref() is None
         replay = []
         batch_events = api._batch_events
 
         async def remember(streams: Any, batch: Any) -> Any:
             if batch.session_id == child_id:
                 replay.append(batch.batch)
-            async for event in batch_events(streams, batch):
-                yield event
+            return await batch_events(streams, batch)
 
         with monkeypatch.context() as patched:
             patched.setattr(api, "_batch_events", remember)
+            drain.set()
+            assert child_transport._pump is not None
+            await child_transport._pump
+            gc.collect()
+            assert runtime_ref() is None
             async with forwarding(harness) as delivered:
                 async with asyncio.timeout(5):
                     while (
@@ -2545,6 +2683,7 @@ async def test_followed_child_execution_facts_survive_close_before_stream_drain(
                         == "running"
                     ):
                         await asyncio.sleep(0.01)
+                await api.flush_events()
                 assert any(
                     event.child_session
                     and event.session_id == child_id
@@ -2881,3 +3020,211 @@ async def test_child_mid_batch_telemetry_fault_preserves_other_effects_and_deliv
         assert telemetry_events[before:] == sent
         assert lookups.call_count == lookup_count
         assert emits.call_count == emit_count
+
+
+def _record_artifacts(
+    adapter: Any, monkeypatch: pytest.MonkeyPatch
+) -> FakeSessionBackendServices:
+    from vibe.app_server import _pull_request_cache as cache_module
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise ForgeSyncError("no provider read in tests")
+
+    monkeypatch.setattr(cache_module, "find_cli_binary", lambda name: name)
+    monkeypatch.setattr(cache_module, "read_github_checks", fail)
+    monkeypatch.setattr(cache_module, "read_github_pull_requests", fail)
+    services = FakeSessionBackendServices()
+    adapter._services = services
+    return services
+
+
+def _created_artifacts(
+    services: FakeSessionBackendServices,
+) -> list[ArtifactCreatedParams]:
+    return [
+        cast(ArtifactCreatedParams, params)
+        for method, params in services.notifications
+        if method == "artifacts/created"
+    ]
+
+
+def _pr_creation(call_id: str, number: int) -> list[Any]:
+    return _bash_call(
+        call_id,
+        "gh pr create --fill",
+        f"https://github.com/mistralai/vibe/pull/{number}\n",
+        returncode=0,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("subscribed", [True, False])
+async def test_a_pr_a_subagent_creates_is_attached_to_the_root(
+    root: ApiAdapter, monkeypatch: pytest.MonkeyPatch, subscribed: bool
+) -> None:
+    adapter = root.adapter
+    api = adapter._api_path
+    assert api is not None
+    child_id = (await _spawn_child(root)).child_id
+    if not subscribed:
+        await _until_turn_completed(root)
+        await cast(Any, root.events).aclose()
+    assert api._has_client_consumers() is subscribed
+    services = _record_artifacts(adapter, monkeypatch)
+    call, result = _pr_creation("child-pr", 7)
+
+    await _publish_child(
+        adapter,
+        child_id,
+        HistoryEntryAddedEvent(entry=call),
+        HistoryEntryAddedEvent(entry=result),
+    )
+    await _publish_child(adapter, child_id, HistoryEntryCompletedEvent(entry=result))
+
+    artifacts = adapter._artifact_service.list_artifacts()
+    assert [a.external_key for a in artifacts] == ["github.com/mistralai/vibe/pull/7"]
+    assert [a.session_id for a in artifacts] == [adapter.session_id]
+    created = _created_artifacts(services)
+    assert [params.session_id for params in created] == [adapter.session_id]
+    assert (
+        created[0].artifact.external_url == "https://github.com/mistralai/vibe/pull/7"
+    )
+
+
+async def _adopt_with(api: Any, child_id: str, *entries: Any) -> None:
+    read, extensions = await api._read(child_id, 100)
+    assert read.state.history is not None
+    history = read.state.history.model_copy(
+        update={"items": [*read.state.history.items, *entries]}
+    )
+    read = read.model_copy(
+        update={"state": read.state.model_copy(update={"history": history})}
+    )
+    await api._adopt_child(child_id, read, extensions)
+
+
+@pytest.mark.asyncio
+async def test_an_adopted_subagent_history_is_not_detected_again_but_the_root_is(
+    root: ApiAdapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = root.adapter
+    api = adapter._api_path
+    assert api is not None
+    child_id = (await _spawn_child(root)).child_id
+    services = _record_artifacts(adapter, monkeypatch)
+    call, result = _pr_creation("shared-pr", 8)
+    # A fresh process adopts the subagent with its history for the first time.
+    adapter._shell_seeded_children.clear()
+
+    await _adopt_with(api, child_id, call, result)
+    await _publish_child(
+        adapter,
+        child_id,
+        HistoryEntryCompletedEvent(entry=result.model_copy(update={"updated_at": 3})),
+    )
+
+    assert adapter._artifact_service.list_artifacts() == []
+    assert _created_artifacts(services) == []
+
+    await publish(
+        adapter,
+        StreamBatches(adapter.session_id).batch(
+            HistoryEntryAddedEvent(entry=call), HistoryEntryAddedEvent(entry=result)
+        ),
+    )
+
+    assert [a.external_key for a in adapter._artifact_service.list_artifacts()] == [
+        "github.com/mistralai/vibe/pull/8"
+    ]
+    assert [params.session_id for params in _created_artifacts(services)] == [
+        adapter.session_id
+    ]
+    assert {
+        (adapter.session_id, "effect-shared-pr"),
+        (child_id, "effect-shared-pr"),
+    } <= adapter._processed_effect_ids
+
+
+@pytest.mark.asyncio
+async def test_a_subagent_first_read_without_history_does_not_detect_its_past(
+    root: ApiAdapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = root.adapter
+    api = adapter._api_path
+    assert api is not None
+    child_id = (await _spawn_child(root)).child_id
+    services = _record_artifacts(adapter, monkeypatch)
+    call, result = _pr_creation("old-pr", 11)
+    adapter._shell_seeded_children.clear()
+    read, extensions = await api._read(child_id, 100)
+    without_history = read.model_copy(
+        update={"state": read.state.model_copy(update={"history": None})}
+    )
+
+    await api._adopt_child(child_id, without_history, extensions)
+    await _adopt_with(api, child_id, call, result)
+    await _publish_child(
+        adapter,
+        child_id,
+        HistoryEntryCompletedEvent(entry=result.model_copy(update={"updated_at": 3})),
+    )
+
+    assert adapter._artifact_service.list_artifacts() == []
+    assert _created_artifacts(services) == []
+
+
+@pytest.mark.asyncio
+async def test_a_subagent_pr_made_while_the_stream_was_down_is_detected_on_the_re_read(
+    root: ApiAdapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = root.adapter
+    api = adapter._api_path
+    assert api is not None
+    child_id = (await _spawn_child(root)).child_id
+    services = _record_artifacts(adapter, monkeypatch)
+    call, result = _pr_creation("gap-pr", 10)
+
+    await _adopt_with(api, child_id, call, result)
+    await _publish_child(
+        adapter,
+        child_id,
+        HistoryEntryCompletedEvent(entry=result.model_copy(update={"updated_at": 3})),
+    )
+    await _adopt_with(api, child_id, call, result)
+    await _publish_child(
+        adapter,
+        child_id,
+        HistoryEntryCompletedEvent(entry=result.model_copy(update={"updated_at": 4})),
+    )
+
+    assert [a.external_key for a in adapter._artifact_service.list_artifacts()] == [
+        "github.com/mistralai/vibe/pull/10"
+    ]
+    assert [params.session_id for params in _created_artifacts(services)] == [
+        adapter.session_id
+    ]
+
+
+@pytest.mark.asyncio
+async def test_subagent_prs_are_not_collected_with_pr_monitoring_off(
+    root: ApiAdapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = root.adapter
+    child_id = (await _spawn_child(root)).child_id
+    services = _record_artifacts(adapter, monkeypatch)
+    await adapter._context.config_orchestrator.set_field(
+        "/enable_pr_monitoring", False, target_layer="overrides"
+    )
+    call, result = _pr_creation("child-pr", 9)
+
+    await _publish_child(
+        adapter,
+        child_id,
+        HistoryEntryAddedEvent(entry=call),
+        HistoryEntryAddedEvent(entry=result),
+    )
+
+    assert adapter._pending_shell_effects == []
+    assert not any(key[0] == child_id for key in adapter._processed_effect_ids)
+    assert adapter._artifact_service.list_artifacts() == []
+    assert _created_artifacts(services) == []

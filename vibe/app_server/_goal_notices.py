@@ -18,6 +18,8 @@ from vibe.app_server.models import (
 )
 
 __all__ = [
+    "GOAL_CONTINUATION_ID_PREFIX",
+    "MODEL_GOAL_SET_ID_PREFIX",
     "GoalNotice",
     "change_notice",
     "continuation_notice",
@@ -25,6 +27,12 @@ __all__ = [
     "with_block_cause",
     "with_turn_failure",
 ]
+
+# The id of a continuation's hidden message, and of its notice, starts so.
+GOAL_CONTINUATION_ID_PREFIX = "goal-continuation-"
+# The id of the "set" notice of a goal the model created starts so: a rewind
+# goes back before the user's message that asked for it, not to the notice.
+MODEL_GOAL_SET_ID_PREFIX = "goal-notice-model-"
 
 # The turn error quoted in a notice: enough to name the cause, a row or two.
 MAX_NOTICE_ERROR_CHARS = 300
@@ -35,6 +43,8 @@ class GoalNotice:
     message: str
     detail: GoalNoticeDetail
     level: str = "info"
+    # The history entry id to record it under; a fresh one when unset.
+    entry_id: str | None = None
 
 
 _USER_EVENTS: dict[str, GoalNoticeEvent] = {

@@ -23,6 +23,7 @@ from vibe.core.paths import (
 )
 from vibe.core.trusted_folders import TrustedFoldersManager, trusted_folders_manager
 from vibe.utils.io import read_safe
+from vibe.utils.session_environment import fallback_cwd
 
 FileSource = Literal["user", "project"]
 
@@ -85,7 +86,7 @@ class HarnessFilesManager:
         if self.cwd is not None:
             return self.cwd
         try:
-            return Path.cwd()
+            return fallback_cwd()
         except FileNotFoundError:
             # The process cwd was deleted while Vibe runs: it holds no project files.
             return None

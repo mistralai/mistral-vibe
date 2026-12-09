@@ -1,7 +1,7 @@
 """The app server's background worker: one child process, started on first use.
 
-Background work (worktree reaps and retention first; PR discovery, git status
-and other walks over every session next) runs Python for seconds at a time.
+Background work (worktree reaps and retention first; git status and other
+walks over every session next) runs Python for seconds at a time.
 On a thread of the app server it would hold the GIL that every session of a
 multiplexed process shares, and freeze them all while it runs; a process of
 its own does not.

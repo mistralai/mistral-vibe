@@ -20,9 +20,11 @@ The public Python facades are `AppServerHost`, `AppServerSession`,
 not Runtime/Core objects or registries. Launch and setup code may perform
 pre-session bootstrap without owning a live session.
 
-Serialized in-process queues and newline-delimited stdio share JSON-RPC 2.0
-models and handlers. In-process calls do not bypass serialization. Transport
-queues are bounded; the stdio writer preserves order and applies backpressure.
+Serialized in-process queues, newline-delimited stdio and the
+[shared app server](#shared-app-server)'s local socket or named pipe share
+JSON-RPC 2.0 models and handlers. In-process calls do not bypass
+serialization. Transport queues are bounded; the stdio writer preserves order
+and applies backpressure.
 Stdout carries JSON-RPC only; human logs use stderr or the configured log file.
 
 The client's reader-to-`incoming()` handoff is intentionally unbounded. The
@@ -38,7 +40,15 @@ Each connection follows this order:
 1. Send `initialize` with client identity and advertised capabilities, and
    optionally `account` (`{organizationId, workspaceId, userId}` or `null`):
    opaque strings naming the account the client is signed in to.
-2. Receive server identity, protocol version, methods, callbacks and transports.
+2. Receive server identity (`serverInfo`), wire protocol version
+   (`protocolVersion`, currently `1`), process identity (`processId`),
+   credential acknowledgement (`platformCredentials`) and, on CLI connections,
+   the bound auth mechanism (`cliAuthMechanism`). `protocolVersion` is
+   response-only so older servers whose `InitializeParams` rejects unknown
+   fields never reject newer clients. Older servers omit `protocolVersion`
+   (`None`/`undefined`), and their `events/read` is an empty stub that never
+   returns `stale_cursor`, so clients must use `session/read` for recovery when
+   `protocolVersion` is absent.
 3. Send `initialized`.
 4. Use passive host operations, or open a session through `session/start`,
    `session/resume` or `session/continue`.
@@ -57,6 +67,18 @@ Each model in a config view carries `missingApiKey` (`provider`, `envVar`) when 
 provider's key cannot be found.
 Opening a session transfers the connection to `AppServerSession`.
 
+A client that shows each turn's todo list inside the turn sends
+`initialize.capabilities.todoPlan: true`. Sessions it opens then carry a
+"Plans" section in their system instructions: write a todo list before
+multi-step work, send it in a response of its own, and write it again at the
+start of every reply that continues an unfinished plan. A headless session, a
+session started with `agentConfig.todoPlan: false`, or one without the `todo`
+tool, gets no such section. The app server turns `todoPlan` off for the
+sessions a Vibebot thread starts, since no one watches their turns. Subagents
+never get it either: a declared agent without a prompt of its own runs its
+parent's instructions without the section. Other clients (the CLI) send nothing
+and get no section.
+
 One `AppServer` instance currently owns one attached root and its child-session
 registry. The protocol does not promise multiple simultaneous attached
 observers of one Runtime.
@@ -65,9 +87,11 @@ Clients send typed action/resource requests. Servers send typed state/resource
 notifications and participation requests (`callback/call`, advertised
 `clientTool/*` operations and advertised `session/spawn`). Queue editing and queued steering commit independently
 of response delivery: their state updates may precede the response, and a lost
-response does not undo acceptance. Other accepted responses precede notifications
-caused by that action. Attachment establishes the snapshot, watermark and live
-route atomically so there is no read/subscribe gap.
+response does not undo acceptance. The running checkpoint for `session/compact`,
+and the updates the session made before it, can also precede the reply. Other
+accepted responses precede notifications caused by that action. Attachment
+establishes the snapshot, watermark and live route atomically so there is no
+read/subscribe gap.
 
 ## Session operations and turns
 
@@ -241,8 +265,32 @@ entries are immutable during normal event reduction. One effect spans call,
 output, approval, result, duration and terminal state. Tool names are data;
 bounded semantic categories select rich rendering with a generic fallback.
 
-Compaction preserves session identity and appends a checkpoint. Rewind can
-explicitly truncate in place or create a fork; clear/context replacement may
+Manual compaction preserves session identity. When the engine starts summarizing,
+`history/entryAdded` announces an `in_progress` compaction checkpoint. A client
+reattaching to the live session can read that same entry in history. A refusal
+before the engine starts produces no running checkpoint. The `session/compact`
+reply still returns the new state on success or an error on failure; the terminal
+history update settles the same entry after the reply. If the requesting
+connection is lost, there is no reply to wait for. The live session keeps
+compacting. A reconnecting client adopts a fresh snapshot and follows updates
+from that point; it does not need to issue `session/compact` again. Requests
+to replace or delete the attached session return `conflict` until compaction
+settles, and `session/compact` returns `conflict` until such a replacement or
+delete finishes. A delete finishes even if its request is cancelled.
+
+Rewind can
+explicitly truncate in place or create a fork. `session/rewind/summarize`
+replaces one side of a user message with a summary, in place, guided by
+optional `extraInstructions` as for `session/compact`. Its required `scope`
+says which side: `"from_here"` truncates at the message like an in-place
+rewind and ends the history with a `summary` checkpoint; `"up_to_here"` drops
+the turns before the message and starts the history with that checkpoint. The
+app server writes the summary with the compaction model before it cuts
+anything. The checkpoint's `details` always hold `entryId`, `summary` and
+`scope`; the model reads the summary in place of the dropped turns. It restores
+no files and refuses the cut (`CONFLICT`) if the conversation changed while
+the summary was written.
+Clear/context replacement may
 return a new session. Every such mutation returns authoritative replacement
 state. Handoffs contain old identity, replacement state, watermark and log
 summary; clients adopt them atomically before later events. Root replacement
@@ -250,7 +298,11 @@ is serialized and closes staged resources if adoption fails.
 
 Projection events carry positive monotonic IDs within their session: a
 connection carries the root's sequence and, for a client that asks for them,
-one sequence per child (see below). The snapshot's `eventId` is its watermark.
+one sequence per child (see below). Session events the server announces itself
+(`artifacts/created`, `artifacts/updated`, the `session/updated` that announces
+a folder or worktree change, and the `history/entryAdded` of a worktree
+failure) take the next ID of the same session sequence. The snapshot's
+`eventId` is its watermark.
 Reducers, per session:
 
 1. Ignore IDs at or below the watermark.
@@ -262,6 +314,52 @@ Reducers, per session:
 Subscriptions do not promise historical replay across connections or processes.
 After restore, adopt the new snapshot's watermark rather than assuming the
 previous live event sequence is reusable as a durable log.
+
+### Bounded event replay (`events/read`)
+
+Each connection keeps a bounded in-memory ring buffer of the post-projection
+sequenced notifications (`eventId >= 1`, including host-announced events) it
+has emitted per session (up to 512 events per session across at most 32
+sessions, capped at 8 MiB retained per connection and 1 MiB per single event,
+LRU-evicted, and cleared when a session is replaced, deleted, stopped, the
+connection detaches, or the server closes). Unnumbered notifications
+(`eventId == 0`) and non-session notifications are not buffered. Oversized
+single events (for example large inline images) still deliver live as usual,
+but advance the session's replay watermark so replay across that omission fails
+closed with `event_gap`.
+
+`events/read` accepts `{afterEventId?, filters?, batchSize?}` where `filters`
+has `{sessionIds, rootSessionIds, parentSessionIds, eventTypes}`, `batchSize`
+defaults to `100` (`1..512`, also bounded to 2 MiB per reply), and the response
+is an `EventBatch`: `{type: "events", events: [{eventId, sessionId, method,
+params}], oldestEventId, hasMore}`:
+
+- Clients must check `initialize.protocolVersion >= 1` before relying on
+  `events/read` for catch-up; when `protocolVersion` is absent, fall back to
+  `session/read` directly because older servers return an empty `EventBatch`
+  stub instead of `stale_cursor`.
+- With empty `filters`, `events/read` scopes strictly to the connection's
+  attached root session (never child or other sessions), returning an empty
+  batch when no session is attached. To replay a child session, pass its ID in
+  `filters.sessionIds: [childId]`.
+- `events/read` is strictly single-session because `eventId` is per-session:
+  passing `filters.rootSessionIds`, `filters.parentSessionIds`, or more than
+  one entry in `filters.sessionIds` fails with `invalid_params`, as does
+  passing `afterEventId` when no session is attached and `filters.sessionIds`
+  is empty.
+- When `afterEventId` is given and falls outside the retained contiguous window
+  (`afterEventId + 1 < oldestEventId`, `afterEventId` exceeds the latest
+  retained ID or exact attach baseline, or the connection has no retained
+  window covering `afterEventId`, including after eviction, oversized-event
+  omission, restart, or on a different connection), the server fails closed
+  with `stale_cursor` and `data: {reason: "event_gap", sessionId, afterEventId,
+  oldestEventId}`. Clients recover from `event_gap` by falling back to
+  `session/read`.
+- `events/read` complements `connection/resync`: after a short drop or
+  slow-client backpressure on the same connection, a client may call
+  `events/read` from its last applied `eventId` to replay missed events
+  without a full `session/read`, falling back to `session/read` on `event_gap`
+  (and still re-subscribing global feeds as `connection/resync` requires).
 
 Notifications include session snapshots/handoffs/updates, history additions
 and patches, queue updates, turn start/completion and session statistics.
@@ -446,6 +544,12 @@ policy name in `agentConfig.agent` (`policy_must_match_starter`), when it sets
 cannot read the starter (`starter_unknown`). A start that names only
 `startedBySessionId`, as older clients send it, is held to the same rules when
 the server can read the starter.
+A session no client is attached to, such as one running a scheduled loop's
+turn or a turn resumed after its client left, sends `session/spawn` to another
+initialized connection in the same process that has the same owner and
+advertises `capabilities.sessionSpawnAnyParent`. That connection answers for any
+session of its owner and finds the caller from `parentSessionId`. With no such
+connection the tool fails and tells the model to do the task itself.
 `idempotencyKey` is stable for one tool call, so a client can recognize a call
 it already served. The client creates and runs the session its own way and
 answers `{sessionId, title?, url?}`; a JSON-RPC error or a malformed answer is
@@ -1033,10 +1137,23 @@ The goal is stored in `goal.json` beside the session. When the session is
 reopened, an active goal comes back `paused` with `statusReason: "suspended"`,
 so no work starts until the user resumes it. `session/history/clear` and
 `session/fork` start without a goal; `session/rewind` hands the goal and its
-counters to the rewound session. A rewind into a new session keeps the goal
-notices in the source session: the fork's copied entries carry no turn ids and
-share the fork's time, so the notices could not be placed among them. Headless sessions (`vibe -p`, `vibe-acp`)
-have no goal.
+counters to the rewound session when the goal was set before the rewound
+message. A goal set at or after it is not part of the rewound conversation: an
+in-place rewind clears it, and a rewind into a new session leaves it with the
+source session.
+
+`session/rewind` also takes the id of a goal's `set` notice once one of the
+goal's `continued` notices has `startsGoal`: it goes back to the first turn
+after that notice (a user message, or the goal's first continuation), clears
+the goal, and returns `/goal <objective>` as `message`. Only a goal the user set
+gets `startsGoal`. To undo a goal the model created, rewind to the user message
+of the turn that created it: the goal was set after that message, so the
+rewind clears it.
+
+A rewind into a new session keeps the goal notices in the source session: the
+fork's copied entries carry no turn ids and share the fork's time, so the
+notices could not be placed among them. Headless sessions (`vibe -p`,
+`vibe-acp`) have no goal.
 
 ### Goal notices in the transcript
 
@@ -1058,6 +1175,7 @@ without a turn recorded after the rewound message. Its `detail` has `kind: "goal
 | `objective` | string or `null` | Set on `set`, on `edited` when the objective changed, and on `completed`, since a complete goal then leaves the session. |
 | `status`, `statusReason` | as in `PublicGoal` | The goal's state right after the event. |
 | `continuation` | int or `null` | On `continued`: the continuation's number for this goal. |
+| `startsGoal` | `true` or absent | On the first `continued` of a goal the user set, when `session/rewind` can take the goal's `set` notice. Not kept in `goal-notices.json`: worked out again when the notices are read back. |
 | `tokensUsed`, `tokenBudget`, `timeUsedSeconds` | as in `PublicGoal` | Counters right after the event. |
 | `error` | string or `null` | On `blocked` with `statusReason: "turn_failed"`: the failed turn's error message, or why the next turn cannot run, at most 300 characters. |
 | `turnId` | string or `null` | Only on a `set` the model made: the turn whose tool call set the goal. The notice entry itself has no `turnId` and sits where its time puts it, inside that turn. Not kept in `goal-notices.json`, so a notice read back after a resume lacks it. |
@@ -1254,6 +1372,11 @@ history entry of the child. `session/read` of a live child answers the state
 its next event continues. Clients that do not advertise the capability get
 only the summaries.
 
+`session/read` of a root no process holds lists its subagents in `childSessions`
+as an open root does, each from its own saved session, so a client that
+refetches after the server released the root still finds them. A root of the
+target runtime lists none there yet.
+
 The Rust CLI renders public values over the stdio API, in both interactive and
 programmatic mode, and ACP translates protocol content and callbacks.
 Clients own rendering and explicitly local facilities, while attached session
@@ -1348,6 +1471,20 @@ A refusal carries its reason in the JSON-RPC error's `data.code`:
 
 `vibe/tests/app_server/fixtures/mcp_app_refusal_codes.json` lists these codes;
 clients pin their own list to it.
+
+A call keeps the `mcpApp` it was first shown with, of any `kind`. The app
+server records it with the call in the session's `tool-calls.jsonl`
+(`mcp_app`: `{tool_name, app}`, keyed by the call's `toolCallId`) once it
+decides it from the routes the session runs. A call with a record of the same
+tool shows the recorded app, even after its connector or server changed or was
+removed; a record of another tool (a rewind that reissued the ID) is ignored.
+A session read without being opened in this app server's channel
+(`session/read`, `session/history/list`, as Vibe Desktop reads a session the
+app server resumed on its own after a restart) has no routes: each call shows
+only the app it recorded, and a call with no record (shown before apps were
+recorded, and not shown by a live session since) shows none. A live session
+decides such a call's app from its routes when it first shows it, and records
+it.
 
 ### Plugin of a tool call or skill load
 
@@ -1567,13 +1704,710 @@ turn left running, interrupt them on a stop, then read what each did.
   in the config), it falls back to the root's rates and sets
   `pricingFallback`. Each store read must finish
   by the deadline; a read that does not leaves only its own fields `null`, and
-  the subagent is still listed.
+  the subagent is still listed. `spawnActionId` is the runtime action that
+  spawned the subagent; a Session on the experimental target runtime, which
+  exposes no action IDs, gives the ID of the spawn call's history entry
+  instead, empty when the root's history no longer holds it or was not read
+  in time.
+
+## Shared app server
+
+This section describes the shared app server of
+[0023](../adr/0023-shared-app-server.md). It is being built behind
+`experimental_shared_app_server`, off by default. Its value is, in this order:
+the organization's config, then `VIBE_EXPERIMENTAL_SHARED_APP_SERVER=1|0`, then
+the user's `config.toml`, then off. The variable overrides the user's config,
+never the organization's. `vibe-rs` decides before any app server runs. It
+reads the variable from its own environment at launch, and the organization's
+and the user's values from the startup cache, which the app server last wrote.
+The app server leaves the variable out of what it reports. So a config change
+takes effect one launch late, and the variable only affects its own launch.
+Until it ships, every client runs a private server.
+
+### Who uses it
+
+The interactive `vibe` TUI uses the shared server only when all of these hold:
+- the flag is on;
+- the launcher set `VIBE_APP_SERVER_BUILD`;
+- stdin and stdout are terminals;
+- `CI` is unset;
+- the environment the launcher receives sets no app-server override
+  (`VIBE_APP_SERVER_CMD`, `VIBE_APP_SERVER_BIN`, `VIBE_REPLAY_BIN`,
+  `VIBE_REPLAY_FIXTURE`). The `VIBE_APP_SERVER_BIN` the launcher itself sets
+  for a wheel install does not count. `VIBE_EXTERNAL_HARNESS=1` (an editable
+  install without the bundled runtime) also means a private server.
+
+Every other run and client keeps a private server over stdio: `vibe -p`,
+`--prompt-file`, `vibe mcp`, `vibe config`, `vibe run-server`, `--setup`,
+`--agent-socket`, `--worktree` (in milestone 1), a launch with no API key (the
+setup wizard runs on a private server, and so does the session it opens),
+`vibe-acp`, Desktop. On Windows, every run keeps a private server until the
+named-pipe client ships (VIBE-6428, P9b).
+
+If the shared server cannot be started or reached, the CLI uses a private server
+and says why in one line.
+
+### Build id and rendezvous key
+
+The `vibe` launcher computes the build id and passes it to `vibe-rs` as
+`VIBE_APP_SERVER_BUILD`:
+
+| Install | Build id |
+| --- | --- |
+| Release (wheel, Homebrew) | `<version>+r.<12 hex>`, from the SHA-256 of the install's `dist-info/RECORD` |
+| Source checkout, sharing turned on with `VIBE_SHARED_APP_SERVER_FROM_SOURCE=1` (read by the launcher only) | `<version>+dev.<12 hex>`, from the SHA-256 of: the checkout's real path; `HEAD`; the output of `git diff HEAD` for the `vibe/` tree (the Python package, `vibe/vibe/cli-rust/`, `pyproject.toml`, `uv.lock`) and every path listed in `[tool.uv] cache-keys` of `vibe/pyproject.toml` (which covers the native harness core `agents/harness/harness/core/` and the local runtime `mistralai_vibe_local_harness`); the contents of untracked, non-ignored files in those paths; and the interpreter's real path |
+| Source checkout without `VIBE_SHARED_APP_SERVER_FROM_SOURCE=1`, or any override | none: private server |
+
+The server is started with the build id and recomputes its own. A mismatch stops
+it before it binds.
+
+Clients of one rendezvous key share a server:
+
+```
+key = first 16 hex of SHA-256( uid or user SID, realpath(VIBE_HOME), build id,
+                               machine id, boot id, Linux mount-namespace inode
+                               or Windows logon session )
+```
+
+Each field is UTF-8 encoded and followed by one NUL byte, in this order. A field
+that cannot be read is the empty string, except the machine id. The fields:
+
+| Field | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| user | effective uid, in decimal | effective uid, in decimal | user SID |
+| Vibe home | `realpath` of `VIBE_HOME` | same | same |
+| build id | `VIBE_APP_SERVER_BUILD` | same | same |
+| machine id | the `IOPlatformUUID` that `gethostuuid()` returns, uppercase with hyphens (`XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX`); never `kern.uuid`, which names the kernel build and changes with OS updates | the contents of `/etc/machine-id`, else of `/var/lib/dbus/machine-id`, with surrounding whitespace removed | the `MachineGuid` value of `HKLM\SOFTWARE\Microsoft\Cryptography`, with surrounding whitespace removed and the case kept as stored |
+| boot id | `kern.bootsessionuuid` | the contents of `/proc/sys/kernel/random/boot_id`, with surrounding whitespace removed | empty: named pipes do not survive a reboot |
+| mount namespace | empty | the inode of `/proc/self/ns/mnt`, in decimal (empty if it is missing) | the logon session of the process token: `GetTokenInformation(TokenStatistics)`'s `AuthenticationId`, as 16 lowercase hex digits, its `HighPart` then its `LowPart`, each as an unsigned 32-bit number (`00000000000a1b2c`) |
+
+On Windows the logon session plays the part of Linux's mount namespace: each
+logon of the same user (a console or RDP session, `runas` as the same user, a
+scheduled task, an SSH connection) has its own drive letters (`subst`, mapped
+drives), network credentials and protected-storage keys, and its own desktop.
+A server of one logon session never serves a CLI of another.
+
+When the machine id cannot be read, the host name stands in. On macOS the host
+name changes with DHCP and Bonjour, so it would split clients of one machine
+across servers.
+
+The Vibe home is resolved as Python's `os.path.realpath` does: symbolic links
+are resolved, and the case of letters is kept as given. On macOS, `realpath(3)`
+and Rust's `canonicalize` may also change the case on a case-insensitive volume,
+so an implementation that uses them must check it gets the same string. Every
+implementation must compute the same key as the server on the same host,
+including for a `VIBE_HOME` spelled in another case.
+
+Test vector, which every implementation must match: uid `501`, Vibe home
+`/Users/ada/.vibe`, build `3.2.0+r.3fa9c1d2e4b5`, machine id
+`D3A1E5F7-2B4C-4D6E-8F0A-1B2C3D4E5F60`, boot id
+`8C5B3A4E-6F2D-4E8B-9A1C-2D3E4F5A6B7C` and an empty mount namespace give
+`90d976fb92f01d1c`.
+
+Windows test vector: user SID `S-1-5-21-1111111111-2222222222-3333333333-1001`,
+Vibe home `C:\Users\ada\.vibe`, build `3.2.0+r.3fa9c1d2e4b5`, machine id
+`6f1e2d3c-4b5a-4968-8778-695a4b3c2d1e`, an empty boot id and the logon session
+`00000000000a1b2c` give `6db6d83e8cbe1213`.
+
+### Endpoint
+
+- **macOS and Linux.**
+  - The socket is `<run dir>/<key>.sock`. The server's lifetime lock is
+    `<run dir>/<key>.lock`, and the CLI spawn lock is
+    `<run dir>/<key>.spawn.lock`.
+  - The run dir is `$VIBE_HOME/run` when `VIBE_HOME` is on a local file system
+    and the socket path is at most 100 bytes. Otherwise it is `/tmp/vibe-<uid>`.
+    It is never `$XDG_RUNTIME_DIR`.
+  - The run dir must be a real directory (not a symlink), owned by the effective
+    uid, with mode `0700`. The effective uid must also own `VIBE_HOME`. If a
+    check fails, the client uses a private server.
+  - The socket has mode `0600`.
+- **Windows.**
+  - The run dir is `$VIBE_HOME\run`, with an owner-only DACL. It holds
+    `<key>.lock`, `<key>.spawn.lock` and the server's working directory `cwd`,
+    but no socket.
+  - The pipe is `\\.\pipe\vibe-<user SID>-<key>-<random 128-bit hex>`, created
+    with:
+    - a DACL that allows only the user's SID (and SYSTEM) and denies NETWORK;
+    - `PIPE_REJECT_REMOTE_CLIENTS`;
+    - `FILE_FLAG_FIRST_PIPE_INSTANCE` on the first instance.
+  - The server publishes the pipe name in
+    `$VIBE_HOME\active\shared-app-server\<key>.json`, in a directory with an
+    owner-only DACL:
+
+    ```json
+    {"pipe": "\\\\.\\pipe\\vibe-<user SID>-<key>-<random 128-bit hex>", "pid": 5151}
+    ```
+
+    `pid` is the process id of the serving process, which may not be the
+    process the CLI started (a launcher such as uv's trampoline may sit
+    between them). Readers ignore unknown fields. A reader accepts only a
+    `pipe` of exactly that local form, for its own user SID and the key the
+    file is named after (`\\.\pipe\vibe-<user SID>-<key>-` and 32 lowercase
+    hex digits), and a positive `pid`; anything else, such as a pipe on another
+    host (`\\host\pipe\...`), whose opening would authenticate the user to
+    that host, is an invalid publication: no server. The server
+    writes the file only while it holds `<run dir>\<key>.lock`, only after the
+    first pipe instance exists, and by writing a temporary file and renaming it
+    to `<key>.json`. At exit it removes the file only if the file still names
+    its own pipe.
+  - An elevated server (a token with administrator elevation) refuses to start:
+    it exits with code 78 and the reason `elevated`. An elevated CLI never
+    connects to a shared server and uses a private server (VIBE-6428, P9b).
+- **Both.**
+  - Only the holder of `<key>.lock` creates, binds or removes the endpoint.
+    Clients never remove it.
+  - The server also extends its entry in `$VIBE_HOME/active/app-servers/` with
+    `role: "cli-shared"`, `build`, `endpoint`, `startedAt`, `host` (for
+    display), `machineId` and `bootId`.
+    `vibe status` and `vibe stop` find servers of every build there, and ignore
+    entries of another machine id or boot (a Vibe home on a network file system
+    is shared across hosts).
+
+### Start and election
+
+The CLI starts the server itself, detached, when no server answers. The server
+is never an OS service (no login item, user unit or scheduled task).
+
+- A client that cannot connect takes `<key>.spawn.lock` without waiting, starts
+  the server, and polls the endpoint for up to 30 s. A client that does not get
+  the spawn lock only polls.
+- The server takes `<key>.lock`, waiting up to 10 s for a server that is still
+  draining. A server that does not get it exits with code 75 and touches
+  nothing. A spawning client that sees 75 keeps polling until its deadline, and
+  may start the server once more if the endpoint still does not answer.
+- Only then does the server remove a stale socket file and bind a new socket. It
+  never binds by path in a way that removes a live socket.
+- A server that must not serve this key exits with code 78, and writes the
+  reason as the last line of its stderr log. Examples: a build id that does not
+  match its own, or a run directory that fails its checks. The client then uses
+  a private server at once and shows that reason. It finds the log as
+  `<safe build>-<child pid>.stderr.log`, where the child is the process it
+  started; else as the newest log of that build written after the spawn, which
+  is unambiguous while the client holds the spawn lock; else it shows a generic
+  reason. A refusal that happens before the log can exist (for example a
+  `VIBE_HOME` owned by another user) leaves no stderr log, and the client shows
+  the generic reason.
+- On macOS and Linux the server leads its own session. The CLI starts it either
+  with `setsid()` (in `pre_exec`), or as a plain child, and the server then
+  calls `setsid()` itself. A server started only in a new process group cannot
+  call `setsid()` (it already leads a group), and exits with 78.
+- On Windows the server must outlive the CLI's job object: a server in a job
+  object that kills its processes when the job closes
+  (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) exits with 78, unless the job is a
+  launcher's: it has `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK` and the server is
+  its only process (uv's trampoline wraps the interpreter in such a job). The
+  server sees only its immediate job, not the jobs that contain it, so the CLI
+  never starts the shared server without `CREATE_BREAKAWAY_FROM_JOB`; if
+  breakaway is refused, the CLI uses a private server (VIBE-6428, P9b).
+- On Windows the server puts itself in a job object of its own, which every
+  process its sessions start is in unless started with
+  `CREATE_BREAKAWAY_FROM_JOB` (access check 2). Under a launcher, that job is
+  nested in the launcher's job, which kills its processes when the launcher
+  exits after the server. Known difference from POSIX and from a private
+  server on Windows: an ordinary process a session leaves running (a dev
+  server, a watcher) stops when the shared server exits.
+- The server runs without a controlling terminal. Its stdin and stdout are null,
+  and its stderr goes to
+  `$VIBE_HOME/logs/app-server/<safe build>-<pid>.stderr.log`, where
+  `<safe build>` is the build id with every character other than `A-Z`, `a-z`,
+  `0-9`, `.`, `+`, `_` and `-` replaced by `_`, and `<pid>` is the serving
+  process's pid, which under a launcher (such as `uv run`, or uv's trampoline on
+  Windows) is not the pid the CLI started. Its
+  working directory is the empty, read-only `<run dir>/cwd`. It ignores SIGINT
+  and SIGHUP, and drains on SIGTERM.
+- Every 30 s the server checks its socket and lock file. It still holds
+  `<key>.lock` when the file at that path is the same inode it locked.
+  - if the socket file is gone and the server still holds `<key>.lock` and is
+    not draining, it binds the socket again (it is the only process allowed
+    to). Otherwise every new CLI would wait out its deadline and fall back to a
+    private server for as long as an old client stays connected;
+  - if the socket path now holds another file, or the lock file was replaced,
+    it stops taking connections and drains once idle;
+  - it refreshes the access and modification times of its socket and lock file
+    and of the run directory, so that cleaners of `/tmp` keep them.
+
+### Hello v1
+
+Right after connecting, the client checks that the server runs as its own user:
+the socket peer uid on POSIX, or the pipe server process token SID on Windows.
+On Windows the client also:
+
+- opens the pipe with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, so the
+  server can identify the client but never impersonate it;
+- checks that the pipe's server process (`GetNamedPipeServerProcessId`) is the
+  published `pid`. Any process of the user may create another instance of the
+  pipe (the user's access includes `FILE_CREATE_PIPE_INSTANCE`), and a client
+  may reach that instance; the SID check alone would pass it.
+
+A server that fails one of these checks gets nothing from the client, which
+uses a private server. Only then does it send the first line. The server answers one line, then
+JSON-RPC follows for `connect`, or the connection closes for `status` and
+`stop`.
+
+The server closes a connection that sends no first line within 5 seconds. Each
+access check below ends within 5 seconds too. Reading the sessions for `status`
+and `stop` takes at most about 2 seconds, because the server reads them all at
+once and reports a session that does not answer as `working`. A client should
+therefore wait for the answer longer than the access checks take plus
+2 seconds.
+
+Hello v1 is the only part of the shared server that every build must understand.
+Its fields are only ever added, and unknown ones are ignored.
+
+```json
+→ {"vibeHello":1,"build":"3.1.6+r.3fa9c1d2e4b5","intent":"connect","clientPid":4242}
+← {"vibeHello":1,"ok":true,"build":"3.1.6+r.3fa9c1d2e4b5","pid":5151}
+```
+
+| `intent` | Success answer | Counts as a client |
+| --- | --- | --- |
+| `connect` | `ok: true`, then JSON-RPC starting with `initialize` | yes |
+| `status` | `{ok, build, pid, startedAt, clients, sessions: [{id, title, cwd, state, held}]}` for every session open in the server | no |
+| `stop` (request adds `force`, default `false`) | `{ok, stopping: true, sessions: [...]}`. Without `force` and with a session in a turn: `{ok: false, error: "busy", sessions: [...]}` | no |
+
+In these answers:
+- `startedAt` is the server's start time in milliseconds since the Unix epoch;
+- `state` takes the `PeerSessionStatus` values (`working`, `idle`,
+  `waiting_for_user`, `failed`, `archived`). A session whose state cannot be
+  read is reported as `working`;
+- `held` is `true` when a connection's channel holds the session;
+- the `sessions` of a `stop` answer, `busy` or not, are the sessions in a turn,
+  with the same fields as in `status`, so the client can print
+  `vibe --resume <id>` for each. A session in a turn is one whose state is
+  `working` or `waiting_for_user`.
+
+Errors are `{"vibeHello":1,"ok":false,"error":...}`:
+- `bad_hello`, with a `message`, when the first line is not a hello or names an
+  unknown `intent`;
+- `build_mismatch`, for `connect` only, with the server's `build`;
+- `not_allowed`, with a `reason`, when the access checks below refuse the peer.
+
+`status` and `stop` answer any build. A client shows a `state` value it does not
+know as is: values are only ever added.
+
+### Access checks
+
+The server checks every accepted connection: checks 1 and 2 before it reads the
+hello, check 3 once it knows the hello's `intent`. When check 1 fails, the server
+closes the connection without an answer. When check 2 or 3 fails, it answers the
+hello error `not_allowed` with the `reason` below, and closes the connection:
+
+1. The peer runs as the server's user. POSIX: `SO_PEERCRED` / `getpeereid`.
+   Windows: the token SID of `GetNamedPipeClientProcessId`. No answer: another
+   user learns nothing about the server.
+2. The peer is not a descendant of the server process, which is what a command
+   run by a session is. On macOS and Linux, the peer's POSIX session
+   (`getsid`) is also checked: the peer is refused when that session is the
+   server's own session, a session that one of the server's processes runs in,
+   or a session whose leader process has exited or cannot be read. On Windows,
+   the server puts itself at start in a job object of its own, which every
+   process its sessions start is in, and refuses a peer in that job
+   (`IsProcessInJob`), or one it cannot ask about. The job allows breakaway on
+   request (`JOB_OBJECT_LIMIT_BREAKAWAY_OK`), and the parent chain is not read.
+   Reason: `started_by_a_session`.
+3. For `connect`, the peer's executable is the `vibe-rs` binary of this build.
+   For `status` and `stop`, which cross builds, it is a `vibe-rs` binary of any
+   build (its file name is `vibe-rs` or `vibe-rs.exe`). Reason: `not_vibe_cli`.
+
+A check that cannot be completed, or that does not end within 5 seconds, fails
+with its own reason: a process tree or POSIX session the server cannot read
+gives `started_by_a_session`, and an executable it cannot read gives
+`not_vibe_cli`. The server logs the cause.
+
+These checks are not a security boundary against a process of the same user: a
+command can leave the server's process tree. They do not cover, for example:
+- a command that forks a child which calls `setsid()` and lives on as a
+  daemon, then runs `vibe`;
+- `vibe` run in a tmux pane, whether the agent started that tmux server or it
+  is the user's own (each pane leads its own live POSIX session);
+- on Windows, a command that leaves the server's job: one started with
+  `CREATE_BREAKAWAY_FROM_JOB`, or by a process outside the job through WMI
+  (`Win32_Process.Create`), a scheduled task (`schtasks`) or a service;
+- on Windows, a pid reused before the server handled the connection: the
+  server checks that the client's process was created before the time its
+  event loop handled the connection, not before the client connected, so a
+  process started in between under the pid of a client that already exited
+  passes;
+- the shared server's listener in the processes' loopback registry
+  (`$VIBE_HOME/active/app-servers/`): a `127.0.0.1` port guarded by a
+  per-process token, in an owner-only directory. Checks 1 to 3 do not apply
+  there: any process of the user that reads the token can use it. It answers
+  only reads and holder-routed metadata changes, and refuses every other
+  write, every interrupt and every callback answer (`session_not_here`). The
+  security review of VIBE-6440 covers it.
+
+The session ownership rule below
+protects sessions that a client holds. A security review of these checks is
+required before the shared server is on by default (VIBE-6440). The shared
+server's endpoint, run directory and registry paths are never put in the
+environment of commands, hooks or MCP servers.
+
+### Session ownership
+
+On the shared server, the connection that opens or resumes a session holds it.
+Every request that names a session, or that acts on the session a connection
+has attached, is a **write**, except the requests listed below. A request names
+a session by `sessionId`, by `sourceSessionId` (`session/fork`), or by letting
+the server pick one (`session/continue` picks the latest). A
+write is accepted only from the session's holder. The rule covers requests from
+any other connection, and from another app-server process through the
+processes' loopback registry (`$VIBE_HOME/active/app-servers`).
+
+Requests that any connection may send for a session it does not hold:
+
+- reads: `events/read`, `session/read`, `session/list`, `session/history/get`,
+  `session/history/list`, `session/log/read`,
+  `session/turns/list`, `session/turn/queue/read`, `session/context/read`,
+  `session/subagents/read`, `session/subagents/wait`, `session/rewind/read`,
+  `session/leftTurns/read`, `session/turnsInFlight/read`,
+  `session/backgroundProcess/output`, `session/rememberedApprovals/list`,
+  `session/ready/read`, `session/ready/wait`, `session/states/subscribe`,
+  `session/stored/subscribe`, `session/lease/subscribe`, `goal/get`;
+- metadata changes routed through the holder: `session/rename`, `session/pin`,
+  `session/markAsSeen`, `session/markAsUnseen`, and `session/archive` with
+  `requireIdle: true` (without it, archiving a session another connection
+  holds is a write).
+
+Everything else is a write. That includes:
+- prompts and turns: `turn/*`, `session/turn/enqueue`,
+  `session/turn/queue/*` (other than `read`), `session/continue`;
+- callback answers: `callback/result`, `session/pendingCallback/answer`;
+- session state: `goal/set`, `goal/clear`, `session/compact`, `session/rewind`,
+  `session/history/clear`, `session/move`, `session/relocate`,
+  `session/settings/update`, `session/agent/update`,
+  `session/approvalPolicy/update`;
+- processes: `session/shellCommand`, `session/subagents/interrupt`,
+  `session/backgroundProcess/stop`;
+- interrupts and stops: `session/leftTurns/interrupt`,
+  `session/turnsInFlight/interrupt`, `session/stop`.
+
+A method added later is a write until it is added to the list above.
+On the shared server, `session/pendingCallbacks/read` lists only the open
+callbacks of the sessions the calling connection holds, and `events/read` only
+replays events buffered on the calling connection (never another connection's
+stream).
+
+A refused write fails with `conflict`, `data.reason:
+"held_by_another_connection"`, and `data.holder: {clientPid, executable,
+terminal}`: the holder's process id, the file name of its executable, and its
+controlling terminal as `ps` names it (for example `ttys003`). Each is `null`
+when unknown. These fail the same way, before they touch the store or the live
+session:
+- a second `session/resume` of a held session;
+- `session/fork` of a session another connection holds;
+- `session/continue` when the session it picks is held by another connection.
+
+Every session the shared server's connections hold has the server's own lease,
+so `leaseHolder.processId` in `session/lease/subscribe` and
+`session/lease/updated` is the server's for all of them. The shared server adds
+the same label there: `leaseHolder.client: {clientPid, executable, terminal}`
+for a session another connection holds. It leaves `client` out for the
+subscriber's own session, for a session no connection holds, and every other
+app server never sends it, so a client reads a holder without `client` as
+before. A connection taking or letting go of a session sends
+`session/lease/updated` with the new label, even when the lease itself did not
+change. Only the server's connections see the label, and they passed the
+access checks: they are processes of the same user.
+
+On the shared server, a message from one session to another (`send_to_session`,
+or the reports of a session another session started) is a write to the target
+session, and is refused in this milestone. Background sessions and scheduled
+tasks as sub-sessions (VIBE-6438, VIBE-6468) decide when one session may write
+to another.
+
+The shared server takes no write from another app-server process through the
+loopback registry. Another process's `session/pendingCallback/answer` for a
+session the shared server has open gets `{answered: false, reason:
+"session_not_here"}`, and `session/pendingCallbacks/read` lists none of the
+shared server's callbacks to another process.
+
+Nor does the shared server write to a session another app-server process holds
+(Desktop, for example). Through the loopback registry it forwards only the
+requests listed above: reads, and the holder-routed metadata changes. Any other
+request for such a session fails with `conflict` and `data.reason:
+"held_by_another_process"`, before anything is forwarded. Examples:
+`session/relocate`, `session/move`, `session/archive` without `requireIdle`,
+`session/stop`, and a session-to-session message. `session/turnsInFlight/read`
+and `session/leftTurns/read` still list the other processes' turns.
+`session/turnsInFlight/interrupt` and `session/leftTurns/interrupt` interrupt
+only turns of sessions the calling connection holds. They answer every other
+turn that `session/turnsInFlight/read` lists (another connection's on this
+server, or another process's) with outcome `running_elsewhere`.
+
+In this milestone the shared server resumes no left turn (it lends no channel
+to one, its own or another process's), reopens no session to run a due
+scheduled loop, and parks no CLI session. A loop of a session a connection
+holds runs as before. So the shared server runs no turn without a holder, and `session/leftTurns/interrupt` has none of its own to
+interrupt. A turn a CLI left running stays saved and continues with
+`vibe --resume`, as today. Background sessions (VIBE-6433, VIBE-6437) decide
+when the shared server runs turns with no holder, and who may interrupt them;
+scheduled tasks as sub-sessions (VIBE-6468) decide when it reopens scheduled
+loops.
+
+On the shared server, a write to a session that **no connection holds but that
+is still open in the server** (parked, or running a left turn) is refused with
+`conflict` and `data.reason: "no_holder"`. This includes
+`session/pendingCallback/answer`. Attaching to such a session is a take-over.
+Take-over will need a connection that passed the access checks and a user
+action in that client, and it is not offered yet:
+- VIBE-6438 owns take-over;
+- VIBE-6433 and VIBE-6437 own background sessions, which are what creates
+  sessions with no holder.
+
+Until those tickets ship, CLI sessions are never parked (see
+[Lifetime](#lifetime)). Opening a session that no server has open is not a
+take-over.
+
+Desktop's multiplexed processes keep their current behavior: one channel may
+answer the pending callbacks of a session another channel holds. The rule
+applies on the shared server.
+
+The hold ends when the holder closes its connection or its process dies.
+
+`initialize` reserves an optional `holdToken` (string), which the shared server
+ignores for now. A later version may let a client that reconnects present the
+token of its previous connection to reclaim its sessions without a take-over
+(remote track). Clients do not send it yet.
+
+### Connection environment
+
+`initialize` takes an optional `environment: {vars: {name: value}, cwd}`. The
+CLI sends its own environment and the folder it was started in, without:
+- the server's private variables;
+- the variables it loaded from `$VIBE_HOME/.env` (the CLI loads that file into
+  its own environment; the server reads `.env` itself, see Credentials);
+- Windows hidden variables (names starting with `=`, such as `=C:`), which the
+  server also drops.
+
+**Environment.** The server copies `vars` into each session the connection
+opens. That session environment is the base environment of **every subprocess
+the server starts for the session**:
+- commands and the shell tool;
+- hooks;
+- MCP stdio servers, which get only the variable names the MCP SDK passes by
+  default (on POSIX `PATH`, `HOME`, `SHELL`, `TERM`, `USER`, `LOGNAME`; the
+  SDK's own list on Windows), valued from the session environment, plus their
+  configured `env`. A default name the client did not send takes the server's
+  value; these names carry no secrets. An MCP server never gets the whole
+  session environment;
+- background processes;
+- `git`, `gh` and `glab` run for the session (worktrees, fetch, artifact
+  detection). Pull and merge request status reads run with the environment of
+  the connection that asked. Their cache is keyed by a fingerprint of only the
+  variables these tools read: `GH_*`, `GITHUB_*`, `GLAB_*`, `GITLAB_*`, `GIT_*`,
+  `PATH`, `HOME`, `XDG_CONFIG_HOME`, the proxy variables, and on Windows
+  `APPDATA`, `LOCALAPPDATA` and `USERPROFILE`;
+- helper processes of the runtime.
+
+A subprocess gets the session environment only. A provider key that setup holds
+in memory, or that `$VIBE_HOME/.env` or the keyring stores, never reaches a
+session's commands, hooks or MCP servers, and an HTTP MCP server's `api_key_env`
+never reads one: only a key the client's own environment sets does. Without
+`environment` (a private server), subprocesses start from
+`child_process_environ`, which adds the key setup holds or saved in this process
+and the key `.env` holds now, as when setup wrote the key into the process
+environment. The shared server errs on the safe side: a stored key is shared by
+every client of the server, and a command one client runs must not read it from
+another client's sign-in. A command that needs the key gets it from the terminal
+that started the CLI.
+
+Every environment variable the server reads **on behalf of a session** comes
+from the session environment, not from the process environment. For example:
+- an HTTP MCP server's static auth header from `api_key_env`;
+- the `VIBE_*` settings in `vars`, which apply as session config overrides.
+
+Requests that are not tied to a session (for example the `config/read` that
+`vibe-rs` sends at start, or `setup/status`) read their environment, including
+the `VIBE_*` settings layer, from the connection's `environment.vars`, as they
+take `environment.cwd`. The process-wide settings of the keep list below are
+the only exception.
+
+The values are kept in memory with the session and never persisted.
+Process-wide background tasks (catalog refreshes, sweeps) run with no session
+environment. Whether attaching to or resuming a running session replaces its
+stored environment is decided with background sessions (VIBE-6433, VIBE-6438).
+
+A connection that sends `environment` never gets a session on the target
+runtime (`experimental_target_runtime`) until that runtime supports a
+per-session environment. The connection's new sessions stay on the local
+runtime (follow-up of VIBE-6456).
+
+**Credentials.** On the shared server, the persisted auth mechanism decides
+first (`effective_cli_auth_mechanism`):
+- with OIDC, `MISTRAL_API_KEY` comes only from the stored OIDC sign-in;
+- otherwise, and for every other provider, a session resolves its key in this
+  order: its session environment (the one its client sent), then the key that
+  setup holds in memory in this process (`setup/store-credential` when it
+  cannot persist the key, and `setup/load-credential`), then the current
+  `$VIBE_HOME/.env` (re-read when the file changes), then the keyring.
+
+Only the first step is the client's own. The held key is process-wide, like
+`.env` and the keyring: every connection reads the same one when its
+environment does not set the key.
+
+A key held in memory survives a sign-out in another process until this process
+stores or removes a key again, or exits, as a key in the process environment
+did before.
+
+`providerAuth/read` lists a key held in memory with the kind `process_env`, as
+before, plus `heldBySetup: true`; the field is omitted otherwise, so a client
+that predates it still reads `process_env`. `setup/status`'s
+`activeCredentialSource` never reports a held key: it names the later store
+holding the same key, else the next one. There, `process_env` always means a
+key the parent environment exports, which wins over any key setup stores.
+
+When a key the parent environment exports is in use and setup also holds a
+key in memory, the held key is listed right after it, as `process_env` with
+`state: available` and `heldBySetup: true`: unsetting the export would send it.
+A source listed after the in-use one carries `sameAsInUse: true` when it holds
+the same key as the in-use source, so a client can tell a key that the in-use
+one shadows from a copy of it. The field is omitted otherwise; the key itself
+never leaves the server. The source right after the in-use one is the one a
+model call sends once the in-use source is gone.
+
+The ambient-key guard (`_ambient_mistral_api_key_allowed`) still applies.
+A session never reads the process environment for a credential. Setup and
+sign-in update the stored credential (`.env`, keyring or OIDC store) and notify
+every connection that subscribed with `config/subscribe`, through
+`config/changed`. They never write the process environment.
+
+**Process environment.** At start, after it has loaded `$VIBE_HOME/.env` into
+its own credential store (never into the process environment, except the
+`/proxy` keys of `SUPPORTED_PROXY_VARS`: `HTTP_PROXY`, `HTTPS_PROXY`,
+`ALL_PROXY`, `NO_PROXY`, `SSL_CERT_FILE` and `SSL_CERT_DIR`), a shared server
+removes from its own process environment the provider key variables and the
+variables of the environment settings layer (the `VIBE_*` names of config
+fields). It keeps the variables the process itself needs, which are also the
+process-wide settings below:
+- `VIBE_HOME`, `VIBE_CRASH_REPORT_DSN`, `VIBE_CLI_OIDC_*`,
+  `VIBE_STRICT_CONFIG`, `VIBE_CUSTOM_CONSOLE_URL` and `VIBE_TEST_*`;
+- `VIBE_ENABLE_SYSTEM_TRUST_STORE`, `VIBE_CLIENT_CERT`, `VIBE_CLIENT_KEY`,
+  `VIBE_CLIENT_KEY_PASSPHRASE` (TLS) and `VIBE_LOG_LEVEL`;
+- every non-`VIBE_*` variable, such as `PATH`, `HOME` and the proxy and TLS
+  variables.
+
+Of the `VIBE_CLI_OIDC_*` variables, only `VIBE_CLI_OIDC_MIGRATION_ENABLED` is
+read per client: the OIDC soft-migration offer reads it, and the CI variables
+(`CI`, `GITHUB_ACTIONS`, ...), from the calling connection's `environment.vars`.
+Every other one is process-wide and comes from the process that started the
+server: `VIBE_CLI_OIDC_ENABLED` and the OIDC configuration
+(`VIBE_CLI_OIDC_ISSUER`, `_CLIENT_ID`, `_REDIRECT_URI`, `_AUDIENCE`, `_SCOPE`,
+`_FLOW`, `_ORGANIZATION_ID`, `_WORKSPACE_ID`), since the OIDC sign-in it
+configures is shared by every client.
+
+It reads its private `VIBE_APP_SERVER_*` and `VIBE_SHARED_*` variables once at
+start, then removes them from its process environment too, so that no process
+it starts inherits them. Nothing reads them later.
+
+**Folder.** Commands, hooks and MCP servers run in the **session's folder**: the
+folder the session started in, as `--workdir`, `--worktree` and `/cd`
+(`session/relocate`) set it, and the stored folder when it is resumed.
+`environment.cwd` only replaces the server's own working directory where a
+request needs a folder before any session exists (for example `setup/status`
+or a project config lookup).
+
+Process-wide settings come from the process that started the server: outbound
+proxy, TLS trust and client certificate (the keep list above), log level and
+crash reporting. A session's `vars` never override them. Without
+`environment`, the server's own environment applies, as for a private server.
+
+The shared server's own usage telemetry (`enable_telemetry`; crash reporting
+is a separate setting) fails closed. It sends its exit report
+(`vibe.shared_app_server.done`) only when none of these turns telemetry off:
+the environment it started with, `$VIBE_HOME/.env`, the user's config and the
+organization's config. In the first two, `VIBE_ENABLE_TELEMETRY` matches in
+any case; only `1`, `true`, `yes` and `on` leave telemetry on (values also
+match in any case and ignore surrounding spaces); an empty value counts as
+unset; and a `.env` that cannot be read (or is not a regular file) turns it
+off. The server reads both once at start, before it strips its process
+environment.
+
+Not yet in place (follow-up of VIBE-6456): a connection whose `environment`
+turns telemetry off will also stop the shared server's process-level events,
+including the storage-usage scan event, which today follows the config of the
+newest connection. That opt-out will last until the server exits, not only
+while the connection is open.
+
+### Lifetime
+
+- The server counts open `connect` connections.
+- It stops when there are none and no session runs a turn, after a 5 s grace
+  that a new connection cancels.
+- When the grace ends, it first removes its socket path, so that no new client
+  can reach it, then accepts the connections already queued on its listener. If
+  one of them is a `connect`, the server cancels the stop, binds its socket
+  again and serves them. Otherwise it drains. No client that connected before
+  the stop decision is lost.
+- While draining (after an idle stop, `vibe stop`, SIGTERM, a changed install,
+  or a lost socket or lock file), it stops taking connections, closes the
+  queued ones without serving them (their clients start a new server), removes
+  its endpoint if it is still its own, then stops each session as
+  `session/stop` does, then releases its lock.
+- Until the server runs from its own per-version install (VIBE-6432), it checks
+  every 30 s whether its install's `dist-info` changed (an update replaced its
+  files). If so, it removes its endpoint and stops taking connections, keeps
+  serving the clients already connected, and drains once idle, as above. New
+  clients of the updated build use a new key. The CLI's updater neither stops
+  the old server nor waits for it. A client of the old build that loses its
+  connection after that cannot connect again (the old server takes no new
+  connections, and a new one is of another build); the user resumes its
+  session with `vibe --resume` from the updated `vibe`.
+- Not yet in place (a sub-issue of VIBE-6432): once its endpoint is published,
+  the server imports in the background the modules it otherwise loads on
+  first use, without delaying its start, so that an update replacing its
+  files later breaks fewer of them.
+- A client that disconnects without `session/stop` (crash, closed terminal) has
+  its session stopped as `session/stop` would. The turn stays saved as running
+  and `session/resume` continues it.
+- A client that stops reading (suspended with Ctrl-Z, frozen) is not
+  disconnected and keeps its sessions:
+  - responses and requests from the server (such as `callback/call`) are never
+    dropped;
+  - a client that keeps sending requests without reading the answers waits;
+    nothing is dropped, and the server's memory stays bounded. Once **1,024**
+    of a connection's requests are being answered, the server still reads its
+    new requests but holds them, in order, until one is answered. It keeps
+    reading and handling the client's answers to server requests and its
+    notifications, so a turn that waits on a callback answer goes on. It stops
+    reading the connection entirely once **8 MiB** of responses and server
+    requests are queued for it, until the client reads them, or once **8 MiB**
+    of its requests are held, until held requests are handled;
+  - once the notifications queued for one connection reach **8 MiB**, the
+    server stops forwarding **all** notifications to that connection;
+  - once its queue has drained, the server first sends one `connection/resync`
+    notification, then forwards notifications again;
+  - on `connection/resync`, the client reads again every session it holds
+    (`session/read`), or catches up through `events/read` from its watermark
+    and falls back to `session/read` on `stale_cursor` (`event_gap`). Until
+    catch-up completes, it keeps that session's live events aside. Once it
+    answers, it drops those at or below the caught-up `eventId` and applies
+    the others with the usual reducer rules (a gap means another read).
+    It also re-subscribes to the global state it follows (`config/subscribe`,
+    `session/states/subscribe`, `session/stored/subscribe`,
+    `session/lease/subscribe`, `artifacts/subscribe`);
+  - the server sends again that connection's open callbacks, as it does when a
+    client reattaches.
+
+  No process-wide task waits on one client.
+- `vibe stop` asks each shared server, through hello `stop`, to drain.
+- `vibe status` and `vibe stop` find servers through the registry: entries with
+  `role: "cli-shared"`, of this machine id and boot, whose lock is held. Their
+  hello sends `build: ""` unless `VIBE_APP_SERVER_BUILD` is set.
+- `vibe stop --force` implies `--yes`. When a server does not answer the hello
+  but its registry lock is still held, or accepted `stop` but still holds its
+  lock 15 s later (a drain that hangs), the CLI checks the lock again, then
+  sends SIGTERM to the pid of that registry entry, and SIGKILL 10 s later if the
+  lock is still held. Without `--force`, such a server is reported and left
+  running. It never picks a process by name. This fallback exists on macOS and
+  Linux only in this milestone.
 
 ## Reconnect, shutdown and security
 
 A replaced in-process connection initializes again, reattaches the live session
 and adopts its snapshot, queue, open callbacks and current retry state. Stdio
-EOF closes the server process. Restart restores Runtime durable state according
+EOF closes a private server process; a shared server follows its own
+[lifetime](#lifetime). Restart restores Runtime durable state according
 to supported recovery rules, not from client projections; externally visible
 effects are not promised exactly-once execution across arbitrary failures.
 
@@ -1736,15 +2570,18 @@ owner whose turn an app-server process runs or will run, so a client can ask
 what quitting would leave without deciding from its own view: each one's
 `sessionId`, `title` (its title, else its preview, or `null`), `holder` and
 `state`. `holder` is `client` for a session a client holds open, with `state`
-`running`, `waiting_for_user` (a question or an approval is open) or
-`subagent_running` (its own turn ended, a subagent's runs); it is `server` for
+`waiting_for_user` (a question or an approval of the session or of a subagent
+is open), else `running`, else `subagent_running` (its own turn ended, a
+subagent's runs); it is `server` for
 a session no client holds: a left turn the server carries on, with its
 `session/leftTurns/read` state (`failed` ones left out), or a session a closed
 channel left running (`running`). `session/turnsInFlight/interrupt` ends them
 all at once, the left turns as `session/leftTurns/interrupt` does, and every
 other one by interrupting its turn and its subagents', and answers each one's
 `holder` and `outcome` (`interrupted`, `already_ended`, `still_running` or
-`failed`, plus the left-turn outcomes except `running_elsewhere`). A left turn
+`failed`, plus the left-turn outcomes; `running_elsewhere` comes only from the
+shared app server, for a turn another connection or another process holds). A
+left turn
 a client took over is stopped and answered as that client's.
 
 One request, on any connection of a multiplexed (`--multiplex`) process,

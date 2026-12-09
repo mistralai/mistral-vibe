@@ -19,7 +19,14 @@ from vibe.core.telemetry.types import ExperimentAssignment
 
 # Experiments whose value is a whole document: logs and telemetry carry a
 # digest of it, not the text.
-_DIGESTED_EXPERIMENTS = frozenset({ExperimentName.SYSTEM_PROMPT_BEHAVIOR.value})
+_DIGESTED_EXPERIMENTS = frozenset({
+    ExperimentName.SYSTEM_PROMPT_BEHAVIOR.value,
+    ExperimentName.MODEL_SYSTEM_PROMPTS.value,
+})
+# Subset of ``_DIGESTED_EXPERIMENTS`` whose payload is JSON (native object or
+# JSON-encoded string), canonicalized before hashing so dict and string forms
+# produce identical digests and empty ``"{}"`` matches ``{}``.
+_JSON_DIGESTED_EXPERIMENTS = frozenset({ExperimentName.MODEL_SYSTEM_PROMPTS.value})
 
 
 def digest(value: str) -> str:
@@ -27,14 +34,36 @@ def digest(value: str) -> str:
     return "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
 
 
+def _digestable_text(value: object, *, as_json: bool = False) -> str | None:
+    """Canonical text to hash for a digested experiment, or None when empty."""
+    if as_json and isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        try:
+            value = json.loads(stripped)
+        except json.JSONDecodeError:
+            return value
+    if isinstance(value, str):
+        return value or None
+    if isinstance(value, Mapping):
+        return json.dumps(value, sort_keys=True) if value else None
+    if value:
+        return json.dumps(value, sort_keys=True)
+    return None
+
+
 def loggable_variants(variants: Mapping[str, object]) -> dict[str, object]:
     """``variants`` with each document-sized value replaced by its digest."""
-    return {
-        name: digest(value)
-        if name in _DIGESTED_EXPERIMENTS and isinstance(value, str) and value
-        else value
-        for name, value in variants.items()
-    }
+    result: dict[str, object] = {}
+    for name, value in variants.items():
+        if name in _DIGESTED_EXPERIMENTS and (
+            text := _digestable_text(value, as_json=name in _JSON_DIGESTED_EXPERIMENTS)
+        ):
+            result[name] = digest(text)
+        else:
+            result[name] = value
+    return result
 
 
 def filter_to_known(response: EvalResponse) -> EvalResponse:
@@ -92,7 +121,10 @@ def assignments(response: EvalResponse | None) -> list[ExperimentAssignment]:
                 if not track.result.inExperiment:
                     continue
                 variation_name = _variant_label(
-                    feature, track, digested=feature_key in _DIGESTED_EXPERIMENTS
+                    feature,
+                    track,
+                    digested=feature_key in _DIGESTED_EXPERIMENTS,
+                    as_json=feature_key in _JSON_DIGESTED_EXPERIMENTS,
                 )
                 if not variation_name:
                     continue
@@ -110,18 +142,21 @@ def assignments(response: EvalResponse | None) -> list[ExperimentAssignment]:
 
 
 def _variant_label(
-    feature: FeatureDefinition, track: TrackData, *, digested: bool = False
+    feature: FeatureDefinition,
+    track: TrackData,
+    *,
+    digested: bool = False,
+    as_json: bool = False,
 ) -> str:
     for value in (track.result.value, feature.resolved_value()):
         if value is None:
             continue
-        label = value if isinstance(value, str) else json.dumps(value)
         if not digested:
-            return label
-        if label:
-            return digest(label)
-        # A blank document is the arm that keeps the shipped text: name it by
-        # its GrowthBook variation, so it still counts as an exposure.
+            return value if isinstance(value, str) else json.dumps(value)
+        if text := _digestable_text(value, as_json=as_json):
+            return digest(text)
+        # A blank document or empty map is the arm that keeps the shipped text:
+        # name it by its GrowthBook variation, so it still counts as an exposure.
         break
     if track.result.key is not None:
         return track.result.key

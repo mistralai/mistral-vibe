@@ -56,10 +56,15 @@ pub struct InstalledSkill {
     pub linked: bool,
 }
 
+/// The `source` of a shared skill, pinned from the registry.
+pub const REGISTRY_SOURCE: &str = "registry";
+/// The `source` of a skill in a folder of the user's own.
+pub const LOCAL_SOURCE: &str = "local";
+
 impl InstalledSkill {
     /// The registry ref of a registry pin.
     pub fn registry_ref(&self) -> Option<&SkillRegistryRef> {
-        if self.source != "registry" {
+        if self.source != REGISTRY_SOURCE {
             return None;
         }
         self.registry.as_ref()
@@ -77,7 +82,7 @@ impl InstalledSkill {
 
     /// The file of a skill this machine holds as a folder of its own, which can be opened and deleted.
     pub fn local_file(&self) -> Option<&str> {
-        (self.source == "local").then_some(self.path.as_deref()?)
+        (self.source == LOCAL_SOURCE).then_some(self.path.as_deref()?)
     }
 }
 
@@ -240,6 +245,14 @@ pub enum SkillChange {
 }
 
 impl SkillChange {
+    /// The scope the change writes; none for a switch or a delete, which are not made per scope.
+    pub fn scope(&self) -> Option<SkillScope> {
+        match self {
+            Self::Remove { scope, .. } | Self::Import { scope, .. } => Some(*scope),
+            Self::SetEnabled { .. } | Self::DeleteLocal { .. } => None,
+        }
+    }
+
     pub fn method(&self) -> &'static str {
         match self {
             Self::SetEnabled { .. } => method::SKILLS_SET_ENABLED,

@@ -16,16 +16,14 @@ from vibe.core.config import (
     _model_aliases,
     build_default_orchestrator,
 )
+from vibe.core.config._retired_medium_3_5 import NOT_ON_FREE_AND_PRO, NOT_ON_YOUR_PLAN
 from vibe.core.config.layers.admin import AdminConfigLayer
 from vibe.core.config.layers.growthbook import GrowthbookLayer
 from vibe.core.config.layers.model_catalog import ModelCatalogLayer, apply_model_catalog
 from vibe.core.config.models import ModelRequirement
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.config.patch import ReplaceOperationPatch
-from vibe.core.config.vibe_schema import (
-    DEFAULT_ACTIVE_MODEL_CONFIG,
-    MEDIUM_3_5_MODEL_CONFIG,
-)
+from vibe.core.config.vibe_schema import DEFAULT_ACTIVE_MODEL_CONFIG
 from vibe.core.experiments.active import ExperimentName
 from vibe.core.model_catalog import (
     ModelCatalogResponse,
@@ -36,6 +34,9 @@ from vibe.core.model_catalog import (
 
 _GLM = "zai-glm-5-3"
 _MEDIUM = "mistral-medium-latest"
+# The alias and wire name of Mistral Medium 3.5, a retired built-in model.
+_RETIRED_ALIAS = "mistral-medium-3.5"
+_RETIRED_NAME = "mistral-vibe-cli-latest"
 
 
 @pytest.fixture(autouse=True)
@@ -797,16 +798,15 @@ async def test_allowed_models_match_the_retired_built_in_names_via_catalog_alias
     its catalog replacement, so an allowlist written against the built-in
     keeps matching instead of degrading to allow-all.
     """
-    builtin = MEDIUM_3_5_MODEL_CONFIG
     _write_user_config(config_dir, allowed_models=["mistral-vibe-cli-*"])
 
     config = await _config(
         _catalog(
-            _entry(_MEDIUM, aliases=[builtin.alias, builtin.name], recommended=True)
+            _entry(_MEDIUM, aliases=[_RETIRED_ALIAS, _RETIRED_NAME], recommended=True)
         )
     )
 
-    assert builtin.alias not in config.models
+    assert _RETIRED_ALIAS not in config.models
     # The glob still restricts: only matching models stay available (the
     # fixture's user model devstral-latest has the same wire name, plus the
     # catalog replacement via its alias) — no degrade to allow-all.
@@ -818,14 +818,13 @@ async def test_allowed_models_match_the_retired_built_in_names_via_catalog_alias
 async def test_admin_allowed_models_matching_a_retired_built_in_do_not_fail_closed() -> (
     None
 ):
-    builtin = MEDIUM_3_5_MODEL_CONFIG
     orchestrator = await build_default_orchestrator()
     admin = orchestrator.get_layer(AdminConfigLayer.NAME)
     assert isinstance(admin, AdminConfigLayer)
     admin.restore({"allowed_models": ["mistral-vibe-cli-*"]})
 
     await apply_model_catalog(
-        orchestrator, _catalog(_entry(_MEDIUM, aliases=[builtin.alias, builtin.name]))
+        orchestrator, _catalog(_entry(_MEDIUM, aliases=[_RETIRED_ALIAS, _RETIRED_NAME]))
     )
 
     # The config builds (no fail-closed) and the catalog replacement is allowed.
@@ -1366,3 +1365,160 @@ async def test_a_cached_catalog_keeps_its_locked_entries() -> None:
     assert from_cache.models[_GLM].requires == ModelRequirement(kind="higher_plan")
     assert "zai-glm-5-3-flash" not in from_cache.models
     assert from_cache.models == from_fetch.models
+
+
+_MEDIUM_3_5_WARNINGS = {NOT_ON_YOUR_PLAN, NOT_ON_FREE_AND_PRO}
+_USER_MEDIUM_3_5 = {
+    "name": _RETIRED_NAME,
+    "provider": "mistral",
+    "alias": _RETIRED_ALIAS,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("catalog", "warning"),
+    [
+        (None, NOT_ON_FREE_AND_PRO),
+        (_catalog(_entry(_GLM, recommended=True)), NOT_ON_YOUR_PLAN),
+        (
+            _catalog(
+                _entry(_GLM, recommended=True),
+                _entry(
+                    _MEDIUM, aliases=[_RETIRED_ALIAS, _RETIRED_NAME], requires=_LOCKED
+                ),
+            ),
+            NOT_ON_YOUR_PLAN,
+        ),
+    ],
+    ids=["no-catalog", "catalog-without-it", "catalog-locks-it"],
+)
+async def test_a_user_defined_medium_3_5_runs_with_a_warning(
+    config_dir: Path, catalog: ModelCatalogResponse | None, warning: str
+) -> None:
+    config = await _config(
+        catalog,
+        config_dir=config_dir,
+        models=[_USER_MEDIUM_3_5],
+        active_model=_RETIRED_ALIAS,
+    )
+
+    assert config.get_active_model().name == _RETIRED_NAME
+    assert warning in config.validation_warnings
+    assert not (_MEDIUM_3_5_WARNINGS - {warning}) & set(config.validation_warnings)
+
+
+@pytest.mark.asyncio
+async def test_a_user_defined_medium_3_5_has_no_warning_when_the_catalog_offers_it(
+    config_dir: Path,
+) -> None:
+    config = await _config(
+        _catalog(_entry(_MEDIUM, aliases=[_RETIRED_ALIAS, _RETIRED_NAME])),
+        config_dir=config_dir,
+        models=[_USER_MEDIUM_3_5],
+        active_model=_RETIRED_ALIAS,
+    )
+
+    assert not _MEDIUM_3_5_WARNINGS & set(config.validation_warnings)
+
+
+@pytest.mark.asyncio
+async def test_a_user_defined_medium_3_5_that_is_not_active_has_no_warning(
+    config_dir: Path,
+) -> None:
+    config = await _config(
+        None,
+        config_dir=config_dir,
+        models=[_USER_MEDIUM_3_5],
+        active_model=DEFAULT_ACTIVE_MODEL_CONFIG.alias,
+    )
+
+    assert _RETIRED_ALIAS in config.models
+    assert not _MEDIUM_3_5_WARNINGS & set(config.validation_warnings)
+
+
+@pytest.mark.asyncio
+async def test_a_self_hosted_medium_3_5_has_no_warning(config_dir: Path) -> None:
+    config = await _config(
+        None,
+        config_dir=config_dir,
+        providers=[
+            {
+                "name": "mistral",
+                "api_base": "https://mistral.acme.internal/v1",
+                "backend": "mistral",
+            }
+        ],
+        models=[_USER_MEDIUM_3_5],
+        active_model=_RETIRED_ALIAS,
+    )
+
+    assert config.get_active_model().name == _RETIRED_NAME
+    assert not _MEDIUM_3_5_WARNINGS & set(config.validation_warnings)
+
+
+@pytest.mark.asyncio
+async def test_a_user_defined_medium_3_5_has_no_warning_until_the_catalog_loads(
+    config_dir: Path,
+) -> None:
+    config = await _config(
+        None,
+        config_dir=config_dir,
+        enable_model_catalog=True,
+        models=[_USER_MEDIUM_3_5],
+        active_model=_RETIRED_ALIAS,
+    )
+
+    assert config.get_active_model().name == _RETIRED_NAME
+    assert not _MEDIUM_3_5_WARNINGS & set(config.validation_warnings)
+
+
+@pytest.mark.asyncio
+async def test_a_replacement_listing_medium_3_5_names_as_aliases_does_not_offer_it(
+    config_dir: Path,
+) -> None:
+    config = await _config(
+        _catalog(
+            _entry(_GLM, aliases=[_RETIRED_ALIAS, _RETIRED_NAME], recommended=True)
+        ),
+        config_dir=config_dir,
+        models=[_USER_MEDIUM_3_5],
+        active_model=_RETIRED_ALIAS,
+    )
+
+    assert NOT_ON_YOUR_PLAN in config.validation_warnings
+
+
+@pytest.mark.asyncio
+async def test_the_catalog_s_own_locked_medium_3_5_gets_no_config_warning(
+    config_dir: Path,
+) -> None:
+    config = await _config(
+        _catalog(_entry(_GLM, recommended=True), _entry(_MEDIUM, requires=_LOCKED)),
+        config_dir=config_dir,
+        active_model=_MEDIUM,
+    )
+
+    assert config.get_active_model().alias == _MEDIUM
+    assert not _MEDIUM_3_5_WARNINGS & set(config.validation_warnings)
+
+
+@pytest.mark.asyncio
+async def test_a_medium_3_5_on_a_regional_mistral_host_gets_the_warning(
+    config_dir: Path,
+) -> None:
+    config = await _config(
+        None,
+        config_dir=config_dir,
+        providers=[
+            {
+                "name": "mistral",
+                "api_base": "https://api.eu.mistral.ai/v1",
+                "backend": "mistral",
+            }
+        ],
+        models=[_USER_MEDIUM_3_5],
+        active_model=_RETIRED_ALIAS,
+    )
+
+    assert NOT_ON_FREE_AND_PRO in config.validation_warnings

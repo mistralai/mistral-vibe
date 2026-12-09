@@ -4,6 +4,7 @@
 
 pub mod browser_sign_in;
 pub mod oidc;
+mod oidc_sink;
 pub mod rpc;
 pub mod sign_in_flow;
 pub mod sign_in_gateway;

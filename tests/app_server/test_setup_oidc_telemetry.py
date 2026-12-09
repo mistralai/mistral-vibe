@@ -192,11 +192,8 @@ def sign_in_events(requests):
 async def test_onboarding_events_follow_real_service_without_polling(
     oidc_analytics, monkeypatch, outcome, has_api_key
 ):
-    from vibe.core.config import (
-        EnvValueOrigin,
-        forget_env_value_origin,
-        record_env_value_origin,
-    )
+    from tests.conftest import forget_env_value_origin
+    from vibe.core.config import EnvValueOrigin, record_env_value_origin
 
     service, store, callbacks, requests, sessions, set_nonce = oidc_analytics
     if has_api_key:

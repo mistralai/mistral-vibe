@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 import json
 import sys
 from typing import Any, Protocol, runtime_checkable
@@ -24,6 +24,22 @@ class ClientLossAwareTransport(Protocol):
     """A transport that can end while its client is still there."""
 
     client_lost: bool
+
+
+# Sent to a client that missed notifications while it was not reading, once
+# it caught up: it reads again what it shows (ADR 0023).
+CONNECTION_RESYNC_METHOD = "connection/resync"
+
+
+@runtime_checkable
+class ResyncingTransport(Protocol):
+    """A transport that withholds notifications from a client that stops
+    reading, and sends ``connection/resync`` once it caught up.
+    """
+
+    def on_resync(self, handler: Callable[[], None]) -> None:
+        """Call ``handler`` right after each ``connection/resync`` is sent."""
+        ...
 
 
 class BinaryLineReader(Protocol):
@@ -194,9 +210,14 @@ class StdioJsonRpcTransport:
             while batch[-1] is not None and not self._outbox.empty():
                 batch.append(self._outbox.get_nowait())
             lines = b"".join(line for line in batch if line is not None)
+            ended = batch[-1] is None
+            # Neither the burst nor its joined bytes (the same object for a lone message) may
+            # outlive the write: a large response would stay in memory while the next one is awaited.
+            del batch
             if lines and not await asyncio.to_thread(self._write, lines):
                 return
-            if batch[-1] is None:
+            del lines
+            if ended:
                 return
 
     def _write(self, lines: bytes) -> bool:

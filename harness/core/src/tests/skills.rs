@@ -128,7 +128,7 @@ fn direct_skill_route_preserves_prompt_catalog_and_restore() {
     let mut restored = HarnessSession::restore(config, decoded, 0).expect("checkpoint restores");
     let command = skill_succeeded(action, "Loaded research instructions.");
     let live = accepted_value(session.apply(input(3, command.clone())));
-    let restored_result = accepted_value(restored.apply(input(1, command)));
+    let restored_result = accepted_value(restored.apply(input_at(1, 3, command)));
 
     // Assert
     assert!(messages.contains("## Available Skills"));

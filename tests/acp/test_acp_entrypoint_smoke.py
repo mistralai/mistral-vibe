@@ -493,7 +493,7 @@ async def test_vibe_acp_new_session_fails_without_api_key(vibe_home_dir: Path) -
     )
 
     try:
-        with pytest.raises(RequestError, match="Missing API key"):
+        with pytest.raises(RequestError, match="Sign in to Mistral to continue."):
             await asyncio.wait_for(
                 conn.new_session(cwd=str(Path.cwd()), mcp_servers=[]),
                 timeout=_STEP_TIMEOUT_S,

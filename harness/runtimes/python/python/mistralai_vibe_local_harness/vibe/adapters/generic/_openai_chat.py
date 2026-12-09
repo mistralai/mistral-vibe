@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 from mistralai_vibe_local_harness.vibe.adapters.generic._base import (
     APIAdapter,
@@ -116,6 +116,30 @@ def _signed_thinking_blocks(
     return blocks
 
 
+def _split_content_blocks(
+    content: str | list[dict[str, Any]],
+) -> tuple[str | None, str | None]:
+    """Split Mistral content chunks into the reply text and the thinking text."""
+    if isinstance(content, str):
+        return content or None, None
+
+    text_parts: list[str] = []
+    thinking_parts: list[str] = []
+
+    for block in content:
+        block_type = block.get("type")
+        if block_type == "text":
+            text_parts.append(block.get("text", ""))
+        elif block_type == "thinking":
+            for inner in block.get("thinking", []):
+                if isinstance(inner, dict) and inner.get("type") == "text":
+                    thinking_parts.append(inner.get("text", ""))
+                elif isinstance(inner, str):
+                    thinking_parts.append(inner)
+
+    return ("".join(text_parts) or None, "".join(thinking_parts) or None)
+
+
 class OpenAIAdapter(APIAdapter):
     endpoint: ClassVar[str] = "/chat/completions"
 
@@ -133,6 +157,15 @@ class OpenAIAdapter(APIAdapter):
             msg_dict["reasoning_content"] = msg_dict.pop(field_name)
         if thinking_blocks := msg_dict.pop("thinking_blocks", None):
             msg_dict["reasoning_payloads"] = thinking_blocks
+        # Mistral's OpenAI-compatible API still streams thinking as content chunks.
+        if isinstance(content := msg_dict.get("content"), list):
+            msg_dict["content"], thinking = _split_content_blocks(
+                cast(list[dict[str, Any]], content)
+            )
+            if thinking:
+                msg_dict["reasoning_content"] = (
+                    msg_dict.get("reasoning_content") or ""
+                ) + thinking
         return msg_dict
 
     def _with_images(
@@ -382,29 +415,6 @@ class ReasoningAdapter(APIAdapter):
         )
 
     @staticmethod
-    def _parse_content_blocks(
-        content: str | list[dict[str, Any]],
-    ) -> tuple[str | None, str | None]:
-        if isinstance(content, str):
-            return content or None, None
-
-        text_parts: list[str] = []
-        thinking_parts: list[str] = []
-
-        for block in content:
-            block_type = block.get("type")
-            if block_type == "text":
-                text_parts.append(block.get("text", ""))
-            elif block_type == "thinking":
-                for inner in block.get("thinking", []):
-                    if isinstance(inner, dict) and inner.get("type") == "text":
-                        thinking_parts.append(inner.get("text", ""))
-                    elif isinstance(inner, str):
-                        thinking_parts.append(inner)
-
-        return ("".join(text_parts) or None, "".join(thinking_parts) or None)
-
-    @staticmethod
     def _parse_tool_calls(
         tool_calls: list[dict[str, Any]] | None,
     ) -> list[ToolCall] | None:
@@ -428,7 +438,7 @@ class ReasoningAdapter(APIAdapter):
         reasoning_content: str | None = None
 
         if content is not None:
-            text_content, reasoning_content = self._parse_content_blocks(content)
+            text_content, reasoning_content = _split_content_blocks(content)
 
         return LLMMessage(
             role=Role.assistant,

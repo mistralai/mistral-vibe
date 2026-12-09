@@ -25,6 +25,8 @@ pub struct View {
     pub area: Rect,
     /// `(top, bottom, header, id)` screen rows of each painted entry last frame.
     pub entries: Vec<(u16, u16, Option<u16>, String)>,
+    /// The outlines of folded-open groups painted last frame.
+    pub outlines: Vec<crate::ui::transcript::Outline>,
     /// The conversation's height last frame.
     pub total: u16,
     /// A click folded an entry since: the next frame keeps it under the pointer.
@@ -50,6 +52,17 @@ pub fn link_at(app: &App, at: (u16, u16)) -> Option<&crate::ui::markdown::Link> 
     view.links.iter().find(|link| link.contains(at))
 }
 
+/// The conversation the preview shows: the open session's own, or a loaded one.
+pub fn shown(app: &App) -> Option<&Transcript> {
+    let id = super::selected(app)?.id.as_str();
+    if app.session.session_id.as_deref() == Some(id) {
+        return Some(&app.view.transcript);
+    }
+    let sessions = &app.sessions_page.preview.sessions;
+    let cached = sessions.iter().find(|cached| cached.id == id)?;
+    cached.transcript.as_ref()
+}
+
 /// Whether `at` is on the painted conversation.
 pub fn contains(app: &App, at: (u16, u16)) -> bool {
     app.sessions_page.preview.view.area.contains(at.into())
@@ -69,27 +82,37 @@ pub fn scroll_to(app: &mut App, rows: u16) {
     app.sessions_page.preview.view.scroll = rows;
 }
 
-/// Open the link painted at `at`: an inline image comes from the previewed
+/// Open the link painted at `at`: an inline image and a paste come from the previewed
 /// session's own conversation, not the attached one's.
 pub fn open_link(app: &mut App, link: &crate::ui::markdown::Link) {
-    if link.kind() != crate::ui::markdown::LinkKind::InlineImage {
-        return crate::mouse::open_link(app, link);
-    }
     let target = link.target().to_owned();
-    with_shown(app, |transcript, _, _| {
-        crate::inline_images::open_from(transcript, &target);
-        false
-    });
+    match link.kind() {
+        crate::ui::markdown::LinkKind::InlineImage => {
+            with_shown(app, |transcript, _, _| {
+                crate::inline_images::open_from(transcript, &target);
+                false
+            });
+        }
+        crate::ui::markdown::LinkKind::Paste if app.selection.had_selection_at_press => {}
+        crate::ui::markdown::LinkKind::Paste => {
+            with_shown(app, |transcript, view, _| {
+                let toggled = transcript
+                    .toggle_fold(&mut view.expanded, &target)
+                    .is_some();
+                view.pin |= toggled;
+                toggled
+            });
+        }
+        _ => crate::mouse::open_link(app, link),
+    }
 }
 
-/// Fold open or shut the entry painted on `row`; whether one was there.
-pub fn toggle_at(app: &mut App, row: u16) -> bool {
-    let view = &app.sessions_page.preview.view;
-    let Some((header, id)) = view
-        .entries
-        .iter()
-        .find(|(top, bottom, _, _)| (*top..*bottom).contains(&row))
-        .map(|(_, _, header, id)| (*header, id.clone()))
+/// Fold open or shut the group whose outline is at `at`, else the entry painted on its row; whether one was there.
+pub fn toggle_at(app: &mut App, at: (u16, u16)) -> bool {
+    let (view, row) = (&app.sessions_page.preview.view, at.1);
+    let Some((header, id)) =
+        crate::ui::transcript::fold_target_at(&view.outlines, &view.entries, at)
+            .map(|target| (target.header, target.key.to_owned()))
     else {
         return false;
     };
@@ -109,7 +132,9 @@ pub fn toggle_at(app: &mut App, row: u16) -> bool {
 pub fn toggle_tools(app: &mut App) {
     with_shown(app, |transcript, view, details| {
         view.tools_open = !view.tools_open;
-        view.expanded.clear();
+        // A paste shown in full is the user's choice, which neither direction overrides, as in the conversation.
+        view.expanded
+            .retain(|id| crate::transcript::is_paste_key(id));
         if view.tools_open {
             view.expanded.extend(transcript.expandable_ids());
             if details {

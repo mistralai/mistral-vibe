@@ -475,6 +475,36 @@ async def _next_event[EventT](
     raise AssertionError(f"Event stream ended before {event_type.__name__}")
 
 
+@pytest.mark.asyncio
+async def test_a_refused_turn_start_hands_a_blocked_publish_to_the_other_turn() -> None:
+    """*Prepare*: A starting turn whose event queue is full, and a publish of
+    another turn's event blocked on it.
+    *Do*: Refuse the start, which hands the queued events to the other turn.
+    *Assert*: Both events reach the unsolicited stream in order; none is left
+    for the next turn.
+    """
+    session = object.__new__(AppServerSession)
+    session._starting_turn = True
+    session._consumed_turn_id = None
+    session._event_generation = 0
+    session._events = asyncio.Queue(maxsize=1)
+    session._unsolicited_events = asyncio.Queue()
+    first, second = cast(Any, "first update"), cast(Any, "second update")
+    await session._publish_event(first)
+    blocked = asyncio.create_task(session._publish_event(second))
+    await asyncio.sleep(0)
+
+    await session._requeue_events_as_unsolicited()
+    await asyncio.wait_for(blocked, timeout=5)
+
+    assert session._events.empty()
+    handed = [
+        session._unsolicited_events.get_nowait()
+        for _ in range(session._unsolicited_events.qsize())
+    ]
+    assert [cast(_PublishedEvent, item).event for item in handed] == [first, second]
+
+
 def _interrupt_session() -> AppServerSession:
     session = object.__new__(AppServerSession)
     session._state = cast(Any, SimpleNamespace(session_id="session-1"))

@@ -1,7 +1,7 @@
 """Map the target runtime's refusals to the errors clients get on local Sessions.
 
-Command and background process refusals become the local runtime's errors,
-whole-Session refusals become client errors, and unresumable stream cursors
+Command, background process and fork refusals become the local runtime's
+errors, whole-Session refusals become client errors, and unresumable stream cursors
 become ``SessionEventGapError``.
 Other errors, including an unknown callback ID (untyped on the target), stay
 internal errors. Imported only for target Sessions: not every accepted Harness
@@ -23,7 +23,10 @@ from mistralai.vibe.harness.app_server.session.transport import (
     SessionCallbackSettledError,
     SessionCompactionFailedError,
     SessionConfigRejectedError,
+    SessionForkRejectedError,
     SessionIdempotencyConflictError,
+    SessionRewindPendingError,
+    SessionRewindRejectedError,
     SessionTerminatedError,
     SessionTurnActiveError,
     SessionTurnConflictError,
@@ -42,11 +45,15 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
 from mistralai_vibe_local_harness.vibe import (
     HarnessConfigurationRejectedError,
     HarnessContextCompactionError,
+    HarnessForkActiveTurnError,
+    HarnessForkEntryNotFoundError,
+    HarnessForkEntryRequiredError,
     HarnessSessionError,
     HarnessStaleTurnError,
     HarnessTurnConflictError,
     HarnessTurnQueueIdempotencyConflictError,
 )
+from vibe.app_server._harness_errors import _EXPLAINED_HARNESS_CODES
 from vibe.app_server._session_api_commands import SessionEventGapError
 from vibe.app_server._session_backend_port import SessionBackendError
 from vibe.app_server.approvals.session_api import (
@@ -98,6 +105,19 @@ async def target_refusals(
             str(exc),
             details=exc.error.details,
         ) from exc
+    except SessionRewindRejectedError as exc:
+        code = (
+            ProtocolErrorCode.NOT_FOUND
+            if exc.code == "unknown_entry"
+            else ProtocolErrorCode.CONFLICT
+        )
+        raise SessionBackendError(
+            code, str(exc), {"harnessCode": "rewind_rejected", "reason": exc.code}
+        ) from exc
+    except SessionRewindPendingError as exc:
+        raise SessionBackendError(
+            ProtocolErrorCode.CONFLICT, str(exc), {"harnessCode": "rewind_pending"}
+        ) from exc
     except SessionControlPlaneError as exc:
         raise _session_refusal(exc, session_id) from exc
 
@@ -135,6 +155,50 @@ def session_refusals(session_id: str) -> Iterator[None]:
         raise _session_refusal(exc, session_id) from exc
 
 
+_FORK_LIMITS: dict[str, str] = {
+    "before_compaction": (
+        "Cannot fork at this message: it comes before the conversation was last "
+        "compacted. Fork at a later message."
+    ),
+    "not_in_model_context": (
+        "Cannot fork at this point: this session was saved without what a fork "
+        "needs to cut there. Fork after its latest response instead."
+    ),
+}
+"""The refusals of the target's fork that a local fork does not have."""
+
+
+@contextmanager
+def fork_refusals(source_id: str, entry_id: str | None) -> Iterator[None]:
+    """The target's refusals of a fork of ``source_id``, as a local fork's.
+
+    ``entry_id`` is the user message the fork copies through, if any. A fork
+    without one while a running Turn holds the ended ones is refused as the
+    local runtime refuses it; the limits a local fork does not have keep the
+    target's code.
+    """
+    try:
+        with session_refusals(source_id):
+            yield
+    except SessionTurnActiveError as exc:
+        if entry_id is None:
+            raise HarnessForkEntryRequiredError() from exc
+        raise HarnessForkActiveTurnError(entry_id) from exc
+    except SessionForkRejectedError as exc:
+        if exc.code == "turn_not_ended" and entry_id is not None:
+            raise HarnessForkActiveTurnError(entry_id) from exc
+        if exc.code == "unknown_turn" and entry_id is not None:
+            raise HarnessForkEntryNotFoundError(entry_id) from exc
+        raise SessionBackendError(
+            ProtocolErrorCode.CONFLICT,
+            _FORK_LIMITS.get(exc.code, str(exc)),
+            {"harnessCode": exc.code},
+            expected=True,
+        ) from exc
+    except SessionConfigRejectedError as exc:
+        raise HarnessConfigurationRejectedError(str(exc)) from exc
+
+
 def _session_refusal(
     exc: SessionControlPlaneError, session_id: str
 ) -> SessionBackendError:
@@ -146,7 +210,14 @@ def _session_refusal(
             f"Session is already open: {session_id}",
             {"harnessCode": "session_busy"},
         )
-    return SessionBackendError(code, str(exc), {"harnessCode": exc.code})
+    return SessionBackendError(
+        code,
+        str(exc),
+        {"harnessCode": exc.code},
+        # Saved by a newer Vibe: clients ask the user to update, as for a
+        # local Session, so it is no Vibe bug.
+        expected=exc.code in _EXPLAINED_HARNESS_CODES,
+    )
 
 
 def approval_transport(requester: SessionApiRequester) -> SessionApiApprovalTransport:
@@ -167,6 +238,8 @@ class _ApprovalRefusals:
             return await self._requester.request(method, params, result_type)
         except SessionCallbackRejectedError as exc:
             raise api_transport.SessionCallbackRejectedError(str(exc)) from exc
+        except SessionCallbackSettledError as exc:
+            raise api_transport.SessionCallbackSettledError(str(exc)) from exc
         except SessionTurnConflictError as exc:
             raise api_transport.SessionTurnConflictError(str(exc)) from exc
 
@@ -188,6 +261,7 @@ async def target_stream_gaps() -> AsyncIterator[None]:
 
 __all__ = [
     "approval_transport",
+    "fork_refusals",
     "process_refusals",
     "session_refusals",
     "target_refusals",

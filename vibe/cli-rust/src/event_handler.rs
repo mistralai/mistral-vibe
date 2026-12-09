@@ -49,7 +49,10 @@ pub fn apply_startup_event(
             show_dangerous_directory_warning(app);
             false
         }
-        StartupEvent::Ready(ready) => apply_ready(app, client, config_tx, *ready),
+        StartupEvent::Ready(ready) => {
+            apply_ready(app, client, config_tx, *ready);
+            false
+        }
         StartupEvent::MissingApiKey { .. } => {
             // The wizard is a pre-session surface:
             // the loop exits on this verdict and the entrypoint reruns the
@@ -172,7 +175,7 @@ fn apply_ready(
     client: &Arc<Client>,
     config_tx: &mpsc::Sender<config::Loaded>,
     ready: startup::Ready,
-) -> bool {
+) {
     let startup::Ready {
         startup_cache,
         config,
@@ -195,7 +198,7 @@ fn apply_ready(
         Err(error) => {
             app.session.startup_error = Some(format!("invalid session state: {error}"));
             app.set_status(Status::Failed);
-            return false;
+            return;
         }
     };
     crate::terminal_notifier::configure(app, &runtime);
@@ -248,6 +251,7 @@ fn apply_ready(
     crate::worktree::track_state(app, &state);
     app.session.tokens = startup::read_tokens(&runtime);
     app.subagents.main_tokens = app.session.tokens;
+    app.session.context_reading = app.session.tokens.0;
     app.session.stats = crate::utils::json::read(&runtime["runtime"]["stats"]);
     // This run's `--worktree` verdict (the announce), pinned apart from the
     // session's own tracking: a resumed session's restored effect carries the
@@ -282,6 +286,18 @@ fn apply_ready(
     if page {
         app.session.resume_picker_shown = true;
     }
+    app.session.fresh_for_oidc_migration = matches!(attach, startup::Attach::Started)
+        && app.session.startup_resume == StartupResume::None
+        && !page
+        && !app.view.transcript.has_server_entries()
+        && app
+            .session
+            .initial_prompt
+            .as_deref()
+            .is_none_or(|prompt| prompt.is_empty())
+        && app.queue.is_empty()
+        && app.pending_command.is_none()
+        && app.session.pending_shell.is_none();
     startup::banners::mount(app, &runtime, client);
     // Read the what's-new gate inside mount before scheduling the update
     // check; keeping the spawn after mount preserves that ordering.
@@ -297,11 +313,13 @@ fn apply_ready(
     completion_manager::refresh(app);
     adopt_active_turn(app, &state);
     approval::show_pending(app);
+    question_app::show_pending(app);
     if page {
         app.session.startup_resume = StartupResume::None;
         sessions_page::open(app, client, sessions_page::Trigger::Startup);
     }
     record_startup(app, &attach, is_cold_start);
+    crate::shared_server::telemetry::record(app);
     attach_notice(app, attach);
     crate::commands::shell::flush_pending(app, client);
     // The startup page owns the startup: held prompts wait for the session the
@@ -311,10 +329,10 @@ fn apply_ready(
         message_queue::flush_pending(app, client);
         process_initial_prompt(app, client);
     }
-    // Prompts flush before deferred slash commands; a prompt-then-command typed
+    // Prompts flush before the deferred slash command; a prompt-then-command typed
     // during Starting thus dispatches in that order regardless of submission
     // order.
-    submission::flush_pending(app, client, config_tx)
+    submission::flush_pending(app, client, config_tx);
 }
 
 /// Startup telemetry, sent once. `teleport_on_start` stays in the event schema
@@ -576,10 +594,18 @@ pub fn adopt_active_turn(app: &mut App, state: &crate::server::PublicSessionStat
         return app.set_status(Status::Ready);
     }
     // `set_status` keeps a running loader, but the resumed turn is not the one
-    // it timed (the picker can open over a generating session): start afresh.
+    // it timed (the picker can open over a generating session): start afresh,
+    // still waiting on the user while a delivered callback is open or queued.
+    let action_required = app
+        .callback_waiting()
+        .then(|| app.view.loading.action_required().map(str::to_owned))
+        .flatten();
     let since = crate::clock::now();
     app.set_status(Status::Generating { since });
     app.restart_loading();
+    if let Some(label) = action_required {
+        app.view.loading.begin_action_required(&label);
+    }
     app.session.status = Status::Generating { since };
     app.user_hints
         .on_turn_started(active_turn_id.as_deref(), since);
@@ -684,10 +710,13 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
         crate::replay_fence::note();
         return true;
     }
-    if event.method == server_method::CALLBACK_CALL
-        && event.params["callback"]["detail"]["kind"] == "approval"
-    {
-        return approval::on_callback_call(app, &event.params);
+    // Queued even during startup: a resumed turn's open callbacks arrive then.
+    if event.method == server_method::CALLBACK_CALL {
+        match event.params["callback"]["detail"]["kind"].as_str() {
+            Some("approval") => return approval::on_callback_call(app, &event.params),
+            Some("user_input") => return question_app::on_callback_call(app, &event.params),
+            _ => {}
+        }
     }
     if event.method == notification::SESSION_UPDATED {
         if is_foreign_session_id(app, &event.params) {
@@ -895,6 +924,15 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             } else {
                 retry::cancel(app);
             }
+            // Esc already dropped it silently; another client or an approval timeout did not.
+            let dropped = match status {
+                Some("failed") => Some("the turn failed"),
+                Some("interrupted") => Some("the turn was interrupted"),
+                _ => None,
+            };
+            if dropped.is_some() {
+                crate::commands::compact_queue::drop_queued(app, client, dropped);
+            }
             app.set_status(Status::Ready);
             let has_answer = turn
                 .final_answer
@@ -949,17 +987,25 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             } else if !crate::goal::quiet_turn_end(app) {
                 app.terminal_notifier.notify(context, crate::clock::now());
             }
+            crate::commands::compact_queue::run_queued(app, client);
         }
         notification::TURN_QUEUE_UPDATED => {
             if let Some(queue) = event.params.get("queue") {
                 message_queue::sync(app, queue);
             }
+            crate::commands::compact_queue::run_queued(app, client);
         }
         notification::SESSION_STATS_UPDATED => {
             let stats: crate::server::SessionStats =
                 crate::utils::json::read(&event.params["stats"]);
             let current = stats.context_tokens;
             let max = event.params["contextWindow"].as_u64().unwrap_or(0);
+            // A reading that drops to zero was reset (an automatic compaction), not measured.
+            app.session.context_unmeasured = match current {
+                0 => app.session.context_unmeasured || app.session.context_reading > 0,
+                _ => false,
+            };
+            app.session.context_reading = current;
             // The context progress masks the session budget with
             // the viewed child's own context usage while a subagent is viewed.
             app.subagents.main_tokens = (current, max);
@@ -980,18 +1026,15 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
         notification::SESSION_COMPACTED => {
             compact::apply_compacted_notification(app, &event.params);
         }
-        // A child session update upserts the child, announces the ready
-        // transition, and coalesce the viewed child's transcript refresh.
+        // A child session update upserts the child, announces its ready or
+        // failed transition, and coalesce the viewed child's transcript refresh.
         notification::CHILD_SESSION_UPDATED => {
             if let Ok(params) = crate::server::ChildSessionUpdatedParams::deserialize(&event.params)
             {
                 let session = params.child_session.clone();
                 app.subagents.replace_child_session(params.child_session);
                 question_app::on_child_updated(app, &session);
-                let announced = app
-                    .subagents
-                    .transcripts
-                    .announce_ready_transition(&session);
+                let announced = app.subagents.transcripts.announce_transition(&session);
                 if app.subagents.viewed_subagent_id.as_deref() == Some(session.id.as_str()) {
                     if announced {
                         subagents::anchor(app);
@@ -1044,12 +1087,6 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
         notification::RUNTIME_UPDATED => {
             apply_runtime_value(app, &event.params);
             notices::show_updated_config_warnings(app, &event.params);
-        }
-        // Forwarded by the client: a callback the user must answer.
-        server_method::CALLBACK_CALL => {
-            if event.params["callback"]["detail"]["kind"] == "user_input" {
-                return question_app::on_callback_call(app, &event.params);
-            }
         }
         // `/mcp login` streams the OAuth URL: show it and open the browser.
         notification::MCP_AUTH_URL => {

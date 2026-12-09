@@ -102,8 +102,7 @@ async def test_resolve_and_load_never_mutate_trust_store_when_untrusted(
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text('active_model = "project-model"\n')
 
-    trusted_before = list(trusted_folders_manager._trusted)
-    untrusted_before = list(trusted_folders_manager._untrusted)
+    decisions_before = trusted_folders_manager.persisted_decisions()
 
     layer = ProjectConfigLayer(path=tmp_working_directory)
     assert await layer.resolve_trust() is False
@@ -111,8 +110,7 @@ async def test_resolve_and_load_never_mutate_trust_store_when_untrusted(
         await layer.load()
 
     assert trusted_folders_manager.is_explicitly_untrusted(config_path.parent) is False
-    assert trusted_folders_manager._trusted == trusted_before
-    assert trusted_folders_manager._untrusted == untrusted_before
+    assert trusted_folders_manager.persisted_decisions() == decisions_before
 
 
 @pytest.mark.asyncio
@@ -129,7 +127,7 @@ async def test_resolve_and_load_do_not_untrust_vibe_dir_under_untrusted_parent(
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text('active_model = "project-model"\n')
 
-    untrusted_before = list(trusted_folders_manager._untrusted)
+    untrusted_before = trusted_folders_manager.persisted_decisions()["untrusted"]
 
     layer = ProjectConfigLayer(path=tmp_working_directory)
     assert await layer.resolve_trust() is False
@@ -137,7 +135,9 @@ async def test_resolve_and_load_do_not_untrust_vibe_dir_under_untrusted_parent(
         await layer.load()
 
     assert trusted_folders_manager.is_explicitly_untrusted(config_path.parent) is False
-    assert trusted_folders_manager._untrusted == untrusted_before
+    assert (
+        trusted_folders_manager.persisted_decisions()["untrusted"] == untrusted_before
+    )
 
 
 @pytest.mark.asyncio

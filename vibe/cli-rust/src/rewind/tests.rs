@@ -14,6 +14,10 @@ fn roles(app: &App) -> Vec<String> {
 }
 
 fn selected(app: &mut App, has_file_changes: bool) {
+    select_message(app, has_file_changes, true);
+}
+
+fn select_message(app: &mut App, has_file_changes: bool, has_earlier: bool) {
     apply_event(
         app,
         Event::Selected {
@@ -21,17 +25,112 @@ fn selected(app: &mut App, has_file_changes: bool) {
             entry_id: "entry-1".into(),
             preview: "fix the parser".into(),
             has_file_changes,
+            has_earlier,
         },
     );
+}
+
+fn key(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {
+    crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
 }
 
 #[test]
 fn the_action_step_offers_a_restore_only_when_files_changed() {
     let mut app = App::default();
     selected(&mut app, true);
-    assert_eq!(options(&app).len(), 2);
+    assert_eq!(options(&app).len(), 4);
     selected(&mut app, false);
+    assert_eq!(
+        options(&app),
+        [
+            "Edit message from here",
+            "Summarize from here",
+            "Summarize up to here"
+        ]
+    );
+}
+
+#[test]
+fn the_first_message_has_nothing_to_summarize_up_to() {
+    let mut app = App::default();
+    select_message(&mut app, false, false);
+    assert_eq!(
+        options(&app),
+        ["Edit message from here", "Summarize from here"]
+    );
+}
+
+#[test]
+fn a_goal_start_offers_no_summary() {
+    let mut app = App::default();
+    app.view.transcript.add(&serde_json::json!({"entry": {
+        "id": "goal-set-1",
+        "type": "notice",
+        "level": "info",
+        "message": "Goal set",
+        "detail": {"kind": "goal", "event": "set", "goalId": "g1", "status": "active"},
+    }}));
+    apply_event(
+        &mut app,
+        Event::Selected {
+            entry_index: 0,
+            entry_id: "goal-set-1".into(),
+            preview: "/goal Ship it".into(),
+            has_file_changes: false,
+            has_earlier: true,
+        },
+    );
     assert_eq!(options(&app), ["Edit message from here"]);
+}
+
+#[test]
+fn keys_on_a_summarize_option_type_its_instructions() {
+    let mut app = App::default();
+    selected(&mut app, false);
+    navigate(&mut app, true);
+    for code in [KeyCode::Char('k'), KeyCode::Char('q'), KeyCode::Char('1')] {
+        assert!(summary::edit_instructions(&mut app, &key(code)));
+    }
+    assert!(summary::edit_instructions(
+        &mut app,
+        &key(KeyCode::Backspace)
+    ));
+    assert!(app.rewind.open);
+    assert_eq!(app.rewind.list.selected(), 1);
+    assert_eq!(app.rewind.instructions, "kq");
+    assert_eq!(summary::highlighted(&app), Some(summary::Scope::FromHere));
+    navigate(&mut app, true);
+    assert_eq!(summary::highlighted(&app), Some(summary::Scope::UpToHere));
+    navigate(&mut app, true);
+    assert!(!summary::edit_instructions(
+        &mut app,
+        &key(KeyCode::Char('x'))
+    ));
+}
+
+#[test]
+fn modified_letters_on_a_summarize_option_type_nothing() {
+    let mut app = App::default();
+    selected(&mut app, false);
+    navigate(&mut app, true);
+    for modifiers in [
+        crossterm::event::KeyModifiers::CONTROL,
+        crossterm::event::KeyModifiers::ALT,
+        crossterm::event::KeyModifiers::SUPER,
+    ] {
+        let chord = KeyEvent::new(KeyCode::Char('c'), modifiers);
+        assert!(!summary::edit_instructions(&mut app, &chord));
+    }
+    assert!(app.rewind.instructions.is_empty());
+}
+
+#[test]
+fn a_new_selection_clears_the_instructions() {
+    let mut app = App::default();
+    selected(&mut app, false);
+    app.rewind.instructions = "keep the paths".into();
+    selected(&mut app, false);
+    assert!(app.rewind.instructions.is_empty());
 }
 
 #[test]
@@ -41,9 +140,13 @@ fn navigation_wraps_around_the_current_step() {
     navigate(&mut app, true);
     assert_eq!(app.rewind.list.selected(), 1);
     navigate(&mut app, true);
+    assert_eq!(app.rewind.list.selected(), 2);
+    navigate(&mut app, true);
+    assert_eq!(app.rewind.list.selected(), 3);
+    navigate(&mut app, true);
     assert_eq!(app.rewind.list.selected(), 0);
     navigate(&mut app, false);
-    assert_eq!(app.rewind.list.selected(), 1);
+    assert_eq!(app.rewind.list.selected(), 3);
 }
 
 #[test]
@@ -183,6 +286,109 @@ fn a_done_rewind_for_a_session_left_meanwhile_is_ignored_but_unlocks_the_panel()
     assert!(!app.rewind.sending);
 }
 
+fn summarized(app: &mut App, state: Result<serde_json::Value, String>) {
+    summarized_with(app, summary::Scope::FromHere, state);
+}
+
+fn summarized_with(app: &mut App, scope: summary::Scope, state: Result<serde_json::Value, String>) {
+    app.compacting = true;
+    local::add_progress_status(
+        &mut app.view.transcript,
+        "status-1",
+        "Summarizing conversation...",
+    );
+    apply_event(
+        app,
+        Event::Summarized {
+            status_id: "status-1".into(),
+            old_session_id: "session-id".into(),
+            scope,
+            state: state.map(|state| Box::new(serde_json::from_value(state).expect("state"))),
+        },
+    );
+}
+
+fn a_todo() -> crate::todo_tracker::TodoItem {
+    crate::todo_tracker::TodoItem {
+        id: "1".into(),
+        content: "Fix the bug".into(),
+        status: crate::todo_tracker::TodoStatus::InProgress,
+    }
+}
+
+fn summary_state() -> serde_json::Value {
+    serde_json::json!({"eventId": 3, "session": {"id": "session-id"}, "history": []})
+}
+
+#[test]
+fn a_summary_up_to_here_keeps_the_todo_list_the_later_turns_kept() {
+    let mut app = App::default();
+    app.session.session_id = Some("session-id".into());
+    app.todo_tracker.record(vec![a_todo()]);
+    summarized_with(&mut app, summary::Scope::UpToHere, Ok(summary_state()));
+    assert_eq!(app.todo_tracker.todos(), [a_todo()]);
+}
+
+#[test]
+fn a_summary_from_here_drops_the_todo_list_like_a_rewind() {
+    let mut app = App::default();
+    app.session.session_id = Some("session-id".into());
+    app.todo_tracker.record(vec![a_todo()]);
+    summarized_with(&mut app, summary::Scope::FromHere, Ok(summary_state()));
+    assert!(app.todo_tracker.todos().is_empty());
+}
+
+#[test]
+fn a_done_summary_rebuilds_the_history_and_leaves_the_composer_empty() {
+    let mut app = App::default();
+    app.session.session_id = Some("session-id".into());
+    let checkpoint = serde_json::json!({
+        "id": "checkpoint-summary-entry-1",
+        "type": "checkpoint",
+        "kind": "summary",
+        "message": "Conversation summarized",
+        "details": {"entryId": "entry-1", "summary": "Found the bug."},
+    });
+    let state = serde_json::json!({
+        "eventId": 3,
+        "session": {"id": "session-id"},
+        "history": [checkpoint],
+    });
+    summarized(&mut app, Ok(state));
+    assert!(!app.compacting);
+    assert!(app.chat_input.input.is_empty());
+    assert!(
+        roles(&app).is_empty(),
+        "the status row is gone: {:?}",
+        roles(&app)
+    );
+    assert!(app
+        .view
+        .transcript
+        .is_expandable("checkpoint-summary-entry-1"));
+}
+
+#[test]
+fn a_failed_summary_settles_its_status_row_on_the_error() {
+    let mut app = App::default();
+    app.session.session_id = Some("session-id".into());
+    summarized(
+        &mut app,
+        Err("Could not summarize the conversation: boom".into()),
+    );
+    assert!(!app.compacting);
+    let raw = app
+        .view
+        .transcript
+        .entry_raw("status-1")
+        .expect("status row");
+    assert_eq!(
+        raw["content"][0]["text"],
+        "Error: Could not summarize the conversation: boom"
+    );
+    assert_eq!(raw["generationStatus"], "completed");
+}
+
 /// The refusal `vibe/app_server/_harness_errors.py` builds from the harness's `background_processes_running`.
 fn refusal(reason: &str) -> crate::server::RpcError {
     serde_json::from_value(serde_json::json!({
@@ -288,6 +494,7 @@ fn a_highlight_answered_while_stopping_keeps_the_stop_step() {
             entry_id: "entry-0".into(),
             preview: "an earlier message".into(),
             has_file_changes: false,
+            has_earlier: false,
         },
     );
     assert_eq!(app.rewind.step, Step::StopProcesses);
@@ -307,6 +514,7 @@ fn a_highlight_answered_on_the_stop_offer_keeps_the_offer() {
             entry_id: "entry-0".into(),
             preview: "an earlier message".into(),
             has_file_changes: false,
+            has_earlier: false,
         },
     );
     assert_eq!(app.rewind.step, Step::StopProcesses);
@@ -429,6 +637,28 @@ async fn the_panel_does_not_reopen_while_the_rewind_it_sent_is_on_its_way() {
     assert!(app.rewind.sending);
     assert_eq!(notice_text(&app), Some("Wait for the rewind to finish."));
     assert_eq!(rewinds_sent(&mut frames), 1);
+}
+
+#[tokio::test]
+async fn the_panel_does_not_reopen_while_the_summary_it_sent_is_on_its_way() {
+    let (client, _frames) = Client::stub_silent();
+    let client = Arc::new(client);
+    let mut app = App::default();
+    app.session.session_id = Some("session-id".into());
+    selected(&mut app, false);
+    navigate(&mut app, true);
+
+    enter(&mut app, &client);
+    assert!(!app.rewind.open);
+    // The highlight's read answered after the summary left.
+    selected(&mut app, false);
+    select_entry(&mut app, &client, "entry-1");
+
+    assert!(!app.rewind.open);
+    assert!(app.rewind.sending);
+    assert_eq!(notice_text(&app), Some("Wait for the rewind to finish."));
+    summarized(&mut app, Err("boom".into()));
+    assert!(!app.rewind.sending);
 }
 
 #[test]

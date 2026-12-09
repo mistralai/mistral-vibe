@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Callable
 import functools
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import httpx
 from mistralai.vibe.harness.runtime.hosts.local.residency import (
@@ -61,18 +61,42 @@ def _opted_in(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", "true")
 
 
+class _RecordedSession(TargetRuntimeSession):
+    """A target Session that keeps what the runtime queues for it.
+
+    The adapter drains each queue as it reports, so the records are kept here
+    as the runtime queues them.
+    """
+
+    opened: ClassVar[list[_RecordedSession]] = []
+    kept: ClassVar[dict[int, list[TargetObservation]]] = {}
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.opened.append(self)
+
+    def recorded(self) -> list[TargetObservation]:
+        """What was queued for this Session since the last call."""
+        return self.kept.pop(id(self.observations), [])
+
+
 @pytest.fixture
-def opened(monkeypatch: pytest.MonkeyPatch) -> list[TargetRuntimeSession]:
+def opened(monkeypatch: pytest.MonkeyPatch) -> list[_RecordedSession]:
     """The target Sessions opened from now on, in order."""
-    sessions: list[TargetRuntimeSession] = []
+    monkeypatch.setattr(_RecordedSession, "opened", [])
+    monkeypatch.setattr(_RecordedSession, "kept", {})
+    queue_record = _target_observations.TargetObservationQueue.record
 
-    class _Recorded(TargetRuntimeSession):
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            super().__init__(*args, **kwargs)
-            sessions.append(self)
+    def record(
+        queue: _target_observations.TargetObservationQueue,
+        observation: TargetObservation,
+    ) -> None:
+        _RecordedSession.kept.setdefault(id(queue), []).append(observation)
+        queue_record(queue, observation)
 
-    monkeypatch.setattr(_target_session_store, "TargetRuntimeSession", _Recorded)
-    return sessions
+    monkeypatch.setattr(_target_observations.TargetObservationQueue, "record", record)
+    monkeypatch.setattr(_target_session_store, "TargetRuntimeSession", _RecordedSession)
+    return _RecordedSession.opened
 
 
 async def _connect(process_services: ProcessServices) -> AppServerClient:
@@ -85,7 +109,7 @@ async def _connect(process_services: ProcessServices) -> AppServerClient:
 
 @pytest_asyncio.fixture
 async def vibe_client(
-    opened: list[TargetRuntimeSession],
+    opened: list[_RecordedSession],
     target_model: respx.Route,
     process_services: ProcessServices,
     backend_contract_persistent_config: None,
@@ -175,7 +199,7 @@ def _summary(records: list[TargetObservation]) -> list[tuple[Any, ...]]:
                 record.outcome,
                 dict(record.context),
             ))
-        else:
+        elif isinstance(record, ToolOutcomeRecord):
             summary.append((
                 "tool",
                 record.turn_id,
@@ -184,6 +208,8 @@ def _summary(records: list[TargetObservation]) -> list[tuple[Any, ...]]:
                 record.approval,
                 dict(record.context),
             ))
+        else:
+            summary.append(("compaction", record.turn_id, record.succeeded))
     return summary
 
 
@@ -191,7 +217,7 @@ def _summary(records: list[TargetObservation]) -> list[tuple[Any, ...]]:
 async def test_each_model_attempt_and_tool_outcome_is_recorded_without_content(
     vibe_client: AppServerClient,
     session_id: str,
-    opened: list[TargetRuntimeSession],
+    opened: list[_RecordedSession],
     bash_then_done: Callable[[], None],
 ) -> None:
     """*Prepare*: A target Session, and a model that runs ``bash``, then answers.
@@ -207,7 +233,7 @@ async def test_each_model_attempt_and_tool_outcome_is_recorded_without_content(
     turn_id = await _run_turn(vibe_client, session_id, "secret-prompt", "message-1")
 
     # Assert
-    records = opened[0].observations.drain()
+    records = opened[0].recorded()
     context = {"message_id": "message-1"}
     assert _summary(records) == [
         ("model", turn_id, "main_call", "completed", context),
@@ -231,7 +257,7 @@ async def test_each_model_attempt_and_tool_outcome_is_recorded_without_content(
 async def test_the_message_each_turn_answers_stays_current_in_a_long_session(
     vibe_client: AppServerClient,
     session_id: str,
-    opened: list[TargetRuntimeSession],
+    opened: list[_RecordedSession],
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
 ) -> None:
@@ -248,7 +274,7 @@ async def test_the_message_each_turn_answers_stays_current_in_a_long_session(
     second = await _run_turn(vibe_client, session_id, "two", "message-2")
 
     # Assert
-    assert _summary(opened[0].observations.drain()) == [
+    assert _summary(opened[0].recorded()) == [
         ("model", first, "main_call", "completed", {"message_id": "message-1"}),
         ("model", second, "main_call", "completed", {"message_id": "message-2"}),
     ]
@@ -266,7 +292,7 @@ async def test_the_message_each_turn_answers_stays_current_in_a_long_session(
 async def test_a_queued_prompts_turn_records_the_message_it_answers(
     vibe_client: AppServerClient,
     session_id: str,
-    opened: list[TargetRuntimeSession],
+    opened: list[_RecordedSession],
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
 ) -> None:
@@ -277,7 +303,7 @@ async def test_a_queued_prompts_turn_records_the_message_it_answers(
     # Prepare
     target_model.mock(return_value=backend_contract_mistral_response("Done"))
     first = await _run_turn(vibe_client, session_id, "one", "message-1")
-    opened[0].observations.drain()
+    opened[0].recorded()
 
     # Do
     await vibe_client.request(
@@ -306,7 +332,7 @@ async def test_a_queued_prompts_turn_records_the_message_it_answers(
             await asyncio.sleep(0.02)
 
     # Assert
-    records = opened[0].observations.drain()
+    records = opened[0].recorded()
     assert [(record.turn_id != first, dict(record.context)) for record in records] == [
         (True, {"message_id": "message-2"})
     ]
@@ -318,7 +344,7 @@ async def test_a_queued_prompts_turn_records_the_message_it_answers(
 async def test_a_resumed_session_records_on_its_new_queue(
     vibe_client: AppServerClient,
     session_id: str,
-    opened: list[TargetRuntimeSession],
+    opened: list[_RecordedSession],
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
     process_services: ProcessServices,
@@ -345,7 +371,7 @@ async def test_a_resumed_session_records_on_its_new_queue(
     # Assert
     resumed = opened[-1]
     assert resumed is not opened[0]
-    assert _summary(resumed.observations.drain()) == [
+    assert _summary(resumed.recorded()) == [
         ("model", turn_id, "main_call", "completed", {"message_id": "message-2"})
     ]
 
@@ -354,7 +380,7 @@ async def test_a_resumed_session_records_on_its_new_queue(
 async def test_a_session_resumed_while_open_keeps_recording(
     vibe_client: AppServerClient,
     session_id: str,
-    opened: list[TargetRuntimeSession],
+    opened: list[_RecordedSession],
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
 ) -> None:
@@ -375,7 +401,7 @@ async def test_a_session_resumed_while_open_keeps_recording(
 
     # Assert
     assert len(opened) == 2
-    assert _summary(opened[1].observations.drain()) == [
+    assert _summary(opened[1].recorded()) == [
         ("model", turn_id, "main_call", "completed", {"message_id": "message-2"})
     ]
 
@@ -434,7 +460,7 @@ async def test_a_session_resumed_while_open_keeps_its_folder_once_unloaded(
 @pytest.mark.asyncio
 async def test_an_accepted_steer_is_the_message_the_turn_then_answers(
     vibe_client: AppServerClient,
-    opened: list[TargetRuntimeSession],
+    opened: list[_RecordedSession],
     target_model: respx.Route,
     bash_then_done: Callable[[], None],
     tmp_path: Path,
@@ -490,7 +516,7 @@ async def test_an_accepted_steer_is_the_message_the_turn_then_answers(
     # Assert
     models = [
         dict(record.context)
-        for record in opened[0].observations.drain()
+        for record in opened[0].recorded()
         if isinstance(record, ModelAttemptRecord)
     ]
     assert models == [{"message_id": "message-1"}, {"message_id": "message-2"}]
@@ -518,7 +544,7 @@ async def _take_approval(
 @pytest.mark.asyncio
 async def test_a_resume_of_a_busy_session_keeps_the_turns_message(
     vibe_client: AppServerClient,
-    opened: list[TargetRuntimeSession],
+    opened: list[_RecordedSession],
     target_model: respx.Route,
     bash_then_done: Callable[[], None],
     tmp_path: Path,
@@ -600,7 +626,7 @@ async def test_a_resume_of_a_busy_session_keeps_the_turns_message(
     models = [
         dict(record.context)
         for session in opened
-        for record in session.observations.drain()
+        for record in session.recorded()
         if isinstance(record, ModelAttemptRecord)
     ]
     assert models == [{"message_id": "message-1"}, {"message_id": "message-1"}]
@@ -609,7 +635,7 @@ async def test_a_resume_of_a_busy_session_keeps_the_turns_message(
 @pytest.mark.asyncio
 async def test_a_failing_recorder_never_changes_the_turn(
     vibe_client: AppServerClient,
-    opened: list[TargetRuntimeSession],
+    opened: list[_RecordedSession],
     bash_then_done: Callable[[], None],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -646,4 +672,4 @@ async def test_a_failing_recorder_never_changes_the_turn(
     assert (tmp_path / "workspace" / "note.txt").read_text() == "secret-output\n"
     assert calls.count("context") == 2  # once per model call
     assert "emit" in calls
-    assert opened[0].observations.drain() == []
+    assert opened[0].recorded() == []

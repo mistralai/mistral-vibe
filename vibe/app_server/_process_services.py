@@ -64,7 +64,7 @@ from vibe.setup.auth.whoami import HttpAccountGateway, SharedAccountGateway
 @dataclass(slots=True)
 class StartupTiming:
     started_at: float
-    entrypoint: Literal["stdio", "multiplex", "agent_socket"]
+    entrypoint: Literal["stdio", "multiplex", "agent_socket", "shared"]
     initialize_duration_ms: int | None = None
     reported: bool = False
 

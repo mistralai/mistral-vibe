@@ -3,21 +3,30 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
+import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from vibe.core.session.artifact_detector import (
+    CheckedOutPullRequest,
+    DetectedPullRequest,
     cli_binary_source,
+    extract_checked_out_prs,
     extract_draft_from_command,
+    extract_pr_from_tool_result,
     extract_prs_from_output,
     find_cli_binary,
     is_pr_creation_command,
     pr_creation_limit,
     pr_creation_output_first,
+    pr_creation_tool_provider,
+    resolve_checked_out_pr,
     resolve_gitlab_repo_id,
 )
+from vibe.utils.session_environment import SessionEnvironment, using_session_environment
 
 
 class TestIsPrCreationCommand:
@@ -242,6 +251,294 @@ class TestPrCreationLimit:
         assert (
             pr_creation_limit("for b in x y; do git push $b; done; gh pr create") == 1
         )
+
+
+def _gh(ref: str, *repo_args: str) -> CheckedOutPullRequest:
+    return CheckedOutPullRequest(provider="github", ref=ref, repo_args=repo_args)
+
+
+def _glab(ref: str, *repo_args: str) -> CheckedOutPullRequest:
+    return CheckedOutPullRequest(provider="gitlab", ref=ref, repo_args=repo_args)
+
+
+class TestExtractCheckedOutPrs:
+    @pytest.mark.parametrize(
+        ("command", "expected"),
+        [
+            ("gh pr checkout 123", [_gh("123")]),
+            ("gh pr checkout -b x 7", [_gh("7")]),
+            ("gh pr checkout --branch=x 8 --force", [_gh("8")]),
+            (
+                "gh pr checkout https://github.com/o/r/pull/44",
+                [_gh("https://github.com/o/r/pull/44")],
+            ),
+            ("gh pr checkout my-branch", [_gh("my-branch")]),
+            ("glab mr checkout 3", [_glab("3")]),
+            ("glab mr checkout !4 -t", [_glab("!4")]),
+            (
+                "glab mr checkout https://gitlab.com/g/s/p/-/merge_requests/6",
+                [_glab("https://gitlab.com/g/s/p/-/merge_requests/6")],
+            ),
+            ("/usr/bin/gh.exe pr checkout 5", [_gh("5")]),
+            ("gh.exe pr checkout 5; glab.exe mr checkout 6", [_gh("5"), _glab("6")]),
+            ("gh pr checkout 5 && gh pr checkout 5", [_gh("5")]),
+            ("gh -R o/r pr checkout 9", [_gh("9", "-R", "o/r")]),
+            ("gh --repo=o/r pr checkout 9", [_gh("9", "--repo=o/r")]),
+            ("gh pr checkout 9 -R o/r", [_gh("9", "-R", "o/r")]),
+            ("gh pr checkout 9 --repo=o/r", [_gh("9", "--repo=o/r")]),
+            ("glab -R g/p mr checkout 3", [_glab("3", "-R", "g/p")]),
+            ("glab mr checkout 3 --repo g/p", [_glab("3", "--repo", "g/p")]),
+            (
+                "gh -R o/r pr checkout https://github.com/o/r/pull/9",
+                [_gh("https://github.com/o/r/pull/9", "-R", "o/r")],
+            ),
+            ('gh pr checkout "feature-x"', [_gh("feature-x")]),
+            (
+                "gh pr checkout 'https://github.com/o/r/pull/4'",
+                [_gh("https://github.com/o/r/pull/4")],
+            ),
+            ('gh pr checkout "a;b" && echo done', [_gh("a;b")]),
+            ('gh -R "o/r" pr checkout "7"', [_gh("7", "-R", "o/r")]),
+            ('glab mr checkout "3" --repo "g/p"', [_glab("3", "--repo", "g/p")]),
+            ('echo "gh pr checkout 5"', []),
+            ("gh --hostname ghe.example.com pr checkout 5", []),
+            ("gh pr checkout", []),
+            ("echo gh pr checkout 5", []),
+            ("rg 'gh pr checkout 5'", []),
+            ("git checkout main", []),
+            ("gh pr view 5", []),
+            ("cd /tmp/other && gh pr checkout 12", []),
+            ("(cd ../other; gh pr checkout 12)", []),
+            ("pushd ../other && glab mr checkout 3", []),
+            ("cd ../other && gh -R o/x pr checkout 12", [_gh("12", "-R", "o/x")]),
+            (
+                "cd ../other && gh pr checkout https://github.com/o/x/pull/12",
+                [_gh("https://github.com/o/x/pull/12")],
+            ),
+            ("gh pr checkout 9 && cd ..", [_gh("9")]),
+            ("(gh pr checkout 12)", [_gh("12")]),
+            ("$(glab mr checkout 3)", [_glab("3")]),
+            ("FOO=1 cd /other && gh pr checkout 12", []),
+            ("builtin cd /other; gh pr checkout 12", []),
+            ("command pushd /other && gh pr checkout 12", []),
+            ("GH_REPO=o/x gh pr checkout 12", []),
+            ("export GH_HOST=ghe.example.com; gh -R o/x pr checkout 12", []),
+            ("GITLAB_HOST=gl.example.com glab mr checkout 3", []),
+            ("CD ..\\other && gh pr checkout 12", []),
+            ("Set-Location ..\\other; gh pr checkout 12", []),
+            ("Push-Location ..\\other; gh pr checkout 12", []),
+            ('$env:GH_REPO = "o/x"; gh pr checkout 12', []),
+        ],
+    )
+    def test_checked_out_prs(self, command: str, expected: list[CheckedOutPullRequest]):
+        assert extract_checked_out_prs(command) == expected
+
+
+class TestResolveCheckedOutPr:
+    @pytest.mark.asyncio
+    async def test_github_ref_is_resolved_with_gh_pr_view_in_the_checkout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(
+            "vibe.core.session.artifact_detector.find_cli_binary",
+            lambda name: f"/usr/bin/{name}",
+        )
+        run = AsyncMock(return_value=b'{"url": "https://github.com/o/r/pull/9"}')
+        monkeypatch.setattr("vibe.core.session.artifact_detector._run_cli", run)
+
+        detected = await resolve_checked_out_pr(_gh("my-branch", "-R", "o/r"), "/repo")
+
+        assert detected == DetectedPullRequest(
+            provider="github",
+            url="https://github.com/o/r/pull/9",
+            host="github.com",
+            owner="o",
+            repo="r",
+            number=9,
+        )
+        run.assert_awaited_once()
+        assert run.await_args is not None
+        assert run.await_args.args == (
+            ["/usr/bin/gh", "pr", "view", "my-branch", "-R", "o/r", "--json", "url"],
+        )
+        assert run.await_args.kwargs["cwd"] == "/repo"
+
+    @pytest.mark.asyncio
+    async def test_gitlab_ref_is_resolved_with_glab_mr_view_in_the_checkout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(
+            "vibe.core.session.artifact_detector.find_cli_binary",
+            lambda name: f"/usr/bin/{name}",
+        )
+        run = AsyncMock(
+            return_value=(
+                b'{"iid": 4, "web_url": "https://gitlab.com/g/p/-/merge_requests/4"}'
+            )
+        )
+        monkeypatch.setattr("vibe.core.session.artifact_detector._run_cli", run)
+
+        detected = await resolve_checked_out_pr(_glab("!4", "--repo=g/p"), "/repo")
+
+        assert detected == DetectedPullRequest(
+            provider="gitlab",
+            url="https://gitlab.com/g/p/-/merge_requests/4",
+            host="gitlab.com",
+            project_path="g/p",
+            iid=4,
+        )
+        assert run.await_args is not None
+        assert run.await_args.args == (
+            ["/usr/bin/glab", "mr", "view", "!4", "--repo=g/p", "--output", "json"],
+        )
+        assert run.await_args.kwargs["cwd"] == "/repo"
+
+    @pytest.mark.asyncio
+    async def test_the_lookup_runs_in_cwd_without_stdin(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(
+            "vibe.core.session.artifact_detector.find_cli_binary",
+            lambda name: "/usr/bin/gh",
+        )
+        mock_proc = MagicMock()
+        mock_proc.returncode = 0
+        mock_proc.communicate = AsyncMock(
+            return_value=(b'{"url": "https://github.com/o/r/pull/5"}', b"")
+        )
+
+        with patch(
+            "asyncio.create_subprocess_exec", return_value=mock_proc
+        ) as mock_exec:
+            detected = await resolve_checked_out_pr(_gh("5"), "/repo")
+
+        assert detected is not None
+        assert detected.url == "https://github.com/o/r/pull/5"
+        assert mock_exec.call_args.args == (
+            "/usr/bin/gh",
+            "pr",
+            "view",
+            "5",
+            "--json",
+            "url",
+        )
+        assert mock_exec.call_args.kwargs["cwd"] == "/repo"
+        assert mock_exec.call_args.kwargs["stdin"] is asyncio.subprocess.DEVNULL
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("checkout", "expected"),
+        [
+            (
+                _gh("https://github.com/o/r/pull/44", "-R", "o/r"),
+                DetectedPullRequest(
+                    provider="github",
+                    url="https://github.com/o/r/pull/44",
+                    host="github.com",
+                    owner="o",
+                    repo="r",
+                    number=44,
+                ),
+            ),
+            (
+                _glab("https://gitlab.com/g/s/p/-/merge_requests/6"),
+                DetectedPullRequest(
+                    provider="gitlab",
+                    url="https://gitlab.com/g/s/p/-/merge_requests/6",
+                    host="gitlab.com",
+                    project_path="g/s/p",
+                    iid=6,
+                ),
+            ),
+        ],
+    )
+    async def test_a_url_ref_needs_no_cli(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        checkout: CheckedOutPullRequest,
+        expected: DetectedPullRequest,
+    ):
+        find = MagicMock()
+        run = AsyncMock()
+        monkeypatch.setattr("vibe.core.session.artifact_detector.find_cli_binary", find)
+        monkeypatch.setattr("vibe.core.session.artifact_detector._run_cli", run)
+
+        assert await resolve_checked_out_pr(checkout, None) == expected
+        find.assert_not_called()
+        run.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_no_checkout_resolves_nothing(self, monkeypatch: pytest.MonkeyPatch):
+        run = AsyncMock()
+        monkeypatch.setattr("vibe.core.session.artifact_detector._run_cli", run)
+
+        assert await resolve_checked_out_pr(_gh("5"), None) is None
+        run.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_missing_cli_resolves_nothing(self, monkeypatch: pytest.MonkeyPatch):
+        run = AsyncMock()
+        monkeypatch.setattr(
+            "vibe.core.session.artifact_detector.find_cli_binary", lambda name: None
+        )
+        monkeypatch.setattr("vibe.core.session.artifact_detector._run_cli", run)
+
+        assert await resolve_checked_out_pr(_glab("3"), "/repo") is None
+        run.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("checkout", "stdout"),
+        [
+            (_gh("5"), None),
+            (_gh("5"), b"not json"),
+            (_gh("5"), b"[]"),
+            (_gh("5"), b'{"url": null}'),
+            (_gh("5"), b'{"url": "https://gitlab.com/g/p/-/merge_requests/5"}'),
+            (_glab("5"), b'{"url": "https://gitlab.com/g/p/-/merge_requests/5"}'),
+        ],
+        ids=[
+            "command-failed",
+            "not-json",
+            "not-an-object",
+            "null-url",
+            "gh-gives-a-gitlab-url",
+            "glab-without-web-url",
+        ],
+    )
+    async def test_a_failed_or_unmatched_lookup_resolves_nothing(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        checkout: CheckedOutPullRequest,
+        stdout: bytes | None,
+    ):
+        monkeypatch.setattr(
+            "vibe.core.session.artifact_detector.find_cli_binary",
+            lambda name: f"/usr/bin/{name}",
+        )
+        monkeypatch.setattr(
+            "vibe.core.session.artifact_detector._run_cli",
+            AsyncMock(return_value=stdout),
+        )
+
+        assert await resolve_checked_out_pr(checkout, "/repo") is None
+
+    @pytest.mark.asyncio
+    async def test_a_failing_command_resolves_nothing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(
+            "vibe.core.session.artifact_detector.find_cli_binary",
+            lambda name: "/usr/bin/gh",
+        )
+        mock_proc = MagicMock()
+        mock_proc.returncode = 1
+        mock_proc.communicate = AsyncMock(
+            return_value=(b"", b"no pull requests found for branch")
+        )
+
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
+            assert await resolve_checked_out_pr(_gh("my-branch"), "/repo") is None
 
 
 class TestExtractPrFromOutput:
@@ -532,12 +829,12 @@ class TestExtractDraftFromCommand:
 class TestFindCliBinary:
     def test_system_binary_found(self, monkeypatch):
         """A — system binary found via shutil.which."""
-        monkeypatch.setattr("shutil.which", lambda name: "/usr/local/bin/gh")
+        monkeypatch.setattr("shutil.which", lambda name, path=None: "/usr/local/bin/gh")
         assert find_cli_binary("gh") == "/usr/local/bin/gh"
 
     def test_bundled_binary_fallback(self, monkeypatch, tmp_path):
         """C — fallback to bundled binary."""
-        monkeypatch.setattr("shutil.which", lambda name: None)
+        monkeypatch.setattr("shutil.which", lambda name, path=None: None)
         bundled = tmp_path / "vibe" / "bin" / "gh"
         bundled.parent.mkdir(parents=True)
         bundled.touch()
@@ -550,7 +847,7 @@ class TestFindCliBinary:
 
     def test_not_found(self, monkeypatch):
         """Neither system nor bundled → None."""
-        monkeypatch.setattr("shutil.which", lambda name: None)
+        monkeypatch.setattr("shutil.which", lambda name, path=None: None)
         monkeypatch.setattr(
             "vibe.core.session.artifact_detector.VIBE_ROOT", Path("/nonexistent")
         )
@@ -564,17 +861,17 @@ class TestFindCliBinary:
         monkeypatch.setattr(
             "vibe.core.session.artifact_detector.VIBE_ROOT", tmp_path / "vibe"
         )
-        monkeypatch.setattr("shutil.which", lambda name: "/usr/local/bin/gh")
+        monkeypatch.setattr("shutil.which", lambda name, path=None: "/usr/local/bin/gh")
         assert find_cli_binary("gh") == "/usr/local/bin/gh"
 
 
 class TestCliBinarySource:
     def test_system(self, monkeypatch):
-        monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/gh")
+        monkeypatch.setattr("shutil.which", lambda name, path=None: "/usr/bin/gh")
         assert cli_binary_source("gh") == "system"
 
     def test_bundled(self, monkeypatch, tmp_path):
-        monkeypatch.setattr("shutil.which", lambda name: None)
+        monkeypatch.setattr("shutil.which", lambda name, path=None: None)
         bundled = tmp_path / "vibe" / "bin" / "glab"
         bundled.parent.mkdir(parents=True)
         bundled.touch()
@@ -584,7 +881,7 @@ class TestCliBinarySource:
         assert cli_binary_source("glab") == "bundled"
 
     def test_none(self, monkeypatch):
-        monkeypatch.setattr("shutil.which", lambda name: None)
+        monkeypatch.setattr("shutil.which", lambda name, path=None: None)
         monkeypatch.setattr(
             "vibe.core.session.artifact_detector.VIBE_ROOT", Path("/nonexistent")
         )
@@ -728,3 +1025,250 @@ class TestResolveGitlabRepoId:
         ) as mock_exec:
             await resolve_gitlab_repo_id("gitlab.com", "org/repo")
             assert mock_exec.call_args.kwargs["stdin"] is asyncio.subprocess.DEVNULL
+
+
+# github-mcp-server v2.3.0 (pkg/github/pullrequests.go, CreatePullRequest),
+# which connector_github_app runs: captured from a real call.
+GH_MCP_CREATE_OUTPUT = (
+    '{"id":"5645630404",'
+    '"url":"https://github.com/doulmi/vibe-demo-archive-on-merge/pull/12"}'
+)
+GH_MCP_CREATE_INPUT = {
+    "owner": "doulmi",
+    "repo": "vibe-demo-archive-on-merge",
+    "base": "main",
+    "head": "dsk-2805-capture",
+    "title": "capture",
+    "draft": True,
+}
+# zereight gitlab-mcp (index.ts, create_merge_request): JSON.stringify of the
+# GitLab merge request.
+GITLAB_MCP_CREATE_OUTPUT = (
+    '{"id":901,"iid":5,"project_id":42,"title":"Fix","draft":false,'
+    '"web_url":"https://gitlab.com/group/proj/-/merge_requests/5"}'
+)
+
+
+class TestPrCreationToolProvider:
+    @pytest.mark.parametrize(
+        ("tool_name", "provider"),
+        [
+            ("connector_github_app.create_pull_request", "github"),
+            ("mcp_github.create_pull_request", "github"),
+            ("create_pull_request", "github"),
+            ("mcp_github.createPullRequest", "github"),
+            ("mcp_gitlab_ab12cd34.create_merge_request", "gitlab"),
+            ("connector_gitlab.CreateMergeRequest", "gitlab"),
+        ],
+    )
+    def test_creation_tools(self, tool_name: str, provider: str):
+        assert pr_creation_tool_provider(tool_name) == provider
+
+    @pytest.mark.parametrize(
+        "tool_name",
+        [
+            "connector_github_app.create_pull_request_review_comment_reply",
+            "mcp_github.create_pull_request_with_copilot",
+            "mcp_github.list_pull_requests",
+            "mcp_gitlab.create_merge_request_thread",
+            "create_pull_request.run",
+            "bash",
+        ],
+    )
+    def test_other_tools(self, tool_name: str):
+        assert pr_creation_tool_provider(tool_name) is None
+
+
+class TestExtractPrFromToolResult:
+    def test_github_mcp_server_minimal_response(self):
+        assert extract_pr_from_tool_result(
+            "github", GH_MCP_CREATE_INPUT, GH_MCP_CREATE_OUTPUT
+        ) == DetectedPullRequest(
+            provider="github",
+            url="https://github.com/doulmi/vibe-demo-archive-on-merge/pull/12",
+            host="github.com",
+            owner="doulmi",
+            repo="vibe-demo-archive-on-merge",
+            number=12,
+            draft=True,
+        )
+
+    def test_full_pull_request_json_prefers_html_url(self):
+        output = (
+            '{"number":7,"url":"https://api.github.com/repos/Acme/Tools/pulls/7",'
+            '"html_url":"https://github.com/Acme/Tools/pull/7"}'
+        )
+        detected = extract_pr_from_tool_result(
+            "github", {"owner": "acme", "repo": "tools"}, output
+        )
+        assert detected is not None
+        assert detected.url == "https://github.com/Acme/Tools/pull/7"
+        assert detected.draft is False
+
+    def test_github_enterprise_host(self):
+        detected = extract_pr_from_tool_result(
+            "github",
+            {"owner": "o", "repo": "r"},
+            '{"url":"https://github.example.com/o/r/pull/3"}',
+        )
+        assert detected is not None
+        assert detected.host == "github.example.com"
+
+    def test_gitlab_merge_request(self):
+        assert extract_pr_from_tool_result(
+            "gitlab",
+            {"project_id": "group/proj", "draft": True},
+            GITLAB_MCP_CREATE_OUTPUT,
+        ) == DetectedPullRequest(
+            provider="gitlab",
+            url="https://gitlab.com/group/proj/-/merge_requests/5",
+            host="gitlab.com",
+            project_path="group/proj",
+            iid=5,
+            repo_id=42,
+            draft=True,
+        )
+
+    @pytest.mark.parametrize("project_id", [None, True, 0, "42"])
+    def test_gitlab_project_id_must_be_a_positive_int(self, project_id: object):
+        output = (
+            '{"web_url":"https://gitlab.com/g/p/-/merge_requests/1",'
+            f'"project_id":{json.dumps(project_id)}}}'
+        )
+        detected = extract_pr_from_tool_result("gitlab", {}, output)
+        assert detected is not None
+        assert detected.repo_id is None
+
+    @pytest.mark.parametrize(
+        "tool_input",
+        [
+            {"owner": "someone", "repo": "vibe-demo-archive-on-merge"},
+            {"owner": "doulmi", "repo": "other"},
+            {"repo": "vibe-demo-archive-on-merge"},
+            {"owner": 1, "repo": "vibe-demo-archive-on-merge"},
+        ],
+    )
+    def test_github_repository_must_match_the_input(self, tool_input: dict):
+        assert (
+            extract_pr_from_tool_result("github", tool_input, GH_MCP_CREATE_OUTPUT)
+            is None
+        )
+
+    @pytest.mark.parametrize(
+        "output",
+        [
+            "",
+            "Created https://github.com/doulmi/vibe-demo-archive-on-merge/pull/12",
+            '["https://github.com/doulmi/vibe-demo-archive-on-merge/pull/12"]',
+            '{"id":"1"}',
+            '{"url":"https://api.github.com/repos/doulmi/vibe-demo-archive-on-merge/pulls/12"}',
+            '{"web_url":"https://gitlab.com/g/p/-/merge_requests/1"}',
+        ],
+    )
+    def test_no_pull_request_in_the_output(self, output: str):
+        assert (
+            extract_pr_from_tool_result("github", GH_MCP_CREATE_INPUT, output) is None
+        )
+
+    @pytest.mark.parametrize("draft", ["true", 1, None])
+    def test_only_a_boolean_true_draft_counts(self, draft: object):
+        tool_input = {**GH_MCP_CREATE_INPUT, "draft": draft}
+        detected = extract_pr_from_tool_result(
+            "github", tool_input, GH_MCP_CREATE_OUTPUT
+        )
+        assert detected is not None
+        assert detected.draft is False
+
+
+@pytest.mark.asyncio
+async def test_a_checkout_lookup_runs_gh_with_its_clients_token_not_the_process_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A ``GH_TOKEN`` in the process and another a client sent.
+    *Do*: Resolve a checked-out PR for that client's session.
+    *Assert*: ``gh pr view`` runs with the client's token.
+    """
+    from vibe.utils.session_environment import (
+        SessionEnvironment,
+        using_session_environment,
+    )
+
+    # Prepare
+    monkeypatch.setenv("GH_TOKEN", "process-token")
+    monkeypatch.setattr(
+        "vibe.core.session.artifact_detector.find_cli_binary",
+        lambda name: f"/usr/bin/{name}",
+    )
+    run = AsyncMock(return_value=b'{"url": "https://github.com/o/r/pull/9"}')
+    monkeypatch.setattr("vibe.core.session.artifact_detector._run_cli", run)
+    environment = SessionEnvironment.from_client({"GH_TOKEN": "client-token"})
+
+    # Do
+    with using_session_environment(environment):
+        detected = await resolve_checked_out_pr(_gh("my-branch"), "/repo")
+
+    # Assert
+    assert detected is not None
+    assert run.await_args is not None
+    assert run.await_args.kwargs["env"]["GH_TOKEN"] == "client-token"
+
+
+def _fake_binary(folder: Path, name: str) -> Path:
+    folder.mkdir(parents=True)
+    binary = folder / name
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    binary.chmod(0o755)
+    return binary
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX executables")
+def test_a_session_finds_gh_on_its_client_path_not_on_the_process_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A ``gh`` on the process's ``PATH`` and another on the
+      ``PATH`` a client sent.
+    *Do*: Find ``gh`` for that client's session, then for the process.
+    *Assert*: The session gets its client's ``gh``; the process its own.
+    """
+    # Prepare
+    process_gh = _fake_binary(tmp_path / "process", "gh")
+    client_gh = _fake_binary(tmp_path / "client", "gh")
+    monkeypatch.setenv("PATH", str(process_gh.parent))
+    environment = SessionEnvironment.from_client({"PATH": str(client_gh.parent)})
+
+    # Do
+    with using_session_environment(environment):
+        for_session = find_cli_binary("gh")
+        source = cli_binary_source("gh")
+    for_process = find_cli_binary("gh")
+
+    # Assert
+    assert for_session == str(client_gh)
+    assert source == "system"
+    assert for_process == str(process_gh)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX executables")
+def test_a_session_whose_client_has_no_gh_never_runs_the_process_gh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A ``gh`` only on the process's ``PATH``; a client whose
+      ``PATH`` has none, and no bundled ``gh``.
+    *Do*: Find ``gh`` for that client's session.
+    *Assert*: None: the session never runs another terminal's ``gh``.
+    """
+    # Prepare
+    process_gh = _fake_binary(tmp_path / "process", "gh")
+    (tmp_path / "client").mkdir()
+    monkeypatch.setenv("PATH", str(process_gh.parent))
+    monkeypatch.setattr(
+        "vibe.core.session.artifact_detector.VIBE_ROOT", tmp_path / "no-bundle"
+    )
+    environment = SessionEnvironment.from_client({"PATH": str(tmp_path / "client")})
+
+    # Do
+    with using_session_environment(environment):
+        found = find_cli_binary("gh")
+
+    # Assert
+    assert found is None

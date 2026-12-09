@@ -36,6 +36,7 @@ fn the_highlight_stays_on_its_skill_when_a_row_above_goes() {
     highlight(&mut app, &installed_row("c"));
     let left = vec![pin("b", "local", "global"), pin("c", "local", "global")];
     let event = Event::Changed {
+        tracked: None,
         outcome: Outcome::default(),
         installed: Ok(pins(left).into()),
     };

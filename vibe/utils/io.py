@@ -192,7 +192,15 @@ def _translate_newlines(text: str, newline: str) -> str:
     return text if newline in {"", "\n"} else text.replace("\n", newline)
 
 
-type FileSignature = tuple[int, int, int, int, int] | None
+class FileStat(NamedTuple):
+    dev: int
+    ino: int
+    mode: int
+    mtime_ns: int
+    size: int
+
+
+type FileSignature = FileStat | None
 
 
 def file_signature(path: Path) -> FileSignature:
@@ -201,7 +209,9 @@ def file_signature(path: Path) -> FileSignature:
         stat = path.stat()
     except OSError:
         return None
-    return (stat.st_dev, stat.st_ino, stat.st_mode, stat.st_mtime_ns, stat.st_size)
+    return FileStat(
+        stat.st_dev, stat.st_ino, stat.st_mode, stat.st_mtime_ns, stat.st_size
+    )
 
 
 def read_safe(path: Path, *, raise_on_error: bool = False) -> ReadSafeResult:

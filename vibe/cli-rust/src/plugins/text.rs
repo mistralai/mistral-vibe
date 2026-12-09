@@ -57,18 +57,20 @@ pub fn reload_report(changes: &[Change], state: &PluginCatalogState) -> String {
             .iter()
             .find(|entry| entry.name == change.name)
             .and_then(|entry| entry.version.as_deref());
-        lines.push(change_line(change, version));
+        let off = state.off.iter().any(|plugin| plugin.name == change.name);
+        lines.push(change_line(change, version, off));
     }
     lines.join("\n")
 }
 
-fn change_line(change: &Change, version: Option<&str>) -> String {
+fn change_line(change: &Change, version: Option<&str>, off: bool) -> String {
     let name = &change.name;
     match (&change.before, &change.after) {
         (None, _) => match version.filter(|version| !version.is_empty()) {
             Some(version) => format!("- `+` `{name}` {version}"),
             None => format!("- `+` `{name}`"),
         },
+        (_, None) if off => format!("- `-` `{name}` — turned off"),
         (_, None) => format!("- `-` `{name}` — no longer installed"),
         (Some(before), Some(after)) => format!(
             "- `~` `{name}` {} → {}",
@@ -89,10 +91,9 @@ pub fn entry_facts(entry: &PluginCatalogEntry) -> String {
 }
 
 /// Whether the filter query (already case-folded) matches the name or description.
-pub fn matches(entry: &PluginCatalogEntry, query: &str) -> bool {
+pub fn matches(name: &str, description: &str, query: &str) -> bool {
     query.is_empty()
-        || caseless::default_case_fold_str(&format!("{} {}", entry.name, entry.description))
-            .contains(query)
+        || caseless::default_case_fold_str(&format!("{name} {description}")).contains(query)
 }
 
 /// The label column of the detail's facts.

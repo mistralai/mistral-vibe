@@ -18,6 +18,7 @@ from vibe.core.tools.builtins.skill import already_loaded_message, skill_content
 from vibe.user_content import UserDisplayContent
 
 SKILL_INVOCATION_DISPLAY_BLOCK = "vibe.skill_invocation"
+INVOKED_SKILL_META_KEY = "vibe.invokedSkill"
 
 _SKILL_CONTENT_CLOSING = "</skill_content>"
 _SKILL_CONTENT_MARKER_PREFIX = skill_content_marker("").removesuffix('">')
@@ -288,10 +289,40 @@ def _skill_content_start(text: str, name: str) -> int | None:
     return next((root for root in rendered_roots if root in completed_roots), None)
 
 
+def invoked_skill_block_meta(name: str) -> dict[str, JsonValue]:
+    """Block ``meta`` identifying a context message as an invoked skill body."""
+    return {INVOKED_SKILL_META_KEY: {"name": name}}
+
+
+def invoked_skill_from_blocks(blocks: Sequence[object]) -> str | None:
+    """Return the skill name if the first block carries invoked-skill ``meta``."""
+    meta = getattr(blocks[0], "meta", None) if blocks else None
+    info = meta.get(INVOKED_SKILL_META_KEY) if isinstance(meta, dict) else None
+    if not isinstance(info, dict):
+        return None
+    name = info.get("name")
+    if not isinstance(name, str) or not name:
+        return None
+    return name
+
+
+def is_invoked_skill_context_entry(entry: object) -> bool:
+    """True when ``entry`` is a queued context entry carrying an invoked skill."""
+    if getattr(entry, "role", None) != "context":
+        return False
+    annotations = getattr(entry, "annotations", None)
+    display = getattr(annotations, "vibe_user_display_content", None)
+    return len(skill_invocation_display_names(display)) == 1
+
+
 __all__ = [
+    "INVOKED_SKILL_META_KEY",
     "SKILL_INVOCATION_DISPLAY_BLOCK",
+    "invoked_skill_block_meta",
+    "invoked_skill_from_blocks",
     "invoked_skill_names",
     "invoked_skill_payloads",
+    "is_invoked_skill_context_entry",
     "is_skill_content",
     "leading_skill_name",
     "mentioned_skill_names",

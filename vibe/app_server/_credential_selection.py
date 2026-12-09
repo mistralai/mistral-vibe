@@ -88,13 +88,14 @@ def select_platform_credentials(
         return CliOidcPlatformCredentialProvider(
             tenants, mechanism_source=mechanism_source
         )
-    # For a CLI connection bound to API-key mode, read API-key sources directly
-    # (``bypass_oidc=True``) so a rollout flag flip or another CLI's OIDC setup
-    # cannot hijack this connection. For a non-CLI connection, keep
-    # ``bypass_oidc=False`` so it never borrows the CLI session.
+    # Both CLI connections bound to API-key mode and non-CLI/non-Desktop
+    # connections read API-key sources directly (``bypass_oidc=True``) so
+    # CLI OIDC mode neither hijacks an API-key CLI connection nor blocks a
+    # non-CLI client from reading its own API key, while never touching the
+    # CLI OIDC session.
     return ApiKeyPlatformCredentialProvider(
         api_key_env_var,
-        bypass_oidc=_is_cli(client) and cli_mechanism is AuthMechanism.API_KEY,
+        bypass_oidc=not _is_cli(client) or cli_mechanism is AuthMechanism.API_KEY,
         mechanism_source=mechanism_source,
     )
 
@@ -131,6 +132,15 @@ def _is_cli(client: ClientInfo | None) -> bool:
     return client is not None and client.entrypoint in _CLI_ENTRYPOINTS
 
 
+def is_cli_connection(
+    client: ClientInfo | None, *, has_connection_credentials: bool = False
+) -> bool:
+    """Whether a connection is CLI-bound (a CLI entrypoint without
+    host-provided connection credentials).
+    """
+    return not has_connection_credentials and _is_cli(client)
+
+
 class ConnectionCredentialSelection:
     """One connection's ``PlatformCredentialFactory``.
 
@@ -163,7 +173,7 @@ class ConnectionCredentialSelection:
         self._tenants = tenants
         self._cli_mechanism: AuthMechanism | None = None
         self._cli_mechanism_source: AuthMechanismSource | None = None
-        if connection is None and _is_cli(client):
+        if is_cli_connection(client, has_connection_credentials=connection is not None):
             if cli_mechanism is not None:
                 self._cli_mechanism = cli_mechanism
                 self._cli_mechanism_source = cli_mechanism_source
@@ -208,7 +218,9 @@ class ConnectionCredentialSelection:
         connection's bound CLI mechanism, or ``None`` when this connection is
         not CLI-bound.
         """
-        if self._connection is not None or not _is_cli(self._client):
+        if not is_cli_connection(
+            self._client, has_connection_credentials=self._connection is not None
+        ):
             return None
         if (
             self._cli_mechanism is not mechanism
@@ -230,7 +242,9 @@ class ConnectionCredentialSelection:
         new bound CLI mechanism, or ``None`` when this connection is not
         CLI-bound.
         """
-        if self._connection is not None or not _is_cli(self._client):
+        if not is_cli_connection(
+            self._client, has_connection_credentials=self._connection is not None
+        ):
             return None
         binding = resolved if resolved is not None else resolve_cli_auth_mechanism()
         self._cli_mechanism = binding.mechanism
@@ -257,7 +271,10 @@ class ConnectionCredentialSelection:
             principal = self._cli_oidc.cached_principal()
             return {principal} if principal is not None else set()
         if self.uses_cli_oidc() or (
-            include_unbound and self._connection is None and _is_cli(self._client)
+            include_unbound
+            and is_cli_connection(
+                self._client, has_connection_credentials=self._connection is not None
+            )
         ):
             return CliOidcPlatformCredentialProvider(self._tenants).known_principals()
         return set()
@@ -303,6 +320,7 @@ __all__ = [
     "DesktopCredentialUnavailable",
     "ResolvedAuthMechanism",
     "cli_process_credentials",
+    "is_cli_connection",
     "select_platform_credentials",
     "uses_cli_oidc",
 ]

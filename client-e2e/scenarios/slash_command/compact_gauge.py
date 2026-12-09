@@ -1,4 +1,4 @@
-"""A manual `/compact` drops the context gauge at once instead of waiting for fresh stats."""
+"""A manual `/compact` shows the context gauge unmeasured, not 0%, until fresh stats arrive."""
 
 from __future__ import annotations
 
@@ -43,5 +43,5 @@ timeline: Timeline = [
     "/compact\r",
 ]
 
-screen_contains = ("ctx        0/200k",)
-screen_excludes = ("12.5k/200k",)
+screen_contains = ("ctx –/200k",)
+screen_excludes = ("12.5k/200k", "0/200k")

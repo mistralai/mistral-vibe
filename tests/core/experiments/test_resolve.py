@@ -179,12 +179,158 @@ def test_blank_system_prompt_behavior_arm_still_counts_as_an_exposure(
 
 def test_loggable_variants_digest_only_the_system_prompt_behavior() -> None:
     prompt = "You are a test prompt."
+    model_prompts = {"mistral-large-4-0": "Be concise."}
     variants = {
         ExperimentName.SYSTEM_PROMPT.value: "cli_ml4_2026-10_v2",
         ExperimentName.SYSTEM_PROMPT_BEHAVIOR.value: prompt,
+        ExperimentName.MODEL_SYSTEM_PROMPTS.value: model_prompts,
     }
 
     assert resolve.loggable_variants(variants) == {
         ExperimentName.SYSTEM_PROMPT.value: "cli_ml4_2026-10_v2",
         ExperimentName.SYSTEM_PROMPT_BEHAVIOR.value: resolve.digest(prompt),
+        ExperimentName.MODEL_SYSTEM_PROMPTS.value: resolve.digest(
+            '{"mistral-large-4-0": "Be concise."}'
+        ),
+    }
+
+
+def test_model_system_prompts_assignment_is_labelled_by_deterministic_digest() -> None:
+    prompt_a = {"b-model": "Second.", "a-model": "First."}
+    prompt_b = {"a-model": "First.", "b-model": "Second."}
+
+    def eval_for(payload: dict[str, str]) -> resolve.ExperimentAssignment:
+        r = _resp({
+            ExperimentName.MODEL_SYSTEM_PROMPTS.value: {
+                "defaultValue": {},
+                "rules": [
+                    {
+                        "force": payload,
+                        "tracks": [
+                            {
+                                "experiment": {"key": "exp-model-prompts"},
+                                "result": {
+                                    "variationId": 1,
+                                    "value": payload,
+                                    "inExperiment": True,
+                                },
+                            }
+                        ],
+                    }
+                ],
+            }
+        })
+        [assignment] = resolve.assignments(r)
+        return assignment
+
+    assignment_a = eval_for(prompt_a)
+    assignment_b = eval_for(prompt_b)
+
+    assert assignment_a.variation_name == assignment_b.variation_name
+    assert assignment_a.variation_name.startswith("sha256:")
+    assert "First." not in assignment_a.variation_name
+
+
+@pytest.mark.parametrize(
+    ("result", "expected_label"),
+    [({"key": "0", "variationId": 0}, "0"), ({"variationId": 0}, "0")],
+)
+def test_empty_model_system_prompts_arm_still_counts_as_an_exposure(
+    result: dict[str, Any], expected_label: str
+) -> None:
+    r = _resp({
+        ExperimentName.MODEL_SYSTEM_PROMPTS.value: {
+            "defaultValue": {},
+            "rules": [
+                {
+                    "force": {},
+                    "tracks": [
+                        {
+                            "experiment": {"key": "exp-model-prompts"},
+                            "result": {**result, "value": {}, "inExperiment": True},
+                        }
+                    ],
+                }
+            ],
+        }
+    })
+
+    [assignment] = resolve.assignments(r)
+
+    assert assignment.experiment_id == ExperimentName.MODEL_SYSTEM_PROMPTS.value
+    assert assignment.variation_name == expected_label
+
+
+def test_loggable_variants_keeps_empty_model_system_prompts_unhashed() -> None:
+    for empty in ({}, "{}", "   "):
+        variants: dict[str, object] = {ExperimentName.MODEL_SYSTEM_PROMPTS.value: empty}
+        assert resolve.loggable_variants(variants) == {
+            ExperimentName.MODEL_SYSTEM_PROMPTS.value: empty
+        }
+
+
+def test_model_system_prompts_json_string_matches_dict_digest_and_empty_exposure() -> (
+    None
+):
+    as_dict = {"a-model": "First.", "b-model": "Second."}
+    as_json_string = '{"b-model": "Second.", "a-model": "First."}'
+
+    assert resolve.loggable_variants({
+        ExperimentName.MODEL_SYSTEM_PROMPTS.value: as_json_string
+    }) == resolve.loggable_variants({
+        ExperimentName.MODEL_SYSTEM_PROMPTS.value: as_dict
+    })
+
+    def eval_assignment(value: object) -> resolve.ExperimentAssignment:
+        r = _resp({
+            ExperimentName.MODEL_SYSTEM_PROMPTS.value: {
+                "defaultValue": {},
+                "rules": [
+                    {
+                        "force": value,
+                        "tracks": [
+                            {
+                                "experiment": {"key": "exp-model-prompts"},
+                                "result": {
+                                    "key": "0",
+                                    "variationId": 0,
+                                    "value": value,
+                                    "inExperiment": True,
+                                },
+                            }
+                        ],
+                    }
+                ],
+            }
+        })
+        [assignment] = resolve.assignments(r)
+        return assignment
+
+    assert (
+        eval_assignment(as_json_string).variation_name
+        == eval_assignment(as_dict).variation_name
+    )
+    assert eval_assignment("{}").variation_name == "0"
+
+    malformed = "not-valid-json-prompt-secret"
+    logged_malformed = resolve.loggable_variants({
+        ExperimentName.MODEL_SYSTEM_PROMPTS.value: malformed
+    })
+    assert logged_malformed[ExperimentName.MODEL_SYSTEM_PROMPTS.value] == (
+        resolve.digest(malformed)
+    )
+
+
+def test_config_variants_drops_empty_model_system_prompts_and_keeps_non_empty() -> None:
+    empty_resp = _resp({
+        ExperimentName.MODEL_SYSTEM_PROMPTS.value: {"defaultValue": {}}
+    })
+    non_empty = {"mistral-large-4-0": "Prefer small diffs."}
+    populated_resp = _resp({
+        ExperimentName.MODEL_SYSTEM_PROMPTS.value: {"defaultValue": non_empty}
+    })
+
+    assert resolve.config_variants(empty_resp) == {}
+    assert resolve.config_variants(populated_resp) == {
+        ExperimentName.MODEL_SYSTEM_PROMPTS.value: non_empty
     }

@@ -40,7 +40,17 @@ pub(super) fn content(
                 fg(),
             )],
         ),
+        Item::Search => search(compact),
     }
+}
+
+/// `⌕ search` in full form, `⌕` alone when compact.
+fn search(compact: bool) -> (&'static str, Style, Vec<Span<'static>>) {
+    let rest = match compact {
+        true => Vec::new(),
+        false => vec![Span::styled("search", theme::muted_style())],
+    };
+    ("⌕", theme::muted_style(), rest)
 }
 
 /// `◷ loop in 4m` for the soonest loop, `◷ 4m` when compact; the list names them all.

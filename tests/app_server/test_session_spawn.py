@@ -7,13 +7,17 @@ from typing import Any, cast
 import pytest
 
 from vibe.app_server._host import HostRequestHandler
+from vibe.app_server._open_sessions import OpenSessions
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._session_backend_port import SessionBackendHost
 from vibe.app_server._session_hosts import NO_SESSION_HOSTS, SessionHosts
 from vibe.app_server._session_spawn import SessionSpawnError
 from vibe.app_server.protocol import (
     SESSION_SPAWN_METHOD,
+    ClientAccount,
     ClientCapabilities,
+    ClientInfo,
+    InitializeParams,
     JsonRpcErrorResponse,
     JsonRpcSuccessResponse,
     ProtocolError,
@@ -27,7 +31,7 @@ from vibe.app_server.protocol import (
     SessionSpawnResponse,
     SessionWaitingForUser,
 )
-from vibe.app_server.server import AppServer
+from vibe.app_server.server import AppServer, InitializationState
 from vibe.app_server.transport import JsonRpcTransport, memory_transport_pair
 from vibe.core.config.harness_files import HarnessFilesManager
 
@@ -246,6 +250,160 @@ async def test_an_answer_after_the_tool_gave_up_is_dropped(
     )
 
     assert server._unanswered_client_requests == {}
+
+
+_ALICE = ClientAccount(organization_id="org-1", workspace_id="ws-1", user_id="alice")
+_BOB = ClientAccount(organization_id="org-1", workspace_id="ws-1", user_id="bob")
+
+
+def _channel(
+    open_sessions: OpenSessions,
+    process_services: ProcessServices,
+    *,
+    attached: bool,
+    account: ClientAccount = _ALICE,
+    entrypoint: str = "desktop",
+    any_parent: bool = True,
+) -> tuple[AppServer, AsyncIterator[dict[str, Any]]]:
+    server, messages = _attached_server(process_services=process_services)
+    server._open_sessions = open_sessions
+    server._client_info = ClientInfo(
+        name="desktop",
+        version="1",
+        entrypoint=entrypoint,  # type: ignore[arg-type]
+    )
+    server._client_account = account
+    server._client_capabilities = server._client_capabilities.model_copy(
+        update={"session_spawn_any_parent": any_parent}
+    )
+    server._initialization = InitializationState.INITIALIZED
+    server._connection_attached = attached
+    open_sessions.add_channel(server)
+    return server, messages
+
+
+@pytest.mark.asyncio
+async def test_a_session_no_client_holds_starts_one_through_its_owner_s_catalogue(
+    process_services: ProcessServices,
+) -> None:
+    sessions = OpenSessions()
+    parked, _ = _channel(sessions, process_services, attached=False)
+    parked._closed = True
+    catalogue, messages = _channel(sessions, process_services, attached=False)
+
+    spawning = asyncio.create_task(parked.spawn_session(_PARAMS))
+    request = await _next(messages)
+
+    assert request["method"] == SESSION_SPAWN_METHOD
+    assert request["params"]["parentSessionId"] == "parent-session"
+    await catalogue._handle_response(
+        JsonRpcSuccessResponse(id=request["id"], result={"sessionId": "spawned-1"})
+    )
+    assert await spawning == SessionSpawnResponse(session_id="spawned-1")
+    assert catalogue._client_requests == {}
+
+
+@pytest.mark.asyncio
+async def test_a_loop_s_own_channel_asks_the_catalogue_not_itself(
+    process_services: ProcessServices,
+) -> None:
+    sessions = OpenSessions()
+    loop_channel, _ = _channel(sessions, process_services, attached=True)
+    loop_channel._left_turn_session = "parent-session"
+    _, messages = _channel(sessions, process_services, attached=False)
+
+    spawning = asyncio.create_task(loop_channel.spawn_session(_PARAMS))
+    request = await _next(messages)
+
+    assert request["method"] == SESSION_SPAWN_METHOD
+    assert loop_channel._client_requests == {}
+    spawning.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await spawning
+
+
+@pytest.mark.asyncio
+async def test_an_attached_session_still_asks_its_own_client(
+    process_services: ProcessServices,
+) -> None:
+    sessions = OpenSessions()
+    _channel(sessions, process_services, attached=False)
+    attached, messages = _channel(sessions, process_services, attached=True)
+
+    spawning = asyncio.create_task(attached.spawn_session(_PARAMS))
+    request = await _next(messages)
+
+    assert request["method"] == SESSION_SPAWN_METHOD
+    spawning.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await spawning
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "other",
+    [{"account": _BOB}, {"entrypoint": "cli"}, {"any_parent": False}],
+    ids=["another account", "another entrypoint", "an older client"],
+)
+async def test_a_session_no_client_holds_never_asks_a_client_that_cannot_answer(
+    process_services: ProcessServices, other: dict[str, Any]
+) -> None:
+    sessions = OpenSessions()
+    parked, _ = _channel(sessions, process_services, attached=False)
+    parked._closed = True
+    elsewhere, _ = _channel(sessions, process_services, attached=False, **other)
+
+    with pytest.raises(SessionSpawnError, match="not connected to this session"):
+        await parked.spawn_session(_PARAMS)
+    assert elsewhere._client_requests == {}
+
+
+@pytest.mark.asyncio
+async def test_a_routed_spawn_fails_as_unknown_when_the_catalogue_goes_away(
+    process_services: ProcessServices,
+) -> None:
+    sessions = OpenSessions()
+    parked, _ = _channel(sessions, process_services, attached=False)
+    parked._closed = True
+    catalogue, messages = _channel(sessions, process_services, attached=False)
+
+    spawning = asyncio.create_task(parked.spawn_session(_PARAMS))
+    await _next(messages)
+    catalogue._abandon_client_requests("The client disconnected")
+
+    with pytest.raises(SessionSpawnError, match="may or may not have started"):
+        await spawning
+
+
+@pytest.mark.asyncio
+async def test_the_process_s_own_channels_never_offer_to_start_sessions(
+    process_services: ProcessServices,
+) -> None:
+    sessions = OpenSessions()
+    catalogue, _ = _channel(sessions, process_services, attached=False)
+    asked: list[InitializeParams] = []
+
+    async def request_on_own_channel(
+        initialize: InitializeParams, *_: object
+    ) -> dict[str, Any]:
+        asked.append(initialize)
+        return {}
+
+    catalogue._left_turns = cast(Any, object())
+    catalogue._open_left_turn_channel = cast(Any, object())
+    catalogue._request_on_own_channel = request_on_own_channel
+
+    owner = catalogue._left_turn_owner()
+    open_request = catalogue._own_channel_request()
+    assert owner is not None
+    assert open_request is not None
+    await open_request("session-1", "session/read", {})
+
+    assert len(asked) == 1
+    assert all(
+        not params.capabilities.session_spawn_any_parent
+        for params in [owner[3], *asked]
+    )
 
 
 def test_old_clients_do_not_advertise_peer_rename() -> None:

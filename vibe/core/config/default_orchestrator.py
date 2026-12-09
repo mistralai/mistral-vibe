@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
+from collections.abc import Mapping
 from typing import Any
 
 from vibe.core.config._migration import migrate_config_layers
@@ -22,6 +22,7 @@ from vibe.core.config.layers.user import SuppliedUserConfigLayer, UserConfigLaye
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.config.vibe_schema import VibeConfigSchema
 from vibe.utils.http import configure_ssl_context
+from vibe.utils.session_environment import current_session_environment, fallback_cwd
 
 
 async def build_default_orchestrator(
@@ -66,7 +67,9 @@ async def build_default_orchestrator(
         GrowthbookLayer(),
         *([user_layer] if user_layer is not None else []),
         *([project_layer] if project_layer is not None else []),
-        EnvironmentLayer(schema=VibeConfigSchema),
+        # A client's own ``VIBE_*`` variables on a shared server, except the
+        # process-wide ones (TLS, log level); else the process's.
+        EnvironmentLayer(schema=VibeConfigSchema, environ=_session_variables()),
         override_layer,
         # Empty slot filled in place by AgentManager when a profile is selected
         AgentProfileLayer(),
@@ -89,12 +92,17 @@ async def build_default_orchestrator(
     return orchestrator
 
 
+def _session_variables() -> Mapping[str, str] | None:
+    environment = current_session_environment()
+    return None if environment is None else environment.settings_variables()
+
+
 def project_config_layer(manager: HarnessFilesManager) -> ProjectConfigLayer | None:
     """The project TOML layer a session opened with *manager* reads, if any."""
     if not manager.project_source_enabled:
         return None
     return ProjectConfigLayer(
-        path=manager.cwd or Path.cwd(), trust_store=manager.trust_store
+        path=manager.cwd or fallback_cwd(), trust_store=manager.trust_store
     )
 
 

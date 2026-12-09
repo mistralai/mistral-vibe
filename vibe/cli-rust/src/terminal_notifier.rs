@@ -100,12 +100,15 @@ impl TerminalNotifier {
         self.bell_context = None;
     }
 
-    pub fn set_focus(&mut self, focused: bool) {
+    /// Returns whether terminal focus changed (duplicate reports are common).
+    pub fn set_focus(&mut self, focused: bool) -> bool {
+        let changed = self.has_focus != focused;
         self.has_focus = focused;
         if focused {
             self.bell_context = None;
         }
         self.dirty = true;
+        changed
     }
 
     pub fn set_error_message(&mut self, message: &str) {

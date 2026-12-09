@@ -23,7 +23,7 @@ client shows, and a question left open by a stopped process is asked again.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import suppress
 import logging
 from typing import TYPE_CHECKING, Literal
@@ -31,34 +31,23 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import JsonValue
 
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
-    CallbackOpenedEvent,
-    CallbackResolvedEvent,
     CallbackResult,
     ClientToolCallback,
-    Event,
     ProtocolError,
     SessionCallback,
     TextContentBlock,
     ToolDefinition,
 )
-from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
-    SessionReadParams,
-    SessionReadResponse,
-)
 from mistralai_vibe_local_harness.session_api.app_server.session.transport import (
     SessionCallbackRejectedError,
     SessionCallbackSettledError,
+    SessionConfigRejectedError,
     SessionTerminatedError,
     SessionTurnConflictError,
     UnsupportedSessionProcedureError,
 )
 from mistralai_vibe_local_harness.vibe import HarnessSessionNotFoundError
-from mistralai_vibe_local_harness.vibe._session_api_extensions import (
-    SUBAGENT_REGISTERED,
-    VibeExtensionEvent,
-)
 from vibe.app_server._provided_tools import USER_QUESTION
-from vibe.app_server._session_api_streams import SessionApiStreams
 from vibe.app_server._tool_calls import (
     SessionToolRunner,
     ToolCall,
@@ -69,10 +58,6 @@ from vibe.app_server._tool_calls import (
 
 if TYPE_CHECKING:
     from mistralai_vibe_local_harness.protocol import RustToolGroupDefinition
-    from mistralai_vibe_local_harness.vibe._session_api_transport import (
-        LocalSessionApiTransport,
-    )
-    from vibe.app_server._target_session_transport import TargetSessionApiTransport
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +76,8 @@ _RETRY_MAX_SECONDS = 30.0
 _ANSWER_ATTEMPTS = 10
 """How many times a refused answer is sent before it is given up: about 3 minutes."""
 
+_REMEMBERED_RESOLVED = 4096
+
 _FINAL_ANSWER_ERRORS = (
     SessionCallbackRejectedError,
     SessionTerminatedError,
@@ -100,8 +87,9 @@ _FINAL_ANSWER_ERRORS = (
 """Refusals no later attempt can change: the answer does not fit the callback, or
 its Session is gone or no longer one of this tree."""
 
-type ToolWriter = Callable[[Sequence[ToolDefinition]], Awaitable[None]]
-"""Replaces the app server's tools in the Session's ``AgentConfig.tools``."""
+type ToolWriter = Callable[[Sequence[ToolDefinition]], Awaitable[bool]]
+"""Replaces the app server's tools in the Session's ``AgentConfig.tools``; ``False``
+when it only recorded them, for a start that may not deliver them."""
 
 type CallbackAnswerer = Callable[[str, CallbackResult], Awaitable[None]]
 """Answers a callback of a Session of the tree, by Session ID."""
@@ -160,11 +148,13 @@ class SessionToolBridge:
         self._run = run
         self._owns = owns
         self._wanted: tuple[ToolDefinition, ...] | None = None
+        self._wanted_drop_refused: frozenset[str] = frozenset()
         self._written: tuple[ToolDefinition, ...] | None = None
         self._sync_lock = asyncio.Lock()
         self._calls: dict[str, asyncio.Task[None]] = {}
         self._call_sessions: dict[str, str] = {}
         self._handled: set[str] = set()
+        self._resolved: dict[str, None] = {}
         self._retry_seconds = retry_seconds
         self._closed = False
         # Sessions whose open calls at their first read were taken.
@@ -172,24 +162,56 @@ class SessionToolBridge:
 
     # Declaring the tools
 
-    def declare(self, tools: Sequence[ToolDefinition]) -> None:
+    def declare(
+        self, tools: Sequence[ToolDefinition], *, drop_refused: Collection[str] = ()
+    ) -> None:
         """Make ``tools`` the app server's tools; ``sync`` writes them."""
         self._wanted = tuple(tools)
+        self._wanted_drop_refused = frozenset(drop_refused)
 
-    async def sync(self) -> None:
+    async def sync(self, *, drop_refused: Collection[str] = ()) -> tuple[str, ...]:
         """Write the declared tools if they changed.
 
         A running Turn refuses a configuration change, so the tools stay
-        pending and a later ``sync``, between Turns, writes them. Any other
-        refusal is raised.
+        pending and a later ``sync``, between Turns, writes them. Tools only
+        recorded for a Session's start stay pending too: the next ``sync``
+        writes them if the start could not.
+
+        When ``drop_refused`` (passed here or to ``declare``) names optional
+        namespaces (client tool groups), a ``SessionConfigRejectedError``
+        retries without the refused groups, warning for each and returning
+        their namespaces. Any other refusal is raised.
         """
         async with self._sync_lock:
             wanted = self._wanted
+            optional = self._wanted_drop_refused | frozenset(drop_refused)
             if wanted is None or wanted == self._written:
-                return
-            with suppress(SessionTurnConflictError):
-                await self._write_tools(wanted)
-                self._written = wanted
+                return ()
+            try:
+                with suppress(SessionTurnConflictError):
+                    if await self._write_tools(wanted):
+                        self._written = wanted
+                return ()
+            except SessionConfigRejectedError as exc:
+                if not any(tool.namespace in optional for tool in wanted):
+                    raise
+                with suppress(SessionTurnConflictError):
+                    probed = await probe_optional_tool_groups(
+                        wanted,
+                        optional,
+                        try_write=self._write_tools,
+                        rejected=SessionConfigRejectedError,
+                        session_id=self._root_session_id,
+                        initial_error=exc,
+                    )
+                    if probed is None:
+                        return ()
+                    accepted, refused = probed
+                    self._written = accepted
+                    if self._wanted == wanted:
+                        self._wanted = accepted
+                    return refused
+                return ()
 
     # Answering the calls
 
@@ -233,8 +255,10 @@ class SessionToolBridge:
 
     def resolved(self, callback_id: str) -> None:
         """Stop a call whose callback closed without this bridge's answer."""
-        # Closed for good: the ID is never asked again in this process.
         self._handled.discard(callback_id)
+        self._resolved[callback_id] = None
+        if len(self._resolved) > _REMEMBERED_RESOLVED:
+            self._resolved.pop(next(iter(self._resolved)))
         task = self._calls.get(callback_id)
         if task is not None and not task.done():
             task.cancel()
@@ -253,6 +277,7 @@ class SessionToolBridge:
         return (
             isinstance(callback, ClientToolCallback)
             and callback.id not in self._handled
+            and callback.id not in self._resolved
             and not (
                 callback.name == USER_QUESTION and session_id == self._root_session_id
             )
@@ -412,107 +437,62 @@ def callback_result(callback_id: str, outcome: ToolOutcome) -> CallbackResult:
             )
 
 
-async def follow_tool_calls(
-    bridge: SessionToolBridge,
-    transport: LocalSessionApiTransport | TargetSessionApiTransport,
+async def probe_optional_tool_groups(
+    tools: Sequence[ToolDefinition],
+    optional_namespaces: Collection[str],
     *,
-    prepare: Callable[[], Awaitable[None]],
-    retry_seconds: float = _RETRY_SECONDS,
-) -> None:
-    """Feed ``bridge`` the ``client_tool`` callbacks of a root Session and its subagents.
-
-    Runs until the root Session's stream ends. ``prepare`` runs before each
-    read of the Session. A failure (the root's or a subagent's stream lost, a
-    subagent that cannot be listed or read) reads the Session again after a
-    growing wait: the calls opened since are run, and the bridge
-    keeps any call it already started from running twice.
-    """
-    loop = asyncio.get_running_loop()
-    delay = retry_seconds
-    logged = False
-    while True:
-        started = loop.time()
-        try:
-            await prepare()
-            await _follow_once(bridge, transport)
-            return
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            # A pass that ran a while was not part of a run of failures.
-            if loop.time() - started > _RETRY_MAX_SECONDS:
-                delay = retry_seconds
-                logged = False
-            # Only the first failure of a run, as the Session follower does.
-            if not logged:
-                logger.warning(
-                    "Lost the tool calls of session_id=%s; reading the Session again",
-                    transport.session_id,
-                    exc_info=True,
-                )
-            logged = True
-        await asyncio.sleep(delay)
-        delay = min(delay * 2, _RETRY_MAX_SECONDS)
-
-
-async def _follow_once(
-    bridge: SessionToolBridge,
-    transport: LocalSessionApiTransport | TargetSessionApiTransport,
-) -> None:
-    """Follow the Session from a fresh read until its stream ends or fails."""
-    root_id = transport.session_id
-    read = await transport.request(
-        "app_server/session/read",
-        SessionReadParams(session_id=root_id),
-        SessionReadResponse,
+    try_write: Callable[[Sequence[ToolDefinition]], Awaitable[bool]],
+    rejected: type[Exception],
+    session_id: str,
+    initial_error: Exception,
+    required_written: bool = False,
+    log: logging.Logger = logger,
+) -> tuple[tuple[ToolDefinition, ...], tuple[str, ...]] | None:
+    """Return ``(accepted, refused)`` after an initial write failed, or ``None`` if incomplete."""
+    optional = list(
+        dict.fromkeys(
+            t.namespace
+            for t in tools
+            if t.namespace is not None and t.namespace in optional_namespaces
+        )
     )
-    # Taken before following, so a failed start still counts the root as read:
-    # the next read runs the root's calls opened since instead of refusing them.
-    bridge.found_open(root_id, read.state.active_callbacks)
-    # Strict: a subagent the feed cannot follow would leave its calls unanswered,
-    # so its failure reads the whole Session again.
-    streams = SessionApiStreams(transport, strict=True)
-    try:
-        await streams.start(read.last_event_id)
-        for child_id, (child_read, _extensions) in streams.child_reads().items():
-            bridge.found_open(child_id, child_read.state.active_callbacks)
-        async for session_batch in streams:
-            for item in session_batch.batch.events:
-                if isinstance(item, VibeExtensionEvent):
-                    await _follow_registered(bridge, streams, item)
-                    continue
-                _apply(bridge, session_batch.session_id, item)
-    finally:
-        await streams.close()
+    required = [t for t in tools if t.namespace not in optional_namespaces]
+    if not (required_written or await try_write(required)):
+        return None
+    if len(optional) == 1:
+        log.warning(
+            "Excluded refused client tool group %r for session_id=%s: %s",
+            optional[0],
+            session_id,
+            initial_error,
+        )
+        return tuple(required), (optional[0],)
 
-
-def _apply(bridge: SessionToolBridge, session_id: str, event: Event) -> None:
-    payload = event.payload
-    if isinstance(payload, CallbackOpenedEvent):
-        bridge.opened(session_id, payload.callback)
-    elif isinstance(payload, CallbackResolvedEvent):
-        bridge.resolved(payload.callback_id)
-
-
-async def _follow_registered(
-    bridge: SessionToolBridge, streams: SessionApiStreams, item: VibeExtensionEvent
-) -> None:
-    if item.type != SUBAGENT_REGISTERED:
-        return
-    child_id = item.data.get("sessionId")
-    if not isinstance(child_id, str):
-        return
-    bridge.registered(child_id)
-    child_read = await streams.add_child(child_id)
-    if child_read is None:
-        return
-    bridge.found_open(child_id, child_read[0].state.active_callbacks)
+    accepted = list(required)
+    refused: list[str] = []
+    for ns in optional:
+        candidate = [*accepted, *(t for t in tools if t.namespace == ns)]
+        try:
+            step_wrote = await try_write(candidate)
+        except rejected as exc:
+            refused.append(ns)
+            log.warning(
+                "Excluded refused client tool group %r for session_id=%s: %s",
+                ns,
+                session_id,
+                exc,
+            )
+        else:
+            if not step_wrote:
+                return None
+            accepted = candidate
+    return tuple(accepted), tuple(refused)
 
 
 __all__ = [
     "INTERRUPTED",
     "SessionToolBridge",
     "callback_result",
-    "follow_tool_calls",
+    "probe_optional_tool_groups",
     "tool_definitions",
 ]

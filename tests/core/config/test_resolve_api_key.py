@@ -5,9 +5,15 @@ from keyring.errors import KeyringError
 import pytest
 
 from tests.conftest import ConfigBuilder, build_test_vibe_config
-from vibe.core.config import MissingAPIKeyError, ProviderConfig
+from vibe.core.config import MissingAPIKeyError, ModelConfig, ProviderConfig
 from vibe.core.types import Backend
-from vibe.utils.api_keys import ApiKeySource, active_api_key, resolve_api_key
+from vibe.utils.api_keys import (
+    ApiKeySource,
+    api_key_sources,
+    hold_process_api_key,
+    release_process_api_key,
+    resolve_api_key,
+)
 import vibe.utils.keyring as keyring_utils
 from vibe.utils.keyring import clear_api_key_keyring_cache
 
@@ -218,26 +224,128 @@ def test_mistral_api_key_empty_when_cache_cleared_and_unresolved(
     assert config.resolve_mistral_api_key() == ""
 
 
-class TestActiveApiKey:
+def test_require_active_provider_api_key_ignores_cli_oidc_for_non_mistral_provider(
+    monkeypatch: pytest.MonkeyPatch, build_config: ConfigBuilder
+) -> None:
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.setattr(keyring, "get_password", lambda service, username: None)
+    config = build_config(
+        providers=[
+            ProviderConfig(
+                name="generic-proxy",
+                api_base="https://proxy.acme.internal/v1",
+                api_key_env_var="MISTRAL_API_KEY",
+                backend=Backend.GENERIC,
+            )
+        ],
+        models=[
+            ModelConfig(
+                name="proxy-model", provider="generic-proxy", alias="proxy-model"
+            )
+        ],
+        active_model="proxy-model",
+    )
+
+    with pytest.raises(MissingAPIKeyError):
+        config.require_active_provider_api_key()
+
+
+def test_has_provider_credential_shared_rule(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vibe.utils.api_keys import has_provider_credential
+
+    no_env_provider = ProviderConfig(
+        name="local",
+        api_base="http://127.0.0.1:8080/v1",
+        api_key_env_var="",
+        backend=Backend.GENERIC,
+    )
+    assert has_provider_credential(no_env_provider) is True
+
+    mistral_provider = ProviderConfig(
+        name="mistral",
+        api_base="https://api.mistral.ai/v1",
+        api_key_env_var="MISTRAL_API_KEY",
+        backend=Backend.MISTRAL,
+    )
+    generic_proxy = ProviderConfig(
+        name="generic-proxy",
+        api_base="https://proxy.acme.internal/v1",
+        api_key_env_var="MISTRAL_API_KEY",
+        backend=Backend.GENERIC,
+    )
+
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.setattr(keyring, "get_password", lambda service, username: None)
+    clear_api_key_keyring_cache()
+    monkeypatch.setattr(
+        "vibe.setup.auth._oidc_runtime.has_stored_oidc_session", lambda: True
+    )
+
+    # Mistral-connection provider consults OIDC; generic proxy reusing
+    # MISTRAL_API_KEY ignores OIDC and requires an actual API key.
+    assert has_provider_credential(mistral_provider) is True
+    assert has_provider_credential(generic_proxy) is False
+
+    monkeypatch.setenv("MISTRAL_API_KEY", "proxy-key")
+    assert has_provider_credential(generic_proxy) is True
+
+
+class TestApiKeySources:
     """The one statement of precedence, directly."""
 
-    def test_environment_wins(self) -> None:
-        assert active_api_key(env_value="env-key", keyring_value="ring-key") == (
-            ApiKeySource.ENVIRONMENT,
-            "env-key",
+    @staticmethod
+    def _sources(
+        *,
+        environ: dict[str, str],
+        env_file: str | None = None,
+        keyring: str | None = None,
+    ) -> list[tuple[ApiKeySource, str]]:
+        return list(
+            api_key_sources(
+                "TEST_KEY",
+                environ=environ,
+                env_file=lambda: env_file,
+                keyring=lambda: keyring,
+            )
         )
 
-    def test_keyring_decides_only_when_environment_is_empty(self) -> None:
-        assert active_api_key(env_value="", keyring_value="ring-key") == (
-            ApiKeySource.KEYRING,
-            "ring-key",
-        )
-        assert active_api_key(env_value=None, keyring_value="ring-key") == (
-            ApiKeySource.KEYRING,
-            "ring-key",
+    def test_every_source_in_precedence_order(self) -> None:
+        hold_process_api_key("TEST_KEY", "held-key")
+        try:
+            sources = self._sources(
+                environ={"TEST_KEY": "env-key"}, env_file="file-key", keyring="ring-key"
+            )
+        finally:
+            release_process_api_key("TEST_KEY")
+
+        assert sources == [
+            (ApiKeySource.ENVIRONMENT, "env-key"),
+            (ApiKeySource.HELD, "held-key"),
+            (ApiKeySource.ENV_FILE, "file-key"),
+            (ApiKeySource.KEYRING, "ring-key"),
+        ]
+
+    def test_empty_sources_are_skipped(self) -> None:
+        assert self._sources(environ={"TEST_KEY": ""}, keyring="ring-key") == [
+            (ApiKeySource.KEYRING, "ring-key")
+        ]
+        assert self._sources(environ={}, env_file="", keyring=None) == []
+
+    def test_a_later_source_is_read_only_when_asked_for(self) -> None:
+        reads: list[str] = []
+
+        def read(name: str) -> str:
+            reads.append(name)
+            return name
+
+        sources = api_key_sources(
+            "TEST_KEY",
+            environ={"TEST_KEY": "env-key"},
+            env_file=lambda: read("file-key"),
+            keyring=lambda: read("ring-key"),
         )
 
-    def test_nothing_is_active_when_both_hold_no_value(self) -> None:
-        assert active_api_key(env_value="", keyring_value=None) is None
-        assert active_api_key(env_value=None, keyring_value="") is None
-        assert active_api_key(env_value=None, keyring_value=None) is None
+        assert next(sources) == (ApiKeySource.ENVIRONMENT, "env-key")
+        assert reads == []

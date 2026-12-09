@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from functools import cached_property, lru_cache
 from itertools import groupby, product
+import re
 from typing import Any, NamedTuple, cast
 import unicodedata
 
@@ -14,6 +15,9 @@ from pyte import modes
 from wcwidth import wcwidth
 
 _OSC8_START = b"\x1b]8;"
+# A DCS string such as tmux passthrough: inner ESCs come doubled, ESC \ ends it.
+_DCS = re.compile(rb"\x1bP(?:[^\x1b]|\x1b\x1b)*\x1b\\")
+_DCS_UNFINISHED = re.compile(rb"\x1bP(?:[^\x1b]|\x1b\x1b)*\x1b?")
 _SGR_DIM = 2
 _SGR_RESET_DIM = {0, 22}
 _SGR_EXTENDED_COLOR = {38, 48, 58}
@@ -253,9 +257,11 @@ class Terminal:
         self._screen = _TrackedScreen(columns, rows)
         self._stream = pyte.ByteStream(self._screen)
         self._pending = bytearray()
+        self._raw = bytearray()
 
     def feed(self, data: bytes) -> None:
-        self._pending.extend(data)
+        self._raw.extend(data)
+        self._pending.extend(_take_drawable(self._raw))
         while self._pending:
             start = self._pending.find(_OSC8_START)
             if start == -1:
@@ -305,6 +311,25 @@ class Terminal:
             mouse_tracking,
             screen.mouse_tracking_seen,
         )
+
+
+def _take_drawable(raw: bytearray) -> bytes:
+    """Take `raw` up to an unfinished DCS, without the DCS strings a terminal never draws."""
+    out = bytearray()
+    while (start := raw.find(b"\x1bP")) != -1:
+        out += raw[:start]
+        del raw[:start]
+        if match := _DCS.match(raw):
+            del raw[: match.end()]
+        elif _DCS_UNFINISHED.fullmatch(raw):
+            return bytes(out)
+        else:
+            out += raw[:2]
+            del raw[:2]
+    keep = 1 if raw.endswith(b"\x1b") else 0
+    out += raw[: len(raw) - keep]
+    del raw[: len(raw) - keep]
+    return bytes(out)
 
 
 def _osc8_prefix_length(data: bytearray) -> int:

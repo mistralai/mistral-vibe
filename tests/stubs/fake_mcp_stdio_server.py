@@ -42,10 +42,11 @@ def _result(method: str, params: dict[str, Any], log: Path | None, fail: bool) -
     if method == "ping":
         return {}
     if method == "tools/list":
+        first = log is None or not log.exists()
         if log is not None:
             with log.open("a") as stream:
                 stream.write("tools/list\n")
-        if fail:
+        if fail or (first and sys.argv[2:] == ["fail-first"]):
             raise RuntimeError("down")
         return {"tools": _TOOLS}
     if method == "tools/call":
@@ -55,7 +56,8 @@ def _result(method: str, params: dict[str, Any], log: Path | None, fail: bool) -
 
 
 def main() -> None:
-    # argv: [LOG [ok|fail]]; LOG records each tools/list, `fail` answers it with an error.
+    # argv: [LOG [ok|fail|fail-first]]; LOG records each tools/list, `fail` answers it
+    # with an error, `fail-first` only the first one.
     log = Path(sys.argv[1]) if len(sys.argv) > 1 else None
     fail = len(sys.argv) > 2 and sys.argv[2] == "fail"
     while line := sys.stdin.readline():

@@ -31,10 +31,12 @@ from mistralai_vibe_local_harness.session_api.app_server.session.procedures impo
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.transport import (
     SessionCallbackRejectedError,
+    SessionCallbackSettledError,
     SessionTurnConflictError,
 )
 from vibe.app_server.approvals.gate import (
     AnswerRejectedError,
+    ApprovalClosedError,
     ListedSubagent,
     OpenApproval,
     SubagentLookup,
@@ -74,6 +76,8 @@ class SessionApiApprovalTransport:
             )
         except SessionCallbackRejectedError as exc:
             raise AnswerRejectedError(str(exc)) from exc
+        except SessionCallbackSettledError as exc:
+            raise ApprovalClosedError(str(exc)) from exc
 
     async def interrupt(self, session_id: str, turn_id: str, reason: str) -> None:
         try:

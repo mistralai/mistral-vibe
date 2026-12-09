@@ -29,6 +29,15 @@ if TYPE_CHECKING:
         ToolApprovalMode,
     )
 
+from vibe.app_server._compact_context import (
+    COMPACT_CONTEXT_TOOL_DESCRIPTION,
+    COMPACT_CONTEXT_TOOL_NAME,
+    CompactContextArgs,
+    CompactContextError,
+    CompactContextResult,
+    ContextCompactionParker,
+    run_compact_context,
+)
 from vibe.app_server._cron import (
     CRON_TOOL_DESCRIPTION,
     CRON_TOOL_NAME,
@@ -63,6 +72,28 @@ from vibe.app_server._goal import (
 )
 from vibe.app_server._goal_state import GoalError
 from vibe.app_server._goal_store import GoalStoreError
+from vibe.app_server._pr_archive_on_merge import (
+    SET_PR_ARCHIVE_ON_MERGE_TOOL_DESCRIPTION,
+    SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME,
+    PrArchiveOnMergeSetter,
+    SetPrArchiveOnMergeArgs,
+    SetPrArchiveOnMergeResult,
+)
+from vibe.app_server._pr_auto_fix import (
+    SET_PR_AUTO_FIX_TOOL_DESCRIPTION,
+    SET_PR_AUTO_FIX_TOOL_NAME,
+    PrAutoFixSetter,
+    PullRequestToolError,
+    SetPrAutoFixArgs,
+    SetPrAutoFixResult,
+)
+from vibe.app_server._pr_auto_merge import (
+    SET_PR_AUTO_MERGE_TOOL_DESCRIPTION,
+    SET_PR_AUTO_MERGE_TOOL_NAME,
+    PrAutoMergeSetter,
+    SetPrAutoMergeArgs,
+    SetPrAutoMergeResult,
+)
 from vibe.app_server._project_moves import (
     LIST_PROJECTS_TOOL_DESCRIPTION,
     LIST_PROJECTS_TOOL_NAME,
@@ -209,9 +240,21 @@ VIBE_PROVIDED_TOOL_NAMES = {
     f"{VIBE_TOOL_GROUP}.{MARK_SESSIONS_SEEN_TOOL_NAME}": MARK_SESSIONS_SEEN_TOOL_NAME,
     f"{VIBE_TOOL_GROUP}.{PIN_SESSIONS_TOOL_NAME}": PIN_SESSIONS_TOOL_NAME,
     f"{VIBE_TOOL_GROUP}.{ENTER_WORKTREE_TOOL_NAME}": ENTER_WORKTREE_TOOL_NAME,
+    f"{VIBE_TOOL_GROUP}.{COMPACT_CONTEXT_TOOL_NAME}": COMPACT_CONTEXT_TOOL_NAME,
     f"{VIBE_TOOL_GROUP}.{LIST_PROJECTS_TOOL_NAME}": LIST_PROJECTS_TOOL_NAME,
     f"{VIBE_TOOL_GROUP}.{MOVE_TO_PROJECT_TOOL_NAME}": MOVE_TO_PROJECT_TOOL_NAME,
+    f"{VIBE_TOOL_GROUP}.{SET_PR_AUTO_FIX_TOOL_NAME}": SET_PR_AUTO_FIX_TOOL_NAME,
+    f"{VIBE_TOOL_GROUP}.{SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME}": (
+        SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME
+    ),
+    f"{VIBE_TOOL_GROUP}.{SET_PR_AUTO_MERGE_TOOL_NAME}": SET_PR_AUTO_MERGE_TOOL_NAME,
 }
+
+_PULL_REQUEST_TOOL_NAMES = frozenset({
+    SET_PR_AUTO_FIX_TOOL_NAME,
+    SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME,
+    SET_PR_AUTO_MERGE_TOOL_NAME,
+})
 
 # "ask" routes through Vibe's permission resolver. Cron defaults to allowed there,
 # while explicit config and session permission overrides still take precedence.
@@ -240,9 +283,21 @@ VIBE_PROVIDED_TOOL_MODES: dict[str, ToolApprovalMode] = {
     **dict.fromkeys(GOAL_TOOL_NAMES, "allow"),
     # Moving off the user's checkout is the safe direction: never asked about.
     ENTER_WORKTREE_TOOL_NAME: "allow",
+    # Only records that the session compacts once its turn ends, as the user's
+    # own `/compact` would; the tool's description limits it to a user's ask.
+    COMPACT_CONTEXT_TOOL_NAME: "allow",
     # Listing defaults to allowed in the resolver; a move asks unless its folder is trusted.
     LIST_PROJECTS_TOOL_NAME: "ask",
     MOVE_TO_PROJECT_TOOL_NAME: "ask",
+    # The session would push to the pull request on its own: the resolver asks
+    # every time and remembers no answer.
+    SET_PR_AUTO_FIX_TOOL_NAME: "ask",
+    # Changes only this session's own switch: allowed by default in the
+    # resolver, so a configured "ask" or "never" still applies.
+    SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME: "ask",
+    # The resolver asks on a pull request someone else opened, every time, and
+    # remembers no answer.
+    SET_PR_AUTO_MERGE_TOOL_NAME: "ask",
 }
 
 
@@ -259,7 +314,10 @@ def vibe_tool_groups(  # noqa: PLR0913 - independent optional client capabilitie
     session_peer_mark_seen: bool = False,
     session_peer_pin: bool = False,
     enter_worktree: bool = False,
+    compact_context: bool = False,
     projects: bool = False,
+    pull_request_tools: bool = False,
+    cron: bool = True,
 ) -> list[RustToolGroupDefinition]:
     # Todo follows the legacy roster, so a tool switched off in config stays off here
     # too. The scratchpad has no catalogue entry to be filtered out of, so it reads
@@ -289,7 +347,7 @@ def vibe_tool_groups(  # noqa: PLR0913 - independent optional client capabilitie
                 exposure="direct",
             )
         )
-    if _passes_tool_filters(
+    if cron and _passes_tool_filters(
         CRON_TOOL_NAME, enabled=enabled_tools, disabled=disabled_tools
     ):
         tools.append(
@@ -325,9 +383,49 @@ def vibe_tool_groups(  # noqa: PLR0913 - independent optional client capabilitie
                 exposure="direct",
             )
         )
+    tools.extend(
+        _compact_context_tools(
+            offered=compact_context,
+            enabled_tools=enabled_tools,
+            disabled_tools=disabled_tools,
+        )
+    )
     if projects:
         tools.extend(
             _project_tools(enabled_tools=enabled_tools, disabled_tools=disabled_tools)
+        )
+    if pull_request_tools:
+        tools.extend(
+            RustProvidedToolDefinition(
+                name=name,
+                description=description,
+                input_schema=args.model_json_schema(),
+                output_schema=result.model_json_schema(),
+                exposure="direct",
+            )
+            for name, description, args, result in (
+                (
+                    SET_PR_AUTO_FIX_TOOL_NAME,
+                    SET_PR_AUTO_FIX_TOOL_DESCRIPTION,
+                    SetPrAutoFixArgs,
+                    SetPrAutoFixResult,
+                ),
+                (
+                    SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME,
+                    SET_PR_ARCHIVE_ON_MERGE_TOOL_DESCRIPTION,
+                    SetPrArchiveOnMergeArgs,
+                    SetPrArchiveOnMergeResult,
+                ),
+                (
+                    SET_PR_AUTO_MERGE_TOOL_NAME,
+                    SET_PR_AUTO_MERGE_TOOL_DESCRIPTION,
+                    SetPrAutoMergeArgs,
+                    SetPrAutoMergeResult,
+                ),
+            )
+            if _passes_tool_filters(
+                name, enabled=enabled_tools, disabled=disabled_tools
+            )
         )
     if session_peers:
         for name, description, args, result in (
@@ -467,6 +565,24 @@ def _project_tools(
     ]
 
 
+def _compact_context_tools(
+    *, offered: bool, enabled_tools: Sequence[str], disabled_tools: Sequence[str]
+) -> list[RustProvidedToolDefinition]:
+    if not offered or not _passes_tool_filters(
+        COMPACT_CONTEXT_TOOL_NAME, enabled=enabled_tools, disabled=disabled_tools
+    ):
+        return []
+    return [
+        RustProvidedToolDefinition(
+            name=COMPACT_CONTEXT_TOOL_NAME,
+            description=COMPACT_CONTEXT_TOOL_DESCRIPTION,
+            input_schema=CompactContextArgs.model_json_schema(),
+            output_schema=CompactContextResult.model_json_schema(),
+            exposure="direct",
+        )
+    ]
+
+
 def enter_worktree_offered(
     *, enabled_tools: Sequence[str], disabled_tools: Sequence[str]
 ) -> bool:
@@ -519,10 +635,14 @@ class VibeProvidedTools:
         archive_when_turn_ends: ArchiveWhenTurnEnds | None = None,
         turn_starts: TurnStarts | None = None,
         enter_worktree: WorktreeEnterer | None = None,
+        compact_context: ContextCompactionParker | None = None,
         list_projects: ProjectLister | None = None,
         move_to_project: ProjectMover | None = None,
         loop_anchor_of: Callable[[str], str | None] | None = None,
         cron_finished: Callable[[str, str, ToolOutcome], None] | None = None,
+        set_pr_auto_fix: PrAutoFixSetter | None = None,
+        set_pr_archive_on_merge: PrArchiveOnMergeSetter | None = None,
+        set_pr_auto_merge: PrAutoMergeSetter | None = None,
     ) -> ToolRunnerFactory:
         """Build the runner of Vibe's own tools for one Session."""
         root = Path(storage_root).expanduser().resolve()
@@ -531,7 +651,7 @@ class VibeProvidedTools:
             todos = self._todos.setdefault(session_id, [])
             directory = scratchpad_dir(root, session_id)
 
-            async def run(call: ToolCall) -> ToolOutcome:
+            async def run(call: ToolCall) -> ToolOutcome:  # noqa: PLR0912 - one branch per tool family
                 try:
                     if call.tool == CRON_TOOL_NAME:
                         if scheduled_loops is None:
@@ -577,6 +697,25 @@ class VibeProvidedTools:
                             EnterWorktreeArgs.model_validate(call.arguments),
                             session_id=session_id,
                             enter=enter_worktree,
+                        )
+                    elif call.tool == COMPACT_CONTEXT_TOOL_NAME:
+                        if compact_context is None:
+                            raise ValueError(
+                                "Compacting the context is not available for this "
+                                "session"
+                            )
+                        result = run_compact_context(
+                            CompactContextArgs.model_validate(call.arguments),
+                            session_id=session_id,
+                            park=compact_context,
+                        )
+                    elif call.tool in _PULL_REQUEST_TOOL_NAMES:
+                        result = await _run_pull_request_tool(
+                            call,
+                            session_id,
+                            set_pr_auto_fix=set_pr_auto_fix,
+                            set_pr_archive_on_merge=set_pr_archive_on_merge,
+                            set_pr_auto_merge=set_pr_auto_merge,
                         )
                     elif call.tool in PROJECT_TOOL_NAMES:
                         result = await _run_project_tool(
@@ -636,7 +775,9 @@ class VibeProvidedTools:
                     GoalError,
                     GoalStoreError,
                     EnterWorktreeError,
+                    CompactContextError,
                     ProjectMoveError,
+                    PullRequestToolError,
                 ) as error:
                     if isinstance(error, SessionPeerError):
                         log_timeout(error, tool=call.tool, session_id=session_id)
@@ -679,6 +820,38 @@ async def _run(
         args = ScratchpadArgs.model_validate(call.arguments)
         return await asyncio.to_thread(run_scratchpad, args, directory=directory)
     raise ValueError(f"Unsupported {VIBE_TOOL_GROUP} tool: {call.tool}")
+
+
+async def _run_pull_request_tool(
+    call: ToolCall,
+    session_id: str,
+    *,
+    set_pr_auto_fix: PrAutoFixSetter | None,
+    set_pr_archive_on_merge: PrArchiveOnMergeSetter | None,
+    set_pr_auto_merge: PrAutoMergeSetter | None,
+) -> BaseModel:
+    if call.tool == SET_PR_AUTO_FIX_TOOL_NAME:
+        return await _set_pull_request_switch(
+            call, session_id, set_pr_auto_fix, SetPrAutoFixArgs
+        )
+    if call.tool == SET_PR_AUTO_MERGE_TOOL_NAME:
+        return await _set_pull_request_switch(
+            call, session_id, set_pr_auto_merge, SetPrAutoMergeArgs
+        )
+    return await _set_pull_request_switch(
+        call, session_id, set_pr_archive_on_merge, SetPrArchiveOnMergeArgs
+    )
+
+
+async def _set_pull_request_switch[ArgsT: BaseModel](
+    call: ToolCall,
+    session_id: str,
+    setter: Callable[[str, ArgsT], Awaitable[BaseModel]] | None,
+    args: type[ArgsT],
+) -> BaseModel:
+    if setter is None:
+        raise ValueError(f"{call.tool} is not available for this session")
+    return await setter(session_id, args.model_validate(call.arguments))
 
 
 async def _run_project_tool(

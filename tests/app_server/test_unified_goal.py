@@ -527,6 +527,34 @@ async def test_a_completed_goal_cleared_at_turn_end_reports_its_deletion(
 
 
 @pytest.mark.asyncio
+async def test_a_rewind_past_the_goal_clears_it_as_a_rewind(tmp_path: Path) -> None:
+    """*Prepare*: A goal, and a rewind point before it and one after it.
+    *Do*: Forget the goal set since the later point, then since the earlier one.
+    *Assert*: The later point keeps the goal; the earlier one clears it, reported
+    as a deletion made by a rewind, not by the user.
+    """
+    # Prepare
+    hooks = _FakeGoalHooks()
+    goal = _session_goal(tmp_path, hooks)
+    await goal.restore()
+    await _set_goal(goal, objective="First")
+    created = goal.goal
+    assert created is not None
+    hooks.events.clear()
+
+    # Do
+    await goal.forget_set_since(created.created_at + 1)
+    kept = goal.goal
+    await goal.forget_set_since(created.created_at)
+
+    # Assert
+    assert kept == created
+    assert goal.goal is None
+    deleted = [props for name, props in hooks.events if name == "vibe.goal.deleted"]
+    assert [props["source"] for props in deleted] == ["rewind"]
+
+
+@pytest.mark.asyncio
 async def test_a_note_the_model_could_not_receive_waits_for_the_next_try(
     tmp_path: Path,
 ) -> None:
@@ -871,7 +899,7 @@ async def test_a_continuation_started_after_a_stop_records_no_notice(
     hooks.notices.clear()
 
     # Do
-    await goal.continuation_started("t-2")
+    await goal.continuation_started("t-2", notice_id="goal-continuation-2")
 
     # Assert
     assert not goal.bound("t-2")

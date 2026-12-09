@@ -1610,10 +1610,17 @@ def sample_skill_files(directory: str, sample: Mapping[str, Any]) -> list[str]:
 def shell_env(
     base: Mapping[str, str], extra: Mapping[str, str], *, windows: bool
 ) -> dict[str, str]:
-    """The environment a non-interactive bash command runs with."""
-    env = {**base, "CI": "true", "NONINTERACTIVE": "1", "NO_TTY": "1", **extra}
+    """The environment a non-interactive bash command runs with.
+
+    It sets no ``CI``: tools read it as running in CI and change behavior, such
+    as a CLI that then keeps its credentials out of the OS keychain. A ``CI``
+    in ``base`` reaches the command unchanged.
+    """
+    env = {**base, "NONINTERACTIVE": "1", "NO_TTY": "1", **extra}
     if windows:
         return {**env, "GIT_PAGER": "more", "PAGER": "more"}
+    # LC_ALL overrides every LC_* category, so an inherited LC_ALL=C (common in
+    # containers) would defeat LC_CTYPE below and yield non-UTF-8 output.
     env.pop("LC_ALL", None)
     return {
         **env,
@@ -1889,15 +1896,21 @@ def login_snapshot_command(shell: str, command: str, snapshot: str | None) -> st
     only if it is still there, so it cannot stop the command. bash reads a
     ``-c`` string line by line, so the next line already sees the aliases;
     zsh parses the whole string first, so there the command runs through
-    ``eval``. Without a snapshot the command is unchanged.
+    ``eval``. Without a snapshot the command is unchanged, except in zsh.
+
+    zsh first turns ``nomatch`` and ``equals`` off, as bash has neither: a
+    glob that matches no file, such as ``--include=*.ts``, stays as written
+    instead of failing the command, and a word starting with ``=`` is not
+    looked up as a command.
     """
     kind = _login_snapshot_kind(shell)
+    options = _ZSH_BASH_OPTIONS if kind == "zsh" else ""
     if snapshot is None or kind is None:
-        return command
+        return options + command
     path = _shell_quote(snapshot)
     prefix = f"{{ [ -r {path} ] && . {path}; }} 2>&-\n"
     if kind == "zsh":
-        return f"{prefix}eval {_shell_quote(command)}"
+        return f"{options}{prefix}eval {_shell_quote(command)}"
     return prefix + command
 
 
@@ -1993,6 +2006,7 @@ _LOGIN_SNAPSHOT_SCRIPTS = {
     ),
     "zsh": "{ functions; alias -L; } 2>&-; ",
 }
+_ZSH_BASH_OPTIONS = "setopt no_nomatch no_equals; "
 _login_envs: dict[str, _LoginCapture] = {}
 _snapshot_directory: list[str] = []
 
@@ -2136,6 +2150,11 @@ def _read_login_output(process: subprocess.Popen[bytes]) -> bytes | None:
             continue
         chunk = os.read(descriptor, 65_536)
         if not chunk:
+            # GNU env closes its output before it exits: wait for the exit
+            # within the deadline, or the kill after the read would fail a
+            # complete capture.
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=deadline - time.monotonic())
             return b"".join(chunks)
         chunks.append(chunk)
         size += len(chunk)
@@ -2537,7 +2556,7 @@ async def run_bash(
         base = login.env
         command_line = login.command(command)
     else:
-        command_line = command
+        command_line = login_snapshot_command(resolved, command, None)
     env = shell_env(base, {}, windows=False)
     process = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -3498,11 +3517,14 @@ class ProcessServer:
         """
         import select
 
+        exited = False
         while True:
             if self._backlog_is_full(record):
                 self._observe(record)
                 continue
-            readable, _, _ = select.select([record.master_fd], [], [], 0.1)
+            readable, _, _ = select.select(
+                [record.master_fd], [], [], 0 if exited else 0.1
+            )
             if readable:
                 try:
                     chunk = os.read(record.master_fd, 64 * 1_024)
@@ -3513,8 +3535,13 @@ class ProcessServer:
                 if chunk:
                     self._append(record, chunk)
                     continue
-            if not self._observe(record):
+            if exited:
                 break
+            if not self._observe(record):
+                # The process may have printed and exited since the select:
+                # its terminal still holds that output, so read it first.
+                exited = True
+                continue
             if readable:
                 # Every terminal end is closed, but the process still runs.
                 time.sleep(0.1)

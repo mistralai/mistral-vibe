@@ -17,7 +17,7 @@ from vibe.app_server.approvals.policy import (
     ConversationFacts,
     Deny,
     GatedCall,
-    PushHold,
+    GitHold,
     RuleOutcome,
     Settlement,
 )
@@ -63,9 +63,13 @@ class LocalToolPolicy:
                 shell_read_allowlisted=rules.shell_read_allowlisted,
                 secret_dump=rules.secret_dump,
                 powershell=rules.powershell,
-                push_hold=(
-                    PushHold(rules.push_hold.reason, rules.push_hold.can_remember)
-                    if rules.push_hold is not None
+                git_hold=(
+                    GitHold(
+                        rules.git_hold.reason,
+                        rules.git_hold.can_remember,
+                        rules.git_hold.kind,
+                    )
+                    if rules.git_hold is not None
                     else None
                 ),
             ),

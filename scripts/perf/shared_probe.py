@@ -8,6 +8,7 @@ measurements stay undistorted.
 from __future__ import annotations
 
 from collections import Counter
+import ctypes
 import gc
 import importlib.util
 import json
@@ -46,7 +47,33 @@ TRACKED_CLASSES = frozenset({
     "SessionApiFeed",
     "SessionProcessManager",
     "LocalSessionRecord",
+    "TargetRuntimeHosts",
+    "PluginPackageStore",
+    "PluginPackageStores",
+    "SharedReadStores",
+    "WorkspaceAssetsCache",
+    "SharedHttpTransportPool",
+    "HttpTransportPool",
+    "CoreHttpTransportPool",
+    "MCPStdioPoolService",
+    "UnifiedHarnessSessionBackend",
+    "LocalSessionApiTransport",
+    "DurableSessionRuntime",
+    "SubagentController",
+    "SessionLease",
 })
+# The target runtime's HTTP pools share their class names with the local runtime's: both
+# runtimes' pools can live in one process, one each, so the target's are counted apart.
+PER_RUNTIME_CLASSES = frozenset({"HttpTransportPool", "CoreHttpTransportPool"})
+TARGET_RUNTIME_MODULE = "mistralai.vibe.harness."
+
+
+def tracked_name(cls: type) -> str:
+    """The name a live instance of ``cls`` is counted under."""
+    name = cls.__name__
+    if name in PER_RUNTIME_CLASSES and cls.__module__.startswith(TARGET_RUNTIME_MODULE):
+        return f"target:{name}"
+    return name
 
 
 def _load_osinfo() -> ModuleType | None:
@@ -103,9 +130,55 @@ def _top_stat_diffs(
     ]
 
 
+def _chunk_body_roots() -> list[Any]:
+    """The dict of the process's chunk-body pool, in a build that has one. The app
+    server freezes the collector after its imports, so ``gc.get_objects()`` never
+    returns it nor the bodies it holds. Read as the pool holds it: asking the pool
+    for its size would first drop the bodies of collected stores.
+    """
+    storage = sys.modules.get("mistralai_vibe_local_harness.vibe._storage")
+    bodies = getattr(getattr(storage, "_CHUNK_BODIES", None), "_bodies", None)
+    return [] if bodies is None else [bodies]
+
+
+def _chunk_body_pool_bytes() -> int | None:
+    roots = _chunk_body_roots()
+    if not roots:
+        return None
+    return sum(len(ref) for ref in gc.get_referents(roots[0]) if type(ref) is bytes)
+
+
+def _bytes_total(objs: list[Any]) -> int:
+    """Bytes held by the ``bytes`` objects the process refers to. The collector
+    tracks neither ``bytes`` nor the containers that hold only atoms, so those
+    are followed from the tracked objects that refer to them.
+    """
+    seen: set[int] = set()
+    total = 0
+    pending = objs
+    while pending:
+        found: list[Any] = []
+        for obj in pending:
+            for ref in gc.get_referents(obj):
+                if id(ref) in seen:
+                    continue
+                if type(ref) is bytes:
+                    seen.add(id(ref))
+                    total += len(ref)
+                elif not gc.is_tracked(ref) and type(ref) in _CONTAINERS:
+                    seen.add(id(ref))
+                    found.append(ref)
+        pending = found
+    return total
+
+
+_CONTAINERS = (dict, list, tuple, set, frozenset)
+
+
 class SharedProbe:
-    def __init__(self, *, traced: bool = False) -> None:
+    def __init__(self, *, traced: bool = False, count_bytes: bool = False) -> None:
         self.traced = traced
+        self.count_bytes = count_bytes
         self._lock = threading.Lock()
         self._http_creations: Counter[str] = Counter()
         self._step = 0
@@ -170,7 +243,21 @@ class SharedProbe:
             "top_traced_diff_base": top_base,
         }
 
-    def take_snapshot(self) -> dict[str, Any]:
+    def _footprint_after_relief(self) -> float | None:
+        """Footprint once the allocator gives back what it can (``malloc_trim`` or zone relief)."""
+        try:
+            if sys.platform == "darwin":
+                libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+                libc.malloc_zone_pressure_relief(None, 0)
+            else:
+                ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except (OSError, AttributeError):
+            return None
+        if self._osinfo is None:
+            return None
+        return self._osinfo.process_stats().get("footprint_mb")
+
+    def take_snapshot(self, *, relief: bool = False) -> dict[str, Any]:
         ru_start = resource.getrusage(resource.RUSAGE_SELF)
         cpu_user_s = max(0.0, ru_start.ru_utime - self._probe_user_s)
         cpu_sys_s = max(0.0, ru_start.ru_stime - self._probe_sys_s)
@@ -182,10 +269,22 @@ class SharedProbe:
 
         objs = gc.get_objects()
         gc_objects = len(objs)
-        class_counts = Counter(
-            type(obj).__name__ for obj in objs if type(obj).__name__ in TRACKED_CLASSES
+        bytes_total = (
+            _bytes_total([*objs, *_chunk_body_roots()]) if self.count_bytes else None
         )
-        del objs
+        class_counts: Counter[str] = Counter()
+        read_stores = []
+        for obj in objs:
+            name = type(obj).__name__
+            if name in TRACKED_CLASSES:
+                class_counts[tracked_name(type(obj))] += 1
+                if name == "SharedReadStores":
+                    read_stores.append(obj)
+        read_store_stats = {
+            "count": sum(len(pool) for pool in read_stores),
+            "bytes": sum(pool.retained_bytes() for pool in read_stores),
+        }
+        del objs, read_stores
 
         os_stats = self._osinfo.process_stats() if self._osinfo is not None else {}
         threads_map = self._osinfo.thread_cpu() if self._osinfo is not None else None
@@ -201,14 +300,19 @@ class SharedProbe:
             "threads": len(threads_map) if threads_map is not None else None,
             "open_fds": _probe_hooks.open_fd_count(),
             "gc_objects": gc_objects,
+            "bytes_total": bytes_total,
+            "chunk_body_pool_bytes": _chunk_body_pool_bytes(),
             "gc_collect_ms": gc_collect_ms,
             "cpu_user_s": round(cpu_user_s, 4),
             "cpu_sys_s": round(cpu_sys_s, 4),
             "cpu_total_s": round(cpu_user_s + cpu_sys_s, 4),
             "http_client_creations": http_creations,
             "class_counts": dict(sorted(class_counts.items())),
+            "read_stores": read_store_stats,
             **self._collect_traced(),
         }
+        if relief:
+            payload["phys_footprint_after_relief_mib"] = self._footprint_after_relief()
         ru_end = resource.getrusage(resource.RUSAGE_SELF)
         self._probe_user_s += max(0.0, ru_end.ru_utime - ru_start.ru_utime)
         self._probe_sys_s += max(0.0, ru_end.ru_stime - ru_start.ru_stime)
@@ -230,12 +334,12 @@ def answer_requests(probe: SharedProbe, control_dir: Path, answered: set[str]) -
         if request.name in answered:
             continue
         try:
-            json.loads(request.read_text())
+            options = json.loads(request.read_text())
         except (OSError, ValueError):
             continue
         answered.add(request.name)
         try:
-            payload = probe.take_snapshot()
+            payload = probe.take_snapshot(relief=bool(options.get("relief")))
         except Exception as error:
             payload = {"error": f"snapshot failed: {type(error).__name__}: {error}"}
         target = control_dir / request.name.replace("request-", "snapshot-")
@@ -247,14 +351,43 @@ def answer_requests(probe: SharedProbe, control_dir: Path, answered: set[str]) -
 _active: SharedProbe | None = None
 
 
+def _limit_idle_child_unload(seconds: str | None) -> None:
+    """Set how long a settled subagent stays loaded, in a build that has that limit.
+
+    The app server has no setting for it; a build without the limit, or without the module
+    that builds it, is left as it is.
+    """
+    if not seconds:
+        return
+    try:
+        from mistralai_vibe_local_harness.vibe._subagents import _configuration
+
+        original = _configuration._adapter_limits
+    except (ImportError, AttributeError):
+        return
+    if getattr(original, "limits_idle_unload", False):
+        return
+
+    def limits(adapter: Any) -> Any:
+        result = original(adapter)
+        if "idle_child_unload_s" in type(result).model_fields:
+            return result.model_copy(update={"idle_child_unload_s": float(seconds)})
+        return result
+
+    limits.limits_idle_unload = True  # type: ignore[attr-defined]
+    _configuration._adapter_limits = limits
+
+
 def install_from_env() -> SharedProbe | None:
     global _active
     control = os.environ.get("VIBE_SHARED_PROBE_DIR")
     if not control:
         return None
+    _limit_idle_child_unload(os.environ.get("VIBE_SHARED_PROBE_SUBAGENT_IDLE_UNLOAD_S"))
     if _active is None:
         traced = os.environ.get("VIBE_SHARED_PROBE_TRACED") == "1"
-        _active = SharedProbe(traced=traced)
+        count_bytes = os.environ.get("VIBE_SHARED_PROBE_BYTES") == "1"
+        _active = SharedProbe(traced=traced, count_bytes=count_bytes)
         _active.install()
         serve_snapshots(_active, Path(control))
     return _active

@@ -442,7 +442,6 @@ async def test_config_view_lists_a_host_supplied_user_config_as_local() -> None:
     assert [(model.alias, model.source) for model in view.models] == [
         ("host-model", "local"),
         ("mistral-large-4-0", "local"),
-        ("mistral-medium-3.5", "local"),
     ]
 
 
@@ -822,3 +821,49 @@ def test_config_view_projects_experimental_enable_storage_usage(enabled: bool) -
     assert (
         type(config).model_validate(payload).experimental_enable_storage_usage is False
     )
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_config_view_projects_experimental_shared_app_server(enabled: bool) -> None:
+    config = project_config_view(
+        build_test_vibe_config(experimental_shared_app_server=enabled)
+    )
+
+    payload = config.model_dump(mode="json", by_alias=True)
+    assert payload["experimentalSharedAppServer"] is enabled
+    del payload["experimentalSharedAppServer"]
+    assert type(config).model_validate(payload).experimental_shared_app_server is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("admin", "expected", "enforced"),
+    [(None, True, False), (False, False, True), (True, True, True)],
+)
+async def test_config_view_says_whether_the_org_enforces_the_shared_app_server(
+    config_dir: Path, admin: bool | None, expected: bool, enforced: bool
+) -> None:
+    """The client lets VIBE_EXPERIMENTAL_SHARED_APP_SERVER win only over the
+    user's own config, so it must know when the value is the organization's.
+    """
+    from vibe.core.config import build_default_orchestrator
+    from vibe.core.config.layers.admin import AdminConfigLayer
+
+    config_file = config_dir / "config.toml"
+    data = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    data["experimental_shared_app_server"] = True
+    config_file.write_text(tomli_w.dumps(data), encoding="utf-8")
+    orchestrator = await build_default_orchestrator()
+    if admin is not None:
+        orchestrator.replace_or_append_layer(
+            AdminConfigLayer.NAME,
+            AdminConfigLayer(data={"experimental_shared_app_server": admin}),
+        )
+        await orchestrator.reload()
+
+    payload = project_config_view(orchestrator.config).model_dump(
+        mode="json", by_alias=True
+    )
+
+    assert payload["experimentalSharedAppServer"] is expected
+    assert payload["experimentalSharedAppServerEnforced"] is enforced

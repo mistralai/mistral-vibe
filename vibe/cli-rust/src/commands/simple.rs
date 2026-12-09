@@ -177,6 +177,7 @@ pub(super) fn reload_config(app: &mut App, client: &Arc<Client>) {
     let Some((session_id, tx)) = dispatch(app) else {
         return;
     };
+    app.begin_command_loading(crate::ui::loading::RELOADING_STATUS);
     let client = client.clone();
     crate::work::spawn(async move {
         let result = client
@@ -193,7 +194,7 @@ pub(super) fn reload_config(app: &mut App, client: &Arc<Client>) {
                 crate::server::request_error::describe(&error)
             )),
         };
-        let _ = tx.try_send(event);
+        crate::input::deliver(Some(tx), event).await;
     });
 }
 
@@ -210,7 +211,7 @@ pub(super) fn whoami(app: &mut App, client: &Arc<Client>) {
         return;
     };
     if cached.is_none() {
-        app.begin_command_loading();
+        app.begin_command_loading(crate::ui::loading::COMMAND_LOADING_STATUS);
         app.whoami.ask(model.clone());
     }
     let client = client.clone();
@@ -218,7 +219,10 @@ pub(super) fn whoami(app: &mut App, client: &Arc<Client>) {
         let auth = provider_auth::read(&client, &session_id);
         let (reads, auth) = match cached {
             Some(reads) => (Some(reads), auth.await),
-            None => tokio::join!(post_ready::read(&client, &session_id), auth),
+            None => tokio::join!(
+                post_ready::read_identity_account(&client, &session_id),
+                auth
+            ),
         };
         let _ = tx.try_send(CommandEvent::Whoami { model, reads, auth });
     });
@@ -243,9 +247,10 @@ fn identity_name(identity: &Value, email: Option<&str>) -> Option<String> {
 /// The `/whoami` body, or a fallback without an identity, then the credential source and the switch offer.
 pub fn whoami_text(reads: &AccountReads, auth: Option<&Value>) -> String {
     let mut lines = vec!["## Who am I".to_owned(), String::new()];
+    let auth = auth.or(reads.auth.as_ref());
     let source = auth.and_then(provider_auth::active_source_line);
-    let switch = crate::startup::banners::plan_offer(&reads.account).filter(|o| o.switch_key);
-    let offer = switch.map(|offer| offer.text);
+    let offer = crate::startup::banners::plan_offer(&reads.account, auth)
+        .and_then(|o| o.switch_key.then_some(o.text));
     if reads.identity.is_null() {
         lines.push("No Mistral account information is available.".to_owned());
         if let Some(source) = source {

@@ -113,6 +113,7 @@ fn a_change_a_running_turn_holds_says_when_it_applies() {
     let mut app = opened_with(answer(vec![local("lint", FILE)], Vec::new()));
     app.skills_browser.busy = Some("Disabling lint".to_owned());
     let parked = Event::Changed {
+        tracked: None,
         outcome: Outcome {
             answer: Some(json!({"status": "pending"})),
             error: None,

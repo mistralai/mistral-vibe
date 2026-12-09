@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from functools import lru_cache
+from functools import lru_cache, partial
 import os
 from pathlib import Path
 import re
@@ -22,6 +22,10 @@ from pydantic import (
 )
 
 from vibe.app_server._cron import CronArgs
+from vibe.app_server._pr_auto_fix import (
+    PullRequestToolError,
+    parse_pull_request_reference,
+)
 from vibe.app_server.models import (
     ApprovalCallbackDetail,
     CompletedEffectState,
@@ -309,6 +313,21 @@ class _ToolResultEnvelope(_SourceModel):
     content: list[dict[str, JsonValue]] = Field(default_factory=list)
     structured_content: dict[str, JsonValue]
     meta: dict[str, JsonValue] | None = Field(default=None, alias="_meta")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _wrap_unwrapped_result(cls, data: object) -> object:
+        # Target runtime returns the structured result dict directly without an envelope.
+        if (
+            isinstance(data, dict)
+            and "structured_content" not in data
+            and not isinstance(data.get("content"), list)
+        ):
+            wrapped: dict[str, object] = {"structured_content": data}
+            if "_meta" in data:
+                wrapped["_meta"] = data["_meta"]
+            return wrapped
+        return data
 
 
 # Mirrors the tag the Harness stamps into large-output receipts
@@ -2510,6 +2529,60 @@ def _project_labeled(detail: GenericEffectDetail, label: _ToolLabel) -> _Project
     return _ProjectedCall(detail=semantic, project_result=project_result)
 
 
+def _pull_request_name(pull_request: str) -> str:
+    # The card is what catches a pull request of another repository, so a URL
+    # keeps its repository in the name.
+    try:
+        reference = parse_pull_request_reference(pull_request)
+    except PullRequestToolError:
+        return pull_request.strip()
+    if reference.owner is None or reference.repo is None:
+        return f"#{reference.number}"
+    if reference.host != "github.com":
+        return pull_request.strip()
+    return f"{reference.owner}/{reference.repo}#{reference.number}"
+
+
+def _project_pull_request_switch(
+    detail: GenericEffectDetail, *, switch: str
+) -> _ProjectedCall:
+    arguments = detail.input if isinstance(detail.input, dict) else {}
+    pull_request = arguments.get("pull_request")
+    if pull_request is None:
+        name = "this session's pull request"
+    elif isinstance(pull_request, str) and pull_request.strip():
+        name = _pull_request_name(pull_request)
+    else:
+        raise ValueError(f"{detail.tool_name} names no pull request")
+    if arguments.get("enabled", True) is False:
+        verb, settled = "Turning off", "Turned off"
+    else:
+        verb, settled = "Turning on", "Turned on"
+    message = f"{switch} for {name}"
+    display = EffectCallDisplay(
+        summary=f"{verb} {message}",
+        verb=verb,
+        message=message,
+        settled_verb=settled,
+        settled_message=message,
+        status_text=f"Waiting for approval to change {switch} for {name}",
+    )
+
+    def project_result(state: CompletedEffectState) -> CompletedEffectState:
+        return state.model_copy(
+            update={
+                "display": state.display.model_copy(
+                    update={"verb": settled, "message": message}
+                )
+            }
+        )
+
+    return _ProjectedCall(
+        detail=detail.model_copy(update={"display": display}),
+        project_result=project_result,
+    )
+
+
 _PATH_PROJECTORS: dict[
     str, Callable[[GenericEffectDetail, Sequence[Path]], _ProjectedCall]
 ] = {
@@ -2544,6 +2617,13 @@ _CALL_PROJECTORS: dict[str, Callable[[GenericEffectDetail], _ProjectedCall]] = {
     "vibe.get_goal": _project_goal,
     "vibe.create_goal": _project_goal,
     "vibe.update_goal": _project_goal,
+    "vibe.set_pr_auto_fix": partial(_project_pull_request_switch, switch="auto-fix"),
+    "vibe.set_pr_archive_on_merge": partial(
+        _project_pull_request_switch, switch="archive after merge"
+    ),
+    "vibe.set_pr_auto_merge": partial(
+        _project_pull_request_switch, switch="auto-merge"
+    ),
 }
 
 _TOOL_CATEGORIES: dict[str, UnifiedToolCategory] = {

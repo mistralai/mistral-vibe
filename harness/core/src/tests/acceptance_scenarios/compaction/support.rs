@@ -176,17 +176,37 @@ pub(super) const REDUCED_VIEW_OMITTED: &str =
     "<system>Items after the summary happened here and were omitted for size.</system>";
 
 /// The warning Core sends when the rebuilt history shows items after the
-/// summary reduced.
+/// summary reduced in a view, none of them cut in place.
 pub(super) fn inputs_reduced(turn_id: &str, reduced_messages: usize, view: &str) -> Value {
+    inputs_reduced_with_cuts(turn_id, reduced_messages, Some(view), 0)
+}
+
+/// The same warning when `cut_messages` of the reduced messages were cut in
+/// the middle and kept as messages of their own; `view` is left out when no
+/// view message is shown.
+pub(super) fn inputs_reduced_with_cuts(
+    turn_id: &str,
+    reduced_messages: usize,
+    view: Option<&str>,
+    cut_messages: usize,
+) -> Value {
+    let mut details = json!({
+        "reduced_messages": reduced_messages,
+        "cut_messages": cut_messages,
+    });
+    if let Some(view) = view {
+        details["view"] = json!(view);
+    }
     json!({
         "type": "warning",
         "turn_id": turn_id,
         "code": "compaction_inputs_reduced",
-        "message": "The history rebuilt after compaction did not fit the context and was reduced.",
-        "details": {
-            "reduced_messages": reduced_messages,
-            "view": view,
+        "message": if cut_messages > 0 {
+            "The history rebuilt after compaction did not fit the context and was reduced; a new message was cut to fit."
+        } else {
+            "The history rebuilt after compaction did not fit the context and was reduced."
         },
+        "details": details,
     })
 }
 

@@ -176,7 +176,7 @@ pub fn session_relocation_done(app: &App, status: &str, reason: Option<&str>) {
     );
 }
 
-/// The session list opened; `trigger` is left, sessions_command, resume_command or startup.
+/// The session list opened; `trigger` is left, footer, sessions_command, resume_command or startup.
 pub fn session_search_opened(app: &App, trigger: &str) {
     record(
         app,
@@ -383,4 +383,26 @@ pub mod event {
     pub const SESSION_SEARCH_OPENED: &str = "vibe.session_search.opened";
     /// An action on a session row of that list (open, new, archive, rename, filters).
     pub const SESSION_SEARCH_SELECTED: &str = "vibe.session_search.selected";
+    /// Phase 1 OIDC soft-migration prompt was shown to an eligible CLI API-key user.
+    pub const OIDC_MIGRATION_PROMPT_SHOWN: &str = "vibe.oidc_migration.prompt_shown";
+    /// User chose an action (`accept`, `later`) on the OIDC soft-migration prompt.
+    pub const OIDC_MIGRATION_PROMPT_ACTION: &str = "vibe.oidc_migration.prompt_action";
+    /// End-to-end outcome of an accepted OIDC soft-migration attempt and local API key removal state.
+    pub const OIDC_MIGRATION_OUTCOME: &str = "vibe.oidc_migration.outcome";
+    /// A `/skills` change answered, success or error, as are the four after it.
+    pub const SKILL_IMPORTED: &str = "vibe.skill.imported";
+    pub const SKILL_UPDATED: &str = "vibe.skill.updated";
+    pub const SKILL_REMOVED: &str = "vibe.skill.removed";
+    pub const SKILL_TOGGLED: &str = "vibe.skill.toggled";
+    pub const SKILL_DELETED: &str = "vibe.skill.deleted";
+    /// A skill's page in `/skills` shown.
+    pub const SKILL_VIEWED: &str = "vibe.skill.viewed";
+    /// A local skill's `SKILL.md` opened in the editor from `/skills`.
+    pub const SKILL_OPENED: &str = "vibe.skill.opened";
+    /// `/skills` left the skill creator in the composer for a new skill.
+    pub const SKILL_CREATION_STARTED: &str = "vibe.skill.creation.started";
+    /// The Shared tab of `/skills` shown with its catalog answered, once per opening.
+    pub const SKILL_CATALOG_VIEWED: &str = "vibe.skill_catalog.viewed";
+    /// A session start announced newer versions of pinned shared skills.
+    pub const SKILL_UPDATE_NOTICE_RENDERED: &str = "vibe.skill_update_notice.rendered";
 }

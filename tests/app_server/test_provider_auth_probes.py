@@ -102,7 +102,6 @@ class TestProbeDeadline:
     ) -> None:
         monkeypatch.delenv(_API_KEY_ENV_VAR, raising=False)
         monkeypatch.setattr(provider_auth_module, "_SOURCE_DEADLINE_SECONDS", 0.1)
-        monkeypatch.setattr(provider_auth_module, "env_value_origin", lambda _key: None)
 
         def _hang(var: str) -> SourceProbe:
             release_hanging_probe.wait()
@@ -125,6 +124,39 @@ class TestProbeDeadline:
         ]
 
     @pytest.mark.asyncio
+    async def test_an_env_file_past_its_deadline_serves_its_start_value(
+        self, monkeypatch: pytest.MonkeyPatch, release_hanging_probe: threading.Event
+    ) -> None:
+        """A ``.env`` read that hangs is unavailable, but resolution still
+        serves the value loaded from it at start: the view marks it in use.
+        """
+        from tests.conftest import forget_env_value_origin
+        from vibe.core.config import EnvValueOrigin, record_env_value_origin
+
+        monkeypatch.setenv(_API_KEY_ENV_VAR, "start-key")
+        record_env_value_origin(
+            _API_KEY_ENV_VAR, "start-key", EnvValueOrigin.VIBE_HOME_ENV_FILE
+        )
+        monkeypatch.setattr(provider_auth_module, "_SOURCE_DEADLINE_SECONDS", 0.1)
+
+        def _hang(_path: Path, _var: str) -> SourceProbe:
+            release_hanging_probe.wait()
+            return SourceProbe(value="late")
+
+        monkeypatch.setattr(provider_auth_module, "probe_env_file", _hang)
+        monkeypatch.setattr(
+            provider_auth_module, "probe_keyring", lambda _var: SourceProbe()
+        )
+        try:
+            view = await read_provider_auth(_api_key_config())
+        finally:
+            forget_env_value_origin(_API_KEY_ENV_VAR)
+
+        assert _kinds(view) == [
+            (ProviderCredentialSourceKind.VIBE_HOME_ENV_FILE, "in_use")
+        ]
+
+    @pytest.mark.asyncio
     async def test_real_deadline_keeps_the_read_under_two_seconds(
         self, monkeypatch: pytest.MonkeyPatch, release_hanging_probe: threading.Event
     ) -> None:
@@ -132,7 +164,6 @@ class TestProbeDeadline:
         still leaves the read inside the contract's two-second bound.
         """
         monkeypatch.delenv(_API_KEY_ENV_VAR, raising=False)
-        monkeypatch.setattr(provider_auth_module, "env_value_origin", lambda _key: None)
 
         def _hang(var: str) -> SourceProbe:
             release_hanging_probe.wait()
@@ -163,7 +194,6 @@ class TestProbeDeadline:
         """
         monkeypatch.delenv(_API_KEY_ENV_VAR, raising=False)
         monkeypatch.setattr(provider_auth_module, "_SOURCE_DEADLINE_SECONDS", 0.1)
-        monkeypatch.setattr(provider_auth_module, "env_value_origin", lambda _key: None)
 
         def _hang(*args: object) -> SourceProbe:
             release_hanging_probe.wait()
@@ -277,26 +307,17 @@ class TestProbeEnvFile:
 
         assert probe_env_file(env_file, _API_KEY_ENV_VAR).unavailable
 
-    def test_fifo_path_is_inspected(self, tmp_path: Path) -> None:
-        """A FIFO is a supported ``.env`` shape (1Password-style environment
-        managers): the probe reads it rather than reporting the file absent.
-        A writer thread keeps the read from blocking on the pipe.
+    def test_a_fifo_is_unavailable_and_never_read(self, tmp_path: Path) -> None:
+        """A FIFO (1Password-style environment managers) is never read again
+        after start, by resolution or by this probe: a read would block on it
+        or drain it. The probe reports it unavailable, and resolution serves
+        the value loaded from it at start. With no writer on the pipe, a read
+        would hang this test.
         """
         fifo_path = tmp_path / ".env"
         os.mkfifo(fifo_path)
 
-        def _write() -> None:
-            with open(fifo_path, "w") as fifo:
-                fifo.write(f"{_API_KEY_ENV_VAR}=fifo-key\n")
-
-        writer = threading.Thread(target=_write)
-        writer.start()
-        try:
-            probe = probe_env_file(fifo_path, _API_KEY_ENV_VAR)
-        finally:
-            writer.join()
-
-        assert probe == SourceProbe(value="fifo-key")
+        assert probe_env_file(fifo_path, _API_KEY_ENV_VAR).unavailable
 
     def test_empty_value_entry_is_checked_and_empty(self, tmp_path: Path) -> None:
         # `KEY=` holds no credential, same as a missing entry.

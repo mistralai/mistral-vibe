@@ -65,6 +65,7 @@ pub(super) fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     // row under it, only when enough of it shows.
     app.sessions_page.preview.view.area = Rect::default();
     app.sessions_page.preview.view.entries.clear();
+    app.sessions_page.preview.view.outlines.clear();
     if area.bottom() < y + 3 + MIN_CONVERSATION {
         return;
     }
@@ -138,6 +139,7 @@ pub(super) fn draw(app: &mut App, f: &mut Frame, area: Rect) {
 /// Keep what the painted conversation's clicks, scroll and selection need, until the next frame.
 fn publish(view: &mut View, body: Rect, tail: Tail) {
     view.entries = tail.entries;
+    view.outlines = tail.outlines;
     view.total = tail.total;
     view.selection = crate::ui::selection::frame_region(body);
     view.row_chrome = tail.row_chrome;

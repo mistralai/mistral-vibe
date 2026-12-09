@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import AsyncExitStack
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -16,10 +18,13 @@ from mistralai_vibe_local_harness.protocol import (
     RustTokenUsage,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+    CheckpointHistoryEntry,
     CompletedTermination,
+    HistoryEntryAddedEvent,
     PageRequest as ApiPageRequest,
     RetryState,
     SessionRetryUpdatedEvent,
+    SessionUpdatedEvent,
     ToolResultHistoryEntry,
     TurnStartedEvent,
     TurnState,
@@ -34,6 +39,9 @@ from mistralai_vibe_local_harness.vibe._session_api_events import SessionApiEven
 from mistralai_vibe_local_harness.vibe._session_api_extensions import (
     NOTICE,
     TURN_QUEUE_UPDATED,
+    StreamEvent,
+    StreamItem,
+    VibeExtension,
     VibeExtensionEvent,
 )
 from tests.app_server._session_api_harness import (
@@ -51,6 +59,8 @@ from vibe.app_server._unified_harness_backend_adapter import (
     UnifiedHarnessBackendAdapter,
 )
 from vibe.app_server.events import (
+    HistoryEntryAdded,
+    HistoryEntryUpdated,
     ServerWarning,
     SessionUpdated,
     TurnCompleted,
@@ -69,6 +79,7 @@ from vibe.app_server.protocol import (
     ApprovalPolicySwitchParams,
     PageRequest,
     SessionCompactParams,
+    SessionHistoryListParams,
     SessionReadParams,
     SessionTitleUpdateParams,
     TurnEnqueueParams,
@@ -161,24 +172,26 @@ async def _batches_until(
 
 @pytest.mark.asyncio
 async def test_a_read_replies_with_the_cursor_of_the_batch_holding_its_bookmark(
-    tmp_path: Path, model_gate: asyncio.Event, process_services: ProcessServices
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model_gate: asyncio.Event,
+    process_services: ProcessServices,
 ) -> None:
-    """*Prepare*: A subscribed adapter whose stream is paused right after it
-        yielded the client event of a first rename's batch, before marking
-        that batch published.
-    *Do*: Read, rename again, then let the stream publish the second batch
-        before the read resumes.
+    """*Prepare*: A subscribed adapter whose stream pump is held before
+        publishing a first rename's batch.
+    *Do*: Rename once, read, rename again, then release the pump so both
+        batches publish.
     *Assert*: The read waited for its own batch and replies with the cursor
         that batch ended on and the state of that moment, not the later
         cursor of the second rename.
     """
     # Prepare
+    pump_released = _hold_stream_pump(monkeypatch)
     async with api_adapter(tmp_path, process_services=process_services) as harness:
         adapter = harness.adapter
         first_pending = asyncio.ensure_future(anext(harness.events))
         await until(lambda: adapter._events_subscribed)
         await _rename(harness, "first")
-        first = await asyncio.wait_for(first_pending, timeout=5)
 
         # Do
         reading = asyncio.create_task(
@@ -190,6 +203,8 @@ async def test_a_read_replies_with_the_cursor_of_the_batch_holding_its_bookmark(
         waited = not reading.done()
         await _rename(harness, "second")
         await _last_api_event_id(adapter)
+        pump_released.set()
+        first = await asyncio.wait_for(first_pending, timeout=5)
         second = await asyncio.wait_for(anext(harness.events), timeout=5)
         response = await asyncio.wait_for(reading, timeout=5)
 
@@ -407,11 +422,224 @@ async def test_a_stale_compaction_callback_cannot_release_a_newer_compaction(
 
             # Assert
             assert adapter._api_path is not None
-            assert not adapter._api_path._events_released.is_set()
+            assert adapter._api_path._hold is not None
             assert len(forwarded) == delivered_before_release
             second.after_response()
             await asyncio.wait_for(adapter.flush_events(), timeout=2)
             assert len(forwarded) > delivered_before_release
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reattach", [False, True], ids=["attached", "reattached"])
+async def test_only_the_running_checkpoint_escapes_a_mixed_compaction_batch(
+    tmp_path: Path,
+    model_gate: asyncio.Event,
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+    reattach: bool,
+) -> None:
+    async with api_adapter(tmp_path, process_services=process_services) as harness:
+        adapter = harness.adapter
+        async with AsyncExitStack() as stack:
+            forwarded = await stack.enter_async_context(forwarding(harness))
+            await _answer_one_turn(adapter, forwarded)
+            params = SessionReadParams(session_id=adapter.session_id)
+            before_history = (await adapter.read(params)).state.history or []
+            narrow = params.model_copy(update={"history": PageRequest(limit=1)})
+            await stack.aclose()
+            sub = await adapter.subscribe(narrow)
+            assert sub.snapshot.state.history == before_history[-1:]
+            # An ordinary attach still projects only the requested page.
+            assert adapter._translated_state == sub.snapshot.state
+            forwarded = await stack.enter_async_context(
+                forwarding(replace(harness, events=sub.events))
+            )
+            transport = api_transport(adapter)
+            log = transport._log
+            append = log.append
+            before, _ = await transport.read_with_extensions(
+                ApiSessionReadParams(session_id=adapter.session_id)
+            )
+            renamed = before.state.session.model_copy(update={"title": "held title"})
+
+            async def with_notice(items: Sequence[StreamItem]) -> list[StreamEvent]:
+                if not any(
+                    isinstance(item, HistoryEntryAddedEvent)
+                    and isinstance(item.entry, CheckpointHistoryEntry)
+                    and item.entry.generation_status == "generating"
+                    for item in items
+                ):
+                    return await append(items)
+                # The compaction's own updates follow its start, in its batch and
+                # in a separate one, which must also replay against the running
+                # checkpoint.
+                appended = await append([
+                    *items,
+                    VibeExtension(NOTICE, {"message": "held notice"}),
+                ])
+                await append([SessionUpdatedEvent(session=renamed)])
+                return appended
+
+            monkeypatch.setattr(log, "append", with_notice)
+            model_gate.clear()
+            compact = asyncio.create_task(
+                adapter.compact(SessionCompactParams(session_id=adapter.session_id))
+            )
+            try:
+                await until(lambda: bool(_of_type(forwarded, HistoryEntryAdded)))
+                # What preceded the start went out before it, none of what is held.
+                *earlier, start = forwarded
+                assert isinstance(start.event, HistoryEntryAdded)
+                assert not _of_type(earlier, HistoryEntryAdded)
+                assert not _of_type(earlier, ServerWarning)
+                assert all(
+                    update.session.title != "held title"
+                    for update in _of_type(earlier, SessionUpdated)
+                )
+                running = start.event.entry
+                assert isinstance(running, PublicCheckpointEntry)
+                # Make the reads reflect the rename already appended above.
+                raw_read = transport.read_with_extensions
+
+                async def read_with_rename(params: ApiSessionReadParams) -> Any:
+                    result, extensions = await raw_read(params)
+                    state = result.state.model_copy(update={"session": renamed})
+                    return result.model_copy(update={"state": state}), extensions
+
+                monkeypatch.setattr(transport, "read_with_extensions", read_with_rename)
+                read = await adapter.read(params)
+                assert read.state.history == [*before_history, running]
+                assert read.state.session.title != "held title"
+                assert read.last_event_id == start.event_id
+                if reattach:
+                    await stack.aclose()
+                    subscription = await adapter.subscribe(narrow)
+                    assert subscription.snapshot.state.history == [running]
+                    assert subscription.snapshot.last_event_id == adapter._event_id
+                    reread = await adapter.read(params)
+                    assert reread.state.history == read.state.history
+                    assert reread.last_event_id == subscription.snapshot.last_event_id
+                    read = reread
+                    forwarded = await stack.enter_async_context(
+                        forwarding(replace(harness, events=subscription.events))
+                    )
+                before_release = list(forwarded)
+                without_history = await adapter.read(
+                    params.model_copy(update={"history": None})
+                )
+                assert without_history.state.history is None
+                assert without_history.state.session == read.state.session
+                assert without_history.last_event_id == read.last_event_id
+            finally:
+                model_gate.set()
+                result = await compact
+            try:
+                # Even after terminal events have been numbered, no read
+                # claims them until the reply is delivered.
+                assert await adapter.read(params) == read
+                assert forwarded == before_release
+            finally:
+                assert result.after_response is not None
+                result.after_response()
+            await adapter.flush_events()
+            # Later runtime updates can supersede the rename; its notification
+            # still goes out in order, but never before the reply.
+            assert any(
+                update.session.title == "held title"
+                for update in _of_type(forwarded, SessionUpdated)
+            )
+            assert len(_of_type(forwarded, ServerWarning)) == 1
+            assert _of_type(forwarded, HistoryEntryAdded) == (
+                [] if reattach else [start.event]
+            )
+            (update,) = _of_type(forwarded, HistoryEntryUpdated)
+            assert update.previous == running
+            assert update.entry.id == running.id
+            assert result.response.state.history == [*before_history, update.entry]
+
+
+@pytest.mark.asyncio
+async def test_compact_does_not_require_delivery_of_a_read_bookmark(
+    tmp_path: Path,
+    model_gate: asyncio.Event,
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A target reader can replay past a dropped delta without ever seeing its ID."""
+    async with (
+        api_adapter(tmp_path, process_services=process_services) as harness,
+        forwarding(harness) as forwarded,
+    ):
+        adapter = harness.adapter
+        await _answer_one_turn(adapter, forwarded)
+        transport = api_transport(adapter)
+        read = transport.read_with_extensions
+
+        async def with_dropped_cursor(params: ApiSessionReadParams) -> Any:
+            state, ext = await read(params)
+            # Neither the pre-dispatch nor the post-command tail is durable.
+            bookmark = {"last_event_id": "dropped-delta"}
+            return state.model_copy(update=bookmark), ext.model_copy(update=bookmark)
+
+        monkeypatch.setattr(transport, "read_with_extensions", with_dropped_cursor)
+        async with asyncio.timeout(2):
+            result = await adapter.compact(
+                SessionCompactParams(session_id=adapter.session_id)
+            )
+        assert result.after_response is not None
+        result.after_response()
+        assert isinstance(
+            (result.response.state.history or [])[-1], PublicCheckpointEntry
+        )
+
+
+@pytest.mark.asyncio
+async def test_compact_starts_after_a_buffered_old_checkpoint_and_answers_a_pending_read(
+    tmp_path: Path,
+    model_gate: asyncio.Event,
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pump = _hold_stream_pump(monkeypatch)
+    pump.set()
+    async with (
+        api_adapter(tmp_path, process_services=process_services) as harness,
+        forwarding(harness) as forwarded,
+    ):
+        adapter = harness.adapter
+        await _answer_one_turn(adapter, forwarded)
+        path = adapter._api_path
+        assert path is not None
+        pump.clear()
+        await path.commands.compact(None)
+        old = (await _api_history(adapter))[-1]
+        assert isinstance(old, CheckpointHistoryEntry)
+        params = SessionReadParams(session_id=adapter.session_id)
+        reading = asyncio.create_task(adapter.read(params))
+        await until(lambda: bool(path._pending_reads))
+        model_gate.clear()
+        forwarded.clear()
+        compact = asyncio.create_task(
+            adapter.compact(SessionCompactParams(session_id=adapter.session_id))
+        )
+        try:
+            await until(lambda: path._hold is not None)
+            pump.set()
+            await until(lambda: len(_of_type(forwarded, HistoryEntryAdded)) >= 2)
+            # The old checkpoint precedes the start, so clients get it first.
+            earlier, start = _of_type(forwarded, HistoryEntryAdded)
+            assert earlier.entry.id == old.id
+            assert start.entry.id != old.id
+            # The read cannot wait for an old checkpoint behind the fence.
+            read = await asyncio.wait_for(reading, timeout=2)
+            assert old.id not in {entry.id for entry in read.state.history or []}
+        finally:
+            model_gate.set()
+            pump.set()
+            result = await compact
+            assert result.after_response is not None
+            result.after_response()
+            await asyncio.gather(reading, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -661,6 +889,8 @@ def _hold_stream_pump(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
                     batch = await anext(stream)
                 except StopAsyncIteration:
                     return
+                # The gate can also close while an open read awaits its next append.
+                await pump_released.wait()
                 yield batch
         finally:
             await stream.aclose()
@@ -697,3 +927,114 @@ def _turn_end(running: TurnState) -> TurnTerminatedEvent:
             }
         )
     )
+
+
+@pytest.mark.asyncio
+async def test_compaction_keeps_older_pages_of_tool_history_readable(
+    tmp_path: Path, model_gate: asyncio.Event, process_services: ProcessServices
+) -> None:
+    """A held page of 500 public tools spans 1,000 call and result entries."""
+    async with api_adapter(tmp_path, process_services=process_services) as harness:
+        adapter = harness.adapter
+        async with forwarding(harness) as events:
+            await _answer_one_turn(adapter, events)
+        before = await adapter.read(SessionReadParams(session_id=adapter.session_id))
+        runtime = harness.runtime_session._runtime
+        assert runtime is not None
+        tool_ids = [f"effect-{i}" for i in range(600)]
+        await runtime.append_public_history_entries([
+            {
+                "type": "effect",
+                "id": tool_id,
+                "generationStatus": "completed",
+                "title": "example_tool",
+                "state": {
+                    "status": "completed",
+                    "display": {"success": True, "message": "done"},
+                },
+            }
+            for tool_id in tool_ids
+        ])
+
+        compact = await adapter.compact(
+            SessionCompactParams(session_id=adapter.session_id)
+        )
+        try:
+            latest = await adapter._history_list(
+                SessionHistoryListParams(
+                    session_id=adapter.session_id, page=PageRequest(limit=500)
+                )
+            )
+            assert [entry.id for entry in latest.items] == tool_ids[100:]
+            assert latest.next_cursor == tool_ids[100]
+            older = await adapter._history_list(
+                SessionHistoryListParams(
+                    session_id=adapter.session_id,
+                    page=PageRequest(limit=500, cursor=latest.next_cursor),
+                )
+            )
+            assert [entry.id for entry in older.items] == [
+                *(entry.id for entry in before.state.history or []),
+                *tool_ids[:100],
+            ]
+            assert older.next_cursor is None
+        finally:
+            assert compact.after_response is not None
+            compact.after_response()
+
+
+@pytest.mark.asyncio
+async def test_compaction_read_discovers_the_running_checkpoint_without_a_follower(
+    tmp_path: Path, model_gate: asyncio.Event, process_services: ProcessServices
+) -> None:
+    """With no stream to publish the start, a read and page still see it exactly once."""
+    async with api_adapter(tmp_path, process_services=process_services) as harness:
+        adapter = harness.adapter
+        async with forwarding(harness) as events:
+            await _answer_one_turn(adapter, events)
+        assert not adapter._events_subscribed
+        params = SessionReadParams(session_id=adapter.session_id)
+        before = await adapter.read(params)
+        model_gate.clear()
+        compact = asyncio.create_task(
+            adapter.compact(SessionCompactParams(session_id=adapter.session_id))
+        )
+        try:
+            async with asyncio.timeout(3):
+                while True:
+                    read = await adapter.read(params)
+                    checkpoints = [
+                        entry
+                        for entry in read.state.history or []
+                        if isinstance(entry, PublicCheckpointEntry)
+                        and entry.kind == "compaction"
+                    ]
+                    if checkpoints:
+                        break
+                    await asyncio.sleep(0.01)
+            (running,) = checkpoints
+            assert running.generation_status == "in_progress"
+            assert read.last_event_id == read.state.event_id == before.last_event_id
+            listed = await adapter._history_list(
+                SessionHistoryListParams(session_id=adapter.session_id)
+            )
+            assert listed.items == [*(before.state.history or []), running]
+            narrow = await adapter.read(
+                params.model_copy(update={"history": PageRequest(limit=1)})
+            )
+            assert narrow.state.history == [running]
+            assert narrow.state.history_before_cursor == running.id
+            omitted = await adapter.read(params.model_copy(update={"history": None}))
+            assert (
+                omitted.state.history is None
+                and omitted.state.history_before_cursor is None
+            )
+            assert omitted.state.session == narrow.state.session
+        finally:
+            model_gate.set()
+            result = await compact
+            assert result.after_response is not None
+            result.after_response()
+        assert result.response.state.history
+        terminal = result.response.state.history[-1]
+        assert terminal.id == running.id and terminal.generation_status == "completed"

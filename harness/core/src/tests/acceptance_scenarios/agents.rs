@@ -403,7 +403,7 @@ fn forked_child_sees_the_running_spawn_call_closed_before_its_task() {
             spawn_result.clone(),
             running("parent")
                 .dispatch(llm_call(1))
-                .observe_tool_result(&spawn, &spawn_result)
+                .observe_tool_result(&spawn, &spawn_result, 1)
                 .observe_tool_execution_finished(
                     "spawn-helper",
                     run_typescript_success(json!({"type": "success"})),
@@ -823,7 +823,7 @@ fn agent_result_notification_preserves_wait_and_reaches_its_next_model_request()
     let response = structured_tool_success(&wait, json!({"reason":"input_available"}));
     let next = runtime.apply(response.clone(),
         running("parent-turn").dispatch(llm_call(1))
-            .observe_tool_result(&wait, &response)
+            .observe_tool_result(&wait, &response, 1)
             .observe_tool_execution_finished("wait-1", json!({"type":"success", "content":[], "structured_content":{"reason":"input_available"}}))
             .observe(notification_delivered("parent-turn", notification.clone())),
     ).only_action();
@@ -934,7 +934,7 @@ fn frozen_retired_agent_spawn_keeps_action_identity_then_program_fails() {
             response.clone(),
             running("old-agent")
                 .dispatch(llm_call(1))
-                .observe_tool_result(&spawn, &response)
+                .observe_untimed_tool_result(&spawn, &response)
                 .observe_tool_execution_finished(
                     "program",
                     run_typescript_uncaught_error(
@@ -967,7 +967,7 @@ fn frozen_completed_retired_agent_spawn_fails_without_new_effects() {
             response.clone(),
             running("old-agent")
                 .dispatch(llm_call(1))
-                .observe_tool_result(&timer, &response)
+                .observe_untimed_tool_result(&timer, &response)
                 .observe_tool_execution_finished(
                     "program",
                     run_typescript_uncaught_error(
@@ -1036,7 +1036,7 @@ fn canonical_agent_operations_survive_restore() {
                 response.clone(),
                 running(turn_id)
                     .dispatch(llm_call(1))
-                    .observe_tool_result(&pending, &response)
+                    .observe_tool_result(&pending, &response, 0)
                     .observe_tool_execution_finished("program", run_typescript_success(result)),
             )
             .only_action();
@@ -1086,7 +1086,7 @@ fn retired_agent_names_are_unknown_and_the_next_call_runs_once() {
                 response.clone(),
                 running(turn_id)
                     .dispatch(llm_call(1))
-                    .observe_tool_result(&list, &response)
+                    .observe_tool_result(&list, &response, 1)
                     .observe_tool_execution_finished(
                         "program",
                         run_typescript_success(json!({
@@ -1181,7 +1181,7 @@ fn agent_hooks_select_the_canonical_runtime_identity() {
             response.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(&spawn, &response)
+                .observe_tool_result(&spawn, &response, 1)
                 .observe_tool_execution_finished("program", run_typescript_success(result)),
         )
         .only_action();

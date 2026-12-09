@@ -70,3 +70,21 @@ async function main() {{
   return "spawned";
 }}
 """
+
+
+def spawn_many(names: list[str], message: str) -> str:
+    """A program that spawns one subagent per name, each with ``message``, and
+    returns at once, leaving them running.
+    """
+    spawns = ", ".join(
+        f"{SUBAGENT_TOOLS}.spawn({{{SUBAGENT_NAME}: {json.dumps(name)},"
+        ' instructions: "Follow the message.",'
+        f" message: {json.dumps(message)}}})"
+        for name in names
+    )
+    return f"""
+async function main() {{
+  await Promise.all([{spawns}]);
+  return "spawned";
+}}
+"""

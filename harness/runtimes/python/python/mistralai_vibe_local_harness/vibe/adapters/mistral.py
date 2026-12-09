@@ -203,8 +203,11 @@ async def execute_mistral_completion(
             kwargs["reasoning_effort"] = reasoning_wire_value(
                 WireFormat.MISTRAL, thinking
             )
-        if route.top_p is not None:
-            kwargs["top_p"] = route.top_p
+        # Mistral rejects any top_p but 1 alongside greedy sampling, and some models
+        # default below 1 when it is omitted (mistral-large-4 with reasoning), so a
+        # greedy request always sends 1.
+        if (top_p := 1.0 if route.temperature == 0 else route.top_p) is not None:
+            kwargs["top_p"] = top_p
         if (max_tokens := config.output_token_cap(route)) is not None:
             kwargs["max_tokens"] = max_tokens
         if metadata:

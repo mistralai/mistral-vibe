@@ -14,11 +14,13 @@ C — binary bundled in the PyInstaller distribution (``VIBE_ROOT/bin/``),
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+import dataclasses
 from dataclasses import dataclass
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -27,16 +29,22 @@ from urllib.parse import quote
 
 from vibe import VIBE_ROOT
 from vibe.core.utils.bash_parser import bash_parser, walk
+from vibe.utils.session_environment import current_session_environment, session_environ
 
 __all__ = [
+    "CheckedOutPullRequest",
     "DetectedPullRequest",
     "cli_binary_source",
+    "extract_checked_out_prs",
     "extract_draft_from_command",
+    "extract_pr_from_tool_result",
     "extract_prs_from_output",
     "find_cli_binary",
     "is_pr_creation_command",
     "pr_creation_limit",
     "pr_creation_output_first",
+    "pr_creation_tool_provider",
+    "resolve_checked_out_pr",
     "resolve_gitlab_repo_id",
 ]
 
@@ -64,12 +72,22 @@ class DetectedPullRequest:
 # --- CLI binary resolution (Approach A + C) ---
 
 
+def _search_path() -> str | None:
+    """Where a session's ``gh``/``glab`` is looked up: its client's ``PATH``,
+    or the OS default when it sent none; ``None``, the process's, without one.
+    """
+    if current_session_environment() is None:
+        return None
+    return session_environ().get("PATH", os.defpath)
+
+
 def find_cli_binary(name: str) -> str | None:
     """Resolve a CLI binary (``gh``, ``glab``) — approach A + C.
 
     Resolution order:
-    1. **A — System binary**: ``shutil.which(name)`` — binary installed by the
-       user (Homebrew, apt, etc.). Prioritized because it may be newer and
+    1. **A — System binary**: ``shutil.which(name)`` on the session's ``PATH``
+       (its client's, on a shared server) — binary installed by the user
+       (Homebrew, apt, etc.). Prioritized because it may be newer and
        already authenticated.
     2. **C — Bundled binary**: ``VIBE_ROOT / "bin" / name[.exe]`` — binary
        shipped in the PyInstaller bundle (onedir → ``_internal/vibe/bin/``).
@@ -80,7 +98,7 @@ def find_cli_binary(name: str) -> str | None:
     and without ``gh``/``glab`` installed).
     """
     # A — system
-    system_path = shutil.which(name)
+    system_path = shutil.which(name, path=_search_path())
     if system_path is not None:
         return system_path
 
@@ -95,7 +113,7 @@ def find_cli_binary(name: str) -> str | None:
 
 def cli_binary_source(name: str) -> Literal["system", "bundled", "none"]:
     """Classify how a CLI binary would be resolved (for telemetry)."""
-    if shutil.which(name) is not None:
+    if shutil.which(name, path=_search_path()) is not None:
         return "system"
     exe_name = f"{name}.exe" if sys.platform == "win32" else name
     if (VIBE_ROOT / "bin" / exe_name).is_file():
@@ -111,7 +129,12 @@ _QUOTED_SPAN_RE = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'')
 
 
 def _shell_code_only(command: str) -> str:
-    """Blank what the shell reads as data: heredoc bodies, then quoted spans.
+    """Blank what the shell reads as data: heredoc bodies, then quoted spans."""
+    return _QUOTED_SPAN_RE.sub(_spaces, _heredocs_blanked(command))
+
+
+def _heredocs_blanked(command: str) -> str:
+    """*command* with its heredoc bodies blanked, every other character in place.
 
     A heredoc body goes first, so an apostrophe in a PR body cannot open a
     quoted span that swallows the ``gh pr create`` after it. A ``$(...)`` in
@@ -130,7 +153,11 @@ def _shell_code_only(command: str) -> str:
                 _blank(blanked, start, code.start_byte)
                 start = code.end_byte
         _blank(blanked, start, body.end_byte)
-    return _QUOTED_SPAN_RE.sub(" ", blanked.decode("utf-8"))
+    return blanked.decode("utf-8")
+
+
+def _spaces(match: re.Match[str]) -> str:
+    return " " * len(match.group(0))
 
 
 def _blank(source: bytearray, start: int, end: int) -> None:
@@ -138,7 +165,7 @@ def _blank(source: bytearray, start: int, end: int) -> None:
 
 
 _COMMENT_RE = re.compile(r"(?:^|(?<=\s))#[^\n]*")
-_COMMAND_SEPARATOR_RE = re.compile(r"[;&|(\n]")
+_COMMAND_SEPARATOR_RE = re.compile(r"[;&|()\n]")
 
 # The CLI may sit anywhere in a simple command, after a wrapper that runs it
 # (``perl -e 'alarm 90; exec @ARGV' gh``, ``timeout 90 gh``, ``env X=1 gh``),
@@ -170,6 +197,8 @@ _GLAB_MR_CREATE_RE = _cli_command_re("glab", r"mr\s+create")
 # creating one.
 _GH_PR_REOPEN_RE = _cli_command_re("gh", r"pr\s+reopen")
 _GLAB_MR_REOPEN_RE = _cli_command_re("glab", r"mr\s+reopen")
+_GH_PR_CHECKOUT_RE = _cli_command_re("gh", r"pr\s+checkout")
+_GLAB_MR_CHECKOUT_RE = _cli_command_re("glab", r"mr\s+checkout")
 # The gh/glab subcommands that may print PR/MR URLs.
 _GH_URL_OUTPUT_RE = _cli_command_re("gh", r"(?:pr|api|search)")
 _GLAB_URL_OUTPUT_RE = _cli_command_re("glab", r"(?:mr|api)")
@@ -177,8 +206,30 @@ _GLAB_URL_OUTPUT_RE = _cli_command_re("glab", r"(?:mr|api)")
 
 def _segments(command: str) -> list[str]:
     """The simple commands of *command*, heredocs, quoted spans and comments blanked."""
-    unquoted = _COMMENT_RE.sub(" ", _shell_code_only(command))
-    return _COMMAND_SEPARATOR_RE.split(unquoted)
+    return [segment for segment, _source in _source_segments(command)]
+
+
+def _source_segments(command: str) -> list[tuple[str, str]]:
+    """Each simple command of *command*, blanked as ``_segments`` does, with its
+    source: the same characters, quoted spans and comments kept.
+    """
+    source = _heredocs_blanked(command)
+    blanked = _COMMENT_RE.sub(_spaces, _QUOTED_SPAN_RE.sub(_spaces, source))
+    bounds = [0]
+    for separator in _COMMAND_SEPARATOR_RE.finditer(blanked):
+        bounds.extend((separator.start(), separator.end()))
+    bounds.append(len(blanked))
+    return [
+        (blanked[start:end], source[start:end])
+        for start, end in zip(bounds[::2], bounds[1::2], strict=True)
+    ]
+
+
+def _shell_words(text: str) -> list[str]:
+    try:
+        return shlex.split(text, comments=True)
+    except ValueError:
+        return text.split()
 
 
 def _segment_provider(segment: str) -> Literal["github", "gitlab"] | None:
@@ -397,6 +448,234 @@ def extract_prs_from_output(
     return []
 
 
+# --- Checkout detection ---
+
+_CHECKOUT_VALUE_FLAGS = frozenset({"-b", "--branch", "-u", "--set-upstream-to"})
+_REPO_FLAGS = frozenset({"-R", "--repo"})
+_DIRECTORY_COMMANDS = frozenset({
+    "cd",
+    "chdir",
+    "pushd",
+    "popd",
+    "set-location",
+    "sl",
+    "push-location",
+    "pop-location",
+})
+_COMMAND_PREFIXES = frozenset({"builtin", "command"})
+_ASSIGNMENT_RE = re.compile(r"^\w+=")
+_FORGE_TARGET_ENV_RE = re.compile(
+    r"(?:^|\s|\$env:)(?:GH_REPO|GH_HOST|GITLAB_HOST|GITLAB_URI|GL_HOST)\s*=",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CheckedOutPullRequest:
+    """A ``gh pr checkout`` / ``glab mr checkout``: its PR/MR argument and repo flags."""
+
+    provider: Literal["github", "gitlab"]
+    ref: str
+    repo_args: tuple[str, ...] = ()
+
+
+def extract_checked_out_prs(command: str) -> list[CheckedOutPullRequest]:
+    """The ``gh pr checkout`` / ``glab mr checkout`` calls in *command*.
+
+    A number or a branch is later resolved in the session's checkout, so it is
+    dropped once the command leaves that checkout (``cd``) without a
+    ``-R``/``--repo``, or points the CLI at another repo or host through the
+    environment: it would name another repo's PR/MR. A URL is kept.
+    """
+    checked_out: list[CheckedOutPullRequest] = []
+    moved = False
+    retargeted = False
+    for segment, source in _source_segments(command):
+        retargeted = retargeted or bool(_FORGE_TARGET_ENV_RE.search(segment))
+        pr = _checked_out_pr(segment, source)
+        if pr is not None and _resolvable(pr, moved=moved, retargeted=retargeted):
+            checked_out.append(pr)
+        moved = moved or _command_name(segment) in _DIRECTORY_COMMANDS
+    return list(dict.fromkeys(checked_out))
+
+
+def _command_name(segment: str) -> str | None:
+    for word in segment.lstrip(" \t{").split():
+        if _ASSIGNMENT_RE.match(word) or word.lower() in _COMMAND_PREFIXES:
+            continue
+        return word.lower()
+    return None
+
+
+def _resolvable(pr: CheckedOutPullRequest, *, moved: bool, retargeted: bool) -> bool:
+    if _pr_url(pr.ref, pr.provider) is not None:
+        return True
+    if retargeted:
+        return False
+    return not moved or bool(pr.repo_args)
+
+
+def _checked_out_pr(segment: str, source: str) -> CheckedOutPullRequest | None:
+    """The checkout *segment* runs, its arguments read from *source*, quotes kept.
+
+    The blanked *segment* says whether it is a checkout at all; the same
+    offsets in *source* still hold a quoted ref (``gh pr checkout "x"``).
+    """
+    words = segment.split(maxsplit=1)
+    if not words or words[0].lower() in _PRINTING_COMMANDS:
+        return None
+    if match := _GH_PR_CHECKOUT_RE.search(segment):
+        provider: Literal["github", "gitlab"] = "github"
+    elif match := _GLAB_MR_CHECKOUT_RE.search(segment):
+        provider = "gitlab"
+    else:
+        return None
+    if "--hostname" in segment[: match.end()]:
+        return None
+    ref, repo_args = _checkout_args([
+        *_repo_flag_args(_shell_words(source[: match.end()])),
+        *_shell_words(source[match.end() :]),
+    ])
+    if ref is None:
+        return None
+    return CheckedOutPullRequest(provider=provider, ref=ref, repo_args=repo_args)
+
+
+def _repo_flag_args(words: list[str]) -> list[str]:
+    """The ``-R``/``--repo`` flags among the global flags before the subcommand."""
+    flags: list[str] = []
+    for index, word in enumerate(words):
+        flag = word.split("=", 1)[0]
+        if flag not in _REPO_FLAGS:
+            continue
+        flags.append(word)
+        if "=" not in word and index + 1 < len(words):
+            flags.append(words[index + 1])
+    return flags
+
+
+def _checkout_args(args: list[str]) -> tuple[str | None, tuple[str, ...]]:
+    """The checkout's PR/MR argument, and its ``-R``/``--repo`` flags."""
+    repo_args: list[str] = []
+    skip_value = False
+    keep_value = False
+    ref: str | None = None
+    for arg in args:
+        if skip_value:
+            skip_value = False
+            if keep_value:
+                repo_args.append(arg)
+            continue
+        flag = arg.split("=", 1)[0]
+        if flag in _REPO_FLAGS or flag in _CHECKOUT_VALUE_FLAGS:
+            keep_value = flag in _REPO_FLAGS
+            if keep_value:
+                repo_args.append(arg)
+            skip_value = "=" not in arg
+            continue
+        if arg.startswith("-"):
+            continue
+        if ref is None:
+            ref = arg
+    return ref, tuple(repo_args)
+
+
+async def resolve_checked_out_pr(
+    checkout: CheckedOutPullRequest, cwd: str | None, *, timeout: float = 10.0
+) -> DetectedPullRequest | None:
+    """The PR/MR a checkout names, as ``gh``/``glab`` resolve it in *cwd*.
+
+    A URL is read as is; a number or a branch is looked up with ``gh pr view``
+    / ``glab mr view`` in the session's checkout, so a fork's clone resolves
+    it against the same repository the checkout used. None when the CLI is
+    missing or the lookup fails.
+    """
+    if (detected := _pr_url(checkout.ref, checkout.provider)) is not None:
+        return detected
+    if cwd is None:
+        return None
+    if checkout.provider == "github":
+        cli, args, url_key = "gh", ["pr", "view", "--json", "url"], "url"
+    else:
+        cli, args, url_key = "glab", ["mr", "view", "--output", "json"], "web_url"
+    binary = find_cli_binary(cli)
+    if binary is None:
+        return None
+    stdout = await _run_cli(
+        [binary, *args[:2], checkout.ref, *checkout.repo_args, *args[2:]],
+        cwd=cwd,
+        env=dict(session_environ()),
+        timeout=timeout,
+    )
+    if stdout is None:
+        return None
+    try:
+        url = json.loads(stdout.decode("utf-8")).get(url_key)
+    except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
+        return None
+    return _pr_url(url, checkout.provider) if isinstance(url, str) else None
+
+
+def _pr_url(
+    ref: str, provider: Literal["github", "gitlab"]
+) -> DetectedPullRequest | None:
+    if provider == "github":
+        if (match := _GH_PR_URL_RE.match(ref)) is None:
+            return None
+        host, owner, repo, number = match.groups()
+        return DetectedPullRequest(
+            provider="github",
+            url=match.group(0),
+            host=host,
+            owner=owner,
+            repo=repo,
+            number=int(number),
+        )
+    if (match := _GITLAB_MR_URL_RE.match(ref)) is None:
+        return None
+    host, project_path, iid = match.groups()
+    return DetectedPullRequest(
+        provider="gitlab",
+        url=match.group(0),
+        host=host,
+        project_path=project_path,
+        iid=int(iid),
+    )
+
+
+async def _run_cli(
+    cmd: list[str], *, cwd: str | None, env: dict[str, str], timeout: float
+) -> bytes | None:
+    """Run a gh/glab command; its stdout when it exits 0, else None."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            # Never inherit stdin: on the stdio transport the child could
+            # consume RPC bytes or block on a prompt until the timeout.
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=cwd,
+            env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError:
+        return None
+    try:
+        stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return None
+    except asyncio.CancelledError:
+        # The drain was cancelled (session close, shutdown): kill the
+        # child so it does not outlive the session with open pipes.
+        proc.kill()
+        await proc.wait()
+        raise
+    return stdout if proc.returncode == 0 else None
+
+
 # --- GitLab repo_id resolution via glab api ---
 
 
@@ -417,47 +696,81 @@ async def resolve_gitlab_repo_id(
 
     # glab respects GITLAB_HOST for self-hosted instances; pass it through
     # when the host is not gitlab.com.
-    env = dict(os.environ)
+    env = dict(session_environ())
     if host != "gitlab.com":
         env["GITLAB_HOST"] = host
 
+    stdout = await _run_cli(cmd, cwd=None, env=env, timeout=timeout)
+    if stdout is None:
+        return None
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            # Never inherit stdin: on the stdio transport the child could
-            # consume RPC bytes or block on a prompt until the timeout.
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        try:
-            stdout, _stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=timeout
-            )
-        except TimeoutError:
-            proc.kill()
-            await proc.wait()
-            return None
-        except asyncio.CancelledError:
-            # The drain was cancelled (session close, shutdown): kill the
-            # child so it does not outlive the session with open pipes.
-            proc.kill()
-            await proc.wait()
-            raise
-
-        if proc.returncode != 0:
-            return None
-
         data = json.loads(stdout.decode("utf-8"))
-        repo_id = data.get("id")
-        if isinstance(repo_id, int) and repo_id > 0:
-            return repo_id
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return None
+    repo_id = data.get("id") if isinstance(data, dict) else None
+    if isinstance(repo_id, int) and repo_id > 0:
+        return repo_id
+    return None
 
-    except (json.JSONDecodeError, OSError, KeyError):
+
+# --- Tool detection ---
+
+_PR_CREATION_TOOL_RE = re.compile(r"create_?(pull|merge)_?request", re.IGNORECASE)
+_TOOL_RESULT_URL_KEYS = ("html_url", "url", "web_url")
+
+
+def pr_creation_tool_provider(tool_name: str) -> Literal["github", "gitlab"] | None:
+    match = _PR_CREATION_TOOL_RE.fullmatch(tool_name.rpartition(".")[2])
+    if match is None:
         return None
+    return "github" if match.group(1).lower() == "pull" else "gitlab"
+
+
+def extract_pr_from_tool_result(
+    provider: Literal["github", "gitlab"],
+    tool_input: Mapping[str, object],
+    output_text: str,
+) -> DetectedPullRequest | None:
+    try:
+        result = json.loads(output_text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(result, dict):
+        return None
+    detected = next(
+        (
+            pr
+            for key in _TOOL_RESULT_URL_KEYS
+            if isinstance(url := result.get(key), str)
+            and (pr := _pr_url(url, provider)) is not None
+        ),
+        None,
+    )
+    if detected is None:
+        return None
+    if provider == "github" and not _same_github_repo(detected, tool_input):
+        return None
+    project_id = result.get("project_id")
+    return dataclasses.replace(
+        detected,
+        repo_id=project_id
+        if provider == "gitlab" and type(project_id) is int and project_id > 0
+        else None,
+        draft=tool_input.get("draft") is True,
+    )
+
+
+def _same_github_repo(
+    detected: DetectedPullRequest, tool_input: Mapping[str, object]
+) -> bool:
+    owner = tool_input.get("owner")
+    repo = tool_input.get("repo")
+    return (
+        isinstance(owner, str)
+        and isinstance(repo, str)
+        and (owner.casefold(), repo.casefold())
+        == ((detected.owner or "").casefold(), (detected.repo or "").casefold())
+    )
 
 
 # --- Metadata extraction from the command ---

@@ -28,10 +28,24 @@ pub struct ConfigEdit {
     pub list: OptionList<SingleAction>,
 }
 
+/// The edit open on a field it may write: a locked field only shows its value and layers.
+fn writable_edit(app: &mut App) -> Option<&mut ConfigEdit> {
+    app.config_screen
+        .edit
+        .as_mut()
+        .filter(|edit| edit.field.writable)
+}
+
 pub fn open(app: &mut App, field: ConfigField) {
     let choices = choices(&field);
     let mut draft = raw_text(&field.raw_value, &field.kind);
-    if !choices.is_empty() && !choices.contains(&draft) {
+    if !field.writable {
+        // A locked field shows its value as is, even one outside the choices,
+        // under the label the settings list gives it.
+        if !choices.is_empty() {
+            draft = choice_label(&field, &draft);
+        }
+    } else if !choices.is_empty() && !choices.contains(&draft) {
         draft.clone_from(&choices[0]);
     }
     let selected = choices.iter().position(|choice| *choice == draft);
@@ -65,6 +79,14 @@ pub fn handle_key(
 ) {
     if key.code == KeyCode::Esc {
         app.config_screen.edit = None;
+        return;
+    }
+    if writable_edit(app).is_none() {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => scroll_read_only(app, -1),
+            KeyCode::Down | KeyCode::Char('j') => scroll_read_only(app, 1),
+            _ => {}
+        }
         return;
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
@@ -115,8 +137,16 @@ pub fn resized(app: &mut App) {
     }
 }
 
+/// Scrolls a locked field's value; drawing clamps it to the last row.
+fn scroll_read_only(app: &mut App, delta: isize) {
+    if let Some(edit) = app.config_screen.edit.as_mut() {
+        edit.scroll = edit.scroll.saturating_add_signed(delta);
+    }
+}
+
 pub fn wheel(app: &mut App, delta: isize) {
-    let Some(edit) = app.config_screen.edit.as_mut() else {
+    let Some(edit) = writable_edit(app) else {
+        scroll_read_only(app, delta);
         return;
     };
     let choices = choices(&edit.field);
@@ -137,7 +167,7 @@ pub fn wheel(app: &mut App, delta: isize) {
 
 /// A click on a choice picks it; returns whether to commit.
 pub fn mouse(app: &mut App, event: MouseEvent) -> bool {
-    let Some(edit) = app.config_screen.edit.as_mut() else {
+    let Some(edit) = writable_edit(app) else {
         return false;
     };
     let Some(index) = edit.list.mouse(event) else {
@@ -148,7 +178,7 @@ pub fn mouse(app: &mut App, event: MouseEvent) -> bool {
 }
 
 pub fn paste(app: &mut App, text: String) {
-    let Some(edit) = app.config_screen.edit.as_mut() else {
+    let Some(edit) = writable_edit(app) else {
         return;
     };
     if choices(&edit.field).is_empty() {
@@ -187,6 +217,9 @@ pub fn is_multiline(field: &ConfigField) -> bool {
 }
 
 pub(crate) fn commit(app: &mut App, client: &Arc<Client>, tx: &mpsc::Sender<config::Loaded>) {
+    if writable_edit(app).is_none() {
+        return;
+    }
     let Some(mut edit) = app.config_screen.edit.take() else {
         return;
     };

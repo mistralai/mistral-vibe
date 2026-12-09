@@ -132,16 +132,16 @@ _MISTRAL_LARGE_4 = KnownModel(
     image_cost=_MISTRAL_IMAGE_COST,
 )
 
-# The Mistral API lists this window and no image input for GLM 5.3, and takes only
-# the efforts low, high and max.
-_GLM_5_3 = KnownModel(
+# The Mistral API lists this window and no image input for GLM 5.3 and GLM 5.4, and
+# lists only the efforts low, high and max.
+_GLM_5 = KnownModel(
     context_window=1_048_576,
     input_modalities=TEXT_ONLY,
     reasoning=ReasoningSupport(("low", "high", "max"), can_turn_off=False),
 )
 # The Mistral API lists the same window with image input for GLM 5.3 Flash, which
 # takes the same efforts as GLM 5.3. Its -eu id is a separate model with the same facts.
-_GLM_5_3_FLASH = replace(_GLM_5_3, input_modalities=TEXT_AND_IMAGE)
+_GLM_5_3_FLASH = replace(_GLM_5, input_modalities=TEXT_AND_IMAGE)
 # The Mistral API lists this window and image input for DeepSeek V4.1 Flash, and
 # takes the efforts none, low, high, xhigh and max.
 _DEEPSEEK_V4_1_FLASH = KnownModel(
@@ -165,7 +165,17 @@ KNOWN_MODELS: Sequence[KnownModelRow] = (
     ),
     (("mistral-large-4", "mistral-large-4-0"), _MISTRAL_LARGE_4),
     (("mistral-large-2512",), _MISTRAL_LARGE_2512),
-    (("zai-glm-5-3", "zai-glm-5", "zai-glm-latest"), _GLM_5_3),
+    (
+        (
+            "zai-glm-5-3",
+            "zai-glm-5",
+            "zai-glm-latest",
+            "zai-glm-5-4",
+            "zai-glm-5-4-eu",
+            "glm-5-4",
+        ),
+        _GLM_5,
+    ),
     (("zai-glm-5-3-flash", "zai-glm-5-3-flash-eu"), _GLM_5_3_FLASH),
     (("deepseek-v4-1-flash-1017",), _DEEPSEEK_V4_1_FLASH),
     (_claude("claude-haiku-5-5"), _claude_model(can_turn_off=True)),
@@ -184,8 +194,9 @@ KNOWN_MODELS: Sequence[KnownModelRow] = (
         _claude("claude-opus-4-6", "claude-sonnet-4-6"),
         _claude_model(("low", "medium", "high", "max"), can_turn_off=True),
     ),
+    # 200k for claude-sonnet-4-5 is deliberate: its 1M beta is tier-gated/pricier.
     (
-        _claude("claude-haiku-4-5"),
+        _claude("claude-sonnet-4-5", "claude-haiku-4-5"),
         KnownModel(
             context_window=200_000,
             max_output_tokens=64_000,

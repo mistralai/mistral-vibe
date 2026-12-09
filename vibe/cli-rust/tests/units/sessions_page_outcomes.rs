@@ -348,3 +348,39 @@ async fn ctrl_c_and_esc_while_a_session_opens_wait_for_it() {
     opened(&mut app, saved_state());
     assert!(app.is_session(SAVED));
 }
+
+/// The `session/resume` a page open sends, the CLI launched with `--auto-approve`.
+async fn page_resume_with_launch_auto_approve(trigger: Trigger) -> serde_json::Value {
+    let mut wired = crate::support::wired::Wired::ready();
+    wired.app.session.agent_config.auto_approve = true;
+    wired.app.session.cwd = Some("/workspace".into());
+    sessions_page::open(&mut wired.app, &wired.client, trigger);
+    wired.app.sessions_page.sessions = vec![Session {
+        id: SAVED.into(),
+        cwd: Some("/workspace".into()),
+        ..Session::default()
+    }];
+    sessions_page::relayout(&mut wired.app);
+
+    actions::open(&mut wired.app, &wired.client);
+
+    let frames = wired.sent_frames().await;
+    let resume = frames
+        .into_iter()
+        .find(|frame| frame["method"] == "session/resume")
+        .expect("a session/resume");
+    assert_eq!(resume["params"]["sessionId"], SAVED);
+    resume
+}
+
+#[tokio::test]
+async fn a_session_opened_from_the_page_leaves_the_launch_auto_approve_behind() {
+    let resume = page_resume_with_launch_auto_approve(Trigger::SessionsCommand).await;
+    assert!(resume["params"]["agentConfig"].get("autoApprove").is_none());
+}
+
+#[tokio::test]
+async fn the_startup_pickers_pick_takes_the_launch_auto_approve() {
+    let resume = page_resume_with_launch_auto_approve(Trigger::Startup).await;
+    assert_eq!(resume["params"]["agentConfig"]["autoApprove"], true);
+}

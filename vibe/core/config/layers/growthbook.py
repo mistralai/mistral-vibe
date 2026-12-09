@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from vibe.core.config.orchestrator import ConfigOrchestrator
     from vibe.core.config.vibe_schema import VibeConfigSchema
 
-type GrowthbookConfigMapper = Callable[[object], str | bool | None]
+type GrowthbookConfigMapper = Callable[[object], str | bool | dict[str, str] | None]
 
 
 _ON_TOKENS = frozenset({"on", "true"})  # accept boolean and string authoring
@@ -73,12 +73,30 @@ def _as_json_value(value: object) -> object:
     return value
 
 
+def _map_model_system_prompts(value: object) -> dict[str, str] | None:
+    parsed = _as_json_value(value)
+    if not isinstance(parsed, Mapping):
+        return None
+    mapped: dict[str, str] = {}
+    for raw_key, raw_prompt in parsed.items():
+        if not isinstance(raw_key, str) or not isinstance(raw_prompt, str):
+            continue
+        key = raw_key.strip()
+        prompt = raw_prompt.strip()
+        if key and prompt:
+            mapped[key] = prompt
+    return mapped or None
+
+
 GROWTHBOOK_CONFIG_MAPPINGS: Final[
     dict[ExperimentName, tuple[tuple[str, GrowthbookConfigMapper], ...]]
 ] = {
     ExperimentName.SYSTEM_PROMPT: (("system_prompt_id", _map_system_prompt_variant),),
     ExperimentName.SYSTEM_PROMPT_BEHAVIOR: (
         ("system_prompt_behavior", _map_system_prompt_behavior),
+    ),
+    ExperimentName.MODEL_SYSTEM_PROMPTS: (
+        ("model_system_prompts", _map_model_system_prompts),
     ),
     ExperimentName.MANAGED_SHELL_TOOLS: (
         (
@@ -108,7 +126,11 @@ GROWTHBOOK_CONFIG_MAPPINGS: Final[
         ("experimental_enable_bash_descriptions", _map_on),
     ),
     ExperimentName.PR_AUTO_FIX: (("experimental_enable_pr_auto_fix", _map_on),),
+    ExperimentName.PR_AUTO_FIX_NEW_PRS: (("pr_auto_fix_new_prs", _map_on),),
     ExperimentName.TARGET_RUNTIME: (("experimental_target_runtime", _map_on),),
+    ExperimentName.FINAL_MESSAGE_GUIDANCE: (
+        ("experimental_enable_final_message_guidance", _map_on),
+    ),
 }
 
 

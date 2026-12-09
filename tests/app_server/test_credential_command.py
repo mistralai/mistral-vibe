@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 import json
+import os
 from pathlib import Path
 import sys
 from typing import TYPE_CHECKING
@@ -15,6 +16,8 @@ from tests.stubs.fake_config_orchestrator import FakeConfigOrchestrator
 from vibe.core.config import ModelConfig, ProviderConfig
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from vibe.core.config import VibeConfigSchema
 
 pytest.importorskip("mistralai_vibe_local_harness.vibe")
@@ -322,7 +325,7 @@ def test_a_cache_runs_the_command_once_until_invalidated() -> None:
     # Prepare
     calls: list[tuple[str, ...]] = []
 
-    def run(argv: object) -> str:
+    def run(argv: object, _env: object, _cwd: object) -> str:
         calls.append(tuple(argv))  # pyright: ignore[reportArgumentType]
         return f"t{len(calls)}\n"
 
@@ -366,7 +369,7 @@ def test_credentials_near_their_expiration_are_read_again() -> None:
     now = datetime(2026, 11, 19, 9, 0, tzinfo=UTC)
     runs: list[int] = []
 
-    def run(_argv: object) -> str:
+    def run(_argv: object, _env: object, _cwd: object) -> str:
         runs.append(1)
         return json.dumps({
             "Version": 1,
@@ -504,6 +507,110 @@ def test_a_command_that_is_not_a_windows_batch_file_runs_as_written(
     assert launched == argv
 
 
+def test_a_session_command_on_windows_names_the_executable_its_path_found() -> None:
+    """*Prepare*: On Windows, a command a session runs, which the session's
+      ``PATH`` resolves to an executable.
+    *Do*: Build what ``subprocess.run`` launches.
+    *Assert*: The resolved executable, since ``CreateProcess`` would search
+      the process's ``PATH`` instead.
+    """
+    # Prepare
+    argv = ["token-helper", "--profile", "work"]
+
+    # Do
+    launched = command_to_launch(
+        argv,
+        platform="win32",
+        which=lambda _: r"C:\Client\bin\token-helper.exe",
+        pin_executable=True,
+    )
+
+    # Assert
+    assert launched == [r"C:\Client\bin\token-helper.exe", "--profile", "work"]
+
+
+def test_a_session_command_on_windows_that_its_path_does_not_find_is_refused() -> None:
+    """*Prepare*: On Windows, a command a session runs, named without a folder,
+      which the session's ``PATH`` does not find.
+    *Do*: Build what ``subprocess.run`` launches.
+    *Assert*: It is refused as not found: ``CreateProcess`` would search the
+      process's ``PATH``, another terminal's.
+    """
+    # Prepare
+    argv = ["token-helper", "--profile", "work"]
+
+    # Do
+    with pytest.raises(CredentialCommandError, match="was not found"):
+        command_to_launch(
+            argv, platform="win32", which=lambda _: None, pin_executable=True
+        )
+
+
+def test_a_session_command_on_windows_named_by_its_path_runs_as_written() -> None:
+    """*Prepare*: On Windows, a command a session runs, named by its path,
+      which ``which`` does not resolve.
+    *Do*: Build what ``subprocess.run`` launches.
+    *Assert*: The argument list, unchanged: ``CreateProcess`` searches no
+      ``PATH`` for it.
+    """
+    # Prepare
+    argv = [r"C:\Client\bin\token-helper", "--profile", "work"]
+
+    # Do
+    launched = command_to_launch(
+        argv, platform="win32", which=lambda _: None, pin_executable=True
+    )
+
+    # Assert
+    assert launched == argv
+
+
+@pytest.mark.parametrize(
+    ("session", "expected_search"),
+    [({"PATH": r"C:\\Client\\bin"}, r"C:\\Client\\bin"), ({}, os.defpath)],
+    ids=["session PATH", "session without PATH"],
+)
+def test_a_session_command_resolves_against_the_session_path(
+    monkeypatch: pytest.MonkeyPatch, session: dict[str, str], expected_search: str
+) -> None:
+    """*Prepare*: A session environment whose ``PATH`` differs from the
+      process's, or that has none.
+    *Do*: Run a credential command in it.
+    *Assert*: The launch looks the executable up on the session's ``PATH``
+      (the OS default without one, never the process's), and pins it.
+    """
+    # Prepare
+    searched: list[str | None] = []
+    launches: list[dict[str, object]] = []
+
+    def which(_name: str, path: str | None = None) -> str | None:
+        searched.append(path)
+        return None
+
+    def launch(argv: list[str], **kwargs: object) -> list[str]:
+        launches.append(kwargs)
+        return argv
+
+    def run(*_args: object, **_kwargs: object) -> object:
+        raise FileNotFoundError
+
+    monkeypatch.setattr(credential_command.shutil, "which", which)
+    monkeypatch.setattr(credential_command, "command_to_launch", launch)
+    monkeypatch.setattr(credential_command.subprocess, "run", run)
+
+    # Do
+    with pytest.raises(CredentialCommandError):
+        credential_command.run_credential_command(["token-helper"], session)
+
+    # Assert
+    [kwargs] = launches
+    resolve = kwargs["which"]
+    assert callable(resolve)
+    resolve("token-helper")
+    assert searched == [expected_search]
+    assert kwargs["pin_executable"] is True
+
+
 def test_a_windows_batch_helper_runs_through_cmd_with_every_argument_quoted() -> None:
     """*Prepare*: On Windows, a program that resolves to a ``.cmd`` file under a
       path with a space, and arguments holding a space and ``cmd.exe``
@@ -549,3 +656,102 @@ def test_a_batch_argument_cmd_would_interpret_is_refused(argument: str) -> None:
     # Assert
     assert "'token-helper'" in str(raised.value)
     assert "batch file" in str(raised.value)
+
+
+def test_a_cache_keeps_one_credential_per_client_environment() -> None:
+    """*Prepare*: A cache over a runner that prints the profile it runs with.
+    *Do*: Read in two client environments, then again in the first.
+    *Assert*: Each environment gets its own credential, and the first is
+      served from the cache.
+    """
+    from vibe.utils.session_environment import (
+        SessionEnvironment,
+        using_session_environment,
+    )
+
+    # Prepare
+    calls: list[str | None] = []
+
+    def run(_argv: object, env: Mapping[str, str] | None, _cwd: object) -> str:
+        profile = None if env is None else env.get("AWS_PROFILE")
+        calls.append(profile)
+        return f"token-{profile}\n"
+
+    commands = CredentialCommands(run)
+    prod = SessionEnvironment.from_client({"AWS_PROFILE": "prod"})
+    dev = SessionEnvironment.from_client({"AWS_PROFILE": "dev"})
+
+    # Do
+    with using_session_environment(prod):
+        first = commands.read(["helper"])
+    with using_session_environment(dev):
+        second = commands.read(["helper"])
+    with using_session_environment(prod):
+        again = commands.read(["helper"])
+
+    # Assert
+    assert (first.token, second.token, again.token) == (
+        "token-prod",
+        "token-dev",
+        "token-prod",
+    )
+    assert calls == ["prod", "dev"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="runs a POSIX shell script")
+def test_a_relative_helper_runs_from_the_clients_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A ``./helper.sh`` in the client's folder only, and the
+      server process in another folder.
+    *Do*: Run ``["./helper.sh"]`` with the client's environment and folder.
+    *Assert*: The client's helper runs, from the client's folder.
+    """
+    # Prepare
+    client_folder = tmp_path / "client"
+    client_folder.mkdir()
+    helper = client_folder / "helper.sh"
+    helper.write_text('#!/bin/sh\necho "token-$(basename "$PWD")"\n')
+    helper.chmod(0o755)
+    server_folder = tmp_path / "server"
+    server_folder.mkdir()
+    monkeypatch.chdir(server_folder)
+
+    # Do
+    printed = credential_command.run_credential_command(
+        ["./helper.sh"], {"PATH": os.defpath}, client_folder
+    )
+
+    # Assert
+    assert printed == "token-client\n"
+
+
+def test_a_cache_runs_the_command_from_the_clients_folder(tmp_path: Path) -> None:
+    """*Prepare*: A cache over a runner that records the folder it runs in,
+      and a client that started in ``tmp_path``.
+    *Do*: Read in the client's environment, then with none.
+    *Assert*: The client's read runs from its folder; the other inherits the
+      process's (``None``).
+    """
+    from vibe.utils.session_environment import (
+        SessionEnvironment,
+        using_session_environment,
+    )
+
+    # Prepare
+    folders: list[object] = []
+
+    def run(_argv: object, _env: object, cwd: object) -> str:
+        folders.append(cwd)
+        return "token\n"
+
+    commands = CredentialCommands(run)
+    client = SessionEnvironment.from_client({}, cwd=tmp_path)
+
+    # Do
+    with using_session_environment(client):
+        commands.read(["helper"])
+    commands.read(["helper"])
+
+    # Assert
+    assert folders == [tmp_path, None]

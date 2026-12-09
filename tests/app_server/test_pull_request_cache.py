@@ -817,3 +817,400 @@ async def test_watching_no_pull_requests_starts_no_background_tasks(
     assert cache._task is None
     assert cache._watch_task is None
     await cache.aclose()
+
+
+@pytest.mark.asyncio
+async def test_an_unchanged_check_does_not_undo_a_read_taken_while_it_ran(
+    cache: PullRequestCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    github = _GitHub(monkeypatch)
+    _Owner(cache).watch("s1", 1)
+    await _pass(cache)
+    monkeypatch.setattr(cache_module, "REFRESH_SECONDS", 0.0)
+    check_started = threading.Event()
+    release_check = threading.Event()
+    answer_check = github.checks
+
+    def slow_checks(*args, **kwargs):
+        if not check_started.is_set():
+            check_started.set()
+            release_check.wait(timeout=5)
+        return answer_check(*args, **kwargs)
+
+    monkeypatch.setattr(cache_module, "read_github_checks", slow_checks)
+
+    background = asyncio.create_task(_pass(cache))
+    await asyncio.to_thread(check_started.wait, 5)
+    github.states[1] = "merged"
+    await cache.read_now(_key(1), _details(1))
+    release_check.set()
+    await background
+
+    entry = cache.get(_key(1))
+    assert entry is not None
+    assert entry.snapshot.state == "merged"
+
+
+@pytest.mark.asyncio
+async def test_each_client_reads_its_pull_requests_with_its_own_environment(
+    cache: PullRequestCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: Two clients of a shared server with different GitHub tokens,
+      each watching its own PR.
+    *Do*: Run a refresh pass, from no client's context.
+    *Assert*: Each PR is read with the token of the client that watches it.
+    """
+    from vibe.utils.session_environment import (
+        SessionEnvironment,
+        session_environ,
+        using_session_environment,
+    )
+
+    # Prepare
+    github = _GitHub(monkeypatch)
+    tokens: dict[int, str | None] = {}
+    checks = github.checks
+
+    def checks_as(gh_path, host, refs, subscribed=frozenset()):
+        for ref in refs:
+            tokens[ref.number] = session_environ().get("GH_TOKEN")
+        return checks(gh_path, host, refs, subscribed)
+
+    monkeypatch.setattr(cache_module, "read_github_checks", checks_as)
+    with using_session_environment(SessionEnvironment.from_client({"GH_TOKEN": "a"})):
+        client_a = _Owner(cache)
+    with using_session_environment(SessionEnvironment.from_client({"GH_TOKEN": "b"})):
+        client_b = _Owner(cache)
+    client_a.watch("s1", 1)
+    client_b.watch("s2", 2)
+
+    # Do
+    await _pass(cache)
+
+    # Assert
+    assert tokens == {1: "a", 2: "b"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failing_tokens", "expected_tokens", "expected_a", "expected_b"),
+    [
+        ({}, ["a"], [("open", True)], [("open", True)]),
+        ({"a"}, ["a", "b"], [("open", True)], [("open", True)]),
+        (
+            {"a", "b"},
+            ["a", "b"],
+            [("ForgeSyncError", False)],
+            [("ForgeSyncError", False)],
+        ),
+    ],
+    ids=["read once", "read again when it fails", "each hears its failure"],
+)
+async def test_a_pull_request_two_clients_watch_is_read_once(
+    cache: PullRequestCache,
+    monkeypatch: pytest.MonkeyPatch,
+    failing_tokens: set[str],
+    expected_tokens: list[str],
+    expected_a: list[tuple[str, bool]],
+    expected_b: list[tuple[str, bool]],
+) -> None:
+    """*Prepare*: Two clients with different GitHub tokens watch the same PR;
+      some tokens fail to read it.
+    *Do*: Run a refresh pass.
+    *Assert*: The PR is read with the next client's token only when a read
+      fails; each client hears one read: the successful one, else its own
+      failure.
+    """
+    from vibe.utils.session_environment import (
+        SessionEnvironment,
+        session_environ,
+        using_session_environment,
+    )
+
+    # Prepare
+    github = _GitHub(monkeypatch)
+    tokens: list[str | None] = []
+    checks = github.checks
+
+    def checks_as(gh_path, host, refs, subscribed=frozenset()):
+        token = session_environ().get("GH_TOKEN")
+        tokens.append(token)
+        if token in failing_tokens:
+            raise ForgeSyncError("gh failed")
+        return checks(gh_path, host, refs, subscribed)
+
+    monkeypatch.setattr(cache_module, "read_github_checks", checks_as)
+    with using_session_environment(SessionEnvironment.from_client({"GH_TOKEN": "a"})):
+        client_a = _Owner(cache)
+    with using_session_environment(SessionEnvironment.from_client({"GH_TOKEN": "b"})):
+        client_b = _Owner(cache)
+    client_a.watch("s1", 1)
+    client_b.watch("s2", 1)
+
+    # Do
+    await _pass(cache)
+
+    # Assert
+    assert tokens == expected_tokens
+    assert client_a.states() == expected_a
+    assert client_b.states() == expected_b
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("variable", "expected"),
+    [
+        ("HTTPS_PROXY", {1: "a", 2: "b"}),
+        ("GH_REPO", {1: "a", 2: "b"}),
+        ("GITHUB_API_URL", {1: "a", 2: "b"}),
+        ("APPDATA", {1: "a", 2: "b"}),
+        ("TERM_SESSION_ID", {1: "a", 2: "a"}),
+    ],
+)
+async def test_clients_share_an_environment_only_when_their_forge_variables_agree(
+    cache: PullRequestCache,
+    monkeypatch: pytest.MonkeyPatch,
+    variable: str,
+    expected: dict[int, str],
+) -> None:
+    """*Prepare*: Two clients that differ in one variable, each watching its
+      own PR.
+    *Do*: Run a refresh pass.
+    *Assert*: A variable ``gh`` reads (a proxy, a ``GH_*``/``GITHUB_*`` name,
+      a config folder) has each PR read in its own client's environment; any
+      other variable lets one environment read both.
+    """
+    from vibe.utils.session_environment import (
+        SessionEnvironment,
+        session_environ,
+        using_session_environment,
+    )
+
+    # Prepare
+    github = _GitHub(monkeypatch)
+    reads: dict[int, str | None] = {}
+    checks = github.checks
+
+    def checks_as(gh_path, host, refs, subscribed=frozenset()):
+        for ref in refs:
+            reads[ref.number] = session_environ().get(variable)
+        return checks(gh_path, host, refs, subscribed)
+
+    monkeypatch.setattr(cache_module, "read_github_checks", checks_as)
+    with using_session_environment(SessionEnvironment.from_client({variable: "a"})):
+        client_a = _Owner(cache)
+    with using_session_environment(SessionEnvironment.from_client({variable: "b"})):
+        client_b = _Owner(cache)
+    client_a.watch("s1", 1)
+    client_b.watch("s2", 2)
+
+    # Do
+    await _pass(cache)
+
+    # Assert
+    assert reads == expected
+
+
+@pytest.mark.asyncio
+async def test_the_refresh_task_does_not_inherit_the_client_that_starts_it(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A client's environment in effect.
+    *Do*: Start the cache's refresh tasks from it, as its first watch does.
+    *Assert*: The tasks run without that environment.
+    """
+    from vibe.utils.session_environment import (
+        SessionEnvironment,
+        current_session_environment,
+        using_session_environment,
+    )
+
+    # Prepare
+    cache = PullRequestCache(tmp_path / "pull-requests")
+    seen: list[object] = []
+
+    async def run() -> None:
+        seen.append(current_session_environment())
+
+    cache._run = run  # type: ignore[method-assign]
+    cache._watch_files = run  # type: ignore[method-assign]
+
+    # Do
+    with using_session_environment(SessionEnvironment.from_client({"GH_TOKEN": "a"})):
+        cache._ensure_running()
+    tasks = [task for task in (cache._task, cache._watch_task) if task is not None]
+    await asyncio.gather(*tasks)
+
+    # Assert
+    assert seen == [None, None]
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limit_on_one_clients_token_pauses_only_its_reads(
+    cache: PullRequestCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: Two clients with different GitHub tokens on the same host;
+      client A's token is rate limited.
+    *Do*: Run a pass, then ask for every PR again and run another.
+    *Assert*: The second pass reads B's PR with B's token, and A's PR not at
+      all until its reset; a PR both watch is read with B's token.
+    """
+    from vibe.utils.session_environment import (
+        SessionEnvironment,
+        session_environ,
+        using_session_environment,
+    )
+
+    # Prepare
+    github = _GitHub(monkeypatch)
+    reads: list[tuple[str | None, list[int]]] = []
+    checks = github.checks
+
+    def checks_as(gh_path, host, refs, subscribed=frozenset()):
+        token = session_environ().get("GH_TOKEN")
+        reads.append((token, sorted(ref.number for ref in refs)))
+        if token == "a":
+            raise RateLimitedSyncError("rate limited", reset_at=4_102_444_800.0)
+        return checks(gh_path, host, refs, subscribed)
+
+    monkeypatch.setattr(cache_module, "read_github_checks", checks_as)
+    with using_session_environment(SessionEnvironment.from_client({"GH_TOKEN": "a"})):
+        client_a = _Owner(cache)
+    with using_session_environment(SessionEnvironment.from_client({"GH_TOKEN": "b"})):
+        client_b = _Owner(cache)
+    client_a.watch("s1", 1, 3)
+    client_b.watch("s2", 2, 3)
+    await _pass(cache)
+    reads.clear()
+
+    # Do
+    cache.refresh([_key(1), _key(2), _key(3)], full=True)
+    await _pass(cache)
+
+    # Assert
+    assert reads == [("b", [2, 3])]
+    assert cache._due == {_key(1): "full"}
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limited_auto_merge_pauses_only_that_clients_account(
+    cache: PullRequestCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: Two clients with different GitHub tokens; client A's token
+      is rate limited when it turns auto-merge on.
+    *Do*: Client A turns auto-merge on, then client B does, then A again.
+    *Assert*: B's change runs with B's token; A's second change is refused
+      until its reset without running ``gh``.
+    """
+    from vibe.utils.session_environment import (
+        SessionEnvironment,
+        session_environ,
+        using_session_environment,
+    )
+
+    # Prepare
+    _GitHub(monkeypatch)
+    changes: list[str | None] = []
+
+    def set_auto_merge(gh_path, host, ref, *, enabled):
+        token = session_environ().get("GH_TOKEN")
+        changes.append(token)
+        if token == "a":
+            raise RateLimitedSyncError("rate limited", reset_at=4_102_444_800.0)
+
+    monkeypatch.setattr(cache_module, "set_github_auto_merge", set_auto_merge)
+    client_a = SessionEnvironment.from_client({"GH_TOKEN": "a"})
+    client_b = SessionEnvironment.from_client({"GH_TOKEN": "b"})
+
+    # Do
+    with using_session_environment(client_a):
+        with pytest.raises(RateLimitedSyncError):
+            await cache.set_auto_merge(_key(1), _details(1), enabled=True)
+    with using_session_environment(client_b):
+        read = await cache.set_auto_merge(_key(1), _details(1), enabled=True)
+    with using_session_environment(client_a):
+        with pytest.raises(RateLimitedSyncError):
+            await cache.set_auto_merge(_key(1), _details(1), enabled=True)
+
+    # Assert
+    assert changes == ["a", "b"]
+    assert read is not None
+
+
+def test_a_rate_limited_client_is_paused_and_another_is_not(
+    cache: PullRequestCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: Client A's GitHub token is paused on github.com.
+    *Do*: Ask whether reads are paused, as A and as client B.
+    *Assert*: A is paused; B, on another token, is not.
+    """
+    from vibe.utils.session_environment import (
+        SessionEnvironment,
+        using_session_environment,
+    )
+
+    # Prepare
+    client_a = SessionEnvironment.from_client({"GH_TOKEN": "a"})
+    client_b = SessionEnvironment.from_client({"GH_TOKEN": "b"})
+    cache._host(_details(1), client_a).paused_until = 4_102_444_800.0
+
+    # Do
+    with using_session_environment(client_a):
+        a_paused = cache.paused(_details(1))
+    with using_session_environment(client_b):
+        b_paused = cache.paused(_details(1))
+
+    # Assert
+    assert a_paused
+    assert not b_paused
+
+
+@pytest.mark.asyncio
+async def test_a_failed_read_now_is_heard_only_by_the_clients_environment(
+    cache: PullRequestCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: Two clients with different GitHub tokens watch the same PR;
+      client A's token cannot read it.
+    *Do*: Client A reads the PR now (a new artifact).
+    *Assert*: A hears its failure; B hears nothing.
+    """
+    from vibe.utils.session_environment import (
+        SessionEnvironment,
+        session_environ,
+        using_session_environment,
+    )
+
+    # Prepare
+    github = _GitHub(monkeypatch)
+    checks, full = github.checks, github.full
+
+    def failing_for_a(read):
+        def wrapped(*args, **kwargs):
+            if session_environ().get("GH_TOKEN") == "a":
+                raise ForgeSyncError("gh failed")
+            return read(*args, **kwargs)
+
+        return wrapped
+
+    monkeypatch.setattr(cache_module, "read_github_checks", failing_for_a(checks))
+    monkeypatch.setattr(cache_module, "read_github_pull_requests", failing_for_a(full))
+    client_a_env = SessionEnvironment.from_client({"GH_TOKEN": "a"})
+    with using_session_environment(client_a_env):
+        client_a = _Owner(cache)
+    with using_session_environment(SessionEnvironment.from_client({"GH_TOKEN": "b"})):
+        client_b = _Owner(cache)
+    client_a.watch("s1", 1)
+    client_b.watch("s2", 1)
+    client_a.reads.clear()
+    client_b.reads.clear()
+
+    # Do
+    with using_session_environment(client_a_env):
+        read = await cache.read_now(_key(1), _details(1))
+
+    # Assert
+    assert read is None
+    assert client_a.states() == [("ForgeSyncError", False)]
+    assert client_b.states() == []

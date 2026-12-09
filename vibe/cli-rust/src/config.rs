@@ -210,15 +210,12 @@ fn selected(app: &App) -> Option<ConfigField> {
 
 fn edit_selected(app: &mut App) {
     let Some(field) = selected(app) else { return };
-    if !field.writable {
-        return;
-    }
     crate::config_edit::open(app, field);
 }
 
 fn reset_selected(app: &mut App, client: &Arc<Client>, tx: &mpsc::Sender<Loaded>) {
     let Some(field) = selected(app) else { return };
-    if !field.writable || !field.overridden {
+    if !field.overridden {
         return;
     }
     let target = field

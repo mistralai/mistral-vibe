@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::actions::{notice, settle_refusal};
 use super::requests;
 use crate::app::{App, Severity};
-use crate::server::request_error::SESSION_BUSY_MESSAGE;
+use crate::server::request_error::SESSION_HELD_PREFIX;
 use crate::server::{Client, PublicSessionState};
 
 /// The archived title the notice quotes, at most this wide.
@@ -48,7 +48,7 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
             super::switch::failed(app);
             // A session another Vibe holds is a refusal to wait on, like the
             // local lease check, not a failure.
-            let severity = match message == SESSION_BUSY_MESSAGE {
+            let severity = match message.starts_with(SESSION_HELD_PREFIX) {
                 true => Severity::Warning,
                 false => Severity::Error,
             };

@@ -238,6 +238,15 @@ fn normal(vim: &mut Vim, chat: &ChatInput, key: KeyEvent) -> Plan {
         }
         'x' if cursor < end => Plan::delete(cursor, right(input, cursor)),
         'X' if cursor > start => Plan::delete(cursor, left(input, cursor)),
+        's' if cursor < end => insert(vim, Plan::delete(cursor, right(input, cursor))),
+        's' => insert(vim, Plan::default()),
+        'S' => insert(
+            vim,
+            Plan {
+                caret: Some(start),
+                ..Plan::delete(start, end)
+            },
+        ),
         'D' => Plan::delete(cursor, end),
         'C' => insert(vim, Plan::delete(cursor, end)),
         'u' => Plan::restore(Action::Undo),

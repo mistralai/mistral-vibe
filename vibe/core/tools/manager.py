@@ -19,6 +19,7 @@ from vibe.core.tools.base import BaseTool, BaseToolConfig, ToolPermission
 from vibe.core.tools.remote import MCPTool
 from vibe.core.utils import is_windows, name_matches, run_sync
 from vibe.observability.logging import logger
+from vibe.utils.session_environment import fallback_cwd
 
 if TYPE_CHECKING:
     from vibe.core.config import VibeConfigSchema
@@ -110,7 +111,7 @@ class ToolManager:
         scratchpad_dir: Path | None = None,
     ) -> None:
         self._config_getter = config_getter
-        self._cwd = (cwd or Path.cwd()).resolve()
+        self._cwd = (cwd or fallback_cwd()).resolve()
         self._harness_files = harness_files or get_harness_files_manager()
         self._scratchpad_dir = scratchpad_dir
         self._permission_getter = permission_getter

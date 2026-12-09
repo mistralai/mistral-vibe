@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 METHODS = frozenset({"plugin_catalog/read", "plugin/reload"})
+LOCAL_METHODS = METHODS | {"plugins/local/list", "plugins/local/setEnabled"}
 
 
 def entry(
@@ -40,6 +41,18 @@ def entry(
         ],
         "drifted": drifted,
         "mentionable": mentionable,
+    }
+
+
+def local(
+    name: str, *, enabled: bool, description: str = "", scope: str = "global"
+) -> dict[str, Any]:
+    """One `plugins/local/list` row; the client reads only these fields."""
+    return {
+        "name": name,
+        "description": description,
+        "enabled": enabled,
+        "scope": scope,
     }
 
 

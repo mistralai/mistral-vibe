@@ -344,7 +344,7 @@ async def test_refresh_and_resolve_continue_after_rollout_flag_is_disabled(
     must not break credential resolution or token refresh.
     """
     provider, _ = _provider(tokens, refresh_succeeds=True)
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
 
     sent = await provider.resolve(API)
     assert isinstance(sent, PlatformCredentialSnapshot)

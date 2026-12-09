@@ -106,13 +106,19 @@ class TestOtelSpanExporterConfig:
         assert result is not None
         assert result.headers == {"Authorization": "Bearer sk-keyring"}
 
-    def test_returns_none_and_warns_when_api_key_missing(
+    def test_returns_none_and_warns_when_credential_missing(
         self,
         vibe_config: VibeConfigSchema,
         monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        with caplog.at_level("WARNING"):
+            assert _exporter_config(vibe_config) is None
+        assert "OTEL tracing enabled but CLI OIDC session is missing" in caplog.text
+
+        caplog.clear()
+        monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
         with caplog.at_level("WARNING"):
             assert _exporter_config(vibe_config) is None
         assert "OTEL tracing enabled but MISTRAL_API_KEY is not set" in caplog.text

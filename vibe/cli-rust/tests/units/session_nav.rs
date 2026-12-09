@@ -38,13 +38,17 @@ fn ctrl_x_lands_on_the_newest_item_and_the_arrows_walk_back() {
         !session_nav::active(&app),
         "Down past the newest item leaves the conversation"
     );
-    assert_eq!(nav::focused(&app), Some(Chrome::Model));
+    assert_eq!(nav::chip(&app), Some(vibe_rs::rail::Item::Search));
+    press(&mut app, KeyCode::Down);
+    assert_eq!(nav::focused(&app), Some(Chrome::Thinking));
+    press(&mut app, KeyCode::Up);
+    assert_eq!(nav::chip(&app), Some(vibe_rs::rail::Item::Search));
     press(&mut app, KeyCode::Up);
     redraw(&mut app);
     assert_eq!(
         cursor(&app),
         Some(("a2".into(), Kind::Assistant)),
-        "Up from the input box comes back"
+        "Up from the rail comes back"
     );
 }
 
@@ -231,7 +235,9 @@ fn a_conversation_with_nothing_to_walk_hands_ctrl_x_to_the_input_box() {
     );
     navigate(&mut app);
     assert!(!session_nav::active(&app), "no item takes the cursor");
-    assert_eq!(nav::focused(&app), Some(Chrome::Model));
+    assert_eq!(nav::chip(&app), Some(vibe_rs::rail::Item::Search));
+    press(&mut app, KeyCode::Down);
+    assert_eq!(nav::focused(&app), Some(Chrome::Thinking));
 }
 
 #[test]

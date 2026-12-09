@@ -92,9 +92,12 @@ def _is_space(char: str) -> bool:
 
 
 class _Lexer:
-    def __init__(self, text: str, start: int = 0) -> None:
+    def __init__(
+        self, text: str, start: int = 0, *, quoted_stop_parsing: bool = True
+    ) -> None:
         self.text = text
         self.index = start
+        self.quoted_stop_parsing = quoted_stop_parsing
         self.tokens: list[_Token] = []
         self.nested: list[str] = []
         self.colon_parameter_end = -1
@@ -151,7 +154,9 @@ class _Lexer:
         """Skip a bracketed group, recording its body as a nested script."""
         opening = self.index
         closer = ")" if self.text[opening] == "(" else "}"
-        body = _Lexer(self.text, opening + 1)
+        body = _Lexer(
+            self.text, opening + 1, quoted_stop_parsing=self.quoted_stop_parsing
+        )
         body.lex(closer)
         self.nested.append(self.text[opening + 1 : body.index])
         self.index = min(body.index + 1, len(self.text))
@@ -189,7 +194,7 @@ class _Lexer:
 
     def _array_end(self, index: int) -> int:
         """Where a word continued by ``,`` ends: PowerShell reads ``a, b`` as one array."""
-        probe = _Lexer(self.text, index)
+        probe = _Lexer(self.text, index, quoted_stop_parsing=self.quoted_stop_parsing)
         end = index
         while True:
             while _is_space(probe.peek()) and probe.peek() not in _NEWLINES:
@@ -220,10 +225,18 @@ class _Lexer:
         # Stop-parsing is decided on the decoded word, so '--%' and -`-% count.
         # Windows PowerShell 5.1 has no `u{} escape, so a word that needs one to
         # spell --% is read normally there, and here too.
+        raw = self.text[start : self.index]
         if (
             value == _STOP_PARSING
             and not extends_previous_word
-            and "`u" not in self.text[start : self.index]
+            and (
+                "`u" not in raw
+                if self.quoted_stop_parsing
+                else raw == _STOP_PARSING
+                and start > 0
+                and _is_space(self.text[start - 1])
+                and (not self.peek() or _is_space(self.peek()))
+            )
         ):
             self._verbatim_arguments()
 
@@ -381,7 +394,7 @@ class _Lexer:
         return PowerShellArgument("$" + self._group(), dynamic=True)
 
     def _record_subexpressions(self, body: str) -> None:
-        scanner = _Lexer(body)
+        scanner = _Lexer(body, quoted_stop_parsing=self.quoted_stop_parsing)
         index = body.find("$(")
         while index != -1:
             scanner.index = index + 1
@@ -422,15 +435,17 @@ class _Lexer:
             self.tokens.append(_Token("argument", start, self.index, "".join(value)))
 
 
-def _lex(script: str) -> _Lexer:
-    lexer = _Lexer(script)
+def _lex(script: str, *, quoted_stop_parsing: bool = True) -> _Lexer:
+    lexer = _Lexer(script, quoted_stop_parsing=quoted_stop_parsing)
     lexer.lex()
     return lexer
 
 
-def split_powershell_commands(script: str) -> list[str]:
+def split_powershell_commands(
+    script: str, *, quoted_stop_parsing: bool = True
+) -> list[str]:
     """Split a script into its statements, then those nested in groups."""
-    lexer = _lex(script)
+    lexer = _lex(script, quoted_stop_parsing=quoted_stop_parsing)
     commands: list[str] = []
     span: tuple[int, int] | None = None
     for token in [*lexer.tokens, _Token("separator", len(script), len(script))]:
@@ -441,17 +456,21 @@ def split_powershell_commands(script: str) -> list[str]:
             commands.append(script[span[0] : span[1]].strip())
         span = None
     for nested in lexer.nested:
-        commands.extend(split_powershell_commands(nested))
+        commands.extend(
+            split_powershell_commands(nested, quoted_stop_parsing=quoted_stop_parsing)
+        )
     return commands
 
 
-def powershell_pipeline_inputs(script: str) -> list[bool]:
+def powershell_pipeline_inputs(
+    script: str, *, quoted_stop_parsing: bool = True
+) -> list[bool]:
     """Whether each statement of ``split_powershell_commands`` follows a ``|``.
 
     A cmdlet after a pipe binds the objects it receives to its parameters,
     so ``dir .env | Get-Content`` reads a file the reader itself never names.
     """
-    lexer = _lex(script)
+    lexer = _lex(script, quoted_stop_parsing=quoted_stop_parsing)
     piped: list[bool] = []
     previous_pipe = False
     span_open = False
@@ -461,14 +480,22 @@ def powershell_pipeline_inputs(script: str) -> list[bool]:
                 piped.append(previous_pipe)
                 span_open = True
             continue
+        separator = script[token.start : token.end]
+        if separator == "|":
+            previous_pipe = True
+        elif separator in {";", "&&", "||"} or span_open:
+            previous_pipe = False
         span_open = False
-        previous_pipe = script[token.start : token.end] == "|"
     for nested in lexer.nested:
-        piped.extend(powershell_pipeline_inputs(nested))
+        piped.extend(
+            powershell_pipeline_inputs(nested, quoted_stop_parsing=quoted_stop_parsing)
+        )
     return piped
 
 
-def split_powershell_arguments(command: str) -> list[str]:
+def split_powershell_arguments(
+    command: str, *, quoted_stop_parsing: bool = True
+) -> list[str]:
     return [
         PowerShellArgument(
             token.value,
@@ -476,7 +503,7 @@ def split_powershell_arguments(command: str) -> list[str]:
             token.array,
             isinstance(token.value, PowerShellArgument) and token.value.parameter,
         )
-        for token in _lex(command).tokens
+        for token in _lex(command, quoted_stop_parsing=quoted_stop_parsing).tokens
         if token.kind == "argument" and token.value is not None
     ]
 

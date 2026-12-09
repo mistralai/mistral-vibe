@@ -63,3 +63,4 @@ Do not waste resources: when changes are focused, only run related test suites.
 - Colors are defined only in `src/ui/theme/` (fixed brand colors in `ui/theme/fixed.rs`); never write a color literal elsewhere
 - Follow the `vibe-rust-tui` skill for shortcut hints, keyboard navigation (edges, back, digits), list scrolling, list clicks, searchable lists (search model and search row position), selection highlights and colors
 - Every PR needs a changelog fragment; follow the `changelog-fragments` skill.
+- A new command, shortcut or setting users would not find on their own gets a tip in `CATALOG` (`src/user_hints/catalog.rs`), behind a `Gate` when a flag or setting hides the feature; renaming or removing the feature updates its tip.

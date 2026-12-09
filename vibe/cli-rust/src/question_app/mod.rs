@@ -7,8 +7,8 @@ mod other;
 pub use answers::{apply_event, cancel, dismiss, select, submit_other, toggle_focused, Event};
 pub use ended::on_child_updated;
 pub use other::{
-    discard_other_edit, edit_other, handle_other_key, holds_answer, other_caret_at, other_editing,
-    other_locked, other_typing, paste_other, OtherField,
+    discard_other_edit, edit_other, handle_other_key, holds_answer, on_other_row, other_caret_at,
+    other_editing, other_locked, other_typing, paste_other, OtherField,
 };
 
 use std::sync::OnceLock;
@@ -38,7 +38,7 @@ pub enum QuestionSource {
 }
 
 /// Whether a `user_input` callback question is open or waiting to open.
-pub fn callback_active(app: &App) -> bool {
+pub(crate) fn question_callback_active(app: &App) -> bool {
     let state = &app.question_app;
     state
         .pending
@@ -61,7 +61,9 @@ fn delivered(app: &App, source: &QuestionSource) -> bool {
 
 /// Whether a delivered question waits to open while no question is shown.
 pub fn waiting(app: &App) -> bool {
-    !app.question_app.open && !app.question_app.pending.is_empty()
+    app.session.status.is_started()
+        && !app.question_app.open
+        && !app.question_app.pending.is_empty()
 }
 
 /// How long the user must stop typing before a callback may take the input box
@@ -85,7 +87,8 @@ pub fn typing_pause_deadline(app: &App) -> Option<UiInstant> {
 
 /// Take the input box with the oldest delivered question once the user has paused.
 pub fn show_pending(app: &mut App) {
-    if app.question_app.open
+    if !app.session.status.is_started()
+        || app.question_app.open
         || typing_pause_deadline(app).is_some_and(|deadline| crate::clock::now() < deadline)
     {
         return;
@@ -93,6 +96,7 @@ pub fn show_pending(app: &mut App) {
     let Some((source, request)) = app.question_app.pending.pop_front() else {
         return;
     };
+    app.rail.above_answer = false;
     let state = &mut app.question_app;
     state.open = true;
     state.source = Some(source);

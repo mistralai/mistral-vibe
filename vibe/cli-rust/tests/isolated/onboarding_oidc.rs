@@ -9,7 +9,7 @@ use tokio::time::timeout;
 use vibe_rs::server::{CliAuthMechanism, Client};
 use vibe_rs::setup::auth::browser_sign_in::SignInHandle;
 use vibe_rs::setup::auth::oidc;
-use vibe_rs::setup::auth::sign_in_flow::{SignInEvent, SignInStatus};
+use vibe_rs::setup::auth::sign_in_flow::{SignInEvent, SignInStatus, StoredApiKeyRemoval};
 use vibe_rs::setup::wizard::{actions, screens, submit, Action, OnboardingState, Screen};
 
 use crate::onboarding_common::{fake_server, sandbox};
@@ -165,6 +165,7 @@ async fn completed_status_emits_credential_free_completion() {
             .unwrap(),
         Some(SignInEvent::OidcCompleted {
             cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
+            stored_api_key_removal: None,
         })
     ));
     drop(handle);
@@ -213,7 +214,7 @@ async fn complete_oidc_submits_choices_without_changing_the_gateway() {
         Action::CompleteOidc(Some(CliAuthMechanism::Oidc)),
     )
     .await;
-    assert!(matches!(close, Some(actions::Close::Completed { .. })));
+    assert!(matches!(close, Some(actions::Close::Completed(..))));
     let requests = fake_server::requests(&client).await;
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0]["method"], "setup/submit-choices");
@@ -409,6 +410,7 @@ async fn device_flow_completes_without_opening_browser() {
             .unwrap(),
         Some(SignInEvent::OidcCompleted {
             cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
+            stored_api_key_removal: None,
         })
     ));
     assert!(sandbox.recorded_opens().is_empty());
@@ -554,9 +556,60 @@ async fn device_flow_auto_fallback_to_browser_emits_started_and_opens_url() {
             .unwrap(),
         Some(SignInEvent::OidcCompleted {
             cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
+            stored_api_key_removal: None,
         })
     ));
     assert_eq!(sandbox.recorded_opens().len(), 1);
+}
+
+#[test]
+#[ignore]
+fn server_poll_error_with_completed_cancel() {
+    fake_server::serve_scripted(|method, _| match method {
+        "setup/oidc-start" => Ok(json!({"attemptId": "race-err"})),
+        "setup/oidc-poll" => Err(json!({"code": -32602, "message": "poll timeout"})),
+        "setup/oidc-cancel" => Ok(json!({
+            "cliAuthMechanism": "oidc",
+            "storedApiKeyRemoval": "account_mismatch",
+        })),
+        _ => Ok(json!({})),
+    });
+}
+
+#[tokio::test]
+async fn poll_error_checks_cancel_for_late_completion_in_wizard_and_migration() {
+    let _sandbox = sandbox::sandbox();
+    let (client, _child) =
+        fake_server::spawn(&test_name!("server_poll_error_with_completed_cancel")).await;
+
+    // Wizard path (`oidc::spawn`) emits OidcCompleted instead of Failed.
+    let mut handle = oidc::spawn(client.clone());
+    assert!(matches!(
+        timeout(Duration::from_secs(2), handle.recv())
+            .await
+            .unwrap(),
+        Some(SignInEvent::OidcCompleted {
+            cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
+            stored_api_key_removal: Some(StoredApiKeyRemoval::AccountMismatch),
+        })
+    ));
+
+    // Migration path (`oidc::spawn_migration`) also emits OidcCompleted with removal info.
+    let (ui_tx, mut ui_rx) = tokio::sync::mpsc::channel(16);
+    let _cancel = oidc::spawn_migration(client.clone(), ui_tx, 9);
+    match timeout(Duration::from_secs(2), ui_rx.recv()).await.unwrap() {
+        Some(vibe_rs::ui_event::UiEvent::OidcMigration(event)) => {
+            assert_eq!(event.generation, 9);
+            assert!(matches!(
+                event.event,
+                SignInEvent::OidcCompleted {
+                    cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
+                    stored_api_key_removal: Some(StoredApiKeyRemoval::AccountMismatch),
+                }
+            ));
+        }
+        _ => panic!("expected OidcMigration OidcCompleted event"),
+    }
 }
 
 #[tokio::test]

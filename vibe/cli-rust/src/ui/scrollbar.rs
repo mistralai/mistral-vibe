@@ -2,7 +2,7 @@
 
 mod state;
 
-pub use state::{Side, State};
+pub use state::{page_step, Side, State};
 
 use std::sync::OnceLock;
 

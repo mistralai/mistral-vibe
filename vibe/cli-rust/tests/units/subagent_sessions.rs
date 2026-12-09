@@ -66,6 +66,25 @@ fn malformed_status_reads_as_unknown() {
 }
 
 #[test]
+fn only_a_failed_status_carries_its_error() {
+    let with_status = |status: serde_json::Value| {
+        parse(serde_json::json!({
+            "id": "c",
+            "name": "n",
+            "agentType": "a",
+            "status": status,
+            "createdAt": 1,
+            "updatedAt": 1,
+        }))
+    };
+    let failed = with_status(serde_json::json!({"type": "failed", "message": "ReadError"}));
+    assert_eq!(failed.status, SessionStatus::Failed);
+    assert_eq!(failed.failure.as_deref(), Some("ReadError"));
+    let idle = with_status(serde_json::json!({"type": "idle", "message": "stray"}));
+    assert_eq!(idle.failure, None);
+}
+
+#[test]
 fn a_child_missing_required_fields_is_rejected() {
     let result = serde_json::from_value::<PublicChildSession>(serde_json::json!({
         "id": "c",

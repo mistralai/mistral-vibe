@@ -12,7 +12,9 @@ use crate::selection::Granularity;
 use crate::ui::theme;
 
 /// Leading chrome glyphs, each followed by its own padding column (body text may open with one too).
-const CHROME_GLYPHS: [&str; 4] = ["⏵", "⏷", "■", "▌"];
+const CHROME_GLYPHS: [&str; 4] = ["⏵", "⏷", "■", QUOTE_BAR];
+/// A markdown quote's bar, one per nesting level.
+const QUOTE_BAR: &str = "▌";
 /// Entry border glyphs, chrome only inside the entry's border columns: tool output often draws them too.
 const BORDER_GLYPHS: [&str; 2] = ["│", "└"];
 /// Prompt and settled markers, chrome only in the first column: deeper in, a wrapped `>` or `/ path` row is content.
@@ -128,13 +130,26 @@ fn body(
     let (y, mut x0, mut x1) = span;
     let row_end = chat.x + chat.width.saturating_sub(1);
     let padding = if chrome { BODY_PADDING } else { 0 };
-    let content_start = chat.x.saturating_add(padding).min(row_end);
-    let visible: Vec<(u16, &str)> = (chat.x..=row_end)
+    let mut content_start = chat.x.saturating_add(padding).min(row_end);
+    let mut visible: Vec<(u16, &str)> = (chat.x..=row_end)
         .filter_map(|x| {
             let symbol = buf.cell((x, y))?.symbol();
             (!symbol.trim().is_empty()).then_some((x, symbol))
         })
         .collect();
+    // A quote's leading bars, one per level, are chrome: the row's content,
+    // fence rails and edges included, starts after them; bars alone make a blank line.
+    let bars = match chrome {
+        true => visible
+            .iter()
+            .take_while(|&&(x, symbol)| symbol == QUOTE_BAR && is_blank(buf, x + 1, y))
+            .count(),
+        false => 0,
+    };
+    if let Some(&(x, _)) = bars.checked_sub(1).and_then(|last| visible.get(last)) {
+        content_start = (x + CHROME_WIDTH).max(content_start);
+        visible.drain(..bars);
+    }
     let Some((&(first_x, first_symbol), &(last_x, _))) = visible.first().zip(visible.last()) else {
         return blank_row(y, content_start, x0, x1, copy_blank_rows);
     };

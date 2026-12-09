@@ -34,6 +34,8 @@ pub struct TranscriptLayout {
     pub steers: Vec<usize>,
     /// The `Worked for` groups laid out, in transcript order.
     pub details: Vec<TurnDetails>,
+    /// Rows of the oldest entries left out to keep the rows within `u16`.
+    pub trimmed: u32,
 }
 
 impl TranscriptLayout {
@@ -186,8 +188,14 @@ impl TranscriptCache {
             prompts,
             steers: Vec::new(),
             details: Vec::new(),
+            trimmed: 0,
         };
         &mut self.layout
+    }
+
+    /// Rows the last layout left out above its oldest kept entry: older history could not show.
+    pub fn trimmed(&self) -> u32 {
+        self.layout.trimmed
     }
 
     pub fn invalidate_layout(&mut self) {

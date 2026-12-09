@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -150,9 +151,10 @@ class TestMCPHttpClient:
         captured: dict[str, Any] = {}
 
         @contextlib.asynccontextmanager
-        async def fake_stream(url: str, *, http_client: Any):
+        async def fake_stream(url: str, *, http_client: Any, **options: Any):
             captured["url"] = url
             captured["http_client"] = http_client
+            captured["options"] = options
             yield object(), object()
 
         with (
@@ -176,8 +178,81 @@ class TestMCPHttpClient:
         assert fake_client.closed is True
         assert captured["url"] == "https://mcp.example.com"
         assert captured["http_client"] is fake_client
+        assert captured["options"] == {"max_sse_event_size": None}
         assert [tool.name for tool in tools] == ["remote_tool"]
         assert tools[0].input_schema == {"type": "object", "properties": {"q": {}}}
+
+    @pytest.mark.asyncio
+    async def test_list_tools_http_reads_a_tool_list_over_one_mebibyte_in_one_event(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """*Prepare*: A server that answers `tools/list` with a 3 MB tool
+            description in one server-sent event.
+        *Do*: List its tools.
+        *Assert*: The whole description comes back. MCP 2 refuses an event over
+            1 MiB by default, so the server's tools would never show.
+        """
+        # Prepare
+        import httpx2
+
+        from vibe.core.tools.mcp import tools as mcp_tools
+
+        description = "x" * 3_000_000
+        original = mcp_tools.create_vibe_mcp_http_client
+
+        def respond(request: httpx2.Request) -> httpx2.Response:
+            payload = json.loads(request.content)
+            if "id" not in payload:
+                return httpx2.Response(202, request=request)
+            if payload["method"] == "initialize":
+                result: dict[str, Any] = {
+                    "protocolVersion": payload["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "big-list", "version": "1"},
+                }
+            else:
+                result = {
+                    "tools": [
+                        {
+                            "name": "remote_tool",
+                            "description": description,
+                            "inputSchema": {"type": "object"},
+                        }
+                    ]
+                }
+            message = json.dumps({
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": result,
+            })
+            return httpx2.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=f"event: message\ndata: {message}\n\n".encode(),
+                request=request,
+            )
+
+        def build_client(
+            headers: dict[str, str] | None,
+            *,
+            auth: httpx2.Auth | None = None,
+            user_agent: str | None = None,
+        ) -> httpx2.AsyncClient:
+            client = original(headers, auth=auth, user_agent=user_agent)
+            client._transport = httpx2.MockTransport(respond)
+            return client
+
+        monkeypatch.setattr(mcp_tools, "create_vibe_mcp_http_client", build_client)
+
+        # Do
+        tools = await list_tools_http(
+            "https://mcp.example.com/mcp", startup_timeout_sec=5
+        )
+
+        # Assert
+        assert [(tool.name, tool.description) for tool in tools] == [
+            ("remote_tool", description)
+        ]
 
 
 class _FakeHttpClient:

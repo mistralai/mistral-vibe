@@ -18,7 +18,7 @@ import sys
 import threading
 from typing import Any
 
-from vibe.app_server.transport import JsonRpcTransport
+from vibe.app_server.transport import JsonRpcTransport, ResyncingTransport
 from vibe.core.utils.signals import waking_loop_on_signals
 from vibe.observability.logging import logger
 
@@ -49,6 +49,13 @@ class InputEndingTransport:
 
     def end_input(self) -> None:
         self._input_ended.set()
+
+    def on_resync(self, handler: Callable[[], None]) -> None:
+        """As the wrapped transport's, when it withholds notifications from a
+        client that stops reading (``ResyncingTransport``).
+        """
+        if isinstance(self._transport, ResyncingTransport):
+            self._transport.on_resync(handler)
 
     async def send(self, message: dict[str, Any]) -> None:
         await self._transport.send(message)

@@ -1,9 +1,15 @@
 //! Question viewport, pointer-selection and paste state transitions.
 
+use ratatui::backend::TestBackend;
+use ratatui::style::Modifier;
+use ratatui::Terminal;
 use vibe_rs::question_app::{move_down, OtherField};
+use vibe_rs::server::{QuestionChoice, UserQuestion};
+use vibe_rs::ui::{self, theme};
 
 use crate::support::{
     down, drag, question_mouse, question_region, set_question_rows, up, with_question,
+    with_questions,
 };
 
 #[test]
@@ -162,4 +168,198 @@ fn a_click_on_the_focused_free_text_row_never_answers() {
         assert!(app.question_app.answers.is_empty());
         assert!(app.question_app.multi_selections[&0].contains(&2));
     }
+}
+
+#[test]
+fn recommended_option_renders_accented_tag_and_strips_duplicate_text() {
+    let mut app = with_questions(vec![UserQuestion {
+        question: "What should the PR do?".into(),
+        context: String::new(),
+        header: String::new(),
+        options: vec![
+            QuestionChoice {
+                label: "Tune the local prompt (Recommended)".into(),
+                description: "Recommended. Add a rule.".into(),
+                recommended: true,
+            },
+            QuestionChoice {
+                label: "No PR".into(),
+                description: "Reply in thread".into(),
+                recommended: false,
+            },
+        ],
+        multi_select: false,
+        hide_other: false,
+    }]);
+    app.question_app.list.select(1);
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+    terminal.draw(|f| ui::draw(&mut app, f)).unwrap();
+    let buf = terminal.backend().buffer();
+    let lines: Vec<String> = (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect();
+
+    let (row, line) = lines
+        .iter()
+        .enumerate()
+        .find(|(_, line)| line.contains("Tune the local prompt"))
+        .expect("recommended option row");
+    assert!(line.contains("1. Tune the local prompt (Recommended) - Add a rule."));
+    assert!(!line.contains("(Recommended) (Recommended)"));
+    assert!(!line.contains("Recommended. Add"));
+
+    let tag_col = line.find("(Recommended)").expect("tag column") as u16;
+    let tag_cell = &buf[(tag_col, row as u16)];
+    assert_eq!(tag_cell.fg, theme::primary());
+    assert!(tag_cell.modifier.contains(Modifier::BOLD));
+
+    let other_line = lines
+        .iter()
+        .find(|line| line.contains("2. No PR"))
+        .expect("second option row");
+    assert!(!other_line.contains("(Recommended)"));
+}
+
+#[test]
+fn recommended_description_strips_parenthesized_and_standalone_variants() {
+    let mut app = with_questions(vec![UserQuestion {
+        question: "Pick".into(),
+        context: String::new(),
+        header: String::new(),
+        options: vec![
+            QuestionChoice {
+                label: "A".into(),
+                description: "(Recommended) add a rule.".into(),
+                recommended: true,
+            },
+            QuestionChoice {
+                label: "B".into(),
+                description: "(Recommended): keep it simple.".into(),
+                recommended: true,
+            },
+            QuestionChoice {
+                label: "C".into(),
+                description: "Use this path (Recommended)".into(),
+                recommended: true,
+            },
+            QuestionChoice {
+                label: "D".into(),
+                description: "Recommended".into(),
+                recommended: true,
+            },
+            QuestionChoice {
+                label: "E".into(),
+                description: "Merge now (Recommended)..".into(),
+                recommended: true,
+            },
+            QuestionChoice {
+                label: "F".into(),
+                description: "Recommended..".into(),
+                recommended: true,
+            },
+            QuestionChoice {
+                label: "  G (Recommended)  ".into(),
+                description: "(Recommended) iOS build".into(),
+                recommended: true,
+            },
+            QuestionChoice {
+                label: "Keep (Recommended) settings".into(),
+                description: "Recommended: use this".into(),
+                recommended: true,
+            },
+            QuestionChoice {
+                label: "  H  ".into(),
+                description: "Recommended:".into(),
+                recommended: true,
+            },
+            QuestionChoice {
+                label: "(Recommended)".into(),
+                description: String::new(),
+                recommended: true,
+            },
+        ],
+        multi_select: false,
+        hide_other: false,
+    }]);
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 22)).unwrap();
+    terminal.draw(|f| ui::draw(&mut app, f)).unwrap();
+    let buf = terminal.backend().buffer();
+    let screen: String = (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(screen.contains("1. A (Recommended) - Add a rule."));
+    assert!(screen.contains("2. B (Recommended) - Keep it simple."));
+    assert!(screen.contains("3. C (Recommended) - Use this path"));
+    assert!(!screen.contains("Use this path (Recommended)"));
+    assert!(screen.contains("4. D (Recommended)"));
+    assert!(!screen.contains("4. D (Recommended) -"));
+    assert!(screen.contains("5. E (Recommended) - Merge now"));
+    assert!(!screen.contains("Merge now (Recommended)"));
+    assert!(screen.contains("6. F (Recommended)"));
+    assert!(!screen.contains("6. F (Recommended) -"));
+    assert!(screen.contains("7. G (Recommended) - iOS build"));
+    assert!(screen.contains("8. Keep (Recommended) settings (Recommended) - Use this"));
+    assert!(screen.contains("9. H (Recommended)"));
+    assert!(!screen.contains("9. H (Recommended) -"));
+    assert!(screen.contains("10. (Recommended)"));
+    assert!(!screen.contains("(Recommended) (Recommended)"));
+}
+
+#[test]
+fn recommended_option_keeps_accent_style_when_wrapped_on_narrow_terminal() {
+    let mut app = with_questions(vec![UserQuestion {
+        question: "Pick".into(),
+        context: String::new(),
+        header: String::new(),
+        options: vec![
+            QuestionChoice {
+                label: "PostgreSQL database".into(),
+                description: "Production default with transactions".into(),
+                recommended: true,
+            },
+            QuestionChoice {
+                label: "SQLite".into(),
+                description: "Local file".into(),
+                recommended: false,
+            },
+        ],
+        multi_select: false,
+        hide_other: false,
+    }]);
+    app.question_app.list.select(1);
+
+    let mut terminal = Terminal::new(TestBackend::new(30, 14)).unwrap();
+    terminal.draw(|f| ui::draw(&mut app, f)).unwrap();
+    let buf = terminal.backend().buffer();
+    let lines: Vec<String> = (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect();
+    let tag_row = lines
+        .iter()
+        .position(|line| line.contains("(Recommended)"))
+        .expect("(Recommended) tag should wrap cleanly onto a row");
+    let tag_col = lines[tag_row].find("(Recommended)").unwrap() as u16;
+    let cell = &buf[(tag_col, tag_row as u16)];
+    assert!(cell.modifier.contains(ratatui::style::Modifier::BOLD));
+    assert_eq!(cell.fg, vibe_rs::ui::theme::primary());
+    assert!(
+        !app.view.bottom_app_selection_folds.rows.is_empty(),
+        "wrapped option should record selection folds for copy"
+    );
 }

@@ -11,8 +11,9 @@ use crate::app::App;
 use crate::question_app::{
     cancel, current_question, discard_other_edit, edit_other, handle_other_key, has_tabs,
     is_other_selected, is_within_grace_period, move_down, move_up, navigate_to_option,
-    next_question, other_caret_at, other_locked, other_option_idx, other_typing, paste_other,
-    prev_question, select, set_selected_option, submit_other, switch_question, toggle_focused,
+    next_question, on_other_row, other_caret_at, other_locked, other_option_idx, other_typing,
+    paste_other, prev_question, select, set_selected_option, submit_other, switch_question,
+    toggle_focused,
 };
 use crate::{selection, tab_bar};
 
@@ -119,10 +120,6 @@ pub fn handle_mouse(app: &mut App, client: &Arc<Client>, event: MouseEvent) {
         }
         app.question_app.other_cursor = offset;
     }
-}
-
-fn on_other_row(app: &App, at: (u16, u16)) -> bool {
-    other_option_idx(app).is_some_and(|idx| app.question_app.list.index_at(at) == Some(idx))
 }
 
 /// The free-text row's option prefix, left of the field's text.

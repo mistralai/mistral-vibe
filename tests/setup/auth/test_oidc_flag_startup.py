@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 
+import httpx
 import httpx2
 import pytest
+import respx
 
 from tests.conftest import build_test_vibe_config
 from vibe.core.platform_auth import (
@@ -218,8 +220,11 @@ async def test_workspace_override_searches_next_page(monkeypatch, tokens, discov
 
 @pytest.mark.asyncio
 async def test_discovery_failure_is_safe_and_not_cached(
-    monkeypatch, tokens, discovery, stored
+    monkeypatch, tokens, discovery, stored, respx_mock: respx.MockRouter
 ):
+    issuer_discovery = respx_mock.get(
+        f"{tokens.issuer}/.well-known/openid-configuration"
+    ).mock(return_value=httpx.Response(503))
     original = VibeAsyncHTTPClient.__init__
 
     def init(self, **kwargs):
@@ -231,6 +236,7 @@ async def test_discovery_failure_is_safe_and_not_cached(
     monkeypatch.setattr(VibeAsyncHTTPClient, "__init__", init)
     provider = CliOidcPlatformCredentialProvider(OidcTenantResolver())
     resolved = await provider.resolve(_API)
-    assert isinstance(resolved, PlatformCredentialRequired)
+    assert issuer_discovery.called
+    assert resolved == PlatformCredentialRequired(reason="transient")
     assert "token-secret" not in repr(resolved)
     assert stored[0].tenant is None

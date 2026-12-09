@@ -46,6 +46,7 @@ def test_local_desktop_file_guidance_preserves_the_selected_prompt(
         variant=variant,
         surface="desktop",
         loadable_skills={"desktop:desktop"},
+        final_message=False,
     )
 
     assert instructions == "\n\n".join([

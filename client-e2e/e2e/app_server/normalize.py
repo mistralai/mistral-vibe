@@ -89,6 +89,11 @@ def _normalize_request(request: Request, replacement_keys: dict[str, str]) -> Re
         request.method == "config/read" or request.method.startswith("hooks/")
     ) and isinstance(params.get("cwd"), str):
         params["cwd"] = "<cwd>"
+    # `/plugins` lists and toggles plugins as a session in the checkout resolves them.
+    if request.method.startswith("plugins/local/") and isinstance(
+        params.get("projectRoot"), str
+    ):
+        params["projectRoot"] = "<cwd>"
     # A key stored from a session names that session's folder.
     if request.method == "setup/store-credential" and isinstance(
         params.get("cwd"), str

@@ -20,7 +20,7 @@ from vibe.setup.auth._oidc_service import OidcService
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["start", "poll", "cancel", "probe", "clear"])
 async def test_disabled_oidc_never_constructs_service(monkeypatch, method):
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.setattr(OidcService, "from_env", lambda: pytest.fail("OIDC was loaded"))
     with pytest.raises(RequestFailure, match="disabled"):
         await SetupOidcHandler().dispatch(f"setup/oidc-{method}", {})
@@ -111,6 +111,7 @@ async def test_setup_status_flag_does_not_replace_api_key_presence(
         )
         assert status.oidc_enabled is True
         assert status.allow_mistral_api_key_setup is False
+        assert status.provider.allow_mistral_api_key_setup is False
         assert status.has_api_key is False
     finally:
         await client_transport.close()
@@ -140,8 +141,10 @@ async def test_setup_status_allows_mistral_api_key_setup_when_api_key_persisted_
         raw = await client.request("setup/status", {})
         assert raw["oidcEnabled"] is True
         assert raw["allowMistralApiKeySetup"] is True
+        assert raw["provider"]["allowMistralApiKeySetup"] is True
         status = validate_wire(SetupStatusResponse, raw)
         assert status.allow_mistral_api_key_setup is True
+        assert status.provider.allow_mistral_api_key_setup is True
     finally:
         await client_transport.close()
         await server_transport.close()
@@ -154,15 +157,17 @@ async def test_setup_status_omits_allow_mistral_api_key_setup_when_flag_off(
     """When ``VIBE_CLI_OIDC_ENABLED`` is off, ``allowMistralApiKeySetup`` is
     omitted on the wire so the default wire shape stays backward compatible.
     """
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     client, client_transport, server_transport = await setup_client(
         process_services=process_services
     )
     try:
         raw = await client.request("setup/status", {})
         assert "allowMistralApiKeySetup" not in raw
+        assert "allowMistralApiKeySetup" not in raw["provider"]
         status = validate_wire(SetupStatusResponse, raw)
         assert status.allow_mistral_api_key_setup is None
+        assert status.provider.allow_mistral_api_key_setup is None
     finally:
         await client_transport.close()
         await server_transport.close()
@@ -289,7 +294,7 @@ async def test_oidc_clear_allowed_for_legacy_unpersisted_oidc_with_flag_off_and_
         clear_oidc_token_cache,
     )
 
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
     monkeypatch.setenv("MISTRAL_API_KEY", "editor-key")
 
@@ -347,7 +352,7 @@ async def test_oidc_clear_allowed_when_persisted_oidc_and_flag_turned_off(monkey
     )
 
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     cleared = []
 
     async def fake_clear() -> None:
@@ -385,7 +390,7 @@ async def test_oidc_clear_allowed_with_flag_off_and_explicit_shell_api_key(monke
     )
 
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.setenv("MISTRAL_API_KEY", "editor-key")
     assert effective_cli_auth_mechanism() is AuthMechanism.API_KEY
 
@@ -429,7 +434,7 @@ async def test_oidc_service_clear_works_with_flag_off_and_clears_mechanism(monke
     from vibe.setup.auth._oidc_credentials import OidcCredentialStore
 
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
 
     class _EmptyStore(OidcCredentialStore):
         async def take_all(self) -> list:
@@ -463,7 +468,7 @@ async def test_oidc_service_clear_works_with_flag_off_and_explicit_shell_api_key
     from vibe.setup.auth._oidc_credentials import OidcCredentialStore
 
     write_persisted_auth_mechanism(AuthMechanism.OIDC)
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.setenv("MISTRAL_API_KEY", "editor-key")
     assert effective_cli_auth_mechanism() is AuthMechanism.API_KEY
 
@@ -726,6 +731,22 @@ async def test_oidc_rpc_device_flow_fields_are_additive_and_omitted_when_none(
     assert started == {"attemptId": "device-attempt", "flow": "device"}
     start_mock.assert_awaited_once_with(flow="device")
 
+    from vibe.app_server._setup_oidc import OidcStartParams
+
+    assert OidcStartParams().model_dump() == {}
+    assert OidcStartParams(flow="auto", delegated=True).model_dump() == {
+        "flow": "auto",
+        "delegated": True,
+    }
+
+    start_mock.reset_mock()
+    await handler.dispatch("setup/oidc-start", {"flow": "auto", "delegated": True})
+    start_mock.assert_awaited_once_with(flow="auto", delegated=True)
+
+    start_mock.reset_mock()
+    await handler.dispatch("setup/oidc-start", {"flow": "browser", "delegated": False})
+    start_mock.assert_awaited_once_with(flow="browser")
+
     polled = (
         await handler.dispatch("setup/oidc-poll", {"attemptId": "device-attempt"})
     ).model_dump()
@@ -818,3 +839,218 @@ async def test_oidc_rpc_auto_device_fallback_emits_browser_authorization_url_on_
         assert "expiresIn" not in polled
     finally:
         await handler.close()
+
+
+@pytest.mark.asyncio
+async def test_setup_status_allows_api_key_setup_for_pinned_and_custom_consoles(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.setenv("VIBE_CUSTOM_CONSOLE_URL", "https://console.acme.internal")
+    client, client_transport, server_transport = await setup_client(
+        process_services=process_services
+    )
+    try:
+        raw = await client.request("setup/status", {})
+        assert raw["oidcEnabled"] is True
+        assert raw["allowMistralApiKeySetup"] is True
+        assert raw["provider"]["allowMistralApiKeySetup"] is True
+        assert raw["pinnedConsoleUrl"] == "https://console.acme.internal"
+    finally:
+        await client_transport.close()
+        await server_transport.close()
+
+
+@pytest.mark.asyncio
+async def test_setup_status_hides_oidc_enabled_but_reports_api_key_gate_for_desktop_connection(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """Desktop connections keep ``oidcEnabled`` hidden in ``setup/status``
+    while still receiving ``allowMistralApiKeySetup=False`` (top-level and
+    per-provider) so status matches ``setup/store-credential``'s rejection.
+    """
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    client, client_transport, server_transport = await setup_client(
+        entrypoint="desktop", process_services=process_services
+    )
+    try:
+        raw = await client.request("setup/status", {})
+        assert "oidcEnabled" not in raw
+        assert raw["allowMistralApiKeySetup"] is False
+        assert raw["provider"]["allowMistralApiKeySetup"] is False
+        status = validate_wire(SetupStatusResponse, raw)
+        assert status.oidc_enabled is False
+        assert status.allow_mistral_api_key_setup is False
+        assert status.provider.allow_mistral_api_key_setup is False
+    finally:
+        await client_transport.close()
+        await server_transport.close()
+
+
+@pytest.mark.asyncio
+async def test_setup_status_checks_offered_mistral_provider_for_api_key_gating(
+    monkeypatch: pytest.MonkeyPatch, config_dir, process_services: ProcessServices
+) -> None:
+    """When the active provider is non-Mistral and ``setup/status`` offers the
+    default Mistral SaaS provider, each provider view carries its own
+    ``allowMistralApiKeySetup`` flag (allowed for the non-Mistral provider,
+    gated for the offered Mistral SaaS provider) while the top-level field
+    keeps reflecting the offered Mistral provider.
+    """
+    import tomli_w
+
+    from tests.conftest import get_base_config
+
+    base = get_base_config()
+    base["providers"].append({
+        "name": "custom",
+        "api_base": "https://custom.example/v1",
+        "api_key_env_var": "CUSTOM_API_KEY",
+    })
+    base["models"].append({
+        "name": "custom-model",
+        "provider": "custom",
+        "alias": "custom-model",
+    })
+    base["active_model"] = "custom-model"
+    (config_dir / "config.toml").write_text(tomli_w.dumps(base), encoding="utf-8")
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+
+    client, client_transport, server_transport = await setup_client(
+        process_services=process_services
+    )
+    try:
+        raw = await client.request("setup/status", {})
+        assert raw["provider"]["name"] == "custom"
+        assert raw["provider"]["allowMistralApiKeySetup"] is True
+        assert raw["mistralProvider"]["name"] == "mistral"
+        assert raw["mistralProvider"]["allowMistralApiKeySetup"] is False
+        assert raw["oidcEnabled"] is True
+        assert raw["allowMistralApiKeySetup"] is False
+    finally:
+        await client_transport.close()
+        await server_transport.close()
+
+
+@pytest.mark.asyncio
+async def test_setup_status_has_api_key_ignores_oidc_for_non_mistral_provider_reusing_mistral_env_var(
+    monkeypatch: pytest.MonkeyPatch, config_dir, process_services: ProcessServices
+) -> None:
+    import tomli_w
+
+    from tests.conftest import get_base_config
+
+    base = get_base_config()
+    base["providers"].append({
+        "name": "generic-proxy",
+        "api_base": "https://proxy.acme.internal/v1",
+        "api_key_env_var": "MISTRAL_API_KEY",
+        "backend": "generic",
+    })
+    base["models"].append({
+        "name": "proxy-model",
+        "provider": "generic-proxy",
+        "alias": "proxy-model",
+    })
+    base["active_model"] = "proxy-model"
+    (config_dir / "config.toml").write_text(tomli_w.dumps(base), encoding="utf-8")
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+
+    client, client_transport, server_transport = await setup_client(
+        process_services=process_services
+    )
+    try:
+        raw = await client.request("setup/status", {})
+        assert raw["provider"]["name"] == "generic-proxy"
+        assert raw["provider"]["allowMistralApiKeySetup"] is True
+        assert raw["mistralProvider"]["allowMistralApiKeySetup"] is False
+        assert raw["hasApiKey"] is False
+    finally:
+        await client_transport.close()
+        await server_transport.close()
+
+
+@pytest.mark.parametrize(
+    "api_base", ["https://api.eu.mistral.ai/v1", "https://api.us.mistral.ai/v1"]
+)
+@pytest.mark.asyncio
+async def test_regional_mistral_hosts_allow_api_key_setup_and_store_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+    config_dir,
+    process_services: ProcessServices,
+    api_base: str,
+) -> None:
+    """New installs targeting regional Mistral hosts (``api.eu.mistral.ai``,
+    ``api.us.mistral.ai``) get ``allowMistralApiKeySetup=True`` and complete
+    API-key setup cleanly without OIDC intercepting it.
+    """
+    import tomli_w
+
+    from tests.conftest import get_base_config
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        read_persisted_auth_mechanism,
+    )
+
+    base = get_base_config()
+    for provider in base["providers"]:
+        if provider["name"] == "mistral":
+            provider["api_base"] = api_base
+    (config_dir / "config.toml").write_text(tomli_w.dumps(base), encoding="utf-8")
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+
+    client, client_transport, server_transport = await setup_client(
+        entrypoint="cli", process_services=process_services
+    )
+    try:
+        raw = await client.request("setup/status", {})
+        assert raw["provider"]["apiBase"] == api_base
+        assert raw.get("oidcEnabled", False) is False
+        assert raw["allowMistralApiKeySetup"] is True
+        assert raw["provider"]["allowMistralApiKeySetup"] is True
+
+        stored = await client.request(
+            "setup/store-credential",
+            {"provider": "mistral", "apiKey": "regional-api-key"},
+        )
+        assert stored["outcome"] == "completed"
+        assert stored["cliAuthMechanism"] == "api_key"
+        assert read_persisted_auth_mechanism() is AuthMechanism.API_KEY
+    finally:
+        await client_transport.close()
+        await server_transport.close()
+
+
+@pytest.mark.asyncio
+async def test_regional_mistral_host_with_preserve_api_base_disables_oidc_in_setup_status(
+    monkeypatch: pytest.MonkeyPatch, config_dir, process_services: ProcessServices
+) -> None:
+    import tomli_w
+
+    from tests.conftest import get_base_config
+
+    base = get_base_config()
+    for provider in base["providers"]:
+        if provider["name"] == "mistral":
+            provider["api_base"] = "https://api.eu.mistral.ai/v1"
+            provider["preserve_api_base"] = True
+    (config_dir / "config.toml").write_text(tomli_w.dumps(base), encoding="utf-8")
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "1")
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+
+    client, client_transport, server_transport = await setup_client(
+        process_services=process_services
+    )
+    try:
+        raw = await client.request("setup/status", {})
+        assert raw.get("oidcEnabled", False) is False
+        assert raw["allowMistralApiKeySetup"] is True
+        assert raw["provider"]["allowMistralApiKeySetup"] is True
+    finally:
+        await client_transport.close()
+        await server_transport.close()

@@ -158,8 +158,8 @@ async def complete_once(  # noqa: PLR0913 - one request knob each, all keyword-o
     compiled = _compile_reasoning(model, config)
     route = LocalModelRoute(
         model=model.name,
-        # top_p belongs to the model's own temperature: Mistral rejects it
-        # alongside greedy sampling.
+        # top_p belongs to the model's own temperature, not to an override. The
+        # Mistral adapter sends top_p 1 on greedy requests itself.
         temperature=model.temperature if temperature is None else temperature,
         top_p=model.top_p if temperature is None else None,
         thinking=profile_thinking(compiled) if thinking is None else thinking,

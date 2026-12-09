@@ -1,0 +1,20 @@
+[
+ {
+  "method": "setup/oidc-start",
+  "params": {
+   "removeStoredApiKey": true
+  }
+ },
+ {
+  "method": "setup/oidc-poll",
+  "params": {
+   "attemptId": "mig-2"
+  }
+ },
+ {
+  "method": "setup/oidc-cancel",
+  "params": {
+   "attemptId": "mig-2"
+  }
+ }
+]

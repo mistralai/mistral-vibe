@@ -155,9 +155,11 @@ pub fn open_page(app: &mut App, row: Row) {
 pub fn open_page_with(app: &mut App, row: Row, versions: Vec<SkillVersion>) {
     highlight(app, &row);
     let label = String::new();
+    let searched = !app.skills_browser.search.query.is_empty();
     app.skills_browser.opening = Some(Opening::Page {
         row: row.clone(),
         label,
+        searched,
     });
     let event = Event::Page {
         row,

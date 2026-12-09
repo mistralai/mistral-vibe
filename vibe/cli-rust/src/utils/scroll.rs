@@ -25,21 +25,38 @@ pub fn ease_scroll(current: u16, target: u16) -> u16 {
     }
 }
 
-/// While scrolled up or `dragging`, absorb the document's height change into the
-/// scroll-up offset so the viewport keeps showing the same lines as content streams in.
+/// While scrolled up or `dragging`, absorb the rows `growth` added below the viewport into the
+/// scroll-up offsets, a held top's `pin` included, so the viewport keeps showing the same lines.
 pub fn absorb_growth(
     scroll: &mut u16,
     target: &mut u16,
-    total: u16,
-    last_total: u16,
+    pin: &mut Option<u16>,
+    growth: i64,
     dragging: bool,
 ) {
     if *target == 0 && !dragging {
         return;
     }
-    let delta = (total as i32 - last_total as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    let delta = growth.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
     *target = target.saturating_add_signed(delta);
     *scroll = scroll.saturating_add_signed(delta);
+    *pin = pin.map(|held| held.saturating_add_signed(delta));
+}
+
+/// While older history is `paging` in, keep `target` on the top (`max_scroll`). `pin` holds the
+/// last frame's top; a target below it means something scrolled down, which releases the pin.
+/// A fitting transcript's top is 0, which no target goes below: `View::to_bottom` and a downward
+/// `scroll_chat` release it explicitly.
+pub fn hold_top(pin: &mut Option<u16>, target: &mut u16, max_scroll: u16, paging: bool) {
+    let Some(held) = *pin else {
+        return;
+    };
+    if *target < held {
+        *pin = None;
+        return;
+    }
+    *target = max_scroll;
+    *pin = paging.then_some(max_scroll);
 }
 
 /// A toggled entry held steady through the relayout its toggle causes.

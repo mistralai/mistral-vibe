@@ -466,7 +466,10 @@ fn runs_post_tool_hook_after_programmatic_approval() {
             ),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe(tool_result_committed(turn_id, &tool_action, hooked_result))
+                .observe(with_duration(
+                    tool_result_committed(turn_id, &tool_action, hooked_result),
+                    1,
+                ))
                 .observe(tool_execution_finished(turn_id, call_id, outer_result)),
         )
         .only_action();
@@ -539,7 +542,7 @@ async function main() {
         first_result.clone(),
         running(turn_id)
             .keep(&second_approval)
-            .observe_tool_result(&first_tool, &first_result),
+            .observe_tool_result(&first_tool, &first_result, 1),
     );
 
     let program_result = json!(["approved contents", "permission_denied"]);
@@ -793,7 +796,7 @@ fn rejects_approval_result_targeting_programmatic_tool_action() {
             tool_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(&tool_action, &tool_result)
+                .observe_tool_result(&tool_action, &tool_result, 1)
                 .observe(tool_execution_finished(
                     turn_id,
                     call_id,
@@ -858,7 +861,7 @@ fn rejects_repeated_programmatic_approval_result_without_redispatching_tool() {
             tool_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(&tool_action, &tool_result)
+                .observe_tool_result(&tool_action, &tool_result, 1)
                 .observe(tool_execution_finished(
                     turn_id,
                     call_id,
@@ -1316,7 +1319,7 @@ async function main() {
     let allowed_result = file_read_success(&allowed_tool, "public contents");
     let expected = running(turn_id)
         .dispatch(llm_call(1))
-        .observe_tool_result(&allowed_tool, &allowed_result)
+        .observe_tool_result(&allowed_tool, &allowed_result, 1)
         .observe_tool_execution_finished(call_id, outer_result);
 
     let next_completion = runtime.apply(allowed_result, expected).only_action();

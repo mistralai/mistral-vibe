@@ -26,6 +26,9 @@ pub async fn background_boot(
     // A failed initialize is the handshake's failure to surface (its
     // `Failed` event degrades the TUI instead of exiting), so the handshake
     // re-runs it when no version came back.
-    params.pre_initialized = crate::startup::initialize_connection(&client).await.ok();
+    // A shared connection arrives initialized: `initialize` may only be called once.
+    if params.pre_initialized.is_none() {
+        params.pre_initialized = crate::startup::initialize_connection(&client).await.ok();
+    }
     crate::startup::handshake(client, ready_tx, trust_rx, params).await;
 }

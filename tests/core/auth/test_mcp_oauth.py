@@ -1830,6 +1830,222 @@ class TestPerformOAuthLogin:
         assert fp == Fingerprint.compute(srv)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("source", "configured", "requested"),
+        [
+            ("as", ["openid", "profile"], "openid profile"),
+            ("as", [], "openid profile email read write admin offline_access"),
+            ("prm", ["read"], "read"),
+            ("prm", [], "read write admin"),
+            ("www-authenticate", ["read"], "read"),
+            ("www-authenticate", [], "read write admin"),
+        ],
+    )
+    async def test_login_requests_the_configured_scopes(
+        self,
+        memory_keyring: _MemoryKeyring,
+        source: str,
+        configured: list[str],
+        requested: str,
+    ) -> None:
+        # VIBE-6550: no SDK scope source may widen configured scopes; an empty list keeps the SDK's choice.
+        advertised = ["read", "write", "admin"]
+        as_scopes = [
+            "openid",
+            "profile",
+            "email",
+            "read",
+            "write",
+            "admin",
+            "offline_access",
+        ]
+        port = _free_port()
+        server_url = "https://mcp.example.com/mcp"
+        as_url = "https://as.example.com"
+        srv = _oauth_server(
+            name="demo", url=server_url, scopes=configured, redirect_port=port
+        )
+        authorize_urls: list[str] = []
+
+        async def on_url(url: str) -> None:
+            authorize_urls.append(url)
+            qs = urllib.parse.urlparse(url).query
+            state = urllib.parse.parse_qs(qs)["state"][0]
+
+            async def fire() -> None:
+                await _send_callback(port, f"code=THE_CODE&state={state}")
+
+            asyncio.get_event_loop().create_task(fire())
+
+        challenge_scope = (
+            f' scope="{" ".join(advertised)}",' if source == "www-authenticate" else ""
+        )
+        mcp_calls = {"n": 0}
+
+        def mcp_response(_request: httpx.Request) -> httpx.Response:
+            mcp_calls["n"] += 1
+            if mcp_calls["n"] > 1:
+                return httpx.Response(200, json={"ok": True})
+            return httpx.Response(
+                401,
+                headers={
+                    "WWW-Authenticate": (
+                        f"Bearer{challenge_scope} resource_metadata="
+                        '"https://mcp.example.com/.well-known/oauth-protected-resource"'
+                    )
+                },
+            )
+
+        prm: dict[str, object] = {
+            "resource": server_url,
+            "authorization_servers": [as_url],
+        }
+        if source == "prm":
+            prm["scopes_supported"] = advertised
+        asm: dict[str, object] = {
+            "issuer": as_url,
+            "authorization_endpoint": f"{as_url}/authorize",
+            "token_endpoint": f"{as_url}/token",
+            "registration_endpoint": f"{as_url}/register",
+            "response_types_supported": ["code"],
+            "code_challenge_methods_supported": ["S256"],
+        }
+        if source == "as":
+            asm["scopes_supported"] = as_scopes
+
+        async with respx.mock(assert_all_called=False) as router:
+            router.post(server_url).mock(side_effect=mcp_response)
+            router.get(
+                "https://mcp.example.com/.well-known/oauth-protected-resource"
+            ).mock(return_value=httpx.Response(200, json=prm))
+            router.get(
+                "https://as.example.com/.well-known/oauth-authorization-server"
+            ).mock(return_value=httpx.Response(200, json=asm))
+            register_route = router.post(f"{as_url}/register").mock(
+                return_value=httpx.Response(
+                    201,
+                    json={
+                        "client_id": "dcr-client-id",
+                        "redirect_uris": [f"http://127.0.0.1:{port}/callback"],
+                        "token_endpoint_auth_method": "none",
+                    },
+                )
+            )
+            router.post(f"{as_url}/token").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "access_token": "ACCESS_TOKEN",
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                    },
+                )
+            )
+            router.route(host="127.0.0.1").pass_through()
+
+            await perform_oauth_login(srv, on_url=on_url)
+
+        registration = json.loads(register_route.calls.last.request.content)
+        assert registration["scope"] == requested
+        authorize_query = urllib.parse.parse_qs(
+            urllib.parse.urlparse(authorize_urls[-1]).query
+        )
+        assert authorize_query["scope"] == [requested]
+
+    @pytest.mark.asyncio
+    async def test_a_scope_step_up_adds_the_challenged_scope_to_the_configured_ones(
+        self, memory_keyring: _MemoryKeyring
+    ) -> None:
+        port = _free_port()
+        server_url = "https://mcp.example.com/mcp"
+        as_url = "https://as.example.com"
+        srv = _oauth_server(
+            name="demo", url=server_url, scopes=["read"], redirect_port=port
+        )
+        storage = KeyringTokenStorage(alias="demo")
+        await storage.set_tokens(
+            OAuthToken(access_token="READ_ONLY", expires_in=3600, scope="read")
+        )
+        await storage.set_client_info(
+            OAuthClientInformationFull(
+                client_id="dcr-client-id",
+                redirect_uris=[f"http://127.0.0.1:{port}/callback"],  # type: ignore[list-item]
+                token_endpoint_auth_method="none",
+            )
+        )
+        authorize_urls: list[str] = []
+
+        async def on_url(url: str) -> None:
+            authorize_urls.append(url)
+            qs = urllib.parse.urlparse(url).query
+            state = urllib.parse.parse_qs(qs)["state"][0]
+
+            async def fire() -> None:
+                await _send_callback(port, f"code=THE_CODE&state={state}")
+
+            asyncio.get_event_loop().create_task(fire())
+
+        def _step_up(request: httpx.Request) -> httpx.Response:
+            if request.headers["authorization"] == "Bearer READ_ONLY":
+                return httpx.Response(
+                    403,
+                    headers={
+                        "WWW-Authenticate": (
+                            'Bearer error="insufficient_scope", scope="read admin", '
+                            'resource_metadata="https://mcp.example.com'
+                            '/.well-known/oauth-protected-resource"'
+                        )
+                    },
+                )
+            return httpx.Response(200, json={"ok": True})
+
+        async with respx.mock(assert_all_called=False) as router:
+            router.post(server_url).mock(side_effect=_step_up)
+            router.get(
+                "https://mcp.example.com/.well-known/oauth-protected-resource"
+            ).mock(
+                return_value=httpx.Response(
+                    200,
+                    json={"resource": server_url, "authorization_servers": [as_url]},
+                )
+            )
+            router.get(
+                "https://as.example.com/.well-known/oauth-authorization-server"
+            ).mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "issuer": as_url,
+                        "authorization_endpoint": f"{as_url}/authorize",
+                        "token_endpoint": f"{as_url}/token",
+                        "response_types_supported": ["code"],
+                        "code_challenge_methods_supported": ["S256"],
+                    },
+                )
+            )
+            router.post(f"{as_url}/token").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "access_token": "READ_ADMIN",
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                    },
+                )
+            )
+            router.route(host="127.0.0.1").pass_through()
+
+            await perform_oauth_login(srv, on_url=on_url)
+
+        authorize_query = urllib.parse.parse_qs(
+            urllib.parse.urlparse(authorize_urls[-1]).query
+        )
+        assert authorize_query["scope"] == ["read admin"]
+        tokens = await storage.get_tokens()
+        assert tokens is not None
+        assert tokens.access_token == "READ_ADMIN"
+
+    @pytest.mark.asyncio
     async def test_confidential_dcr_registration_authenticates_with_basic(
         self, memory_keyring: _MemoryKeyring
     ) -> None:

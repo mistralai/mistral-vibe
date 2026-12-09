@@ -10,6 +10,7 @@ import pytest
 from tests.stubs.fake_sign_in import SIGNED_IN_PRINCIPAL, FakeSignIn
 from tests.stubs.process_services import FakeOrgConfigServer
 from vibe.app_server._org_config_service import (
+    ORG_CONFIG_OPEN_REFRESH_AFTER_S,
     ORG_CONFIG_POLICY,
     DiskOrgConfigStore,
     OrgConfigKey,
@@ -67,6 +68,97 @@ async def test_a_held_copy_is_served_without_a_fetch() -> None:
     assert await service.load(_KEY) == 'theme = "nord"\n'
     assert server.fetches == 0
     await service.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("age_s", "fetches"),
+    [
+        (ORG_CONFIG_OPEN_REFRESH_AFTER_S - 1, 0),
+        (ORG_CONFIG_OPEN_REFRESH_AFTER_S + 1, 1),
+    ],
+)
+async def test_a_start_refreshes_a_held_copy_older_than_a_minute(
+    age_s: float, fetches: int
+) -> None:
+    # An admin's change reaches a session opened a minute later. The start
+    # does not wait for that refresh: it opens on the copy held.
+    server = FakeOrgConfigServer()
+    server.serve('theme = "dark"\n')
+    held = Cached('theme = "nord"\n', stored_at=_NOW - age_s)
+    service = _service(server, _Store(held))
+
+    assert await service.ensure(_KEY) is None
+    assert await service.load(_KEY) == 'theme = "nord"\n'
+    await service._cache.settled(_KEY, timeout_s=1)
+
+    assert server.fetches == fetches
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_a_turn_refreshes_a_held_copy_only_once_ten_minutes_old() -> None:
+    server = FakeOrgConfigServer()
+    held = Cached(
+        'theme = "nord"\n', stored_at=_NOW - 2 * ORG_CONFIG_OPEN_REFRESH_AFTER_S
+    )
+    service = _service(server, _Store(held))
+    await service.load(_KEY)
+
+    service.followed(_KEY).check()
+    await service._cache.settled(_KEY, timeout_s=1)
+
+    assert server.fetches == 0
+    await service.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("age_s", "fetches"),
+    [
+        (ORG_CONFIG_OPEN_REFRESH_AFTER_S - 1, 0),
+        (ORG_CONFIG_OPEN_REFRESH_AFTER_S + 1, 1),
+    ],
+)
+async def test_a_picker_read_refreshes_a_held_copy_older_than_a_minute(
+    age_s: float, fetches: int
+) -> None:
+    server = FakeOrgConfigServer()
+    server.serve('theme = "dark"\n')
+    service = _service(
+        server, _Store(Cached('theme = "nord"\n', stored_at=_NOW - age_s))
+    )
+
+    await service.check_on_open(_KEY)
+    await service._cache.settled(_KEY, timeout_s=1)
+
+    assert server.fetches == fetches
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_a_picker_read_fetches_a_copy_never_held_unless_a_fetch_just_failed() -> (
+    None
+):
+    # A session that opened without one gets it from a later read, once the
+    # failed fetch may be retried.
+    server = FakeOrgConfigServer()
+    service = _service(server, _Store())
+    assert await service.ensure(_KEY) is not None
+
+    await service.check_on_open(_KEY)
+    await service.check_on_open(None)
+    await service._cache.settled(_KEY, timeout_s=1)
+    assert server.fetches == 1
+
+    server.serve('theme = "dark"\n')
+    retried = _service(server, _Store())
+    await retried.check_on_open(_KEY)
+    await retried._cache.settled(_KEY, timeout_s=1)
+
+    assert await retried.load(_KEY) == 'theme = "dark"\n'
+    await service.close()
+    await retried.close()
 
 
 @pytest.mark.asyncio

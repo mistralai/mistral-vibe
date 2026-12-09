@@ -5,10 +5,11 @@ The crates.io package `crossterm` 0.29.0, extracted unchanged (its sha256, `d8b9
 ## Patches
 
 - `src/event/sys/unix/parse.rs`: decode xterm modifyOtherKeys keys, `CSI 27 ; modifiers ; codepoint ~`, as the matching `CSI codepoint ; modifiers u` key, with xterm's Meta bit mapped to crossterm's. tmux sends that form for Shift+Enter in its default `extended-keys-format xterm`; upstream 0.29.0 drops the whole sequence. Taken from openai-oss-forks/crossterm `b138e8ae0c` and `741b262aaa`, with their tests. Upstream: crossterm-rs/crossterm#1180, PRs #1178 and #1182.
+- `.gitignore`: drop `**/Cargo.lock`, so the release sync's `git add` keeps the package's `Cargo.lock` in the public tree.
 - `Cargo.toml`: `[lints.rust] warnings = "allow"`, the silence a registry dependency gets, so upstream's own warnings stay out of Vibe's build.
 
 ## Changing it
 
-Keep every other file byte-identical to the package, line endings included (most sources are CRLF): verify by extracting the `.crate` from the registry cache and comparing. List each patch above, with its reason and upstream reference. Run crossterm's parser tests with `cargo test --manifest-path vendor/crossterm/Cargo.toml --target-dir /tmp/crossterm-target --lib event::sys::unix::parse`.
+Keep every other file byte-identical to the package, line endings included (most sources are CRLF; `cli-rust/.gitattributes` turns off line-ending conversion under `vendor/`). List each patch above, with its reason and upstream reference: `vibe/tests/test_vendored_sources.py` fails when a file differs from `UPSTREAM.sha256` (the sha256 of every file in the package) without being listed, or a listed patch matches upstream again. Regenerate `UPSTREAM.sha256` only when moving to another upstream release, from the extracted `.crate`: `find . -type f | sed 's|^\./||' | LC_ALL=C sort | while read f; do shasum -a 256 "$f"; done`. Run crossterm's parser tests with `cargo test --manifest-path vendor/crossterm/Cargo.toml --target-dir /tmp/crossterm-target --lib event::sys::unix::parse`.
 
 Delete this directory, the `[patch.crates-io]` entry and the pin once a crossterm release carries every patch listed here.

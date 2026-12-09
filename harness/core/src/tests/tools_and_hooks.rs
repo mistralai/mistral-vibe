@@ -553,6 +553,227 @@ fn invalid_provided_tool_hook_arguments_use_the_resolved_catalog() {
     );
 }
 
+/// The schema an app's tool usually has: its fields, without
+/// `"additionalProperties": false`.
+fn refund_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "order_id": {"type": "string"},
+            "dry_run": {"type": "boolean", "default": false},
+        },
+        "required": ["order_id"],
+    })
+}
+
+/// The transition after a pre-tool hook continues the model's `billing.refund`
+/// call, made with `model_arguments`, with `effective_arguments`.
+fn refund_pre_hook_continue(
+    input_schema: Value,
+    model_arguments: Value,
+    effective_arguments: Value,
+) -> Value {
+    let mut config = config_with_direct_tool_hooks();
+    config.capabilities.tool_groups = serde_json::from_value(json!([{
+        "name": "billing",
+        "tools": [{
+            "name": "refund",
+            "description": "Refund an order.",
+            "input_schema": input_schema,
+            "exposure": "direct",
+        }],
+    }]))
+    .expect("provided tool configuration is valid");
+    let mut session = HarnessSession::create(config).expect("session creates");
+    let started = accepted_value(session.apply(input(
+        1,
+        user_message("turn-refund-hook", "refund order 42", "queue"),
+    )));
+    let completion_action_id = dispatched_action_id(&started).to_string();
+    let hook_pending = accepted_value(session.apply(input(
+        2,
+        json!({
+            "type": "completion_succeeded",
+            "action_id": completion_action_id,
+            "result": {
+                "parts": [{
+                    "type": "tool_call",
+                    "id": "call-refund-hook",
+                    "name": "refund",
+                    "arguments_json": model_arguments.to_string(),
+                }],
+                "finish_reason": "tool_call",
+                "usage": {"input_tokens": 0, "output_tokens": 20, "total_tokens": 20, "cached_input_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0},
+            },
+        }),
+    )));
+    let hook_action_id = dispatched_action_id(&hook_pending).to_string();
+    accepted_value(session.apply(input(
+        3,
+        json!({
+            "type": "hook_completed",
+            "action_id": hook_action_id,
+            "result": {
+                "hook": "pre_tool_call",
+                "output": {"type": "continue", "effective_arguments": effective_arguments},
+            },
+        }),
+    )))
+}
+
+///
+/// *Prepare*: A provided tool whose schema does not forbid other fields is waiting on a pre-tool hook.
+/// *Do*: Continue the hook with a misspelt field, `dryrun` for `dry_run`.
+/// *Assert*: The call fails without running, as for any other invalid hook arguments, and the
+/// failure names the field the hook meant.
+///
+#[test]
+fn pre_tool_hook_fields_the_tool_does_not_declare_fail_the_call() {
+    // Prepare
+    let schema = refund_schema();
+
+    // Do
+    let failed = refund_pre_hook_continue(
+        schema,
+        json!({"order_id": "42"}),
+        json!({"order_id": "42", "dryrun": true}),
+    );
+
+    // Assert
+    let message = "A pre_tool_call hook returned arguments for `billing.refund` that do not \
+                   satisfy its input schema: Additional properties are not allowed ('dryrun' was \
+                   unexpected). Allowed fields: order_id, dry_run. Use \"dry_run\" instead of \
+                   \"dryrun\". The tool did not run.";
+    let transition = &failed["transition"];
+    let result = json!({
+        "type": "failure",
+        "content": [{"type": "text", "text": message}],
+        "error": {
+            "code": "pre_tool_call_arguments_invalid",
+            "message": message,
+            "retryable": false,
+            "details": null,
+        },
+    });
+    assert_eq!(
+        transition["observations"],
+        json!([
+            {
+                "type": "warning",
+                "turn_id": "turn-refund-hook",
+                "code": "pre_tool_call_arguments_invalid",
+                "message": message,
+                "details": {
+                    "call_id": "call-refund-hook",
+                    "tool": "billing.refund",
+                    "hook_binding_ids": ["pre-tool"],
+                },
+            },
+            {
+                "type": "tool_result_committed",
+                "turn_id": "turn-refund-hook",
+                "action_id": transition["observations"][1]["action_id"],
+                "call_id": "call-refund-hook",
+                "call": {
+                    "type": "provided",
+                    "group_name": "billing",
+                    "tool_name": "refund",
+                    "arguments": {"order_id": "42"},
+                },
+                "result": result,
+            },
+            {
+                "type": "tool_execution_finished",
+                "turn_id": "turn-refund-hook",
+                "call_id": "call-refund-hook",
+                "result": result,
+            },
+        ])
+    );
+    let directives = &transition["next"]["directives"];
+    assert_eq!(directives.as_array().map(Vec::len), Some(1));
+    assert_eq!(directives[0]["action"]["type"], "llm_call");
+    assert_eq!(
+        directives[0]["action"]["model_input"]["messages"]["messages"][1],
+        json!({
+            "role": "tool",
+            "tool_call_id": "call-refund-hook",
+            "name": "refund",
+            "outcome": "failure",
+            "content": [{"type": "text", "text": message}],
+        })
+    );
+    assert_eq!(
+        transition["turn"],
+        json!({"status": "running", "turn_id": "turn-refund-hook"})
+    );
+}
+
+///
+/// *Prepare*: A provided tool is waiting on a pre-tool hook, on a call where the model sent a
+/// field the tool does not declare.
+/// *Do*: Continue the hook with that field and a misspelt one, `dryrun` for `dry_run`.
+/// *Assert*: The failure lists only the fields the tool declares: the model's extra field passes
+/// the check but is not offered as one to use.
+///
+#[test]
+fn pre_tool_hook_refusal_lists_only_the_declared_fields() {
+    // Prepare
+    let schema = refund_schema();
+
+    // Do
+    let failed = refund_pre_hook_continue(
+        schema,
+        json!({"order_id": "42", "reason": "late"}),
+        json!({"order_id": "42", "reason": "late", "dryrun": true}),
+    );
+
+    // Assert
+    assert_eq!(
+        failed["transition"]["observations"][0]["message"],
+        "A pre_tool_call hook returned arguments for `billing.refund` that do not satisfy its \
+         input schema: Additional properties are not allowed ('dryrun' was unexpected). Allowed \
+         fields: order_id, dry_run. Use \"dry_run\" instead of \"dryrun\". The tool did not run."
+    );
+}
+
+///
+/// *Prepare*: A provided tool is waiting on a pre-tool hook, for each case where a field outside
+/// the schema's `properties` is allowed: the model sent it, or the schema allows other fields.
+/// *Do*: Continue the hook with arguments that hold that field.
+/// *Assert*: The tool runs with the hook's arguments.
+///
+#[test]
+fn pre_tool_hook_fields_the_model_sent_or_the_schema_allows_run_the_tool() {
+    let mut open_schema = refund_schema();
+    open_schema["additionalProperties"] = json!(true);
+    let cases = [
+        (
+            "the model sent the field",
+            refund_schema(),
+            json!({"order_id": "42", "reason": "late"}),
+            json!({"order_id": "42", "reason": "late", "dry_run": true}),
+        ),
+        (
+            "the schema allows other fields",
+            open_schema,
+            json!({"order_id": "42"}),
+            json!({"order_id": "42", "reason": "late"}),
+        ),
+    ];
+    for (case, schema, model_arguments, effective_arguments) in cases {
+        // Do
+        let continued =
+            refund_pre_hook_continue(schema, model_arguments, effective_arguments.clone());
+
+        // Assert
+        assert_eq!(continued["transition"]["observations"], json!([]), "{case}");
+        let action = &continued["transition"]["next"]["directives"][0]["action"];
+        assert_eq!(action["type"], "provided_tool_call", "{case}");
+        assert_eq!(action["call"]["arguments"], effective_arguments, "{case}");
+    }
+}
+
 ///
 /// *Prepare*: A direct filesystem call is pending at the Runtime boundary.
 /// *Do*: Report successful structured output that violates the Core-owned output schema.
@@ -729,6 +950,7 @@ fn restored_direct_pre_tool_skip_commits_failure_without_runtime_execution() {
     assert_eq!(observations.len(), 2);
     assert_eq!(observations[0]["type"], "tool_result_committed");
     assert_eq!(observations[0]["call_id"], "call-direct-skip");
+    assert!(observations[0].get("duration_ms").is_none());
     assert_eq!(observations[0]["result"]["type"], "failure");
     assert_eq!(observations[0]["result"]["error"]["code"], "tool_skipped");
     assert_eq!(
@@ -818,18 +1040,22 @@ fn direct_hook_failures_commit_only_the_hook_error() {
     )));
 
     // Assert
-    for (result, call_id, code, message) in [
+    // The tool never ran after the pre-tool hook failed; after the post-tool
+    // hook failed, it had run from input 3 to input 4.
+    for (result, call_id, code, message, duration_ms) in [
         (
             &pre_failed,
             "call-direct-pre-failure",
             "pre_hook_failed",
             "pre hook denied the call",
+            None,
         ),
         (
             &post_failed,
             "call-direct-post-failure",
             "post_hook_failed",
             "post hook rejected the result",
+            Some(1),
         ),
     ] {
         let observations = result["transition"]["observations"]
@@ -838,6 +1064,10 @@ fn direct_hook_failures_commit_only_the_hook_error() {
         assert_eq!(observations.len(), 2);
         assert_eq!(observations[0]["type"], "tool_result_committed");
         assert_eq!(observations[0]["call_id"], call_id);
+        assert_eq!(
+            observations[0].get("duration_ms").and_then(Value::as_u64),
+            duration_ms
+        );
         assert_eq!(observations[0]["result"]["type"], "failure");
         assert_eq!(observations[0]["result"]["error"]["code"], code);
         assert_eq!(observations[0]["result"]["content"][0]["text"], message);

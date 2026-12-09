@@ -27,10 +27,12 @@ runtime connection moves. Ownership stays as in
   subagent takes its source's runtime. Every later
   open follows the saved owner, read apart from the rest of `meta.json`, and is
   never retried on the other runtime. The app server drives target Sessions
-  through the Session API, and gives them a
-  core-only binding (file tools, host `bash`, background processes and plain
-  subagents, which bind to their root's folder and credential); what
-  they do not support yet
+  through the Session API, serving file tools, host `bash`, background
+  processes, host-configured MCP servers, Mistral connectors, skills, and
+  subagents (plain ones and the agents folders' agent types, which bind to
+  their root's folder, and to their root's credential unless they run on
+  another Mistral provider); what they do not support yet (such as plugins,
+  hooks, and MCP Apps)
   is refused with `NOT_IMPLEMENTED` and reason `target_runtime_unsupported`.
 - **Direct calls are gaps.** On that path, a direct call to a runtime object is
   allowed only where the Session API has no procedure or field for the request.
@@ -38,11 +40,15 @@ runtime connection moves. Ownership stays as in
 - **No product extension point.** Vibe-only data does not become a Session API
   extension. Data the runtime produces becomes a Session API field. The app
   server keeps its own per-Session data in its files in the Session folder
-  (`meta.json`, `tool-calls.jsonl`; see [0006](0006-local-sessions.md)),
+  (`meta.json`, `tool-calls.jsonl`, and a target Session's
+  `host-effects.jsonl`; see [0006](0006-local-sessions.md)),
   recomputes what it can from history, and sends data that belongs to a history
   entry as optional annotations on the request that creates the entry, with the
   `vibe.*` keys `_vibe_annotations` names. The local runtime's `vibe.*`
-  extension items are a stopgap for the same data. One exception, not a gap:
+  extension items are a stopgap for the same data. A target Session keeps no
+  entry annotations yet, so there a message's display content rides whole in
+  its first content block's `meta` under `vibe.userDisplayContent`, the same
+  kind of stopgap until the Session API takes annotations. One exception, not a gap:
   the model and tool facts of a target Session reach the app server through
   the runtime's in-process observability interface, because the runtime runs
   in the app server's process (the "Model and tool facts" row of

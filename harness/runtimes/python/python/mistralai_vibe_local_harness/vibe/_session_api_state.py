@@ -19,6 +19,7 @@ Two pieces of memory carry what one state cannot tell:
 
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from itertools import compress, count, islice
 from operator import is_not
 from typing import Any, cast
@@ -27,6 +28,7 @@ from pydantic import JsonValue
 
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     ApprovalCallback,
+    BackgroundProcess,
     CancelledTermination,
     CompletedTermination,
     FailedTermination,
@@ -71,6 +73,10 @@ from mistralai_vibe_local_harness.vibe._session_api_entries import (
     skeleton_position_ids,
 )
 from mistralai_vibe_local_harness.vibe._storage import SessionApiFactsV1
+from mistralai_vibe_local_harness.vibe._summary_checkpoint import (
+    SUMMARY_CHECKPOINT_KIND,
+    summary_checkpoint_details,
+)
 
 _PAGE_CURSOR_PREFIX = "index:"
 
@@ -121,7 +127,11 @@ class HistoryIndex:
     A position is assigned once, the first time an entry ID is seen, and never
     changes. A tool record reserves its call and result positions together, so
     a result that arrives after later entries keeps the position next to its
-    call.
+    call. An entry that first appears before positioned ones, such as a summary
+    replacing the turns before them, takes a position left free by removed
+    entries between its neighbours when there is one. Such a reuse only follows
+    a cut that removed those entries, after which a reader reads the history
+    again rather than continuing from the positions it had read.
     """
 
     positions: dict[str, int] = field(default_factory=dict)
@@ -135,6 +145,24 @@ class HistoryIndex:
         self.positions[entry_id] = assigned
         self.next_index += 1
         return assigned
+
+    def place_between(
+        self, entry_ids: Sequence[str], after: int, before: int, taken: set[int]
+    ) -> None:
+        """Position ``entry_ids`` in order between positions ``after`` and ``before``.
+
+        Uses the free positions closest to ``before``; positions at the end
+        when there are not enough.
+        """
+        free = [index for index in range(before - 1, after, -1) if index not in taken]
+        if len(free) < len(entry_ids):
+            for entry_id in entry_ids:
+                self.position(entry_id)
+            return
+        for entry_id, index in zip(
+            entry_ids, reversed(free[: len(entry_ids)]), strict=True
+        ):
+            self.positions[entry_id] = index
 
     def reserve_tool(self, entry_id: str) -> tuple[int, int]:
         call_id = entry_id + TOOL_CALL_SUFFIX
@@ -447,12 +475,54 @@ class SessionApiView:
         # read are positioned already.
         start = unchanged_prefix(self._observed, entries)
         self._observed = entries
+        positions = self.history_index.positions
+        placed = len(positions)
+        after = next(
+            (
+                positions[api_id]
+                for raw in reversed(entries[:start])
+                for api_id in reversed(history_position_ids(raw))
+                if api_id in positions
+            ),
+            -1,
+        )
+        waiting: list[str] = []
         for raw in entries[start:]:
             for api_id in history_position_ids(raw):
-                self.history_index.position(api_id)
+                known = positions.get(api_id)
+                if known is None:
+                    waiting.append(api_id)
+                    continue
+                if waiting:
+                    self._place_before(entries, waiting, after, known)
+                    waiting = []
+                after = known
+        for api_id in waiting:
+            self.history_index.position(api_id)
         ended = self.turns.observe(state.latest_turn)
-        if ended or self.history_index.next_index != next_index:
+        if (
+            ended
+            or len(positions) != placed
+            or self.history_index.next_index != next_index
+        ):
             self._facts = None
+
+    def _place_before(
+        self,
+        entries: Sequence[JsonObject],
+        entry_ids: list[str],
+        after: int,
+        before: int,
+    ) -> None:
+        """Position new entries that appear before the entry at ``before``."""
+        positions = self.history_index.positions
+        taken = {
+            positions[api_id]
+            for raw in entries
+            for api_id in history_position_ids(raw)
+            if api_id in positions
+        }
+        self.history_index.place_between(entry_ids, after, before, taken)
 
     def all_facts(self) -> SessionApiFactsV1:
         if self._facts is None:
@@ -820,6 +890,7 @@ class SessionApiView:
             usage=usage_from_public(state),
             context_tokens=context_from_public(state),
             retrying=retrying_from_public(state),
+            background_processes=processes_from_public(state),
         )
 
 
@@ -887,6 +958,21 @@ def retrying_from_public(state: PublicSessionState) -> RetryState | None:
     )
 
 
+def processes_from_public(state: PublicSessionState) -> list[BackgroundProcess]:
+    return [
+        BackgroundProcess(
+            process_id=process.process_id,
+            command=process.command,
+            status=process.status,
+            exit_code=process.exit_code,
+            started_at=round(
+                datetime.fromisoformat(process.created_at).timestamp() * 1000
+            ),
+        )
+        for process in state.background_processes
+    ]
+
+
 def usage_from_public(state: PublicSessionState) -> SessionTokenUsage | None:
     """The Session API usage of ``state``, or None before any usage is reported.
 
@@ -910,9 +996,9 @@ def context_from_public(state: PublicSessionState) -> int | None:
     usage or reporting no input, or a change of model facts, of the compaction
     model's window or of image delivery; the Vibe gauge keeps showing it), a reading
     with no input, the all-zero reading a compaction leaves, or a reading taken before
-    a later rewind. A model change with the same facts keeps the reading. A Session
-    saved by a Vibe that predates the mark keeps the reading of the previous model
-    until its next reply.
+    a later rewind or summary. A model change with the same facts keeps the reading.
+    A Session saved by a Vibe that predates the mark keeps the reading of the previous
+    model until its next reply.
     """
     session = state.session
     context_usage = session.context_usage
@@ -928,14 +1014,47 @@ def context_from_public(state: PublicSessionState) -> int | None:
 
 
 def _rewound_since_reading(entries: Sequence[JsonObject]) -> bool:
-    """Whether a rewind came after the latest committed reply."""
+    """Whether a rewind or a summary cut the context after the latest committed reply.
+
+    A rewind and a summary from a message end the history with their
+    checkpoint. A summary up to a message starts it instead and keeps the
+    replies after the message, so a reply only measures the summarized context
+    when it came after the cut, which the checkpoint's ``updatedAt`` records.
+    """
+    replied_at: object = None
     for raw in history_scan_backward(entries):
-        entry_type = raw.get("type")
-        if entry_type == "checkpoint" and raw.get("kind") == "rewind":
+        if raw.get("type") == "checkpoint" and raw.get("kind") == "rewind":
+            return True
+        details = summary_checkpoint_details(raw)
+        if details is not None and details.scope == "from_here":
             return True
         if _committed_reply_entry(raw):
-            return False
-    return False
+            replied_at = raw.get("createdAt")
+            break
+    cut_at = _summarized_up_to_at(entries)
+    if cut_at is None:
+        return False
+    return not isinstance(replied_at, int) or replied_at < cut_at
+
+
+def _summarized_up_to_at(entries: Sequence[JsonObject]) -> int | None:
+    """When a summary up to a message cut the history it starts, if one does.
+
+    Reads the first entry's skeleton first, so a history that does not start
+    with a summary checkpoint reads no stored chunk; the checkpoint's own
+    details then say whether it summarized up to a message.
+    """
+    _, entry_type, kind, *_ = next(
+        history_skeletons(entries), (None, None, None, None, 0, 0, None)
+    )
+    if entry_type != "checkpoint" or kind != SUMMARY_CHECKPOINT_KIND:
+        return None
+    first = entries[0]
+    details = summary_checkpoint_details(first)
+    cut_at = first.get("updatedAt")
+    if details is None or details.scope != "up_to_here" or not isinstance(cut_at, int):
+        return None
+    return cut_at
 
 
 def _committed_reply_entry(raw: JsonObject) -> bool:

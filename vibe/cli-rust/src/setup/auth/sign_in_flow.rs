@@ -16,6 +16,39 @@ pub enum SignInStatus {
     Completed,
 }
 
+/// Outcome of local stored API key removal after a CLI OIDC migration completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredApiKeyRemoval {
+    Removed,
+    AccountMismatch,
+    Unverified,
+    Failed,
+    Skipped,
+}
+
+impl StoredApiKeyRemoval {
+    pub fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "removed" => Some(Self::Removed),
+            "account_mismatch" => Some(Self::AccountMismatch),
+            "unverified" => Some(Self::Unverified),
+            "failed" => Some(Self::Failed),
+            "skipped" => Some(Self::Skipped),
+            _ => None,
+        }
+    }
+
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::Removed => "removed",
+            Self::AccountMismatch => "account_mismatch",
+            Self::Unverified => "unverified",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
 /// Events from the browser sign-in flow.
 #[derive(Debug, Clone)]
 pub enum SignInEvent {
@@ -34,6 +67,7 @@ pub enum SignInEvent {
     },
     OidcCompleted {
         cli_auth_mechanism: Option<CliAuthMechanism>,
+        stored_api_key_removal: Option<StoredApiKeyRemoval>,
     },
     Failed {
         message: String,

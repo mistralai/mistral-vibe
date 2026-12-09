@@ -173,7 +173,7 @@ async fn close_app_server(state: &Arc<Mutex<RunState>>) {
         let mut state = state.lock().unwrap();
         (state.client.clone(), state.connection.take())
     };
-    if let (Some(client), Some(Connection::Child(child))) = (client, connection) {
+    if let (Some(client), Some(Connection::Process(child))) = (client, connection) {
         client.close_stdin().await;
         child.wait_with_grace().await;
     }

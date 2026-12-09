@@ -6,7 +6,7 @@ from the runtime's raw entries, so the projection lives here, outside both.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast, get_args
 
@@ -15,6 +15,14 @@ from vibe.app_server._approval_permissions import with_grant_scope
 from vibe.app_server._effect_output_cap import capped_effect_entry
 from vibe.app_server._loop_prompt import project_loop_message
 from vibe.app_server._plugin_mention import plugin_hint_indices
+from vibe.app_server._pr_auto_fix import (
+    SET_PR_AUTO_FIX_APPROVAL_REASON,
+    SET_PR_AUTO_FIX_TOOL_NAME,
+)
+from vibe.app_server._pr_auto_merge import (
+    SET_PR_AUTO_MERGE_TOOL_NAME,
+    set_pr_auto_merge_approval_reason,
+)
 from vibe.app_server._session_message import project_session_message
 from vibe.app_server._skill_invocation import (
     invoked_skill_payloads,
@@ -32,6 +40,7 @@ from vibe.app_server._unified_tool_projection import (
 from vibe.app_server.models import (
     AgentResultOutcome,
     ApprovalCallbackDetail,
+    ApprovalDecisionType,
     CompletedEffectState,
     GenericEffectDetail,
     PublicCallbackEntry,
@@ -146,6 +155,25 @@ def approval_call_display(tool_name: str) -> EffectCallDisplay:
     )
 
 
+# The permission resolver remembers no answer for these tools, so their card
+# offers none that claims to.
+_NEVER_REMEMBERED = frozenset({
+    f"vibe.{SET_PR_AUTO_FIX_TOOL_NAME}",
+    f"vibe.{SET_PR_AUTO_MERGE_TOOL_NAME}",
+})
+# Why a tool's card asks, from its arguments, for a card the Runtime sent
+# without a reason.
+_APPROVAL_REASONS: dict[str, Callable[[object], str]] = {
+    f"vibe.{SET_PR_AUTO_FIX_TOOL_NAME}": lambda _: SET_PR_AUTO_FIX_APPROVAL_REASON,
+    f"vibe.{SET_PR_AUTO_MERGE_TOOL_NAME}": set_pr_auto_merge_approval_reason,
+}
+_ONE_CALL_CHOICES = frozenset({
+    ApprovalDecisionType.APPROVE,
+    ApprovalDecisionType.DENY,
+    ApprovalDecisionType.CANCEL_TURN,
+})
+
+
 def with_approval_display[HistoryEntryT: PublicHistoryEntry](
     entry: HistoryEntryT,
 ) -> HistoryEntryT:
@@ -157,12 +185,29 @@ def with_approval_display[HistoryEntryT: PublicHistoryEntry](
     if not isinstance(effect, GenericEffectDetail):
         return entry
     display = approval_call_display(effect.tool_name)
-    if effect.display == display:
+    choices = (
+        [choice for choice in entry.detail.choices if choice in _ONE_CALL_CHOICES]
+        if effect.tool_name in _NEVER_REMEMBERED
+        else entry.detail.choices
+    )
+    approval_reason = _APPROVAL_REASONS.get(effect.tool_name)
+    reason = entry.detail.reason or (
+        None if approval_reason is None else approval_reason(effect.input)
+    )
+    if (
+        effect.display == display
+        and choices == entry.detail.choices
+        and reason == entry.detail.reason
+    ):
         return entry
     return entry.model_copy(
         update={
             "detail": entry.detail.model_copy(
-                update={"effect": effect.model_copy(update={"display": display})}
+                update={
+                    "effect": effect.model_copy(update={"display": display}),
+                    "choices": choices,
+                    "reason": reason,
+                }
             )
         }
     )

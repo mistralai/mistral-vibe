@@ -56,13 +56,14 @@ fn call_read_file(
         .only_action()
 }
 
-/// Fails the tool call and requires Core to ask the model again.
+/// Fails the tool call, `duration_ms` after it was sent, and requires Core to ask the model again.
 fn fail_and_continue(
     runtime: &mut SynchronousRuntime,
     turn_id: &str,
     tool: &Value,
     message: &str,
     next_iteration: u64,
+    duration_ms: u64,
 ) -> Value {
     let failure = file_read_failure(tool, message);
     runtime
@@ -70,18 +71,25 @@ fn fail_and_continue(
             failure.clone(),
             running(turn_id)
                 .dispatch(llm_call(next_iteration))
-                .observe_completed_tool_result(tool, &failure),
+                .observe_completed_tool_result(tool, &failure, duration_ms),
         )
         .only_action()
 }
 
-/// Fails the tool call and requires Core to complete the turn with `repeated_tool_failure`.
-fn fail_and_stop(runtime: &mut SynchronousRuntime, turn_id: &str, tool: &Value, message: &str) {
+/// Fails the tool call, `duration_ms` after it was sent, and requires Core to complete the turn
+/// with `repeated_tool_failure`.
+fn fail_and_stop(
+    runtime: &mut SynchronousRuntime,
+    turn_id: &str,
+    tool: &Value,
+    message: &str,
+    duration_ms: u64,
+) {
     let failure = file_read_failure(tool, message);
     runtime.apply(
         failure.clone(),
         completed(turn_id, vec![json!({"type": "text", "text": STOP_MESSAGE})])
-            .observe_completed_tool_result(tool, &failure)
+            .observe_completed_tool_result(tool, &failure, duration_ms)
             .observe(turn_completed_at_repeated_failure(turn_id)),
     );
 }
@@ -97,7 +105,7 @@ fn fail_one_short_of_the_limit(
     for iteration in 1..u64::from(LIMIT) {
         let call_id = format!("call-{iteration}");
         let tool = call_read_file(runtime, turn_id, &completion, &call_id, arguments.clone());
-        completion = fail_and_continue(runtime, turn_id, &tool, READ_ERROR, iteration);
+        completion = fail_and_continue(runtime, turn_id, &tool, READ_ERROR, iteration, 1);
     }
     completion
 }
@@ -127,7 +135,7 @@ fn identical_failures_up_to_the_limit_complete_the_turn_and_the_next_turn_counts
     );
 
     // Do
-    fail_and_stop(&mut runtime, turn_id, &tool, READ_ERROR);
+    fail_and_stop(&mut runtime, turn_id, &tool, READ_ERROR, 1);
     let next_turn_id = "turn-after-repeated-failure";
     let completion = runtime
         .apply(
@@ -140,7 +148,7 @@ fn identical_failures_up_to_the_limit_complete_the_turn_and_the_next_turn_counts
     let tool = call_read_file(&mut runtime, next_turn_id, &completion, "call-4", arguments);
 
     // Assert
-    fail_and_continue(&mut runtime, next_turn_id, &tool, READ_ERROR, 1);
+    fail_and_continue(&mut runtime, next_turn_id, &tool, READ_ERROR, 1, 1);
 }
 
 ///
@@ -164,7 +172,7 @@ fn a_different_error_restarts_the_failure_count() {
         "call-1",
         arguments.clone(),
     );
-    let mut completion = fail_and_continue(&mut runtime, turn_id, &tool, READ_ERROR, 1);
+    let mut completion = fail_and_continue(&mut runtime, turn_id, &tool, READ_ERROR, 1, 1);
 
     // Do
     for (iteration, call_id) in [(2, "call-2"), (3, "call-3")] {
@@ -175,13 +183,19 @@ fn a_different_error_restarts_the_failure_count() {
             call_id,
             arguments.clone(),
         );
-        completion =
-            fail_and_continue(&mut runtime, turn_id, &tool, "permission denied", iteration);
+        completion = fail_and_continue(
+            &mut runtime,
+            turn_id,
+            &tool,
+            "permission denied",
+            iteration,
+            1,
+        );
     }
     let tool = call_read_file(&mut runtime, turn_id, &completion, "call-4", arguments);
 
     // Assert
-    fail_and_stop(&mut runtime, turn_id, &tool, "permission denied");
+    fail_and_stop(&mut runtime, turn_id, &tool, "permission denied", 1);
 }
 
 ///
@@ -207,7 +221,7 @@ fn a_call_with_other_arguments_does_not_count() {
     );
 
     // Assert
-    fail_and_continue(&mut runtime, turn_id, &tool, READ_ERROR, 3);
+    fail_and_continue(&mut runtime, turn_id, &tool, READ_ERROR, 3, 1);
 }
 
 ///
@@ -241,14 +255,22 @@ fn an_error_that_quotes_a_receipt_keeps_its_file() {
                 &call_id,
                 arguments.clone(),
             );
-            completion = fail_and_continue(&mut runtime, turn_id, &tool, &quote(file), iteration);
+            completion =
+                fail_and_continue(&mut runtime, turn_id, &tool, &quote(file), iteration, 1);
         }
 
         // Do
         let tool = call_read_file(&mut runtime, turn_id, &completion, "call-3", arguments);
 
         // Assert
-        fail_and_continue(&mut runtime, turn_id, &tool, &quote("/reports/new.json"), 3);
+        fail_and_continue(
+            &mut runtime,
+            turn_id,
+            &tool,
+            &quote("/reports/new.json"),
+            3,
+            1,
+        );
     }
 }
 
@@ -277,7 +299,7 @@ fn a_success_restarts_the_failure_count() {
             success.clone(),
             running(turn_id)
                 .dispatch(llm_call(3))
-                .observe_completed_tool_result(&tool, &success),
+                .observe_completed_tool_result(&tool, &success, 1),
         )
         .only_action();
 
@@ -285,7 +307,7 @@ fn a_success_restarts_the_failure_count() {
     let tool = call_read_file(&mut runtime, turn_id, &completion, "call-4", arguments);
 
     // Assert
-    fail_and_continue(&mut runtime, turn_id, &tool, READ_ERROR, 4);
+    fail_and_continue(&mut runtime, turn_id, &tool, READ_ERROR, 4, 1);
 }
 
 ///
@@ -312,7 +334,7 @@ fn pending_steering_defers_the_repeated_failure_stop() {
         failure.clone(),
         running(turn_id)
             .dispatch(llm_call(3))
-            .observe_completed_tool_result(&tool, &failure)
+            .observe_completed_tool_result(&tool, &failure, 2)
             .observe(turn_steered(turn_id, "the file is in docs/")),
     );
 }
@@ -342,7 +364,7 @@ fn pending_notification_defers_the_repeated_failure_stop() {
         failure.clone(),
         running(turn_id)
             .dispatch(llm_call(3))
-            .observe_completed_tool_result(&tool, &failure)
+            .observe_completed_tool_result(&tool, &failure, 2)
             .observe(notification_delivered(
                 turn_id,
                 observed_notification(&notice),
@@ -388,7 +410,7 @@ fn fail_all_but_the_last(
         }
         runtime.apply(
             failure.clone(),
-            expected.observe_completed_tool_result(tool, &failure),
+            expected.observe_completed_tool_result(tool, &failure, index as u64 + 1),
         );
     }
     last
@@ -420,7 +442,7 @@ fn identical_parallel_failures_in_one_reply_count_each_call() {
     let last = fail_all_but_the_last(&mut runtime, turn_id, tools, READ_ERROR);
 
     // Assert
-    fail_and_stop(&mut runtime, turn_id, &last, READ_ERROR);
+    fail_and_stop(&mut runtime, turn_id, &last, READ_ERROR, 4);
 }
 
 ///
@@ -445,13 +467,13 @@ fn identical_failures_count_each_call_across_replies() {
         &arguments,
     );
     let last = fail_all_but_the_last(&mut runtime, turn_id, tools, READ_ERROR);
-    let completion = fail_and_continue(&mut runtime, turn_id, &last, READ_ERROR, 1);
+    let completion = fail_and_continue(&mut runtime, turn_id, &last, READ_ERROR, 1, 2);
 
     // Do
     let tool = call_read_file(&mut runtime, turn_id, &completion, "call-3", arguments);
 
     // Assert
-    fail_and_stop(&mut runtime, turn_id, &tool, READ_ERROR);
+    fail_and_stop(&mut runtime, turn_id, &tool, READ_ERROR, 1);
 }
 
 ///
@@ -482,11 +504,11 @@ fn a_parallel_success_restarts_the_failure_count() {
         success.clone(),
         running(turn_id)
             .keep(&failing)
-            .observe_completed_tool_result(&succeeding, &success),
+            .observe_completed_tool_result(&succeeding, &success, 1),
     );
 
     // Assert
-    fail_and_continue(&mut runtime, turn_id, &failing, READ_ERROR, 3);
+    fail_and_continue(&mut runtime, turn_id, &failing, READ_ERROR, 3, 2);
 }
 
 ///
@@ -511,7 +533,7 @@ fn a_checkpoint_restore_keeps_the_failure_count() {
     runtime.restore_checkpoint_value(checkpoint, limited_config());
 
     // Assert
-    fail_and_stop(&mut runtime, turn_id, &tool, READ_ERROR);
+    fail_and_stop(&mut runtime, turn_id, &tool, READ_ERROR, 0);
 }
 
 ///
@@ -572,7 +594,7 @@ fn a_program_retrying_a_failing_call_stops_before_the_call_past_the_limit() {
                 failure.clone(),
                 running(turn_id)
                     .dispatch(runtime_tool("file_system.read_file", arguments.clone()))
-                    .observe_tool_result(&read, &failure),
+                    .observe_tool_result(&read, &failure, 1),
             )
             .only_action();
     }
@@ -603,7 +625,7 @@ fn a_program_retrying_a_failing_call_stops_before_the_call_past_the_limit() {
     runtime.apply(
         failure.clone(),
         completed(turn_id, vec![json!({"type": "text", "text": STOP_MESSAGE})])
-            .observe_tool_result(&read, &failure)
+            .observe_tool_result(&read, &failure, 1)
             .observe(json!({
                 "type": "tool_result_committed",
                 "turn_id": turn_id,

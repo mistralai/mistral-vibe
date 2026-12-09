@@ -9,9 +9,13 @@ from typing import cast
 from pydantic import JsonValue
 
 from mistralai_vibe_local_harness.vibe._errors import HarnessForkEntryNotFoundError
-from mistralai_vibe_local_harness.vibe._projection import SKIPPED_USER_MESSAGE_OUTCOME
+from mistralai_vibe_local_harness.vibe._projection import (
+    SKIPPED_USER_MESSAGE_OUTCOME,
+    content_is_injected,
+)
 from mistralai_vibe_local_harness.vibe._storage import (
     InteropHistoryMessageV1,
+    InteropUserMessageV1,
     ManagedProcessV1,
     PluginLockV1,
     SessionMetadataV1,
@@ -38,6 +42,7 @@ def history_for_fork(
     *,
     include_entry: bool,
     public_entries: Sequence[Mapping[str, object]] = (),
+    checkpoint: Mapping[str, JsonValue] | None = None,
 ) -> list[InteropHistoryMessageV1]:
     if entry_id is None:
         return list(history)
@@ -51,7 +56,7 @@ def history_for_fork(
         # A skipped message has no answer: keeping it keeps nothing more.
         return list(history[:skipped])
     if not include_entry:
-        return list(history[:anchor])
+        return list(history[: injected_turn_start(checkpoint, history, anchor)])
 
     end = next(
         (
@@ -179,6 +184,111 @@ def skipped_user_anchor(
     return len(history)
 
 
+def injected_turn_public_anchor(
+    history: Sequence[InteropHistoryMessageV1],
+    anchor: int,
+    public_entries: Sequence[Mapping[str, object]],
+    turn_id: str,
+    before_entry_id: str | None = None,
+) -> int | None:
+    """Where the host-injected Turn ``turn_id`` opened by ``history[anchor]`` starts.
+
+    Such a Turn has no user entry in public history: its first entry starts it.
+    A Turn that published nothing leaves no trace there: the Host that started
+    it names the public entry that followed it, ``before_entry_id``. Without
+    one, nothing public followed it, so it can only be cut when no later message
+    from the user follows it in ``history``: the public cut is then the end.
+    Later host-injected Turns that published nothing do not stop the cut.
+    ``None`` when ``history[anchor]`` is not host-injected, or the cut cannot be
+    placed.
+    """
+    message = history[anchor]
+    if not isinstance(message, InteropUserMessageV1) or not content_is_injected(
+        message.content
+    ):
+        return None
+    cut = injected_turn_public_cut(public_entries, turn_id, before_entry_id)
+    if (
+        cut == len(public_entries)
+        and before_entry_id is None
+        and any(
+            isinstance(later, InteropUserMessageV1)
+            and not content_is_injected(later.content)
+            for later in history[anchor + 1 :]
+        )
+    ):
+        # Nothing names where a Turn that published nothing ended.
+        return None
+    return cut
+
+
+def injected_turn_public_cut(
+    public_entries: Sequence[Mapping[str, object]],
+    turn_id: str,
+    before_entry_id: str | None,
+) -> int | None:
+    """Where the host-injected Turn ``turn_id`` starts in public history.
+
+    Its first entry, or, when it published none, the entry ``before_entry_id``
+    the Host names after it, or the end without one. ``None`` when public
+    history does not hold ``before_entry_id``.
+    """
+    first = next(
+        (
+            index
+            for index, entry in enumerate(public_entries)
+            if entry.get("turnId") == turn_id
+        ),
+        None,
+    )
+    if first is not None:
+        return first
+    if before_entry_id is None:
+        return len(public_entries)
+    return next(
+        (
+            index
+            for index, entry in enumerate(public_entries)
+            if entry.get("id") == before_entry_id
+        ),
+        None,
+    )
+
+
+def injected_turn_start(
+    checkpoint: Mapping[str, JsonValue] | None,
+    history: Sequence[InteropHistoryMessageV1],
+    anchor: int,
+) -> int:
+    """Where the host-injected Turn opened by ``history[anchor]`` starts.
+
+    The Core puts the context delivered with a Turn before its start message,
+    in the same Turn group: a cut at the message alone would keep that context,
+    which belongs to the Turn. ``anchor`` for any other message, or without the
+    checkpoint ``history`` was read from.
+    """
+    message = history[anchor]
+    if (
+        checkpoint is None
+        or not isinstance(message, InteropUserMessageV1)
+        or not content_is_injected(message.content)
+    ):
+        return anchor
+    groups = [
+        cast(dict[str, JsonValue], item).get("turn_index")
+        if isinstance(item, dict)
+        else None
+        for item in checkpoint_messages(dict(checkpoint))
+    ]
+    group = groups[anchor] if anchor < len(groups) else None
+    if group is None:
+        return anchor
+    start = anchor
+    while start > 0 and groups[start - 1] == group:
+        start -= 1
+    return start
+
+
 def turn_public_start(
     public_entries: Sequence[Mapping[str, object]], anchor: int
 ) -> int:
@@ -189,8 +299,11 @@ def turn_public_start(
     the message removes them too, and stops at any other entry. Older sessions
     recorded notices that name no Turn: those are taken by position, the
     pre_agent notices directly before the message, unless the Turn's own named
-    notices came first, as they belong to an earlier Turn then.
+    notices came first, as they belong to an earlier Turn then. A cut at the
+    end opens no Turn there, and stays where it is.
     """
+    if anchor == len(public_entries):
+        return anchor
     turn = public_entries[anchor].get("turnId")
     start = anchor
     named = False
@@ -214,15 +327,22 @@ def public_fork_cut(
     entry_id: str | None,
     *,
     include_entry: bool,
+    turn_id: str | None = None,
+    before_entry_id: str | None = None,
 ) -> int:
     """Where a fork at ``entry_id`` cuts public history; the fork keeps what precedes it.
 
-    Without an entry, or for an entry public history no longer holds, nothing
-    is cut.
+    With ``turn_id``, ``entry_id`` names the host-injected message that opened
+    that Turn, cut before as ``injected_turn_public_cut`` places it, whatever
+    ``include_entry`` says. Without an entry, or for an entry public history no
+    longer holds, nothing is cut.
     """
     end = len(public_entries)
     if entry_id is None:
         return end
+    if turn_id is not None:
+        cut = injected_turn_public_cut(public_entries, turn_id, before_entry_id)
+        return end if cut is None else turn_public_start(public_entries, cut)
     anchor = next(
         (
             index

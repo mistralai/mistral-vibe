@@ -42,6 +42,7 @@ _DIRECT_SESSION_ERROR_CODES: dict[str, ProtocolErrorCode] = {
     "callback_rejected": ProtocolErrorCode.INVALID_PARAMS,
     "configuration_rejected": ProtocolErrorCode.INVALID_PARAMS,
     "history_entry_conflict": ProtocolErrorCode.CONFLICT,
+    "summary_conflict": ProtocolErrorCode.CONFLICT,
     "turn_queue_edit_conflict": ProtocolErrorCode.CONFLICT,
 }
 

@@ -10,19 +10,24 @@ use crate::utils::transcript_cache::{
     EntryGeometry, LayoutEntry, TranscriptCache, TranscriptLayout,
 };
 
+/// The most rows a layout keeps: rows are `u16`, and the banner and scroll math sit on top.
+const MAX_ROWS: u32 = 60_000;
+
 /// `None` when an uncached layout grows past `limit` rows: it stops there and stores nothing.
+/// Past [`MAX_ROWS`], only the newest entries that fit are laid out.
 pub(super) fn build<'a>(
     cache: &'a mut TranscriptCache,
     markdown_cache: &mut markdown::MarkdownCache,
     expanded: &HashSet<String>,
     transcript: &Transcript,
     (paused, raw, details): (bool, bool, Option<DetailsContext>),
-    limit: u16,
+    limit: Option<u16>,
 ) -> Option<&'a TranscriptLayout> {
     let width = cache.width();
     let revision = transcript.revision();
     if cache.layout(revision).is_none() {
-        let mut top = 0u16;
+        let mut top = 0u32;
+        let mut tops = Vec::new();
         let mut entries = Vec::new();
         let mut queue_top = None;
         let mut prompts = Vec::new();
@@ -63,6 +68,7 @@ pub(super) fn build<'a>(
                 queue_top = Some(top);
             }
             let entry_expanded = entry.is_open(expanded);
+            let pastes = entry.pastes_open(expanded);
             let group_expanded = entry
                 .group
                 .as_ref()
@@ -80,13 +86,15 @@ pub(super) fn build<'a>(
             .wrapping_add(u64::from(step.is_some()) * 8)
             .wrapping_add(u64::from(step.is_some_and(|step| step.expanded)) * 4)
             .wrapping_add(u64::from(step.is_some_and(|step| step.first(entry.index))) * 2)
-            .wrapping_add(u64::from(step.is_some_and(|step| step.last(entry.index))));
+            .wrapping_add(u64::from(step.is_some_and(|step| step.last(entry.index))))
+            .wrapping_add(pastes.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let geometry = cache.geometry(entry.index, key, || {
                 let rendered = entry::render(
                     &entry,
                     width,
                     entry::ExpansionView {
                         entry: entry_expanded,
+                        pastes,
                         group: group_expanded,
                         raw,
                         details: step,
@@ -105,19 +113,38 @@ pub(super) fn build<'a>(
                     prewrapped,
                 }
             });
+            tops.push(top);
             entries.push(LayoutEntry {
                 index: entry.index,
-                top,
+                top: 0,
                 height: geometry.height,
                 prewrapped: geometry.prewrapped,
             });
-            top = top.saturating_add(geometry.height);
-            if top > limit {
+            top += u32::from(geometry.height);
+            if limit.is_some_and(|limit| top > u32::from(limit)) {
                 return None;
             }
         }
-        let layout = cache.store_layout(revision, top, entries, queue_top, prompts);
-        (layout.details, layout.steers) = (groups, steers);
+        // Saturating at `u16::MAX` rows would pin the view above the newest entries.
+        let skip = tops
+            .partition_point(|&at| top - at > MAX_ROWS)
+            .min(tops.len().saturating_sub(1));
+        let base = tops.get(skip).copied().unwrap_or(0);
+        entries.drain(..skip);
+        for (entry, at) in entries.iter_mut().zip(&tops[skip..]) {
+            entry.top = (at - base) as u16;
+        }
+        let shift = |positions: Vec<usize>| -> Vec<usize> {
+            positions
+                .into_iter()
+                .filter_map(|at| at.checked_sub(skip))
+                .collect()
+        };
+        let (prompts, steers) = (shift(prompts), shift(steers));
+        let queue_top = queue_top.map(|at: u32| at.saturating_sub(base) as u16);
+        let height = u16::try_from(top - base).unwrap_or(u16::MAX);
+        let layout = cache.store_layout(revision, height, entries, queue_top, prompts);
+        (layout.details, layout.steers, layout.trimmed) = (groups, steers, base);
     }
     cache.layout(revision)
 }

@@ -1,0 +1,212 @@
+//! Find the shared server, or start it under the spawn lock, within one deadline.
+
+use std::process::Child;
+use std::time::{Duration, Instant, SystemTime};
+
+use tokio::io::BufReader;
+use tokio::net::UnixStream;
+
+use super::attempt::{self, Attempt};
+use super::hello::HELLO_TIMEOUT;
+use super::outcome::{FallbackReason, Outcome};
+use super::run_dir::{self, Endpoint, SpawnLock};
+use super::spawn::{self, SpawnParams, EXIT_LOST_ELECTION, EXIT_REFUSED};
+use crate::clock;
+
+/// How long a CLI waits for a server it started, or that another CLI starts.
+pub const SPAWN_DEADLINE: Duration = Duration::from_secs(30);
+/// After a lost election, how long the winner has to answer before one more start.
+const RESPAWN_AFTER_LOSS: Duration = Duration::from_secs(2);
+const POLL_FIRST: Duration = Duration::from_millis(50);
+const POLL_MAX: Duration = Duration::from_millis(200);
+
+/// A hello `ok`, and whether this CLI started the server.
+pub struct Found {
+    pub stream: BufReader<UnixStream>,
+    pub spawned: bool,
+}
+
+/// What the election needs from its caller.
+pub struct Election<'a> {
+    pub endpoint: &'a Endpoint,
+    pub build: &'a str,
+    pub spawn: SpawnParams<'a>,
+    pub deadline: Instant,
+}
+
+/// The server's own process, while this CLI waits for it.
+struct Started {
+    child: Child,
+    at: SystemTime,
+}
+
+/// Poll the socket; start the server once under the spawn lock (twice after a lost election).
+///
+/// A server answers its hello only once it serves, which may take a while after it listens. So
+/// while a start is under way (this CLI's, or another CLI's under the spawn lock) the hello may
+/// take until the deadline; only a server found running with no start under way gets the plain
+/// hello timeout.
+pub async fn find_or_start(election: &Election<'_>) -> Result<Found, FallbackReason> {
+    let mut lock: Option<SpawnLock> = None;
+    let mut started: Option<Started> = None;
+    let mut spawns = 0;
+    let mut lost_at: Option<Instant> = None;
+    let mut starting = false;
+    let mut pause = POLL_FIRST;
+    let result = loop {
+        // Set when the probe below finds the spawn lock held: that holder may be another CLI
+        // probing a stuck server, which lets go at once, so this pass must not take the lock to
+        // start a server of its own.
+        let mut held_off = false;
+        // A later pass, such as the search again after an `ok` then end of stream, keeps the
+        // same deadline: the plain hello timeout never outlasts it.
+        let wait = if starting {
+            remaining(election.deadline)
+        } else {
+            HELLO_TIMEOUT.min(remaining(election.deadline))
+        };
+        match attempt::connect(&election.endpoint.socket(), election.build, wait).await {
+            Attempt::Accepted { stream, pid } => {
+                let spawned = started
+                    .as_ref()
+                    .is_some_and(|server| is_our_server(pid, server.child.id()));
+                break Ok(Found { stream, spawned });
+            }
+            Attempt::Refused(error) => break Err(FallbackReason::HelloRefused(clean(&error))),
+            Attempt::WrongOwner => break Err(FallbackReason::WrongOwner),
+            Attempt::NoAnswer if !starting => {
+                match run_dir::try_spawn_lock(&election.endpoint.spawn_lock()) {
+                    // Another CLI is starting this server: wait for it as for one's own.
+                    Ok(None) => {
+                        starting = true;
+                        held_off = true;
+                    }
+                    // Nobody is starting it: it was running already, and is stuck.
+                    Ok(Some(_)) => break Err(FallbackReason::NotResponding),
+                    Err(error) => break Err(FallbackReason::RunDirRejected(error.to_string())),
+                }
+            }
+            Attempt::NoAnswer | Attempt::NoServer | Attempt::Closed => {}
+        }
+        if let Some(server) = started.as_mut() {
+            match server.child.try_wait() {
+                Ok(None) => {}
+                Ok(Some(status)) if status.code() == Some(EXIT_LOST_ELECTION) => {
+                    lost_at = Some(clock::real_now());
+                    started = None;
+                }
+                Ok(Some(status)) if status.code() == Some(EXIT_REFUSED) => {
+                    let log = if spawn::runs_through_uv(election.spawn.launch) {
+                        spawn::RefusalLog::Since(server.at)
+                    } else {
+                        spawn::RefusalLog::Pid(server.child.id())
+                    };
+                    let reason =
+                        spawn::refusal_reason(election.spawn.vibe_home, election.build, log);
+                    break Err(FallbackReason::Refused(reason));
+                }
+                Ok(Some(status)) => break Err(FallbackReason::ServerExited(status.code())),
+                Err(_) => started = None,
+            }
+        }
+        // Before any start: a server started after the deadline would be left behind unused.
+        if clock::real_now() >= election.deadline {
+            break Err(FallbackReason::NotResponding);
+        }
+        if started.is_none() && !held_off && may_start(spawns, lost_at) {
+            if lock.is_none() {
+                lock = match run_dir::try_spawn_lock(&election.endpoint.spawn_lock()) {
+                    Ok(lock) => lock,
+                    Err(error) => break Err(FallbackReason::RunDirRejected(error.to_string())),
+                };
+            }
+            starting = true;
+            if lock.is_some() {
+                let at = SystemTime::now();
+                match spawn::spawn_detached(&election.spawn) {
+                    Ok(child) => {
+                        tracing::info!(
+                            pid = child.id(),
+                            build = election.build,
+                            "started the shared app server"
+                        );
+                        started = Some(Started { child, at });
+                        spawns += 1;
+                    }
+                    Err(error) => break Err(FallbackReason::SpawnFailed(error.to_string())),
+                }
+            }
+        }
+        clock::sleep_real(pause).await;
+        pause = (pause * 2).min(POLL_MAX);
+    };
+    // Never waited on beyond this point: it outlives this CLI.
+    if let Some(server) = started {
+        spawn::reap_in_background(server.child);
+    }
+    result
+}
+
+/// The time left before `deadline`, and never so little that a ready server cannot answer.
+fn remaining(deadline: Instant) -> Duration {
+    deadline
+        .saturating_duration_since(clock::real_now())
+        .max(POLL_MAX)
+}
+
+/// Whether the server that answered with `pid` is the child this CLI started, or that
+/// child's own child (`uv run` starts the server as its child).
+fn is_our_server(pid: Option<u32>, child: u32) -> bool {
+    pid.is_some_and(|pid| pid == child || parent_pid(pid) == Some(child))
+}
+
+#[cfg(target_os = "macos")]
+pub fn parent_pid(pid: u32) -> Option<u32> {
+    // SAFETY: a zeroed plain-data struct, filled by the kernel up to `size` bytes.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is valid for `size` bytes.
+    let filled = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    (filled == size).then_some(info.pbi_ppid)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn parent_pid(pid: u32) -> Option<u32> {
+    // `pid (comm) state ppid ...`; `comm` may hold spaces and parentheses.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.get(stat.rfind(')')? + 1..)?;
+    after_comm.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// The first start, then one more only once the winner of a lost election stayed silent.
+fn may_start(spawns: u32, lost_at: Option<Instant>) -> bool {
+    match (spawns, lost_at) {
+        (0, _) => true,
+        (1, Some(lost)) => clock::real_now().duration_since(lost) >= RESPAWN_AFTER_LOSS,
+        _ => false,
+    }
+}
+
+/// A server-sent string, shown and logged: printable and bounded.
+pub fn clean(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(120).collect()
+}
+
+pub fn outcome(found: &Found) -> Outcome {
+    if found.spawned {
+        Outcome::Spawned
+    } else {
+        Outcome::Connected
+    }
+}
+
+#[cfg(test)]
+mod tests;

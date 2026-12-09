@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from vibe.app_server._plugin_mention import PluginMentionReport
+from vibe.app_server._input_report import InputReport
 from vibe.app_server._session_backend_port import SessionBackendError
 from vibe.app_server._unified_harness_backend_adapter import (
     UnifiedHarnessBackendAdapter,
@@ -19,6 +19,16 @@ from vibe.app_server.protocol import (
     TurnStartParams,
 )
 from vibe.app_server.session import AppServerSession
+
+
+def _loop_turn_started() -> SimpleNamespace:
+    """What a local Session's ``start_scheduled_turn`` answers."""
+    turn = SimpleNamespace(id="turn-loop", session_id="s", started_at=0)
+    return SimpleNamespace(
+        response=SimpleNamespace(turn=turn),
+        after_response=None,
+        on_response_abandoned=None,
+    )
 
 
 @pytest.mark.both_paths
@@ -50,13 +60,13 @@ async def test_loop_edit_during_preparation_invalidates_detached_due_prompt(
 
     async def paused_prepare(
         params: TurnStartParams, *, inject_skill: bool
-    ) -> tuple[TurnStartParams, PluginMentionReport | None]:
+    ) -> tuple[TurnStartParams, InputReport]:
         prepared = await prepare(params, inject_skill=inject_skill)
         entered.set()
         await release.wait()
         return prepared
 
-    started = AsyncMock(return_value=SimpleNamespace(after_response=None))
+    started = AsyncMock(return_value=_loop_turn_started())
     monkeypatch.setattr(backend, "_prepared_turn_params", paused_prepare)
     monkeypatch.setattr(backend._session, "start_scheduled_turn", started)
     firing = asyncio.create_task(backend._start_scheduled_loop(scheduled))
@@ -164,7 +174,7 @@ async def test_loop_edit_while_waiting_out_a_fork_starts_no_turn_with_the_old_pr
     ])
     scheduled = await store.due()
     assert scheduled is not None
-    started = AsyncMock(return_value=SimpleNamespace(after_response=None))
+    started = AsyncMock(return_value=_loop_turn_started())
     monkeypatch.setattr(backend._session, "start_scheduled_turn", started)
     forking, fork_done = asyncio.Event(), asyncio.Event()
 
@@ -292,7 +302,7 @@ async def test_the_runner_fires_a_loop_edited_during_preparation_with_its_new_pr
 
     async def paused_prepare(
         params: TurnStartParams, *, inject_skill: bool
-    ) -> tuple[TurnStartParams, PluginMentionReport | None]:
+    ) -> tuple[TurnStartParams, InputReport]:
         prepared = await prepare(params, inject_skill=inject_skill)
         if not entered.is_set():
             entered.set()
@@ -309,7 +319,7 @@ async def test_the_runner_fires_a_loop_edited_during_preparation_with_its_new_pr
         assert isinstance(block, TextContentBlock)
         prompts.append(block.text)
         fired.set()
-        return SimpleNamespace(after_response=None)
+        return _loop_turn_started()
 
     notices: list[str] = []
     monkeypatch.setattr(backend, "_prepared_turn_params", paused_prepare)
@@ -368,7 +378,7 @@ async def test_the_runner_keeps_a_run_requested_while_an_occurrence_starts(
         if len(turns) == 1:
             starting.set()
             await release.wait()
-        return SimpleNamespace(after_response=None)
+        return _loop_turn_started()
 
     monkeypatch.setattr(backend._session, "start_scheduled_turn", start_scheduled_turn)
     firing = asyncio.create_task(backend.fire_due_scheduled_loop())

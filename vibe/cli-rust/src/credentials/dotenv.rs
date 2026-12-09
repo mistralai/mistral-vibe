@@ -39,6 +39,26 @@ pub fn load_dotenv_values() {
         .unwrap_or_else(|poison| poison.into_inner()) = set_keys;
 }
 
+/// The value `key` has once `load_dotenv_values` ran, read without changing the environment.
+pub fn value_with_dotenv(key: &str) -> Option<String> {
+    let content = vibe_home()
+        .and_then(|home| fs::read_to_string(home.join(".env")).ok())
+        .unwrap_or_default();
+    value_after_load(std::env::var(key).ok(), &content, key)
+}
+
+/// `key`'s value after loading `content` over the `process` value: as the load, a non-empty
+/// process value wins, and otherwise the first non-empty line for `key` does.
+pub fn value_after_load(process: Option<String>, content: &str, key: &str) -> Option<String> {
+    let mut value = process;
+    for (name, line_value) in parse(content) {
+        if name == key && value.as_deref().is_none_or(str::is_empty) {
+            value = Some(line_value);
+        }
+    }
+    value
+}
+
 fn clear_dotenv_set_keys() {
     DOTENV_SET_KEYS
         .lock()

@@ -13,7 +13,10 @@ use crate::utils::text::ellipsize;
 /// Rows the content needs at `width`, up to `cap`: one per task, or the output's search and last lines.
 pub fn content_rows(app: &App, width: u16, cap: u16) -> u16 {
     let rows = match app.tasks_panel.shown() {
-        Some(view) => task_output::content_rows(view, width, cap),
+        Some(view) => {
+            let running = crate::tasks_panel::shown_index(app).is_some();
+            task_output::content_rows(view, running, width, cap)
+        }
         None => app.session.background_tasks.len(),
     };
     u16::try_from(rows).unwrap_or(u16::MAX)
@@ -25,9 +28,11 @@ pub fn title(app: &App, width: u16) -> Vec<Span<'static>> {
     let (head, detail) = match app.tasks_panel.shown() {
         Some(view) => {
             let running = crate::tasks_panel::shown_index(app).is_some();
-            let detail = if running { "running" } else { "ended" };
-            let room = usize::from(width).saturating_sub(detail.len() + 7);
-            (ellipsize(&view.output.command, room), detail.to_owned())
+            let room = command_room(running, width);
+            (
+                ellipsize(&view.output.command, room),
+                detail(running).to_owned(),
+            )
         }
         None => (
             "Background tasks".to_owned(),
@@ -38,6 +43,20 @@ pub fn title(app: &App, width: u16) -> Vec<Span<'static>> {
         Span::styled(head, bold),
         Span::styled(format!(" {detail}"), theme::muted_style()),
     ]
+}
+
+/// Whether the shown task still runs, as its title says it.
+fn detail(running: bool) -> &'static str {
+    if running {
+        "running"
+    } else {
+        "ended"
+    }
+}
+
+/// Columns a `width` wide window's title leaves the shown task's command.
+pub fn command_room(running: bool, width: u16) -> usize {
+    usize::from(width).saturating_sub(detail(running).len() + 7)
 }
 
 /// The framed window with the task list in `content`, or the output in its place.

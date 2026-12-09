@@ -1,0 +1,126 @@
+//! What `vibe status` and `vibe stop` print about a shared app server and its sessions.
+
+use super::hello::{HelloAnswer, HelloFailure, SharedSession};
+use super::registry::{SharedServerEntry, Unreadable};
+
+/// `Shared app server <build> (pid N)`.
+pub fn server_name(entry: &SharedServerEntry) -> String {
+    format!(
+        "Shared app server {} (pid {})",
+        shown(&entry.build),
+        entry.pid
+    )
+}
+
+/// `Shared app server <build> (pid N), up 2h 05m, 1 client`, as the server answered, else as it
+/// registered.
+pub fn server_line(entry: &SharedServerEntry, answer: &HelloAnswer, now_ms: i64) -> String {
+    let build = answer.build.as_deref().unwrap_or(&entry.build);
+    let pid = answer.pid.unwrap_or(entry.pid);
+    let mut line = format!("Shared app server {} (pid {pid})", shown(build));
+    if let Some(started_at) = answer.started_at.or(entry.started_at) {
+        line.push_str(&format!(", up {}", uptime(now_ms - started_at)));
+    }
+    if let Some(clients) = answer.clients {
+        let plural = if clients == 1 { "" } else { "s" };
+        line.push_str(&format!(", {clients} client{plural}"));
+    }
+    line
+}
+
+/// `  working  <id>  <title>  <cwd>`, then `(no client)` when no connection holds it.
+pub fn session_line(session: &SharedSession) -> String {
+    let mut line = format!("  {:<16}  {}", session.state, session.id);
+    if let Some(title) = session.title.as_deref().filter(|title| !title.is_empty()) {
+        line.push_str(&format!("  {title}"));
+    }
+    if let Some(cwd) = session.cwd.as_deref().filter(|cwd| !cwd.is_empty()) {
+        line.push_str(&format!("  {cwd}"));
+    }
+    if !session.held {
+        line.push_str("  (no client)");
+    }
+    line
+}
+
+/// A registration that cannot be read: a server this cannot see may be running.
+pub fn unreadable_line(unreadable: &Unreadable) -> String {
+    format!(
+        "Cannot read the shared app server registration {} ({}): its server may be running.",
+        unreadable.path.display(),
+        unreadable.error
+    )
+}
+
+/// The command that resumes `session`.
+pub fn resume_line(session: &SharedSession) -> String {
+    format!("  vibe --resume {}", session.id)
+}
+
+/// Why an answer is a refusal, as the server said it.
+pub fn refusal(answer: &HelloAnswer) -> String {
+    let error = answer.error.as_deref().unwrap_or("refused");
+    match answer.reason.as_deref().or(answer.message.as_deref()) {
+        Some(why) => format!("{error}: {why}"),
+        None => error.to_owned(),
+    }
+}
+
+/// A server whose process is alive but that gave no answer.
+pub fn not_answering(entry: &SharedServerEntry, failure: &HelloFailure) -> String {
+    format!("{} is not answering ({failure}).", server_name(entry))
+}
+
+/// What `vibe status` says of a server that does not answer, and whether `vibe stop --force`
+/// can end it: it signals no process of another user.
+pub fn unanswered_status(entry: &SharedServerEntry, failure: &HelloFailure) -> String {
+    let hint = match failure {
+        HelloFailure::OtherUser(_) => "It runs as another user: `vibe stop` does not end it.",
+        _ => "Run `vibe stop --force` to end it.",
+    };
+    format!("{} {hint}", not_answering(entry, failure))
+}
+
+/// Whether `failure` means the server's socket is gone or closed while its lock is held: a
+/// server starting, or draining after it stopped taking connections.
+pub fn endpoint_closed(failure: &HelloFailure) -> bool {
+    matches!(failure, HelloFailure::Io(error) if matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+    ))
+}
+
+/// A server whose socket is gone or closed.
+pub fn not_taking_connections(entry: &SharedServerEntry) -> String {
+    format!(
+        "{} is not taking connections: it is starting or stopping.",
+        server_name(entry)
+    )
+}
+
+/// `45s`, `3m`, `2h 05m` or `1d 4h`.
+pub fn uptime(elapsed_ms: i64) -> String {
+    let seconds = elapsed_ms.max(0) / 1000;
+    let (days, hours, minutes) = (seconds / 86_400, seconds / 3600 % 24, seconds / 60 % 60);
+    match (days, hours, minutes) {
+        (0, 0, 0) => format!("{seconds}s"),
+        (0, 0, minutes) => format!("{minutes}m"),
+        (0, hours, minutes) => format!("{hours}h {minutes:02}m"),
+        (days, hours, _) => format!("{days}d {hours}h"),
+    }
+}
+
+/// Milliseconds since the Unix epoch.
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as i64)
+}
+
+fn shown(build: &str) -> &str {
+    if build.is_empty() {
+        "of an unknown build"
+    } else {
+        build
+    }
+}

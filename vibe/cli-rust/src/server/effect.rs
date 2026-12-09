@@ -162,6 +162,11 @@ impl EffectEntry {
         self.tool_name() == Some("self.wait")
     }
 
+    /// The deprecated `subagent.wait` for one subagent, kept only for persisted sessions.
+    pub fn is_subagent_wait(&self) -> bool {
+        self.tool_name() == Some("subagent.wait")
+    }
+
     /// The state carries a settled verdict.
     pub fn is_terminal(&self) -> bool {
         matches!(

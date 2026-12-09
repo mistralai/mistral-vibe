@@ -219,6 +219,12 @@ async def test_an_admin_model_the_admin_removed_is_gone_for_its_pin(
 async def test_an_admin_model_the_admin_removed_leaves_its_settings_ignored(
     config_dir: Path,
 ) -> None:
+    # The test user's model runs under Mistral Medium 3.5's API name, which
+    # warns too.
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    config["active_model"] = ""
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
     orchestrator = await _orchestrator_with_admin(_ADMIN_GATEWAY)
     await _write_through_picker(orchestrator, "/models/admin-model/thinking", "high")
 

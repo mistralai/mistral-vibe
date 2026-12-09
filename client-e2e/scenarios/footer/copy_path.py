@@ -1,4 +1,4 @@
-"""The footer's cwd gets a copy icon only once shortened: hovering shows the hand and a click, even on the cell its glyph overflows, copies the whole path."""
+"""The footer's cwd is one button that copies the whole path, ended by a copy icon once shortened: hovering the icon tints the path with it, and a click, even on the cell the glyph overflows, copies the whole path."""
 
 from __future__ import annotations
 

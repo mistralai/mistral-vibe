@@ -39,6 +39,7 @@ pub mod bytes;
 pub mod cache_store;
 pub mod clean;
 pub mod datetime;
+pub mod env;
 pub mod file_index;
 pub mod file_match;
 pub mod fuzzy;

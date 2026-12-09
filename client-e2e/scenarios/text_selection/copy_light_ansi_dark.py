@@ -1,4 +1,4 @@
-"""On ansi-dark, a white band crosses the copied selection: named terminal colors cannot blend into a smooth light."""
+"""Without a palette reply, ansi-dark falls back to a white band across the copied selection."""
 
 from __future__ import annotations
 

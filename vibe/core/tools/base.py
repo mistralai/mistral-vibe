@@ -22,6 +22,7 @@ from vibe.core.tools.models import (
 from vibe.core.workspace import Workspace
 from vibe.permissions import OutsideWorkdirPolicy
 from vibe.utils.io import read_safe
+from vibe.utils.session_environment import fallback_cwd
 
 if TYPE_CHECKING:
     from vibe.core.config import VibeConfigSchema
@@ -111,7 +112,7 @@ class BaseTool[
     ) -> None:
         self._config_getter = config_getter
         self.state = state
-        self.cwd = (cwd or Path.cwd()).resolve()
+        self.cwd = (cwd or fallback_cwd()).resolve()
         if harness_files is None:
             try:
                 harness_files = get_harness_files_manager()

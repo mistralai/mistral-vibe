@@ -33,6 +33,8 @@ mod contract;
 pub(crate) mod testing;
 pub(crate) use checkpoint::Checkpoint;
 #[allow(unused_imports)]
+pub(crate) use checkpoint::checkpoint_requires_newer_reader;
+#[allow(unused_imports)]
 pub(crate) use checkpoint::decode_checkpoint;
 pub(crate) use config::HarnessConfig;
 pub(crate) use conversation::{ConversationCut, ConversationSeed, SpawnContext};
@@ -146,6 +148,17 @@ pub(crate) fn unmatched_permission_tool_patterns(
     open_namespaces: &[String],
 ) -> Vec<UnmatchedToolPattern> {
     policy.unmatched_tool_patterns(tool_ids, open_namespaces)
+}
+
+/// The decision of `policy` for one call of the provided tool `tool_id` with
+/// `arguments`, as Core reaches it for the same call in a Turn, so a Runtime
+/// applies it to a call it runs outside the Turns.
+pub(crate) fn provided_tool_permission_decision(
+    policy: &PermissionPolicy,
+    tool_id: &str,
+    arguments: &serde_json::Value,
+) -> features::permissions::PermissionDecision {
+    policy.evaluate_provided_tool(tool_id, arguments)
 }
 
 pub(crate) fn initial_state(config: HarnessConfig) -> Result<HarnessState, CoreError> {

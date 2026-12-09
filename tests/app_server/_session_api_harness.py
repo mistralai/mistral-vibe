@@ -256,12 +256,10 @@ async def publish(
     target = session_id or adapter.session_id
     api_path = adapter._api_path
     assert api_path is not None
-    return [
-        event
-        async for event in api_path._batch_events(
+    async with api_path._batch_lock:
+        return await api_path._batch_events(
             cast(Any, streams or StubStreams()), SessionBatch(target, batch)
         )
-    ]
 
 
 def api_transport(adapter: UnifiedHarnessBackendAdapter) -> LocalSessionApiTransport:

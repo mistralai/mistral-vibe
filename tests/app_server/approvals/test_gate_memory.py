@@ -461,7 +461,7 @@ async def test_memorable_lease_push_covers_only_its_exact_repeat_until_revoked_i
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_policy", [False, True], ids=["no-policy", "with-policy"])
-async def test_plain_ask_mode_ignores_push_hold_and_never_uses_policy(
+async def test_plain_ask_mode_ignores_git_hold_and_never_uses_policy(
     tmp_path: Path, with_policy: bool
 ) -> None:
     from vibe.app_server._approval_prompts import ApprovalPrompts
@@ -631,7 +631,7 @@ async def test_plain_ask_mode_does_not_crash_after_a_failed_grant(
 
 
 @pytest.mark.asyncio
-async def test_parallel_allowlisted_memorable_push_hold_prompts_once(
+async def test_parallel_allowlisted_memorable_git_hold_prompts_once(
     tmp_path: Path,
 ) -> None:
     import asyncio
@@ -722,3 +722,88 @@ async def test_parallel_allowlisted_memorable_push_hold_prompts_once(
     await asyncio.gather(task1, task2)
 
     assert shown_ids == ["callback-1"]
+
+
+@pytest.mark.asyncio
+async def test_gate_remembers_literal_skipped_hooks_but_not_wrapped(
+    tmp_path: Path,
+) -> None:
+    from vibe.app_server._approval_prompts import ApprovalPrompts
+    from vibe.app_server.models import (
+        ApprovalCallbackOutput,
+        ApprovalDecision,
+        ApprovalDecisionType,
+    )
+    from vibe.app_server.smart_approve import SmartApprovePolicy, SmartApproveSessions
+
+    orchestrator = FakeConfigOrchestrator(
+        build_test_vibe_config(tools={"bash": {"allowlist": ["git commit", "bash"]}})
+    )
+    store = PermissionStore()
+    manager = ToolManager(
+        lambda: orchestrator.config,
+        defer_mcp=True,
+        cwd=tmp_path,
+        harness_files=HarnessFilesManager().for_session(tmp_path),
+        permission_getter=store.get_tool_permission,
+    )
+    resolver = UnifiedPermissionResolver(manager, store, orchestrator)
+    remembered = RememberedApprovals(
+        store=lambda: store,
+        config=lambda: orchestrator,
+        now=lambda: 1,
+        tool_defaults=resolver.default_tool_config,
+    )
+    rules = ResolverApprovalRules(
+        lambda: resolver,
+        profile_resolver=lambda _: None,
+        builtin_modes=lambda: {"file_system.bash": "ask"},
+        provided_modes=lambda: {},
+        provided_default=lambda: "ask",
+        roots=lambda: ((str(tmp_path),), (str(tmp_path),)),
+        remembered_approvals=lambda: remembered,
+    )
+    shown: list[tuple[str, list[str] | None]] = []
+
+    def on_show(_session_id: str, callback_id: str) -> None:
+        item = prompts.shown(callback_id)
+        assert item is not None
+        shown.append((callback_id, item.choices))
+        prompts.answer(
+            callback_id,
+            ApprovalCallbackOutput(
+                decision=ApprovalDecision(type=ApprovalDecisionType.APPROVE_FOR_SESSION)
+            ),
+        )
+
+    prompts = ApprovalPrompts(on_show)
+
+    async def record(_line: ApprovalLine) -> None:
+        return None
+
+    gate = ApprovalGate(
+        root_session_id=ROOT,
+        transport=FakeTransport(),
+        rules=rules,
+        prompts=prompts,
+        mode=SessionMode(
+            bypass=lambda: False, smart_approve=lambda: True, can_ask_user=lambda: True
+        ),
+        record=record,
+        facts=lambda _: ConversationFacts("commit changes", ()),
+        policy=SmartApprovePolicy(
+            _SafeClassifier(), _SilentTelemetry(), SmartApproveSessions()
+        ),
+    )
+
+    literal = {"command": "git commit --no-verify -m wip"}
+    await settle(gate, approval(number=1, arguments=literal))
+    await settle(gate, approval(number=2, arguments=literal))
+
+    wrapped = {"command": "bash -c 'git commit -n -m wip'"}
+    await settle(gate, approval(number=3, arguments=wrapped))
+    await settle(gate, approval(number=4, arguments=wrapped))
+
+    assert [cid for cid, _ in shown] == ["callback-1", "callback-3", "callback-4"]
+    assert ApprovalDecisionType.APPROVE_FOR_SESSION.value in (shown[0][1] or [])
+    assert ApprovalDecisionType.APPROVE_FOR_SESSION.value not in (shown[1][1] or [])

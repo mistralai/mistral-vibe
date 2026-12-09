@@ -10,11 +10,13 @@ instead (``sizes.measure``), and every shared block counts once, there.
 from __future__ import annotations
 
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import struct
+import threading
 
 from vibe.app_server._storage_usage.sizes import Budget, Measured, SeenFiles
 
@@ -34,6 +36,14 @@ _FSOPT_PACK_INVAL_ATTRS = 0x00000008
 _FSOPT_ATTR_CMN_EXTENDED = 0x00000020
 _VDIR = 2
 _BUFFER_BYTES = 256 * 1024
+# A 2 GB worktree of 140k folders on an M-series Mac: 40 s on one thread,
+# 13 s on 4, 7.7 s on 8, 5.9 s on 16. Eight keeps most of the gain without
+# taking every core of a larger Mac from what the user runs. Every Apple
+# silicon Mac has at least 8 cores, so the cap applies only to older ones.
+_THREADS = min(8, os.cpu_count() or 1)
+# Starting the threads costs about 4 ms, more than a small folder takes to
+# read: a walk goes parallel only once this many folders wait to be read.
+_PARALLEL_FROM = 64
 
 # Packed in this order: the returned set and the error first, then every
 # requested attribute by group and bit value, each 4-byte aligned. With
@@ -100,7 +110,8 @@ class _Walk:
     root_device: int
     result: Measured
     seen: SeenFiles
-    pending: list[str]
+    # The subfolders of the folder just read, for the walk to queue.
+    found: list[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,38 +153,127 @@ class _Entry:
         )
 
 
+class _Folders:
+    """The folders a walk has still to read, shared by its threads.
+
+    A thread waits while the list is empty and another still reads a folder,
+    whose subfolders may come. The walk ends when none is left and none is
+    being read, or when the budget runs out: the list is then dropped.
+    """
+
+    def __init__(self, pending: list[str], budget: Budget) -> None:
+        self._pending = pending
+        self._reading = 0
+        self._budget = budget
+        self._changed = threading.Condition()
+        self.cut = False
+
+    def take(self) -> str | None:
+        """The next folder to read; None once the walk is over."""
+        with self._changed:
+            while True:
+                if self.cut:
+                    return None
+                if self._pending:
+                    if self._budget.exhausted():
+                        self.cut = True
+                        self._changed.notify_all()
+                        return None
+                    self._reading += 1
+                    return self._pending.pop()
+                if self._reading == 0:
+                    return None
+                self._changed.wait()
+
+    def stop(self) -> None:
+        """Ends the walk for every thread: one failed."""
+        with self._changed:
+            self._reading -= 1
+            self.cut = True
+            self._changed.notify_all()
+
+    def done(self, found: list[str]) -> None:
+        """The folder taken last is read; ``found`` are its subfolders."""
+        with self._changed:
+            self._reading -= 1
+            self._pending.extend(found)
+            self._changed.notify_all()
+
+
 def measure_darwin(root: Path, budget: Budget, seen: SeenFiles) -> Measured | None:
-    """None when this system has no bulk reader: the caller walks portably."""
+    """None when this system has no bulk reader: the caller walks portably.
+
+    Reads on the calling thread until ``_PARALLEL_FROM`` folders wait, then
+    on ``_THREADS`` threads: the kernel works out each file's private size,
+    most of the walk's time, and ctypes lets other threads run meanwhile.
+    """
     call = _bulk_call()
     if call is None:
         return None
-    result = Measured()
     try:
         root_device = root.stat(follow_symlinks=False).st_dev
     except FileNotFoundError:
-        return result
+        return Measured()
     except OSError:
-        result.skipped += 1
-        return result
-    walk = _Walk(root_device, result, seen, [str(root)])
+        return Measured(skipped=1)
+    walk = _Walk(root_device, Measured(), seen, [])
     buffer = ctypes.create_string_buffer(_BUFFER_BYTES)
-    while walk.pending:
+    pending = [str(root)]
+    while pending and len(pending) < _PARALLEL_FROM:
         if budget.exhausted():
-            result.complete = False
-            return result
-        folder = walk.pending.pop()
+            walk.result.complete = False
+            return walk.result
+        _read_one(call, pending.pop(), buffer, walk)
+        pending.extend(walk.found)
+        walk.found.clear()
+    if not pending:
+        return walk.result
+    folders = _Folders(pending, budget)
+    with ThreadPoolExecutor(max_workers=_THREADS) as pool:
+        parts = [
+            pool.submit(_read_folders, call, folders, root_device, seen)
+            for _ in range(_THREADS)
+        ]
+        for part in parts:
+            walk.result.add(part.result())
+    walk.result.complete = not folders.cut
+    return walk.result
+
+
+def _read_folders(
+    call: _BulkCall, folders: _Folders, root_device: int, seen: SeenFiles
+) -> Measured:
+    """One thread's part of the walk: what the folders it read hold.
+
+    A failure stops the other threads too, at their next folder.
+    """
+    walk = _Walk(root_device, Measured(), seen, [])
+    buffer = ctypes.create_string_buffer(_BUFFER_BYTES)
+    while (folder := folders.take()) is not None:
         try:
-            descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        except FileNotFoundError:
-            continue
-        except OSError:
-            result.skipped += 1
-            continue
-        try:
-            _read_folder(call, descriptor, folder, buffer, walk)
-        finally:
-            os.close(descriptor)
-    return result
+            _read_one(call, folder, buffer, walk)
+        except BaseException:
+            folders.stop()
+            raise
+        folders.done(walk.found)
+        walk.found.clear()
+    return walk.result
+
+
+def _read_one(
+    call: _BulkCall, folder: str, buffer: ctypes.Array[ctypes.c_char], walk: _Walk
+) -> None:
+    try:
+        descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return
+    except OSError:
+        walk.result.skipped += 1
+        return
+    try:
+        _read_folder(call, descriptor, folder, buffer, walk)
+    finally:
+        os.close(descriptor)
 
 
 def _read_folder(
@@ -210,7 +310,7 @@ def _add(entry: _Entry, folder: str, walk: _Walk) -> None:
         return
     result.newest_mtime_ms = max(result.newest_mtime_ms, entry.mtime_ms)
     if entry.is_dir:
-        walk.pending.append(os.path.join(folder, os.fsdecode(entry.name)))
+        walk.found.append(os.path.join(folder, os.fsdecode(entry.name)))
         return
     if entry.links > 1:
         result.hard_links = True

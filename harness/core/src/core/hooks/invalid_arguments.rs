@@ -1,3 +1,4 @@
+use crate::core::helpers::HINT_START;
 use crate::core::step_protocol::{Observation, WarningCode};
 use crate::core::tools::external::ExternalToolCall;
 use crate::core::wire::tool::{ProtocolError, ToolResult};
@@ -7,6 +8,8 @@ use super::hook_failure_tool_result;
 /// The schema error quotes the rejected value whole. The value comes from a
 /// hook, so it can be large or hold a secret, and the detail reaches the model,
 /// the warning and every log of it. A short prefix still locates the mistake.
+/// A detail with a hint is cut in two parts, the allowed fields and the hint,
+/// each to this length, so a long list of fields never cuts the hint off.
 const DETAIL_LIMIT_CHARS: usize = 300;
 
 /// The failed result and the `warning` for a call whose pre-tool-call hooks
@@ -24,7 +27,7 @@ pub(crate) fn invalid_pre_tool_call_arguments(
     detail: &str,
 ) -> (ToolResult, Observation) {
     let tool = call.hook_tool_key().qualified_name;
-    let detail = shortened(detail);
+    let detail = worded(detail);
     let message = format!(
         "A pre_tool_call hook returned arguments for `{tool}` that do not satisfy its input \
          schema: {detail}. The tool did not run."
@@ -46,6 +49,18 @@ pub(crate) fn invalid_pre_tool_call_arguments(
         }),
     };
     (result, warning)
+}
+
+/// `detail` as the message's clause: shortened, without its own final period.
+fn worded(detail: &str) -> String {
+    // A detail can end its own sentence, such as one that lists the allowed fields.
+    let detail = detail.strip_suffix('.').unwrap_or(detail);
+    // The hint at the end names the field the hook most likely meant: a long
+    // list of allowed fields is cut before it rather than cut it off.
+    match detail.split_once(HINT_START) {
+        Some((fields, hint)) => format!("{}{HINT_START}{}", shortened(fields), shortened(hint)),
+        None => shortened(detail),
+    }
 }
 
 fn shortened(detail: &str) -> String {
@@ -71,6 +86,24 @@ mod tests {
         assert_eq!(kept.chars().count(), DETAIL_LIMIT_CHARS + 1);
         assert!(kept.starts_with("at /n: \"éé"));
         assert!(kept.ends_with('…'));
+    }
+
+    #[test]
+    fn a_long_list_of_allowed_fields_keeps_the_hint_after_it() {
+        let fields: Vec<String> = (0..40).map(|n| format!("field_{n:02}")).collect();
+        let detail = format!(
+            "Additional properties are not allowed ('dryrun' was unexpected). Allowed fields: {}, \
+             dry_run. Use \"dry_run\" instead of \"dryrun\".",
+            fields.join(", ")
+        );
+
+        let worded = worded(&detail);
+
+        assert!(worded.starts_with("Additional properties are not allowed"));
+        assert!(
+            worded.ends_with("… Use \"dry_run\" instead of \"dryrun\""),
+            "{worded}"
+        );
     }
 
     #[test]

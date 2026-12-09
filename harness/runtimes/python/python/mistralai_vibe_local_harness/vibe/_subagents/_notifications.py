@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Literal
 
 from mistralai_vibe_local_harness.protocol import (
@@ -18,6 +19,18 @@ from mistralai_vibe_local_harness.vibe._subagents._models import (
     PendingChildNotification,
     SubagentRuntimeState,
 )
+
+
+class ParentInputFullError(RuntimeError):
+    """The parent holds as much pending input as it takes, until its next commit.
+
+    ``committed`` is set when the parent next commits input to its model, which
+    frees room; the notification stays with the sender to deliver again then.
+    """
+
+    def __init__(self, committed: asyncio.Event) -> None:
+        super().__init__("parent pending input is full")
+        self.committed = committed
 
 
 def pending_notification(
@@ -69,4 +82,9 @@ def child_session_id_of(notification_id: str) -> str | None:
     return child_session_id if prefix == "subagent" and child_session_id else None
 
 
-__all__ = ["child_session_id_of", "notification_id", "pending_notification"]
+__all__ = [
+    "ParentInputFullError",
+    "child_session_id_of",
+    "notification_id",
+    "pending_notification",
+]

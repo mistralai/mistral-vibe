@@ -1,4 +1,4 @@
-//! The two rewind round-trips, answered on the main thread as a `rewind::Event`.
+//! The rewind round-trips, answered on the main thread as a `rewind::Event`.
 
 use std::sync::Arc;
 
@@ -35,6 +35,7 @@ pub(super) fn select(
                 entry_id,
                 preview,
                 has_file_changes: result["hasFileChanges"] == true,
+                has_earlier: result["hasEarlier"] == true,
             },
             Err(error) => Event::ReadFailed(error.message),
         }
@@ -87,6 +88,50 @@ pub(super) fn rewind(
         }
     });
     true
+}
+
+/// Summarize one side of the highlighted message, with a status row until the answer.
+pub(super) fn summarize(app: &mut App, client: &Arc<Client>, scope: super::summary::Scope) {
+    let (Some(entry_id), Some(session_id)) =
+        (app.rewind.entry_id.clone(), app.session.session_id.clone())
+    else {
+        return;
+    };
+    let instructions = app.rewind.instructions.trim().to_owned();
+    super::quit(app);
+    // The panel stays shut until the answer, as for a rewind: it could send another cut.
+    app.rewind.sending = true;
+    // Prompts and commands wait, as for a compaction, until the history is cut.
+    app.compacting = true;
+    let status_id = crate::commands::submission::new_message_id();
+    crate::transcript::local::add_progress_status(
+        &mut app.view.transcript,
+        &status_id,
+        "Summarizing conversation...",
+    );
+    let client = client.clone();
+    crate::ui_event::spawn(app, async move {
+        let params = serde_json::json!({
+            "sessionId": session_id.clone(),
+            "entryId": entry_id,
+            "scope": scope.wire(),
+            "extraInstructions": instructions,
+        });
+        let state = client
+            .request_err(method::SESSION_REWIND_SUMMARIZE, params)
+            .await
+            .map_err(|error| error.message)
+            .and_then(|mut result| {
+                serde_json::from_value::<Box<PublicSessionState>>(result["state"].take())
+                    .map_err(|_| "Summary returned no session state.".to_owned())
+            });
+        Event::Summarized {
+            status_id,
+            old_session_id: session_id,
+            scope,
+            state,
+        }
+    });
 }
 
 #[derive(Deserialize)]

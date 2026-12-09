@@ -116,7 +116,7 @@ def _cross_process_lock_dir() -> Path:
     return Path(tempfile.gettempdir())
 
 
-def _is_storage_disabled() -> bool:
+def is_oidc_storage_disabled() -> bool:
     if os.environ.get(_DISABLE_KEYRING_ENV_VAR) != "1":
         return False
     try:
@@ -124,6 +124,10 @@ def _is_storage_disabled() -> bool:
     except TokenStoreError as exc:
         raise OidcStorageError(str(exc)) from None
     return configured in {None, TokenStoreKind.KEYRING}
+
+
+def _is_storage_disabled() -> bool:
+    return is_oidc_storage_disabled()
 
 
 def _active_store_backend() -> tuple[TokenStoreKind, bool]:
@@ -335,6 +339,22 @@ class OidcCredentialStore:
             asyncio.create_task(asyncio.to_thread(self._clear_locked))
         )
 
+    async def clear_if_current(
+        self, *, expected: OidcTokens, expected_generation: int | None = None
+    ) -> bool:
+        """Delete the stored session only if ``expected`` (and
+        ``expected_generation`` — a slot generation) are still current.
+
+        Returns ``True`` when the matching bundle was deleted, ``False`` when
+        the slot was already empty or superseded by a peer rotation or a newer
+        sign-in.
+        """
+        return await self._wait_for_worker(
+            asyncio.create_task(
+                asyncio.to_thread(self._clear_if_current, expected, expected_generation)
+            )
+        )
+
     async def take(self) -> OidcTokens | None:
         """Delete the stored session and return it, or ``None`` if the slot was
         empty or unreadable. The read and the delete share one slot lock (and
@@ -541,6 +561,34 @@ class OidcCredentialStore:
         with _slot_mutex(cross_process=self._uses_backing_store()):
             self._clear()
             _bump_session_generation_locked()
+
+    def _clear_if_current(
+        self, expected: OidcTokens, expected_generation: int | None = None
+    ) -> bool:
+        if _is_storage_disabled() and self._uses_backing_store():
+            raise OidcStorageError("OIDC credential storage is disabled")
+        with _slot_mutex(cross_process=self._uses_backing_store()):
+            if (
+                expected_generation is not None
+                and oidc_slot_generation() != expected_generation
+            ):
+                return False
+            current = self._reload()
+            if (
+                current is None
+                or not current.same_session(expected)
+                or current.model_copy(update={"tenant": expected.tenant}) != expected
+            ):
+                return False
+            with _generation_lock:
+                if (
+                    expected_generation is not None
+                    and _slot_generation != expected_generation
+                ):
+                    return False
+            self._clear()
+            _bump_session_generation_locked()
+            return True
 
     def _read_leftover_stores(self, primary_kind: TokenStoreKind) -> list[OidcTokens]:
         """Read any leftover OIDC bundles in non-active persistent stores so
@@ -846,6 +894,7 @@ __all__ = [
     "OidcTokens",
     "bump_oidc_slot_generation",
     "clear_oidc_token_cache",
+    "is_oidc_storage_disabled",
     "oidc_session_generation",
     "oidc_slot_generation",
 ]

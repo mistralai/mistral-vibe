@@ -317,7 +317,7 @@ def test_config_from_env_preserves_exact_issuer_identity(monkeypatch, issuer) ->
     assert config.redirect_uri == "http://127.0.0.1:8766/callback"
 
 
-@pytest.mark.parametrize("enabled", ["", "false", "0", "yes"])
+@pytest.mark.parametrize("enabled", ["0", "false", "FALSE", "no", "NO", "off", "OFF"])
 def test_config_requires_experiment_flag(monkeypatch, enabled) -> None:
     monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", enabled)
     with pytest.raises(OidcError, match="disabled"):
@@ -584,9 +584,9 @@ async def test_signed_id_token_checks_are_independent(flow: Flow, defect: str) -
     elif defect == "wrong-aud":
         claims["aud"] = AUDIENCE
     elif defect == "expired":
-        claims["exp"] = int(time.time()) - 120
+        claims["exp"] = int(time.time()) - 600
     elif defect == "future-iat":
-        claims["iat"] = int(time.time()) + 120
+        claims["iat"] = int(time.time()) + 600
     elif defect == "multiple-aud-without-azp":
         claims["aud"] = [CLIENT_ID, "other-client"]
     elif defect == "wrong-azp":
@@ -603,11 +603,73 @@ async def test_signed_id_token_checks_are_independent(flow: Flow, defect: str) -
     session = flow.client.session()
     async with cast(httpx2.AsyncClient, session):
         metadata = await flow.client.discover(session)
-        with pytest.raises(JoseError):
+        if defect in {"expired", "future-iat"}:
+            with pytest.raises(OidcError, match="system clock skew"):
+                await flow.client.validated_tokens(
+                    session, metadata, raw, nonce="expected-nonce"
+                )
+        else:
+            with pytest.raises(JoseError):
+                await flow.client.validated_tokens(
+                    session, metadata, raw, nonce="expected-nonce"
+                )
+    assert flow.store.saved == []
+
+
+@pytest.mark.parametrize(
+    "claim,delta",
+    [("iat", 120), ("nbf", 120), ("exp", -120)],
+    ids=["iat-2min-future", "nbf-2min-future", "exp-2min-past"],
+)
+@pytest.mark.asyncio
+async def test_id_token_tolerates_two_minute_clock_skew(
+    flow: Flow, claim: str, delta: int
+) -> None:
+    """Two minutes of clock skew (e.g. WSL2 / VM drift) succeeds within the
+    300-second leeway.
+    """
+    now = int(time.time())
+    signed = flow.issuer.sign(**{claim: now + delta})
+    raw = {**flow.issuer.token_response(), "id_token": signed}
+    session = flow.client.session()
+    async with cast(httpx2.AsyncClient, session):
+        metadata = await flow.client.discover(session)
+        validated = await flow.client.validated_tokens(
+            session, metadata, raw, nonce="expected-nonce"
+        )
+    assert validated.subject == SUBJECT
+
+
+@pytest.mark.parametrize(
+    "claim,delta",
+    [("iat", 360), ("nbf", 360), ("exp", -360)],
+    ids=["iat-6min-future", "nbf-6min-future", "exp-6min-past"],
+)
+@pytest.mark.asyncio
+async def test_id_token_rejects_over_five_minute_clock_skew_with_actionable_message(
+    flow: Flow, claim: str, delta: int
+) -> None:
+    """Clock skew beyond 5 minutes raises an ``OidcError`` telling the user to
+    sync their system clock, surfacing cleanly on login and refresh.
+    """
+    now = int(time.time())
+    signed = flow.issuer.sign(**{claim: now + delta})
+    raw = {**flow.issuer.token_response(), "id_token": signed}
+    session = flow.client.session()
+    async with cast(httpx2.AsyncClient, session):
+        metadata = await flow.client.discover(session)
+        with pytest.raises(
+            OidcError, match="system clock skew; sync your system clock and retry"
+        ):
             await flow.client.validated_tokens(
                 session, metadata, raw, nonce="expected-nonce"
             )
-    assert flow.store.saved == []
+
+    flow.issuer.initial_response = raw
+    attempt = await flow.login()
+    assert attempt.status == "failed"
+    assert attempt.detail is not None
+    assert "system clock skew; sync your system clock and retry" in attempt.detail
 
 
 @pytest.mark.parametrize(
@@ -735,6 +797,7 @@ async def test_cancel_during_refresh_save_preserves_rotation_without_userinfo(
         assert all(session.is_closed for session in flow.sessions)
     finally:
         release.set()
+        task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
 
@@ -936,23 +999,34 @@ async def test_refreshed_id_token_nonce_matches_initial_login_after_restart(
     [
         ("invalid_grant", 400, "re-login required"),
         ("temporarily_unavailable", 400, "retry"),
+        ("server_error", 400, "retry"),
     ],
 )
 @pytest.mark.asyncio
-async def test_refresh_oauth_errors_preserve_credentials_and_hide_description(
+async def test_refresh_oauth_errors_handle_credentials_and_hide_description(
     flow, error, status, message
 ) -> None:
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        read_persisted_auth_mechanism,
+    )
+
     assert (await flow.login()).status == "completed"
+    assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
     previous = await flow.store.expire()
     flow.issuer.refresh_status = status
     flow.issuer.refresh_response = {"error": error, "error_description": REFRESH_TOKEN}
     with pytest.raises(OidcError, match=message) as raised:
         await flow.service.access_tokens()
     assert REFRESH_TOKEN not in str(raised.value)
-    assert await flow.store.load() == previous
+    assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
     assert len(flow.store.saved) == 1
-    assert flow.store.clears == 0
-    if error != "invalid_grant":
+    if error == "invalid_grant":
+        assert await flow.store.load() is None
+        assert flow.store.clears == 1
+    else:
+        assert await flow.store.load() == previous
+        assert flow.store.clears == 0
         flow.issuer.refresh_status = 200
         flow.issuer.refresh_response = {
             "access_token": "retry-access",
@@ -1932,6 +2006,29 @@ async def test_invalid_grant_does_not_reuse_unrotated_or_different_session_token
     monkeypatch.setattr(flow.issuer, "reply", invalid_grant_reply)
     with pytest.raises(OidcError, match="re-login required: refresh token rejected"):
         await flow.service.access_tokens()
+
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        read_persisted_auth_mechanism,
+    )
+
+    assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
+    if intervening == "unchanged":
+        assert await flow.store.load() is None
+        assert flow.store.clears == 1
+    elif intervening == "logout":
+        assert await flow.store.load() is None
+        assert flow.store.clears == 0
+    elif intervening == "relogin_same_user":
+        stored = await flow.store.load()
+        assert stored is not None
+        assert stored.session_id == "different-session-id"
+        assert flow.store.clears == 0
+    else:
+        stored = await flow.store.load()
+        assert stored is not None
+        assert stored.refresh_token == SecretStr("rotated-refresh")
+        assert flow.store.clears == 0
 
 
 def _multiprocess_oidc_setup_snippet() -> str:

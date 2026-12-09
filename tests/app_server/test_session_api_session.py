@@ -52,6 +52,7 @@ from vibe.app_server._session_api_session import (
     ApiSessionState,
     context_reading,
     final_answer,
+    runtime_turn,
 )
 from vibe.app_server._unified_history_projection import project_raw_history_entry
 
@@ -1312,3 +1313,35 @@ def test_session_api_open_question_callback_tolerates_unknown_fields() -> None:
     assert isinstance(callback, PublicCallbackEntry)
     assert isinstance(callback.detail, UserInputCallbackDetail)
     assert callback.detail.request.questions[0].question == "Enqueue the PR?"
+
+
+@pytest.mark.parametrize(
+    ("details", "start_is_input", "expected"),
+    [
+        pytest.param({"inputEntryId": "queued-1"}, True, "queued-1", id="queued"),
+        pytest.param({}, True, "first-1", id="shown start"),
+        pytest.param({}, False, None, id="hidden start"),
+    ],
+)
+def test_a_turn_without_an_input_in_history_answers_its_details_then_its_start(
+    details: dict[str, JsonValue], start_is_input: bool, expected: str | None
+) -> None:
+    """*Prepare*: A Turn whose details may name its queued prompt, and whose
+        first entry may be no user message Vibe shows.
+    *Do*: Build Vibe's Turn with no input worked out from history.
+    *Assert*: The details' input wins, then the first entry when it is a shown
+        user message; a Turn Vibe's hidden prompt started names none, as on
+        the local runtime.
+    """
+    # Prepare
+    turn = TurnState(
+        id="turn-1", status="running", started_at=1, history_entry_ids=["first-1"]
+    )
+
+    # Do
+    raw = runtime_turn(
+        turn, "session-1", details, fallback_started_at=0, start_is_input=start_is_input
+    )
+
+    # Assert
+    assert raw["inputEntryId"] == expected

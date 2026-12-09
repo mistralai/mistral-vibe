@@ -263,6 +263,23 @@ class FailedTermination(SessionModel):
     error: ProtocolError
 
 
+def original_tag_keys(tag: str) -> frozenset[str]:
+    """The keys, in both spellings, under which a reader fallback keeps a wire object's ``tag``."""
+    return frozenset({f"original_{tag}", f"original{tag.capitalize()}"})
+
+
+def refuse_known_original(value: dict[str, object], known_tags: frozenset[str], tag: str) -> None:
+    """Refuse an object already in a reader fallback's shape that names one of ``known_tags``.
+
+    It would be written back as that variant without the fields the variant requires.
+    """
+    # Both spellings may be present, and either may be the one the model binds.
+    for key in original_tag_keys(tag) & value.keys():
+        original = value[key]
+        if isinstance(original, str) and original in known_tags:
+            raise ValueError(f"{original!r} is a known {tag}")
+
+
 class UnknownTermination(SessionModel):
     """A termination whose outcome was added after your SDK version.
 
@@ -283,12 +300,13 @@ class UnknownTermination(SessionModel):
         """Read a termination off the wire, where it carries its own outcome and fields.
 
         A termination that already has this model's shape, with an original outcome and the
-        outcome ``unknown``, is read as it is.
+        outcome ``unknown``, is read as it is, unless that outcome is a known one.
         """
         if not isinstance(value, dict):
             return value
         has_original = "original_outcome" in value or "originalOutcome" in value
         if has_original and value.get("outcome", "unknown") == "unknown":
+            refuse_known_original(value, _TERMINATION_OUTCOMES, "outcome")
             return value
         return {"original_outcome": value.get("outcome"), "raw": value}
 

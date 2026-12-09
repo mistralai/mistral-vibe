@@ -209,7 +209,7 @@ fn a_failed_automatic_compaction_in_a_turn_adds_no_usage() {
             tool_result.clone(),
             running(turn_id)
                 .dispatch(compaction_call("automatic", 1, 1))
-                .observe_completed_tool_result(&tool_action, &tool_result),
+                .observe_completed_tool_result(&tool_action, &tool_result, 1),
         )
         .only_action();
     let before_compaction = reported_usage(&runtime);

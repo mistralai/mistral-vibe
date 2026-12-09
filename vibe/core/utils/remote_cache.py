@@ -81,6 +81,11 @@ class _KeyState[V]:
     retry_at: float = 0.0
     error: Exception | None = None
     invalidated: bool = False
+    # Set when a ``first`` call returned without a value (none held or the
+    # held one expired, and the fetch failed or outlasted the wait). The next
+    # value held then fires ``on_changed`` even if unchanged, so that caller
+    # learns a value arrived.
+    first_overdue: bool = False
 
 
 class RemoteCache[K: Hashable, V]:
@@ -136,7 +141,9 @@ class RemoteCache[K: Hashable, V]:
     def on_changed(self, callback: Callable[[K], None]) -> Callable[[], None]:
         """Be told when a key's held value changes: after a refresh, or when
         another process's newer copy is adopted. Fires once per changed value,
-        never for the first one held or an unchanged re-save.
+        and never for an unchanged re-save or the first value held, except
+        after a ``first`` call returned without a value: the next value held
+        then fires, even if unchanged, because that caller has not seen it.
 
         Every listener is told; the returned function stops telling this one.
         """
@@ -216,16 +223,26 @@ class RemoteCache[K: Hashable, V]:
         Starts a refresh when the cached value is old. ``None`` when the first
         fetch outlasts ``timeout_s``: it carries on in the background. Raises
         ``RemoteFetchFailedError`` when it fails, or failed recently, rather
-        than wait out a fetch known not to answer.
+        than wait out a fetch known not to answer. After a timeout or a
+        failure, ``on_changed`` listeners are told when a value later lands.
         """
         if (entry := await self.load(key)) is not None:
             self.check(key)
             return entry
-        flight = self._flight(key)
         try:
+            flight = self._flight(key)
             return await _joined(asyncio.wait_for(asyncio.shield(flight), timeout_s))
         except TimeoutError:
+            self._went_on_without(key)
             return None
+        except Exception:
+            self._went_on_without(key)
+            raise
+
+    def _went_on_without(self, key: K) -> None:
+        state = self._states.get(key)
+        if state is not None and self._servable(state) is None:
+            state.first_overdue = True
 
     async def refresh(self, key: K, *, backoff: bool = True) -> Cached[V]:
         """Fetch now, whatever the value's age or a recent failure.
@@ -478,7 +495,8 @@ class RemoteCache[K: Hashable, V]:
                     listener(key)
                 except Exception:
                     logger.debug("%s adopt listener failed", self._name, exc_info=True)
-        if previous is not None and entry.value != previous.value:
+        overdue, state.first_overdue = state.first_overdue, False
+        if overdue or (previous is not None and entry.value != previous.value):
             self._notify_changed(key)
 
     def _notify_changed(self, key: K) -> None:
@@ -516,20 +534,39 @@ async def _joined[T](awaitable: Awaitable[T]) -> T:
     except RemoteFetchFailedError as exc:
         # Raising it here put this caller's frames on the shared error.
         exc.__traceback__ = None
-        failed = RemoteFetchFailedError(copy_error(exc.cause))
-    raise failed
+        cause = copy_error(exc.cause)
+    # Do not bind the new error to a name: its traceback holds this frame,
+    # so a local would form a cycle pinning the caller until a gc pass.
+    raise RemoteFetchFailedError(cause)
 
 
 def copy_error(exc: Exception) -> Exception:
     """``exc``'s type, arguments and attributes, without its traceback."""
+    message = str(exc)
     try:
         copy = type(exc).__new__(type(exc), *exc.args)
+        _restore(copy, exc)
+        if str(copy) != message:
+            # A type whose message __init__ sets (UnicodeEncodeError).
+            type(exc).__init__(copy, *exc.args)
+            _restore(copy, exc)
     except Exception:
+        copy = None
+    if copy is None or str(copy) != message:
         # A type built from more than its args (pydantic's ValidationError).
-        return RuntimeError(f"{type(exc).__name__}: {exc}")
+        return RuntimeError(f"{type(exc).__name__}: {message}")
+    return copy
+
+
+def _restore(copy: Exception, exc: Exception) -> None:
     copy.args = exc.args
     copy.__dict__.update(getattr(exc, "__dict__", {}))
-    return copy
+    if isinstance(exc, OSError) and isinstance(copy, OSError):
+        # Kept out of args, yet part of the message.
+        if exc.filename is not None:
+            copy.filename = exc.filename
+        if exc.filename2 is not None:
+            copy.filename2 = exc.filename2
 
 
 __all__ = [

@@ -2,12 +2,20 @@
 //! image metadata next to the text output, the model receives the image block,
 //! and each exposure describes what an image read returns.
 
+use super::turn_lifecycle::{
+    completion_failed, failed_candidate, rejected_input_note, turn_failed,
+};
 use super::*;
+use crate::core::testing::{AssistantPart, ContentBlock, Message};
 
 const READ_FILE_TEXT_DESCRIPTION: &str = "Read a text file with optional zero-indexed line offset and limit. When `was_truncated` is true, read on from `next_offset`. An offset past the end of the file is an error. A directory reads as a listing of its entries, one per line with `/` after each subdirectory, at most 500 at a time.";
 const READ_FILE_DOCUMENTS: &str =
     "PDF, Word, PowerPoint, and email files return their extracted text.";
-const PNG_BASE64: &str = "iVBORw0KGgoAAP8=";
+/// The note Core keeps in place of an image the provider rejected.
+pub(super) const REJECTED_IMAGE_NOTE: &str =
+    "[Image omitted: the model provider rejected the request that held it.]";
+/// A 1x1 PNG: Core omits an image whose header does not parse.
+pub(super) const PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 
 fn with_read_file(read_file: Value) -> HarnessConfig {
     let mut value = serde_json::to_value(config()).unwrap();
@@ -88,23 +96,14 @@ fn ac6_direct_read_file_image_reaches_the_model_as_an_image_block() {
             )],
         )
         .only_action();
-    let read_result = json!({
-        "type": "tool_succeeded",
-        "action_id": read["action_id"],
-        "call_id": read["call_id"],
-        "result": {
-            "type": "success",
-            "content": image_content("/workspace/picture.png"),
-            "structured_content": image_output("/workspace/picture.png"),
-        },
-    });
+    let read_result = image_read_result(&read, "/workspace/picture.png");
 
     let next_completion = runtime
         .apply(
             read_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_completed_tool_result(&read, &read_result),
+                .observe_completed_tool_result(&read, &read_result, 1),
         )
         .only_action();
     runtime.assert_last_model_message_update(
@@ -122,6 +121,320 @@ fn ac6_direct_read_file_image_reaches_the_model_as_an_image_block() {
         ],
     );
     runtime.finish_turn_with_text(turn_id, &next_completion, "a picture");
+}
+
+/// The `tool_succeeded` input of a `read_file` call on the image at `path`.
+pub(super) fn image_read_result(action: &Value, path: &str) -> Value {
+    json!({
+        "type": "tool_succeeded",
+        "action_id": action["action_id"],
+        "call_id": action["call_id"],
+        "result": {
+            "type": "success",
+            "content": image_content(path),
+            "structured_content": image_output(path),
+        },
+    })
+}
+
+///
+/// *Prepare*: A turn's model reads a first picture with `read_file`, the next request is
+/// accepted and reads a second picture, and the completion after it is in flight.
+/// *Do*: The provider rejects that request for good because of an image, then the user sends
+/// another message.
+/// *Assert*: The next request carries a note in place of the second picture, which no
+/// accepted request held, so it does not fail every later turn; the first picture, which
+/// an accepted request held, and the turn's other messages stay.
+///
+#[test]
+fn an_image_refusal_replaces_the_images_read_since_the_last_answer_with_a_note() {
+    let second = json!([
+        {"type": "text", "text": image_output("second.png").to_string()},
+        {"type": "text", "text": REJECTED_IMAGE_NOTE},
+    ]);
+
+    assert_request_after_rejection("completion_image_rejected", second);
+}
+
+///
+/// *Prepare*: As above.
+/// *Do*: The provider rejects that request for good for another reason, such as too many
+/// images or a tool schema it refuses, then the user sends another message.
+/// *Assert*: The next request still holds both pictures: nothing ties the refusal to them.
+///
+#[test]
+fn another_refusal_keeps_the_images_read_since_the_last_answer() {
+    assert_request_after_rejection("completion_rejected", image_content("second.png"));
+}
+
+///
+/// *Prepare*: A turn has completed, then a context message brings a picture and an embedded
+/// image resource while the session is idle, and the next turn's first request is in flight.
+/// *Do*: The provider rejects that request for good because of an image, then the user sends
+/// another message.
+/// *Assert*: The next request carries notes in place of both images, which came before the
+/// turn's message, and the rejected-input note in place of that message.
+///
+#[test]
+fn an_image_refusal_replaces_an_image_that_reached_the_context_before_the_turn() {
+    assert_context_image_refused(true, true);
+}
+
+///
+/// *Prepare*: As above, in a session whose model never answered: the images arrive before
+/// the first turn.
+/// *Do*, *Assert*: As above.
+///
+#[test]
+fn an_image_refusal_replaces_an_image_that_reached_the_context_before_the_first_turn() {
+    assert_context_image_refused(false, true);
+}
+
+///
+/// *Prepare*: As in the first case, but an empty context input starts the turn on the waiting
+/// context, as a notification wake does, so the turn has no message of its own.
+/// *Do*, *Assert*: As above, without a rejected-input note.
+///
+#[test]
+fn an_image_refusal_replaces_the_images_of_a_turn_started_without_a_message() {
+    assert_context_image_refused(true, false);
+}
+
+/// Sends a context message holding a picture and an embedded image resource, after a
+/// completed turn when `after_an_answer`; starts a turn with a user message, or with an empty
+/// context input unless `with_a_message`; rejects its request because of an image; starts
+/// another turn, and checks its request holds notes in place of the images and the message.
+fn assert_context_image_refused(after_an_answer: bool, with_a_message: bool) {
+    // Prepare
+    let earlier_turn_id = "turn-before-context-image";
+    let turn_id = "turn-context-image-rejected";
+    let next_turn_id = "turn-after-context-image";
+    let uri = "file:///workspace/picture.png";
+    let mut runtime = SynchronousRuntime::new(config());
+    let mut expected = vec![model_system()];
+    if after_an_answer {
+        let earlier = runtime.start_turn(earlier_turn_id, "first request");
+        runtime.finish_turn_with_text(earlier_turn_id, &earlier, "first answer");
+        expected.push(model_user_text("first request"));
+        expected.push(model_assistant_text("first answer"));
+    }
+    runtime.apply(
+        json!({
+            "type": "context_message",
+            "content": [
+                {"type": "image", "data": PNG_BASE64, "mimeType": "image/png"},
+                {"type": "resource", "resource": {"uri": uri, "mimeType": "image/png", "blob": PNG_BASE64}},
+            ],
+        }),
+        idle(),
+    );
+    let (start, started) = if with_a_message {
+        (
+            user_message(turn_id, "describe the picture", "queue"),
+            turn_started(turn_id, "describe the picture"),
+        )
+    } else {
+        (
+            json!({"type": "context_input", "turn_id": turn_id, "mode": "queue"}),
+            json!({"type": "turn_started", "turn_id": turn_id, "content": [], "input_kind": "context"}),
+        )
+    };
+    let rejected = runtime
+        .apply(
+            start,
+            running(turn_id).dispatch(llm_call(0)).observe(started),
+        )
+        .only_action();
+    let error = json!({
+        "code": "completion_image_rejected",
+        "message": "the provider refused the request",
+        "retryable": false,
+        "details": {"status_code": 400},
+    });
+
+    // Do
+    runtime.apply(
+        completion_failed(&rejected, &error),
+        failed(turn_id, error.clone())
+            .observe(failed_candidate(turn_id, &rejected, &error))
+            .observe(turn_failed(turn_id, &error)),
+    );
+    runtime
+        .apply(
+            user_message(next_turn_id, "continue", "queue"),
+            running(next_turn_id)
+                .dispatch(llm_call(0))
+                .observe(turn_started(next_turn_id, "continue")),
+        )
+        .only_action();
+
+    // Assert
+    expected.push(json!({
+        "role": "user",
+        "content": [
+            {"type": "text", "text": REJECTED_IMAGE_NOTE},
+            {"type": "text", "text": format!("{REJECTED_IMAGE_NOTE} [resource: {uri}]")},
+        ],
+        "context": true,
+    }));
+    if with_a_message {
+        expected.push(rejected_input_note());
+    }
+    expected.push(model_user_text("continue"));
+    let (messages, _) = runtime.last_model_request();
+    assert_json_subset(&Value::Array(expected), &Value::Array(messages.to_vec()));
+}
+
+///
+/// *Prepare*: A session imported with history whose last answer holds a picture, as a
+/// post-agent Hook or an import can leave it, and a turn's first request is in flight.
+/// *Do*: The provider rejects that request because of an image, then the user sends another
+/// message.
+/// *Assert*: The next request carries a note in place of the answer's picture: no request
+/// held it before the rejected one.
+///
+#[test]
+fn an_image_refusal_replaces_an_image_in_the_last_answer() {
+    // Prepare
+    let turn_id = "turn-answer-image-rejected";
+    let next_turn_id = "turn-after-answer-image";
+    let image: ContentBlock = serde_json::from_value(
+        json!({"type": "image", "data": PNG_BASE64, "mimeType": "image/png"}),
+    )
+    .expect("image block parses");
+    let mut runtime = SynchronousRuntime::new_with_history(
+        config(),
+        vec![
+            Message::user_text("draw it"),
+            Message::assistant(vec![AssistantPart::Content(image)]),
+        ],
+    );
+    let rejected = runtime
+        .apply(
+            user_message(turn_id, "describe it", "queue"),
+            running(turn_id)
+                .dispatch(llm_call(0))
+                .observe(turn_started(turn_id, "describe it")),
+        )
+        .only_action();
+    let error = json!({
+        "code": "completion_image_rejected",
+        "message": "the provider refused the request",
+        "retryable": false,
+        "details": {"status_code": 400},
+    });
+
+    // Do
+    runtime.apply(
+        completion_failed(&rejected, &error),
+        failed(turn_id, error.clone())
+            .observe(failed_candidate(turn_id, &rejected, &error))
+            .observe(turn_failed(turn_id, &error)),
+    );
+    runtime
+        .apply(
+            user_message(next_turn_id, "continue", "queue"),
+            running(next_turn_id)
+                .dispatch(llm_call(0))
+                .observe(turn_started(next_turn_id, "continue")),
+        )
+        .only_action();
+
+    // Assert
+    let (messages, _) = runtime.last_model_request();
+    assert_json_subset(
+        &json!([
+            model_system(),
+            model_user_text("draw it"),
+            model_assistant_text(REJECTED_IMAGE_NOTE),
+            rejected_input_note(),
+            model_user_text("continue"),
+        ]),
+        &Value::Array(messages.to_vec()),
+    );
+}
+
+/// Runs a turn whose model reads `first.png` then `second.png`, rejects the request after
+/// the second read with `code`, starts the next turn, and checks its request holds
+/// `second_content` as the second read's result.
+fn assert_request_after_rejection(code: &str, second_content: Value) {
+    // Prepare
+    let turn_id = "turn-read-rejected-image";
+    let next_turn_id = "turn-after-rejected-image";
+    let mut runtime = SynchronousRuntime::new(with_read_file(json!({"images": "native"})));
+    let mut completion = runtime.start_turn(turn_id, "compare the pictures");
+    let mut calls = Vec::new();
+    for (iteration, path) in [(1, "first.png"), (2, "second.png")] {
+        let call = vec![tool_call(
+            &format!("call-read-{path}"),
+            "read_file",
+            json!({"path": path}),
+        )];
+        let read = runtime
+            .complete_with_tool_calls(
+                turn_id,
+                &completion,
+                &call,
+                [runtime_tool("file_system.read_file", json!({"path": path}))],
+            )
+            .only_action();
+        let result = image_read_result(&read, path);
+        completion = runtime
+            .apply(
+                result.clone(),
+                running(turn_id)
+                    .dispatch(llm_call(iteration))
+                    .observe_completed_tool_result(&read, &result, 1),
+            )
+            .only_action();
+        calls.push(call);
+    }
+    let error = json!({
+        "code": code,
+        "message": "the provider refused the request",
+        "retryable": false,
+        "details": {"status_code": 400},
+    });
+
+    // Do
+    runtime.apply(
+        completion_failed(&completion, &error),
+        failed(turn_id, error.clone())
+            .observe(failed_candidate(turn_id, &completion, &error))
+            .observe(turn_failed(turn_id, &error)),
+    );
+    runtime
+        .apply(
+            user_message(next_turn_id, "continue", "queue"),
+            running(next_turn_id)
+                .dispatch(llm_call(0))
+                .observe(turn_started(next_turn_id, "continue")),
+        )
+        .only_action();
+
+    // Assert
+    let tool_message = |path: &str, content: Value| {
+        json!({
+            "role": "tool",
+            "tool_call_id": format!("call-read-{path}"),
+            "name": "read_file",
+            "outcome": "success",
+            "content": content,
+        })
+    };
+    let (messages, _) = runtime.last_model_request();
+    assert_json_subset(
+        &json!([
+            model_system(),
+            model_user_text("compare the pictures"),
+            model_assistant_tool_calls(&calls[0]),
+            tool_message("first.png", image_content("first.png")),
+            model_assistant_tool_calls(&calls[1]),
+            tool_message("second.png", second_content),
+            model_user_text("continue"),
+        ]),
+        &Value::Array(messages.to_vec()),
+    );
 }
 
 /// AC6.

@@ -17,7 +17,7 @@ async fn apply_ready_event_drives_flush_pending() {
     std::env::set_var("VIBE_HOME", home.path());
     let mut app = App::default();
     app.session.status = Status::Starting;
-    app.pending_commands.push("/help".to_owned());
+    app.pending_command = Some("/help".to_owned());
     let before = app.view.transcript.revision();
 
     let (command_tx, _command_rx) = mpsc::channel::<CommandEvent>(8);
@@ -49,7 +49,7 @@ async fn apply_ready_event_drives_flush_pending() {
     );
 
     assert!(matches!(app.session.status, Status::Ready));
-    assert!(app.pending_commands.is_empty());
+    assert!(app.pending_command.is_none());
     assert!(app.view.transcript.revision() > before);
     assert!(home.path().join("ui_startup_config.json").exists());
 }

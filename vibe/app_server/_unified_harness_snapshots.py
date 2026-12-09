@@ -53,6 +53,7 @@ from vibe.app_server.models import (
 from vibe.core.checkpoints import Checkpointer, FileState, FileStore
 from vibe.core.review import ReviewManager
 from vibe.observability.logging import logger
+from vibe.utils.session_environment import fallback_cwd
 
 
 class RewindFileSnapshots:
@@ -151,7 +152,7 @@ class RewindFileSnapshots:
 
     def drop_from(self, anchor: str) -> None:
         """Forget the turns a rewind to ``anchor`` truncated."""
-        cut = self._anchors.get(anchor)
+        cut = self._cut(anchor)
         if cut is None:
             # Every recorded turn follows an anchor that was never recorded,
             # so the rewind truncated all of them.
@@ -166,8 +167,10 @@ class RewindFileSnapshots:
         self._turns = {turn: cp for turn, cp in self._turns.items() if cp < cut}
         self._anchors = {entry: cp for entry, cp in self._anchors.items() if cp < cut}
 
-    def forked(self, anchor: str, renamed: dict[str, str]) -> RewindFileSnapshots:
-        """The snapshots a fork before ``anchor`` inherits.
+    def forked(
+        self, anchor: str | None, renamed: dict[str, str]
+    ) -> RewindFileSnapshots:
+        """The snapshots a fork before ``anchor`` inherits; all, for ``None``.
 
         ``renamed`` maps source anchor entry ids to the fork's own entry ids.
         """
@@ -175,7 +178,15 @@ class RewindFileSnapshots:
         forked._next_checkpoint = self._next_checkpoint
         # A fork is cut from a settled session: its first turn starts clean.
         forked._status_known = True
-        cut = self._anchors.get(anchor)
+        if anchor is None:
+            forked._checkpointer = self._checkpointer.sealed_copy()
+            forked._anchors = {
+                renamed[entry]: cp
+                for entry, cp in self._anchors.items()
+                if entry in renamed
+            }
+            return forked
+        cut = self._cut(anchor)
         if cut is None:
             return forked
         forked._checkpointer = self._checkpointer.prefix_before(cut)
@@ -186,8 +197,20 @@ class RewindFileSnapshots:
         }
         return forked
 
+    def knows(self, anchor: str) -> bool:
+        """Whether a turn opened by ``anchor`` (an entry or a turn id) is recorded."""
+        return self._cut(anchor) is not None
+
+    def _cut(self, anchor: str) -> int | None:
+        """The checkpoint a rewind to ``anchor`` cuts at.
+
+        ``anchor`` is the user entry that opened a turn, or the id of a turn no
+        user entry opened (a goal continuation).
+        """
+        return self._anchors.get(anchor, self._turns.get(anchor))
+
     def _plan(self, anchor: str) -> dict[str, FileState]:
-        cut = self._anchors.get(anchor)
+        cut = self._cut(anchor)
         if cut is None:
             return {}
         plan = self._checkpointer.view().restore_plan_to_turn(cut)
@@ -396,7 +419,7 @@ class RewindFileSnapshots:
             return None
 
     def _resolve(self, path: str) -> str:
-        cwd = self._cwd() or str(Path.cwd())
+        cwd = self._cwd() or str(fallback_cwd())
         absolute = Path(path) if Path(path).is_absolute() else Path(cwd) / path
         return str(absolute.resolve())
 
@@ -412,6 +435,10 @@ class UnavailableRewindFileSnapshots:
     def observe(self, state: PublicSessionState) -> None:
         """Ignore the state: nothing is recorded."""
 
+    def knows(self, anchor: str) -> bool:
+        """No turn: nothing was recorded."""
+        return False
+
     def restorable_paths(self, anchor: str) -> list[str]:
         """No path: nothing was recorded."""
         return []
@@ -424,7 +451,7 @@ class UnavailableRewindFileSnapshots:
         """Nothing to forget."""
 
     def forked(
-        self, anchor: str, renamed: dict[str, str]
+        self, anchor: str | None, renamed: dict[str, str]
     ) -> UnavailableRewindFileSnapshots:
         """A fork's files are no more on this disk than its source's."""
         return self

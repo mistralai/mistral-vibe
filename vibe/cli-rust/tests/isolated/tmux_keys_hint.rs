@@ -38,6 +38,8 @@ fn session(answer: &str) -> tempfile::TempDir {
     std::env::set_var("TMUX", "/tmp/tmux-test/default,1,0");
     std::env::set_var("TMUX_PANE", "%3");
     std::env::set_var("TERM_PROGRAM", "tmux");
+    std::env::remove_var("SSH_CONNECTION");
+    std::env::remove_var("SSH_TTY");
     std::env::set_var("VIBE_HOME", dir.path());
     set_tmux(dir.path(), answer);
     dir
@@ -155,4 +157,51 @@ fn ctrl_x_then_h_hides_every_tmux_warning_for_later_sessions() {
     tmux_hint::show(&mut next);
     assert!(!shown(&next));
     assert!(!shows(&next, "The mouse wheel scrolls the terminal"));
+}
+
+fn links(app: &App) -> bool {
+    shows(app, "tmux hides link URLs")
+}
+
+/// A startup where the terminal, not Vibe, handles clicks.
+fn without_capture() -> App {
+    let mut app = App::default();
+    app.session.startup_config.enable_mouse_capture = false;
+    app
+}
+
+#[test]
+fn the_links_warning_shows_at_one_startup_and_ctrl_x_then_h_hides_it() {
+    let _home = session(&format!("{READY}\t3.5a"));
+    let mut app = without_capture();
+    tmux_hint::show(&mut app);
+    tmux_hint::show(&mut app);
+    assert!(links(&app));
+    assert!(!shown(&app), "Shift+Enter is set up");
+
+    assert!(ctrl_x_h(&mut app));
+    assert!(!links(&app));
+
+    let mut next = without_capture();
+    tmux_hint::show(&mut next);
+    assert!(!links(&next), "shown once");
+}
+
+#[test]
+fn the_links_warning_waits_while_vibe_opens_links_or_the_box_closes_unread() {
+    let _home = session(&format!("{READY}\t3.5a"));
+    let mut captured = App::default();
+    captured.session.startup_config.enable_mouse_capture = true;
+    let mut prompted = without_capture();
+    prompted.session.initial_prompt = Some("hi".to_owned());
+    let mut picker = without_capture();
+    picker.session.startup_resume = vibe_rs::cli::StartupResume::Picker;
+    for mut app in [captured, prompted, picker] {
+        tmux_hint::show(&mut app);
+        assert!(!links(&app));
+    }
+
+    let mut next = without_capture();
+    tmux_hint::show(&mut next);
+    assert!(links(&next), "still shown once");
 }

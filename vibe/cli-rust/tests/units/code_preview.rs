@@ -88,6 +88,45 @@ fn plain_paths_resolve_against_the_session_directory() {
     assert_eq!(parse("src/main.rs", None), None);
 }
 
+fn lines(url: &str) -> Option<(usize, usize)> {
+    parse(url, Some("/repo")).and_then(|location| location.lines)
+}
+
+#[test]
+fn reversed_ranges_name_the_same_lines_as_ordered_ones() {
+    for url in [
+        "main.rs#L50-L42",
+        "main.rs#L50-42",
+        "main.rs:50-42",
+        "file:///repo/main.rs#L50-L42",
+        "file:///repo/main.rs:50-42",
+    ] {
+        assert_eq!(lines(url), Some((42, 50)), "{url}");
+    }
+}
+
+#[test]
+fn an_end_of_zero_names_the_start_line() {
+    for url in ["main.rs#L42-L0", "main.rs#L42C3-L0", "main.rs:42-0"] {
+        assert_eq!(lines(url), Some((42, 42)), "{url}");
+    }
+}
+
+#[test]
+fn fragment_columns_are_dropped() {
+    for (url, expected) in [
+        ("main.rs#L42C3", Some((42, 42))),
+        ("main.rs#L42C3-L42", Some((42, 42))),
+        ("main.rs#L42-L50C7", Some((42, 50))),
+        ("main.rs#L42-L50C0", Some((42, 50))),
+        ("main.rs#L50C3-L42", Some((42, 50))),
+        ("main.rs#L42C0", None),
+        ("main.rs#L42Cx", None),
+    ] {
+        assert_eq!(lines(url), expected, "{url}");
+    }
+}
+
 #[test]
 fn web_links_and_anchors_are_not_files() {
     for url in [

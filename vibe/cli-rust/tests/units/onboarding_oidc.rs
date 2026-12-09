@@ -183,42 +183,78 @@ fn oidc_flag_defaults_false_and_is_omitted_for_legacy_status() {
     let status: SetupStatus = serde_json::from_value(frame).unwrap();
     assert!(!status.oidc_enabled);
     assert_eq!(status.allow_mistral_api_key_setup, None);
-    assert!(OnboardingContext::from_status(&status).allow_mistral_api_key_setup);
+    assert_eq!(status.provider.allow_mistral_api_key_setup, None);
+    assert_eq!(
+        OnboardingContext::from_status(&status)
+            .provider
+            .allow_mistral_api_key_setup,
+        None
+    );
     let serialized = serde_json::to_value(status).unwrap();
     assert!(serialized.get("oidcEnabled").is_none());
     assert!(serialized.get("allowMistralApiKeySetup").is_none());
+    assert!(serialized["provider"]
+        .get("allowMistralApiKeySetup")
+        .is_none());
 }
 
 #[test]
 fn oidc_enabled_round_trips_and_seeds_context() {
     let mut frame = super::fixture()["statusResponse"].clone();
     frame["oidcEnabled"] = json!(true);
-    // Older servers omit `allowMistralApiKeySetup`: falls back to `!oidc_enabled`.
+    // Older servers omit per-provider `allowMistralApiKeySetup`: leave it
+    // `None` so non-Mistral or pinned-console providers are never falsely
+    // blocked client-side (the server remains authoritative on store).
     let legacy_status: SetupStatus = serde_json::from_value(frame.clone()).unwrap();
     let legacy_ctx = OnboardingContext::from_status(&legacy_status);
     assert!(legacy_ctx.oidc_enabled);
-    assert!(!legacy_ctx.allow_mistral_api_key_setup);
+    assert_eq!(legacy_ctx.provider.allow_mistral_api_key_setup, None);
     assert_eq!(
         serde_json::to_value(legacy_status).unwrap()["oidcEnabled"],
         true
     );
 
-    // Server explicitly allowing API-key setup while rollout flag is on
-    // (persisted `api_key` mechanism).
-    frame["allowMistralApiKeySetup"] = json!(true);
-    let allowed_status: SetupStatus = serde_json::from_value(frame.clone()).unwrap();
-    let allowed_ctx = OnboardingContext::from_status(&allowed_status);
-    assert!(allowed_ctx.oidc_enabled);
-    assert!(allowed_ctx.allow_mistral_api_key_setup);
+    // Top-level `allowMistralApiKeySetup` alone is preserved on `SetupStatus`
+    // for wire compatibility without overriding a provider that omitted it.
+    frame["allowMistralApiKeySetup"] = json!(false);
+    let top_level_only: SetupStatus = serde_json::from_value(frame.clone()).unwrap();
+    assert_eq!(top_level_only.allow_mistral_api_key_setup, Some(false));
     assert_eq!(
-        serde_json::to_value(allowed_status).unwrap()["allowMistralApiKeySetup"],
-        true
+        OnboardingContext::from_status(&top_level_only)
+            .provider
+            .allow_mistral_api_key_setup,
+        None
+    );
+    assert_eq!(
+        serde_json::to_value(top_level_only).unwrap()["allowMistralApiKeySetup"],
+        false
     );
 
-    // Server explicitly blocking API-key setup in OIDC mode.
-    frame["allowMistralApiKeySetup"] = json!(false);
+    // Per-provider `allowMistralApiKeySetup` seeds the provider view directly
+    // and is omitted when submitting choices back to the server.
+    frame["provider"]["allowMistralApiKeySetup"] = json!(true);
+    let per_provider_status: SetupStatus = serde_json::from_value(frame.clone()).unwrap();
+    let per_provider_ctx = OnboardingContext::from_status(&per_provider_status);
+    assert_eq!(
+        per_provider_ctx.provider.allow_mistral_api_key_setup,
+        Some(true)
+    );
+    let mut state = OnboardingState::default();
+    vibe_rs::setup::wizard::seed(&mut state, &per_provider_status);
+    let submitted = serde_json::to_value(submit::choices(&state)).unwrap();
+    assert!(submitted["provider"]
+        .get("allowMistralApiKeySetup")
+        .is_none());
+
+    // Server explicitly blocking API-key setup on the provider view.
+    frame["provider"]["allowMistralApiKeySetup"] = json!(false);
     let blocked_status: SetupStatus = serde_json::from_value(frame).unwrap();
-    assert!(!OnboardingContext::from_status(&blocked_status).allow_mistral_api_key_setup);
+    assert_eq!(
+        OnboardingContext::from_status(&blocked_status)
+            .provider
+            .allow_mistral_api_key_setup,
+        Some(false)
+    );
 }
 
 #[test]
@@ -236,6 +272,7 @@ fn oidc_completed_submits_choices_after_the_success_dwell() {
         &mut state,
         SignInEvent::OidcCompleted {
             cli_auth_mechanism: Some(vibe_rs::server::CliAuthMechanism::Oidc),
+            stored_api_key_removal: None,
         },
     );
     let (at, action) = state.finished.as_ref().expect("armed");
@@ -415,4 +452,32 @@ fn oidc_device_flow_wire_and_state_folding() {
         fallback_state.sign_in_url.as_deref(),
         Some("https://auth.mistral.ai/authorize")
     );
+}
+
+#[test]
+fn provider_choice_third_party_api_key_esc_returns_to_provider_choice_under_oidc() {
+    let mut frame = super::fixture()["statusResponse"].clone();
+    frame["oidcEnabled"] = json!(true);
+    frame["supportsBrowserSignIn"] = json!(false);
+    frame["provider"]["name"] = json!("openai");
+    frame["provider"]["apiKeyEnvVar"] = json!("OPENAI_API_KEY");
+    frame["provider"]["browserAuthBaseUrl"] = serde_json::Value::Null;
+    frame["provider"]["browserAuthApiBaseUrl"] = serde_json::Value::Null;
+    frame["mistralProvider"] = super::fixture()["statusResponse"]["provider"].clone();
+    let status: SetupStatus = serde_json::from_value(frame).unwrap();
+    let mut state = OnboardingState {
+        offers_provider_choice: true,
+        screen: Screen::ProviderChoice,
+        ..Default::default()
+    };
+    vibe_rs::setup::wizard::seed(&mut state, &status);
+    state.screen = Screen::ProviderChoice;
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    // Select the third-party provider (index 1) -> lands on Screen::ApiKey.
+    screens::handle_key(&mut state, key(KeyCode::Down));
+    screens::handle_key(&mut state, key(KeyCode::Enter));
+    assert_eq!(state.screen, Screen::ApiKey);
+    // Pressing Esc returns to ProviderChoice, not AuthMethod.
+    screens::handle_key(&mut state, key(KeyCode::Esc));
+    assert_eq!(state.screen, Screen::ProviderChoice);
 }

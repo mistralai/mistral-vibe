@@ -16,7 +16,7 @@ from typing import cast
 from pydantic import JsonValue
 
 from vibe.app_server.approvals import OpenApproval, RuleAnswer, UserAnswer
-from vibe.app_server.approvals._tools import GatedTool, vibe_tool_name
+from vibe.app_server.approvals._tools import GatedTool
 from vibe.app_server.approvals.gate import UserChoice
 from vibe.app_server.models import ApprovalCallbackOutput, ApprovalDecisionType
 
@@ -90,15 +90,17 @@ class ApprovalPrompts:
     ) -> UserAnswer:
         choices: list[str] | None = None
         gate: str | None = None
-        if rules.push_hold is not None:
+        if rules.git_hold is not None:
             gate = "guard"
             choices = (
                 list(_GUARD_SESSION_CHOICES)
-                if rules.push_hold.can_remember
+                if rules.git_hold.can_remember
                 else list(_NON_REMEMBERING_CHOICES)
             )
         shown = ShownApproval(
-            tool_name=vibe_tool_name(approval.tool_id),
+            # The runtime's ID, as a local Session's card names it: the card's
+            # scopes and wording are keyed by it (e.g. ``file_system.bash``).
+            tool_name=approval.tool_id,
             required_permissions=[dict(p) for p in rules.required_permissions],
             reason=reason or rules.reason,
             answer=asyncio.get_running_loop().create_future(),

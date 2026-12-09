@@ -125,13 +125,14 @@ pub struct Cli {
     pub output_dir: Option<PathBuf>,
 
     /// Agent to use (default, or custom from ~/.vibe/agents/NAME.toml).
-    /// Defaults to the 'default_agent' config setting. Approval policy names
-    /// are still accepted for compatibility.
+    /// Defaults to the 'default_agent' config setting. An approval policy name
+    /// (ask, accept-edits, smart-approve, auto-approve) still selects that
+    /// policy, as --approval-policy does.
     #[arg(long = "agent", value_name = "NAME", overrides_with = "agent")]
     pub agent: Option<String>,
 
-    /// Approval policy to use (ask, accept-edits, smart-approve, auto-approve,
-    /// or custom). Defaults to the 'default_approval_policy' config setting.
+    /// Approval policy to use (ask, accept-edits, smart-approve or
+    /// auto-approve). Defaults to the 'default_approval_policy' config setting.
     #[arg(
         long = "approval-policy",
         value_name = "NAME",
@@ -150,8 +151,9 @@ pub struct Cli {
     #[arg(long = "thinking", value_name = "LEVEL", overrides_with = "thinking")]
     pub thinking: Option<String>,
 
-    /// Approves all tool calls without prompting: a new session on a built-in
-    /// mode starts the auto-approve agent instead.
+    /// Approves all tool calls without prompting: a new or resumed session runs
+    /// in, and saves, the auto-approve policy. Ignored when
+    /// 'enable_auto_approve' is false.
     #[arg(long = "auto-approve", visible_alias = "yolo", action = ArgAction::SetTrue, overrides_with = "auto_approve")]
     pub auto_approve: bool,
 
@@ -213,6 +215,34 @@ pub fn rewrite_update_argv(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsStr
     args
 }
 
+/// Whether `args` may name `vibe status` or `vibe stop`, so their gate is only checked then.
+pub fn may_name_shared_command(args: &[std::ffi::OsString]) -> bool {
+    args.iter()
+        .skip(1)
+        .any(|arg| arg == "status" || arg == "stop")
+}
+
+/// Parse `args`. Without `shared_commands`, `status` and `stop` are not subcommands: the word is
+/// the initial prompt, as before D15.
+pub fn try_parse(args: Vec<std::ffi::OsString>, shared_commands: bool) -> Result<Cli, clap::Error> {
+    use clap::{CommandFactory, FromArgMatches};
+
+    let mut command = Cli::command();
+    if !shared_commands {
+        // A name no argument can match.
+        for (name, unmatched) in [("status", "status\0"), ("stop", "stop\0")] {
+            command = command.mut_subcommand(name, |sub| sub.name(unmatched));
+        }
+    }
+    let mut matches = command.try_get_matches_from_mut(args)?;
+    if let Some(message) =
+        crate::shared_server::command::session_options_refusal(&command, &matches)
+    {
+        return Err(command.error(clap::error::ErrorKind::ArgumentConflict, message));
+    }
+    Cli::from_arg_matches_mut(&mut matches).map_err(|error| error.format(&mut command))
+}
+
 #[derive(Debug, clap::Subcommand)]
 pub enum CliCommand {
     /// Manage MCP server configuration without starting a session.
@@ -225,6 +255,30 @@ pub enum CliCommand {
         #[command(subcommand)]
         command: crate::config_command::ConfigCommand,
     },
+    /// Show the shared app servers and the sessions open in each.
+    /// Hidden until the shared app server is on by default (D15).
+    #[command(hide = true)]
+    Status {
+        /// Anything typed after the command, refused (`session_options_refusal`).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+        rest: Vec<String>,
+    },
+    /// Stop the shared app servers; asks first when a session is in a turn.
+    #[command(hide = true)]
+    Stop {
+        /// Stop sessions in a turn without asking; their turns can be resumed.
+        #[arg(long)]
+        yes: bool,
+        /// As --yes, and end a server that does not answer or does not exit (SIGTERM, then
+        /// SIGKILL after 10 s).
+        #[arg(long)]
+        force: bool,
+        /// Anything else typed after the command, refused (`session_options_refusal`).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+        rest: Vec<String>,
+    },
+    /// Sign out of Mistral Vibe and clear stored credentials.
+    Logout,
     /// Serve many headless runs over JSON-RPC on stdin and stdout (experimental).
     #[command(hide = true)]
     RunServer {

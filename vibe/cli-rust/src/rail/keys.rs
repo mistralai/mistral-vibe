@@ -44,9 +44,16 @@ pub fn nav_key(app: &mut App, client: &Arc<Client>, key: &KeyEvent) -> bool {
         enter(app);
         return true;
     }
-    // A focused search field keeps Ctrl+F, ←→ and Tab for its caret.
+    // Tasks' focused search field keeps Ctrl+F, ←→ and Tab for its caret.
     if crate::tasks_panel::typing(app) {
         return false;
+    }
+    if crate::transcript_search::is_open_key(key)
+        && !crate::transcript_search::is_open(app)
+        && super::items(app).contains(&super::Item::Search)
+    {
+        super::open_recorded(app, client, super::Item::Search, "shortcut");
+        return true;
     }
     if is_expand_key(key) {
         app.rail.expanded = !app.rail.expanded;
@@ -54,6 +61,10 @@ pub fn nav_key(app: &mut App, client: &Arc<Client>, key: &KeyEvent) -> bool {
         let window = super::open_item(app).unwrap_or(super::Item::Loops);
         crate::telemetry::rail_window_toggled(app, app.rail.expanded, window);
         return true;
+    }
+    // Transcript search keeps ←→ and Tab for its caret while focused, while still allowing Ctrl+F above.
+    if crate::transcript_search::typing(app) {
+        return false;
     }
     if !surface {
         return false;
@@ -76,7 +87,12 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: &KeyEvent) -> bool {
         return true;
     }
     let window_open = window_open(app);
+    let chorded = key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
     let letter = match key.code {
+        // Shift is how some layouts (e.g. AZERTY) type `/`.
+        KeyCode::Char('/') if !chorded => Some('/'),
         KeyCode::Char(letter) if key.modifiers.is_empty() => Some(letter),
         _ => None,
     };
@@ -116,18 +132,18 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: &KeyEvent) -> bool {
         switch(app, client, right);
         return true;
     }
-    if !key.modifiers.is_empty() || painted(app).is_empty() {
+    if painted(app).is_empty() || (letter.is_none() && !key.modifiers.is_empty()) {
         back(app);
         return true;
     }
     match key.code {
-        KeyCode::Enter | KeyCode::Char(' ') => {
+        KeyCode::Enter | KeyCode::Char(' ') if key.modifiers.is_empty() => {
             if let Some(item) = selected(app) {
                 super::open_recorded(app, client, item, "navigation");
             }
         }
-        KeyCode::Esc | KeyCode::Down => back(app),
-        KeyCode::Char(letter) if jump(app, client, letter) => {}
+        KeyCode::Esc | KeyCode::Down if key.modifiers.is_empty() => back(app),
+        _ if letter.is_some_and(|ch| jump(app, client, ch)) => {}
         _ => back(app),
     }
     true
@@ -135,10 +151,15 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: &KeyEvent) -> bool {
 
 /// Open the item `letter` names, if the rail shows it, else move to the title or footer target it names and activate it, leaving the conversation, while no window is open.
 fn jump(app: &mut App, client: &Arc<Client>, letter: char) -> bool {
-    let Some(item) = painted(app)
+    let item = painted(app)
         .into_iter()
         .find(|item| item.letter() == letter)
-    else {
+        .or_else(|| {
+            (letter == super::Item::Search.letter()
+                && super::items(app).contains(&super::Item::Search))
+            .then_some(super::Item::Search)
+        });
+    let Some(item) = item else {
         return !window_open(app) && super::nav::jump(app, client, letter);
     };
     super::open_recorded(app, client, item, "navigation");

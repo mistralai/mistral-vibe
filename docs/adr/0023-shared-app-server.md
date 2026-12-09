@@ -1,0 +1,136 @@
+# 0023 Shared App Server
+
+## Decision
+
+Behind `experimental_shared_app_server`, interactive `vibe` terminals of one
+build share one app server process. Every other client keeps a private app
+server: `vibe -p`, `--prompt-file`, `vibe mcp`, `vibe config`, `vibe run-server`,
+`--setup`, `--agent-socket`, `--worktree` (in milestone 1), a launch with no API
+key, replays, `vibe-acp`, Desktop, every run on Windows until the named-pipe
+client ships (VIBE-6428), and any run without a terminal on stdin and stdout or
+with `CI` set. The wire contract is in the
+[protocol reference](../reference/app-server-protocol.md#shared-app-server).
+
+- **One server per rendezvous key:** user, real `VIBE_HOME`, build id, machine
+  id (stable, unlike the host name), boot id, and Linux mount namespace or
+  Windows logon session. A
+  release build id is its version plus a fingerprint of its install. A run with
+  an app-server override set by hand (`VIBE_APP_SERVER_CMD`,
+  `VIBE_APP_SERVER_BIN`, `VIBE_REPLAY_*`, `VIBE_EXTERNAL_HARNESS`) always uses a
+  private server. A source checkout uses a private server unless sharing is
+  turned on explicitly, and its id then includes the checkout, commit and
+  uncommitted diff.
+- **Local endpoint only.** A Unix socket in a run directory on local disk, or
+  a named pipe that only the user can open, that denies network access and
+  rejects remote clients. Never a TCP port. An OS lock held for the server's
+  whole life makes it the only instance. Only the lock holder creates, binds or
+  deletes the endpoint. The shared server also joins the processes' loopback
+  registry (`$VIBE_HOME/active/app-servers/`): a `127.0.0.1` listener guarded
+  by a per-process token in an owner-only directory, through which other
+  app-server processes get only reads and holder-routed metadata changes.
+- **Hello v1 is the only cross-build contract.** It is one line each way,
+  sent before JSON-RPC, and fields are only ever added. Everything after it
+  assumes the same build on both sides.
+- **Connections are checked before they are served:** same user, not from the
+  network, peer is not a descendant of the server (a command a session runs),
+  and peer is this build's `vibe-rs`. The client checks that the server runs as
+  its user before it sends anything.
+- **On the shared server, only a session's holder connection writes to it.**
+  Every request about a session is a write unless it is on the reference's
+  short list of reads and holder-routed metadata changes, so a new method is a
+  write by default. A write to a session open with no holder (parked, or
+  running a left turn), including a pending-approval answer, is refused until
+  take-over exists. Take-over will need a connection that passed the checks and
+  a user action in that CLI (VIBE-6438). Background sessions, which are what
+  creates sessions with no holder, are VIBE-6433 and VIBE-6437. `initialize`
+  reserves a `holdToken` so that a reconnecting client can later reclaim its
+  sessions without amending this record.
+- **One connection is one channel** of the multiplexed server, with
+  per-channel state. A connection sends its environment. Every subprocess the
+  server starts for a session (commands, hooks, MCP servers, background
+  processes, `git` and `gh`, runtime helpers) gets that session's environment
+  and runs in the session's folder. Every variable read on behalf of a session
+  comes from its environment. The persisted auth mechanism decides first:
+  OIDC takes the Mistral key from the stored sign-in only; other keys resolve
+  from the session environment, then a key setup holds in memory in this
+  process, then `$VIBE_HOME/.env`, then the keyring,
+  never from the server's process environment, from which the server removes
+  keys and settings-layer `VIBE_*` variables at start. The
+  server's own working directory is never a user folder.
+- **Lifetime follows the work, not a terminal.** The server stops once no
+  client is connected and no session runs a turn, after a short grace. A lost
+  client's session is handled by a per-connection policy.
+- **The CLI starts the server itself, detached, on demand.** It is never bound
+  to the starting CLI's lifetime (`kill_on_drop`, process-group kill,
+  `PR_SET_PDEATHSIG`, the CLI's Job Object). It is never an OS service. A
+  server that loses the election exits with code 75, and one that must not
+  serve its key (build mismatch, rejected run directory) exits with 78. An
+  idle exit never loses a client that connected before the stop decision.
+- **An update never stops the shared server or waits for it.** `uv tool
+  upgrade` and `brew upgrade` run as they do without it. The updated `vibe`
+  has a new build id, so it starts its own server. The old server sees that
+  its install changed, stops taking connections, keeps serving the CLIs
+  already connected and exits once they are gone and no turn runs. An old
+  window that loses its connection after the update cannot connect again: its
+  user resumes the session with `vibe --resume` from the new `vibe`. Planned,
+  not yet in place (a sub-issue of VIBE-6432): once its endpoint is
+  published, the server imports in the background the modules it would
+  otherwise load on first use, without delaying its start, so that fewer
+  imports read the new files later. Running each server from its own
+  per-version install, with its own Python (VIBE-6432), will remove the rest
+  of the risk and the lost-connection case.
+
+## Rationale
+
+One process makes new terminals start faster and lets work outlive a
+terminal. Keying by build means server and client never need to stay
+compatible with each other. Only the hello must. Any process of the user can
+reach a local endpoint, including commands the agent runs, and the CLI has no
+OS sandbox for them. So the peer checks reject the simple cases, and session
+ownership protects a session the user holds even from a process that passed
+them. Sessions with no holder remain a known risk until a sandbox exists. A
+security review is required before the shared server is on by default
+(VIBE-6440).
+
+In-place updates already break long-lived processes, rarely, and they fail
+new sessions rather than crash the process. Over 90 days, Sentry shows lazy
+imports that read a newer version's files, or find none (`VIBE-ACP-1EC`: a
+3.2.0 `vibe-acp` loaded a 3.2.1 module, 20 events; `VIBE-CLI-1M6`,
+`VIBE-CLI-1N2` and `VIBE-CLI-2DV` in the former Python TUI), a file read
+while the install was writing it (`VIBE-CLI-24C`), and a uv-managed Python
+replaced under a running app server (`VIBE-CLI-27W`). On the app server, about 27 of 12,519 events are
+import errors, and only a few come from a replaced install. Stopping the old
+server, or refusing the update while a terminal uses it, would cost every
+user an update flow for a rare failure that `vibe --resume` recovers from.
+The shared server lives longer and serves more terminals, which raises its
+exposure; the planned import at start will lower it, and per-version
+installs will remove it.
+
+## Agent Guidance
+
+- Serve shared connections through the multiplex channel factory. Never add a
+  second session-hosting path.
+- Add a new connection-independent field to hello v1 only as an optional
+  field, and handle its absence. Put anything else in the JSON-RPC protocol.
+- Route every write to a session through its holder connection. A new
+  cross-connection route (peer process, pending callbacks, left turns) must
+  refuse writes to a session a CLI connection holds, or that is open with no
+  holder.
+- In new session work, use the session's environment and folder, never
+  `os.environ` or `Path.cwd()`, including for `git` and `gh`.
+- Add a new session method to the reference's read list only if it changes
+  nothing. Otherwise it is a write.
+- Keep the endpoint, run directory and registry out of tool, hook and MCP
+  environments.
+- Keep `vibe -p` and the other private paths on `Connect::Spawn`.
+
+## Flag To User When
+
+- A change lets a client of another build, another user, the network or a
+  session's own command reach a shared server.
+- A change lets a connection write to a session a CLI connection holds
+  without a take-over.
+- A change ties the shared server's lifetime to one terminal, or makes a
+  private path use the shared server.
+- A change installs an OS service for the shared server.
+- A change makes an update stop the shared server or wait for it.

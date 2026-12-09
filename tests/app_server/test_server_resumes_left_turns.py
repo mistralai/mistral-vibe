@@ -211,6 +211,17 @@ async def _until_completed(server: _Multiplexed, channel: str, session_id: str) 
     raise AssertionError("the left turn was never carried on")
 
 
+def _hold_in_startup_grace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hold LeftTurns in startup grace: it waits for the channel's first
+    listing to be answered, then for a stop, and lists nothing meanwhile.
+
+    The grace only starts if that listing is answered within
+    ``LISTING_GRACE_S``, which the autouse fixture zeroes, so this sets both.
+    """
+    monkeypatch.setattr(_left_turns, "STARTUP_GRACE_S", 60.0)
+    monkeypatch.setattr(_left_turns, "LISTING_GRACE_S", 60.0)
+
+
 @pytest.mark.asyncio
 async def test_the_server_lists_left_turns_once_the_channel_s_first_listing_is_answered(
     config_dir: Path,
@@ -2695,7 +2706,7 @@ async def test_session_list_and_read_report_running_during_startup_grace_and_reo
         DESKTOP, config_dir, tmp_path, monkeypatch, process_services
     )
     monkeypatch.setattr(_local_actions, "execute_completion", _answer_at_once)
-    monkeypatch.setattr(_left_turns, "STARTUP_GRACE_S", 60.0)
+    _hold_in_startup_grace(monkeypatch)
     gate = asyncio.Event()
     second = _Resuming(process_services, gate=gate)
     await _open_resuming(second, "1", DESKTOP)
@@ -2706,6 +2717,8 @@ async def test_session_list_and_read_report_running_during_startup_grace_and_reo
     item_a = next(i for i in listed_a["items"] if i["id"] == session_id)
     read_a = await second.rpc("1", "session/read", {"sessionId": session_id})
     other_read = await second.rpc("2", "session/read", {"sessionId": session_id})
+    assert not second.listing.is_set()
+    assert not second.resuming.is_set()
 
     # Window B: release startup grace so LeftTurns lists and blocks mid-reopen.
     await second.close()
@@ -2744,7 +2757,8 @@ async def test_interrupting_left_turns_notifies_session_states_changed_and_settl
 ) -> None:
     """*Prepare*: A left turn waiting in startup grace, with a channel
         listening to ``session/states/changed``.
-    *Do*: Read it during grace (running), then interrupt left turns.
+    *Do*: List once (the channel's first listing starts startup grace), read
+        it during grace (running), then interrupt left turns.
     *Assert*: ``session/states/changed`` fires and the session settles to
         ``idle``.
     """
@@ -2752,13 +2766,17 @@ async def test_interrupting_left_turns_notifies_session_states_changed_and_settl
         DESKTOP, config_dir, tmp_path, monkeypatch, process_services
     )
     monkeypatch.setattr(_local_actions, "execute_completion", _answer_at_once)
-    monkeypatch.setattr(_left_turns, "STARTUP_GRACE_S", 60.0)
+    _hold_in_startup_grace(monkeypatch)
     second = _Resuming(process_services)
     try:
         await _open_resuming(second, "1", DESKTOP, client_tools={"sessionStates": True})
+        # Answer a first listing so startup grace starts.
+        await second.rpc("1", "session/list", {"limit": 20})
 
         before = await second.rpc("1", "session/read", {"sessionId": session_id})
         assert before["state"]["session"]["status"]["type"] == "running"
+        assert not second.listing.is_set()
+        assert not second.resuming.is_set()
 
         await second.rpc("1", "session/leftTurns/interrupt", {})
         notice = await second._next(
@@ -2784,8 +2802,9 @@ async def test_cursor_pagination_reuses_first_page_merge_when_left_turns_state_c
     process_services: ProcessServices,
 ) -> None:
     """*Prepare*: Two stored sessions, one left mid-turn waiting in startup grace.
-    *Do*: Fetch page 1 (limit=1) while LeftTurns is listing, let LeftTurns
-        settle via interrupt, then fetch page 2 using page 1's cursor.
+    *Do*: Fetch page 1 (limit=1), the first listing, while LeftTurns waits
+        for it in grace, let LeftTurns settle via interrupt, then fetch page 2
+        using page 1's cursor.
     *Assert*: Page 2 reuses page 1's merged listing without rebuilding and
         returns the remaining session.
     """
@@ -2810,7 +2829,7 @@ async def test_cursor_pagination_reuses_first_page_merge_when_left_turns_state_c
         await seeder.close()
 
     await process_services.left_turns.close()
-    monkeypatch.setattr(_left_turns, "STARTUP_GRACE_S", 60.0)
+    _hold_in_startup_grace(monkeypatch)
     from tests.stubs.process_services import fake_process_services
     from vibe.app_server._unified_harness_backend_adapter import (
         UnifiedHarnessBackendHostAdapter,
@@ -2837,6 +2856,8 @@ async def test_cursor_pagination_reuses_first_page_merge_when_left_turns_state_c
         assert len(page1["items"]) == 1
         assert page1["nextCursor"] is not None
         assert builds == 1
+        assert not server.listing.is_set()
+        assert not server.resuming.is_set()
 
         await server.rpc("1", "session/leftTurns/interrupt", {})
         builds = 0

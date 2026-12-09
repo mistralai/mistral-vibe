@@ -10,6 +10,8 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict
 
 from vibe.core.subscriptions import (
+    ArchiveOnMerge,
+    EnabledBy,
     LedgerEntry,
     LedgerOutcome,
     PauseReason,
@@ -80,11 +82,19 @@ def _pruned(
     return kept
 
 
-def _forked(subscription: Subscription) -> Subscription:
-    update: dict[str, object] = {"enabled": False}
+def _disowned(subscription: Subscription) -> Subscription:
+    update: dict[str, object] = {
+        "enabled": False,
+        "enabled_by": None,
+        "default_pending": False,
+    }
     if subscription.state == "paused":
-        update |= {"state": "active", "pause_reason": None}
+        update |= {"state": "active", "pause_reason": None, "checkout_asked": False}
     return subscription.model_copy(update=update)
+
+
+def _forked(subscription: Subscription) -> Subscription:
+    return _disowned(subscription).model_copy(update={"archive_on_merge": None})
 
 
 class SessionSubscriptions:
@@ -167,12 +177,16 @@ class SessionSubscriptions:
         )
 
     async def pause(
-        self, subscription_id: str, reason: PauseReason
+        self, subscription_id: str, reason: PauseReason, *, checkout_asked: bool = False
     ) -> Subscription | None:
         return await self._update(
             subscription_id,
             lambda subscription: subscription.model_copy(
-                update={"state": "paused", "pause_reason": reason}
+                update={
+                    "state": "paused",
+                    "pause_reason": reason,
+                    "checkout_asked": checkout_asked,
+                }
             ),
         )
 
@@ -180,22 +194,49 @@ class SessionSubscriptions:
         return await self._update(
             subscription_id,
             lambda subscription: subscription.model_copy(
-                update={"state": "active", "pause_reason": None}
+                update={
+                    "state": "active",
+                    "pause_reason": None,
+                    "checkout_asked": False,
+                }
+            ),
+        )
+
+    async def mark_checkout_asked(self, subscription_id: str) -> Subscription | None:
+        return await self._update(
+            subscription_id,
+            lambda subscription: subscription.model_copy(
+                update={"checkout_asked": True}
             ),
         )
 
     async def set_enabled(
-        self, subscription_id: str, enabled: bool
+        self, subscription_id: str, enabled: bool, *, by: EnabledBy
     ) -> Subscription | None:
         """Turn a subscription on or off. Turning it on is the user taking
         charge again: it resumes, whatever paused it.
         """
+        settled: dict[str, object] = {"enabled_by": by, "default_pending": False}
         return await self._update(
             subscription_id,
             lambda subscription: subscription.model_copy(
-                update={"enabled": True, "state": "active", "pause_reason": None}
+                update={
+                    "enabled": True,
+                    "state": "active",
+                    "pause_reason": None,
+                    "checkout_asked": False,
+                }
+                | settled
                 if enabled
-                else {"enabled": False}
+                else {"enabled": False} | settled
+            ),
+        )
+
+    async def settle_default(self, subscription_id: str) -> Subscription | None:
+        return await self._update(
+            subscription_id,
+            lambda subscription: subscription.model_copy(
+                update={"default_pending": False}
             ),
         )
 
@@ -237,6 +278,49 @@ class SessionSubscriptions:
             ])
             return recorded.model_copy(deep=True)
 
+    async def set_archive_on_merge(
+        self, subscription_id: str, checked: bool, *, by_default: bool = False
+    ) -> Subscription | None:
+        def change(subscription: Subscription) -> Subscription:
+            archive = (
+                (subscription.archive_on_merge or ArchiveOnMerge()).model_copy(
+                    update={"by_default": by_default}
+                )
+                if checked
+                else None
+            )
+            return subscription.model_copy(
+                update={"archive_on_merge": archive, "default_pending": False}
+            )
+
+        return await self._update(subscription_id, change)
+
+    async def record_pull_request_state(
+        self, subscription_id: str, state: Literal["merged", "closed"]
+    ) -> Subscription | None:
+        def change(subscription: Subscription) -> Subscription:
+            archive = subscription.archive_on_merge
+            if archive is None:
+                return subscription
+            return subscription.model_copy(
+                update={
+                    "archive_on_merge": archive.model_copy(
+                        update={"pull_request_state": state}
+                    )
+                }
+            )
+
+        return await self._update(subscription_id, change)
+
+    async def clear_archive_on_merge(self) -> None:
+        async with self._lock:
+            if all(item.archive_on_merge is None for item in self._subscriptions):
+                return
+            await self._commit([
+                item.model_copy(update={"archive_on_merge": None})
+                for item in self._subscriptions
+            ])
+
     async def _update(
         self, subscription_id: str, change: Callable[[Subscription], Subscription]
     ) -> Subscription | None:
@@ -268,10 +352,13 @@ class SessionSubscriptions:
     async def carry_over(self, source_path: Path, owned: Callable[[str], bool]) -> None:
         """Start a session that replaces its source on screen (/clear, a rewind)
         with the source's subscriptions as they stand: to the user it is the
-        same session. A PR the source does not own is copied as a fork's is.
+        same session. Auto-fix on a PR the source does not own is copied off,
+        as a fork's is.
         """
         await self.replace([
-            subscription if owned(subscription.external_key) else _forked(subscription)
+            subscription.model_copy(update={"checkout_asked": False})
+            if owned(subscription.external_key)
+            else _disowned(subscription)
             for subscription in read_stored_subscriptions(source_path)
         ])
 

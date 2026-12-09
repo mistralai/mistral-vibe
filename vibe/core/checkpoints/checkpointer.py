@@ -190,6 +190,14 @@ class Checkpointer:
             self._events = self._events[:index]
             self._open = None
 
+    def sealed_copy(self) -> Checkpointer:
+        """A copy of the whole sealed log, for a fork that keeps every turn."""
+        copy = Checkpointer()
+        copy._events = list(self._events)
+        copy._seq = self._seq
+        copy._manual_index = self._manual_index
+        return copy
+
     def prefix_before(self, turn_id: int) -> Checkpointer:
         """A copy of the log truncated at ``turn_id``'s mark, for a fork.
 

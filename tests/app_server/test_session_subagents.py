@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 import contextlib
+import logging
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -26,13 +27,14 @@ import pytest_asyncio
 
 pytest.importorskip("mistralai_vibe_local_harness.vibe")
 
-from mistralai_vibe_local_harness.protocol import RustTokenUsage
+from mistralai_vibe_local_harness.protocol import RustTextContentBlock, RustTokenUsage
 from mistralai_vibe_local_harness.vibe import (
     RequestSentTelemetry,
     UnifiedHarnessSessionBackend,
     UnifiedHarnessSessionBackendHost,
 )
 from mistralai_vibe_local_harness.vibe._completion import report_request_sent
+from mistralai_vibe_local_harness.vibe._runtime import DurableSessionRuntime
 from mistralai_vibe_local_harness.vibe._session_api_transport import (
     LocalSessionApiTransport,
 )
@@ -44,7 +46,12 @@ from tests.stubs.local_sandbox import (
     build_trusted_project,
     run_turn,
 )
-from tests.stubs.subagent_programs import spawn_and_wait, spawn_only, spawn_two
+from tests.stubs.subagent_programs import (
+    spawn_and_wait,
+    spawn_many,
+    spawn_only,
+    spawn_two,
+)
 from vibe.app_server._client_provided_tools import (
     ClientToolCall,
     ClientToolDefinition,
@@ -344,6 +351,109 @@ async def test_wait_returns_once_the_subagent_a_turn_left_running_settles(
     assert subagent["usage"]["totalTokens"] > 0
     assert subagent["costUsd"] is not None
     assert subagent["steps"] == 1
+
+
+_PILE_UP_CHILDREN = 12
+_PILE_UP_ANSWER = "word " * 20_000
+
+
+class _PileUpModel:
+    """The scripted model, with every subagent giving a long answer and the
+    parent's model call after its spawns held until all of them answered.
+
+    The parent is mid-Turn then, so every answer waits in its pending input at
+    once, more than the pending input takes.
+    """
+
+    def __init__(self, names: list[str]) -> None:
+        program = spawn_many(names, _CHILD_TASK)
+        self._model = ScriptedModel({
+            _SPAWNING_TASK: [("run_typescript", {"code": program})]
+        })
+        self._children = len(names)
+        self._answered = 0
+        self._all_answered = asyncio.Event()
+        self.parent_calls = 0
+
+    async def __call__(
+        self,
+        action: Any,
+        messages: list[Any],
+        tools: object,
+        config: object,
+        *,
+        retry_sink: object | None = None,
+        delta_sink: object | None = None,
+    ) -> Any:
+        child = action.turn_id is not None and action.turn_id.startswith("child-")
+        if not child:
+            self.parent_calls += 1
+            if self.parent_calls == 2:
+                await asyncio.wait_for(self._all_answered.wait(), timeout=30)
+        answer = await self._model(action, messages, tools, config)
+        if not child:
+            return answer
+        self._answered += 1
+        if self._answered == self._children:
+            self._all_answered.set()
+        result = answer.result.model_copy(
+            update={"parts": [RustTextContentBlock(text=_PILE_UP_ANSWER)]}
+        )
+        return answer.model_copy(update={"result": result})
+
+
+@pytest.mark.asyncio
+async def test_every_subagent_that_finishes_during_a_parent_turn_reaches_the_parent(
+    client: _Client,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """*Prepare*: A parent that spawns twelve subagents, each answering with 100 KB,
+    and whose next model call waits until all twelve answered.
+    *Do*: Run the turn, let the subagents settle, then take parent turns until
+    the parent was told what each subagent did.
+    *Assert*: No subagent watcher died, every subagent is idle with its own answer,
+    and every one reached the parent, though together they exceed what the parent's
+    pending input takes at once.
+    """
+    # Prepare
+    names = [f"reader-{index}" for index in range(1, _PILE_UP_CHILDREN + 1)]
+    model = _PileUpModel(names)
+    monkeypatch.setattr(EXECUTE_COMPLETION, model)
+    received: list[str] = []
+    deliver = DurableSessionRuntime.deliver_notification
+
+    async def recording_deliver(
+        runtime: DurableSessionRuntime, notification: Any, **options: Any
+    ) -> Any:
+        result = await deliver(runtime, notification, **options)
+        received.append(notification.source.agent_name)
+        return result
+
+    monkeypatch.setattr(
+        DurableSessionRuntime, "deliver_notification", recording_deliver
+    )
+    session = await _start(client, project)
+
+    # Do
+    with caplog.at_level(logging.ERROR):
+        await session.run_turn(_SPAWNING_TASK)
+        settled = await session.call("session/subagents/wait", timeoutMs=30_000)
+        for attempt in range(1, 6):
+            if len(received) == len(names):
+                break
+            await session.run_turn(f"Anything to report? {attempt}")
+            await asyncio.sleep(0.2)
+        read = await session.call("session/subagents/read")
+
+    # Assert
+    assert settled == {"settled": True, "running": []}
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
+    assert sorted(received) == sorted(names)
+    assert [subagent["status"] for subagent in read["subagents"]] == ["idle"] * len(
+        names
+    )
 
 
 @pytest.mark.asyncio

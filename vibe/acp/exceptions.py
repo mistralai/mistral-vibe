@@ -21,12 +21,18 @@ Vibe application codes:
   -31007            Invalid image attachment
   -31008            Images not supported by the active model
   -31009            Sign-in could not be checked right now (retryable)
+  -31010            A prompt is already running in the session
+  -31011            Session is open in another Vibe process
+  -31012            The active model requires a plan upgrade
+  -31013            The session's connection to Vibe ended
 """
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import errno
 from http import HTTPStatus
+import re
 from typing import Any
 
 from acp import RequestError
@@ -50,6 +56,12 @@ COMPACTION_FAILED = -31006
 INVALID_IMAGE_ATTACHMENT = -31007
 IMAGES_NOT_SUPPORTED = -31008
 CREDENTIAL_UNAVAILABLE = -31009
+TURN_ALREADY_RUNNING = -31010
+SESSION_OPEN_ELSEWHERE = -31011
+MODEL_REQUIRES_UPGRADE = -31012
+SESSION_ENDED = -31013
+
+MODEL_REQUIRES_UPGRADE_REASON = "model_requires_upgrade"
 
 
 class VibeRequestError(RequestError):
@@ -97,6 +109,49 @@ class SessionNotFoundError(VibeRequestError):
         super().__init__(
             message=f"Session not found: {session_id}", data={"session_id": session_id}
         )
+
+
+class SessionOpenElsewhereError(VibeRequestError):
+    code = SESSION_OPEN_ELSEWHERE
+
+    def __init__(self, session_id: str) -> None:
+        super().__init__(
+            message="This session is open in another Vibe window. "
+            "Close it there, then try again.",
+            data={"session_id": session_id},
+        )
+
+
+class SessionEndedError(VibeRequestError):
+    code = SESSION_ENDED
+
+    def __init__(self) -> None:
+        super().__init__(
+            message="This session has ended. Start a new session to continue."
+        )
+
+
+def is_session_busy(error: ProtocolError) -> bool:
+    return (
+        error.code is ProtocolErrorCode.CONFLICT
+        and isinstance(error.data, dict)
+        and error.data.get("harnessCode") == "session_busy"
+    )
+
+
+_OSERROR_PREFIX = re.compile(r"\[(Errno|WinError) (\d+)\]")
+_UNWRITABLE_DISK_CODES = {
+    "Errno": frozenset({errno.ENOSPC, errno.EROFS}),
+    # ERROR_WRITE_PROTECT, ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL
+    "WinError": frozenset({19, 39, 112}),
+}
+
+
+def is_disk_unwritable(error: ProtocolError) -> bool:
+    # The app server answers an unhandled OSError with its `str`: `[Errno N] ...`,
+    # or `[WinError N] ...` on Windows.
+    match = _OSERROR_PREFIX.match(error.message)
+    return match is not None and int(match[2]) in _UNWRITABLE_DISK_CODES[match[1]]
 
 
 def _model_data(provider: str | None, model: str | None) -> dict[str, Any]:
@@ -226,6 +281,31 @@ class ConversationLimitError(VibeRequestError):
         super().__init__(message=detail)
 
 
+class TurnAlreadyRunningError(VibeRequestError):
+    code = TURN_ALREADY_RUNNING
+
+    def __init__(self) -> None:
+        super().__init__(
+            message="A prompt is already running in this session. "
+            "Wait for it to finish or cancel it, then send your message again."
+        )
+
+
+class ModelRequiresUpgradeError(VibeRequestError):
+    # Not -31001: T3 Code shows that code as a usage limit, which waiting fixes.
+    code = MODEL_REQUIRES_UPGRADE
+
+    def __init__(self, detail: str, model: str | None) -> None:
+        data: dict[str, Any] = {"reason": MODEL_REQUIRES_UPGRADE_REASON}
+        if model is not None:
+            data["model"] = model
+        super().__init__(
+            message=f"{detail.rstrip('.')}. "
+            "Pick another model, then send your message again.",
+            data=data,
+        )
+
+
 class InternalError(VibeRequestError):
     code = INTERNAL_ERROR
 
@@ -319,5 +399,10 @@ def from_app_server_error(error: ProtocolError) -> VibeRequestError:
     match error.code:
         case ProtocolErrorCode.COMPACTION_FAILED if isinstance(reason, str):
             return CompactionError(reason, error.message)
+        case ProtocolErrorCode.FORBIDDEN if reason == MODEL_REQUIRES_UPGRADE_REASON:
+            model = details.get("model")
+            return ModelRequiresUpgradeError(
+                error.message, model if isinstance(model, str) else None
+            )
         case _:
             return InternalError(error.message)

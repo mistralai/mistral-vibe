@@ -20,7 +20,7 @@ from mistralai_vibe_local_harness.vibe._local_actions import (
     HookHandlers,
     _LocalActionState,
 )
-from mistralai_vibe_local_harness.vibe._permissions import PermissionOutcome, PushHold
+from mistralai_vibe_local_harness.vibe._permissions import GitHold, PermissionOutcome
 from vibe.app_server.smart_approve import SmartApprovePolicy, SmartApproveSessions
 from vibe.app_server.smart_approve._local import LocalToolPolicy
 from vibe.app_server.smart_approve._request import (
@@ -56,7 +56,7 @@ _HOLDS = [
     pytest.param(
         "git push --force origin main",
         PermissionOutcome(
-            decision="allow", push_hold=PushHold("This force-pushes main.")
+            decision="allow", git_hold=GitHold("This force-pushes main.")
         ),
         "This force-pushes main.",
         id="force-push",
@@ -150,9 +150,7 @@ def test_with_the_switch_on_a_session_answer_settles_as_the_session_grant() -> N
     assert state._classifications["a0"]["approval_grant"] == "approve_for_session"
 
 
-def test_with_the_switch_on_a_rules_ask_push_hold_escalates_instead_of_denying() -> (
-    None
-):
+def test_with_the_switch_on_a_rules_ask_git_hold_escalates_instead_of_denying() -> None:
     asked: list[tuple[str | None, str, bool]] = []
 
     async def approve(
@@ -169,7 +167,7 @@ def test_with_the_switch_on_a_rules_ask_push_hold_escalates_instead_of_denying()
     async def resolve(_tool: str, _arguments: JsonObject) -> PermissionOutcome:
         return PermissionOutcome(
             decision="ask",
-            push_hold=PushHold("Force-pushes to main are always asked about."),
+            git_hold=GitHold("Force-pushes to main are always asked about."),
         )
 
     policy = LocalToolPolicy(
@@ -189,6 +187,62 @@ def test_with_the_switch_on_a_rules_ask_push_hold_escalates_instead_of_denying()
 
     assert result is None
     assert asked == [("Force-pushes to main are always asked about.", "guard", False)]
+
+
+def test_local_tool_policy_forwards_skipped_hooks_git_hold_kind() -> None:
+    from vibe.app_server.approvals.policy import (
+        Allow,
+        ConversationFacts,
+        GatedCall,
+        PolicyAnswer,
+        RuleOutcome,
+    )
+
+    seen: list[RuleOutcome] = []
+
+    class _Capture(SmartApprovePolicy):
+        async def decide(
+            self, call: GatedCall, rules: RuleOutcome, facts: ConversationFacts
+        ) -> PolicyAnswer:
+            del call, facts
+            seen.append(rules)
+            return PolicyAnswer(Allow("ok"), None)
+
+    async def resolve(_tool: str, _arguments: JsonObject) -> PermissionOutcome:
+        return PermissionOutcome(
+            decision="ask",
+            git_hold=GitHold(
+                "This skips the repo's hooks.", can_remember=True, kind="skipped_hooks"
+            ),
+        )
+
+    async def approve(
+        _action: object,
+        _reason: str | None,
+        _required: tuple[JsonObject, ...],
+        *,
+        can_remember: bool,
+        gate: str,
+    ) -> ApprovalGrant:
+        del can_remember, gate
+        return ApprovalGrant.ONCE
+
+    policy = LocalToolPolicy(
+        _Capture(_Safe(), _NoTelemetry(), SmartApproveSessions()), lambda: "s"
+    )
+    config = LocalRuntimeAdapterConfig(
+        tool_modes={"file_system.bash": "classify"},
+        permission_resolver=resolve,
+        tool_policy=policy,
+    )
+    state = _LocalActionState(config, approve, None, HookHandlers())
+
+    asyncio.run(state._classify_gate(_bash("git commit --no-verify -m wip", "a0")))
+
+    assert len(seen) == 1
+    assert seen[0].git_hold is not None
+    assert seen[0].git_hold.kind == "skipped_hooks"
+    assert seen[0].git_hold.can_remember is True
 
 
 async def _gate(

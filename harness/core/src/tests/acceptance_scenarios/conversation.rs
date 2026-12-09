@@ -157,7 +157,7 @@ fn conversation_keeps_finished_results_of_a_running_tool_batch() {
         finished.clone(),
         running("parent")
             .keep(&actions[1])
-            .observe_completed_tool_result(&actions[0], &finished),
+            .observe_completed_tool_result(&actions[0], &finished, 1),
     );
 
     // Do
@@ -168,7 +168,7 @@ fn conversation_keeps_finished_results_of_a_running_tool_batch() {
             last.clone(),
             running("parent")
                 .dispatch(llm_call(1))
-                .observe_completed_tool_result(&actions[1], &last),
+                .observe_completed_tool_result(&actions[1], &last, 2),
         )
         .only_action();
 
@@ -857,7 +857,7 @@ fn preserves_conversation_groups_and_sources_when_imported_and_restored() {
         first_result.clone(),
         running("current")
             .keep(&second_tool)
-            .observe_completed_tool_result(&first_tool, &first_result),
+            .observe_completed_tool_result(&first_tool, &first_result, 1),
     );
     let second_result = text_tool_success(&second_tool, "b contents");
     let answer = parent
@@ -865,7 +865,7 @@ fn preserves_conversation_groups_and_sources_when_imported_and_restored() {
             second_result.clone(),
             running("current")
                 .dispatch(llm_call(1))
-                .observe_completed_tool_result(&second_tool, &second_result),
+                .observe_completed_tool_result(&second_tool, &second_result, 2),
         )
         .only_action();
     parent.finish_turn_with_text("current", &answer, "reports checked");

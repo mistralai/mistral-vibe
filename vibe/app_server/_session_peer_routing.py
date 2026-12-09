@@ -21,6 +21,7 @@ from vibe.app_server._left_turns import RESUME_TIMEOUT_S, Owner
 from vibe.app_server._local_projects import LocalProject, LocalProjectStore
 from vibe.app_server._open_sessions import OpenSessions
 from vibe.app_server._served_session_peers import PeerAnswerLost, PeerHeldElsewhere
+from vibe.app_server._session_ownership import held_by_another_process, is_write
 from vibe.app_server._session_peers import SessionPeerError
 from vibe.app_server._turns_in_flight_peers import (
     ProcessAnswerLost,
@@ -248,6 +249,14 @@ async def answer_held_session(
         return None
     if holder is None or process_peers is None:
         raise PeerHeldElsewhere(holder)
+    if (
+        open_sessions is not None
+        and open_sessions.enforces_ownership
+        and is_write(method, params)
+    ):
+        # The shared server forwards only reads and holder-routed metadata
+        # changes to another process.
+        raise held_by_another_process(session_id)
     try:
         return await process_peers.answer_held(
             holder, session_id, method, params, owner=owner

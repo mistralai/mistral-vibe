@@ -24,6 +24,7 @@ import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass
+from functools import partial
 import hashlib
 import json
 import logging
@@ -64,6 +65,10 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     TurnState,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
+    BackgroundProcessOutputChunk,
+    BackgroundProcessOutputParams,
+    BackgroundProcessStopParams,
+    BackgroundProcessStopResponse,
     CallbackResultParams,
     CallbackResultResponse,
     CallbacksTreeParams,
@@ -105,6 +110,9 @@ from mistralai_vibe_local_harness.session_api.app_server.session.transport impor
     SessionConfigRejectedError as ApiSessionConfigRejectedError,
 )
 from mistralai_vibe_local_harness.session_protocol import (
+    BackgroundProcessOutputRead,
+    BackgroundProcessOutputResult,
+    BackgroundProcessStopResult,
     JsonObject,
     PublicSessionState,
     SessionReadParams as RuntimeReadParams,
@@ -152,6 +160,12 @@ from mistralai_vibe_local_harness.vibe._session_api_extensions import (
     VibeExtensionProducer,
     VibeSessionReadParams,
     VibeSessionReadResponse,
+)
+from mistralai_vibe_local_harness.vibe._session_api_processes import (
+    OUTPUT_PROCEDURE,
+    STOP_PROCESS_PROCEDURE,
+    output_chunks,
+    stop_process,
 )
 from mistralai_vibe_local_harness.vibe._session_api_state import (
     SessionApiStateError,
@@ -219,6 +233,14 @@ class RuntimeSession(Protocol):
 
     async def compact(self, params: object) -> object: ...
 
+    async def stop_background_process(
+        self, process_id: str
+    ) -> BackgroundProcessStopResult: ...
+
+    async def read_background_process_output(
+        self, request: BackgroundProcessOutputRead
+    ) -> BackgroundProcessOutputResult: ...
+
     async def read_plugin_info(self) -> Any: ...
 
     @property
@@ -264,6 +286,15 @@ class ChildSessions(Protocol):
         self, root_session_id: str, child_session_id: str
     ) -> RuntimeSession | None: ...
 
+    async def read_child_background_process_output(
+        self,
+        root_session_id: str,
+        child_session_id: str,
+        request: BackgroundProcessOutputRead,
+    ) -> BackgroundProcessOutputResult:
+        """Also serves a subagent that is not loaded, from its store."""
+        ...
+
 
 _CHILD_PROCEDURES = frozenset({
     "app_server/session/read",
@@ -274,6 +305,7 @@ _CHILD_PROCEDURES = frozenset({
     "app_server/session/callback/result",
     "app_server/session/config/read",
     "app_server/session/plugin/info",
+    STOP_PROCESS_PROCEDURE,
 })
 """What a client may ask of a subagent's Session: read it, interrupt its Turn
 and answer its callbacks. Starting, steering or messaging it belongs to its
@@ -495,6 +527,22 @@ class LocalSessionApiTransport:
         async for batch in self._log.follow_appends(params.after_event_id):
             yield batch
 
+    def read_background_process_output(
+        self, params: BackgroundProcessOutputParams
+    ) -> AsyncIterator[BackgroundProcessOutputChunk]:
+        read = (
+            self._session.read_background_process_output
+            if params.session_id == self.session_id
+            else partial(
+                self._subagents_serving(
+                    params.session_id, OUTPUT_PROCEDURE
+                ).read_child_background_process_output,
+                self.root_session_id,
+                params.session_id,
+            )
+        )
+        return output_chunks(read, params)
+
     async def read_with_extensions(
         self, params: SessionReadParams
     ) -> tuple[SessionReadResponse, VibeSessionReadResponse]:
@@ -523,6 +571,7 @@ class LocalSessionApiTransport:
             "app_server/session/plugin/info": self._plugin_info,
             _CONFIG_READ_PROCEDURE: self._read_config,
             _CONFIG_WRITE_PROCEDURE: self._write_config,
+            STOP_PROCESS_PROCEDURE: self._stop_process,
         }
 
     async def _read_config(self, _params: ConfigReadParams) -> ConfigReadResponse:
@@ -656,6 +705,11 @@ class LocalSessionApiTransport:
             if start_saved
             else await self._steer_running_turn(params, params.message, entry_id)
         )
+        # TODO: one order still fails. A steer is saved under this key, the
+        # process stops before the send receipt is saved, and the Turn ends; the
+        # retry then starts a Turn under the same key, which Core refuses with
+        # HarnessCommandConflictError. A settled receipt drops its params, so the
+        # fix needs the steer receipt's response to carry the Turn ID.
         if turn_id is None:
             try:
                 started = await self._start_turn(
@@ -939,6 +993,13 @@ class LocalSessionApiTransport:
             state=self.view.session_state(state),
             last_event_id=last_event_id,
             summary=result.response["summary"],
+        )
+
+    async def _stop_process(
+        self, params: BackgroundProcessStopParams
+    ) -> BackgroundProcessStopResponse:
+        return await stop_process(
+            self._session.stop_background_process, self._settled_state, params
         )
 
     async def _plugin_info(self, _params: PluginInfoParams) -> PluginInfoResponse:

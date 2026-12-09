@@ -356,6 +356,16 @@ class HarnessSessionDeleteError(HarnessSessionError):
         )
 
 
+class HarnessSummaryConflictError(HarnessSessionError):
+    """The conversation changed while a summary of it was being written."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "summary_conflict",
+            "The conversation changed while it was being summarized; try again.",
+        )
+
+
 __all__ = [
     "HarnessCallbackClosedError",
     "HarnessCallbackConflictError",
@@ -379,6 +389,7 @@ __all__ = [
     "HarnessSessionError",
     "HarnessSessionNotFoundError",
     "HarnessStaleTurnError",
+    "HarnessSummaryConflictError",
     "HarnessTurnConflictError",
     "HarnessTurnQueueEditConflictError",
     "HarnessTurnQueueFullError",

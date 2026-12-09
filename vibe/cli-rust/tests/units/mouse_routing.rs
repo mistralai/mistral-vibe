@@ -111,3 +111,68 @@ fn the_auth_app_owns_the_padding_beside_its_options() {
         Some(MouseTarget::McpOAuth)
     );
 }
+
+#[test]
+fn an_outline_click_folds_its_group_unless_a_selection_shows() {
+    let mut app = App::default();
+    for id in ["e1", "e2"] {
+        app.view.transcript.add(&serde_json::json!({"entry": {
+            "id": id,
+            "type": "effect",
+            "detail": {"kind": "shell", "display": {"verb": "Running"}},
+            "state": {"status": "completed"},
+        }}));
+    }
+    let key = (app.view.transcript.expandable_ids().into_iter())
+        .find(|id| id.starts_with("tool-group:"))
+        .expect("the two calls group");
+    app.view.expanded.insert(key.clone());
+    app.view.entry_hitmap = vec![(2, 5, Some(2), "e1".to_owned())];
+    app.view.outline_hitmap = vec![vibe_rs::ui::transcript::Outline {
+        rows: 3..5,
+        columns: 0..1,
+        key: key.clone(),
+    }];
+    // With a selection showing, the outline counts as the body: the click only clears it.
+    app.selection.had_selection_at_press = true;
+    mouse::toggle_effect_at(&mut app, (0, 4));
+    assert!(app.view.expanded.contains(&key));
+    app.selection.had_selection_at_press = false;
+    mouse::toggle_effect_at(&mut app, (0, 4));
+    assert!(!app.view.expanded.contains(&key));
+    assert!(!app.view.expanded.contains("e1"));
+}
+
+#[test]
+fn an_outline_click_anchors_on_its_groups_header() {
+    let mut app = App::default();
+    for id in ["e1", "e2"] {
+        app.view.transcript.add(&serde_json::json!({"entry": {
+            "id": id,
+            "type": "effect",
+            "detail": {"kind": "shell", "display": {"verb": "Running"}},
+            "state": {"status": "completed"},
+        }}));
+    }
+    let key = (app.view.transcript.expandable_ids().into_iter())
+        .find(|id| id.starts_with("tool-group:"))
+        .expect("the two calls group");
+    app.view.expanded.insert(key.clone());
+    // The group header on row 1, then the two calls under it.
+    app.view.entry_hitmap = vec![
+        (1, 2, None, key.clone()),
+        (2, 4, Some(2), "e1".to_owned()),
+        (4, 6, Some(4), "e2".to_owned()),
+    ];
+    app.view.entry_rows = vec![(0, 0, 4), (1, 4, 2)];
+    app.view.outline_hitmap = vec![vibe_rs::ui::transcript::Outline {
+        rows: 2..6,
+        columns: 0..1,
+        key: key.clone(),
+    }];
+    // A click on the outline beside the second call, which the fold hides.
+    mouse::toggle_effect_at(&mut app, (0, 5));
+    let anchor = app.view.scroll_anchor.expect("the fold anchors the scroll");
+    assert_eq!((anchor.index, anchor.landing), (0, 1));
+    assert_eq!(anchor.key.as_deref(), Some(key.as_str()));
+}

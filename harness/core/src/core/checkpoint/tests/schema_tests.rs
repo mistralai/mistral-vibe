@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 
 use super::cases::*;
-use crate::core::checkpoint::{Checkpoint, decode_checkpoint};
+use crate::core::checkpoint::{Checkpoint, checkpoint_requires_newer_reader, decode_checkpoint};
 use crate::core::testing::config;
 
 #[test]
@@ -14,6 +14,45 @@ fn decode_rejects_an_unsupported_version_before_reading_its_payload() {
     let error = decode_checkpoint(&checkpoint.to_string()).unwrap_err();
 
     assert_eq!(error, "unsupported session checkpoint version 4");
+}
+
+#[test]
+fn only_a_version_newer_than_core_writes_requires_a_newer_reader() {
+    // Prepare
+    let state = crate::core::initial_state(config()).unwrap();
+    let written = serde_json::to_value(Checkpoint::capture(&state).unwrap()).unwrap();
+    let written_version = written["checkpoint_version"].as_u64().unwrap();
+    // The version as raw JSON text, so it can be one no `u64` holds.
+    let with_version = |version: &str| {
+        let mut checkpoint = written.clone();
+        checkpoint["checkpoint_version"] = json!("VERSION");
+        checkpoint.to_string().replace("\"VERSION\"", version)
+    };
+    let newer = (written_version + 1).to_string();
+
+    // Do
+    let answers = [
+        checkpoint_requires_newer_reader(&written.to_string()),
+        checkpoint_requires_newer_reader(&with_version(&newer)),
+        checkpoint_requires_newer_reader(&with_version("0")),
+        checkpoint_requires_newer_reader(&with_version("18446744073709551616")),
+        checkpoint_requires_newer_reader(&with_version("\"2\"")),
+        checkpoint_requires_newer_reader("{not json"),
+    ];
+
+    // Assert
+    assert_eq!(
+        answers,
+        [None, Some(written_version + 1), None, None, None, None]
+    );
+    assert!(decode_checkpoint(&written.to_string()).is_ok());
+    assert_eq!(
+        decode_checkpoint(&with_version(&newer)).unwrap_err(),
+        format!(
+            "unsupported session checkpoint version {}",
+            written_version + 1
+        )
+    );
 }
 
 #[test]

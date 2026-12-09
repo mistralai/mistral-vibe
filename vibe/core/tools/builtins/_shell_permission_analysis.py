@@ -706,6 +706,7 @@ def _read_command(node: Node) -> _CommandRead:
     identity, so ``git $SUB`` would leave ``git *``.
     """
     parts: list[str] = []
+    word_count = 0
     reasons: set[str] = set()
     invalidates_scope = False
     first_unreadable: int | None = None
@@ -718,10 +719,11 @@ def _read_command(node: Node) -> _CommandRead:
             continue
         # Taken before the append so a child that is dropped still accounts for
         # the slot it occupied.
-        index = len(" ".join(parts).split())
+        index = word_count
         part = _supported_command_part(child)
         if part is not None:
             parts.append(part)
+            word_count += len(part.split())
             unreadable = _contains_dynamic(child)
         else:
             unreadable = True
@@ -730,7 +732,9 @@ def _read_command(node: Node) -> _CommandRead:
                 # predicate while requiring approval because shlex does not
                 # decode Bash ANSI-C quoting.
                 if child.text is not None:
-                    parts.append(child.text.decode("utf-8"))
+                    text = child.text.decode("utf-8")
+                    parts.append(text)
+                    word_count += len(text.split())
             elif child.type not in _DYNAMIC_NODES and not _zsh_sensitive_node_reason(
                 child
             ):

@@ -19,13 +19,13 @@ handshake = {
 
 screen_contains = (
     "· Free",
-    "You have Vibe Pro, but this API key does not use it.",
-    "quit and run vibe --setup, then choose Launch browser and sign in",
+    "You have Vibe Pro, but this API key (MISTRAL_API_KEY from your shell environment) does not use it.",
+    "MISTRAL_API_KEY in your shell environment overrides any saved sign-in or key.",
 )
 expected_actions = [Action("open_url", _URL)]
 
-# The offer's `Vibe Pro API key` link starts at one-based column 101 on row 9.
-_CLICK = "\x1b[<0;104;9M\x1b[<0;104;9m"
+# The offer's `Vibe Pro API key` link wraps onto row 11 starting at column 3.
+_CLICK = "\x1b[<0;5;11M\x1b[<0;5;11m"
 
 # The offer mounts after startup; typing settles it before the snapshot.
 timeline: Timeline = ["x", take_snapshot(), _CLICK]

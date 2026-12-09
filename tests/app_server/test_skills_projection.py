@@ -21,6 +21,7 @@ from tests.conftest import build_test_vibe_config
 from vibe.app_server._skills import (
     SkillProjection,
     discover_session_skills,
+    installed_session_skills,
     project_core_skills,
 )
 from vibe.core.skills.manager import SkillManager
@@ -499,3 +500,39 @@ def test_a_derivation_that_loses_a_version_as_it_reads_it_resolves_again(
 
     assert dict(projection.registry_versions) == {"deploy": ("cid", 1)}
     assert not _store.used_marker("cid", 2).exists()
+
+
+@pytest.mark.usefixtures("config_dir")
+def test_a_session_reports_the_skill_problems_the_skills_browser_lists(
+    tmp_path: Path,
+) -> None:
+    """One per file and problem, including a problem of a skill that still loads."""
+    from vibe.core.config.harness_files import HarnessFilesManager
+
+    configured = tmp_path / "configured"
+    deploy = configured / "deploy" / "SKILL.md"
+    metadata = deploy.parent / "agents" / "openai.yaml"
+    metadata.parent.mkdir(parents=True)
+    deploy.write_text(
+        "---\nname: deploy\ndescription: Ships it.\n---\n\n# deploy\n", encoding="utf-8"
+    )
+    metadata.write_text("policy: [", encoding="utf-8")
+    lint = _write_skill(configured, "lint")
+    config = build_test_vibe_config(skill_paths=[configured])
+    harness_files = HarnessFilesManager(sources=(), cwd=tmp_path)
+
+    issues, projection = discover_session_skills(
+        lambda: config,
+        harness_files=harness_files,
+        plugin_skills={},
+        plugin_contexts=[],
+        skill_tool_available=True,
+    )
+    _, listed = installed_session_skills(lambda: config, harness_files=harness_files)
+
+    assert issues == listed
+    assert [(issue.file, issue.message.split(":")[0]) for issue in issues] == [
+        (str(metadata), "Model invocation disabled"),
+        (str(lint), "Failed to load"),
+    ]
+    assert [skill.name for skill in projection.catalogue] == ["deploy"]

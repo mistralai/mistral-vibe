@@ -61,6 +61,7 @@ struct GenericSpawn {
 struct NamedSpawn {
     #[schemars(flatten)]
     task: ChildTask,
+    // An agent without `list_configs` reads `CONFIG_NAME_WITHOUT_LIST_CONFIGS` instead.
     /// The `name` of an agent configuration that `tools.agents.list_configs` returns. The child runs with that configuration: its tools and its instructions.
     #[schemars(length(min = 1))]
     config_name: String,
@@ -239,8 +240,13 @@ impl ToolName {
         }
     }
 
-    fn spec(self, conversation_forking: bool, prompts: &super::Prompts) -> ToolSpec {
-        let (description, input_schema, output_schema) = match self {
+    fn spec(
+        self,
+        conversation_forking: bool,
+        list_configs: bool,
+        prompts: &super::Prompts,
+    ) -> ToolSpec {
+        let (description, mut input_schema, output_schema) = match self {
             Self::ListConfigs => (
                 prompts.list_configs.clone(),
                 ListInput::tool_schema(),
@@ -272,12 +278,45 @@ impl ToolName {
                 OperationResult::tool_schema(),
             ),
         };
+        if self == Self::Spawn && !list_configs {
+            describe_config_name_without_list_configs(&mut input_schema);
+        }
         ToolSpec {
             name: self,
             description,
             input_schema,
             output_schema,
         }
+    }
+}
+
+/// The `config_name` field's text for an agent that cannot call `list_configs`.
+const CONFIG_NAME_WITHOUT_LIST_CONFIGS: &str = "The `name` of an agent configuration. The child \
+     runs with that configuration: its tools and its instructions.";
+
+/// Replaces the text of every `config_name` field in a spawn schema with one that does not name
+/// `list_configs`.
+fn describe_config_name_without_list_configs(schema: &mut Value) {
+    match schema {
+        Value::Object(object) => {
+            if let Some(Value::Object(field)) = object
+                .get_mut("properties")
+                .and_then(|properties| properties.get_mut("config_name"))
+                && field.contains_key("description")
+            {
+                field.insert(
+                    "description".to_string(),
+                    Value::String(CONFIG_NAME_WITHOUT_LIST_CONFIGS.to_string()),
+                );
+            }
+            object
+                .values_mut()
+                .for_each(describe_config_name_without_list_configs);
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(describe_config_name_without_list_configs),
+        _ => {}
     }
 }
 
@@ -288,10 +327,16 @@ pub(crate) struct ToolSpec {
     pub(crate) output_schema: Value,
 }
 
-pub(crate) fn tools(conversation_forking: bool, prompts: &super::Prompts) -> Vec<ToolSpec> {
+pub(crate) fn tools(mode: &super::Mode, prompts: &super::Prompts) -> Vec<ToolSpec> {
     ToolName::ALL
         .into_iter()
-        .map(|name| name.spec(conversation_forking, prompts))
+        .map(|name| {
+            name.spec(
+                mode.supports_conversation_forking(),
+                mode.can_list_configs(),
+                prompts,
+            )
+        })
         .collect()
 }
 
@@ -475,7 +520,7 @@ mod tests {
 
     fn spawn_schema(conversation_forking: bool) -> Value {
         tools(
-            conversation_forking,
+            &super::super::Mode::enabled().with_conversation_forking(conversation_forking),
             &crate::core::prompt::PromptSettings::default().agent_tools,
         )
         .into_iter()
@@ -729,9 +774,61 @@ mod tests {
     }
 
     ///
+    /// *Prepare*: An agent with every agent operation, and one without `list_configs`, with
+    /// conversation forking on and off.
+    /// *Do*: Read the spawn schema of each.
+    /// *Assert*: Only the first one's `config_name` text names `list_configs`.
+    ///
+    #[test]
+    fn the_config_name_text_names_list_configs_only_to_an_agent_that_has_it() {
+        for forking in [true, false] {
+            let schema = |operations: Value| {
+                let mode: super::super::Mode = serde_json::from_value(serde_json::json!({
+                    "mode": "enabled", "operations": operations,
+                    "conversation_forking": forking
+                }))
+                .unwrap();
+                tools(
+                    &mode,
+                    &crate::core::prompt::PromptSettings::default().agent_tools,
+                )
+                .into_iter()
+                .find(|spec| matches!(spec.name, ToolName::Spawn))
+                .unwrap()
+                .input_schema
+                .to_string()
+            };
+
+            let every = schema(serde_json::json!([
+                "list_configs",
+                "list",
+                "spawn",
+                "send_message",
+                "interrupt"
+            ]));
+            let without = schema(serde_json::json!([
+                "list",
+                "spawn",
+                "send_message",
+                "interrupt"
+            ]));
+
+            assert!(
+                every.contains("agent configuration that `tools.agents.list_configs` returns"),
+                "{every}"
+            );
+            assert!(!without.contains("list_configs"), "{without}");
+            assert!(
+                without.contains(CONFIG_NAME_WITHOUT_LIST_CONFIGS),
+                "{without}"
+            );
+        }
+    }
+
+    ///
     /// *Prepare*: The spawn schemas, with conversation forking on and off.
-    /// *Do*: Spawn the named configuration with its field in camel case, as a model writing
-    /// TypeScript does (the call of a user report, 9 Nov: `configName` and `inheritContext`).
+    /// *Do*: Spawn the named configuration with its fields in camel case (`configName`,
+    /// `inheritContext`), as a model writing TypeScript does.
     /// *Assert*: The error lists `config_name` and points `configName` to it, not to `name`.
     ///
     #[test]
@@ -768,7 +865,7 @@ mod tests {
     ///
     /// *Prepare*: The spawn schemas, with conversation forking on.
     /// *Do*: Spawn the named configuration with `inheritContext`, then with `instructions` in
-    /// place of `message` (the most frequent model error in live runs, 9 Nov).
+    /// place of `message`.
     /// *Assert*: The first lists the named fields and points to `context`; the second still
     /// reports the missing `message`, as before. An unknown `instruction` gets no hint to
     /// `instructions`, which a named child does not accept.

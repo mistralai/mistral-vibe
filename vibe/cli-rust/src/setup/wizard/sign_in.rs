@@ -71,9 +71,9 @@ pub fn apply_sign_in_event(state: &mut BrowserSignInState, event: SignInEvent) {
             }
         }
         SignInEvent::Completed { api_key } => state.finish(Action::SubmitApiKey(api_key)),
-        SignInEvent::OidcCompleted { cli_auth_mechanism } => {
-            state.finish(Action::CompleteOidc(cli_auth_mechanism))
-        }
+        SignInEvent::OidcCompleted {
+            cli_auth_mechanism, ..
+        } => state.finish(Action::CompleteOidc(cli_auth_mechanism)),
         SignInEvent::Failed { message } => {
             state.variant = SignInVariant::Error;
             state.message = message;

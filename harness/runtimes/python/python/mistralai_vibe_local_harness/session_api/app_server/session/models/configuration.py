@@ -3,7 +3,7 @@
 import re
 from collections.abc import Sequence
 from hashlib import sha256
-from typing import Annotated, Final, Literal, Self, cast
+from typing import Annotated, Final, Literal, Self, TypeVar, cast
 from urllib.parse import quote
 from uuid import UUID
 
@@ -11,6 +11,7 @@ from pydantic import (
     AfterValidator,
     ConfigDict,
     Field,
+    GetJsonSchemaHandler,
     JsonValue,
     SerializationInfo,
     SerializerFunctionWrapHandler,
@@ -19,8 +20,8 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
-from pydantic.json_schema import SkipJsonSchema
-from pydantic_core import PydanticCustomError
+from pydantic.json_schema import JsonSchemaValue, SkipJsonSchema
+from pydantic_core import CoreSchema, PydanticCustomError
 
 from ....session_values import (
     EXPERIMENTAL,
@@ -64,6 +65,11 @@ type HookType = Literal[
 ]
 DEFAULT_CONCURRENT_CHILD_TURN_LIMIT: Final = 10
 DEFAULT_MAX_SUBAGENT_DEPTH: Final = 2
+# The longest program budget an agent may ask for (4 hours); fits Core's u64 budget in ms.
+MAX_PROGRAM_TIMEOUT_SECONDS: Final = 4 * 60 * 60
+# How long one model call may run on the Workflows host (18 minutes) before the host ends it.
+# A stream idle limit must be below it: the host refuses a Session whose limit is not.
+WORKFLOW_COMPLETION_DEADLINE_SECONDS: Final = 18 * 60
 type ToolModelAccess = Literal["direct", "programmatic", "both"]
 """How the model calls a tool: ``"programmatic"`` from ``run_typescript``, ``"direct"`` from its
 tool list, or ``"both"``."""
@@ -178,6 +184,33 @@ class BuiltinsConfig(SessionModel):
         return self
 
 
+class _OmitOnly:
+    """Describes an `_Omittable` field without null; validation keeps `T | None`, so a value
+    newer than this reader inside `T` still reports only that value's error."""
+
+    def __get_pydantic_json_schema__(
+        self, core_schema: CoreSchema, handler: GetJsonSchemaHandler
+    ) -> JsonSchemaValue:
+        schema = handler(core_schema)
+        variants = [variant for variant in schema["anyOf"] if variant != {"type": "null"}]
+        return variants[0] if len(variants) == 1 else {**schema, "anyOf": variants}
+
+
+# A layer field that is omitted to inherit and never null; `validate_layer` refuses null.
+# Layer fields default with `default_factory`: a schema default would read an omitted field
+# as set to it, while omitted means inherit.
+_Value = TypeVar("_Value")
+_Omittable = Annotated[_Value | None, _OmitOnly()]
+
+
+def _omittable_fields(model: type[SessionModel]) -> set[str]:
+    return {
+        name
+        for name, field in model.model_fields.items()
+        if any(isinstance(marker, _OmitOnly) for marker in field.metadata)
+    }
+
+
 class SubagentBuiltinsConfig(SessionModel):
     """One partial built-ins layer: omitted fields inherit and present fields replace.
 
@@ -185,23 +218,27 @@ class SubagentBuiltinsConfig(SessionModel):
     default. Serialization preserves field presence.
     """
 
-    skills: bool | None = None
-    subagents: bool | None = None
-    programmatic_tool_calling: bool | ProgrammaticToolCallingConfig | None = None
-    background_processes: bool | None = None
-    wake_idle_on_commands: bool | None = Field(default=None, json_schema_extra=EXPERIMENTAL)
+    skills: _Omittable[bool] = Field(default_factory=lambda: None)
+    subagents: _Omittable[bool] = Field(default_factory=lambda: None)
+    programmatic_tool_calling: _Omittable[bool | ProgrammaticToolCallingConfig] = Field(
+        default_factory=lambda: None
+    )
+    background_processes: bool | None = Field(default_factory=lambda: None)
+    wake_idle_on_commands: _Omittable[bool] = Field(
+        default_factory=lambda: None, json_schema_extra=EXPERIMENTAL
+    )
 
     @model_validator(mode="after")
     def validate_layer(self) -> Self:
-        for name in self.model_fields_set - {"background_processes"}:
+        for name in self.model_fields_set & _omittable_fields(type(self)):
             if getattr(self, name) is None:
                 raise ValueError(f"builtins field {name!r} cannot be null; omit it to inherit")
         return self
 
+    # No return annotation: Pydantic would take an annotated return type as the
+    # serialization schema of the whole model, which would hide the fields.
     @model_serializer(mode="wrap")
-    def serialize_layer(
-        self, handler: SerializerFunctionWrapHandler, info: SerializationInfo
-    ) -> dict[str, JsonValue]:
+    def serialize_layer(self, handler: SerializerFunctionWrapHandler, info: SerializationInfo):
         return _serialize_present_fields(self, handler, info)
 
     def apply(self, parent: BuiltinsConfig) -> BuiltinsConfig:
@@ -581,6 +618,163 @@ type SkillSourceConfiguration = Annotated[
 ]
 
 
+def _inside_the_plugin(path: str) -> str:
+    """Refuse a path that starts at a root or climbs out of the plugin's folder."""
+
+    if path[:1] in ("/", "\\") or ".." in re.split(r"[\\/]", path):
+        raise ValueError("a plugin path is relative to the plugin's root and stays inside it")
+    return path
+
+
+# One alias with one pattern: an alias that another `Field` narrows gets a schema name with an
+# object id, which changes from run to run. The pattern has no look-around, which the Rust
+# regex engine refuses; the validator keeps the path inside the plugin.
+type PluginSkillPath = Annotated[
+    str,
+    StringConstraints(min_length=1, pattern=r"(?:^|[\\/])SKILL\.md$"),
+    AfterValidator(_inside_the_plugin),
+]
+
+
+class PluginSkillDefinition(SessionModel):
+    """One skill of a plugin: its `SKILL.md` lives at `path`, relative to the plugin's root."""
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
+
+    name: Annotated[str, Field(min_length=1)]
+    description: Annotated[str, Field(min_length=1)]
+    path: PluginSkillPath
+
+
+class PluginMcpStdioServer(SessionModel):
+    """A plugin's stdio MCP server, run in the sandbox, as its `mcp.json` declares it.
+
+    `${PLUGIN_ROOT}` in `command`, `args`, `env` and `cwd` is the plugin's mounted root, and
+    `${PLUGIN_DATA}` a folder the plugin may write to. A relative `cwd` is relative to the
+    root, which is also the default.
+    """
+
+    # `env` may hold a credential: a validation error must not print it.
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL, hide_input_in_errors=True)
+
+    transport: Literal["stdio"] = "stdio"
+    command: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    args: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict, exclude_if=lambda env: not env)
+    cwd: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class PluginMcpStreamableHttpServer(SessionModel):
+    """A plugin's Streamable HTTP MCP server, as its `mcp.json` declares it.
+
+    The Worker never calls it: the Runtime starts a bridge process in the sandbox, which relays
+    each JSON-RPC message to `url`, so the call leaves through the sandbox's network and follows
+    its policy. The bridge runs on the sandbox's `python3`. `${PLUGIN_ROOT}` and `${PLUGIN_DATA}`
+    in `url` and `headers` are expanded as for a stdio server.
+    """
+
+    # `headers` may hold a credential: a validation error must not print it.
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL, hide_input_in_errors=True)
+
+    transport: Literal["streamable-http"] = "streamable-http"
+    url: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    headers: dict[str, str] = Field(default_factory=dict, exclude_if=lambda headers: not headers)
+
+
+# No discriminator: a stdio server written before `transport` existed has none, and each variant
+# requires its own field (`command`, `url`), so the union picks the one that validates.
+type PluginMcpServerTransport = PluginMcpStdioServer | PluginMcpStreamableHttpServer
+
+
+class PluginMcpServer(SessionModel):
+    """One MCP server of a plugin, with the tools its build-time manifest lists.
+
+    `tools` are MCP `Tool` objects as `tools/list` returns them: the Runtime offers them
+    without starting the server, and starts it at the first call.
+    """
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
+
+    name: Annotated[str, Field(min_length=1)]
+    server: PluginMcpServerTransport
+    tools: list[dict[str, JsonValue]] = Field(default_factory=list)
+    instructions: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class PluginConnectorReference(SessionModel):
+    """One Mistral connector a plugin's `ai.mistral.vibe/connectors.json` declares.
+
+    `id` is the connector's name or template, as the user's connectors list it. The Host
+    mounts the user's matching connector, never a credential or a URL from the plugin, and only
+    the `tools` the plugin declares on a connector it added.
+    """
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
+
+    id: Annotated[str, Field(min_length=1, max_length=256)]
+    tools: list[Annotated[str, Field(min_length=1)]] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
+
+
+class PluginDefinition(SessionModel):
+    """One plugin a Session has on, pinned to one version.
+
+    The Runtime mounts its files in the sandbox, at `/plugins/<name>/<version>` outside the
+    workdir, the first time the model reads one of its skills or calls one of its tools. The
+    Host resolves `mount_ref` to the files: the Runtime never reads it.
+
+    This model is experimental: a minor release can change it without a compatibility path.
+    """
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
+
+    name: Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")]
+    version: Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$")]
+    description: str = ""
+    mount_ref: Annotated[str, Field(min_length=1)]
+    skills: list[PluginSkillDefinition] = Field(default_factory=list)
+    mcp_servers: list[PluginMcpServer] = Field(default_factory=list)
+    # Left out when empty, so a plugin without connectors reads as before.
+    connectors: list[PluginConnectorReference] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
+
+    @model_validator(mode="after")
+    def validate_unique_names(self) -> Self:
+        skill_names = [skill.name for skill in self.skills]
+        if len(skill_names) != len(set(skill_names)):
+            raise ValueError(f"plugin {self.name!r} has duplicate skill names")
+        server_names = [server.name for server in self.mcp_servers]
+        if len(server_names) != len(set(server_names)):
+            raise ValueError(f"plugin {self.name!r} has duplicate MCP server names")
+        return self
+
+
+class PluginSourceDefinition(SessionModel):
+    """Plugins the Host lists when the Session starts, such as the AI Registry's.
+
+    `name` names one plugin, at `version` or its current version; without `name`, every
+    plugin of the source that is on for the Session's user. The Host's `PluginCatalog`
+    resolves them to `PluginDefinition`s, each pinned to one version: the Session keeps them
+    until its plugins change.
+
+    This model is experimental: a minor release can change it without a compatibility path.
+    """
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
+
+    kind: Literal["registry"] = "registry"
+    name: Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")] | None = None
+    version: Annotated[str, Field(min_length=1, max_length=128)] | None = None
+
+    @model_validator(mode="after")
+    def validate_version_names_a_plugin(self) -> Self:
+        if self.version is not None and self.name is None:
+            raise ValueError("a plugin source with a version names one plugin")
+        return self
+
+
 class SkillInlineContentMigrationError(ValueError):
     pass
 
@@ -637,19 +831,21 @@ class SubagentConfig(SessionModel):
 
     description: str = Field(min_length=1)
     instructions: str = Field(min_length=1)
-    completion: dict[str, JsonValue] | None = None
-    max_iterations: Annotated[int | None, Field(gt=0)] = None
+    completion: _Omittable[dict[str, JsonValue]] = Field(default_factory=lambda: None)
+    max_iterations: Annotated[int | None, Field(gt=0)] = Field(default_factory=lambda: None)
     max_identical_tool_failures: Annotated[int | None, Field(gt=0)] = Field(
-        default=None,
+        default_factory=lambda: None,
         json_schema_extra=EXPERIMENTAL,
         description=(
             "Experimental: a minor release may change or remove it. "
             "Replaces the parent's limit; omitted inherits it. Explicit null sets no limit."
         ),
     )
-    first_output_timeout_seconds: Annotated[float | None, Field(gt=0)] = None
+    first_output_timeout_seconds: Annotated[float | None, Field(gt=0)] = Field(
+        default_factory=lambda: None
+    )
     stream_idle_timeout_seconds: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = Field(
-        default=None,
+        default_factory=lambda: None,
         json_schema_extra=EXPERIMENTAL,
         description=(
             "Experimental: a minor release may change or remove it. "
@@ -657,24 +853,45 @@ class SubagentConfig(SessionModel):
             "the Runtime's default. A limit above the Runtime's maximum fails the spawn."
         ),
     )
-    builtins: SubagentBuiltinsConfig | None = None
+    program_timeout_seconds: Annotated[
+        float | None, Field(gt=0, le=MAX_PROGRAM_TIMEOUT_SECONDS, allow_inf_nan=False)
+    ] = Field(
+        default_factory=lambda: None,
+        json_schema_extra=EXPERIMENTAL,
+        description=(
+            "Experimental: a minor release may change or remove it. "
+            "Replaces the parent's program time budget; omitted inherits it. Explicit null "
+            "resets it to the Host's default."
+        ),
+    )
+    builtins: _Omittable[SubagentBuiltinsConfig] = Field(default_factory=lambda: None)
     sandbox_access: SandboxAccess | None = Field(
-        default=None,
+        default_factory=lambda: None,
         description=(
             "Replaces the parent's level. Explicit null grants everything the Host sandbox "
             "supports."
         ),
     )
-    auto_compact_threshold: Annotated[int | None, Field(gt=0)] = Field(
-        default=None, description="Replaces the parent's threshold; omitted inherits it."
+    auto_compact_threshold: Annotated[_Omittable[int], Field(gt=0)] = Field(
+        default_factory=lambda: None,
+        description="Replaces the parent's threshold; omitted inherits it.",
     )
-    tools: list[ToolDefinition] | None = None
-    hooks: list[HookDefinition] | None = None
-    mcps: dict[str, McpSourceConfiguration] | None = None
-    connectors: MistralConnectorConfiguration | None = None
-    skills: list[SessionSkillDefinition] | None = None
-    skill_sources: list[SkillSourceConfiguration] | None = None
-    subagents: "dict[str, SubagentConfig] | None" = None
+    tools: _Omittable[list[ToolDefinition]] = Field(default_factory=lambda: None)
+    hooks: _Omittable[list[HookDefinition]] = Field(default_factory=lambda: None)
+    mcps: _Omittable[dict[str, McpSourceConfiguration]] = Field(default_factory=lambda: None)
+    connectors: MistralConnectorConfiguration | None = Field(default_factory=lambda: None)
+    skills: _Omittable[list[SessionSkillDefinition]] = Field(default_factory=lambda: None)
+    skill_sources: _Omittable[list[SkillSourceConfiguration]] = Field(default_factory=lambda: None)
+    plugin_names: _Omittable[list[str]] = Field(
+        default_factory=lambda: None,
+        json_schema_extra=EXPERIMENTAL,
+        description=(
+            "Experimental: a minor release may change or remove it. The names of the parent's "
+            "plugins the child keeps; a name the parent does not have gives nothing. Omitted "
+            "or null keeps all of the parent's."
+        ),
+    )
+    subagents: "_Omittable[dict[str, SubagentConfig]]" = Field(default_factory=lambda: None)
 
     @model_validator(mode="before")
     @classmethod
@@ -709,23 +926,15 @@ class SubagentConfig(SessionModel):
 
     @model_validator(mode="after")
     def validate_layer(self) -> Self:
-        nullable = {
-            "max_iterations",
-            "max_identical_tool_failures",
-            "first_output_timeout_seconds",
-            "stream_idle_timeout_seconds",
-            "sandbox_access",
-            "connectors",
-        }
-        for name in self.model_fields_set - nullable:
+        for name in self.model_fields_set & _omittable_fields(type(self)):
             if getattr(self, name) is None:
                 raise ValueError(f"Subagent field {name!r} cannot be null; omit it to inherit")
         return self
 
+    # No return annotation: Pydantic would take an annotated return type as the
+    # serialization schema of the whole model, which would hide the fields.
     @model_serializer(mode="wrap")
-    def serialize_layer(
-        self, handler: SerializerFunctionWrapHandler, info: SerializationInfo
-    ) -> dict[str, JsonValue]:
+    def serialize_layer(self, handler: SerializerFunctionWrapHandler, info: SerializationInfo):
         return _serialize_present_fields(self, handler, info)
 
 
@@ -863,6 +1072,18 @@ class AgentConfig(SessionModel):
             "limit above the Runtime's maximum fails Session start."
         ),
     )
+    program_timeout_seconds: Annotated[
+        float | None, Field(gt=0, le=MAX_PROGRAM_TIMEOUT_SECONDS, allow_inf_nan=False)
+    ] = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        json_schema_extra=EXPERIMENTAL,
+        description=(
+            "Experimental: a minor release may change or remove it. "
+            "Seconds each `run_typescript` program may run, the calls it makes included. "
+            "Null or omitted uses the Host's budget."
+        ),
+    )
     bash_timeout: BashTimeout | None = Field(
         default=None,
         json_schema_extra=EXPERIMENTAL,
@@ -897,6 +1118,48 @@ class AgentConfig(SessionModel):
     skill_catalog_fingerprint: Annotated[str | None, Field(pattern=r"^[0-9a-f]{64}$")] = None
     skill_sources: list[SkillSourceConfiguration] = Field(default_factory=list)
     mcps: dict[str, McpSourceConfiguration] = Field(default_factory=dict)
+    # Left out when empty, so a server that predates plugins accepts a configuration without.
+    plugins: list[PluginDefinition] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        json_schema_extra=EXPERIMENTAL,
+        description=(
+            "Experimental: a minor release may change or remove it. The plugins the Session "
+            "has on, each pinned to one version. Their skills and tools reach the model as "
+            "one plugin each; the Runtime mounts a plugin in the sandbox at its first use."
+        ),
+    )
+    plugin_sources: list[PluginSourceDefinition] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        json_schema_extra=EXPERIMENTAL,
+        description=(
+            "Experimental: a minor release may change or remove it. Plugins the Host lists "
+            "when the Session starts, such as the AI Registry's, as the Session's user. A "
+            "plugin of `plugins` wins over a listed one with the same name. A listing that "
+            "fails leaves a notice and a Session without those plugins."
+        ),
+    )
+    plugin_listing_key: str = Field(
+        default="",
+        exclude_if=lambda value: value == "",
+        json_schema_extra=EXPERIMENTAL,
+        description=(
+            "Experimental: a minor release may change or remove it. The listing of "
+            "`plugin_sources` stays pinned while this key and the sources stay the same; a "
+            "`config/write` with another key lists them again, at their current versions."
+        ),
+    )
+    plugin_names: list[str] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        json_schema_extra=EXPERIMENTAL,
+        description=(
+            "Experimental: a minor release may change or remove it. Keeps only the plugins "
+            "with these names, of `plugins` and of the listing of `plugin_sources`. Null keeps "
+            "them all. A subagent sets it to use only some of its parent's plugins."
+        ),
+    )
     connectors: MistralConnectorConfiguration | None = None
     guardrails: list[HookDefinition] = Field(
         default_factory=list,
@@ -1033,6 +1296,9 @@ class PartialAgentConfig(SessionModel):
     max_identical_tool_failures: Annotated[int | None, Field(gt=0)] = None
     first_output_timeout_seconds: Annotated[float | None, Field(gt=0)] = None
     stream_idle_timeout_seconds: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = None
+    program_timeout_seconds: Annotated[
+        float | None, Field(gt=0, le=MAX_PROGRAM_TIMEOUT_SECONDS, allow_inf_nan=False)
+    ] = None
     bash_timeout: BashTimeout | None = None
     builtins: BuiltinsConfig | SkipJsonSchema[None] = Field(default_factory=lambda: None)
     sandbox_access: SandboxAccess | None = None
@@ -1058,6 +1324,16 @@ class PartialAgentConfig(SessionModel):
     mcps: dict[str, McpSourceConfiguration] | SkipJsonSchema[None] = Field(
         default_factory=lambda: None
     )
+    plugins: list[PluginDefinition] | SkipJsonSchema[None] = Field(
+        default_factory=lambda: None, json_schema_extra=EXPERIMENTAL
+    )
+    plugin_sources: list[PluginSourceDefinition] | SkipJsonSchema[None] = Field(
+        default_factory=lambda: None, json_schema_extra=EXPERIMENTAL
+    )
+    plugin_listing_key: str | SkipJsonSchema[None] = Field(
+        default_factory=lambda: None, json_schema_extra=EXPERIMENTAL
+    )
+    plugin_names: list[str] | None = Field(default=None, json_schema_extra=EXPERIMENTAL)
     connectors: MistralConnectorConfiguration | None = None
     guardrails: list[HookDefinition] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
     hooks: list[HookDefinition] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
@@ -1076,6 +1352,9 @@ class PartialAgentConfig(SessionModel):
         "skills",
         "skill_sources",
         "mcps",
+        "plugins",
+        "plugin_sources",
+        "plugin_listing_key",
         "guardrails",
         "hooks",
         "subagents",

@@ -1,4 +1,6 @@
-"""``--auto-approve``/``--yolo`` on a new session, resolved against its policies."""
+"""``--auto-approve``/``--yolo`` on a new or resumed session, resolved against its
+policies.
+"""
 
 from __future__ import annotations
 
@@ -31,6 +33,17 @@ def resolve_start_auto_approve(
     if options.agent is not None and options.agent in agents.available_policies:
         update["agent"] = None
     return options.model_copy(update=update)
+
+
+def resume_takes_auto_approve(agents: AgentManager) -> bool:
+    """Whether a resume asking for auto-approve switches to the ``auto-approve``
+    policy and saves it, as a new session starts in it. A disabled mode, or an
+    override of the policy that no longer bypasses, leaves the session on its
+    policy with prompts on: a resume never bypasses calls under a policy that
+    asks.
+    """
+    target = agents.available_policies.get(ApprovalPolicyName.AUTO_APPROVE)
+    return target is not None and _bypasses(target)
 
 
 def _bypasses(profile: AgentProfile) -> bool:

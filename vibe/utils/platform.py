@@ -13,6 +13,8 @@ import sys
 import threading
 from typing import Final
 
+from vibe.utils.session_environment import fallback_cwd
+
 _GIT_EXECUTABLE_ENV: Final = "GIT_PYTHON_GIT_EXECUTABLE"
 _GIT_IMPORT_LOCK: Final = threading.Lock()
 _pinned_git_executable: str | None = None
@@ -151,7 +153,7 @@ def resolve_git_executable(*, cwd: Path | None = None) -> str | None:
     decision and may point at a portable installation. Automatic discovery never
     searches relative PATH entries or selects an executable from the project.
     """
-    project_dir = (cwd or Path.cwd()).resolve()
+    project_dir = (cwd or fallback_cwd()).resolve()
     configured = os.environ.get(_GIT_EXECUTABLE_ENV)
     if configured:
         return _resolve_configured_git(configured)
@@ -169,7 +171,7 @@ def resolve_ssh_executable(*, cwd: Path | None = None) -> str | None:
     executable from the working directory, including Windows' implicit
     current-directory search used by ``shutil.which``.
     """
-    return _search_trusted_path("ssh", cwd=(cwd or Path.cwd()).resolve())
+    return _search_trusted_path("ssh", cwd=(cwd or fallback_cwd()).resolve())
 
 
 def configure_git_python_executable(*, cwd: Path | None = None) -> str | None:
@@ -182,7 +184,13 @@ def configure_git_python_executable(*, cwd: Path | None = None) -> str | None:
 
 @contextmanager
 def git_python_import_environment(executable: str) -> Iterator[None]:
-    """Expose the executable to GitPython's import-time refresh, not to children."""
+    """Expose the executable to GitPython's import-time refresh, not to children.
+
+    The only process environment write left after start, once per process: a
+    process that serves many connections imports GitPython before serving
+    (``vibe.core.git.repo.import_git_python``), so no command a session starts
+    meanwhile inherits it.
+    """
     with _GIT_IMPORT_LOCK:
         if "git" in sys.modules:
             yield

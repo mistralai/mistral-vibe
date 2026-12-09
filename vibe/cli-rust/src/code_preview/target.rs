@@ -104,13 +104,18 @@ fn line_suffix(path: &str) -> (&str, Option<(usize, usize)>) {
     }
 }
 
-/// GitHub-style `L12` or `L12-L20` fragments.
+/// GitHub-style `L12`, `L12C3` or `L12-L20` fragments.
 fn fragment_lines(fragment: &str) -> Option<(usize, usize)> {
     let (start, end) = fragment.split_once('-').unwrap_or((fragment, fragment));
-    span(
-        start.strip_prefix('L')?,
-        end.strip_prefix('L').unwrap_or(end),
-    )
+    let (start, column) = line(start.strip_prefix('L')?)?;
+    let (end, _) = line(end.strip_prefix('L').unwrap_or(end))?;
+    (column > 0).then(|| span(start, end))?
+}
+
+/// `12C3` as line `12` and column `3`; the preview shows lines, not columns.
+fn line(text: &str) -> Option<(&str, usize)> {
+    let (line, column) = text.split_once('C').unwrap_or((text, "1"));
+    Some((line, column.parse().ok()?))
 }
 
 fn range(text: &str) -> Option<(usize, usize)> {
@@ -118,10 +123,14 @@ fn range(text: &str) -> Option<(usize, usize)> {
     span(start, end)
 }
 
+/// `50-42` names the same lines as `42-50`; line 0 does not exist, so `42-0` is line 42.
 fn span(start: &str, end: &str) -> Option<(usize, usize)> {
     let start: usize = start.parse().ok().filter(|&line| line > 0)?;
     let end: usize = end.parse().ok()?;
-    Some((start, end.max(start)))
+    match end {
+        0 => Some((start, start)),
+        _ => Some((start.min(end), start.max(end))),
+    }
 }
 
 /// `vscode://file/C:/x` carries a slash before the Windows drive.

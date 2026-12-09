@@ -1,7 +1,10 @@
 //! Requests the provider rejects as invalid: which part of the rejected turn leaves the
 //! model context after a compaction.
 
+use super::super::instructions_support::context_message;
+use super::super::read_file_images::{PNG_BASE64, REJECTED_IMAGE_NOTE, image_read_result};
 use super::*;
+use rstest::rstest;
 
 /// *Prepare*: A manual compaction rebuilt the history, and the next turn's first request is
 /// in flight.
@@ -215,16 +218,24 @@ fn a_rejected_request_keeps_steering_delivered_before_it() {
 }
 
 /// *Prepare*: An earlier exchange, then a turn whose own message is larger than the threshold,
-/// so its preflight compaction shows that message only in the reduced view.
+/// so its preflight compaction puts that message back cut in the middle, as a message of its
+/// own. With a large context message waiting before it, that context goes into the reduced
+/// view.
 /// *Do*: The provider rejects the request after the compaction, then the user sends another
 /// message.
-/// *Assert*: No single message is the turn's input, so Core removes nothing: the earlier
-/// carried request stays in the next request.
-#[test]
-fn a_rejected_request_whose_input_was_reduced_keeps_the_model_context() {
+/// *Assert*: The cut message is the turn's input, so the rejection note takes its place: the
+/// next request holds the earlier carried request and the summary, not the rejected input.
+#[rstest]
+#[case::alone(None, 2, None)]
+#[case::after_waiting_context(Some("a notification ".repeat(8_000)), 3, Some("clipped"))]
+fn a_rejected_request_whose_input_was_cut_leaves_the_model_context(
+    #[case] waiting_context: Option<String>,
+    #[case] reduced_messages: usize,
+    #[case] view: Option<&str>,
+) {
     // Prepare
-    let rejected_turn_id = "turn-rejected-reduced-input";
-    let next_turn_id = "turn-after-reduced-input";
+    let rejected_turn_id = "turn-rejected-cut-input";
+    let next_turn_id = "turn-after-cut-input";
     let mut runtime = SynchronousRuntime::new_with_history(
         automatic_compaction_config_with_threshold(20_000),
         vec![
@@ -232,6 +243,9 @@ fn a_rejected_request_whose_input_was_reduced_keeps_the_model_context() {
             assistant_text("an earlier answer"),
         ],
     );
+    if let Some(context) = &waiting_context {
+        runtime.apply(context_message(context), idle());
+    }
     let request = format!("unreadable input {}", "0123456789abcdef".repeat(6_000));
     let compaction = runtime
         .apply(
@@ -251,7 +265,12 @@ fn a_rejected_request_whose_input_was_reduced_keeps_the_model_context() {
                     &compaction,
                     "the earlier work",
                 ))
-                .observe(inputs_reduced(rejected_turn_id, 2, "clipped")),
+                .observe(inputs_reduced_with_cuts(
+                    rejected_turn_id,
+                    reduced_messages,
+                    view,
+                    1,
+                )),
         )
         .only_action();
     let rejection = completion_failed(&rejected, "completion_rejected", "unreadable image");
@@ -283,18 +302,20 @@ fn a_rejected_request_whose_input_was_reduced_keeps_the_model_context() {
         .iter()
         .filter_map(message_text)
         .collect();
+    let cut = before
+        .last()
+        .expect("the rejected request ends with its input");
     assert!(
-        before
-            .iter()
-            .any(|text| text.starts_with(REDUCED_VIEW_HEADER)),
-        "the rejected request carries the reduced view: {before:?}"
+        cut.starts_with("unreadable input 0123456789abcdef")
+            && cut.contains("truncated here for size"),
+        "the rejected request ends with its input, cut in the middle: {before:?}"
     );
-    assert_eq!(
-        &after[..after.len() - 1],
-        &before[..],
-        "nothing was removed"
-    );
-    assert_eq!(after.last(), Some(&"say hello"));
+    let mut expected = before[..before.len() - 1].to_vec();
+    expected.extend([
+        super::super::turn_lifecycle::REJECTED_INPUT_NOTE,
+        "say hello",
+    ]);
+    assert_eq!(after, expected, "the note replaced the cut input");
 }
 
 /// *Prepare*: A turn's first request needed compaction, a context message arrived during the
@@ -413,7 +434,7 @@ fn a_rejected_request_after_a_compaction_that_reduced_only_the_earlier_reply_rem
                     &compaction,
                     "the earlier work",
                 ))
-                .observe(inputs_reduced(rejected_turn_id, 1, "clipped")),
+                .observe(inputs_reduced_with_cuts(rejected_turn_id, 1, None, 0)),
         )
         .only_action();
     let rejection = completion_failed(&rejected, "completion_rejected", "unreadable image");
@@ -472,7 +493,7 @@ fn a_rejected_request_after_a_compaction_reduced_the_turns_reply_keeps_the_model
             tool_result.clone(),
             running(rejected_turn_id)
                 .dispatch(compaction_call("automatic", 1, 1))
-                .observe_completed_tool_result(&tool_action, &tool_result),
+                .observe_completed_tool_result(&tool_action, &tool_result, 1),
         )
         .only_action();
     let rejected = runtime
@@ -507,6 +528,177 @@ fn a_rejected_request_after_a_compaction_reduced_the_turns_reply_keeps_the_model
     runtime.assert_last_model_message_update(&next, "append", &[model_user_text("say hello")]);
 }
 
+/// *Prepare*: As above, with `read_file` returning images; after the compaction the model
+/// reads a picture, and the request holding it is in flight.
+/// *Do*: The provider rejects that request because of an image, then the user sends another
+/// message.
+/// *Assert*: The next request holds a note in place of the picture: a reduced input only
+/// keeps the turn's input in place.
+#[test]
+fn an_image_refusal_after_a_compaction_reduced_the_turns_reply_replaces_the_picture() {
+    // Prepare
+    let rejected_turn_id = "turn-image-rejected-after-reduced-tool-result";
+    let next_turn_id = "turn-after-image-rejected-reduced-tool-result";
+    let mut config = serde_json::to_value(automatic_compaction_config_with_threshold(20_000))
+        .expect("config serializes");
+    config["settings"]["tools"]["file_system"] =
+        json!({"mode": "enabled", "read_file": {"images": "native"}});
+    let mut runtime = SynchronousRuntime::new_with_history(
+        serde_json::from_value(config).expect("read_file images configure"),
+        vec![Message::user_text("hello"), assistant_text("hi")],
+    );
+    let tool_action = read_large_file(&mut runtime, rejected_turn_id);
+    let tool_output = format!("large file contents {}", "0123456789abcdef".repeat(5_000));
+    let tool_result = file_read_success(&tool_action, &tool_output);
+    let compaction = runtime
+        .apply(
+            tool_result.clone(),
+            running(rejected_turn_id)
+                .dispatch(compaction_call("automatic", 1, 1))
+                .observe_completed_tool_result(&tool_action, &tool_result, 1),
+        )
+        .only_action();
+    let after_compaction = runtime
+        .apply(
+            summary_completion(&compaction, "summary"),
+            running(rejected_turn_id)
+                .dispatch(llm_call(1))
+                .observe(context_compacted(rejected_turn_id, &compaction, "summary"))
+                .observe(inputs_reduced(rejected_turn_id, 2, "clipped")),
+        )
+        .only_action();
+    let arguments = json!({"path": "picture.png"});
+    let read = runtime
+        .complete_with_tool_calls(
+            rejected_turn_id,
+            &after_compaction,
+            &[tool_call("picture-read", "read_file", arguments.clone())],
+            [runtime_tool("file_system.read_file", arguments)],
+        )
+        .only_action();
+    let picture = image_read_result(&read, "picture.png");
+    let rejected = runtime
+        .apply(
+            picture.clone(),
+            running(rejected_turn_id)
+                .dispatch(llm_call(2))
+                .observe_completed_tool_result(&read, &picture, 1),
+        )
+        .only_action();
+    let rejection = completion_failed(&rejected, "completion_image_rejected", "unreadable image");
+    let error = rejection["error"].clone();
+
+    // Do
+    runtime.apply(
+        rejection,
+        failed(rejected_turn_id, error.clone())
+            .observe(failed_candidate(rejected_turn_id, &rejected, error.clone()))
+            .observe(turn_failed(rejected_turn_id, error)),
+    );
+    runtime
+        .apply(
+            user_message(next_turn_id, "say hello", "queue"),
+            running(next_turn_id)
+                .dispatch(llm_call(0))
+                .observe(turn_started(next_turn_id, "say hello")),
+        )
+        .only_action();
+
+    // Assert
+    let (messages, _) = runtime.last_model_request();
+    let request = Value::Array(messages.to_vec()).to_string();
+    assert!(!request.contains(r#""type":"image""#), "{request}");
+    assert!(request.contains(REJECTED_IMAGE_NOTE), "{request}");
+}
+
+/// *Prepare*: A turn's message holds a picture, and its model calls a tool whose result alone
+/// exceeds the threshold, so the compaction after it shows the turn's reply only in the
+/// reduced view: no model answer is left in the model context. The first request after the
+/// compaction is in flight.
+/// *Do*: The provider rejects that request because of an image, then the user sends another
+/// message.
+/// *Assert*: With no answer left, the note replaces the turn's picture.
+#[test]
+fn an_image_refusal_after_a_compaction_left_no_answer_replaces_the_turns_picture() {
+    // Prepare
+    let rejected_turn_id = "turn-image-rejected-after-compaction-without-answer";
+    let next_turn_id = "turn-after-compaction-without-answer";
+    let mut runtime = SynchronousRuntime::new_with_history(
+        automatic_compaction_config_with_threshold(20_000),
+        vec![Message::user_text("hello"), assistant_text("hi")],
+    );
+    let content = json!([
+        {"type": "text", "text": "read the large file"},
+        {"type": "image", "data": PNG_BASE64, "mimeType": "image/png"},
+    ]);
+    let first_agent = runtime
+        .apply(
+            user_message_with_content(rejected_turn_id, content.clone()),
+            running(rejected_turn_id)
+                .dispatch(llm_call(0))
+                .observe(turn_started_with_content(rejected_turn_id, content)),
+        )
+        .only_action();
+    let arguments = json!({"path": "large.txt"});
+    let tool_action = runtime
+        .complete_with_tool_calls(
+            rejected_turn_id,
+            &first_agent,
+            &[tool_call("large-read", "read_file", arguments.clone())],
+            [runtime_tool("file_system.read_file", arguments)],
+        )
+        .only_action();
+    let tool_output = format!("large file contents {}", "0123456789abcdef".repeat(5_000));
+    let tool_result = file_read_success(&tool_action, &tool_output);
+    let compaction = runtime
+        .apply(
+            tool_result.clone(),
+            running(rejected_turn_id)
+                .dispatch(compaction_call("automatic", 1, 1))
+                .observe_completed_tool_result(&tool_action, &tool_result, 1),
+        )
+        .only_action();
+    let rejected = runtime
+        .apply(
+            summary_completion(&compaction, "summary"),
+            running(rejected_turn_id)
+                .dispatch(llm_call(1))
+                .observe(context_compacted(rejected_turn_id, &compaction, "summary"))
+                .observe(inputs_reduced(rejected_turn_id, 2, "clipped")),
+        )
+        .only_action();
+    first_action_block_with_type(&rejected, "image");
+    assert!(
+        action_messages(&rejected)
+            .iter()
+            .all(|message| message["role"] != "assistant")
+    );
+    let rejection = completion_failed(&rejected, "completion_image_rejected", "unreadable image");
+    let error = rejection["error"].clone();
+
+    // Do
+    runtime.apply(
+        rejection,
+        failed(rejected_turn_id, error.clone())
+            .observe(failed_candidate(rejected_turn_id, &rejected, error.clone()))
+            .observe(turn_failed(rejected_turn_id, error)),
+    );
+    runtime
+        .apply(
+            user_message(next_turn_id, "say hello", "queue"),
+            running(next_turn_id)
+                .dispatch(llm_call(0))
+                .observe(turn_started(next_turn_id, "say hello")),
+        )
+        .only_action();
+
+    // Assert
+    let (messages, _) = runtime.last_model_request();
+    let request = Value::Array(messages.to_vec()).to_string();
+    assert!(!request.contains(r#""type":"image""#), "{request}");
+    assert!(request.contains(REJECTED_IMAGE_NOTE), "{request}");
+}
+
 /// *Prepare*: A turn's model called a tool, steering arrived while it ran, and the tool's
 /// result alone exceeds the threshold, so the compaction after it shows the turn's reply
 /// only in the reduced view while the steering stays whole.
@@ -532,7 +724,7 @@ fn a_rejected_request_after_steering_and_a_reduced_turn_reply_keeps_the_model_co
             tool_result.clone(),
             running(rejected_turn_id)
                 .dispatch(compaction_call("automatic", 1, 1))
-                .observe_completed_tool_result(&tool_action, &tool_result)
+                .observe_completed_tool_result(&tool_action, &tool_result, 2)
                 .observe(turn_steered(rejected_turn_id, "also check the logs")),
         )
         .only_action();

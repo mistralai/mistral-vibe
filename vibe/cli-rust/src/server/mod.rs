@@ -25,6 +25,7 @@ pub mod proto_context;
 pub mod proto_entry;
 pub mod proto_fork;
 pub mod proto_goal;
+pub mod proto_holder;
 pub mod proto_hooks;
 pub mod proto_mcp;
 pub mod proto_plugins;
@@ -47,7 +48,7 @@ pub mod web_output;
 mod windows_job;
 
 pub use child::{ChildHandle, SESSION_STOP_GRACE, SHUTDOWN_GRACE};
-pub use connect::{Connect, Connected, Connection};
+pub use connect::{Connect, Connected, Connection, ServerHandle};
 pub use effect::*;
 pub use effect_output::*;
 pub use images::*;

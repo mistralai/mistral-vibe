@@ -141,7 +141,7 @@ fn copy_osc52(text: &str) {
         "\x1b]52;c;{}\x07",
         base64::engine::general_purpose::STANDARD.encode(text.as_bytes())
     );
-    if std::env::var_os("TMUX").is_some() {
+    if crate::tmux::inside() {
         seq = format!("\x1bPtmux;\x1b{seq}\x1b\\");
     }
     let stdout = std::io::stdout();

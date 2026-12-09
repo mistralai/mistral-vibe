@@ -481,7 +481,9 @@ async def get_skill_body(
     """Fetch a single skill's SKILL.md body (for preview/details). No caching."""
     endpoint = await asyncio.to_thread(_resolve_endpoint, config, credentials)
     if endpoint is None:
-        raise RegistrySkillsError("no authenticated Mistral endpoint available")
+        raise RegistrySkillsError(
+            "no authenticated Mistral endpoint available", cause="unauthorized"
+        )
     async with RegistrySkillsClient(endpoint.api_base, endpoint.credentials) as client:
         item = await client.get_skill(skill_id, version=version)
     return item.skill.skill_body
@@ -637,7 +639,9 @@ async def _fetch(
 ) -> tuple[RegistrySkillItem, str]:
     endpoint = await asyncio.to_thread(_resolve_endpoint, config, credentials)
     if endpoint is None:
-        raise RegistrySkillsError("no authenticated Mistral endpoint available")
+        raise RegistrySkillsError(
+            "no authenticated Mistral endpoint available", cause="unauthorized"
+        )
     async with RegistrySkillsClient(endpoint.api_base, endpoint.credentials) as client:
         if isinstance(pin, int):
             item = await client.get_skill(skill_id, version=pin)
@@ -645,7 +649,9 @@ async def _fetch(
             item = await client.get_skill(skill_id, alias=pin)
     name = item.resolved_name
     if name is None:
-        raise RegistrySkillsError(f"skill {skill_id} has no usable name")
+        raise RegistrySkillsError(
+            f"skill {skill_id} has no usable name", cause="unavailable"
+        )
     return item, name
 
 
@@ -657,10 +663,12 @@ async def _store_fetched(
     except OSError as exc:
         reason = str(exc) or type(exc).__name__
         raise RegistrySkillsError(
-            f"could not store skill {skill_id}: {reason}"
+            f"could not store skill {skill_id}: {reason}", cause="unsaved"
         ) from exc
     if stored is None:
-        raise RegistrySkillsError(f"skill {skill_id} has an empty body")
+        raise RegistrySkillsError(
+            f"skill {skill_id} has an empty body", cause="unavailable"
+        )
     if isinstance(pin, str) and pin != REGISTRY_LATEST_ALIAS:
         await asyncio.to_thread(_resolved.record, {(skill_id, pin): item.version})
 
@@ -669,7 +677,7 @@ async def _writable_manifest(path: Path) -> SkillManifest:
     try:
         return await _manifest.read(path)
     except ManifestReadError as exc:
-        raise RegistrySkillsError(_unwritable(exc)) from exc
+        raise RegistrySkillsError(_unwritable(exc), cause="unsaved") from exc
 
 
 def _unwritable(exc: ManifestReadError) -> str:

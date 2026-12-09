@@ -168,30 +168,51 @@ class _SeenChannelIds:
             self.seen_above.discard(self.all_seen_up_to)
 
 
+async def serve_channel(
+    create_server: ServerFactory,
+    channel: JsonRpcTransport,
+    *,
+    channel_id: str,
+    options: ChannelOpen | None = None,
+) -> str | None:
+    """Serve one channel until it ends, then close it. Its logs carry
+    ``channel_id``. A failure is logged, never raised, so one failing session
+    cannot cancel its peers; it returns the failure's message, redacted.
+    Run it as the channel's own task: it sets the channel's log tags for the
+    rest of that task.
+    """
+    app_server_channel.set(channel_id)
+    try:
+        # Redacted while the run's credentials are still held.
+        with _run_context(options):
+            try:
+                server = await create_server(channel, options)
+                await server.serve()
+            except Exception as exc:
+                logger.exception("App-server channel failed")
+                return redact(str(exc) or type(exc).__name__)
+        return None
+    finally:
+        await channel.close()
+
+
 async def serve_multiplexed(
     transport: JsonRpcTransport, create_server: ServerFactory
 ) -> None:
     channels: dict[str, _ChannelTransport] = {}
     seen = _SeenChannelIds()
 
-    async def serve_channel(
+    async def serve_framed_channel(
         channel_id: str, channel: _ChannelTransport, options: ChannelOpen | None
     ) -> None:
-        app_server_channel.set(channel_id)
         close: dict[str, Any] = {"channelId": channel_id, "message": None}
         try:
-            # Redacted while the run's credentials are still held.
-            with _run_context(options):
-                try:
-                    server = await create_server(channel, options)
-                    await server.serve()
-                except Exception as exc:
-                    # One failing session must not cancel its peers through the
-                    # task group.
-                    logger.exception("App-server channel failed")
-                    close["error"] = redact(str(exc) or type(exc).__name__)
+            error = await serve_channel(
+                create_server, channel, channel_id=channel_id, options=options
+            )
+            if error is not None:
+                close["error"] = error
         finally:
-            await channel.close()
             channels.pop(channel_id, None)
             # Acknowledge only after the harness has flushed and released its
             # lease, or parked a session whose turn still runs.
@@ -234,7 +255,7 @@ async def serve_multiplexed(
                     channel = _ChannelTransport(frame.channel_id, transport)
                     channels[frame.channel_id] = channel
                     tasks.create_task(
-                        serve_channel(frame.channel_id, channel, frame.open)
+                        serve_framed_channel(frame.channel_id, channel, frame.open)
                     )
                 channel.receive(frame.message)
             # EOF closes all channels; each server owns and flushes its runtime.

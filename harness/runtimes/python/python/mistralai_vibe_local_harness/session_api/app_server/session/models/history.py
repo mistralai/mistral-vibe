@@ -43,8 +43,23 @@ type RelocationCheckpointKind = Annotated[
 ]
 """Experimental: a minor release may change or remove it. Only a local session manager that
 binds the working folder writes it."""
+type PluginsChangeCheckpointKind = Annotated[
+    Literal["plugins_change"], Field(json_schema_extra=EXPERIMENTAL)
+]
+"""Experimental: a minor release may change or remove it. A refresh that changes the Session's
+plugins writes it; its `details` hold the plugins `before` and `after`, each a list of
+`{"name", "version"}`."""
+type AppToolCallCheckpointKind = Annotated[
+    Literal["app_tool_call"], Field(json_schema_extra=EXPERIMENTAL)
+]
+"""Experimental: a minor release may change or remove it. An app's call of a plugin tool, outside
+the model's calls, writes it; its `details` hold `origin` (`"app"`), `tool`, `call_id`,
+`arguments` and `is_error`. The model does not see the call."""
 type CheckpointKind = (
-    Literal["compaction", "rollback", "resume", "custom", "model_change"] | RelocationCheckpointKind
+    Literal["compaction", "rollback", "resume", "custom", "model_change"]
+    | RelocationCheckpointKind
+    | PluginsChangeCheckpointKind
+    | AppToolCallCheckpointKind
 )
 type HistoryEntryType = Annotated[
     Literal[
@@ -417,7 +432,7 @@ class UnknownHistoryEntry(HistoryEntryBase):
     @model_validator(mode="before")
     @classmethod
     def wrap_wire_entry(cls, value: object) -> object:
-        return read_unknown_variant(value)
+        return read_unknown_variant(value, _HISTORY_ENTRY_TYPES)
 
     @model_serializer(mode="wrap")
     def write_wire_entry(

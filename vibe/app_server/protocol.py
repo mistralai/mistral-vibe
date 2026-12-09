@@ -12,6 +12,7 @@ from pydantic import (
     BeforeValidator,
     Field,
     JsonValue,
+    PrivateAttr,
     StrictInt,
     StrictStr,
     StringConstraints,
@@ -21,6 +22,7 @@ from pydantic import (
 )
 
 from vibe.app_server._connection_protocol import (
+    APP_SERVER_PROTOCOL_VERSION as APP_SERVER_PROTOCOL_VERSION,
     CallbackKind as CallbackKind,
     CliAuthMechanism as CliAuthMechanism,
     ClientAccount as ClientAccount,
@@ -36,6 +38,7 @@ from vibe.app_server._connection_protocol import (
     ClientToolTerminalParams as ClientToolTerminalParams,
     ClientToolTerminalWaitResponse as ClientToolTerminalWaitResponse,
     ClientToolWriteTextFileParams as ClientToolWriteTextFileParams,
+    ConnectionEnvironment as ConnectionEnvironment,
     InitializeParams as InitializeParams,
     InitializeResponse as InitializeResponse,
     PlatformCredentialsCapability as PlatformCredentialsCapability,
@@ -128,6 +131,7 @@ SERVER_METHODS: tuple[str, ...] = (
     "agents/list",
     "artifacts/list",
     "artifacts/markViewed",
+    "artifacts/runAction",
     "artifacts/subscribe",
     "artifacts/sync",
     "callback/result",
@@ -140,6 +144,8 @@ SERVER_METHODS: tuple[str, ...] = (
     "config/reload",
     "config/schema",
     "config/subscribe",
+    "config/pr_automations/read",
+    "config/pr_automations/update",
     "config/telemetry/read",
     "config/telemetry/update",
     "config/write",
@@ -186,6 +192,8 @@ SERVER_METHODS: tuple[str, ...] = (
     "mcp_catalog/refresh",
     "mcp_catalog/remove",
     "mcp_catalog/toggle",
+    "mcp_local/tools/call",
+    "mcp_local/tools/list",
     "narration/summarize",
     "plugin/info",
     "plugin/reload",
@@ -250,6 +258,7 @@ SERVER_METHODS: tuple[str, ...] = (
     "session/resume",
     "session/rewind",
     "session/rewind/read",
+    "session/rewind/summarize",
     "session/settings/update",
     "session/shellCommand",
     "session/start",
@@ -265,6 +274,7 @@ SERVER_METHODS: tuple[str, ...] = (
     "session/turnsInFlight/interrupt",
     "session/turnsInFlight/read",
     "session/view",
+    "setup/logout",
     "setup/oidc-start",
     "setup/oidc-poll",
     "setup/oidc-cancel",
@@ -394,15 +404,29 @@ class EventsFilter(ProtocolModel):
     event_types: list[str] = Field(default_factory=list)
 
 
+MAX_EVENTS_READ_BATCH_SIZE = 512
+
+
 class EventsReadParams(ProtocolModel):
-    after_event_id: int | None = None
+    after_event_id: int | None = Field(default=None, ge=0, strict=True)
     filters: EventsFilter = Field(default_factory=EventsFilter)
-    batch_size: int = Field(default=100, ge=1)
+    batch_size: int = Field(
+        default=100, ge=1, le=MAX_EVENTS_READ_BATCH_SIZE, strict=True
+    )
+
+
+class ReplayEvent(ProtocolModel):
+    event_id: int = Field(ge=1, strict=True)
+    session_id: str
+    method: str
+    params: dict[str, JsonValue]
 
 
 class EventBatch(ProtocolModel):
     type: Literal["events"] = "events"
-    events: list[JsonValue] = Field(default_factory=list)
+    events: list[ReplayEvent] = Field(default_factory=list)
+    oldest_event_id: int | None = None
+    has_more: bool = False
 
 
 class CompletionConfig(ProtocolModel):
@@ -472,6 +496,9 @@ class AgentConfig(ProtocolModel):
     max_price: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     max_session_tokens: int | None = Field(default=None, ge=0)
     headless: bool = False
+    # Off for a session whose turn no one watches, so it is never asked to
+    # write the todo plan the client would show in it.
+    todo_plan: bool = True
     trust_workspace: bool = False
     mcp_servers: list[SessionMCPServer] = Field(default_factory=list)
     # The terminal the client runs in; `--continue` prefers its last session.
@@ -609,8 +636,25 @@ class SessionReadParams(ProtocolModel):
         return self.turns.limit if self.turns is not None else 1
 
 
+class SessionHolderClient(ProtocolModel):
+    """The client of the connection holding a session on the shared app
+    server, as ``held_by_another_connection`` names it; each field None when
+    unknown.
+    """
+
+    client_pid: int | None = None
+    executable: str | None = None
+    terminal: str | None = None
+
+
 class SessionLeaseHolder(ProtocolModel):
     process_id: int | None = None
+    client: SessionHolderClient | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    """Set only by the shared app server, only for a session another of its
+    connections holds: that connection's client.
+    """
 
 
 class SessionReadResponse(EventWatermarkResponse):
@@ -829,8 +873,10 @@ class StoppedLeftTurnEntry(ProtocolModel):
     # ``taken_by_client``: a client attached to it since, so it is left alone;
     # ``already_ended``: its turn ended before the stop;
     # ``failed``: it could not be resumed or interrupted;
-    # ``running_elsewhere``: another app-server process runs it, so this one
-    # left it alone; the stop sent to that process ends it.
+    # ``running_elsewhere``: another app-server process runs it, or, on the
+    # shared app server, another connection holds it, so this one left it
+    # alone. A multiplexed process also asks that process to stop it; the
+    # shared app server does not, so it keeps running there.
     outcome: Literal[
         "interrupted",
         "ended_before_running",
@@ -903,6 +949,9 @@ class StoppedTurnInFlightEntry(ProtocolModel):
     holder: Literal["client", "server"]
     # As ``session/leftTurns/interrupt`` answers it; a held session's turn is
     # ``interrupted``, ``already_ended``, ``still_running`` or ``failed``.
+    # ``running_elsewhere``: only from the shared app server, for a turn
+    # another connection or another app-server process holds, which it leaves
+    # to that holder.
     outcome: Literal[
         "interrupted",
         "ended_before_running",
@@ -910,6 +959,7 @@ class StoppedTurnInFlightEntry(ProtocolModel):
         "taken_by_client",
         "already_ended",
         "failed",
+        "running_elsewhere",
     ]
 
 
@@ -1836,6 +1886,8 @@ class SessionRewindReadParams(ProtocolModel):
 class SessionRewindReadResponse(ProtocolModel):
     has_file_changes: bool
     paths: list[str] = Field(default_factory=list)
+    # Whether conversation precedes the entry, so a summary up to it has something to summarize.
+    has_earlier: bool = False
 
 
 class SessionRewindParams(ProtocolModel):
@@ -1852,6 +1904,26 @@ class SessionRewindResponse(ProtocolModel):
     message: str
     restore_errors: list[str]
     restored_paths: list[str]
+    state: PublicSessionState
+    session_log: SessionLogSummary
+
+
+class SessionRewindSummarizeParams(ProtocolModel):
+    """Replace part of the conversation around a user message with a summary, in place.
+
+    ``from_here`` summarizes the message and everything after it;
+    ``up_to_here`` summarizes everything before it. ``extra_instructions``
+    guide the summary, as for ``session/compact``.
+    """
+
+    session_id: str
+    entry_id: str
+    scope: Literal["from_here", "up_to_here"]
+    extra_instructions: str = ""
+
+
+class SessionRewindSummarizeResponse(ProtocolModel):
+    summary: str
     state: PublicSessionState
     session_log: SessionLogSummary
 
@@ -1962,6 +2034,7 @@ class PublicPullRequestSharedEnrichment(ProtocolModel):
     author: str | None = None
     state: PullRequestLifecycleStateWire | None = None
     is_in_merge_queue: bool = False
+    is_auto_merge_enabled: bool | None = None
     provider_created_at: str | None = None
     provider_updated_at: str | None = None
     provider_closed_at: str | None = None
@@ -2074,6 +2147,21 @@ class ArtifactsListParams(ProtocolModel):
     session_id: str
 
 
+class SetAutoMergeArtifactAction(ProtocolModel):
+    type: Literal["setAutoMerge"] = "setAutoMerge"
+    enabled: bool
+
+
+class DismissArtifactAction(ProtocolModel):
+    type: Literal["dismiss"] = "dismiss"
+
+
+type PullRequestArtifactAction = Annotated[
+    SetAutoMergeArtifactAction | DismissArtifactAction, Field(discriminator="type")
+]
+type ArtifactAction = PullRequestArtifactAction
+
+
 class ArtifactsListResponse(ProtocolModel):
     artifacts: list[PublicSessionArtifact]
     worktrees: list[PublicWorktreeArtifact] = Field(default_factory=list)
@@ -2093,6 +2181,21 @@ class ArtifactsSyncParams(ProtocolModel):
     """
 
     session_id: str
+
+
+class ArtifactsRunActionParams(ProtocolModel):
+    """Run an action on an artifact, at its provider or in the session.
+
+    Only on the user's click: no agent tool or default sends it.
+    """
+
+    session_id: str
+    artifact_id: str
+    action: ArtifactAction
+
+
+class ArtifactsRunActionResponse(ProtocolModel):
+    artifact: PublicSessionArtifact
 
 
 class ConfigSchemaReadParams(ProtocolModel):
@@ -2420,6 +2523,38 @@ class TelemetrySettingUpdateResponse(ProtocolModel):
     failures: list[str] = Field(default_factory=list)
 
 
+class PrAutomationSettingView(ProtocolModel):
+    enabled: bool
+    origin: str
+    locked: bool
+
+
+class PrAutomationDefaultsView(ProtocolModel):
+    available: bool
+    auto_fix: PrAutomationSettingView
+    archive_on_merge: PrAutomationSettingView
+
+
+class PrAutomationDefaultsReadParams(ProtocolModel):
+    pass
+
+
+class PrAutomationDefaultsReadResponse(ProtocolModel):
+    settings: PrAutomationDefaultsView
+
+
+class PrAutomationDefaultsUpdateParams(ProtocolModel):
+    auto_fix: bool | None = None
+    archive_on_merge: bool | None = None
+
+
+class PrAutomationDefaultsUpdateResponse(ProtocolModel):
+    settings: PrAutomationDefaultsView
+    rejected: bool = False
+    reason: str | None = None
+    failures: list[str] = Field(default_factory=list)
+
+
 class ConfigSubscribeParams(ProtocolModel):
     pass
 
@@ -2444,8 +2579,8 @@ class ConfigChangedParams(ProtocolModel):
     """The config a session opened now would run may have changed: re-read it.
 
     Sent to a connection that called ``config/subscribe`` when the org's admin
-    config or the model catalog the process holds changes, or a session-less
-    settings write lands.
+    config or the model catalog the process holds changes, a session-less
+    settings write lands, or a connection stores or clears a credential.
     """
 
 
@@ -3207,10 +3342,11 @@ class ContextBreakdown(ProtocolModel):
     """What fills the model's context window, for `/context`.
 
     ``used_tokens`` is the API-reported usage of the last model call (prompt +
-    completion); ``measured`` is false until the first call, when no estimate is
-    shown. ``compaction_threshold`` is where auto-compaction triggers, so the
-    window above it is the compaction buffer and the rest above ``used_tokens``
-    is free space.
+    completion). ``measured`` is false, and no estimate is shown, before the
+    first call and after a compaction until the next call.
+    ``compaction_threshold`` is where auto-compaction triggers, so the window
+    above it is the compaction buffer and the rest above ``used_tokens`` is
+    free space.
     """
 
     context_window: int = Field(ge=0)
@@ -3570,10 +3706,12 @@ class HooksListResponse(ProtocolModel):
 class SetupProviderView(ProtocolModel):
     """The onboarding surface of a resolved provider.
 
-    The six fields are everything the wizard reads and mutates. The server
-    merges them back onto the full resolved provider on
+    The six editable fields are everything the wizard reads and mutates. The
+    server merges them back onto the full resolved provider on
     ``setup/submit-choices``, so the rest of the provider's settings survive
-    the client round trip.
+    the client round trip. ``allow_mistral_api_key_setup`` is a read-only
+    server-computed flag sent in ``setup/status`` when the CLI OIDC rollout
+    flag is enabled.
     """
 
     name: str
@@ -3582,6 +3720,24 @@ class SetupProviderView(ProtocolModel):
     browser_auth_base_url: str | None = None
     browser_auth_api_base_url: str | None = None
     browser_auth_allow_origin_rewrite: bool = False
+    allow_mistral_api_key_setup: bool | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+class SetupLogoutParams(ProtocolModel):
+    pass
+
+
+class SetupLogoutResponse(ProtocolModel):
+    """Outcome of CLI sign-out (``setup/logout``)."""
+
+    signed_out: bool
+    cleared_oidc: bool = False
+    cleared_api_key: bool = False
+    env_var_still_set: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class SetupStatusParams(ProtocolModel):
@@ -3602,10 +3758,11 @@ class SetupStatusResponse(ProtocolModel):
     supports_browser_sign_in: bool
     oidc_enabled: bool = Field(default=False, exclude_if=lambda value: not value)
     # Whether storing a Mistral API key via `setup/store-credential` is allowed
-    # under the current auth mechanism and rollout flag. Populated when
-    # `oidc_enabled` is true (`True` for persisted API-key mode, `False` for
-    # OIDC mode); omitted (`None`) when the rollout flag is off so legacy wire
-    # shapes remain unchanged.
+    # under the current auth mechanism and rollout flag. Populated when the CLI
+    # OIDC rollout flag is enabled (`True` for persisted API-key mode or
+    # non-SaaS targets, `False` when OIDC blocks Mistral API-key writes);
+    # omitted (`None`) when the rollout flag is off so legacy wire shapes
+    # remain unchanged.
     allow_mistral_api_key_setup: bool | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -3631,7 +3788,10 @@ class SetupStatusResponse(ProtocolModel):
         default=False, exclude_if=lambda value: not value
     )
     # The provider's credential source in use, as ``/status`` reports it
-    # (``providerAuth/read``); ``process_env`` means a key setup saves is shadowed.
+    # (``providerAuth/read``), except for a key setup holds in this process:
+    # it is reported as the later store holding the same key, else the next
+    # store, never ``process_env``. ``process_env`` means a key in the shell
+    # shadows one setup saves.
     active_credential_source: ProviderCredentialSourceKind | None = None
     # The offered Mistral provider's own credential source, so the wizard
     # warns for the provider the user picks, never the seeded one's.
@@ -3653,8 +3813,9 @@ class SetupStoreCredentialParams(ProtocolModel):
 
 class SetupLoadCredentialParams(ProtocolModel):
     """A key another app-server process already stored with
-    ``setup/store-credential``: this process only takes it into its own
-    environment, so the keyring is not written again. Answered with a
+    ``setup/store-credential``: this process holds it in memory (never in its
+    environment), so the keyring is not written again; a key the parent
+    environment exports keeps priority. Answered with a
     ``SetupStoreCredentialResponse``.
     """
 
@@ -3668,9 +3829,9 @@ class SetupStoreCredentialResponse(ProtocolModel):
 
     ``completed`` — the key is stored. ``env_var_error`` — the derived env
     var name is empty or invalid; nothing was saved. ``save_error`` — neither the
-    keyring nor the ``.env`` fallback could store it, so the key lives only in
-    the server process env for this run. ``detail`` carries the env var name
-    or the write error.
+    keyring nor the ``.env`` fallback could store it, so the server process
+    holds the key in memory until it stops (never in its environment).
+    ``detail`` carries the env var name or the write error.
     """
 
     outcome: Literal["completed", "env_var_error", "save_error"]
@@ -4059,6 +4220,9 @@ class PublicSubscription(ProtocolModel):
     enabled: bool
     state: Literal["active", "paused", "ended"]
     pause_reason: str | None = None
+    archive_on_merge: bool = False
+    enabled_by: Literal["default", "user", "agent"] | None = None
+    archive_on_merge_by_default: bool = False
 
 
 class SubscriptionsListParams(ProtocolModel):
@@ -4077,7 +4241,14 @@ class SubscriptionsListResponse(ProtocolModel):
 class SubscriptionsSetParams(ProtocolModel):
     session_id: str
     external_key: str
-    enabled: bool
+    enabled: bool | None = None
+    archive_on_merge: bool | None = None
+
+    @model_validator(mode="after")
+    def _sets_something(self) -> Self:
+        if self.enabled is None and self.archive_on_merge is None:
+            raise ValueError("set enabled, archive_on_merge, or both")
+        return self
 
 
 class SubscriptionsSetResponse(ProtocolModel):
@@ -4355,10 +4526,20 @@ class TurnStartParams(ProtocolModel):
     auto_title: str | None = None
     user_display_content: UserDisplayContent | None = None
     mention_stats: MentionStats | None = None
+    _context_messages: tuple[Any, ...] = PrivateAttr(default=())
 
     @property
     def input(self) -> list[ContentBlock]:
         return self.message
+
+    @property
+    def context_messages(self) -> tuple[Any, ...]:
+        return self._context_messages
+
+    def with_context_messages(self, context_messages: tuple[Any, ...]) -> Self:
+        copied = self.model_copy()
+        copied._context_messages = context_messages
+        return copied
 
 
 class TurnStartResponse(EventWatermarkResponse):
@@ -4389,10 +4570,20 @@ class TurnSteerParams(ProtocolModel):
     user_display_content: UserDisplayContent | None = None
     inject_invoked_skill: bool = True
     mention_stats: MentionStats | None = None
+    _context_messages: tuple[Any, ...] = PrivateAttr(default=())
 
     @property
     def input(self) -> list[ContentBlock]:
         return self.message
+
+    @property
+    def context_messages(self) -> tuple[Any, ...]:
+        return self._context_messages
+
+    def with_context_messages(self, context_messages: tuple[Any, ...]) -> Self:
+        copied = self.model_copy()
+        copied._context_messages = context_messages
+        return copied
 
 
 class TurnSteerResponse(EventWatermarkResponse):
@@ -4906,6 +5097,7 @@ class ArtifactUpdatedParams(EventNotificationParams):
 class SubscriptionsUpdatedParams(EventNotificationParams):
     available: bool
     subscriptions: list[PublicSubscription]
+    archived_after_merge: bool = False
     auto_fixable: list[str] = Field(default_factory=list)
 
 

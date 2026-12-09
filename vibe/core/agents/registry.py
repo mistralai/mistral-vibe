@@ -573,6 +573,12 @@ class AgentRegistry:
     ) -> AgentProfile | None:
         try:
             agent = AgentProfile.from_toml(agent_file)
+            if agent.config_error is not None:
+                logger.warning(
+                    "Agent at %s is invalid: %s", agent_file, agent.config_error
+                )
+                _record_failure(failures, loaded, agent_file, agent.config_error)
+                return agent
             try:
                 apply_profile_overrides(candidate, agent.overrides)
             except UnusedConfigKeysError:

@@ -1342,6 +1342,9 @@ class RustToolResultCommittedObservation(RustProtocolModel):
     call_id: str
     call: RustExternalToolCall
     result: RustToolResult
+    duration_ms: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
 
 
 class RustToolExecutionStartedObservation(RustProtocolModel):

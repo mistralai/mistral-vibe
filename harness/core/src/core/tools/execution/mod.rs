@@ -36,8 +36,13 @@ pub(crate) enum ToolExecutionState {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum LargeOutputSource {
-    Direct { call: ExternalToolCall },
+    Direct {
+        call: ExternalToolCall,
+        /// How long the tool ran, when it ran.
+        duration_ms: Option<u64>,
+    },
     RunTypescript,
 }
 

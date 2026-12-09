@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from types import TracebackType
-from typing import Any
+from typing import Any, Literal
 
 import httpx2
 from pydantic import BaseModel, ValidationError
@@ -22,11 +22,46 @@ from vibe.utils.http import VibeAsyncHTTPClient, build_ssl_context
 _MAX_PAGES = 50
 
 
+type RegistryFailureCause = Literal[
+    "unauthorized", "forbidden", "not_found", "unavailable", "unsaved", "refused"
+]
+
+
 class RegistrySkillsError(Exception):
-    def __init__(self, reason: str, *, status: int | None = None) -> None:
+    """A registry request that failed, and why: a missing or refused credential,
+    a skill the registry does not have, the registry unavailable (no answer, a
+    server error, a rate limit, or a response that cannot be read or used), the
+    skill not saved on this machine, or the request refused. Without a
+    ``cause``, the HTTP ``status`` decides it.
+    """
+
+    def __init__(
+        self,
+        reason: str,
+        *,
+        status: int | None = None,
+        cause: RegistryFailureCause | None = None,
+    ) -> None:
         super().__init__(reason)
         self.reason = reason
         self.status = status
+        self.cause: RegistryFailureCause = _cause_of(status) if cause is None else cause
+
+
+def _cause_of(status: int | None) -> RegistryFailureCause:
+    match status:
+        case httpx2.codes.UNAUTHORIZED:
+            return "unauthorized"
+        case httpx2.codes.FORBIDDEN:
+            return "forbidden"
+        case httpx2.codes.NOT_FOUND:
+            return "not_found"
+        case httpx2.codes.TOO_MANY_REQUESTS:
+            return "unavailable"
+        case int() if status >= httpx2.codes.INTERNAL_SERVER_ERROR:
+            return "unavailable"
+        case _:
+            return "refused"
 
 
 def _parse[M: BaseModel](model: type[M], payload: Any, what: str) -> M:
@@ -38,7 +73,9 @@ def _parse[M: BaseModel](model: type[M], payload: Any, what: str) -> M:
     try:
         return model.model_validate(payload)
     except ValidationError as exc:
-        raise RegistrySkillsError(f"invalid {what} response") from exc
+        raise RegistrySkillsError(
+            f"invalid {what} response", cause="unavailable"
+        ) from exc
 
 
 class RegistrySkillsClient:
@@ -129,10 +166,12 @@ class RegistrySkillsClient:
             )
         except PlatformCredentialUnavailable as exc:
             raise RegistrySkillsError(
-                f"no platform credential ({exc.required.reason})"
+                f"no platform credential ({exc.required.reason})", cause="unauthorized"
             ) from exc
         except httpx2.RequestError as exc:
-            raise RegistrySkillsError(f"request failed: {exc}") from exc
+            raise RegistrySkillsError(
+                f"request failed: {exc}", cause="unavailable"
+            ) from exc
 
         if response.status_code in {httpx2.codes.UNAUTHORIZED, httpx2.codes.FORBIDDEN}:
             raise RegistrySkillsError(
@@ -148,4 +187,6 @@ class RegistrySkillsClient:
         try:
             return response.json()
         except ValueError as exc:
-            raise RegistrySkillsError("response was not valid JSON") from exc
+            raise RegistrySkillsError(
+                "response was not valid JSON", cause="unavailable"
+            ) from exc

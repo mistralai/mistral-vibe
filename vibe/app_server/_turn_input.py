@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import assert_never
 from urllib.parse import urlparse
 
@@ -135,6 +136,15 @@ def _vibe_content_block(block: SessionContentBlock) -> ContentBlock:
             assert_never(block)
 
 
+# ``C:\x.png`` and ``C:/x.png`` read as a one-letter URL scheme; ``C:x.png`` is
+# relative to a drive's current folder, not a path to read.
+_WINDOWS_DRIVE_PATH = re.compile(r"[A-Za-z]:[\\/]")
+
+
+def is_windows_drive_path(uri: str) -> bool:
+    return _WINDOWS_DRIVE_PATH.match(uri) is not None
+
+
 def image_attachment_from_session_block(
     block: SessionImageContentBlock,
 ) -> ImageAttachment:
@@ -156,7 +166,7 @@ def _vibe_image_attachment(block: SessionImageContentBlock) -> ImageAttachment:
         )
 
     parsed = urlparse(block.uri)
-    if parsed.scheme not in {"", "file"}:
+    if parsed.scheme not in {"", "file"} and not is_windows_drive_path(block.uri):
         raise ValueError(f"Queued image URI is not local: {block.uri!r}")
     path = file_uri_to_path(block.uri) if parsed.scheme == "file" else block.uri
     if block.media_type is None:
@@ -170,6 +180,7 @@ def _vibe_image_attachment(block: SessionImageContentBlock) -> ImageAttachment:
 
 __all__ = [
     "image_attachment_from_session_block",
+    "is_windows_drive_path",
     "session_content_blocks",
     "session_content_blocks_from_vibe",
     "vibe_content_blocks",

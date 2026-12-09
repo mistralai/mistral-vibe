@@ -33,6 +33,7 @@ pub const RETRYING_LOADING_STATUS: &str = "Retrying";
 pub const COMMAND_LOADING_STATUS: &str = "Loading";
 /// The loader of a session the Sessions page is opening.
 pub const OPENING_SESSION_STATUS: &str = "Opening session";
+pub const RELOADING_STATUS: &str = "Reloading";
 pub const SHELL_LOADING_STATUS: &str = "Running command";
 /// Still glyph for later work: an agent waiting on its background work.
 const WAITING_GLYPH: &str = "◷";
@@ -111,6 +112,11 @@ impl LoadingAnim {
             return;
         }
         self.assign(label);
+    }
+
+    /// The blocking user-action label, while one shows.
+    pub fn action_required(&self) -> Option<&str> {
+        self.action_required.as_deref()
     }
 
     /// Show a blocking user-action label and freeze the elapsed counter.

@@ -1,4 +1,5 @@
-"""The app server's own files in a Session folder: ``meta.json`` and ``tool-calls.jsonl``.
+"""The app server's own files in a Session folder: ``meta.json``, ``tool-calls.jsonl``
+and ``host-effects.jsonl``.
 
 The runtime owns execution state; this module owns the per-Session data that
 only the app server knows, and every write of it goes through here (ADR 0006,
@@ -23,7 +24,21 @@ rewritten, keyed by ``(session_id, tool_call_id)``. ``tool_call_id`` is the one
 the Session API's ``ToolCallHistoryEntry`` carries: the model's call ID, or the
 runtime's action ID for a call the model did not name. A reader merges the
 lines of one key in file order, one top-level key at a time, and skips a line it
-cannot read or whose version is newer than it knows.
+cannot read or whose version is newer than it knows. The Smart Approve eval
+(``agents/harness/evaluations/smart-approve/add_cases.py``) also reads the
+``smart_approve`` key without this module, so a change of this format updates
+it too.
+
+``host-effects.jsonl`` holds the transcript rows the app server authored for a
+target Session (a ``!`` command's block, a worktree or a loop it created, a
+context message sent between Turns), which the local runtime keeps in its own
+history instead. One JSON object per line, ``{"v": 1, "entry": <the entry>}``,
+where the entry is an effect or a message, appended in the order they were
+recorded; a later line with the same entry ID replaces the earlier one. Each
+entry is the runtime's raw history entry, as the local runtime stores it. A
+reader skips a line it cannot read or whose version is newer than it knows. Only
+a rewind rewrites the file, keeping every line it does not cut as written, so a
+line a newer build wrote survives.
 
 Every read-modify-write and every append holds a short cross-process lock from
 a fixed pool in the store's parent directory plus an in-process lock on
@@ -34,7 +49,15 @@ permanent lock file.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from contextlib import contextmanager
 from datetime import UTC, datetime
 import hashlib
@@ -42,7 +65,7 @@ import json
 import os
 from pathlib import Path
 import shutil
-from typing import Any, Final, get_args, get_origin
+from typing import TYPE_CHECKING, Any, Final, get_args, get_origin
 
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
@@ -54,18 +77,27 @@ from vibe.utils.file_lock import exclusive_file_lock
 from vibe.utils.io import atomic_write_bytes, file_write_lock, read_safe
 from vibe.utils.platform import PRIVATE_DIRECTORY_MODE
 
+if TYPE_CHECKING:
+    from vibe.app_server.models import PublicEffectEntry
+
 __all__ = [
+    "HOST_EFFECTS_FILENAME",
     "TOOL_CALLS_FILENAME",
     "TOOL_CALL_RECORD_VERSION",
     "MetadataTransform",
     "SessionDataStore",
     "ToolCallRecord",
+    "effect_tool_call_id",
     "read_session_metadata",
     "tool_call_ids_of",
 ]
 
 TOOL_CALLS_FILENAME: Final = "tool-calls.jsonl"
 TOOL_CALL_RECORD_VERSION: Final = 1
+HOST_EFFECTS_FILENAME: Final = "host-effects.jsonl"
+_HOST_EFFECT_RECORD_VERSION: Final = 1
+# A row holds what a `!` command printed, which is Session content.
+_PRIVATE_FILE: Final = 0o600
 _UNREADABLE_SUFFIX: Final = ".unreadable-"
 _KEY_FIELDS: Final = frozenset({"v", "session_id", "tool_call_id"})
 # Fixed pool of hidden lock files in the parent directory of each Session
@@ -118,6 +150,14 @@ def tool_call_ids_of(entries: Iterable[Mapping[str, Any]]) -> set[str]:
     return ids
 
 
+def effect_tool_call_id(entry: PublicEffectEntry) -> str:
+    """The ``tool_call_id`` that keys ``entry``'s call in ``tool-calls.jsonl``.
+
+    As ``tool_call_ids_of`` reads it, so a fork copies the record with the call.
+    """
+    return entry.tool_call_id or entry.id.removeprefix("effect-")
+
+
 class SessionDataStore:
     """Reads and writes the app server's files in one Session folder."""
 
@@ -135,6 +175,10 @@ class SessionDataStore:
     @property
     def tool_calls_path(self) -> Path:
         return self._session_dir / TOOL_CALLS_FILENAME
+
+    @property
+    def host_effects_path(self) -> Path:
+        return self._session_dir / HOST_EFFECTS_FILENAME
 
     def read_metadata(self) -> SessionMetadata | None:
         return read_session_metadata(self._session_dir)
@@ -222,7 +266,9 @@ class SessionDataStore:
             **data,
         }
         async with file_write_lock(self.metadata_path):
-            await asyncio.to_thread(self._append_sync, _json_line(line))
+            await asyncio.to_thread(
+                self._append_sync, self.tool_calls_path, _json_line(line)
+            )
 
     def read_tool_calls(
         self, *, session_id: str | None = None
@@ -274,8 +320,86 @@ class SessionDataStore:
         if not lines:
             return 0
         async with file_write_lock(target.metadata_path):
-            await asyncio.to_thread(target._append_sync, "".join(lines))
+            await asyncio.to_thread(
+                target._append_sync, target.tool_calls_path, "".join(lines)
+            )
         return len(copied)
+
+    async def append_host_effects(
+        self, entries: Sequence[Mapping[str, JsonValue]]
+    ) -> None:
+        """Append transcript rows the app server authored, in order.
+
+        Each is the runtime's raw history entry, as the local runtime stores it.
+        """
+        data = "".join(
+            _json_line({"v": _HOST_EFFECT_RECORD_VERSION, "entry": dict(entry)})
+            for entry in entries
+        )
+        if not data:
+            return
+        async with file_write_lock(self.metadata_path):
+            await asyncio.to_thread(
+                self._append_sync, self.host_effects_path, data, mode=_PRIVATE_FILE
+            )
+
+    async def copy_host_effects_to(
+        self,
+        target: SessionDataStore,
+        *,
+        keep: Callable[[], Awaitable[Callable[[Mapping[str, JsonValue]], bool]]],
+    ) -> None:
+        """Copy the lines whose entry ``keep``'s filter takes, for a fork.
+
+        ``keep`` is awaited only when there are lines. Each is copied as
+        written, so a line this build cannot read keeps its version and fields.
+        """
+        values = await asyncio.to_thread(_raw_lines, self.host_effects_path)
+        if not values:
+            return
+        kept = await keep()
+        data = "".join(
+            _json_line(value)
+            for value in values
+            if not isinstance(entry := value.get("entry"), dict) or kept(entry)
+        )
+        if not data:
+            return
+        async with file_write_lock(target.metadata_path):
+            await asyncio.to_thread(
+                target._append_sync, target.host_effects_path, data, mode=_PRIVATE_FILE
+            )
+
+    def read_host_effects(self) -> list[dict[str, JsonValue]]:
+        """The kept rows in the order they were first recorded, each as last written.
+
+        Reads the file: call it off the event loop.
+        """
+        rows: dict[str, dict[str, JsonValue]] = {}
+        for value in _raw_lines(self.host_effects_path):
+            version = value.get("v")
+            entry = value.get("entry")
+            if (
+                not isinstance(version, int)
+                or version > _HOST_EFFECT_RECORD_VERSION
+                or not isinstance(entry, dict)
+                or not isinstance(entry_id := entry.get("id"), str)
+            ):
+                continue
+            rows[entry_id] = entry
+        return list(rows.values())
+
+    async def keep_host_effects(
+        self, keep: Callable[[Mapping[str, JsonValue]], bool]
+    ) -> None:
+        """Drop the lines whose entry ``keep`` refuses; none left removes the file.
+
+        Works on the lines as written, so a line this build cannot read (a newer
+        version, an entry it cannot show) is kept as it is unless ``keep``
+        refuses its entry.
+        """
+        async with file_write_lock(self.metadata_path):
+            await asyncio.to_thread(self._keep_host_effects_sync, keep)
 
     async def delete(self) -> bool:
         """Remove the app server's files from the folder; leave the runtime's.
@@ -345,15 +469,36 @@ class SessionDataStore:
             self._write_raw({**raw, **fields})
             return True
 
-    def _append_sync(self, lines: str) -> None:
+    def _append_sync(self, path: Path, lines: str, *, mode: int | None = None) -> None:
         with self._locked():
-            path = self.tool_calls_path
+            if mode is not None:
+                # Only a new file takes it.
+                path.touch(mode=mode, exist_ok=True)
             # A line a crash cut short would swallow the next one.
             prefix = "\n" if _ends_without_newline(path) else ""
             with path.open("a", encoding="utf-8") as handle:
                 handle.write(prefix + lines)
                 handle.flush()
                 os.fsync(handle.fileno())
+
+    def _keep_host_effects_sync(
+        self, keep: Callable[[Mapping[str, JsonValue]], bool]
+    ) -> None:
+        with self._locked():
+            path = self.host_effects_path
+            values = _raw_lines(path)
+            kept = [
+                value
+                for value in values
+                if not isinstance(entry := value.get("entry"), dict) or keep(entry)
+            ]
+            if len(kept) == len(values):
+                return
+            if not kept:
+                path.unlink(missing_ok=True)
+                return
+            data = "".join(_json_line(value) for value in kept)
+            atomic_write_bytes(path, data.encode("utf-8"), mode=_PRIVATE_FILE)
 
     def _delete_sync(self) -> bool:
         if not self._session_dir.exists():
@@ -363,6 +508,7 @@ class SessionDataStore:
             for path in (
                 self.metadata_path,
                 self.tool_calls_path,
+                self.host_effects_path,
                 *self._session_dir.glob(f"{METADATA_FILENAME}{_UNREADABLE_SUFFIX}*"),
             ):
                 if path.exists():

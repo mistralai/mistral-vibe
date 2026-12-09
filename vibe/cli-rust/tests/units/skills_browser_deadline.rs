@@ -29,6 +29,7 @@ async fn a_body_that_never_answers_fails_after_thirty_seconds_and_the_next_is_fe
     app.skills_browser.opening = Some(Opening::Page {
         row: catalog_row("id-deploy"),
         label: String::new(),
+        searched: false,
     });
     let start = Instant::now();
     let page = Event::Page {

@@ -100,7 +100,7 @@ fn preview_click(app: &mut App, event: MouseEvent) {
             // A link opens, as in the conversation; any other click folds the entry under it.
             if let Some(link) = preview_view::link_at(app, at).cloned() {
                 preview_view::open_link(app, &link);
-            } else if preview_view::toggle_at(app, event.row) {
+            } else if preview_view::toggle_at(app, at) {
                 // A toggling click ends the chain, so the next one toggles again.
                 app.selection.chain = Default::default();
             }

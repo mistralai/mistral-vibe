@@ -200,6 +200,7 @@ fn draw_neighboring_themes(
                 fade_style(offset.unsigned_abs().min(3))
             };
             f.buffer_mut().set_string(list_x, y, &centered, style);
+            crate::setup::wizard::mouse::click_target(app, f, row);
             wizard.theme_rows.push((row, index));
         }
     }

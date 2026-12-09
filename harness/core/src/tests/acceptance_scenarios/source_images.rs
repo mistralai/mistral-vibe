@@ -113,7 +113,7 @@ fn a_source_image_a_tool_returns_keeps_only_its_source() {
             read_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_completed_tool_result(&read, &read_result),
+                .observe_completed_tool_result(&read, &read_result, 1),
         )
         .only_action();
     runtime.finish_turn_with_text(turn_id, &next_completion, "a picture");
@@ -316,7 +316,7 @@ fn a_tool_result_cannot_hold_a_source_image_with_data() {
             valid.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_completed_tool_result(&read, &valid),
+                .observe_completed_tool_result(&read, &valid, 1),
         )
         .only_action();
     runtime.finish_turn_with_text(turn_id, &next_completion, "a picture");
@@ -366,7 +366,7 @@ fn a_program_that_returns_a_source_image_gets_a_json_result() {
             read_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(&read, &read_result)
+                .observe_tool_result(&read, &read_result, 1)
                 .observe_tool_execution_finished(
                     call_id,
                     json!({
@@ -526,7 +526,10 @@ fn a_post_tool_hook_sees_and_passes_a_source_image() {
             hook_completed(&post_tool, "post_tool_call", json!({"tool_result": result})),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe(tool_result_committed(turn_id, &read, result.clone()))
+                .observe(with_duration(
+                    tool_result_committed(turn_id, &read, result.clone()),
+                    1,
+                ))
                 .observe(tool_execution_finished(turn_id, call_id, result.clone())),
         )
         .only_action();
@@ -1120,10 +1123,9 @@ fn every_command_that_gives_content_refuses_a_malformed_source_image() {
             ),
             running(turn_id)
                 .dispatch(hook_call("pre_llm_call", &["every-pre-llm"], Value::Null))
-                .observe(tool_result_committed(
-                    turn_id,
-                    &read,
-                    read_result["result"].clone(),
+                .observe(with_duration(
+                    tool_result_committed(turn_id, &read, read_result["result"].clone()),
+                    1,
                 ))
                 .observe(tool_execution_finished(
                     turn_id,

@@ -14,7 +14,9 @@ Roles of busy sessions:
 - ``shell_test``: a ~30 s test run (``python3 qa_test.py 30``), then ``git status``;
 - ``shell_long``: one 75 s command;
 - ``editor``: writes a file, edits it, checks it parses;
-- ``spawner``: starts a subagent (role ``child_reader``), then ``git status``.
+- ``spawner``: starts a subagent (role ``child_reader``), then ``git status``;
+- ``bigout``: tool outputs as big as the tools allow (a 6 MB command output, a grep of the whole
+  project), for the per-phase memory guard.
 
 ``loop`` is what a scheduled loop's unmarked prompt plays; ``idle`` sessions are only opened and
 read; ``bulk`` (store generation) writes one ``BULK_BYTES`` file under ``data/`` per turn: the
@@ -41,6 +43,7 @@ TEST_SECONDS = 30
 LONG_SECONDS = 75
 BIG_FILES_DIR = "data"
 BULK_BYTES = 250_000
+BIGOUT_COMMAND = "python3 -c \"import sys; sys.stdout.write(('perf big output line ' * 8 + '\\\\n') * 40000)\""
 BULK_WORDS = (
     "alpha beta gamma delta epsilon record cache index buffer queue token event "
     "frame packet entry span batch cursor window segment table column ledger"
@@ -115,6 +118,7 @@ def user_message(role: str, sid8: str, turn: int) -> str:
         "editor": "add a small helper module and check it parses",
         "spawner": "start a sub-session that reads the code and reports",
         "bulk": "write the next data file",
+        "bigout": "dump the project's files and history, all of it",
     }
     return f"{marker(role, sid8, turn)} {asks.get(role, 'please carry on')}"
 
@@ -225,6 +229,12 @@ def plan(role: str, sid8: str, turn: int, tools: Mapping[str, Any]) -> ToolPlan:
         ]
     elif role == "loop":
         steps = [(bash, {"command": "git status --short && git log --oneline -5"})]
+    elif role == "bigout":
+        steps = [
+            (bash, {"command": BIGOUT_COMMAND}),
+            (read, {"path": README}),
+            (bash, {"command": "git grep -n '' | head -c 3000000"}),
+        ]
     elif role == "bulk":
         steps = [
             (

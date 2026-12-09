@@ -15,7 +15,7 @@ from vibe.app_server._subscription_index import (
     SubscriptionIndex,
     SubscriptionIndexError,
 )
-from vibe.core.subscriptions import Subscription
+from vibe.core.subscriptions import ArchiveOnMerge, Subscription
 
 
 def _subscription(number: int, **update: object) -> Subscription:
@@ -64,10 +64,26 @@ async def test_claim_unowned_never_takes_a_pull_request_another_session_claimed(
     await index.claim("s2", _key(1))
     await index.claim("s1", _key(3))
 
-    for number in (1, 2, 3):
-        await index.claim_unowned("s1", _key(number))
+    claimed = [await index.claim_unowned("s1", _key(number)) for number in (1, 2, 3)]
 
+    assert claimed == [False, True, True]
     assert await index.owners() == {_key(1): "s2", _key(2): "s1", _key(3): "s1"}
+
+
+@pytest.mark.asyncio
+async def test_claim_unowned_can_leave_a_pull_request_to_its_archived_owner(
+    index: SubscriptionIndex,
+) -> None:
+    await index.claim("s2", _key(1))
+    await index.archive("s2")
+
+    kept = await index.claim_unowned("s1", _key(1), archived_owner_counts=True)
+
+    assert kept is False
+    assert await index.owners() == {}
+    assert await index.holder(_key(1)) == "s2"
+    assert await index.claim_unowned("s1", _key(1)) is True
+    assert await index.holder(_key(1)) == "s1"
 
 
 @pytest.mark.asyncio
@@ -484,3 +500,83 @@ async def test_unarchiving_gives_the_claim_back_unless_taken(
     assert archived == {}
     assert await index.owners() == {_key(1): "s1", _key(2): "s2"}
     assert await index.subscribed_sessions() == {"s1": frozenset({_key(1)})}
+
+
+def _waiting(number: int) -> Subscription:
+    return _subscription(number, enabled=False, archive_on_merge=ArchiveOnMerge())
+
+
+@pytest.mark.asyncio
+async def test_sessions_waiting_for_a_merge_are_watched_until_archived(
+    index: SubscriptionIndex,
+) -> None:
+    await index.update("s1", [_waiting(1)])
+    await index.update("s2", [_waiting(1), _waiting(2)])
+
+    assert await index.subscribed_sessions() == {
+        "s1": {_key(1)},
+        "s2": {_key(1), _key(2)},
+    }
+    assert await index.subscribed_external_keys() == frozenset()
+    assert await index.owners() == {}
+
+    await index.archive("s1")
+    await index.forget(["s2"])
+
+    assert await index.subscribed_sessions() == {}
+
+
+@pytest.mark.asyncio
+async def test_rebuild_finds_the_sessions_waiting_for_a_merge(
+    index: SubscriptionIndex, tmp_path: Path
+) -> None:
+    session_dir = tmp_path / "unified" / "s1"
+    store = SessionSubscriptions(
+        session_dir / "subscriptions.json", persistent=lambda: True
+    )
+    unchecked = _waiting(2).model_copy(update={"archive_on_merge": None})
+    await store.replace([_waiting(1), unchecked])
+
+    await index.rebuild([session_dir], scanned=[session_dir])
+
+    assert await index.subscribed_sessions() == {"s1": {_key(1)}}
+
+
+@pytest.mark.asyncio
+async def test_rebuild_keeps_a_session_that_started_waiting_after_the_scan(
+    index: SubscriptionIndex, tmp_path: Path
+) -> None:
+    session_dir = tmp_path / "unified" / "s1"
+    store = SessionSubscriptions(
+        session_dir / "subscriptions.json", persistent=lambda: True
+    )
+    await store.replace([_waiting(1)])
+    await index.update("s1", store.snapshot())
+
+    await index.rebuild([], scanned=[session_dir])
+
+    assert await index.subscribed_sessions() == {"s1": {_key(1)}}
+
+
+@pytest.mark.asyncio
+async def test_a_settled_default_outlives_its_session(index: SubscriptionIndex) -> None:
+    await index.claim("s1", _key(1))
+    await index.settle_default(_key(1))
+    await index.settle_default(_key(1))
+    await index.forget(["s1"])
+
+    assert await index.default_settled(_key(1))
+    assert not await index.default_settled(_key(2))
+
+
+@pytest.mark.asyncio
+async def test_only_the_latest_settled_defaults_are_kept(
+    index: SubscriptionIndex, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("vibe.app_server._subscription_index._DEFAULTS_SETTLED_KEPT", 2)
+    for number in (1, 2, 3):
+        await index.settle_default(_key(number))
+
+    assert not await index.default_settled(_key(1))
+    assert await index.default_settled(_key(2))
+    assert await index.default_settled(_key(3))

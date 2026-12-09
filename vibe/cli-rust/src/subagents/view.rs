@@ -57,12 +57,12 @@ pub(super) fn restore_scroll(app: &mut App, key: Option<&str>) {
         .unwrap_or(0);
     app.view.scroll = stored;
     app.view.scroll_target = stored;
+    app.view.top_pin = None;
 }
 
 /// Anchor the viewed transcript to the newest content.
 pub fn anchor(app: &mut App) {
-    app.view.scroll = 0;
-    app.view.scroll_target = 0;
+    app.view.to_bottom();
 }
 
 /// Synthesize the parent's spawn task as a `parent-instruction:<child>`
@@ -223,6 +223,7 @@ pub fn reset_views(app: &mut App) {
     // Leave `refresh_in_flight` set so the outstanding answer, not a new read, releases the drain.
     app.subagents.viewed_subagent_id = None;
     app.subagents.transcripts.clear();
+    app.subagents.prime_active();
     // Another session: its list shows again only once it has a child.
     app.subagents.list.shown = false;
     if app.subagents.list.focused {

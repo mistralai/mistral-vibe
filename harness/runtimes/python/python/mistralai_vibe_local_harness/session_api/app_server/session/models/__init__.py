@@ -29,6 +29,7 @@ from .callbacks import (
     SessionCallbackAdapter,
     StartSubagentCallback,
     TreeCallback,
+    UnknownCallback,
     UnknownCallbackOutcome,
     UserInputCallback,
 )
@@ -413,6 +414,7 @@ __all__ = [
     "TurnStatus",
     "TurnTerminatedEvent",
     "TurnUpdatedEvent",
+    "UnknownCallback",
     "UnknownCallbackOutcome",
     "UnknownContentBlock",
     "UnknownEventPayload",

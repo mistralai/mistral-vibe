@@ -11,6 +11,8 @@ from vibe.core.subscriptions.guards import (
     is_trusted_author,
 )
 from vibe.core.subscriptions.models import (
+    ArchiveOnMerge,
+    EnabledBy,
     EventAuthor,
     Guard,
     GuardVerdict,
@@ -27,6 +29,8 @@ from vibe.core.subscriptions.routing import github_pull_request_routing_key
 
 __all__ = [
     "MAX_CONSECUTIVE_WAKEUPS",
+    "ArchiveOnMerge",
+    "EnabledBy",
     "EventAuthor",
     "GitHubPullRequestSource",
     "Guard",

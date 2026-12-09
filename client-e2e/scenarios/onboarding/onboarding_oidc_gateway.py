@@ -25,6 +25,7 @@ handshake = {
             "browserAuthBaseUrl": None,
             "browserAuthApiBaseUrl": None,
             "browserAuthAllowOriginRewrite": False,
+            "allowMistralApiKeySetup": True,
         },
         "consoleBaseUrl": "https://console.gateway.invalid",
         "vibeBaseUrl": "https://chat.gateway.invalid",

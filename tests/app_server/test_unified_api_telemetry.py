@@ -31,11 +31,13 @@ from mistralai_vibe_local_harness.vibe._session_api_extensions import (
     TOOL_CLASSIFICATION,
     TOOL_GATE,
 )
+from mistralai_vibe_local_harness.vibe._session_api_transport import (
+    LocalSessionApiTransport,
+)
 from tests.app_server._session_api_harness import (
     StreamBatches,
     api_adapter,
     api_host,
-    api_transport,
     publish,
 )
 from vibe.app_server._process_services import ProcessServices
@@ -219,29 +221,26 @@ async def _subscribed_with_usage(
     usage: SessionUsageUpdatedEvent,
     process_services: ProcessServices,
 ) -> AsyncIterator[UnifiedHarnessBackendAdapter]:
-    """A real adapter whose subscription read reports ``usage``, as a resume does.
+    """A real adapter whose initial root read reports ``usage``, as a resume does."""
+    read_with_extensions = LocalSessionApiTransport.read_with_extensions
 
-    The shared harness subscribes as soon as it starts the Session, so this
-    starts it itself and patches the root's ``read_with_extensions`` first.
-    """
-    host = await api_host(tmp_path, process_services=process_services)
-    started = await host.start(
-        SessionStartParams(agent_config=SessionOptions(cwd=str(tmp_path)))
-    )
-    adapter = cast(UnifiedHarnessBackendAdapter, started.backend)
-    transport = api_transport(adapter)
-    read_with_extensions = transport.read_with_extensions
-
-    async def read_with_usage(params: Any) -> Any:
-        read, extensions = await read_with_extensions(params)
-        if params.session_id != adapter.session_id:
+    async def read_with_usage(transport: LocalSessionApiTransport, params: Any) -> Any:
+        read, extensions = await read_with_extensions(transport, params)
+        if params.session_id != transport.session_id:
             return read, extensions
         state = read.state.model_copy(
             update={"usage": usage.usage, "context_tokens": usage.context_tokens}
         )
         return read.model_copy(update={"state": state}), extensions
 
-    monkeypatch.setattr(transport, "read_with_extensions", read_with_usage)
+    monkeypatch.setattr(
+        LocalSessionApiTransport, "read_with_extensions", read_with_usage
+    )
+    host = await api_host(tmp_path, process_services=process_services)
+    started = await host.start(
+        SessionStartParams(agent_config=SessionOptions(cwd=str(tmp_path)))
+    )
+    adapter = cast(UnifiedHarnessBackendAdapter, started.backend)
     subscription = await adapter.subscribe(
         SessionReadParams(session_id=adapter.session_id, history=PageRequest(limit=50))
     )

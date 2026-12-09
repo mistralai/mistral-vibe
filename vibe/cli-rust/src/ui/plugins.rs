@@ -35,11 +35,13 @@ fn search_shown(app: &App) -> bool {
 fn lay_out(app: &App, width: usize) -> Vec<VisualLine> {
     let state = &app.plugins;
     let plugins = &state.catalog.plugins;
+    let off = &state.catalog.off;
     let rows = rows::rows(state);
     let name_width = rows
         .iter()
         .filter_map(|row| match row {
             Row::Entry(index) => Some(plugins[*index].name.chars().count()),
+            Row::Off(index) => Some(off[*index].name.chars().count()),
             _ => None,
         })
         .max()
@@ -50,6 +52,13 @@ fn lay_out(app: &App, width: usize) -> Vec<VisualLine> {
         match row {
             Row::Entry(entry) => {
                 let mut chars = entry_chars(&plugins[*entry], name_width, base, dim);
+                chars.truncate(width);
+                vec![chars]
+            }
+            Row::Off(index) => {
+                let plugin = &off[*index];
+                let mut chars = text(&format!("  {:<name_width$}", plugin.name), base);
+                chars.extend(text(&format!("  {}", plugin.description), dim));
                 chars.truncate(width);
                 vec![chars]
             }

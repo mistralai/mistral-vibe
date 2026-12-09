@@ -515,6 +515,13 @@ class ClientProjection:
             return SessionContextCleared(params)
         if isinstance(params, SessionSnapshotParams):
             self._validate_snapshot(params)
+        if (
+            isinstance(params, ArtifactCreatedParams | ArtifactUpdatedParams)
+            and params.event_id == 0
+            and params.session_id == self.state.session.id
+        ):
+            # Sent off the session's stream, unnumbered: it carries no state.
+            return self._apply_event(params)
         event_id = self._next_event_id(params.event_id, params.session_id)
         if event_id is None:
             return None
