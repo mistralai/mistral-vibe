@@ -5,6 +5,7 @@ The crates.io package `crossterm` 0.29.0, extracted unchanged (its sha256, `d8b9
 ## Patches
 
 - `src/event/sys/unix/parse.rs`: decode xterm modifyOtherKeys keys, `CSI 27 ; modifiers ; codepoint ~`, as the matching `CSI codepoint ; modifiers u` key, with xterm's Meta bit mapped to crossterm's. tmux sends that form for Shift+Enter in its default `extended-keys-format xterm`; upstream 0.29.0 drops the whole sequence. Taken from openai-oss-forks/crossterm `b138e8ae0c` and `741b262aaa`, with their tests. Upstream: crossterm-rs/crossterm#1180, PRs #1178 and #1182.
+- `.gitignore`: drop `**/Cargo.lock`, so the release sync's `git add` keeps the package's `Cargo.lock` in the public tree.
 - `Cargo.toml`: `[lints.rust] warnings = "allow"`, the silence a registry dependency gets, so upstream's own warnings stay out of Vibe's build.
 
 ## Changing it

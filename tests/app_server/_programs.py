@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 
+import pytest
+
 
 def copy_of_sleep(destination: Path) -> Path:
     """A runnable copy of ``/bin/sleep`` at ``destination``.
@@ -24,4 +26,6 @@ def copy_of_sleep(destination: Path) -> Path:
             check=True,
             capture_output=True,
         )
+    if subprocess.run([str(destination), "0"], capture_output=True).returncode != 0:
+        pytest.skip(f"/bin/sleep does not run under another name: {destination.name}")
     return destination
